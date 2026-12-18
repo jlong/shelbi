@@ -34,6 +34,7 @@ use shelbi_term::Size;
 
 use crate::app::CloseWindow;
 use crate::elements::terminal::session::{self as pane_session, Connected};
+use crate::elements::{window_controls, window_drag};
 use crate::theme::style::{Type, Typography};
 use crate::theme::{self, Theme};
 use crate::views::session_view::{OnDeath, SessionConnector, SessionDeps, SessionView, SessionViewEvent};
@@ -491,7 +492,7 @@ pub enum Connection {
 }
 
 impl Render for RemoteSessionView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let (label, connection) = self.status(cx);
         let dot = match connection {
@@ -504,8 +505,10 @@ impl Render for RemoteSessionView {
             .debug_selector(|| "remote-titlebar".into())
             .flex_none()
             .h(px(TITLEBAR_H))
-            .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
-            .pr(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
+            // As much on the left as Windows' own buttons take on the right,
+            // so the label stays centered.
+            .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
+            .pr(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
             .flex()
             .flex_row()
             .items_center()
@@ -513,6 +516,9 @@ impl Render for RemoteSessionView {
             .gap(px(8.0))
             .border_b_1()
             .border_color(theme.divider)
+            .children(window_drag::windows_region("remote-drag").map(|r| {
+                r.absolute().top_0().left_0().right(px(sidebar::WINDOW_CONTROLS_W)).h_full()
+            }))
             .child(
                 div()
                     .debug_selector(|| "remote-dot".into())
@@ -528,7 +534,7 @@ impl Render for RemoteSessionView {
                     .truncate()
                     .child(label),
             );
-        div()
+        let content = div()
             .id("remote-session")
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
@@ -553,7 +559,8 @@ impl Render for RemoteSessionView {
                         .child(notice),
                 )
             })
-            .child(self.terminal.clone())
+            .child(self.terminal.clone());
+        window_controls::over(content, window_controls::Buttons::All, &theme, window)
     }
 }
 

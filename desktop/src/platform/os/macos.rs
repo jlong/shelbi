@@ -31,6 +31,11 @@ pub const UPGRADE_COMMAND: &str = "brew upgrade shelbi";
 /// depends on).
 pub const APP_UPGRADE_COMMAND: &str = "brew upgrade --cask shelbi-desktop";
 
+/// The `curl` the update check runs: the system's, present on every Mac.
+pub fn curl() -> PathBuf {
+    PathBuf::from("/usr/bin/curl")
+}
+
 /// Where Settings' Browse… starts: the apps.
 pub const BROWSE_START: &str = "/Applications";
 
@@ -100,6 +105,14 @@ pub fn set_identity(_cx: &mut gpui::App) {}
 /// A Finder launch inherits launchd's environment, which names the login
 /// shell: nothing to fill in.
 pub fn adopt_login_shell() {}
+
+/// The log goes to stderr (Console, or the terminal): `false`.
+pub fn log_to_file() -> bool {
+    false
+}
+
+/// The terminal's streams are the process's own here: nothing to do.
+pub fn use_terminal() {}
 
 /// Wait for an opener that finishes at once (`open`) and turn
 /// its exit into a message the caller can show.

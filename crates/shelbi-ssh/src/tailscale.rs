@@ -13,7 +13,6 @@
 //! the usual `LogLevel`. A command that opened the connection itself would hang
 //! there for half an hour.
 
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::Duration;
 
@@ -95,6 +94,8 @@ pub fn open_shared(
     askpass: Option<&Askpass>,
     deadline: Duration,
 ) -> std::io::Result<Output> {
+    // Unsupported on a Windows hub.
+    crate::ssh_supported()?;
     if let Some(approval) = ssh::waiting_approval(host) {
         return Ok(needs_approval(&approval.link));
     }
@@ -105,7 +106,8 @@ pub fn open_shared(
         Some(watch)
     });
     // In its own group, so a Ctrl+C meant for this process leaves it waiting.
-    open.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).process_group(0);
+    open.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    shelbi_core::platform::new_process_group(&mut open);
     tracing::debug!(?open, host, "ssh::open_shared");
     let mut child = open.spawn()?;
     let said = StderrTail::follow(child.stderr.take().expect("stderr was piped"));
@@ -148,10 +150,23 @@ const SSH_FAILED: i32 = 255;
 /// `ssh`'s failures.
 fn needs_approval(link: &str) -> Output {
     Output {
-        status: ExitStatus::from_raw(SSH_FAILED << 8),
+        status: ssh_failed(),
         stdout: Vec::new(),
         stderr: format!("{}\n", ssh::approval_line(link)).into_bytes(),
     }
+}
+
+/// An exit status of [`SSH_FAILED`].
+#[cfg(unix)]
+fn ssh_failed() -> ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    ExitStatus::from_raw(SSH_FAILED << 8)
+}
+
+#[cfg(windows)]
+fn ssh_failed() -> ExitStatus {
+    use std::os::windows::process::ExitStatusExt;
+    ExitStatus::from_raw(SSH_FAILED as u32)
 }
 
 #[cfg(test)]

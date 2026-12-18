@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+#[cfg(unix)]
+use signal_hook::consts::SIGHUP;
+use signal_hook::consts::{SIGINT, SIGTERM};
 
 use shelbi_app::settings::tailscale::{Tailscale, NOT_FOUND, NOT_RUNNING};
 use shelbi_app::settings::tailscale_ssh::{
@@ -64,7 +66,11 @@ pub(super) fn run(what: &[String], yes: bool) -> Result<bool> {
 
     // Ctrl+C undoes it instead of leaving the machine to find out.
     let cancel = Arc::new(AtomicBool::new(false));
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
+    #[cfg(unix)]
+    let signals = [SIGINT, SIGTERM, SIGHUP];
+    #[cfg(windows)]
+    let signals = [SIGINT, SIGTERM];
+    for signal in signals {
         signal_hook::flag::register(signal, cancel.clone())?;
     }
     let asks = Asks { yes, can_prompt: can_prompt(), prompt: &prompt };

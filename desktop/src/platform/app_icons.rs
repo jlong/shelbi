@@ -67,7 +67,7 @@ pub fn image(app: &Path, px: u32) -> Option<(gpui::ImageFormat, Vec<u8>)> {
 
 /// `app`'s icon for a `px` × `px` slot (its desktop entry's, from the icon
 /// theme): its bytes and their format.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn image(app: &Path, px: u32) -> Option<(gpui::ImageFormat, Vec<u8>)> {
     let file = super::icon_theme::desktop_icon(app, px)?;
     let format = match file.extension()?.to_str()? {
@@ -76,6 +76,14 @@ pub fn image(app: &Path, px: u32) -> Option<(gpui::ImageFormat, Vec<u8>)> {
         _ => return None,
     };
     std::fs::read(&file).ok().map(|bytes| (format, bytes))
+}
+
+/// Windows: no picker icon yet (an executable's icon is a resource to
+/// extract and encode, which isn't wired up), so the pickers show the
+/// tool's name alone, as they do for a command.
+#[cfg(windows)]
+pub fn image(_app: &Path, _px: u32) -> Option<(gpui::ImageFormat, Vec<u8>)> {
+    None
 }
 
 #[cfg(all(test, target_os = "macos"))]

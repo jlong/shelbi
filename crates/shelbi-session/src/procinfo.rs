@@ -13,7 +13,8 @@
 const MAX_COMMAND_LEN: usize = 300;
 
 /// The command of process `pid`: its argv joined by spaces on Linux, its
-/// executable path on macOS. `None` when the process is gone or unreadable.
+/// executable path on macOS and Windows. `None` when the process is gone or
+/// unreadable.
 pub fn process_command(pid: i32) -> Option<String> {
     if pid <= 0 {
         return None;
@@ -50,7 +51,32 @@ fn lookup(pid: i32) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn lookup(pid: i32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess takes plain values and returns a handle or null.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 32 * 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: the handle is open with query rights; `buf` is ours and `len`
+    // holds its capacity in u16s, which the call overwrites with the length.
+    let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+    // SAFETY: the handle is ours and still open.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn lookup(_pid: i32) -> Option<String> {
     None
 }
@@ -58,7 +84,17 @@ fn lookup(_pid: i32) -> Option<String> {
 /// The foreground process group of the terminal behind `fd` (a PTY master):
 /// `tcgetpgrp`. `None` when the call fails (no controlling session yet, or the
 /// PTY closed).
-pub fn foreground_pgrp(fd: std::os::unix::io::RawFd) -> Option<i32> {
+/// Always `None` on Windows: a ConPTY has no foreground process group.
+#[cfg(windows)]
+pub fn foreground_pgrp(_fd: crate::cwd::MasterFd) -> Option<i32> {
+    None
+}
+
+/// The foreground process group of the terminal behind `fd` (a PTY master):
+/// `tcgetpgrp`. `None` when the call fails (no controlling session yet, or the
+/// PTY closed).
+#[cfg(unix)]
+pub fn foreground_pgrp(fd: crate::cwd::MasterFd) -> Option<i32> {
     if fd < 0 {
         return None;
     }
@@ -155,6 +191,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))] // the only platforms with a lookup
     fn resolves_our_own_cwd() {
         let ours = std::env::current_dir().unwrap();
         let found = process_cwd(std::process::id() as i32).expect("own cwd");
@@ -167,6 +204,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_descriptor_that_is_not_a_terminal_has_no_foreground_group() {
         let file = tempfile::tempfile().unwrap();
         use std::os::unix::io::AsRawFd;

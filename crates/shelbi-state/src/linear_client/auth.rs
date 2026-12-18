@@ -14,7 +14,7 @@
 //! The key is a [`SecretToken`]: `Debug` / `Display` are redacted.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use shelbi_core::{Error, Result};
 
@@ -130,7 +130,7 @@ fn keychain_read() -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let out = Command::new("security")
+    let out = shelbi_core::platform::command("security")
         .args([
             "find-generic-password",
             "-s",
@@ -177,7 +177,7 @@ fn keychain_label() -> String {
 /// `-U` updates an existing item instead of failing on a duplicate.
 fn keychain_write_with(security: impl AsRef<std::ffi::OsStr>, key: &str) -> Result<()> {
     use std::io::Write;
-    let mut child = Command::new(security)
+    let mut child = shelbi_core::platform::command(security)
         .arg("-i")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -217,10 +217,13 @@ mod tests {
     }
 
     fn private_file(name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("shelbi-linear-auth-{}-{name}", std::process::id()));
         std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         path
     }
 
@@ -271,6 +274,7 @@ mod tests {
         assert!(validate_key_shape("lin\"api").is_err());
     }
 
+    #[cfg(unix)] // spawns a `#!/bin/sh` stub for macOS `security`
     #[test]
     fn keychain_write_feeds_the_key_on_stdin_not_argv() {
         // A stand-in `security` that records its argv and stdin.

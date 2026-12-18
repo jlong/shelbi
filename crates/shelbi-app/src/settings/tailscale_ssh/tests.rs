@@ -225,7 +225,7 @@ fn ask(turn: Turn, fake: FakeSsh, installer: FakeInstaller) -> Dialog {
     let fake = Arc::new(fake);
     let machine = machine("ohmacky", if turn.is_on() { Offers::No } else { Offers::Yes });
     let dialog =
-        SshDialog::ask(&machine, turn, 1, fake.clone(), Arc::new(installer), spawn_thread(), Arc::new(|| {}));
+        SshDialog::ask_on(None, &machine, turn, 1, fake.clone(), Arc::new(installer), spawn_thread(), Arc::new(|| {}));
     Dialog { fake, dialog }
 }
 
@@ -422,4 +422,24 @@ fn the_keys_start_on_what_is_safe() {
     let copies = (0..4).map(Place::Copy);
     let rest = [Place::Policy, Place::Press(Press::Close), Place::Press(Press::CheckAgain)];
     assert_eq!(failed.places(), copies.chain(rest).collect::<Vec<_>>());
+}
+
+/// A Windows hub reaches no machine over SSH, so the dialog says that at once,
+/// with nothing to agree to; elsewhere it asks.
+#[test]
+fn a_hub_without_ssh_says_so_instead_of_asking() {
+    let refused = unsupported_here();
+    assert_eq!(refused.is_some(), cfg!(windows));
+    let machine = machine("ohmacky", Offers::No);
+    let fake = Arc::new(FakeSsh::default());
+    let dialog = SshDialog::ask(&machine, Turn::On, 0, fake.clone(), Arc::new(FakeInstaller::default()), spawn_thread(), Arc::new(|| {}));
+    let view = dialog.view();
+    if cfg!(windows) {
+        let message = view.message().unwrap_or_default();
+        assert!(message.contains("not yet supported when the Shelbi hub runs on Windows"), "{message}");
+        let presses: Vec<Press> = view.buttons().iter().map(|b| b.press).collect();
+        assert_eq!(presses, [Press::Close]);
+    } else {
+        assert_eq!(view.phase, Phase::Ask);
+    }
 }

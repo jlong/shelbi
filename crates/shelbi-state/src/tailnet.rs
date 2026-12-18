@@ -37,8 +37,12 @@ pub mod policy;
 pub mod ssh;
 mod state;
 mod status;
-#[cfg(test)]
+// Every one runs a `#!/bin/sh` stub as `tailscale`, which Windows can't
+// start; its own pieces are tested in `windows_tests`.
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -704,8 +708,20 @@ struct Watched<T> {
 type Stamp = (u64, u64, Option<SystemTime>);
 
 fn stamp(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|m| (identity(&m), m.len(), m.modified().ok()))
+}
+
+#[cfg(unix)]
+fn identity(m: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), m.modified().ok()))
+    m.ino()
+}
+
+/// Stable std has no file index on Windows; a replaced file shows in its
+/// time (NTFS keeps it to 100ns) or its size.
+#[cfg(windows)]
+fn identity(_: &std::fs::Metadata) -> u64 {
+    0
 }
 
 impl<T> Watched<T> {

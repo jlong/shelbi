@@ -7,8 +7,6 @@
 //! a real `shelbi daemon` against it, and drives the `shelbi docs` binary.
 //! The daemon's git runs under the test's own git config.
 
-#![cfg(unix)]
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -27,7 +25,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let base = PathBuf::from(format!("/tmp/shb-docs-{tag}-{}", std::process::id()));
+        let base = tmp_dir().join(format!("shb-docs-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let home = base.join("h");
         let root = base.join("r");
@@ -41,8 +39,8 @@ impl Fixture {
         )
         .unwrap();
         let fx = Self {
-            hub_sock: PathBuf::from(format!("/tmp/shb-docs-{tag}-{}-h.sock", std::process::id())),
-            control_sock: PathBuf::from(format!("/tmp/shb-docs-{tag}-{}-c.sock", std::process::id())),
+            hub_sock: tmp_dir().join(format!("shb-docs-{tag}-{}-h.sock", std::process::id())),
+            control_sock: tmp_dir().join(format!("shb-docs-{tag}-{}-c.sock", std::process::id())),
             home,
             root,
             gitconfig,
@@ -117,7 +115,7 @@ impl Fixture {
             .expect("spawn shelbi daemon");
         self.daemon = Some(child);
         let start = Instant::now();
-        while !(self.control_sock.exists() && std::os::unix::net::UnixStream::connect(&self.control_sock).is_ok()) {
+        while !(self.control_sock.exists() && shelbi_core::platform::ipc::UnixStream::connect(&self.control_sock).is_ok()) {
             assert!(start.elapsed() < Duration::from_secs(15), "control socket never came up");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -309,7 +307,16 @@ fn every_docs_command_works_through_the_hub() {
     // edit, through an "editor" that rewrites the file.
     let editor = fx.root.join("editor.sh");
     std::fs::write(&editor, "#!/bin/sh\nprintf '# Edited\\n\\nBy the editor.\\n' > \"$1\"\n").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Windows runs no `#!` script by path: a batch file hands it to Git's `sh`.
+    #[cfg(not(unix))]
+    let editor = {
+        let wrapper = fx.root.join("editor.cmd");
+        let sh = shelbi_core::platform::posix_shell();
+        std::fs::write(&wrapper, format!("@\"{}\" \"{}\" %*\r\n", sh.display(), editor.display())).unwrap();
+        wrapper
+    };
     let out = fx.docs_env(&["edit", "Research/r.md"], None, &[("EDITOR", editor.to_str().unwrap())]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(fx.docs_file("Research/r.md"), "# Edited\n\nBy the editor.\n");
@@ -408,3 +415,6 @@ fn init_writes_the_block_and_the_hub_sets_the_docs_up() {
     let out = fx.ok(&["init"]);
     assert!(out.starts_with("The docs were already set up on the orphan branch team-docs."), "{out}");
 }
+
+mod common;
+use common::tmp_dir;

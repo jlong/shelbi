@@ -5,8 +5,11 @@
 //!
 //! Each test runs the real binary under its own `SHELBI_ROOT`, with no
 //! daemon, so the sessions it starts live in that root's `sessions/`.
-
-#![cfg(unix)]
+//!
+//! The `SHELL=/bin/sh` the tests set is harmless on Windows: the runner runs
+//! the job line with Git for Windows' `sh.exe` there regardless of `$SHELL`,
+//! and the variable only reaches the job's environment, where that `sh` reads
+//! `/bin/sh` as its own path.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -22,7 +25,7 @@ struct Root {
 
 impl Root {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from("/tmp").join(format!("sj-{tag}-{}", std::process::id()));
+        let path = tmp_dir().join(format!("sj-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         let projects = shelbi_state::projects_dir_in(&path);
         std::fs::create_dir_all(projects.join("demo/jobs")).unwrap();
@@ -76,9 +79,7 @@ impl Drop for Root {
         // session records), then remove the root.
         for s in self.sessions() {
             if s.alive && s.meta.pid > 1 {
-                unsafe {
-                    libc::kill(s.meta.pid as libc::pid_t, libc::SIGTERM);
-                }
+                let _ = shelbi_core::platform::send_signal(s.meta.pid, shelbi_core::platform::signal::SIGTERM);
             }
         }
         let _ = std::fs::remove_dir_all(&self.path);
@@ -150,7 +151,9 @@ fn a_job_runs_in_its_own_session_with_a_terminal_and_keeps_its_log() {
 #[test]
 fn cancel_stops_a_running_job_through_its_session() {
     let root = Root::new("cancel");
-    ok(&root.run_job(&["sh", "-c", "echo started; sleep 60; echo never"]));
+    // A sleep this run alone starts, so a leftover can be found by its line.
+    let sleep = format!("sleep 60.{:05}", std::process::id() % 100_000);
+    ok(&root.run_job(&["sh", "-c", &format!("echo started; {sleep}; echo never")]));
     let dir = root.job_dir("j1");
     wait_for("the job to start", Duration::from_secs(30), || {
         std::fs::read_to_string(dir.join("output.log"))
@@ -166,6 +169,33 @@ fn cancel_stops_a_running_job_through_its_session() {
     assert!(!log.contains("never"), "the command was stopped: {log}");
     let listed = ok(&root.command(&["job", "list", "--all", "--json"]).output().unwrap());
     assert!(listed.contains("\"canceled\""), "{listed}");
+    // The whole tree went with the session, not just the runner: on Windows
+    // a group kill that followed parent pids left this sleep running.
+    #[cfg(windows)]
+    wait_for("the job's sleep to be gone", Duration::from_secs(10), || {
+        let left = running_sleeps(sleep.trim_start_matches("sleep "));
+        left.is_empty().then_some(())
+    });
+}
+
+/// The command lines of running `sleep.exe` processes whose arguments are
+/// `args`.
+#[cfg(windows)]
+fn running_sleeps(args: &str) -> Vec<String> {
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | ForEach-Object { $_.CommandLine }",
+        ])
+        .output()
+        .expect("powershell lists processes");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.trim_end().ends_with(args))
+        .map(str::to_string)
+        .collect()
 }
 
 impl Root {
@@ -175,3 +205,6 @@ impl Root {
         self.command(&args).output().unwrap()
     }
 }
+
+mod common;
+use common::tmp_dir;

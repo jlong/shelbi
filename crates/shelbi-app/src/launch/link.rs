@@ -65,6 +65,9 @@ impl RemoteLink {
     /// as the reason.
     pub fn open(host: &str) -> Result<RemoteLink, RemoteError> {
         let host = validate_host(host)?;
+        // A Windows hub has no ssh support yet: a plain failure, not an
+        // unreachable host a link would keep retrying.
+        shelbi_ssh::ssh_supported().map_err(|e| RemoteError::Failed(e.to_string()))?;
         let auth = SshAuth::detect().for_host(&host);
         let unreachable = |e: std::io::Error| RemoteError::Unreachable { host: host.clone(), reason: e.to_string() };
         if let Some(refused) = not_ready(&host, &auth, STEP_DEADLINE).map_err(unreachable)? {
@@ -72,7 +75,7 @@ impl RemoteLink {
             return Err(classify_relay_failure(&host, &refused).unwrap_or_else(failed));
         }
         let argv = relay_command(&host, &auth, remote_control_path().as_deref());
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = shelbi_core::platform::command(&argv[0]);
         cmd.args(&argv[1..]);
         RemoteLink::spawn_asking(&host, cmd, auth.askpass())
     }
@@ -569,6 +572,7 @@ mod tests {
     }
 
     /// `sh -c script`, standing in for `ssh`.
+    #[cfg(unix)]
     fn stand_in(script: &str) -> Command {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
@@ -576,6 +580,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Windows' RemoteLink can't wait on ssh yet (shelbi_ssh::askpass::wait_for_output)
     fn a_refused_relay_sign_in_is_a_sign_in_failure_not_unreachable() {
         const DENIED: &str = "echo 'alex@studio: Permission denied (publickey,password,keyboard-interactive).' >&2; exit 255";
         let askpass = Askpass::new("/bin/false");
@@ -594,6 +599,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Windows' RemoteLink can't wait on ssh yet (shelbi_ssh::askpass::wait_for_output)
     fn a_relay_that_asks_runs_with_the_askpass_environment() {
         // The stand-in says what it was given, as ssh's stderr would, and exits.
         let script = "echo \"Permission denied $SSH_ASKPASS $SSH_ASKPASS_REQUIRE $SHELBI_ASKPASS_HOST\" >&2; exit 255";
@@ -606,6 +612,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Windows' RemoteLink can't wait on ssh yet (shelbi_ssh::askpass::wait_for_output)
     fn a_relay_that_says_nothing_is_unreachable() {
         let err = RemoteLink::spawn("devbox", stand_in("exit 3")).err().unwrap();
         assert_eq!(
@@ -618,6 +625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // stand_in is Unix-only, as above
     fn a_relay_on_a_host_without_shelbi_is_no_shelbi() {
         // What `relay_command`'s script does on a host with no `shelbi`:
         // before, this surfaced as Unreachable (catalog row 5).
@@ -643,6 +651,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Windows' RemoteLink can't wait on ssh yet (shelbi_ssh::askpass::wait_for_output)
     fn a_far_side_that_never_says_hello_fails_with_its_last_line() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo 'ssh: connect to host devbox port 22: Connection refused' >&2; exit 255"]);

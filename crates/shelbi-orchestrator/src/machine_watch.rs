@@ -76,7 +76,7 @@ mod tests {
     use super::*;
     use crate::remote_session::{set_test_seam, RelayHandle, RemoteSsh};
     use shelbi_ssh::failure::ConnectionFailure;
-    use std::os::unix::net::UnixStream;
+    use shelbi_core::platform::ipc::UnixStream;
     use std::sync::Arc;
 
     /// A machine whose relays stay open and never say a word, as one does whose

@@ -141,6 +141,7 @@ use shelbi_app::launch::{HostLink, RemoteListing};
 use shelbi_app::session::remote::RemoteSessionConnector;
 use shelbi_app::source::{ProjectHandle, ProjectKey, ProjectSource};
 use crate::elements::terminal::{ResizeHold, TerminalSettings};
+use crate::elements::window_controls;
 use crate::keys::{
     chord_from_keystroke, font_zoom, is_new_tab, is_new_window, nav_chord, overlay_chord, paste_chords, NavChord,
 };
@@ -7412,13 +7413,14 @@ impl ShelbiWindow {
             .child("Add Project…")
             .on_click(cx.listener(|this, _, window, cx| this.run(CommandKind::AddProject, window, cx)));
         // No titlebar row here: the window's top strip, beside the traffic
-        // lights and across, moves the window (it owns its titlebar drag).
+        // lights and across to Windows' own buttons, moves the window (it
+        // owns its titlebar drag).
         let drag = crate::elements::window_drag::region("chooser-drag")
             .debug_selector(|| "chooser-drag".into())
             .absolute()
             .top_0()
             .left_0()
-            .right_0()
+            .right(px(sidebar::WINDOW_CONTROLS_W))
             .h(px(sidebar::TITLEBAR_H));
         div()
             .id("chooser")
@@ -9733,7 +9735,7 @@ impl Render for ShelbiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let weak = cx.entity().downgrade();
-        match &self.boot {
+        let content = match &self.boot {
             Boot::Ready(_) => self.render_shell(&theme, window, cx),
             Boot::InFlight(state) => boot_view::render_progress(state, &theme),
             Boot::Failed(failure) => boot_view::render_failure(
@@ -9743,7 +9745,8 @@ impl Render for ShelbiWindow {
                     let _ = weak.update(cx, |this, cx| this.screen_action(action, cx));
                 },
             ),
-        }
+        };
+        window_controls::over(content, window_controls::Buttons::All, &theme, window)
     }
 }
 

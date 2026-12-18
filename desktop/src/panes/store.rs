@@ -26,6 +26,9 @@ use super::set::{Ended, PaneSet};
 
 /// What a look under a pane's name found.
 #[derive(Debug, Clone)]
+// A one-off answer, never stored in bulk. `Gone` sits just past the lint's
+// 200-byte line on Windows only, where paths and times are larger.
+#[allow(clippy::large_enum_variant)]
 pub enum Found {
     /// A live session.
     Live,

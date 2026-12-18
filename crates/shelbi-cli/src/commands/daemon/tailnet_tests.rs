@@ -1,15 +1,10 @@
-use std::path::PathBuf;
-use std::sync::MutexGuard;
 use std::time::SystemTime;
 
 use serde_json::json;
 use shelbi_app::launch::machines::ManualClock;
-use shelbi_core::{Column, Issue};
 use shelbi_state::tailnet::{FailedPart, Failure};
-use shelbi_state::test_support::CountingTailscale;
 
 use super::*;
-use crate::commands::test_support::ENV_LOCK;
 
 /// One clock for the poll, its fake Tailscale and the test.
 #[derive(Clone)]
@@ -365,129 +360,143 @@ fn one_reading_counts_once() {
 
 // --- With the real files ----------------------------------------------------
 
-/// A Shelbi home of its own, with a `tailscale` that counts its runs.
-struct Home {
-    dir: PathBuf,
-    tailscale: CountingTailscale,
-    _tmp: tempfile::TempDir,
-    _lock: MutexGuard<'static, ()>,
-}
+// They run `CountingTailscale`, a `#!/bin/sh` stub, which Windows can't start.
+#[cfg(unix)]
+mod real_files {
+    use std::path::PathBuf;
+    use std::sync::MutexGuard;
 
-impl Home {
-    fn new() -> Home {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().to_path_buf();
-        std::env::remove_var("SHELBI_ROOT");
-        std::env::set_var("SHELBI_HOME", &dir);
-        std::fs::create_dir_all(shelbi_state::projects_dir().unwrap()).unwrap();
-        Home { tailscale: CountingTailscale::install(&dir, true), dir, _tmp: tmp, _lock: lock }
+    use shelbi_core::{Column, Issue};
+    use shelbi_state::test_support::CountingTailscale;
+
+    use super::*;
+    use crate::commands::test_support::ENV_LOCK;
+
+
+    /// A Shelbi home of its own, with a `tailscale` that counts its runs.
+    struct Home {
+        dir: PathBuf,
+        tailscale: CountingTailscale,
+        _tmp: tempfile::TempDir,
+        _lock: MutexGuard<'static, ()>,
     }
 
-    /// `id` reaches 100.64.0.3, the fixture's devbox, as `machine`.
-    fn project(&self, id: &str, machine: &str) {
-        let yaml = format!(
-            "name: {id}\nrepo: /tmp/{id}\ndefault_branch: main\norchestrator:\n  runner: claude\n\
-             agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
-             machines:\n  - {{ name: local, kind: local, work_dir: /tmp/{id} }}\n  \
-             - {{ name: {machine}, kind: ssh, host: 100.64.0.3, work_dir: /tmp/{id} }}\n\
-             workspaces:\n  - {{ name: here, machine: local, runner: claude }}\n  \
-             - {{ name: one, machine: {machine}, runner: claude }}\n  \
-             - {{ name: two, machine: {machine}, runner: claude }}\n"
-        );
-        std::fs::write(shelbi_state::projects_dir().unwrap().join(format!("{id}.yaml")), yaml).unwrap();
-    }
-
-    fn runs(&self) -> usize {
-        self.tailscale.runs().len()
-    }
-
-    fn has_file(&self) -> bool {
-        self.dir.join("tailnet.json").exists()
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        std::env::remove_var("SHELBI_HOME");
-    }
-}
-
-#[test]
-fn turning_it_off_deletes_the_file() {
-    let home = Home::new();
-    let clock = ByHand(Arc::new(ManualClock::new()));
-    let mut poll = Poll::new(clock.clone(), Live::default());
-    let mut pass = |secs: u64| {
-        for _ in 0..secs {
-            poll.tick();
-            clock.0.advance(TICK);
+    impl Home {
+        fn new() -> Home {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().to_path_buf();
+            std::env::remove_var("SHELBI_ROOT");
+            std::env::set_var("SHELBI_HOME", &dir);
+            std::fs::create_dir_all(shelbi_state::projects_dir().unwrap()).unwrap();
+            Home { tailscale: CountingTailscale::install(&dir, true), dir, _tmp: tmp, _lock: lock }
         }
-    };
-    pass(60);
-    assert!(home.runs() == 0 && !home.has_file(), "no remotes, so nothing runs");
 
-    home.project("demo", "devbox");
-    pass(21);
-    assert!(home.runs() == 1 && home.has_file());
+        /// `id` reaches 100.64.0.3, the fixture's devbox, as `machine`.
+        fn project(&self, id: &str, machine: &str) {
+            let yaml = format!(
+                "name: {id}\nrepo: /tmp/{id}\ndefault_branch: main\norchestrator:\n  runner: claude\n\
+                 agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+                 machines:\n  - {{ name: local, kind: local, work_dir: /tmp/{id} }}\n  \
+                 - {{ name: {machine}, kind: ssh, host: 100.64.0.3, work_dir: /tmp/{id} }}\n\
+                 workspaces:\n  - {{ name: here, machine: local, runner: claude }}\n  \
+                 - {{ name: one, machine: {machine}, runner: claude }}\n  \
+                 - {{ name: two, machine: {machine}, runner: claude }}\n"
+            );
+            std::fs::write(shelbi_state::projects_dir().unwrap().join(format!("{id}.yaml")), yaml).unwrap();
+        }
 
-    home.tailscale.set(false);
-    pass(1);
-    assert!(!home.has_file(), "within a tick, not when the next poll is due");
-    pass(600);
-    assert_eq!(home.runs(), 1, "off is off");
+        fn runs(&self) -> usize {
+            self.tailscale.runs().len()
+        }
 
-    home.tailscale.set(true);
-    pass(1);
-    assert!(home.runs() == 2 && home.has_file(), "and on again at once");
-}
+        fn has_file(&self) -> bool {
+            self.dir.join("tailnet.json").exists()
+        }
+    }
 
-#[test]
-fn each_project_is_told_under_its_own_name() {
-    let home = Home::new();
-    home.project("busy", "devbox");
-    home.project("quiet", "big-box");
-    home.project("elsewhere", "other");
-    let path = shelbi_state::projects_dir().unwrap().join("elsewhere.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap().replace("100.64.0.3", "100.64.0.9");
-    std::fs::write(path, yaml).unwrap();
-    let issue = |id: &str, column: Column, workspace: &str| {
-        let issue = Issue {
-            id: id.into(),
-            title: id.into(),
-            column,
-            priority: 0,
-            assigned_to: Some(workspace.into()),
-            workflow: None,
-            branch: None,
-            pr: None,
-            depends_on: Vec::new(),
-            prefers_machine: None,
-            zen: None,
-            launch: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            params: BTreeMap::new(),
+    impl Drop for Home {
+        fn drop(&mut self) {
+            std::env::remove_var("SHELBI_HOME");
+        }
+    }
+
+    #[test]
+    fn turning_it_off_deletes_the_file() {
+        let home = Home::new();
+        let clock = ByHand(Arc::new(ManualClock::new()));
+        let mut poll = Poll::new(clock.clone(), Live::default());
+        let mut pass = |secs: u64| {
+            for _ in 0..secs {
+                poll.tick();
+                clock.0.advance(TICK);
+            }
         };
-        shelbi_state::save_task("busy", &issue, "").unwrap();
-    };
-    issue("a", Column::in_progress(), "one");
-    issue("b", Column::review(), "two");
-    issue("c", Column::in_progress(), "here");
+        pass(60);
+        assert!(home.runs() == 0 && !home.has_file(), "no remotes, so nothing runs");
 
-    let last_seen = Some("2026-12-15T14:50:00Z".parse().unwrap());
-    record(&Change { host: "100.64.0.3".into(), side: Side::Offline, last_seen });
-    record(&Change { host: "100.64.0.3".into(), side: Side::Online, last_seen: None });
-    let log = std::fs::read_to_string(home.dir.join("events.log")).unwrap();
-    let lines: Vec<_> = log.lines().filter_map(|l| Some(l.split_once(' ')?.1)).filter(|l| l.contains("machine=")).collect();
-    let seen = "state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=2";
-    assert_eq!(
-        lines,
-        [
-            format!("project=busy machine=devbox {seen} active=1"),
-            format!("project=quiet machine=big-box {seen} active=0"),
-            "project=busy machine=devbox state=online source=tailscale".into(),
-            "project=quiet machine=big-box state=online source=tailscale".into(),
-        ]
-    );
+        home.project("demo", "devbox");
+        pass(21);
+        assert!(home.runs() == 1 && home.has_file());
+
+        home.tailscale.set(false);
+        pass(1);
+        assert!(!home.has_file(), "within a tick, not when the next poll is due");
+        pass(600);
+        assert_eq!(home.runs(), 1, "off is off");
+
+        home.tailscale.set(true);
+        pass(1);
+        assert!(home.runs() == 2 && home.has_file(), "and on again at once");
+    }
+
+    #[test]
+    fn each_project_is_told_under_its_own_name() {
+        let home = Home::new();
+        home.project("busy", "devbox");
+        home.project("quiet", "big-box");
+        home.project("elsewhere", "other");
+        let path = shelbi_state::projects_dir().unwrap().join("elsewhere.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap().replace("100.64.0.3", "100.64.0.9");
+        std::fs::write(path, yaml).unwrap();
+        let issue = |id: &str, column: Column, workspace: &str| {
+            let issue = Issue {
+                id: id.into(),
+                title: id.into(),
+                column,
+                priority: 0,
+                assigned_to: Some(workspace.into()),
+                workflow: None,
+                branch: None,
+                pr: None,
+                depends_on: Vec::new(),
+                prefers_machine: None,
+                zen: None,
+                launch: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                params: BTreeMap::new(),
+            };
+            shelbi_state::save_task("busy", &issue, "").unwrap();
+        };
+        issue("a", Column::in_progress(), "one");
+        issue("b", Column::review(), "two");
+        issue("c", Column::in_progress(), "here");
+
+        let last_seen = Some("2026-12-15T14:50:00Z".parse().unwrap());
+        record(&Change { host: "100.64.0.3".into(), side: Side::Offline, last_seen });
+        record(&Change { host: "100.64.0.3".into(), side: Side::Online, last_seen: None });
+        let log = std::fs::read_to_string(home.dir.join("events.log")).unwrap();
+        let lines: Vec<_> = log.lines().filter_map(|l| Some(l.split_once(' ')?.1)).filter(|l| l.contains("machine=")).collect();
+        let seen = "state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=2";
+        assert_eq!(
+            lines,
+            [
+                format!("project=busy machine=devbox {seen} active=1"),
+                format!("project=quiet machine=big-box {seen} active=0"),
+                "project=busy machine=devbox state=online source=tailscale".into(),
+                "project=quiet machine=big-box state=online source=tailscale".into(),
+            ]
+        );
+    }
 }

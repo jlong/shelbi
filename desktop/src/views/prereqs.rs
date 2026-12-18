@@ -44,6 +44,7 @@ use crate::app::CloseWindow;
 use crate::assets::{heroicon, icons};
 use crate::elements::controls;
 use crate::elements::spinner::spinner_sized;
+use crate::elements::window_controls;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY as MONO_FAMILY;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::{self, Theme};
@@ -898,7 +899,7 @@ impl Render for PrereqsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let dialog = self.skip_dialog.then(|| self.skip_dialog(&theme, cx));
-        div()
+        let content = div()
             .id("prereqs")
             .debug_selector(|| "prereqs".into())
             .track_focus(&self.focus)
@@ -944,7 +945,8 @@ impl Render for PrereqsView {
                     .child(self.details(&theme, window, cx))
                     .child(self.actions(&theme, cx)),
             )
-            .children(dialog)
+            .children(dialog);
+        window_controls::over(content, window_controls::Buttons::Close, &theme, window)
     }
 }
 

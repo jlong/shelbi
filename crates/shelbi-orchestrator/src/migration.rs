@@ -82,7 +82,7 @@ impl RealMigrationProbe {
 
 impl MigrationProbe for RealMigrationProbe {
     fn local_tmux_available(&self) -> bool {
-        std::process::Command::new("tmux")
+        shelbi_core::platform::command("tmux")
             .arg("-V")
             .output()
             .map(|o| o.status.success())

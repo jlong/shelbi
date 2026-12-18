@@ -348,7 +348,7 @@ pub fn ensure_content_session_with(
         rows,
         task: Some(task_id.to_string()),
         raw_output_log: false,
-        child_argv: vec!["sh".into(), "-c".into(), command],
+        child_argv: vec![crate::local_posix_sh().into(), "-c".into(), command],
     };
     spawn(spec)
 }
@@ -361,7 +361,7 @@ const SESSION_EXIT_WAIT: Duration = Duration::from_secs(2);
 /// both only warrants a warning: the replacement is newer, so it's the one
 /// clients and later lookups find under the name.
 fn end_session(backend: &SessionProcessBackend, name: &str) {
-    for signal in [None, Some(libc::SIGKILL)] {
+    for signal in [None, Some(shelbi_core::platform::signal::SIGKILL)] {
         if let Err(e) = backend.signal_by_name(&Host::Local, name, signal) {
             tracing::warn!(session = %name, error = %e, "couldn't signal a review content session");
         }
@@ -460,7 +460,7 @@ pub fn diff_ready(project_name: &str, task_id: &str) -> Result<()> {
 
 /// The commit `rev` names in `worktree`, if it names one.
 fn rev_parse(worktree: &Path, rev: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = shelbi_core::platform::command("git")
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])

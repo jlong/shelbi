@@ -112,3 +112,13 @@ was driven with posted CGEvents, and the window frame was read from
   and the tab bar's toggle brought it back.
 
 The editors' and the chooser's regions are covered by the tests only.
+
+## On Windows (added with `windows-support`)
+
+gpui's Windows backend implements neither `start_window_move` nor
+`titlebar_double_click`; it answers the system's hit test from
+`WindowControlArea` marks instead. So on Windows a region is also marked
+`Drag`, and the system moves, snaps and maximizes the window from it. The
+windows AppKit moves by their titlebar strip (About, Acknowledgements, the
+launch window, the wizards, the far editor, a remote session) have regions on
+Windows alone (`window_drag::windows_region`, `window_controls::over`).

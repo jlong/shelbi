@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -168,7 +168,7 @@ fn repo_tags(repo: &Path) -> Result<Vec<Tag>, String> {
 
 /// `git for-each-ref refs/tags`: each tag's short name and creation date.
 fn list_tags(repo: &Path) -> Result<Vec<Tag>, String> {
-    let out = Command::new(git_binary())
+    let out = shelbi_core::platform::command(git_binary())
         .arg("-C")
         .arg(repo)
         .args([
@@ -272,7 +272,7 @@ mod tests {
     use super::*;
 
     fn git(repo: &Path, args: &[&str], date: &str) {
-        let out = Command::new("git")
+        let out = std::process::Command::new("git")
             .arg("-C")
             .arg(repo)
             .args(args)

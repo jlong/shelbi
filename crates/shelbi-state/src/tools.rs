@@ -561,17 +561,55 @@ pub struct DetectedTools {
 }
 
 /// `program` on `path_dirs`: the first executable file of that name.
+/// On Windows `program` may also carry any `PATHEXT` extension (`code` finds
+/// `code.cmd`), as `cmd.exe`'s own lookup does.
 pub fn find_on_path(program: &str, path_dirs: &[PathBuf]) -> Option<PathBuf> {
-    path_dirs
-        .iter()
-        .map(|dir| dir.join(program))
-        .find(|p| is_executable_file(p))
+    path_dirs.iter().find_map(|dir| {
+        let exact = dir.join(program);
+        if is_executable_file(&exact) {
+            return Some(exact);
+        }
+        #[cfg(windows)]
+        for ext in windows_exec_exts() {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    })
 }
 
 /// A regular file with an execute bit.
+#[cfg(unix)]
 pub fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// A regular file whose extension is one of `PATHEXT`'s (Windows has no
+/// execute bit; the extension is what makes a file runnable by name).
+#[cfg(windows)]
+pub fn is_executable_file(path: &Path) -> bool {
+    let runnable = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        windows_exec_exts()
+            .iter()
+            .any(|known| known.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    });
+    runnable && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// `PATHEXT`'s extensions (`.COM;.EXE;.BAT;.CMD` when unset), dot included.
+#[cfg(windows)]
+fn windows_exec_exts() -> Vec<String> {
+    std::env::var("PATHEXT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// A directory that is an app bundle: a `.app` with a `Contents/Info.plist`.
@@ -813,7 +851,7 @@ fn xdg_app_dirs(home: Option<&Path>, data_home: Option<String>, data_dirs: Optio
 fn git_global_difftool(path_dirs: &[PathBuf]) -> Option<String> {
     let git = find_on_path("git", path_dirs).unwrap_or_else(|| PathBuf::from("git"));
     ["diff.guitool", "diff.tool", "merge.guitool", "merge.tool"].iter().find_map(|key| {
-        let out = std::process::Command::new(&git)
+        let out = shelbi_core::platform::command(&git)
             .args(["config", "--global", "--get", key])
             .stdin(std::process::Stdio::null())
             .output()
@@ -1070,9 +1108,14 @@ mod tests {
         dir
     }
 
-    fn executable(path: &Path) {
+    /// An executable stub at `path` (`path.exe` on Windows, where the
+    /// extension is what makes it one). Returns the file written.
+    fn executable(path: &Path) -> PathBuf {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        let path = &path.with_extension("exe");
         crate::test_support::write_executable(path, "#!/bin/sh\n");
+        path.to_path_buf()
     }
 
     fn bundle(path: &Path) {
@@ -1247,6 +1290,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)] // XDG paths, `/`-joined
     #[test]
     fn xdg_app_dirs_put_the_users_first() {
         let home = Path::new("/home/me");
@@ -1274,8 +1318,7 @@ mod tests {
         assert_eq!(choice_from_path(&app), Ok(ToolChoice::app(&app)));
         assert_eq!(ToolChoice::app(&app).display_name(), "My Editor");
 
-        let exe = root.join("my tools/ed");
-        executable(&exe);
+        let exe = executable(&root.join("my tools/ed"));
         let choice = choice_from_path(&exe).unwrap();
         assert_eq!(choice, ToolChoice::Command(shelbi_core::shell_escape(&exe.to_string_lossy())));
         assert!(choice.command().unwrap().starts_with('\''), "a path with a space is quoted");
@@ -1328,6 +1371,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // helpers inside macOS app bundles have no extension
     #[test]
     fn a_diff_app_finds_its_helper_on_the_path_then_in_the_bundle() {
         let root = scratch("helper");

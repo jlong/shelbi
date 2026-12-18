@@ -39,7 +39,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
@@ -337,7 +337,7 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 /// without `-P`).
 fn unpack(archive: &Path, dest: &Path) -> Result<(), InstallError> {
     create_dir(dest)?;
-    let out = Command::new("/usr/bin/tar")
+    let out = shelbi_core::platform::command("/usr/bin/tar")
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
@@ -543,9 +543,16 @@ fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
+#[cfg(unix)]
 fn set_executable(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+/// Windows has no execute bit: `shelbi.exe`'s extension makes it runnable.
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn create_dir(dir: &Path) -> Result<(), InstallError> {
@@ -578,7 +585,7 @@ pub struct SystemIo {
 
 impl Io for SystemIo {
     fn fetch(&self, url: &str, dest: &Path) -> Result<(), FetchError> {
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = shelbi_core::platform::command("/usr/bin/curl");
         cmd.args(["--fail", "--silent", "--show-error", "--location"])
             .args(["--connect-timeout", "20", "--max-time", "600", "--retry", "2"])
             .args(["--write-out", "%{http_code}"]);
@@ -614,7 +621,10 @@ impl Io for SystemIo {
     }
 }
 
-#[cfg(test)]
+// The installer runs only where `os::INSTALLS_CLI` (macOS): its tests stage the
+// Darwin release archive with shell-script stand-ins and exec bits, which
+// are Unix.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
@@ -684,7 +694,7 @@ mod tests {
         let out = home.join("release");
         fs::create_dir_all(&out).unwrap();
         let archive = out.join("shelbi_Darwin_arm64.tar.gz");
-        let status = Command::new("/usr/bin/tar")
+        let status = std::process::Command::new("/usr/bin/tar")
             .arg("-czf")
             .arg(&archive)
             .arg("-C")

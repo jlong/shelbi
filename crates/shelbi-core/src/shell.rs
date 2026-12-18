@@ -109,7 +109,7 @@ mod tests {
             "",
         ] {
             let line = format!("printf %s {}", shell_escape(raw));
-            let out = Command::new("sh")
+            let out = Command::new(crate::platform::posix_shell())
                 .arg("-c")
                 .arg(&line)
                 .output()

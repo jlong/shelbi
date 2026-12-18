@@ -40,6 +40,12 @@ tungstenite = { workspace = true }
 portable-pty = { workspace = true }
 libc = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# `job_exec` reads the runner's console size (no TIOCGWINSZ on Windows).
+crossterm = { workspace = true }
+# `job_exec` puts the runner's console in raw VT mode while it forwards input.
+windows-sys = { workspace = true }
+
 [features]
 # Scripted remotes and hub fetches (`machine_readiness::fake`) other crates'
 # tests drive the readiness service with.

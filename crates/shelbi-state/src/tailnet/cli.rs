@@ -26,7 +26,20 @@ pub const OUTPUT_CAP: usize = 16 * 1024 * 1024;
 
 /// Where the CLI is looked for after the login shell's `PATH`, which a
 /// process started by the system may not have been able to read.
-const USUAL_DIRS: [&str; 4] = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/run/current-system/sw/bin"];
+#[cfg(unix)]
+fn usual_dirs() -> Vec<PathBuf> {
+    ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/run/current-system/sw/bin"].map(PathBuf::from).to_vec()
+}
+
+/// Where Tailscale's Windows installer puts `tailscale.exe`.
+#[cfg(windows)]
+fn usual_dirs() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|base| PathBuf::from(base).join("Tailscale"))
+        .collect()
+}
 /// The macOS app's binary, which is both the app and the CLI.
 const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
@@ -38,7 +51,7 @@ pub fn find() -> Option<PathBuf> {
         return set.filter(|p| is_executable_file(p) && is_inside(p, &home));
     }
     let mac_app = cfg!(target_os = "macos").then(|| Path::new(MAC_APP));
-    find_in(set.as_deref(), login_path_dirs, &USUAL_DIRS.map(PathBuf::from), mac_app)
+    find_in(set.as_deref(), login_path_dirs, &usual_dirs(), mac_app)
 }
 
 /// [`find`] over given places. The login `PATH` is asked for only when
@@ -239,7 +252,7 @@ fn command(cli: &Path, args: &[&str]) -> Result<Command, RunError> {
     if confined_to().is_some_and(|home| !is_inside(cli, &home)) {
         return Err(RunError::NotInATest(cli.to_path_buf()));
     }
-    let mut command = Command::new(cli);
+    let mut command = shelbi_core::platform::command(cli);
     // The macOS app's binary is the CLI only when told so. `cli` may be a link
     // to it, and every other build ignores this, so always say it.
     command.args(args).env("TAILSCALE_BE_CLI", "1");
@@ -273,18 +286,14 @@ struct Ran {
 const LAST_WORDS_WAIT: Duration = Duration::from_millis(200);
 
 fn finish(mut command: Command, deadline: Duration, cap: usize) -> Result<Ran, RunError> {
-    use std::os::unix::process::CommandExt;
-
     let until = Instant::now() + deadline;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its own group, so a kill reaches what it started too.
+    shelbi_core::platform::new_process_group(&mut command);
     let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Its own group, so a kill reaches what it started too.
-        .process_group(0)
         .spawn()
         .map_err(|e| RunError::DidNotStart(e.to_string()))?;
-    let group = child.id() as libc::pid_t;
+    let group = child.id();
     let stdout = read_capped(child.stdout.take().expect("stdout is piped"), cap);
     let stderr = read_capped(child.stderr.take().expect("stderr is piped"), cap);
 
@@ -303,9 +312,9 @@ fn finish(mut command: Command, deadline: Duration, cap: usize) -> Result<Ran, R
         _ => None,
     };
     if status.is_none() {
-        // SAFETY: signals the group led by our own unreaped child, so the id
-        // can't have been reused.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
+        // The group led by our own unreaped child, so the id can't have been
+        // reused. On Windows, the child's tree.
+        let _ = shelbi_core::platform::signal_group(group, shelbi_core::platform::signal::SIGKILL);
         let _ = child.wait();
         out = out.or_else(|| stdout.recv_timeout(LAST_WORDS_WAIT).ok());
     }

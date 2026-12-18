@@ -7,6 +7,9 @@
 //! `gh`, the service managers), so neither the developer's live Shelbi nor
 //! their Tailscale is ever in reach. The only pids signalled are ones these
 //! tests spawned, or their own sandbox's pid file names.
+//!
+//! Unix only: the sandbox is a `/tmp` root of `#!/bin/sh` stubs.
+#![cfg(unix)]
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};

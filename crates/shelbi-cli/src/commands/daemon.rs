@@ -36,6 +36,8 @@ mod poller;
 mod serve;
 mod session_health;
 mod docs;
+#[cfg(windows)]
+mod stop_event;
 mod tailnet;
 mod tailscale_ssh;
 

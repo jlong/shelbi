@@ -1762,7 +1762,7 @@ mod tests {
     use std::ffi::OsString;
     use std::io::{Read, Write};
     use std::net::Shutdown;
-    use std::os::unix::net::UnixListener;
+    use shelbi_core::platform::ipc::UnixListener;
 
     use crate::test_support::ENV_LOCK as TEST_LOCK;
 
@@ -1920,9 +1920,8 @@ mod tests {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = fresh_home();
         let _home_env = EnvVarGuard::set("SHELBI_HOME", &home);
-        // macOS limits Unix-domain socket paths to roughly 104 bytes.
-        let sock =
-            std::path::PathBuf::from(format!("/tmp/shb-tui-refresh-{}.sock", std::process::id()));
+        let sock = crate::test_support::short_tmp()
+            .join(format!("shb-tui-refresh-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let _sock_env = EnvVarGuard::set("SHELBI_HUB_SOCK", &sock);
@@ -1962,8 +1961,8 @@ mod tests {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = fresh_home();
         let _home_env = EnvVarGuard::set("SHELBI_HOME", &home);
-        let sock =
-            std::path::PathBuf::from(format!("/tmp/shb-tui-protocol-{}.sock", std::process::id()));
+        let sock = crate::test_support::short_tmp()
+            .join(format!("shb-tui-protocol-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let _sock_env = EnvVarGuard::set("SHELBI_HUB_SOCK", &sock);

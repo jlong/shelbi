@@ -3,6 +3,7 @@
 //! sees `-O exit`. In its own test binary because `PATH` and `SHELBI_HOME` are
 //! process-wide. The probe scripts themselves run against real sockets in the
 //! crate's unit tests; here the fake just answers with their exit codes.
+//! Unix-only: SSH remotes are off on a Windows hub (`shelbi_ssh::ssh_supported`).
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};

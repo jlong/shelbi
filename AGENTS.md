@@ -30,8 +30,8 @@ a Rust workspace plus a Next.js marketing/docs site.
 - `crates/shelbi-docs`: the docs' storage library, copied from ContextStore's
   Rust core (same on-disk format as a ContextStore space: `.contextstore/`,
   `.csignore`, Markdown by path). Synchronous; no git2, no tokio
-- `desktop/`: the native macOS client (gpui), a sibling of the TUI over
-  `shelbi-app`. Its **own Cargo workspace** (excluded from the root one, own
+- `desktop/`: the native desktop client (gpui; macOS, Linux, Windows), a
+  sibling of the TUI over `shelbi-app`. Its **own Cargo workspace** (excluded from the root one, own
   `Cargo.lock` and `rust-toolchain.toml`); gpui types never leave it. Read
   `desktop/README.md` first; status docs are indexed in
   `desktop/docs/README.md`

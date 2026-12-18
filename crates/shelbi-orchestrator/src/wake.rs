@@ -41,9 +41,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +55,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shelbi_core::{AwarenessMode, Error, IntegrationMode, Project, Result, StatusCategory};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+#[cfg(unix)]
+use signal_hook::consts::SIGHUP;
+use signal_hook::consts::{SIGINT, SIGTERM};
 use tungstenite::{accept, client, Message, WebSocket};
 
 use crate::codex_rpc::{CodexRpcClient, CodexRpcError, CodexRpcNotification};
@@ -429,7 +431,13 @@ fn wait_for_reconnect(shutdown: &AtomicBool) {
 
 fn register_shutdown_signals() -> Result<Arc<AtomicBool>> {
     let shutdown = Arc::new(AtomicBool::new(false));
-    for signal in [SIGHUP, SIGTERM, SIGINT] {
+    // Windows has no SIGHUP (a closed console is CTRL_CLOSE, which ends the
+    // process anyway).
+    #[cfg(unix)]
+    let signals = [SIGHUP, SIGTERM, SIGINT];
+    #[cfg(windows)]
+    let signals = [SIGTERM, SIGINT];
+    for signal in signals {
         signal_hook::flag::register(signal, Arc::clone(&shutdown)).map_err(|error| {
             Error::Other(format!(
                 "failed to install shutdown handler for signal {signal}: {error}"
@@ -667,9 +675,7 @@ fn run_standalone(
         bootstrap_prompt,
         crate::EventDelivery::SelfDrain,
     );
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(launch)
+    let status = shelbi_core::platform::sh_command(&launch)
         .current_dir(workdir)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -1570,7 +1576,7 @@ fn app_server_command(
     socket_path: &Path,
 ) -> Command {
     let endpoint = format!("unix://{}", socket_path.to_string_lossy());
-    let mut command = Command::new(&runner.command);
+    let mut command = shelbi_core::platform::command(&runner.command);
     command
         .args(&runner.flags)
         .args(["app-server", "--listen", &endpoint])
@@ -2006,7 +2012,7 @@ fn connect_until_ready(
 fn verify_remote_tui_support(
     runner: &shelbi_core::AgentRunnerSpec,
 ) -> NativeStartupResult<()> {
-    let output = Command::new(&runner.command)
+    let output = shelbi_core::platform::command(&runner.command)
         .args(&runner.flags)
         .args(["resume", "--help"])
         .stdin(Stdio::null())
@@ -2066,7 +2072,7 @@ fn spawn_remote_tui(
     thread_id: &str,
 ) -> Result<Child> {
     let endpoint = format!("unix://{}", socket_path.to_string_lossy());
-    Command::new(&runner.command)
+    shelbi_core::platform::command(&runner.command)
         .args(remote_tui_flags(&runner.flags))
         .arg("resume")
         .arg(thread_id)
@@ -2183,7 +2189,7 @@ impl NativeSocketPaths {
     fn fits_socket_limit(&self) -> bool {
         [&self.app_server, &self.tui_relay]
             .into_iter()
-            .all(|path| path.as_os_str().as_bytes().len() <= SOCKET_PATH_MAX_BYTES)
+            .all(|path| path.as_os_str().as_encoded_bytes().len() <= SOCKET_PATH_MAX_BYTES)
     }
 }
 
@@ -2197,7 +2203,7 @@ fn native_socket_paths(project: &str, workdir: &Path) -> NativeSocketPaths {
         return local;
     }
     let mut hash = 0xcbf29ce484222325_u64;
-    for byte in workdir.as_os_str().as_bytes() {
+    for byte in workdir.as_os_str().as_encoded_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -2213,7 +2219,8 @@ fn native_socket_paths(project: &str, workdir: &Path) -> NativeSocketPaths {
     let preferred = NativeSocketPaths::in_dir(
         preferred_root.join(format!("shelbi-codex-{hash:016x}")),
     );
-    if preferred.fits_socket_limit() {
+    // Windows has no shorter well-known root than its temp dir.
+    if preferred.fits_socket_limit() || cfg!(windows) {
         preferred
     } else {
         NativeSocketPaths::in_dir(
@@ -2239,7 +2246,9 @@ fn prepare_private_runtime_dir(runtime_dir: &Path) -> Result<()> {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
             builder.create(runtime_dir).map_err(Error::Io)?;
         }
         Err(error) => return Err(Error::Io(error)),
@@ -2253,26 +2262,30 @@ fn prepare_private_runtime_dir(runtime_dir: &Path) -> Result<()> {
         )));
     }
     ensure_current_user_owns(&metadata, runtime_dir, "runtime directory")?;
-    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700)).map_err(Error::Io)?;
-    let mode = fs::symlink_metadata(runtime_dir)
-        .map_err(Error::Io)?
-        .permissions()
-        .mode()
-        & 0o777;
-    if mode != 0o700 {
-        return Err(Error::Other(format!(
-            "Codex runtime directory {} has mode {mode:o}, expected 700",
-            runtime_dir.display()
-        )));
+    // Windows: no mode bits; the directory inherits its parent's per-user ACL
+    // (the project dir or the user's temp dir).
+    #[cfg(unix)]
+    {
+        fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700)).map_err(Error::Io)?;
+        let mode = fs::symlink_metadata(runtime_dir)
+            .map_err(Error::Io)?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o700 {
+            return Err(Error::Other(format!(
+                "Codex runtime directory {} has mode {mode:o}, expected 700",
+                runtime_dir.display()
+            )));
+        }
     }
     Ok(())
 }
 
 fn secure_socket_permissions(socket_path: &Path) -> Result<()> {
+    use shelbi_core::platform::is_socket_file;
     let endpoint_metadata = fs::symlink_metadata(socket_path).map_err(Error::Io)?;
-    if !endpoint_metadata.file_type().is_symlink()
-        && !endpoint_metadata.file_type().is_socket()
-    {
+    if !endpoint_metadata.file_type().is_symlink() && !is_socket_file(&endpoint_metadata) {
         return Err(Error::Other(format!(
             "Codex socket path is not a Unix socket: {}",
             socket_path.display()
@@ -2281,28 +2294,39 @@ fn secure_socket_permissions(socket_path: &Path) -> Result<()> {
     ensure_current_user_owns(&endpoint_metadata, socket_path, "socket endpoint")?;
 
     let metadata = fs::metadata(socket_path).map_err(Error::Io)?;
-    if !metadata.file_type().is_socket() {
+    if !is_socket_file(&metadata) {
         return Err(Error::Other(format!(
             "Codex socket path is not a Unix socket: {}",
             socket_path.display()
         )));
     }
     ensure_current_user_owns(&metadata, socket_path, "socket")?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map_err(Error::Io)?;
-    let mode = fs::metadata(socket_path)
-        .map_err(Error::Io)?
-        .permissions()
-        .mode()
-        & 0o777;
-    if mode != 0o600 {
-        return Err(Error::Other(format!(
-            "Codex socket {} has mode {mode:o}, expected 600",
-            socket_path.display()
-        )));
+    #[cfg(unix)]
+    {
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map_err(Error::Io)?;
+        let mode = fs::metadata(socket_path)
+            .map_err(Error::Io)?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o600 {
+            return Err(Error::Other(format!(
+                "Codex socket {} has mode {mode:o}, expected 600",
+                socket_path.display()
+            )));
+        }
     }
     Ok(())
 }
 
+/// Windows has no uid on file metadata; the private directory's ACL is what
+/// keeps other users out.
+#[cfg(windows)]
+fn ensure_current_user_owns(_metadata: &fs::Metadata, _path: &Path, _kind: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn ensure_current_user_owns(
     metadata: &fs::Metadata,
     path: &Path,
@@ -6291,6 +6315,9 @@ mod tests {
         );
     }
 
+    // The fake codex is a `#!/bin/sh` stub that `spawn_remote_tui` execs
+    // directly, which Windows can't do.
+    #[cfg(unix)]
     #[test]
     fn remote_tui_omits_server_only_flags() {
         let temp = tempfile::tempdir().unwrap();
@@ -6326,6 +6353,8 @@ mod tests {
         assert!(child.wait().unwrap().success());
     }
 
+    // Unix file modes, uids and symlinks.
+    #[cfg(unix)]
     #[test]
     fn native_sockets_use_an_owner_only_runtime_and_socket_modes() {
         let temp = tempfile::tempdir().unwrap();
@@ -6384,6 +6413,8 @@ mod tests {
         }
     }
 
+    // Unix file modes and symlinks.
+    #[cfg(unix)]
     #[test]
     fn codex_daemon_socket_symlink_is_accepted_and_secured() {
         let temp = tempfile::tempdir().unwrap();
@@ -6413,12 +6444,15 @@ mod tests {
         assert!(!first.runtime_dir.starts_with(&root));
 
         prepare_private_runtime_dir(&first.runtime_dir).unwrap();
-        let mode = fs::metadata(&first.runtime_dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&first.runtime_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
         fs::remove_dir_all(&first.runtime_dir).unwrap();
     }
 

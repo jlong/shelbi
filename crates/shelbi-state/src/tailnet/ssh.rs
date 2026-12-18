@@ -516,8 +516,7 @@ impl Approval {
     /// make a second link.
     pub fn is_waiting(&self) -> bool {
         let age = Utc::now() - self.asked;
-        // SAFETY: signal 0 sends nothing. It says whether the process exists.
-        let is_running = || unsafe { libc::kill(self.pid as libc::pid_t, 0) } == 0;
+        let is_running = || shelbi_core::platform::pid_alive(self.pid);
         self.pid > 1 && age < APPROVAL_WAIT && age > -APPROVAL_WAIT && is_running()
     }
 }

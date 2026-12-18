@@ -25,8 +25,10 @@ These subcommands are for inspecting and poking a session directly.
 | `send` | Send text to a session's PTY, delivered as a bracketed paste. |
 | `key` | Press named keys in a session (Escape, Enter, the arrows, ...). |
 | `snapshot` | Print a session's visible screen as text, optionally with scrollback. |
+| `capture` | Record everything that passes through a session's PTY, to find a rendering glitch afterwards. Off by default. |
+| `capture-show` | Replay a capture to a moment: the screen then, the bytes before it, and what went wrong. |
 
-`kill`, `send`, `key`, and `snapshot` take a `<SESSION>` selector, tried in this
+`kill`, `send`, `key`, `snapshot`, `capture`, and `capture-show` take a `<SESSION>` selector, tried in this
 order: an exact short-id, a full name, a workspace (the last `/` segment of a
 name, e.g. `alpha`), a short-id prefix, then a name substring. When several
 sessions match, `-p <project>` narrows to that project's sessions, and a live
@@ -147,6 +149,62 @@ shelbi session snapshot [--history <HISTORY>] <SESSION>
 Works on dead sessions on this machine too: it prints the session's final screen, which is the
 way to inspect an agent that has exited.
 
+### `capture`
+
+```text
+shelbi session capture <SESSION> [--off]
+shelbi session capture --all [--off]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--all` | flag | off | Every session on this machine, running or started later, instead of one. |
+| `--off` | flag | off | Stop recording. |
+
+Records everything that passes through a session's PTY to
+`~/.shelbi/captures/<id>.cap`: what the program printed, what was typed or
+pasted into it, resizes, and each time a client attached. Each record carries
+its wall-clock time. It's off by default, starts within a second of the
+command, and records until `--off`, so you can leave it on while you work and
+note the time when something draws wrong. Starting the session process with
+`SHELBI_PTY_CAPTURE=1` in its environment also turns it on.
+
+A capture file is capped at 64 MiB (`SHELBI_PTY_CAPTURE_MAX_MB` changes it).
+Past the cap it moves to `<id>.1.cap`, replacing an older one, and a new file
+begins, so one session never holds more than about twice the cap. Captures stay
+after a session ends. Delete them from `~/.shelbi/captures` when you're done.
+
+On Windows a session's PTY is a ConPTY, which keeps its own copy of the screen.
+While a capture runs, whenever output pauses, the session reads that copy and
+compares it with its own. Where they differ it records a divergence with both
+screens, so a glitch marks itself in the capture. `SHELBI_PTY_CAPTURE_CHECK=0`
+turns the check off. The capture's header records which ConPTY the session
+loaded (`inbox` for the one built into Windows, or the path of a `conpty.dll`).
+
+<Callout type="warning">
+A capture holds everything typed or pasted into the session, passwords and
+tokens included. Treat the file like a keylog and delete it when you're done.
+</Callout>
+
+### `capture-show`
+
+```text
+shelbi session capture-show <CAPTURE> [--at <TIME>] [--window <MS>]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<CAPTURE>` | string | — | A capture file, or a session selector (that session's capture, its rotated part included). |
+| `--at <TIME>` | string | — | The moment to replay to: a local time `HH:MM:SS[.fff]` on the capture's day, or an RFC 3339 time. |
+| `--window <MS>` | number | `2000` | How much of what passed through the PTY to list before `--at`, in milliseconds. |
+
+Replays the capture through the same emulator the session uses and lists what
+went wrong: each divergence the Windows check recorded, and each client attach
+whose replay rebuilds a different screen than the session had (that client was
+wrong from then on). With `--at` it also prints the session's screen at that
+moment, the cursor's row marked `>`, and every output, input and resize record
+in the window before it.
+
 ## Flags
 
 Every subcommand accepts the same options:
@@ -154,7 +212,7 @@ Every subcommand accepts the same options:
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--root <PATH>` | string | install-time default / `$SHELBI_ROOT` / `~/.shelbi` | Override the Shelbi root directory. The flag wins over both the env var and the compile-time default. |
-| `-p, --project <PROJECT>` | string | `$SHELBI_PROJECT` | Prefer this project's sessions when a selector is ambiguous (`kill`, `send`, `key`, `snapshot`), and the project whose remote workspaces `key` and `snapshot` reach. `ls` and `new` ignore it. |
+| `-p, --project <PROJECT>` | string | `$SHELBI_PROJECT` | Prefer this project's sessions when a selector is ambiguous (`kill`, `send`, `key`, `snapshot`, `capture`, `capture-show`), and the project whose remote workspaces `key` and `snapshot` reach. `ls` and `new` ignore it. |
 
 ## Examples
 

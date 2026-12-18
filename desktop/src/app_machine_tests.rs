@@ -623,11 +623,10 @@ struct Tailscale {
 
 impl Tailscale {
     fn with_daemon(far: &FarHost, clock: &Arc<ManualClock>) -> Tailscale {
-        use std::os::fd::AsRawFd;
         let lock = std::fs::File::create(shelbi_state::hub_lock_path().unwrap()).unwrap();
         assert!(shelbi_state::hub_lock_path().unwrap().starts_with(far.home()), "the test's own lock");
-        // SAFETY: flock on a file this keeps open.
-        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let locked = shelbi_core::platform::try_lock_file(&lock, shelbi_core::platform::LockKind::Exclusive);
+        assert!(locked.unwrap(), "the test's own lock is free");
         Tailscale { file: far.home().join("tailnet.json"), clock: clock.clone(), _daemon: lock }
     }
 
@@ -986,7 +985,8 @@ fn an_offline_machine_is_tried_every_5_minutes_without_a_daemon(cx: &mut TestApp
 }
 
 /// Two far windows with no daemon running, and a `tailscale` that counts its
-/// runs.
+/// runs. (A `#!/bin/sh` stub, which Windows can't start.)
+#[cfg(unix)]
 #[gpui::test]
 fn without_a_daemon_one_window_polls(cx: &mut TestAppContext) {
     let f = tearoff_fixture(cx, &["alpha"]);

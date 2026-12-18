@@ -19,6 +19,7 @@ pub fn home_dir() -> Option<PathBuf> {
 /// The home directory the password database records for this user, whatever
 /// `$HOME` says (a test that swaps `$HOME` can't move it). `None` when there
 /// is no entry or it names no directory.
+#[cfg(unix)]
 pub fn account_home_dir() -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
@@ -41,6 +42,15 @@ pub fn account_home_dir() -> Option<PathBuf> {
         let dir = unsafe { CStr::from_ptr(record.pw_dir) }.to_bytes();
         return (!dir.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(dir)));
     }
+}
+
+/// The account's profile directory on Windows. There is no password database;
+/// std's lookup reads `USERPROFILE`, falling back to the profile the OS records
+/// for this user's token (`GetUserProfileDirectoryW`).
+#[cfg(windows)]
+#[allow(deprecated)] // `std::env::home_dir`, deprecated before Rust 1.87.
+pub fn account_home_dir() -> Option<PathBuf> {
+    std::env::home_dir().filter(|p| !p.as_os_str().is_empty())
 }
 
 #[cfg(test)]

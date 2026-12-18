@@ -1007,7 +1007,7 @@ fn write_diff_worktree(home: &std::path::Path) -> PathBuf {
     let worktree = home.join("work/.shelbi/wt/alpha");
     std::fs::create_dir_all(worktree.join("src")).unwrap();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").args(args).current_dir(&worktree).output().expect("run git");
+        let out = shelbi_core::platform::command("git").args(args).current_dir(&worktree).output().expect("run git");
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
     git(&["init", "-q", "-b", "main"]);

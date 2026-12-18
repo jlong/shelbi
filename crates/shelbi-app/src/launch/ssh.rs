@@ -41,7 +41,7 @@
 //! The transport is a seam ([`SshTransport`]): tests drive [`SshRemote`]
 //! through a scripted fake and never reach a real host.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -376,15 +376,16 @@ impl RemoteListing {
     }
 }
 
-/// The user this process runs as: `$USER`, else `$LOGNAME`, else `id -un`.
+/// The user this process runs as: `$USER`, else `$LOGNAME`, else `id -un`
+/// (Windows: else `%USERNAME%`, which is always set there).
 fn local_user() -> String {
-    ["USER", "LOGNAME"]
-        .iter()
+    let vars: &[&str] = if cfg!(windows) { &["USER", "LOGNAME", "USERNAME"] } else { &["USER", "LOGNAME"] };
+    vars.iter()
         .filter_map(|v| std::env::var(v).ok())
         .map(|u| u.trim().to_string())
         .find(|u| !u.is_empty())
         .or_else(|| {
-            let out = Command::new("id").arg("-un").output().ok()?;
+            let out = shelbi_core::platform::command("id").arg("-un").output().ok()?;
             let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
             (!user.is_empty()).then_some(user)
         })
@@ -447,6 +448,8 @@ impl SshTransport for OpenSsh {
         deadline: Duration,
         cancel: &AtomicBool,
     ) -> std::io::Result<SshOutput> {
+        // Unsupported on a Windows hub; [`transport_error`] shows it as is.
+        shelbi_ssh::ssh_supported()?;
         let auth = SshAuth::detect().for_host(host);
         let started = Instant::now();
         if let Some(refused) = not_ready(host, &auth, deadline)? {
@@ -454,7 +457,7 @@ impl SshTransport for OpenSsh {
         }
         let deadline = deadline.saturating_sub(started.elapsed());
         let argv = step_command(host, script, &auth, remote_control_path().as_deref());
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = shelbi_core::platform::command(&argv[0]);
         cmd.args(&argv[1..]);
         let out = shelbi_ssh::askpass::run_until_fed(&mut cmd, auth.askpass(), deadline, stdin, Some(cancel))?;
         Ok(SshOutput {
@@ -482,7 +485,7 @@ pub(super) fn not_ready(host: &str, auth: &SshAuth, deadline: Duration) -> std::
         return Ok(None);
     }
     let argv = step_command(host, "true", auth, Some(&control_path));
-    let mut open = Command::new(&argv[0]);
+    let mut open = shelbi_core::platform::command(&argv[0]);
     open.args(AT_INFO).args(&argv[1..]);
     let out = shelbi_ssh::open_shared(host, open, auth.askpass(), deadline.min(STEP_DEADLINE))?;
     Ok((out.status.code() == Some(SSH_CONNECTION_LOST)).then(|| SshOutput {
@@ -503,7 +506,7 @@ pub fn close_shared(host: &str, opts: &[String]) {
 
 /// `ssh -O <what>` for the connection to `host` on `control_path`.
 fn control(host: &str, opts: &[String], control_path: &str, what: &str) -> std::io::Result<std::process::ExitStatus> {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     cmd.args(opts).args(["-o", &format!("ControlPath={control_path}"), "-O", what, host]);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
 }
@@ -723,7 +726,7 @@ impl SshRemote {
         let out = self
             .transport
             .run(&host, &probe_script(), STEP_DEADLINE)
-            .map_err(|e| unreachable(&host, &e.to_string()))?;
+            .map_err(|e| transport_error(&host, &e))?;
         parse_probe(&host, &out, &self.local_version)
     }
 }
@@ -755,7 +758,7 @@ impl RemoteConnector for SshRemote {
         let out = self
             .transport
             .run(&host, &start_script(), START_DEADLINE)
-            .map_err(|e| unreachable(&host, &e.to_string()))?;
+            .map_err(|e| transport_error(&host, &e))?;
         if let Some(error) = classify_ssh_failure(&host, &out) {
             return Err(error);
         }
@@ -898,6 +901,15 @@ pub fn classify_ssh_failure(host: &str, out: &SshOutput) -> Option<RemoteError> 
         return Some(unreachable(host, &reason()));
     }
     None
+}
+
+/// A transport that couldn't run `ssh`: the host is unreachable, unless ssh
+/// isn't supported here at all (a Windows hub), which no retry fixes.
+fn transport_error(host: &str, e: &std::io::Error) -> RemoteError {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return RemoteError::Failed(e.to_string());
+    }
+    unreachable(host, &e.to_string())
 }
 
 fn unreachable(host: &str, reason: &str) -> RemoteError {

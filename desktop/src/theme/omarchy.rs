@@ -273,9 +273,10 @@ pub fn terminal(c: &ThemeColors, palette: &Palette) -> TerminalPalette {
 // ---- The live theme ---------------------------------------------------------
 
 /// Omarchy's state directory ([`reader::state_dir`]). Never in a test
-/// build: tests paint the built-in palette whatever the machine runs.
+/// build: tests paint the built-in palette whatever the machine runs. Never
+/// on Windows, which Omarchy doesn't run on.
 pub fn state_dir() -> Option<PathBuf> {
-    if cfg!(test) {
+    if cfg!(test) || cfg!(windows) {
         return None;
     }
     reader::state_dir()
@@ -309,7 +310,7 @@ pub fn font() -> Option<String> {
 /// Omarchy's monospace font as `omarchy-font-current` reads it: fontconfig's
 /// `monospace` match, the first of its family names.
 fn read_font() -> Option<String> {
-    let out = std::process::Command::new("fc-match")
+    let out = shelbi_core::platform::command("fc-match")
         .args(["monospace", "-f", "%{family}"])
         .output()
         .ok()?;

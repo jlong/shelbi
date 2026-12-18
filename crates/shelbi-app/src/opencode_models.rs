@@ -230,7 +230,7 @@ fn locate() -> Option<(PathBuf, BTreeMap<String, String>)> {
 /// shell exporting `OPENCODE_DISABLE_AUTOUPDATE=0` can't turn a model probe
 /// into an update of the user's installed OpenCode.
 fn command(binary: &Path, env: Option<&BTreeMap<String, String>>, dir: &Path) -> Command {
-    let mut cmd = Command::new(binary);
+    let mut cmd = shelbi_core::platform::command(binary);
     cmd.current_dir(dir).stdin(Stdio::null());
     if let Some(env) = env {
         for (k, v) in env {
@@ -238,11 +238,7 @@ fn command(binary: &Path, env: Option<&BTreeMap<String, String>>, dir: &Path) ->
         }
     }
     cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    shelbi_core::platform::new_process_group(&mut cmd);
     cmd
 }
 

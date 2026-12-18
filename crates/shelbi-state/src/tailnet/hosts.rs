@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -323,7 +322,7 @@ fn ask_each<T: Send>(
 /// Where `ssh` would connect for `host`, from `ssh -G`. It opens no
 /// connection.
 fn ask_ssh(host: &str) -> Result<Option<Destination>, String> {
-    let mut command = Command::new("ssh");
+    let mut command = shelbi_core::platform::command("ssh");
     if cli::confined_to().is_some() {
         // A test's own config, and never the user's with its `Match exec`.
         let config = config_path().filter(|p| p.is_file());
@@ -459,6 +458,7 @@ pub(super) fn directives(config: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// The files a shell pattern matches, as `ssh` expands one.
+#[cfg(unix)]
 fn matching(pattern: &Path) -> Vec<PathBuf> {
     use std::ffi::{CStr, CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
@@ -479,5 +479,38 @@ fn matching(pattern: &Path) -> Vec<PathBuf> {
         }
         libc::globfree(&mut found);
         files
+    }
+}
+
+/// The files a pattern matches, `*` and `?` in its last part only (Windows
+/// has no `glob`). SSH isn't run from a Windows hub, but the machine screens
+/// still read the config.
+#[cfg(windows)]
+pub(super) fn matching(pattern: &Path) -> Vec<PathBuf> {
+    let Some(name) = pattern.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if !name.contains(['*', '?']) {
+        return if pattern.is_file() { vec![pattern.to_path_buf()] } else { Vec::new() };
+    }
+    let Some(dir) = pattern.parent() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| wildcard(name.as_bytes(), n.as_bytes())))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    files
+}
+
+#[cfg(windows)]
+fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
+    match (pattern.first(), name.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => wildcard(&pattern[1..], name) || (!name.is_empty() && wildcard(pattern, &name[1..])),
+        (Some(b'?'), Some(_)) => wildcard(&pattern[1..], &name[1..]),
+        (Some(p), Some(n)) if p.eq_ignore_ascii_case(n) => wildcard(&pattern[1..], &name[1..]),
+        _ => false,
     }
 }

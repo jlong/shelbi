@@ -541,7 +541,7 @@ impl HubFetch for CurlHubFetch {
             .ok_or_else(|| HubFetchError::Other("couldn’t find this computer’s own shelbi to copy".into()))?;
         let file = std::fs::File::open(&exe)
             .map_err(|e| HubFetchError::Other(format!("couldn’t read {}: {e}", exe.display())))?;
-        let out = std::process::Command::new("gzip")
+        let out = shelbi_core::platform::command("gzip")
             .arg("-c")
             .stdin(file)
             .output()
@@ -559,7 +559,7 @@ impl HubFetch for CurlHubFetch {
 
 /// `curl -fsSL <url>` on the hub, bytes or a [`HubFetchError`].
 fn curl_bytes(url: &str) -> Result<Vec<u8>, HubFetchError> {
-    let out = std::process::Command::new("curl")
+    let out = shelbi_core::platform::command("curl")
         .args(["-fsSL", "--connect-timeout", "10", url])
         .output()
         .map_err(|e| HubFetchError::Other(format!("spawning curl: {e}")))?;
@@ -584,7 +584,7 @@ fn is_curl_404(stderr: &str) -> bool {
 fn sha256_hex(bytes: &[u8]) -> Result<String, HubFetchError> {
     use std::io::Write;
     for (prog, args) in [("sha256sum", &["-"][..]), ("shasum", &["-a", "256", "-"][..])] {
-        let mut child = match std::process::Command::new(prog)
+        let mut child = match shelbi_core::platform::command(prog)
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2779,7 +2779,7 @@ mod tests {
 
         // Fake rc file that extends PATH, like a real .zshrc/.bashrc.
         let rc = dir.join("fake_rc");
-        std::fs::write(&rc, format!("export PATH=\"{}:$PATH\"\n", bindir.display())).unwrap();
+        std::fs::write(&rc, format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bindir))).unwrap();
 
         // Stub login shell: source the rc file, then run the `-c` command.
         let stub_shell = dir.join("login_shell");
@@ -2790,7 +2790,7 @@ mod tests {
 
         // Run the probe script with SHELL pointed at the stub, and a PATH that
         // does NOT include `bindir`, so only the login-shell step can find it.
-        let out = std::process::Command::new("/bin/sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .arg("-c")
             .arg(probe_script())
             .env("SHELL", &stub_shell)

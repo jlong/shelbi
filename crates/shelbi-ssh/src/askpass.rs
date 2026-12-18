@@ -41,12 +41,16 @@
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 
 /// Set (to `1`) in the environment of an `ssh` that may ask: when ssh runs
 /// this executable as its askpass program, this says to be the helper.
@@ -201,7 +205,7 @@ fn platform_dialog_possible() -> bool {
 /// otherwise, and a dialog there would never be seen).
 #[cfg(target_os = "macos")]
 fn gui_session() -> bool {
-    match Command::new("launchctl")
+    match shelbi_core::platform::command("launchctl")
         .arg("managername")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -311,7 +315,7 @@ pub fn run_helper(prompt: &str) -> i32 {
     let icon = dialog_icon()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut cmd = Command::new(OSASCRIPT);
+    let mut cmd = shelbi_core::platform::command(OSASCRIPT);
     for line in DIALOG_SCRIPT.lines() {
         cmd.arg("-e").arg(line);
     }
@@ -344,9 +348,16 @@ pub fn run_helper(prompt: &str) -> i32 {
     }
 }
 
+#[cfg(unix)]
 fn parent_pid() -> u32 {
     // SAFETY: getppid has no preconditions and cannot fail.
     unsafe { libc::getppid() as u32 }
+}
+
+// Never reached: `run_helper` returns before showing a dialog off macOS.
+#[cfg(not(unix))]
+fn parent_pid() -> u32 {
+    0
 }
 
 /// The app icon for the dialog: the bundle's own when this is Shelbi.app,
@@ -499,6 +510,7 @@ fn no_answer(deadline: Duration) -> std::io::Error {
 /// `ssh` whose first output only comes once it has signed in. Consumes
 /// nothing. A `deadline` that runs out, not counting time a dialog was open
 /// (`watch`), is `ErrorKind::TimedOut`.
+#[cfg(unix)]
 pub fn wait_for_output(
     pipe: &impl AsFd,
     watch: Option<&mut PromptWatch>,
@@ -526,6 +538,22 @@ pub fn wait_for_output(
             return Err(no_answer(deadline));
         }
     }
+}
+
+/// Windows: only an ssh sign-in waits like this, and SSH remotes are off on a
+/// Windows hub ([`crate::ssh_supported`]), so this reports that.
+#[cfg(windows)]
+pub fn wait_for_output(
+    _pipe: &impl AsHandle,
+    _watch: Option<&mut PromptWatch>,
+    _deadline: Duration,
+) -> std::io::Result<()> {
+    crate::ssh_supported()?;
+    // Lifting the gate needs a real wait here (PeekNamedPipe on the handle).
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "waiting for ssh's first output is not implemented on Windows",
+    ))
 }
 
 /// Run `cmd` (stdin null, stdout and stderr captured) until it exits,
@@ -587,7 +615,7 @@ pub fn run_until_fed(
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => {}
                 Err(e) => {
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     return Err(e);
                 }
             }
@@ -599,7 +627,7 @@ pub fn run_until_fed(
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            let _ = child.kill();
+            kill_tree(&mut child);
             let _ = child.wait();
             return Err(error);
         }
@@ -609,6 +637,15 @@ pub fn run_until_fed(
         stdout: stdout.join().unwrap_or_default(),
         stderr: stderr.join().unwrap_or_default(),
     })
+}
+
+/// Kill `child`. On Windows, everything it started too: an MSYS `exec` leaves
+/// `sh.exe` waiting on the real program, which would go on holding the pipes
+/// (and the stdin write above) after `sh.exe` alone is killed.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    let _ = shelbi_core::platform::signal_group(child.id(), shelbi_core::platform::signal::SIGKILL);
+    let _ = child.kill();
 }
 
 /// Read a child's pipe to the end on its own thread, so a chatty one never
@@ -872,6 +909,9 @@ mod tests {
         assert!(!path.exists(), "the socket is removed");
     }
 
+    // Unix-only: the stand-in is a python AF_UNIX client run via /usr/bin/env,
+    // and sign-in (this deadline's only user) is off on a Windows hub.
+    #[cfg(unix)]
     #[test]
     fn the_deadline_pauses_while_a_dialog_is_open() {
         // A stand-in "ssh" that plays a helper: it holds the watch socket open
@@ -904,6 +944,7 @@ mod tests {
     }
 
     /// `sh -c script` with its stdout piped.
+    #[cfg(unix)]
     fn piped(script: &str) -> (std::process::Child, std::process::ChildStdout) {
         let mut child = Command::new("sh")
             .args(["-c", script])
@@ -914,6 +955,8 @@ mod tests {
         (child, stdout)
     }
 
+    // Unix-only: `wait_for_output` is poll(2); on Windows it reports SSH as off.
+    #[cfg(unix)]
     #[test]
     fn waiting_for_output_ends_on_output_or_a_hang_up_and_consumes_nothing() {
         let (mut child, mut stdout) = piped("echo hello");
@@ -928,6 +971,8 @@ mod tests {
         child.wait().unwrap();
     }
 
+    // Unix-only: `wait_for_output` is poll(2); on Windows it reports SSH as off.
+    #[cfg(unix)]
     #[test]
     fn waiting_for_output_doesnt_count_a_dialog_that_is_open() {
         let (mut child, stdout) = piped("sleep 1; echo in");

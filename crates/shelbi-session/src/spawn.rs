@@ -27,8 +27,6 @@
 //! The session process is handed an **explicit environment**
 //! ([`shelbi_core::session_child_env`]): it never inherits the launcher's.
 
-use std::fs::OpenOptions;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -125,20 +123,35 @@ pub fn spawn_detached_with_exe(
     // The session process gets the explicit, scrubbed login environment — never
     // the launcher's — with `exe` pinned as its `shelbi` (the launcher may not be
     // `shelbi` itself: the desktop app spawns sessions too).
-    cmd.env_clear();
-    cmd.envs(shelbi_core::session_child_env_for(exe));
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = shelbi_core::session_child_env_for(exe)
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
     // Propagate only Shelbi's own state-root overrides, so the session resolves
     // the same `~/.shelbi` the launcher is operating under (honors `--root` /
     // `$SHELBI_HOME` and keeps tests isolated). Everything else stays scrubbed.
     for key in ["SHELBI_HOME", "SHELBI_ROOT"] {
         if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
+            env.push((key.into(), val));
         }
     }
 
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("spawning detached session {}", paths.id))?;
+    // `detached_command` already detached it; on Windows the spawn also leaves
+    // the launcher's job object where allowed, and a session started from
+    // inside another session's job leaves that job too (see
+    // `platform::spawn_detached`), so the session outlives both.
+    #[cfg(unix)]
+    let spawned = {
+        cmd.env_clear();
+        cmd.envs(env);
+        cmd.spawn()
+    };
+    #[cfg(windows)]
+    let spawned = {
+        let how = shelbi_core::platform::Detached::new().env(env);
+        shelbi_core::platform::spawn_detached(&mut cmd, how)
+    };
+    let child = spawned.with_context(|| format!("spawning detached session {}", paths.id))?;
     Ok(SpawnedSession::from(&paths, child.id()))
 }
 
@@ -218,7 +231,7 @@ fn detached_command(exe: &std::path::Path, session_args: &[String]) -> Result<Co
     #[cfg(target_os = "linux")]
     if systemd_scope_opted_in() && systemd_user_manager_available() {
         if let Some(systemd_run) = find_on_path("systemd-run") {
-            let mut cmd = Command::new(systemd_run);
+            let mut cmd = shelbi_core::platform::command(systemd_run);
             cmd.arg("--user")
                 .arg("--scope")
                 .arg("--quiet")
@@ -232,7 +245,7 @@ fn detached_command(exe: &std::path::Path, session_args: &[String]) -> Result<Co
         }
     }
 
-    let mut cmd = Command::new(exe);
+    let mut cmd = shelbi_core::platform::command(exe);
     cmd.args(session_args);
     redirect_stdio_to_null(&mut cmd)?;
     setsid_before_exec(&mut cmd);
@@ -242,7 +255,18 @@ fn detached_command(exe: &std::path::Path, session_args: &[String]) -> Result<Co
 /// Install a `pre_exec` hook that puts the child in its own session before
 /// `exec`, so closing the launcher's terminal cannot SIGHUP it and the returned
 /// pid is a session/process-group leader.
+///
+/// Windows has no sessions or SIGHUP: the platform detach (a new process group
+/// with no console window) is what keeps the session clear of the launcher's
+/// console and its Ctrl+C.
+#[cfg(windows)]
 fn setsid_before_exec(cmd: &mut Command) {
+    shelbi_core::platform::detach_command(cmd);
+}
+
+#[cfg(unix)]
+fn setsid_before_exec(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
     // SAFETY: setsid() is async-signal-safe and touches no Rust allocator state.
     unsafe {
         cmd.pre_exec(|| {
@@ -275,8 +299,9 @@ fn env_is_truthy(val: Option<&str>) -> bool {
 
 /// Point all three stdio fds at `/dev/null`, so a launching `ssh` sees EOF and
 /// returns while the session runs on.
+#[cfg(unix)]
 fn redirect_stdio_to_null(cmd: &mut Command) -> Result<()> {
-    let devnull = OpenOptions::new()
+    let devnull = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/null")
@@ -284,6 +309,13 @@ fn redirect_stdio_to_null(cmd: &mut Command) -> Result<()> {
     cmd.stdin(Stdio::from(devnull.try_clone().context("dup /dev/null")?));
     cmd.stdout(Stdio::from(devnull.try_clone().context("dup /dev/null")?));
     cmd.stderr(Stdio::from(devnull));
+    Ok(())
+}
+
+/// Windows has no `/dev/null` path to open; std's null stdio is `NUL`.
+#[cfg(windows)]
+fn redirect_stdio_to_null(cmd: &mut Command) -> Result<()> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     Ok(())
 }
 
@@ -337,7 +369,7 @@ fn systemd_user_manager_available() -> bool {
 fn probe_user_manager_state(timeout: std::time::Duration) -> Option<String> {
     use std::io::Read;
 
-    let mut child = Command::new("systemctl")
+    let mut child = shelbi_core::platform::command("systemctl")
         .args(["--user", "is-system-running"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

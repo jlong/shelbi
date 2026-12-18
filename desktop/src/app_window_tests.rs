@@ -391,6 +391,12 @@ fn quitting_the_shown_project_keeps_the_window(cx: &mut TestAppContext) {
         crate::elements::window_drag::test_log::drag_from(&mut vcx, strip.center()),
         [crate::elements::window_drag::test_log::Call::Move]
     );
+    assert_eq!(
+        strip.right(),
+        vcx.update(|window, _| window.viewport_size().width) - gpui::px(crate::views::sidebar::WINDOW_CONTROLS_W),
+        "up to Windows' own buttons"
+    );
+    crate::elements::window_controls::test_log::assert_clear(&mut vcx, &["chooser-alpha", "chooser-add"]);
     // Its Add Project… row asks for the wizard.
     taken(cx, h);
     let add = vcx.debug_bounds("chooser-add").unwrap();

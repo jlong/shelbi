@@ -1155,7 +1155,7 @@ mod tests {
         }
         fn open_relay(&self, _: &Host, _: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
             let root = shelbi_state::sessions_dir()?;
-            let (hub, relay) = std::os::unix::net::UnixStream::pair().map_err(Error::Io)?;
+            let (hub, relay) = shelbi_core::platform::ipc::UnixStream::pair().map_err(Error::Io)?;
             let relay_read = relay.try_clone().map_err(Error::Io)?;
             let server = std::thread::spawn(move || {
                 let _ = shelbi_client::serve_relay(Box::new(relay_read), Box::new(relay), &root);
@@ -1192,6 +1192,8 @@ mod tests {
         set_test_seam(None);
     }
 
+    // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn only_a_machine_that_offers_tailscale_ssh_is_heard_at_info() {
         let _g = crate::test_lock::isolated_home();
@@ -1223,6 +1225,8 @@ mod tests {
         assert_eq!(debugging, (false, vec!["LogLevel=DEBUG1".to_string()]));
     }
 
+    // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn a_relay_at_info_says_only_why_it_was_refused() {
         let reason = |script: &str| {
@@ -1273,6 +1277,7 @@ mod tests {
     }
 
     /// Run `f` against the machine `box`, whose relay is `script`.
+    #[cfg_attr(windows, allow(dead_code))]
     fn with_relay_script<T>(script: &str, f: impl FnOnce(&Host) -> T) -> T {
         let _g = crate::test_lock::isolated_home();
         set_test_seam(Some(Arc::new(ScriptSeam(script.to_string()))));
@@ -1282,6 +1287,7 @@ mod tests {
     }
 
     /// What `shelbi workspace list` puts in the cell.
+    #[cfg_attr(windows, allow(dead_code))]
     fn unreachable_reason(script: &str) -> String {
         with_relay_script(script, |host| match probe(host, "p/ws/a") {
             Liveness::Unreachable { reason } => reason,
@@ -1289,6 +1295,8 @@ mod tests {
         })
     }
 
+    // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn a_dead_relays_last_line_is_the_reason() {
         for (script, reason) in [
@@ -1315,6 +1323,8 @@ mod tests {
         }
     }
 
+    // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn a_silent_relay_reads_as_it_always_has() {
         for script in ["exit 255", "exit 0", "echo >&2; exit 1"] {
@@ -1322,6 +1332,8 @@ mod tests {
         }
     }
 
+    // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn a_relay_that_prints_a_lot_is_drained_to_its_last_line() {
         // Well past a pipe's buffer: undrained, it would never get to exit.
@@ -1340,6 +1352,8 @@ mod tests {
         assert!(reason.starts_with("relay to `box`: couldn't run /nonexistent/ssh: "), "{reason}");
     }
 
+    // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn a_relays_stderr_held_open_doesnt_hold_up_the_reason() {
         // A ControlMaster left behind keeps the pipe open after `ssh` exits.
@@ -1349,6 +1363,8 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
+    // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn an_attach_and_an_operation_say_why_too() {
         with_relay_script("echo 'zsh:1: command not found: shelbi' >&2; exit 127", |host| {

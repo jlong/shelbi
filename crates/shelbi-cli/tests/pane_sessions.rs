@@ -17,6 +17,10 @@
 //! can reach the live hub. They share the process's environment, so they run
 //! one at a time.
 
+// Unix only: homes and pane cwds are `/tmp` paths, panes run `/bin/sh`, and
+// the quit half asserts SIGHUP delivery (ConPTY has no hangup).
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};

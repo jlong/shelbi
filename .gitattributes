@@ -1,0 +1,8 @@
+# Check text files out with LF on every platform. Git for Windows defaults to
+# `core.autocrlf=true`, which would give a Windows checkout CRLF fixtures (tests
+# compare bytes) and CRLF templates (`include_str!` bakes them into the binary).
+* text=auto eol=lf
+
+# Byte-exact fixtures (recorded PTY streams, which carry CRLF and escape
+# sequences on purpose) are never EOL-converted in either direction.
+*.bin -text

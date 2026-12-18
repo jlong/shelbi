@@ -3,13 +3,16 @@
 //! it changes the process's environment and the `gh` lookup for good.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 /// What launchd gives an app opened from Finder or the Dock.
+#[cfg(unix)]
 const FINDER_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Write an executable script. Through `cp`, so no forked child can be
 /// holding the script open for writing when it runs (`ETXTBSY` on Linux).
+#[cfg(unix)]
 fn script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     let source = path.with_extension("src");
@@ -18,6 +21,9 @@ fn script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+// Runs `#!/bin/sh` stubs and a login shell; Windows has neither, and its
+// lookup is `gh_cli`'s own unit tests.
+#[cfg(unix)]
 #[test]
 fn github_works_with_a_finder_launchs_path() {
     let root = std::env::temp_dir().join(format!("shelbi-gh-from-finder-{}", std::process::id()));
@@ -64,7 +70,7 @@ fn github_works_with_a_finder_launchs_path() {
 }
 
 /// A `gh` started any other way than `gh_cli::command` isn't found in an app
-/// opened from Finder.
+/// opened from Finder (or, on Windows, from the Start menu).
 #[test]
 fn every_gh_call_goes_through_the_shared_lookup() {
     fn visit(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -74,11 +80,15 @@ fn every_gh_call_goes_through_the_shared_lookup() {
                 visit(&path, found);
             } else if path.extension().is_some_and(|e| e == "rs")
                 && !path.ends_with("shelbi-core/src/gh_cli.rs")
-                && std::fs::read_to_string(&path).unwrap().contains("Command::new(\"gh\")")
+                && starts_gh_by_hand(&std::fs::read_to_string(&path).unwrap())
             {
                 found.push(path);
             }
         }
+    }
+    // `platform::command("gh")` is the console-free spawn, still not the lookup.
+    fn starts_gh_by_hand(text: &str) -> bool {
+        text.contains("Command::new(\"gh\")") || text.contains("command(\"gh\")")
     }
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut found = Vec::new();

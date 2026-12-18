@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -359,7 +359,7 @@ fn probe_with(
     if left.is_zero() {
         return Catalog::Unavailable;
     }
-    let mut cmd = Command::new(binary);
+    let mut cmd = shelbi_core::platform::command(binary);
     cmd.args(args_for(kind))
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -371,11 +371,7 @@ fn probe_with(
     if let Some(path) = path_env {
         cmd.env("PATH", path);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    shelbi_core::platform::new_process_group(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return Catalog::Unavailable;
     };

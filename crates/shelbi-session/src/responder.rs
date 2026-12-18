@@ -364,20 +364,22 @@ mod tests {
 
     #[test]
     fn a_local_osc7_is_noted_and_never_answered() {
+        // An absolute path in URL form: `/C:/...` on Windows.
+        let drive = if cfg!(windows) { "/C:" } else { "" };
+        let dir = |p: &str| PathBuf::from(format!("{}{p}", drive.trim_start_matches('/')));
         let mut r = resp();
         assert_eq!(r.take_reported_dir(), None);
         // Split across reads, ST-terminated: noted once complete.
-        assert!(r.scan(b"\x1b]7;file:///srv/a", &FixedCursor(1, 1)).is_empty());
+        let head = format!("\x1b]7;file://{drive}/srv/a");
+        assert!(r.scan(head.as_bytes(), &FixedCursor(1, 1)).is_empty());
         assert_eq!(r.take_reported_dir(), None);
         assert!(r.scan(b"pp\x1b\\$ ", &FixedCursor(1, 1)).is_empty());
-        assert_eq!(r.take_reported_dir(), Some(PathBuf::from("/srv/app")));
+        assert_eq!(r.take_reported_dir(), Some(dir("/srv/app")));
         assert_eq!(r.take_reported_dir(), None, "taken once");
         // The last of several wins.
-        r.scan(
-            b"\x1b]7;file://localhost/one\x07\x1b]7;file:///two\x07",
-            &FixedCursor(1, 1),
-        );
-        assert_eq!(r.take_reported_dir(), Some(PathBuf::from("/two")));
+        let both = format!("\x1b]7;file://localhost{drive}/one\x07\x1b]7;file://{drive}/two\x07");
+        r.scan(both.as_bytes(), &FixedCursor(1, 1));
+        assert_eq!(r.take_reported_dir(), Some(dir("/two")));
     }
 
     #[test]

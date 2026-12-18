@@ -31,7 +31,7 @@ pub mod form;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -337,7 +337,7 @@ pub fn now_iso8601() -> String {
 /// elsewhere.
 fn os_version() -> Os {
     let run = |program: &str, args: &[&str]| {
-        let out = Command::new(program)
+        let out = shelbi_core::platform::command(program)
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -389,7 +389,7 @@ fn curl() -> &'static str {
 }
 
 fn post_with_curl(url: &str, agent: &str, body: &str) -> Result<HttpResponse, String> {
-    let mut child = Command::new(curl())
+    let mut child = shelbi_core::platform::command(curl())
         .args(["--silent", "--show-error", "--location", "--request", "POST"])
         .args(["--max-time", TIMEOUT_SECS])
         .args(["--header", "Content-Type: application/json"])

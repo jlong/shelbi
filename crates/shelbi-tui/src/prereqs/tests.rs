@@ -92,7 +92,9 @@ fn missing_tools_show_rows_commands_and_keys() {
     assert_eq!(settle(&mut app), None);
     let s = screen(&mut app, 100, 40);
     assert!(s.contains(model::MISSING_TITLE), "{s}");
-    assert!(s.contains("✓ Git") && s.contains("2.39.5 · /usr/bin/git"), "{s}");
+    // The probe joins its dirs natively: `/usr/bin\git` on Windows.
+    let git = format!("2.39.5 · {}", Path::new("/usr/bin").join("git").display());
+    assert!(s.contains("✓ Git") && s.contains(&git), "{s}");
     assert!(s.contains("✕ GitHub CLI"), "{s}");
     assert!(s.contains("brew install gh"), "{s}");
     assert!(s.contains("brew install --cask claude-code") && s.contains("brew install --cask codex"), "{s}");

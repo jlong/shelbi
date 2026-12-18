@@ -126,6 +126,7 @@ use crate::app::{CloseWindow, ShelbiWindow};
 use crate::assets::{heroicon, icons};
 use crate::elements::progress_bar::progress_bar;
 use crate::elements::spinner;
+use crate::elements::window_controls;
 use crate::keys::chord_from_keystroke;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
@@ -782,7 +783,7 @@ impl Render for TrackerConnectView {
         // only Add API key's field and Importing's progress sit in the
         // middle.
         let centered = steps::centered(self.flow.step());
-        div()
+        let content = div()
             .id("tracker-connect")
             .debug_selector(|| "tracker-connect".into())
             .role(Role::Dialog)
@@ -840,7 +841,8 @@ impl Render for TrackerConnectView {
                             .child(e)
                     })),
             )
-            .children(footer)
+            .children(footer);
+        window_controls::over(content, window_controls::Buttons::Close, &theme, window)
     }
 }
 

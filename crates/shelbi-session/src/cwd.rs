@@ -17,16 +17,37 @@
 //!
 //! [`InfoData::cwd`](shelbi_proto::InfoData::cwd) stays the spawn cwd, for
 //! compatibility.
+//!
+//! On Windows a ConPTY has no foreground process group and Shelbi has no
+//! process cwd lookup there, so rule 2 never answers: a local OSC 7, else the
+//! spawn cwd.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use shelbi_proto::{CwdData, CwdSource};
 
 use crate::procinfo;
+
+/// A PTY master descriptor (`-1` when there is none, as on Windows).
+pub type MasterFd = i32;
+
+/// A decoded OSC 7 path as a `PathBuf`. On Unix any bytes are a path. On
+/// Windows the path must be UTF-8, and a drive path arrives as `/C:/dir`
+/// (the URL form), so the leading `/` is dropped.
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(windows)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    let s = String::from_utf8(bytes).ok()?;
+    let b = s.as_bytes();
+    let drive = b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':';
+    Some(PathBuf::from(if drive { &s[1..] } else { &s[..] }))
+}
 
 /// The URL schemes an OSC 7 body may use: the standard `file`, and kitty's
 /// `kitty-shell-cwd` (same shape, unencoded path).
@@ -51,7 +72,7 @@ pub fn parse_osc7(body: &[u8], local: &str) -> Option<PathBuf> {
     // A query or fragment is not part of the path.
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let decoded = percent_decode(path)?;
-    let dir = PathBuf::from(OsString::from_vec(decoded));
+    let dir = path_from_bytes(decoded)?;
     dir.is_absolute().then_some(dir)
 }
 
@@ -98,21 +119,12 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// This machine's host name (`gethostname`), read once. Empty if unreadable,
-/// which leaves only an empty host or `localhost` counted as local.
+/// This machine's host name ([`shelbi_core::platform::hostname`]), read once.
+/// Empty if unreadable, which leaves only an empty host or `localhost` counted
+/// as local.
 pub fn local_hostname() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        let mut buf = [0u8; 256];
-        // SAFETY: `gethostname` writes at most `buf.len()` bytes into a buffer
-        // we own; the result is read only up to its NUL.
-        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-        if rc != 0 {
-            return String::new();
-        }
-        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..len]).into_owned()
-    })
+    NAME.get_or_init(|| shelbi_core::platform::hostname().unwrap_or_default())
 }
 
 /// The last local OSC 7, with the foreground process group that held the
@@ -126,7 +138,7 @@ struct Reported {
 /// What a session tracks to answer `cwd`: the PTY master (for `tcgetpgrp`), its
 /// child, its spawn cwd, and the last local OSC 7.
 pub struct LiveDir {
-    master_fd: RawFd,
+    master_fd: MasterFd,
     child_pid: i32,
     spawn: PathBuf,
     reported: Mutex<Option<Reported>>,
@@ -135,7 +147,7 @@ pub struct LiveDir {
 impl LiveDir {
     /// Track the session whose PTY master is `master_fd` (valid for as long as
     /// the session holds its master) and whose child is `child_pid`.
-    pub fn new(master_fd: RawFd, child_pid: i32, spawn: PathBuf) -> Self {
+    pub fn new(master_fd: MasterFd, child_pid: i32, spawn: PathBuf) -> Self {
         Self {
             master_fd,
             child_pid,
@@ -202,6 +214,7 @@ mod tests {
     const HOST: &str = "mbp.local";
 
     #[test]
+    #[cfg(unix)] // Unix paths; see `windows_drive_paths_are_read`.
     fn osc7_with_an_empty_or_local_host_is_read() {
         for body in [
             "7;file:///Users/me/src",
@@ -221,6 +234,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn osc7_from_another_host_is_not_read() {
         for body in [
             "7;file://build-box/home/me",
@@ -235,7 +249,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn osc7_paths_are_percent_decoded() {
+        use std::os::unix::ffi::OsStringExt;
         assert_eq!(
             parse_osc7(b"7;file://mbp/Users/me/My%20Project%2Fsub", HOST),
             Some(PathBuf::from("/Users/me/My Project/sub"))
@@ -248,6 +264,22 @@ mod tests {
             parse_osc7(b"7;file:///srv/app?x=1#y", HOST),
             Some(PathBuf::from("/srv/app"))
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_drive_paths_are_read() {
+        assert_eq!(
+            parse_osc7(b"7;file://mbp/C:/Users/me/My%20Project", HOST),
+            Some(PathBuf::from("C:/Users/me/My Project"))
+        );
+        assert_eq!(
+            parse_osc7(b"7;file:///d:/src", HOST),
+            Some(PathBuf::from("d:/src"))
+        );
+        // An MSYS-style `/c/...` path is not a Windows path: not read.
+        assert_eq!(parse_osc7(b"7;file:///c/Users/me", HOST), None);
+        assert_eq!(parse_osc7(b"7;file://build-box/C:/src", HOST), None);
     }
 
     #[test]

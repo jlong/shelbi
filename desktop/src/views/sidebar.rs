@@ -66,10 +66,19 @@ const TRAFFIC_LIGHT_BUTTON: f32 = 14.0;
 const TRAFFIC_LIGHT_CENTER: f32 = 26.0;
 /// The traffic lights' right edge (three buttons, 9pt apart), for the
 /// collapsed sidebar's toggle beside them. Linux draws no window buttons
-/// (Hyprland has none), so there the room is nothing and the tabs and the
+/// (Hyprland has none) and Windows' are on the right, so there the room is nothing and the tabs and the
 /// toggle start at the window's edge plus their own gap.
 pub const TRAFFIC_LIGHTS_RIGHT: f32 = if crate::keys::MAC {
     TRAFFIC_LIGHT_CENTER - TRAFFIC_LIGHT_BUTTON / 2.0 + 3.0 * TRAFFIC_LIGHT_BUTTON + 2.0 * 9.0
+} else {
+    0.0
+};
+/// The room the window's own buttons take at the right end of its top row
+/// (`elements::window_controls`): minimize, maximize and close on Windows,
+/// which every titlebar row keeps clear. Nothing elsewhere: macOS has the
+/// traffic lights on the left, Linux has no buttons.
+pub const WINDOW_CONTROLS_W: f32 = if cfg!(windows) {
+    3.0 * crate::elements::window_controls::BUTTON_W
 } else {
     0.0
 };
@@ -1818,7 +1827,7 @@ mod tests {
             assert_eq!(TRAFFIC_LIGHTS_RIGHT, 79.0);
             assert_eq!(BESIDE_TRAFFIC_LIGHTS, 91.0, "Figma's 12pt gap past the zoom button");
         } else {
-            assert_eq!(TRAFFIC_LIGHTS_RIGHT, 0.0, "no window buttons on Linux");
+            assert_eq!(TRAFFIC_LIGHTS_RIGHT, 0.0, "no window buttons on the left off macOS");
             assert_eq!(BESIDE_TRAFFIC_LIGHTS, 12.0, "the same 12pt gap, from the edge");
         }
     }

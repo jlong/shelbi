@@ -866,6 +866,8 @@ mod tests {
     #[test]
     fn json_and_markdown_carry_attachments_with_absolute_paths() {
         let e = with_files();
+        // The entry dir joined with the relative path, in this OS's form.
+        let abs = Path::new("/h/projects/p/changelog").join("assets/2026-10-28-213005-changelog/bench.csv");
         let stored = vec![StoredAttachment {
             absolute: PathBuf::from("/h/projects/p/changelog/assets/2026-10-28-213005-changelog/bench.csv"),
             attachment: e.attachments[1].clone(),
@@ -878,7 +880,7 @@ mod tests {
                 "name": "bench.csv",
                 "kind": "file",
                 "size": 12288,
-                "path": "/h/projects/p/changelog/assets/2026-10-28-213005-changelog/bench.csv",
+                "path": abs.display().to_string(),
                 "relative_path": "assets/2026-10-28-213005-changelog/bench.csv",
             })
         );
@@ -887,9 +889,7 @@ mod tests {
         let md = render_markdown(&e, REPO);
         assert!(md.contains("![Board](assets/2026-10-28-213005-changelog/board.png)\n"), "{md}");
         assert!(
-            md.ends_with(
-                "\nAttachments:\n\n- [bench.csv](</h/projects/p/changelog/assets/2026-10-28-213005-changelog/bench.csv>) (12 KB)\n"
-            ),
+            md.ends_with(&format!("\nAttachments:\n\n- [bench.csv](<{}>) (12 KB)\n", abs.display())),
             "{md}"
         );
         assert_eq!(

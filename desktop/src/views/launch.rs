@@ -85,6 +85,7 @@ use crate::app::CloseWindow;
 use crate::assets::{heroicon, icons};
 use crate::elements::placed::placed;
 use crate::elements::spinner;
+use crate::elements::window_controls;
 use crate::keys::chord_from_keystroke;
 use crate::machine_registry::MachineRegistry;
 use crate::platform::launch::{services, tailnet_peers, Booted, BootstrapDaemon, LaunchServices};
@@ -1340,7 +1341,7 @@ impl Focusable for LaunchView {
 }
 
 impl Render for LaunchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let right = match self.state(cx) {
             // Each column paints its own surface: one coat of the glass each
@@ -1351,7 +1352,7 @@ impl Render for LaunchView {
         // ⌘W cancels the dialog first, then closes the launch window; in a
         // tab, with no dialog, it is the window's (it closes the tab).
         let close_here = self.host == Host::Window || self.dialog.is_some();
-        div()
+        let content = div()
             .id("launch")
             .debug_selector(|| "launch".into())
             .track_focus(&self.focus)
@@ -1371,7 +1372,12 @@ impl Render for LaunchView {
             .child(self.render_welcome(&theme, cx))
             .child(right)
             .children(self.render_menu(&theme, cx))
-            .children(self.dialog())
+            .children(self.dialog());
+        match self.host {
+            Host::Window => window_controls::over(content, window_controls::Buttons::Close, &theme, window),
+            // In a New tab, the window around it has them.
+            Host::Tab => content.into_any_element(),
+        }
     }
 }
 

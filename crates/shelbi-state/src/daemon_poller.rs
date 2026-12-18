@@ -5,7 +5,6 @@
 //! process can't poll beside the daemon that has taken over
 //! (`docs/removing-tmux/phase3-daemon.md`, "Per-project pollers").
 
-use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 
 use shelbi_core::Result;
@@ -53,16 +52,13 @@ pub fn acquire_poller_lock(project: &str) -> Result<Option<PollerLock>> {
         .write(true)
         .open(&path)
         .map_err(shelbi_core::Error::Io)?;
-    // SAFETY: `flock` on a valid fd we own; no memory is dereferenced.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Ok(Some(PollerLock {
+    match shelbi_core::platform::try_lock_file(&file, shelbi_core::platform::LockKind::Exclusive) {
+        Ok(true) => Ok(Some(PollerLock {
             _file: file,
             project: project.to_string(),
-        }))
-    } else {
+        })),
         // Any failure to acquire (EWOULDBLOCK and friends) means a live holder.
-        Ok(None)
+        Ok(false) | Err(_) => Ok(None),
     }
 }
 

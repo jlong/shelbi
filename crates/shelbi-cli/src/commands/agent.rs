@@ -636,7 +636,7 @@ statuses:
 
     #[test]
     fn edit_invokes_editor_on_existing_agent() {
-        // Point EDITOR at /usr/bin/true so the spawn step is a successful
+        // Point EDITOR at a no-op (`true`) so the spawn step is a successful
         // no-op — we can't realistically launch a real $EDITOR from a unit
         // test.
         let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -645,7 +645,7 @@ statuses:
         // VISUAL takes precedence over EDITOR in the shared resolver, so
         // clear it to keep this test pinned to the EDITOR we set.
         std::env::remove_var("VISUAL");
-        std::env::set_var("EDITOR", "/usr/bin/true");
+        std::env::set_var("EDITOR", crate::commands::test_support::noop_editor());
         new("p", "qa").unwrap();
         edit("p", "qa").unwrap();
         std::env::remove_var("EDITOR");

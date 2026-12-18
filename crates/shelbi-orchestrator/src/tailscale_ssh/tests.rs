@@ -157,7 +157,7 @@ impl RemoteSsh for Sessions {
 
     fn open_relay(&self, _: &Host, _: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
         let root = self.root.path().to_path_buf();
-        let (hub, relay) = std::os::unix::net::UnixStream::pair().map_err(Error::Io)?;
+        let (hub, relay) = shelbi_core::platform::ipc::UnixStream::pair().map_err(Error::Io)?;
         let relay_read = relay.try_clone().map_err(Error::Io)?;
         let server = std::thread::spawn(move || {
             let _ = shelbi_client::serve_relay(Box::new(relay_read), Box::new(relay), &root);

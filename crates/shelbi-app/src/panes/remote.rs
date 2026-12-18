@@ -78,6 +78,9 @@ pub enum PaneReply {
 /// side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+// A one-off reply, never stored in bulk. `Gone` sits just past the lint's
+// 200-byte line on Windows only, where paths and times are larger.
+#[allow(clippy::large_enum_variant)]
 pub enum FarProbe {
     Live,
     Exiting,

@@ -22,6 +22,10 @@ the running app. The running app sets its Dock icon to the chosen one
 and the moment the user picks, and About (the desktop's and the TUI's) draws
 the chosen one.
 
+On Windows the executable wears Command Grille drawn for Windows, flat and
+to the edge of its square (`packaging/windows/`, whose README has why and
+how it's made), and the choice isn't applied at run time yet.
+
 ## What is here
 
 | File | What it is | Made by |

@@ -227,7 +227,7 @@ fn render_diff_command(template: &str, worktree: &std::path::Path, base: &str) -
 /// exit to an `Err` carrying git's stderr. Used for the merge-base lookup where
 /// a failure should surface, not be swallowed.
 fn git_capture(worktree: &std::path::Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git")
+    let out = shelbi_core::platform::command("git")
         .arg("-C")
         .arg(worktree)
         .args(args)
@@ -247,7 +247,7 @@ fn git_capture(worktree: &std::path::Path, args: &[&str]) -> Result<String> {
 /// key is unset (a non-zero `git config --get` exit) or blank. Used to probe
 /// for a configured diff tool without treating "unset" as a hard error.
 fn git_config_value(worktree: &std::path::Path, key: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = shelbi_core::platform::command("git")
         .arg("-C")
         .arg(worktree)
         .args(["config", "--get", key])
@@ -907,8 +907,6 @@ mod tests {
     /// also covered by `workspace::stop_review_server`'s test.)
     #[test]
     fn close_review_reaps_the_dev_server_and_frees_the_port() {
-        use std::os::unix::process::CommandExt;
-
         let _lock = crate::test_lock::acquire();
         let proj = format!("close-review-{}", std::process::id());
         let home = std::env::temp_dir().join(format!("shelbi-closerev-{}", std::process::id()));
@@ -923,23 +921,18 @@ mod tests {
 
         // Stand in for the `shelbi __review-serve` launch: a setsid session
         // leader (its own process group) that outlives the call until reaped.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg("sleep 300");
+        let mut cmd = shelbi_core::platform::sh_command("sleep 300");
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        // Safety: async-signal-safe `setsid` in the forked child before exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        shelbi_core::platform::detach_command(&mut cmd);
         let mut child = cmd.spawn().expect("spawn stub server");
         let pgid = child.id() as i32;
+        // Windows has no group probe; the leader stands for its tree.
+        #[cfg(unix)]
         let pgroup_alive = |pgid: i32| unsafe { libc::kill(-pgid, 0) == 0 };
+        #[cfg(windows)]
+        let pgroup_alive = |pgid: i32| shelbi_core::platform::pid_alive(pgid as u32);
 
         let path = shelbi_state::review_serve_pgid_path(&proj, "review-1").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

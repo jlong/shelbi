@@ -21,12 +21,13 @@ impl Fixture {
     /// A bare `origin.git`, and `hub/`, a clone with one commit on `main`.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        // `dunce` because std's canonicalize gives `\\?\C:\...` on Windows, which git can't use.
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let gitconfig = root.join("gitconfig");
         std::fs::write(
             &gitconfig,
             "[user]\n\tname = Test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n\
-             [commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[core]\n\thooksPath = /dev/null\n",
+             [commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[core]\n\thooksPath = /dev/null\n\tautocrlf = false\n",
         )
         .unwrap();
         let env = vec![

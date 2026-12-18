@@ -170,7 +170,7 @@ exit 0
 /// hooks`, which honors `core.hooksPath` on modern git. A relative
 /// result (the common case: `.git/hooks`) is joined onto `work_dir`.
 fn hooks_dir(work_dir: &Path) -> Result<PathBuf> {
-    let out = std::process::Command::new("git")
+    let out = shelbi_core::platform::command("git")
         .arg("-C")
         .arg(work_dir)
         .args(["rev-parse", "--git-path", "hooks"])

@@ -80,8 +80,8 @@ fn queued_batch(from: u64, through: u64) -> QueuedBatch {
 }
 
 fn sleeping_child() -> Child {
-    Command::new("sleep")
-        .arg("30")
+    Command::new(shelbi_core::platform::posix_shell())
+        .args(["-c", "exec sleep 30"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

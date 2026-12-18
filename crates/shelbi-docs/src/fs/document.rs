@@ -256,7 +256,7 @@ pub fn list_documents(folder_path: &Path) -> Result<Vec<Document>, FsError> {
 
         docs.push(Document {
             path: path.to_string_lossy().into_owned(),
-            relative_path: relative.to_string_lossy().into_owned(),
+            relative_path: crate::fs::paths::rel_to_slash(&relative),
             title: None,
             size_bytes: metadata.len(),
             modified_at,

@@ -25,7 +25,8 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -83,7 +84,7 @@ impl Request {
     /// tests.
     pub fn new(turn: Turn, lease: Duration, most: Duration, ssh_port: u16) -> io::Result<Request> {
         let mut random = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        shelbi_core::platform::random_bytes(&mut random)?;
         let token = random.iter().map(|b| format!("{b:02x}")).collect();
         let ms = |d: Duration| d.as_millis() as u64;
         Ok(Request { turn, token, lease_ms: ms(lease), most_ms: ms(most), ssh_port })
@@ -217,6 +218,12 @@ fn serves_ssh(cli: &Path) -> Result<bool, Cannot> {
     cli::serves_ssh(cli).ok_or(Cannot::Failed { said })
 }
 
+#[cfg(windows)]
+fn user_name() -> String {
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+#[cfg(unix)]
 fn user_name() -> String {
     // SAFETY: `getpwuid` returns null or a record that stays valid until the
     // next call, and nothing else in this short-lived process makes one.
@@ -284,11 +291,18 @@ pub fn start(request: &Request, shelbi: &Path) -> Answer {
 }
 
 /// Start a holder that outlives this process and its connection, and return
-/// what it says first.
+/// what it says first. Not on Windows yet: the holder must outlive the SSH
+/// session that starts it, which needs a detached spawn and an undo there.
+#[cfg(windows)]
+fn leave(_shelbi: &Path, _held: &[u8]) -> io::Result<Answer> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "a Windows machine can't turn its Tailscale SSH server on or off from Shelbi yet"))
+}
+
+#[cfg(unix)]
 fn leave(shelbi: &Path, held: &[u8]) -> io::Result<Answer> {
     use std::os::unix::process::CommandExt;
 
-    let mut command = Command::new(shelbi);
+    let mut command = shelbi_core::platform::command(shelbi);
     command.args([COMMAND, "hold"]).current_dir("/");
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     // SAFETY: `setsid` is async-signal-safe and touches no memory.
@@ -349,6 +363,7 @@ impl Lease {
 /// Set when the process is told to end.
 static TOLD_TO_END: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn told_to_end(_: libc::c_int) {
     TOLD_TO_END.store(true, Ordering::SeqCst);
 }
@@ -358,20 +373,25 @@ extern "C" fn told_to_end(_: libc::c_int) {
 pub fn hold(stdin: impl Read) -> io::Result<()> {
     let held: Held = serde_json::from_reader(stdin)?;
     // Before anything is changed, so that being told to end always undoes it.
+    #[cfg(unix)]
     for signal in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: the handler only stores an atomic.
         unsafe { libc::signal(signal, told_to_end as *const () as libc::sighandler_t) };
     }
     // SAFETY: as above, with no handler at all.
+    #[cfg(unix)]
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
 
     let answer = |answer: &Answer| {
         println!("{}", serde_json::to_string(answer).expect("an answer is JSON"));
         // Whoever started this waits for the end of its output.
-        let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
-        use std::os::fd::AsRawFd;
-        // SAFETY: both are open descriptors of this process.
-        unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) };
+        #[cfg(unix)]
+        {
+            let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+            use std::os::fd::AsRawFd;
+            // SAFETY: both are open descriptors of this process.
+            unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) };
+        }
         Ok::<_, io::Error>(())
     };
     let lock = crate::ssh_control_dir().map(|dir| dir.join("tailnet-lease.lock"));

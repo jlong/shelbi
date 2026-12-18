@@ -30,6 +30,7 @@
 //! Everything is synchronous (std threads, no async runtime); the CLI, the
 //! hub protocol and the UIs live elsewhere.
 
+mod command;
 pub mod doc_rename;
 pub mod domain;
 pub mod frontmatter;

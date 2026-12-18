@@ -363,6 +363,20 @@ pub enum Again {
     Check,
 }
 
+/// Why nothing can change at a machine from this hub, when it can't:
+/// [`shelbi_ssh::ssh_supported`] refuses SSH on Windows, and every change runs
+/// over it.
+pub fn unsupported_here() -> Option<Failed> {
+    let refused = shelbi_ssh::ssh_supported().err()?;
+    Some(Failed {
+        message: format!("{refused}, so Shelbi can't change Tailscale SSH at a machine from this computer."),
+        steps: Vec::new(),
+        policy: None,
+        again: Again::No,
+        setup: None,
+    })
+}
+
 /// A change that didn't work, in words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
@@ -775,7 +789,9 @@ impl Shared {
 
 impl SshDialog {
     /// Ask about turning it on or off at `machine`. Nothing runs yet. `shells`
-    /// is how many this app has open there.
+    /// is how many this app has open there. On a hub that can't reach machines
+    /// over SSH (Windows) it says why not instead, with only Close
+    /// ([`unsupported_here`]).
     pub fn ask(
         machine: &Machine,
         turn: Turn,
@@ -785,7 +801,25 @@ impl SshDialog {
         spawn: Spawn,
         changed: Changed,
     ) -> SshDialog {
-        let view = View::ask(&machine.name, turn, shells);
+        Self::ask_on(unsupported_here(), machine, turn, shells, actions, installer, spawn, changed)
+    }
+
+    /// [`ask`](Self::ask), `refused` in place of this hub's own answer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ask_on(
+        refused: Option<Failed>,
+        machine: &Machine,
+        turn: Turn,
+        shells: usize,
+        actions: Arc<dyn SshActions>,
+        installer: Arc<dyn HostInstaller>,
+        spawn: Spawn,
+        changed: Changed,
+    ) -> SshDialog {
+        let mut view = View::ask(&machine.name, turn, shells);
+        if let Some(refused) = refused {
+            view.phase = Phase::Failed(refused);
+        }
         let state = Arc::new(Mutex::new(State { view, cancel: Arc::default(), revision: 0 }));
         let shared = Shared { host: machine.host.clone(), state, actions, spawn, changed };
         SshDialog { shared, installer, setup: None }

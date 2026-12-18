@@ -1,10 +1,10 @@
 //! Real-PTY attach-replay tests exercising the production path end to end:
-//! a genuine `/bin/sh` child on a real PTY, output split at parser-rest
-//! boundaries exactly as the session reader splits it
+//! a genuine POSIX `sh` child on a real PTY (ConPTY on Windows), output split
+//! at parser-rest boundaries exactly as the session reader splits it
 //! ([`shelbi_session::output_split::RestSplitter`]), fed into the production
 //! [`shelbi_session::emulator::Emulator`], then serialized by
 //! [`shelbi_session::emulator::Emulator::replay`] and replayed into a fresh
-//! client emulator. No external binary beyond `/bin/sh`.
+//! client emulator. No external binary beyond `sh`.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -20,14 +20,26 @@ const ROWS: u16 = 24;
 /// rest boundaries (as the session does) and feeds a "session" emulator, while
 /// recording every rest-aligned frame so a "client" can replay them later.
 struct PtySession {
-    writer: Box<dyn Write + Send>,
+    // Only the Unix-only tests write input (see the gates below).
+    #[cfg_attr(windows, allow(dead_code))]
+    writer: std::sync::Arc<std::sync::Mutex<Box<dyn Write + Send>>>,
     session: Emulator,
     reader: std::sync::mpsc::Receiver<Vec<u8>>,
     _child: Box<dyn portable_pty::Child + Send + Sync>,
+    // Held for the session's life: dropping a ConPTY master closes the
+    // pseudoconsole (and ends the child), unlike a Unix master whose cloned
+    // reader keeps the PTY open.
+    _master: Box<dyn portable_pty::MasterPty + Send>,
 }
 
 impl PtySession {
+    #[cfg_attr(windows, allow(dead_code))]
     fn start() -> Self {
+        Self::start_with("stty raw -echo 2>/dev/null; exec cat")
+    }
+
+    /// Start the PTY running `sh -c script`.
+    fn start_with(script: &str) -> Self {
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -40,15 +52,20 @@ impl PtySession {
         // `cat` in raw mode echoes exactly the bytes we write, with no tty
         // cooking or echo, so the test injects arbitrary terminal output
         // (escape sequences included) straight into the session's output stream.
-        let mut cmd = CommandBuilder::new("/bin/sh");
+        let mut cmd = CommandBuilder::new(shelbi_core::platform::posix_shell());
         cmd.arg("-c");
-        cmd.arg("stty raw -echo 2>/dev/null; exec cat");
+        cmd.arg(script);
         let child = pair.slave.spawn_command(cmd).expect("spawn");
         drop(pair.slave);
-        let writer = pair.master.take_writer().expect("writer");
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(
+            pair.master.take_writer().expect("writer"),
+        ));
         let mut reader = pair.master.try_clone_reader().expect("reader");
 
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let answer = writer.clone();
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answered_in_reader = answered.clone();
         std::thread::spawn(move || {
             let mut splitter = RestSplitter::new();
             let mut buf = [0u8; 4096];
@@ -56,6 +73,13 @@ impl PtySession {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        // ConPTY opens with a cursor-position query and holds
+                        // output until it is answered (the session's responder
+                        // does this in production).
+                        if cfg!(windows) && buf[..n].windows(4).any(|w| w == b"\x1b[6n") {
+                            let _ = answer.lock().unwrap().write_all(b"\x1b[1;1R");
+                            answered_in_reader.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         let piece = splitter.push(&buf[..n]);
                         if !piece.is_empty() && tx.send(piece).is_err() {
                             break;
@@ -69,24 +93,38 @@ impl PtySession {
             }
         });
 
+        // Don't write before that query is answered: ConPTY isn't reading its
+        // input yet, so a large write would block while holding the writer the
+        // reader needs to answer with.
+        if cfg!(windows) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !answered.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         PtySession {
             writer,
             session: Emulator::new(COLS, ROWS),
             reader: rx,
             _child: child,
+            _master: pair.master,
         }
     }
 
     /// Write raw bytes for the child (raw `cat`) to echo back into the output
     /// stream verbatim.
+    #[cfg_attr(windows, allow(dead_code))]
     fn emit(&mut self, bytes: &[u8]) {
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        let mut writer = self.writer.lock().unwrap();
+        let _ = writer.write_all(bytes);
+        let _ = writer.flush();
     }
 
     /// Wait until the child has entered raw mode and is echoing, so that escape
     /// bytes written afterward are not mangled by the initial cooked-mode line
     /// discipline. Then wipe the handshake noise from the (normal) screen.
+    #[cfg_attr(windows, allow(dead_code))]
     fn wait_ready(&mut self) {
         const SENTINEL: &str = "RT_REPLAY_READY";
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -143,6 +181,10 @@ fn client_from_replay(session: &Emulator) -> Emulator {
 // ---------------------------------------------------------------------------
 // Real PTY, full-screen program: reattach reproduces the screen.
 // ---------------------------------------------------------------------------
+// Unix only (as are the next two): ConPTY doesn't pass the program's own bytes
+// through. Conhost interprets them and re-renders its buffer, so alternate-screen
+// switches and kitty keyboard modes never reach the session's stream.
+#[cfg(unix)]
 #[test]
 fn real_pty_fullscreen_reattach_reproduces_screen() {
     let mut s = PtySession::start();
@@ -166,6 +208,7 @@ fn real_pty_fullscreen_reattach_reproduces_screen() {
 // ---------------------------------------------------------------------------
 // Real PTY: attach while a full-screen program is open, quit it, shell intact.
 // ---------------------------------------------------------------------------
+#[cfg(unix)]
 #[test]
 fn real_pty_quit_fullscreen_reveals_shell_underneath() {
     let mut s = PtySession::start();
@@ -196,6 +239,7 @@ fn real_pty_quit_fullscreen_reveals_shell_underneath() {
 // ---------------------------------------------------------------------------
 // Real PTY: the kitty keyboard protocol survives replay.
 // ---------------------------------------------------------------------------
+#[cfg(unix)]
 #[test]
 fn real_pty_keyboard_protocol_survives_replay() {
     let mut s = PtySession::start();
@@ -223,17 +267,28 @@ fn real_pty_keyboard_protocol_survives_replay() {
 // ---------------------------------------------------------------------------
 #[test]
 fn real_pty_no_loss_or_duplication_across_replay_live_boundary() {
-    let mut s = PtySession::start();
     // Emit a long, escape-sequence-dense stream (colored, numbered lines). The
     // reader's PTY read boundaries fall arbitrarily across these sequences, so
     // frames are torn unless the rest-splitter frames them at Ground. The
     // background reader drains the echo concurrently, so these writes never
     // block.
-    for i in 0..400u32 {
-        let line = format!("\x1b[3{}mrow-{:03}-\x1b[0mxy\r\n", i % 8, i);
-        s.emit(line.as_bytes());
-    }
-    s.emit(b"STREAM_DONE\r\n");
+    #[cfg(unix)]
+    let mut s = {
+        let mut s = PtySession::start();
+        for i in 0..400u32 {
+            let line = format!("\x1b[3{}mrow-{:03}-\x1b[0mxy\r\n", i % 8, i);
+            s.emit(line.as_bytes());
+        }
+        s.emit(b"STREAM_DONE\r\n");
+        s
+    };
+    // ConPTY mangles escape sequences arriving as *input*, so on Windows the
+    // child prints the same stream itself. What reaches the session is conhost's
+    // re-rendering of it, which is just as dense and is what production sees.
+    #[cfg(windows)]
+    let mut s = PtySession::start_with(
+        r"i=0; while [ $i -lt 400 ]; do printf '\033[3%dmrow-%03d-\033[0mxy\r\n' $((i % 8)) $i; i=$((i + 1)); done; printf 'STREAM_DONE\r\n'; exec cat",
+    );
 
     // Pump the first portion into the session, then snapshot a replay — this is
     // the moment a client attaches.
@@ -259,7 +314,8 @@ fn real_pty_no_loss_or_duplication_across_replay_live_boundary() {
 
     assert!(
         s.session.visible_text().contains("STREAM_DONE"),
-        "precondition: the whole stream was consumed"
+        "precondition: the whole stream was consumed: {:?}",
+        s.session.visible_text()
     );
     assert_eq!(
         s.session.visible_text(),

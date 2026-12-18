@@ -55,6 +55,27 @@ pub fn resolve_in_space(space_root: &Path, relative: &str) -> Result<PathBuf, Fs
     Ok(space_root.join(candidate))
 }
 
+/// Render a path relative to a root as a `/`-separated string.
+///
+/// Relative paths are identifiers, not filesystem paths: they are stored in
+/// settings, compared, handed to git and shown in UIs, so they must read the
+/// same on every platform. `to_string_lossy` would give `a\b` on Windows.
+pub fn rel_to_slash(relative: &Path) -> String {
+    // Callers fall back to the full path when `strip_prefix` fails; that is
+    // not an identifier, so keep it in the platform's own spelling.
+    if relative.has_root() {
+        return relative.to_string_lossy().into_owned();
+    }
+    let mut out = String::new();
+    for component in relative.components() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&component.as_os_str().to_string_lossy());
+    }
+    out
+}
+
 /// Format a Unix-epoch second count as a UTC ISO 8601 string of the
 /// form `YYYY-MM-DDTHH:MM:SSZ`. Used for `created_at` and
 /// `modified_at` fields exposed across FFI.

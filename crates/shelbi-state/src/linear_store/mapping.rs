@@ -316,9 +316,7 @@ pub(crate) fn strictly_between(v: f64, before: Option<f64>, after: Option<f64>) 
 /// creates (so an unknown-outcome create can be looked up by id).
 pub(crate) fn new_uuid() -> String {
     let mut bytes = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
-        .is_ok();
+    let filled = shelbi_core::platform::random_bytes(&mut bytes).is_ok();
     if !filled {
         let a = crate::github_store::comment_marker_token().to_le_bytes();
         let b = crate::github_store::comment_marker_token().to_le_bytes();

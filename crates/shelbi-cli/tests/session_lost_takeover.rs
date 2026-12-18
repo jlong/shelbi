@@ -14,7 +14,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ struct Home {
 
 impl Home {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from(format!("/tmp/shb-slt-{tag}-{}", std::process::id()));
+        let path = tmp_dir().join(format!("shb-slt-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(path.join(PROJECTS)).unwrap();
         // An open project keeps each generation from idling out mid-test.
@@ -301,3 +301,6 @@ fn a_plain_daemon_still_refuses_a_held_lock_immediately() {
     );
     assert!(holder.try_wait().expect("try_wait").is_none(), "holder untouched");
 }
+
+mod common;
+use common::tmp_dir;

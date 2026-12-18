@@ -1,7 +1,8 @@
 //! Real-PTY integration tests for the `shelbi __session` body ([`shelbi_session::run`]).
 //!
 //! These drive `run()` on a background thread against a genuine PTY with a real
-//! `/bin/sh` child (no external agent binary), covering the acceptance criteria:
+//! POSIX `sh` child (`/bin/sh`; Git for Windows' `sh.exe` under ConPTY on Windows;
+//! no external agent binary), covering the acceptance criteria:
 //! the on-disk layout and socket-path limit, the scrubbed child environment, the
 //! query responder answering with **no client attached**, `exit.json` /
 //! `final.txt` on child exit, process-group kill, and no descriptor leak.
@@ -10,11 +11,11 @@
 //! process-global env var, so the whole file runs under one serial lock.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use shelbi_core::platform::{self, ipc::UnixStream};
 use shelbi_proto::{Attach, Frame, Hello, Kill};
 use shelbi_session::{layout::SessionPaths, RunArgs};
 
@@ -64,7 +65,19 @@ fn wait_for<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T>
 }
 
 fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+    platform::pid_alive(pid as u32)
+}
+
+/// The POSIX shell the test children run under: `/bin/sh` on Unix, Git for
+/// Windows' `sh.exe` on Windows.
+fn sh() -> String {
+    platform::posix_shell().to_string_lossy().into_owned()
+}
+
+/// A path as a POSIX shell word. `sh` reads `\` as an escape, so Windows paths
+/// go `/`-separated (which MSYS accepts).
+fn sh_path(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
 }
 
 /// Join a `run()` thread with a hard deadline, returning `None` if it does not
@@ -195,6 +208,8 @@ impl RunningSession {
             {
                 None
             }
+            // Windows doesn't report a missing socket file as `NotFound`.
+            Err(_) if !sock.exists() => None,
             Err(e) => panic!("connect: {e:?}"),
         })
         .expect("session accepts a connection within the deadline");
@@ -222,10 +237,15 @@ impl RunningSession {
 fn send_kill(sock: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        // Checked first: on Windows a connect to a missing socket file fails
+        // with a refusal, not `NotFound`, and would be retried.
+        if !sock.exists() {
+            return;
+        }
         match UnixStream::connect(sock) {
             Ok(mut s) => {
                 if let Ok(frame) = Frame::Kill(Kill {
-                    signal: Some(libc::SIGKILL),
+                    signal: Some(platform::signal::SIGKILL),
                 })
                 .encode()
                 {
@@ -289,7 +309,7 @@ fn creates_layout_and_answers_hello_then_exits_on_kill() {
         dir.path(),
         90,
         30,
-        vec!["/bin/sh".into(), "-c".into(), "exec sleep 10".into()],
+        vec![sh(), "-c".into(), "exec sleep 10".into()],
     );
 
     // meta.json, lock, sock all present; socket path under the limit.
@@ -302,7 +322,7 @@ fn creates_layout_and_answers_hello_then_exits_on_kill() {
     )
     .unwrap();
     assert_eq!(meta.name, "demo/ws/alpha");
-    assert_eq!(meta.argv, vec!["/bin/sh", "-c", "exec sleep 10"]);
+    assert_eq!(meta.argv, vec![sh().as_str(), "-c", "exec sleep 10"]);
     assert_eq!(meta.protocol_version, shelbi_proto::PROTOCOL_VERSION);
 
     // Hello handshake over the socket.
@@ -327,6 +347,7 @@ fn creates_layout_and_answers_hello_then_exits_on_kill() {
     sess.kill_and_join().unwrap();
     assert!(sess.paths.exit().exists(), "exit.json written on exit");
     assert!(sess.paths.final_txt().exists(), "final.txt written on exit");
+    assert!(!sess.paths.sock().exists(), "socket file removed on exit");
     // The lock is released once run() returns.
     assert!(!shelbi_session::lock::is_held(&sess.paths.lock()));
 }
@@ -339,14 +360,14 @@ fn child_gets_scrubbed_login_environment_with_shelbi_term_vars() {
     // Only shell builtins (echo) so this does not depend on the child's PATH.
     let script = format!(
         "echo \"T=$TERM C=$COLORTERM P=$TERM_PROGRAM M=${{TMUX:-none}}\" > {}; exec sleep 10",
-        out.display()
+        sh_path(&out)
     );
     let mut sess = RunningSession::start(
         "demo/shell/alpha",
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
     );
 
     let body = wait_for(SETTLE, || {
@@ -368,13 +389,13 @@ fn pane_env_reaches_the_child() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("env.txt");
     let script = format!(
-        "echo \"PANE=$SHELBI_PANE PROJECT=$SHELBI_PROJECT T=$TERM_PROGRAM\" > {}; exec sleep 10",
+        "echo \"PANE=$SHELBI_PANE PROJECT=$SHELBI_PROJECT T=$TERM_PROGRAM\" > '{}'; exec sleep 10",
         out.display()
     );
     let mut sess = RunningSession::start_pane(
         "demo/pane/k3v7q2xa",
         dir.path(),
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
         vec![
             ("SHELBI_PANE".into(), "k3v7q2xa".into()),
             ("SHELBI_PROJECT".into(), "demo".into()),
@@ -402,6 +423,10 @@ fn pane_env_reaches_the_child() {
 /// An OSC interrupted by an ESC used to wedge the splitter and the responder
 /// together: the query never reached the responder, which would have ignored it
 /// anyway, so a program waiting on its cursor position hung.
+// Unix only (with the next test): ConPTY answers DSR/DA queries itself from
+// conhost's buffer and never forwards them, so the session's responder isn't
+// what replies there.
+#[cfg(unix)]
 #[test]
 fn a_query_after_an_esc_interrupted_osc_is_answered() {
     let _g = serial();
@@ -409,14 +434,14 @@ fn a_query_after_an_esc_interrupted_osc_is_answered() {
     let out = dir.path().join("reply.bin");
     let script = format!(
         "stty raw -echo 2>/dev/null; printf '\\033]0;x\\033[31m\\033[6n'; /usr/bin/head -c 6 > {}; sleep 10",
-        out.display()
+        sh_path(&out)
     );
     let mut sess = RunningSession::start(
         "demo/ws/wedge",
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
     );
 
     let reply = wait_for(SETTLE, || std::fs::read(&out).ok().filter(|b| b.len() >= 6));
@@ -428,6 +453,7 @@ fn a_query_after_an_esc_interrupted_osc_is_answered() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn responder_answers_queries_with_no_client_attached() {
     let _g = serial();
@@ -443,14 +469,14 @@ fn responder_answers_queries_with_no_client_attached() {
     // forever. A real agent raw-modes the tty before querying for the same reason.
     let script = format!(
         "stty raw -echo 2>/dev/null; printf '\\033[6n\\033[c'; /usr/bin/head -c 15 > {}; sleep 10",
-        out.display()
+        sh_path(&out)
     );
     let mut sess = RunningSession::start(
         "demo/ws/query",
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
     );
 
     let reply = wait_for(SETTLE, || {
@@ -474,17 +500,19 @@ fn kill_reaches_the_whole_process_group() {
     let _g = serial();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("gc.txt");
-    // The child starts a grandchild in the same group and records its pid.
+    // The child starts a grandchild in the same group and records its pid. MSYS
+    // `$!` is an MSYS pid; `/proc/<pid>/winpid` maps it to the Windows one.
+    let pid_of_bg = if cfg!(windows) { "cat /proc/$!/winpid" } else { "echo $!" };
     let script = format!(
-        "sleep 300 & echo $! > {}; exec sleep 300",
-        out.display()
+        "sleep 300 & {pid_of_bg} > {}; exec sleep 300",
+        sh_path(&out)
     );
     let mut sess = RunningSession::start(
         "demo/ws/group",
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
     );
 
     let gc: i32 = wait_for(SETTLE, || {
@@ -502,6 +530,10 @@ fn kill_reaches_the_whole_process_group() {
     assert!(reaped.is_some(), "grandchild survived the group kill");
 }
 
+// Unix only: it counts the child's char-device fds via `/dev/fd`. A ConPTY child
+// holds console handles, not the master's descriptors, so there is no
+// equivalent leak to look for.
+#[cfg(unix)]
 #[test]
 fn no_descriptor_leaks_into_the_child() {
     let _g = serial();
@@ -514,14 +546,14 @@ fn no_descriptor_leaks_into_the_child() {
     // moves fd 1 and the shell saves the tty onto a high fd, skewing the count.
     let script = format!(
         "exec 3> {}; for f in /dev/fd/*; do n=${{f##*/}}; [ -c \"$f\" ] && echo $n >&3; done; exec 3>&-; exec sleep 10",
-        out.display()
+        sh_path(&out)
     );
     let mut sess = RunningSession::start(
         "demo/ws/fds",
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
     );
 
     let body = wait_for(SETTLE, || {
@@ -550,7 +582,7 @@ fn raw_output_log_is_written_only_when_enabled() {
         let mut sess = RunningSession::start_with_raw_log(
             "demo/ws/rawon",
             dir.path(),
-            vec!["/bin/sh".into(), "-c".into(), "printf RAWMARKER; exec sleep 10".into()],
+            vec![sh(), "-c".into(), "printf RAWMARKER; exec sleep 10".into()],
         );
         let has_marker = wait_for(SETTLE, || {
             std::fs::read(sess.paths.raw_log())
@@ -570,7 +602,7 @@ fn raw_output_log_is_written_only_when_enabled() {
             dir.path(),
             80,
             24,
-            vec!["/bin/sh".into(), "-c".into(), "printf RAWMARKER; exec sleep 10".into()],
+            vec![sh(), "-c".into(), "printf RAWMARKER; exec sleep 10".into()],
         );
         // Give the child a moment to produce output.
         std::thread::sleep(Duration::from_millis(300));
@@ -578,6 +610,86 @@ fn raw_output_log_is_written_only_when_enabled() {
         sess.kill_and_join().unwrap();
         assert!(!raw_exists, "raw log must not exist when the project did not enable it");
     }
+}
+
+/// A capture switched on in a running session (its marker file) records the
+/// screen it began on and the output after, and replaying the file rebuilds
+/// the session's screen. Without the marker nothing is written.
+#[test]
+fn capture_switched_on_mid_session_replays_to_the_screen() {
+    use shelbi_session::{capture, capture_show};
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sess = RunningSession::start_with_raw_log(
+        "demo/ws/capture",
+        dir.path(),
+        vec![
+            sh(),
+            "-c".into(),
+            "printf BEFORE; sleep 3; printf AFTER; exec sleep 10".into(),
+        ],
+    );
+    let saw = |marker: &'static [u8]| {
+        let raw = sess.paths.raw_log();
+        move || {
+            std::fs::read(&raw)
+                .ok()
+                .filter(|b| b.windows(marker.len()).any(|w| w == marker))
+                .map(|_| ())
+        }
+    };
+    assert!(
+        wait_for(SETTLE, saw(b"BEFORE")).is_some(),
+        "the child never printed"
+    );
+    let captures = capture::captures_dir().unwrap();
+    let (file, _) = capture::capture_files(&captures, &sess.paths.id);
+    assert!(!file.exists(), "a capture must be off until asked for");
+
+    std::fs::write(capture::session_marker(&sess.paths.dir), b"").unwrap();
+    assert!(
+        wait_for(SETTLE, || file.exists().then_some(())).is_some(),
+        "the capture never began"
+    );
+    assert!(
+        wait_for(SETTLE, saw(b"AFTER")).is_some(),
+        "the child never printed AFTER"
+    );
+    let records = wait_for(SETTLE, || {
+        let recs = capture::read_file(&file).ok()?;
+        let after = recs.iter().any(|r| {
+            r.kind == capture::kind::OUTPUT && r.payload.windows(5).any(|w| w == b"AFTER")
+        });
+        after.then_some(recs)
+    })
+    .expect("the capture never recorded AFTER");
+    sess.kill_and_join().unwrap();
+
+    assert_eq!(records[0].kind, capture::kind::HEADER);
+    let header: serde_json::Value = serde_json::from_slice(&records[0].payload).unwrap();
+    assert_eq!(header["session"], "demo/ws/capture");
+    assert!(header["conpty"].is_string());
+    let state = records.iter().position(|r| r.kind == capture::kind::STATE);
+    let first_output = records.iter().position(|r| r.kind == capture::kind::OUTPUT);
+    assert!(
+        state.is_some() && state < first_output,
+        "the state must come before any output"
+    );
+
+    let shown = capture_show::replay(&records, &capture_show::ShowOptions::default());
+    let screen = shown.screen.expect("the replay reaches the end");
+    assert!(
+        screen.rows.iter().any(|r| r.contains("BEFOREAFTER")),
+        "replayed screen: {screen}"
+    );
+    assert!(
+        !shown
+            .findings
+            .iter()
+            .any(|f| matches!(f, capture_show::Finding::AttachDiffers { .. })),
+        "{:?}",
+        shown.findings
+    );
 }
 
 // --- connection lifecycle: no thread/fd leak on repeated attach, and a slow or
@@ -589,6 +701,18 @@ fn raw_output_log_is_written_only_when_enabled() {
 /// here as held descriptors. Portable across the session's platforms: Linux
 /// exposes `/proc/self/fd`, macOS `/dev/fd`. Reading the directory opens one
 /// transient fd, but it is counted identically on every call so deltas cancel.
+/// On Windows, the process's open handle count (sockets and thread handles
+/// included).
+#[cfg(windows)]
+fn open_fd_count() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut n = 0u32;
+    // SAFETY: the pseudo-handle needs no closing; `n` is ours.
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) };
+    n as usize
+}
+
+#[cfg(unix)]
 fn open_fd_count() -> usize {
     for dir in ["/proc/self/fd", "/dev/fd"] {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -633,7 +757,7 @@ fn repeated_attach_detach_does_not_leak_descriptors() {
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+        vec![sh(), "-c".into(), "exec sleep 60".into()],
     );
 
     // One full attach/detach: connect, handshake, subscribe, read the attach
@@ -696,7 +820,7 @@ fn a_silent_client_does_not_block_another_clients_hello() {
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), "exec yes".into()],
+        vec![sh(), "-c".into(), "exec yes".into()],
     );
 
     // One client attaches and then stops reading, wedging its own writer on the
@@ -825,7 +949,7 @@ fn bare_connect_and_drop_probes_do_not_leak() {
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+        vec![sh(), "-c".into(), "exec sleep 60".into()],
     );
 
     // Run the probes in bounded batches, draining each batch's handlers back to
@@ -905,7 +1029,7 @@ fn connect_and_hang_probes_do_not_leak() {
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+        vec![sh(), "-c".into(), "exec sleep 60".into()],
     );
 
     // Warm up (each probe held until the session reaps it), then baseline with no
@@ -981,14 +1105,14 @@ fn an_empty_input_claims_the_pty_size() {
     let size_file = dir.path().join("size");
     let script = format!(
         "while :; do stty size > {f}.tmp 2>/dev/null && mv {f}.tmp {f}; sleep 0.05; done",
-        f = size_file.display()
+        f = sh_path(&size_file)
     );
     let mut sess = RunningSession::start(
         "demo/ws/claim",
         dir.path(),
         80,
         24,
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
     );
     let pty_size = || std::fs::read_to_string(&size_file).ok().map(|s| s.trim().to_string());
     let send = |stream: &mut UnixStream, frame: Frame| {

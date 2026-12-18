@@ -228,7 +228,7 @@ pub(crate) fn write_release_repo(repo: &Path, now: DateTime<Utc>) -> PathBuf {
     std::fs::create_dir_all(repo).expect("create the release repository");
     let git = |args: &[&str], at: DateTime<Utc>| {
         let date = at.to_rfc3339();
-        let ok = std::process::Command::new("git")
+        let ok = shelbi_core::platform::command("git")
             .arg("-C")
             .arg(repo)
             .args(args)

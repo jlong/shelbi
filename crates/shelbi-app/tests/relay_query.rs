@@ -3,7 +3,6 @@
 //! in-process `serve_relay_with` answering through [`wire::handler`]. No SSH,
 //! no Shelbi home, no sessions.
 
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -11,6 +10,7 @@ use shelbi_app::changelog::ChangelogData;
 use shelbi_app::source::wire::{self, Answer, AskError, Querier, Query, QueryError};
 use shelbi_app::view::SidebarModel;
 use shelbi_client::{RelayChannel, RelayServices};
+use shelbi_core::platform::ipc::UnixStream;
 
 fn relay_answering(
     answer: impl Fn(Query, &mut dyn FnMut(Answer)) -> Result<Answer, QueryError> + Send + Sync + 'static,

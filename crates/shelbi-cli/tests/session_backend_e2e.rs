@@ -16,6 +16,7 @@
 //! unit test); a cargo test's `current_exe` is the harness, so the e2e uses the
 //! explicit-exe spawn to run the real session binary.
 
+// Unix only: agent runners are `#!/bin/sh` stubs and the asserts read Unix session env and exit status.
 #![cfg(unix)]
 
 use std::path::Path;

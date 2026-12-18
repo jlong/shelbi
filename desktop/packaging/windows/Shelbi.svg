@@ -1,0 +1,22 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+<!-- Command Grille for Windows: the four layers of assets/icon/Shelbi.icon,
+     flattened, in a rounded square that fills the whole frame (Windows draws
+     no mask or margin of its own). See README.md. -->
+<defs>
+<clipPath id="tile"><rect width="1024" height="1024" rx="205"/></clipPath>
+<linearGradient id="cobalt" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#2996FC"/>
+<stop offset="0.48" stop-color="#0962E5"/>
+<stop offset="1" stop-color="#0641B8"/>
+</linearGradient>
+</defs>
+<g clip-path="url(#tile)">
+<rect width="1024" height="1024" fill="url(#cobalt)"/>
+<rect x="299" width="190" height="1024" fill="#F3F7FF" fill-opacity="0.72"/>
+<rect x="535" width="190" height="1024" fill="#F3F7FF" fill-opacity="0.72"/>
+<path d="M512 260C636.318 260 750.839 284.587 835.767 326.168C918.056 366.458 985 429.702 985 512C985 594.298 918.056 657.542 835.767 697.832C750.839 739.413 636.318 764 512 764C387.682 764 273.161 739.413 188.233 697.832C105.944 657.542 39 594.298 39 512C39 429.702 105.944 366.458 188.233 326.168C273.161 284.587 387.682 260 512 260Z" fill="#DDECFF" fill-opacity="0.46"/>
+<ellipse cx="512" cy="512" rx="433" ry="212" fill="#052D69" fill-opacity="0.91"/>
+<path d="M348.476 378.269C340.097 369.91 326.133 369.91 317.755 378.269L287.034 410.308C278.655 418.667 278.655 431.204 287.034 439.562L376.404 512L287.034 584.438C278.655 592.796 278.655 605.333 287.034 613.692L317.755 645.731C326.133 654.09 340.097 654.09 348.476 645.731L485.324 531.502C497.892 520.358 497.892 503.642 485.324 492.498L348.476 378.269Z" fill="white"/>
+<rect x="534.75" y="579" width="238" height="67" rx="12" fill="white"/>
+</g>
+</svg>

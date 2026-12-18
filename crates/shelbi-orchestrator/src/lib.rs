@@ -145,6 +145,21 @@ pub(crate) mod test_lock {
             }
         }
     }
+
+    /// `path` as a POSIX shell names it, for a `PATH` entry in a stub's
+    /// `.profile`: as is on Unix; `/c/dir/bin` for `C:\dir\bin` on Windows,
+    /// where `:` separates `PATH` entries and a drive path won't parse.
+    pub fn sh_path(path: &std::path::Path) -> String {
+        let s = path.to_string_lossy();
+        if cfg!(windows) {
+            let mut chars = s.chars();
+            if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+                return format!("/{}{}", drive.to_ascii_lowercase(), chars.as_str().replace('\\', "/"));
+            }
+            return s.replace('\\', "/");
+        }
+        s.into_owned()
+    }
 }
 
 /// Bundled orchestrator system prompt. The template file lives in
@@ -488,7 +503,7 @@ fn last_screen_line<B: session_backend::SessionBackend>(
 /// palette's workspace entries — both call here so they can't drift.
 pub fn focus_workspace(project_name: &str, workspace_name: &str) -> Result<()> {
     let shelbi_bin = current_exe_string()?;
-    let out = std::process::Command::new(&shelbi_bin)
+    let out = shelbi_core::platform::command(&shelbi_bin)
         .args(["--project", project_name, "open", workspace_name])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -1369,8 +1384,12 @@ fn launch_with_bootstrap(
             );
         }
         let launch = shelbi_agent::launch_command(&resolved);
+        // Claude reads the instructions file itself. Inlining it with
+        // `"$(cat …)"` put the whole composed prompt (70+ KB) on the command
+        // line, past Windows' ~32 KB limit, so the spawn failed with
+        // "Argument list too long" before claude ever started.
         format!(
-            "{launch} --append-system-prompt \"$(cat {rel})\" {prompt}",
+            "{launch} --append-system-prompt-file {rel} {prompt}",
             rel = shelbi_agent::shell_escape(ORCH_AGENT_INSTRUCTIONS_REL),
             prompt = shelbi_agent::shell_escape(bootstrap_prompt),
         )
@@ -1603,8 +1622,28 @@ fn concat_shell_prompt_parts_with_system_skill(
     )
 }
 
+/// The shell a local launch runs its line under as a login shell
+/// (`<shell> -lc <line>`): `$SHELL`, else `/bin/sh`. On Windows it is always
+/// [`posix_shell`](shelbi_core::platform::posix_shell): launch lines are POSIX
+/// sh, and `$SHELL` there, when Git Bash sets it, is an MSYS path
+/// (`/usr/bin/bash`) a Win32 spawn can't start.
+pub(crate) fn local_login_shell() -> String {
+    #[cfg(unix)]
+    {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+    }
+    #[cfg(windows)]
+    {
+        shelbi_core::platform::posix_shell().to_string_lossy().into_owned()
+    }
+}
 
-
+/// [`posix_shell`](shelbi_core::platform::posix_shell) as a `&'static str`,
+/// for argv arrays.
+pub(crate) fn local_posix_sh() -> &'static str {
+    static SH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SH.get_or_init(|| shelbi_core::platform::posix_shell().to_string_lossy().into_owned())
+}
 
 /// Build the [`SpawnSpec`](shelbi_session::SpawnSpec) that runs the orchestrator
 /// as a **session process** — the session-backend analogue of
@@ -1653,7 +1692,7 @@ pub fn orchestrator_session_spec(
         "cd {wd} && SHELBI_PROJECT={proj} SHELBI_SESSION={sess} SHELBI_MANAGED_CONTEXT=1 exec {launch}",
     );
     // A login shell so the orchestrator inherits the user's PATH.
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let shell = local_login_shell();
     let (cols, rows) = session_process_backend::SessionProcessBackend::default_size();
     shelbi_session::SpawnSpec {
         env: Vec::new(),
@@ -1962,6 +2001,8 @@ mod instructions_awareness_tests {
     /// configuration skill is a skill, and the prompt is only the bootstrap.
     /// It runs on the project's own session; with the plugin staged, the
     /// layer names it and the launch tells it to play the orchestrator.
+    // Expects `/`-joined worktree paths; Windows joins with `\`.
+    #[cfg(unix)]
     #[test]
     fn opencode_orchestrator_launches_with_instructions_and_its_plugin() {
         let workdir = std::path::Path::new("/tmp/myapp");

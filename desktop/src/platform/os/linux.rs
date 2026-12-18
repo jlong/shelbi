@@ -43,6 +43,11 @@ pub const UPGRADE_COMMAND: &str = "yay -Syu shelbi-bin";
 /// the same version.
 pub const APP_UPGRADE_COMMAND: &str = "yay -Syu shelbi-desktop-bin shelbi-bin";
 
+/// The `curl` the update check runs (a dependency of the package).
+pub fn curl() -> PathBuf {
+    PathBuf::from("/usr/bin/curl")
+}
+
 /// Where Settings' Browse… starts: the executables.
 pub const BROWSE_START: &str = "/usr/bin";
 
@@ -190,6 +195,14 @@ pub fn adopt_login_shell() {
         std::env::set_var("SHELL", shell);
     }
 }
+
+/// The log goes to stderr (the journal, or the terminal): `false`.
+pub fn log_to_file() -> bool {
+    false
+}
+
+/// The terminal's streams are the process's own here: nothing to do.
+pub fn use_terminal() {}
 
 /// The uid this process runs as (the owner of its `/proc` entry).
 fn current_uid() -> Option<u32> {

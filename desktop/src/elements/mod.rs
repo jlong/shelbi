@@ -41,6 +41,9 @@
 //!
 //! [`window_drag`] marks the empty parts of the window's titlebar row that
 //! move the window (the window owns its titlebar drag, so tabs can drag).
+//!
+//! [`window_controls`] draws the minimize, maximize and close buttons on
+//! Windows, over the top right corner of every window.
 
 pub mod clamped_text;
 pub mod clocked_animation;
@@ -55,4 +58,5 @@ pub mod rotated_text;
 pub mod select;
 pub mod spinner;
 pub mod terminal;
+pub mod window_controls;
 pub mod window_drag;

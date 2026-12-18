@@ -5,6 +5,9 @@
 //! The older daemon is a stand-in on this test's own `hub.sock`: it answers the
 //! version handshake and has no pid file, so a restart that was really tried is
 //! refused and says so. Nothing here reaches a real daemon.
+//!
+//! Unix only: the stand-in daemon is a `std` Unix socket under `/tmp`.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;

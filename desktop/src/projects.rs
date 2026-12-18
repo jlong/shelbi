@@ -24,7 +24,7 @@
 //! does, through the CLI bootstrap found. See [`open_project`].
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use gpui::Global;
@@ -416,7 +416,7 @@ pub fn launch_project() -> Option<String> {
 /// The CLI does it rather than this process because spawning a session in
 /// process re-executes `current_exe()`, which here is the app.
 pub fn open_project(project: &str, cli: &Path, env: &Env) -> Result<(), String> {
-    let output = Command::new(cli)
+    let output = shelbi_core::platform::command(cli)
         .args(["--project", project, "orchestrate"])
         .env_clear()
         .envs(env)

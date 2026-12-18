@@ -442,7 +442,7 @@ fn session_name(project: &str, local_id: &str) -> String {
 /// A key for a job about to be registered ([`JobRemote::key`]).
 pub fn new_key() -> Result<String> {
     let mut bytes = [0u8; 4];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(Error::Io)?;
+    shelbi_core::platform::random_bytes(&mut bytes).map_err(Error::Io)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -544,9 +544,15 @@ pub fn run(dir: &Path) -> Result<()> {
                         // Passed on to the command, as `job cancel`'s own is on
                         // the hub (`job_exec::forward_signals`).
                         // SAFETY: plain kill(2) on this process.
+                        #[cfg(unix)]
                         unsafe {
                             libc::kill(libc::getpid(), libc::SIGTERM);
                         }
+                        // No signals to pass on: exiting closes the command's
+                        // kill-on-close Job Object, which ends it and all it
+                        // started.
+                        #[cfg(windows)]
+                        std::process::exit(1);
                     }
                     (reporter, canceled)
                 })

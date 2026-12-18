@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// How long one local git command may take.
@@ -235,7 +235,7 @@ impl Git {
         input: Option<&[u8]>,
         deadline: Duration,
     ) -> Result<Raw, GitError> {
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::command::command("git");
         cmd.arg("-C").arg(&self.dir);
         cmd.args(["-c", "core.quotepath=off"]);
         for c in &self.config {

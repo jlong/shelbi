@@ -31,10 +31,10 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use shelbi_core::platform::ipc::UnixStream;
 
 use crate::hub_socket_path;
 
@@ -339,10 +339,15 @@ mod tests {
 
     #[test]
     fn probe_classifies_hello_and_silent_listeners() {
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
         let _lock = crate::test_lock::LOCK.lock().unwrap();
-        // macOS caps Unix-socket paths at ~104 bytes; keep it short.
-        let sock = std::path::PathBuf::from(format!("/tmp/shb-hello-{}.sock", std::process::id()));
+        // macOS caps Unix-socket paths at ~104 bytes; keep it short. Windows
+        // has no `/tmp`; its temp dir is short enough.
+        #[cfg(unix)]
+        let tmp = std::path::PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let tmp = std::env::temp_dir();
+        let sock = tmp.join(format!("shb-hello-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let prev = std::env::var("SHELBI_HUB_SOCK").ok();

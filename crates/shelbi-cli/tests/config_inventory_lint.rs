@@ -229,7 +229,12 @@ fn global_template_override_does_not_move_other_config_surfaces() {
         .unwrap();
     assert_eq!(
         workflow["canonical_path"],
-        root.join("projects/demo/workflows/task.yaml")
+        // Joined per component so the separators match the native path the
+        // inventory reports on Windows.
+        shelbi_state::projects_dir_in(&root)
+            .join("demo")
+            .join("workflows")
+            .join("task.yaml")
             .to_string_lossy()
             .as_ref()
     );

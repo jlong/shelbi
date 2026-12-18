@@ -438,6 +438,12 @@ enum Cmd {
     #[command(hide = true)]
     #[command(name = "__control-protocol")]
     ControlProtocol,
+    /// (internal) `nc -U <socket>` for hosts without one: send stdin to the
+    /// Unix socket, half-close, and print the reply. Shelbi's `nc` shim on
+    /// Windows runs it. Not for direct use.
+    #[command(hide = true)]
+    #[command(name = "__hub-send")]
+    HubSend { socket: std::path::PathBuf },
     /// (internal) Graceful-exit clear the orchestrator pane wrapper
     /// runs after the agent returns. Not for direct use.
     #[command(hide = true)]
@@ -500,6 +506,12 @@ enum Cmd {
     #[command(hide = true)]
     #[command(name = "__session")]
     SessionProcess(commands::session::Args),
+    /// (internal) Print the screen of the console process `pid` is attached
+    /// to (a session's pseudoconsole) as JSON: what a session's PTY capture
+    /// checks its emulator against on Windows. Not for direct use.
+    #[command(hide = true)]
+    #[command(name = "__conhost-screen")]
+    ConhostScreen { pid: u32 },
     /// (internal) Bridge one stdio channel to every session on this machine
     /// (remove-tmux remote backend). Started by the hub over `ssh <host> shelbi
     /// relay`; it reads/writes the relay protocol on stdin/stdout and holds no
@@ -560,7 +572,34 @@ fn parse_cli() -> Cli {
     }
 }
 
+/// Windows: stop every child from inheriting this process's own stdio handles.
+///
+/// A spawn there inherits every inheritable handle the parent holds, and the
+/// std handles a caller hands `shelbi` are inheritable. So a session or daemon
+/// this run starts detached (with null stdio of its own) still held the
+/// caller's stdout pipe open, and `$(shelbi session new ...)` or any capture of
+/// a command that started the daemon waited until that child exited. std gives
+/// a child that inherits stdio its own inheritable duplicate, so nothing that
+/// should get these handles loses them.
+#[cfg(windows)]
+fn keep_stdio_out_of_children() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain values; the handle stays this process's, only its
+        // inherit flag changes.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    keep_stdio_out_of_children();
     // The clock the startup phases in `tui.log` are measured against.
     shelbi_tui::startup::mark_launch();
     // ssh running Shelbi as its askpass program: exactly `shelbi "<prompt>"`,
@@ -568,6 +607,20 @@ fn main() -> Result<()> {
     // state: this process only shows the dialog.
     if let Some(code) = shelbi_ssh::askpass::helper_requested() {
         std::process::exit(code);
+    }
+    // A session's capture reading conhost's screen (Windows): it runs every
+    // few hundred milliseconds while a capture records, so before anything
+    // else starts. (`Cmd::ConhostScreen` keeps the name parsed and hidden.)
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let [cmd, pid] = args.as_slice() {
+            if cmd == shelbi_session::conhost::HELPER_COMMAND {
+                if let Ok(pid) = pid.parse() {
+                    std::process::exit(shelbi_session::conhost::helper_main(pid));
+                }
+            }
+        }
     }
     let cli = parse_cli();
     let init_has_project_root = matches!(cli.cmd.as_ref(), Some(Cmd::Init(_)))
@@ -589,6 +642,9 @@ fn main() -> Result<()> {
     // the startup requirements check) join the PATH every login environment
     // this process builds: the daemon's own, its sessions', tool detection.
     shelbi_state::tool_paths::install_path_extension();
+    // Windows: sessions' PATH leads with Shelbi's stand-ins for POSIX tools Git
+    // Bash lacks (`nc -U` for hub sends). A no-op elsewhere.
+    commands::win_shims::install();
     if cli.yes {
         // Carried through the environment (like `--root` via the override
         // stash) so deep call sites — the daemon-restart offer in the
@@ -686,6 +742,12 @@ fn main() -> Result<()> {
         }
         Some(Cmd::ReviewServe { cmd }) => commands::review_serve::run(cmd),
         Some(Cmd::SessionProcess(args)) => commands::session::run(args),
+        #[cfg(windows)]
+        Some(Cmd::ConhostScreen { pid }) => {
+            std::process::exit(shelbi_session::conhost::helper_main(pid))
+        }
+        #[cfg(not(windows))]
+        Some(Cmd::ConhostScreen { .. }) => anyhow::bail!("conhost exists only on Windows"),
         Some(Cmd::SshAskpass { prompt }) => {
             std::process::exit(shelbi_ssh::askpass::run_helper(prompt.as_deref().unwrap_or_default()))
         }
@@ -703,6 +765,7 @@ fn main() -> Result<()> {
             println!("{}", shelbi_proto::control::CONTROL_PROTOCOL_VERSION);
             Ok(())
         }
+        Some(Cmd::HubSend { socket }) => commands::hub_send::run(&socket),
         Some(Cmd::ZenOrchExit { project }) => commands::zen_lifecycle::orch_exit(&project),
         Some(Cmd::OrchRecordExit {
             project,

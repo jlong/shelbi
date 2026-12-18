@@ -4759,7 +4759,11 @@ mod tests {
     use shelbi_app::settings::tailscale_ssh::test_support::{
         by_hand, every_row, machine as ssh_machine, refused, FakeSsh,
     };
-    use shelbi_app::settings::tailscale_ssh::{self as ssh, Again, Failed, Offers, Phase, Progress, Turn};
+    use shelbi_app::settings::tailscale_ssh::{Offers, Phase, Progress, Turn};
+    // What the dialog tests that agree use: Unix only, like them.
+    #[cfg(unix)]
+    use shelbi_app::settings::tailscale_ssh::{self as ssh, Again, Failed};
+    #[cfg(unix)]
     use shelbi_state::tailnet::ssh::{Use, WhyNot};
     use shelbi_state::ThemePreference;
 
@@ -5386,6 +5390,7 @@ mod tests {
     }
 
     /// Let the dialog's thread get to `until`.
+    #[cfg(unix)]
     fn ssh_until(s: &mut SettingsShell, until: impl Fn(&ssh::View) -> bool) -> ssh::View {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
@@ -5439,6 +5444,8 @@ mod tests {
         }
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn mac2_offers_to_turn_it_on_until_it_is_known_that_it_cant() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("mac2", Offers::No)], "mac2");
@@ -5460,6 +5467,8 @@ mod tests {
         assert!(!labels(&s).contains(&"mac2".to_string()));
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn nothing_runs_at_a_machine_before_the_user_agrees() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
@@ -5484,6 +5493,8 @@ mod tests {
         assert!(text.contains("fix-login is running on busy-off (delta). Turn this on when it's done."), "{text}");
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn the_dialog_shows_the_approval_and_closing_settings_undoes_the_change() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
@@ -5508,6 +5519,8 @@ mod tests {
     }
 
     /// The link can come before the dialog first looks at what it runs.
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn the_keys_are_on_cancel_however_soon_the_link_comes() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
@@ -5566,6 +5579,8 @@ mod tests {
         }
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn the_menu_saves_a_choice_and_a_refusal_says_why() {
         let (mut s, fake) = with_ssh(every_row(), "devbox");
@@ -5590,6 +5605,8 @@ mod tests {
         assert!(fake.calls().is_empty());
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn a_click_works_the_table_the_menu_and_the_dialog() {
         let (mut s, _) = with_ssh(vec![ssh_machine("devbox", Offers::Yes), ssh_machine("ohmacky", Offers::No)], "devbox");
