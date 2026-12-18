@@ -934,6 +934,17 @@ pub struct GithubConnection {
     /// [`IssueTrackerConfig::validate`].
     #[serde(default)]
     pub repo: String,
+    /// Board rules: which of the repo's issues are on the board
+    /// ([`crate::matching`]). Empty (and omitted) means every open issue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<crate::matching::BoardRule>,
+}
+
+impl GithubConnection {
+    /// A connection to `repo` with no board rules.
+    pub fn for_repo(repo: impl Into<String>) -> Self {
+        GithubConnection { repo: repo.into(), rules: Vec::new() }
+    }
 }
 
 /// Jira backend connection facts (stub). No secret ever.
@@ -981,6 +992,12 @@ pub struct LinearConnection {
     /// an email address, or a Linear user id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// Board rules: which of the team's issues are on the board
+    /// ([`crate::matching`]). Empty (and omitted) means the legacy filters
+    /// above, or every team issue when none is set; see
+    /// [`LinearConnection::effective_rules`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<crate::matching::BoardRule>,
 }
 
 impl LinearConnection {
@@ -1010,6 +1027,46 @@ impl LinearConnection {
     /// The trimmed assignee filter, `None` when unset or blank.
     pub fn assignee_ref(&self) -> Option<&str> {
         non_blank(self.assignee.as_ref())
+    }
+
+    /// Whether any legacy filter (`project`, `label`, `assignee`) is set.
+    pub fn has_legacy_filters(&self) -> bool {
+        self.project_ref().is_some() || self.label_ref().is_some() || self.assignee_ref().is_some()
+    }
+
+    /// The rules that decide this team's board (plan D10):
+    ///
+    /// - no `rules` ⇒ the legacy filters as one rule named
+    ///   [`LEGACY_LINEAR_RULE_NAME`](crate::matching::LEGACY_LINEAR_RULE_NAME),
+    ///   or no rules (everything in the team) when none is set;
+    /// - `rules` and legacy filters together (a lint error) ⇒ the filters
+    ///   keep their old meaning, "narrow the board": they are ANDed into
+    ///   every include rule, and added as their own rule when no include
+    ///   rule is enabled.
+    pub fn effective_rules(&self) -> Vec<crate::matching::BoardRule> {
+        use crate::matching::{legacy_linear_rule, Condition};
+        let Some(legacy) = legacy_linear_rule(self) else {
+            return self.rules.clone();
+        };
+        if self.rules.is_empty() {
+            return vec![legacy];
+        }
+        let mut rules: Vec<_> = self
+            .rules
+            .iter()
+            .cloned()
+            .map(|mut rule| {
+                if !rule.exclude {
+                    let own = std::mem::take(&mut rule.matcher);
+                    rule.matcher = Condition::All(vec![legacy.matcher.clone(), own]);
+                }
+                rule
+            })
+            .collect();
+        if !rules.iter().any(|r| r.is_active_include()) {
+            rules.push(legacy);
+        }
+        rules
     }
 }
 
@@ -1259,6 +1316,40 @@ impl IssueTrackerConfig {
             blocks.push("linear");
         }
         blocks
+    }
+
+    /// The board rules of the live backend's block, as written (empty for
+    /// `file_system`, Jira, or a missing block).
+    pub fn rules(&self) -> &[crate::matching::BoardRule] {
+        match self.backend {
+            IssueTrackerBackend::Github => self.github.as_ref().map_or(&[], |g| &g.rules),
+            IssueTrackerBackend::Linear => self.linear.as_ref().map_or(&[], |l| &l.rules),
+            IssueTrackerBackend::FileSystem | IssueTrackerBackend::Jira => &[],
+        }
+    }
+
+    /// The rules that decide the live backend's board: GitHub's as written,
+    /// Linear's with the legacy filters folded in
+    /// ([`LinearConnection::effective_rules`]). Empty means everything in
+    /// scope.
+    pub fn effective_rules(&self) -> Vec<crate::matching::BoardRule> {
+        match self.backend {
+            IssueTrackerBackend::Github => self.github.as_ref().map(|g| g.rules.clone()).unwrap_or_default(),
+            IssueTrackerBackend::Linear => {
+                self.linear.as_ref().map(LinearConnection::effective_rules).unwrap_or_default()
+            }
+            IssueTrackerBackend::FileSystem | IssueTrackerBackend::Jira => Vec::new(),
+        }
+    }
+
+    /// The board-rule findings `config lint` can make without the tracker
+    /// ([`crate::matching::validate_tracker_rules`]).
+    pub fn rule_diagnostics(
+        &self,
+        workflows: Option<&[String]>,
+        terminal_statuses: Option<&[String]>,
+    ) -> Vec<crate::matching::RuleDiagnostic> {
+        crate::matching::validate_tracker_rules(self, workflows, terminal_statuses)
     }
 
     /// Validate the config, naming the bad field in the error.
@@ -6680,6 +6771,7 @@ git:
                 backend: IssueTrackerBackend::Github,
                 github: Some(GithubConnection {
                     repo: "example/shelbi".into(),
+                    rules: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -7324,6 +7416,7 @@ agent_runners:
             backend: IssueTrackerBackend::Github,
             github: Some(GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             jira: Some(JiraConnection {
                 project: "PROJ".into(),
@@ -7333,6 +7426,7 @@ agent_runners:
                 project: Some("Shelbi".into()),
                 label: Some("shelbi".into()),
                 assignee: Some("me".into()),
+                rules: Vec::new(),
             }),
             refresh_secs: Some(45),
             budget: BudgetConfig {

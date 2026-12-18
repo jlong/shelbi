@@ -190,6 +190,7 @@ fn preset(args: Args) -> Result<Preset> {
                 project: args.linear_project,
                 label: args.linear_label,
                 assignee: args.linear_assignee,
+                rules: Vec::new(),
             }))
         }
     };
@@ -339,6 +340,7 @@ mod tests {
                 project: None,
                 label: Some("shelbi".into()),
                 assignee: Some("me".into()),
+                rules: Vec::new(),
             }))
         );
         let err = preset(Args { issue_tracker: Some(IssueTrackerArg::Linear), ..args() }).unwrap_err();

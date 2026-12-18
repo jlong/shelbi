@@ -595,7 +595,7 @@ pub fn github_config(repo: &str) -> Result<IssueTrackerConfig, String> {
     }
     let cfg = IssueTrackerConfig {
         backend: IssueTrackerBackend::Github,
-        github: Some(GithubConnection { repo: repo.to_string() }),
+        github: Some(GithubConnection::for_repo(repo.to_string())),
         ..IssueTrackerConfig::default()
     };
     cfg.validate().map_err(|e| e.to_string())?;

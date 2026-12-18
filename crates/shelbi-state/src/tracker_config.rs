@@ -144,7 +144,7 @@ issue_tracker:
 
         let github = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: "acme/web".into() }),
+            github: Some(GithubConnection::for_repo("acme/web")),
             ..IssueTrackerConfig::default()
         };
         write_issue_tracker("app", &github).unwrap();

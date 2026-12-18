@@ -781,7 +781,7 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
     fn switching_means_another_backend_repo_or_team() {
         let gh = |repo: &str| IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: repo.into() }),
+            github: Some(GithubConnection::for_repo(repo)),
             ..IssueTrackerConfig::default()
         };
         let lin = |team: &str| TrackerChoice::Linear(LinearConnection::for_team(team)).config(&IssueTrackerConfig::default());

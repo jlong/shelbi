@@ -1362,6 +1362,7 @@ mod tests {
             backend: shelbi_core::IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         }
@@ -2045,6 +2046,7 @@ mod tests {
             backend: shelbi_core::IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };
@@ -2674,6 +2676,7 @@ statuses:
             backend: shelbi_core::IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };

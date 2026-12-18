@@ -5418,7 +5418,7 @@ impl Run {
         };
         let github = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: "jlong/shelbi".into() }),
+            github: Some(GithubConnection::for_repo("jlong/shelbi")),
             ..IssueTrackerConfig::default()
         };
         type Edit = fn(&mut shelbi_app::tracker_connect::flow::TrackerFlow);

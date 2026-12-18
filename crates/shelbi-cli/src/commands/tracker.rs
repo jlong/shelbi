@@ -286,6 +286,7 @@ fn connect(project_opt: Option<String>, args: ConnectArgs, interactive: bool, ou
             project: args.linear_project,
             label: args.label,
             assignee: args.assignee,
+            rules: Vec::new(),
         },
         None if interactive => {
             let seed = LinearConnection {

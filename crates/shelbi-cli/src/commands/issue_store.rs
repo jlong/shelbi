@@ -468,7 +468,7 @@ fn resolve_backend(
         IssueTrackerBackend::FileSystem => {}
         IssueTrackerBackend::Github => {
             resolved.github = match &args.github_repo {
-                Some(repo) => Some(GithubConnection { repo: repo.clone() }),
+                Some(repo) => Some(GithubConnection::for_repo(repo.clone())),
                 None => cfg.github.clone(),
             };
         }
@@ -479,6 +479,7 @@ fn resolve_backend(
                     project: args.linear_project.clone(),
                     label: args.linear_label.clone(),
                     assignee: args.linear_assignee.clone(),
+                    rules: Vec::new(),
                 }),
                 None => cfg.linear.clone(),
             };
@@ -521,7 +522,7 @@ mod tests {
     fn the_source_defaults_to_the_backend_that_isnt_the_target() {
         use IssueTrackerBackend::*;
         let staged_github = IssueTrackerConfig {
-            github: Some(GithubConnection { repo: "o/r".into() }),
+            github: Some(GithubConnection::for_repo("o/r")),
             ..Default::default()
         };
         // The two original directions keep their sources.

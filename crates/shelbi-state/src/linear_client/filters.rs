@@ -316,6 +316,7 @@ mod tests {
             project: Some("shelbi".into()),
             label: Some("BUG".into()),
             assignee: Some("grace@example.com".into()),
+            rules: Vec::new(),
         };
         let r = resolve_filters(&fake.client(), &c).unwrap();
         assert_eq!(r.project_id.as_deref(), Some("proj-shelbi"));
