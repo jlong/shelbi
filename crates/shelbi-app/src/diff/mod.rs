@@ -5,6 +5,9 @@
 //!
 //! How the pieces fit, from the worktree up:
 //!
+//! - [`base`] is what a diff is compared with: by default the branch it will
+//!   merge into (its PR's base, its workflow's merge target, the project's
+//!   base), or another the reader picks.
 //! - [`git`] reads a changeset out of a worktree on any machine, as a
 //!   [`git::RawChangeset`]. [`backend`] chooses the path there: this machine,
 //!   SSH to a workspace on another, or a far daemon for a window on a project
@@ -33,6 +36,7 @@
 //! reverting are the session's, through the backend.
 
 pub mod backend;
+pub mod base;
 pub mod comments;
 pub mod draft;
 pub mod git;
@@ -54,6 +58,7 @@ pub use backend::{
     answer, backend_for, comment_access, AgentDelivery, AgentSend, DiffBackend, DiffOp, DiffReply, DiffRequest,
     DiffTarget, FarBackend, HostBackend, TargetKind,
 };
+pub use base::{BaseSource, BaseView, BranchList, DefaultBase};
 pub use model::{Changeset, CommitInfo, CommitScope, DiffLine, Eol, FileDiff, FileStatus, Hunk, LineKind, Side};
 pub use pr::{PrPart, PrSpan, PrTone, PrWrite, ReviewEvent};
 pub use rows::{Folds, HunkFilter, NoticeKind, Row, RowTable, ThreadPart, ViewMode};

@@ -17,7 +17,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use shelbi_app::diff::draft::{CommentDraft, DraftTarget};
 use shelbi_app::diff::help::help_sections;
 use shelbi_app::diff::highlight::{SyntaxClass, SyntaxSpan};
-use shelbi_app::diff::palette::{DiffPalette, PaletteMode};
+use shelbi_app::diff::palette::{DiffPalette, PaletteMode, PaletteTarget};
 use shelbi_app::diff::pr::review_title;
 use shelbi_app::diff::{
     DiffLine, DiffState, FileDiff, FileStatus, LineKind, Mode, PrPart, PrSpan, PrTone, Row, ThreadPart,
@@ -43,6 +43,8 @@ const DRAFT_LINES: usize = 5;
 /// What's where.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DiffLayout {
+    /// The "compared with" row along the top, once there's a base to name.
+    pub header: Option<Rect>,
     /// The file list's frame, when it shows.
     pub list: Option<Rect>,
     /// The commit picker's row, inside the list.
@@ -56,20 +58,32 @@ pub(super) struct DiffLayout {
     pub status: Rect,
 }
 
-/// Split `area`: the status line along the bottom, the list and the diff above.
-pub(super) fn layout(area: Rect, list_open: bool) -> DiffLayout {
+/// Split `area`: the "compared with" row along the top (`header`, once a base
+/// is known), the status line along the bottom, the list and the diff between.
+pub(super) fn layout(area: Rect, list_open: bool, header: bool) -> DiffLayout {
     let status_h = u16::from(area.height > 0);
     let status = Rect::new(area.x, area.bottom().saturating_sub(status_h), area.width, status_h);
-    let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(status_h));
+    let header_h = u16::from(header && area.height > 4);
+    let header = (header_h > 0).then(|| Rect::new(area.x, area.y, area.width, 1));
+    let body = Rect::new(area.x, area.y + header_h, area.width, area.height.saturating_sub(status_h + header_h));
     let list_w = if list_open { (body.width / 3).clamp(18, 34).min(body.width / 2) } else { 0 };
     let main = Rect::new(body.x + list_w, body.y, body.width - list_w, body.height);
     if list_w == 0 {
-        return DiffLayout { list: None, commits: None, files: Rect::default(), main, rows: dialog_content(main), status };
+        return DiffLayout {
+            header,
+            list: None,
+            commits: None,
+            files: Rect::default(),
+            main,
+            rows: dialog_content(main),
+            status,
+        };
     }
     let list = Rect::new(body.x, body.y, list_w, body.height);
     let inner = dialog_content(list);
     let commits_h = u16::from(inner.height > 0);
     DiffLayout {
+        header,
         list: Some(list),
         commits: Some(Rect::new(inner.x, inner.y, inner.width, commits_h)),
         files: Rect::new(inner.x, inner.y + commits_h, inner.width, inner.height - commits_h),
@@ -170,6 +184,9 @@ pub(super) fn paint(p: &Paint<'_>, buf: &mut Buffer, area: Rect, at: &DiffLayout
     if area.width == 0 || area.height == 0 {
         return None;
     }
+    if let Some(header) = at.header {
+        paint_header(p, buf, header);
+    }
     if let Some(list) = at.list {
         paint_list(p, buf, list, at, list_top);
     }
@@ -203,6 +220,37 @@ fn fit_area(buf: &mut Buffer, area: Rect) {
             cell.fg = fit_color(cell.fg, false);
             cell.bg = fit_color(cell.bg, false);
         }
+    }
+}
+
+// ---- The header ------------------------------------------------------------
+
+/// ` Compared with  task/parent ▾  merge target · default · g b to change`, or
+/// why the last pick couldn't be read.
+fn paint_header(p: &Paint<'_>, buf: &mut Buffer, row: Rect) {
+    let header = p.state.base_header();
+    let muted = Style::default().fg(p.colors.muted);
+    let mut x = row.x + 1;
+    let mut put = |text: &str, style: Style| {
+        let room = usize::from(row.right().saturating_sub(x));
+        if room == 0 || text.is_empty() {
+            return;
+        }
+        buf.set_stringn(x, row.y, text, room, style);
+        x = x.saturating_add(text.width().min(room) as u16);
+    };
+    put("Compared with  ", muted);
+    put(&header.label(), Style::default().fg(p.colors.fg).add_modifier(Modifier::BOLD));
+    if header.reading {
+        put("  reading…", muted);
+    } else if !header.note.is_empty() {
+        let tone = if header.is_default { p.colors.muted } else { p.colors.thread };
+        put(&format!("  {}", header.note), Style::default().fg(tone));
+    }
+    if let Some(error) = &header.error {
+        put(&format!("  {error}"), Style::default().fg(p.colors.del_fg));
+    } else if let Some(chord) = p.keymaps.diff.first_chord_for(shelbi_app::diff::DiffAction::PickBase) {
+        put(&format!("  · {} to change", format_chord(chord, p.style)), muted);
     }
 }
 
@@ -940,15 +988,20 @@ fn paint_pr_info(p: &Paint<'_>, buf: &mut Buffer, area: Rect, scroll: usize) {
     }
 }
 
-/// The file, command and commit palette. Returns where its cursor goes.
+/// The file, command, commit and base palette. Returns where its cursor goes.
 fn paint_palette(p: &Paint<'_>, buf: &mut Buffer, area: Rect, palette: &DiffPalette) -> Option<(u16, u16)> {
     let items = palette.items(p.state.changeset());
     let (title, prompt) = match palette.mode {
         PaletteMode::Files => ("Files", ""),
         PaletteMode::Commands => ("Commands", "> "),
         PaletteMode::Commits => ("Commits", ""),
+        PaletteMode::Bases => ("Compare with", ""),
     };
-    let foot = if palette.mode == PaletteMode::Files { "> for commands" } else { "" };
+    let foot = match palette.mode {
+        PaletteMode::Files => "> for commands",
+        PaletteMode::Bases => "or type a branch, tag or commit",
+        _ => "",
+    };
     let height = (items.len() as u16).saturating_add(3).min(area.height.saturating_sub(2).max(3));
     let inner = dialog(p, buf, area, 64.min(area.width.saturating_sub(2)), height, title, foot);
     if inner.height == 0 || inner.width == 0 {
@@ -969,7 +1022,18 @@ fn paint_palette(p: &Paint<'_>, buf: &mut Buffer, area: Rect, palette: &DiffPale
         buf.set_style(Rect::new(list.x, y, list.width, 1), row);
         let detail_w = item.detail.width();
         let room = width.saturating_sub(if detail_w > 0 { detail_w + 1 } else { 0 });
-        buf.set_stringn(list.x, y, path_tail(&item.label, room), room, row.fg(p.colors.fg));
+        // The base on show gets a check, and every base row its column.
+        let (mark, mark_w) = match (palette.mode, item.marked) {
+            (PaletteMode::Bases, true) => ("✓ ", 2),
+            (PaletteMode::Bases, false) => ("  ", 2),
+            _ => ("", 0),
+        };
+        if mark_w > 0 {
+            buf.set_stringn(list.x, y, mark, room, row.fg(p.colors.add_fg));
+        }
+        let room = room.saturating_sub(mark_w);
+        let label_fg = if item.target == PaletteTarget::Nothing { p.colors.muted } else { p.colors.fg };
+        buf.set_stringn(list.x + mark_w as u16, y, path_tail(&item.label, room), room, row.fg(label_fg));
         if detail_w > 0 && width > detail_w {
             buf.set_string(list.right() - detail_w as u16, y, &item.detail, row.fg(p.colors.muted));
         }

@@ -10,11 +10,19 @@ use shelbi_app::diff::pr::{
 };
 use shelbi_app::diff::store::{ViewedDoc, ViewedOp};
 use shelbi_app::diff::revert::{RevertClass, RevertPlan, RevertSpec};
-use shelbi_app::diff::{AgentDelivery, CommitInfo, CommitScope, DiffBackend, Side};
+use shelbi_app::diff::{
+    AgentDelivery, BaseSource, BranchList, CommitInfo, CommitScope, DefaultBase, DiffBackend, Side,
+};
 use shelbi_core::{IssuePr, PrState};
 
 /// Adds, edits, a delete, a rename and a binary, the shapes the view has to
 /// draw, in code the highlighter knows.
+/// What the canned diff is compared with by default: a parent task's branch.
+pub const DEFAULT_BASE: &str = "jlong/native-diff-view";
+
+/// A base the canned repository doesn't have.
+pub const MISSING_BASE: &str = "no-such-branch";
+
 pub const SAMPLE_PATCH: &str = "diff --git a/crates/shelbi-app/src/review.rs b/crates/shelbi-app/src/review.rs
 --- a/crates/shelbi-app/src/review.rs
 +++ b/crates/shelbi-app/src/review.rs
@@ -134,6 +142,7 @@ impl Canned {
         };
         Canned {
             raw: RawChangeset {
+                against: DEFAULT_BASE.to_string(),
                 scope: CommitScope::All,
                 base: "1111111".to_string(),
                 head: "2222222".to_string(),
@@ -160,8 +169,23 @@ impl Canned {
 }
 
 impl DiffBackend for Canned {
-    fn changeset(&self, scope: &CommitScope) -> Result<RawChangeset, String> {
-        Ok(RawChangeset { scope: scope.clone(), ..self.raw.clone() })
+    /// Any base reads the same patch, but one: [`MISSING_BASE`] isn't there.
+    fn changeset(&self, scope: &CommitScope, base: &str) -> Result<RawChangeset, String> {
+        if base == MISSING_BASE {
+            return Err(format!("There's no branch or commit `{base}` in this repository."));
+        }
+        Ok(RawChangeset { scope: scope.clone(), against: base.to_string(), ..self.raw.clone() })
+    }
+
+    fn default_base(&self) -> Result<DefaultBase, String> {
+        Ok(DefaultBase { branch: DEFAULT_BASE.to_string(), source: BaseSource::Workflow, project_base: "main".to_string() })
+    }
+
+    fn branches(&self) -> Result<BranchList, String> {
+        Ok(BranchList {
+            local: vec!["main".to_string(), DEFAULT_BASE.to_string()],
+            remote: vec!["origin/main".to_string()],
+        })
     }
 
     fn blame(&self, _path: &str, _rev: Option<&str>) -> Result<Vec<BlameLine>, String> {

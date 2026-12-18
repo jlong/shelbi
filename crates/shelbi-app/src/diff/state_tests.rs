@@ -866,6 +866,11 @@ fn the_scope_label_names_what_is_shown() {
 
 // ---- The pull request ------------------------------------------------------
 
+/// The pull request the `pr` tests read, for others.
+fn pr_details() -> super::pr::PrDetails {
+    pr::details()
+}
+
 mod pr {
     use std::sync::Arc;
 
@@ -910,7 +915,7 @@ mod pr {
         }
     }
 
-    fn details() -> PrDetails {
+    pub(super) fn details() -> PrDetails {
         PrDetails {
             number: 2155,
             title: "Record a task's PR".into(),
@@ -1335,5 +1340,163 @@ mod pr {
         for action in [DiffAction::ToggleResolved, DiffAction::ToggleCommentTarget, DiffAction::SubmitReview, DiffAction::PrInfo] {
             assert!(items.iter().any(|i| i.target == PaletteTarget::Action(action)), "{action:?}");
         }
+    }
+}
+
+/// What the diff is compared with: the picker, a failed ref, the PR's base,
+/// and what has to agree with the base on show.
+mod base {
+    use std::sync::Arc;
+
+    use super::{changeset, Driver, PATCH};
+    use crate::diff::base::{BaseSource, BranchList, DefaultBase};
+    use crate::diff::model::{Changeset, CommitScope};
+    use crate::diff::palette::{PaletteMode, PaletteTarget};
+    use crate::diff::state::{DiffEffect, Mode};
+
+    fn against(base: &str) -> Arc<Changeset> {
+        Arc::new(Changeset { against: base.into(), ..(*changeset(PATCH)).clone() })
+    }
+
+    /// A subtask's view: the default is its parent task's branch, and that's
+    /// what's on show.
+    fn subtask() -> Driver {
+        let mut d = Driver::new();
+        d.s.set_default_base(DefaultBase {
+            branch: "task/parent".into(),
+            source: BaseSource::Workflow,
+            project_base: "main".into(),
+        });
+        d.s.set_changeset(against("task/parent"));
+        d
+    }
+
+    fn branches() -> BranchList {
+        BranchList { local: vec!["main".into(), "task/sibling".into()], remote: vec!["origin/main".into()] }
+    }
+
+    #[test]
+    fn the_header_names_the_default_on_show() {
+        let d = subtask();
+        let h = d.s.base_header();
+        assert_eq!((h.branch.as_str(), h.is_default, h.note.as_str()), ("task/parent", true, "merge target · default"));
+    }
+
+    #[test]
+    fn the_picker_lists_branches_off_the_ui_thread_and_a_pick_reads_again() {
+        let mut d = subtask();
+        assert_eq!(d.press("g b"), [DiffEffect::ListBranches]);
+        let Mode::Palette(p) = d.s.mode() else { panic!("{:?}", d.s.mode()) };
+        assert_eq!(p.mode, PaletteMode::Bases);
+        let items = p.items(d.s.changeset());
+        assert_eq!(items[0].label, "task/parent");
+        assert!(items[0].marked);
+        assert_eq!(items.last().unwrap().target, PaletteTarget::Nothing, "still listing");
+
+        d.s.set_branches(Ok(branches()));
+        let Mode::Palette(p) = d.s.mode() else { panic!() };
+        let labels: Vec<String> = p.items(d.s.changeset()).into_iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["task/parent", "main", "task/sibling", "origin/main"]);
+
+        d.typed("sibling");
+        assert_eq!(d.press("enter"), [DiffEffect::LoadBase("task/sibling".into())]);
+        assert!(d.s.loading());
+        let h = d.s.base_header();
+        assert_eq!((h.branch.as_str(), h.reading, h.is_default), ("task/sibling", true, false));
+
+        d.s.set_changeset(against("task/sibling"));
+        let h = d.s.base_header();
+        assert_eq!((h.reading, h.note.as_str()), (false, "default: task/parent"));
+        assert_eq!(d.s.base().wanted(), Some("task/sibling"));
+
+        // Back to the default: it follows the default again.
+        d.press("g b");
+        d.typed("task/parent");
+        assert_eq!(d.press("enter"), [DiffEffect::LoadBase("task/parent".into())]);
+        assert_eq!(d.s.base().chosen, None);
+    }
+
+    #[test]
+    fn a_typed_ref_that_fails_keeps_the_diff_and_says_why() {
+        let mut d = subtask();
+        let rows = d.s.table().len();
+        d.press("g b");
+        d.typed("nope");
+        assert_eq!(d.press("enter"), [DiffEffect::LoadBase("nope".into())]);
+        d.s.set_error("There's no branch or commit `nope` in this repository.".into());
+        assert_eq!(d.s.table().len(), rows, "the diff on show stays");
+        assert_eq!(d.s.error(), None, "it isn't the diff that failed");
+        let h = d.s.base_header();
+        assert_eq!(h.branch, "task/parent");
+        assert!(h.error.as_deref().unwrap().contains("`nope`"), "{h:?}");
+        assert_eq!(d.s.base().wanted(), Some("task/parent"));
+        assert_eq!(d.s.follow_default(), [], "a refresh doesn't ask for it again");
+    }
+
+    #[test]
+    fn an_option_never_reaches_git() {
+        let mut d = subtask();
+        assert_eq!(d.s.choose_base("--output=/tmp/x"), []);
+        assert!(d.s.flash().unwrap().contains("isn't a branch"));
+    }
+
+    #[test]
+    fn an_open_prs_base_becomes_the_default_and_the_view_follows_it() {
+        let mut d = subtask();
+        let mut pr = super::pr_details();
+        pr.base = "release".into();
+        d.s.set_pr_details(Ok(Arc::new(pr)));
+        assert_eq!(d.s.follow_default(), [DiffEffect::LoadBase("release".into())]);
+        d.s.set_changeset(against("release"));
+        let h = d.s.base_header();
+        assert_eq!((h.branch.as_str(), h.note.as_str()), ("release", "PR #2155 base · default"));
+        assert_eq!(d.s.follow_default(), []);
+    }
+
+    #[test]
+    fn a_pick_outlasts_the_pr_coming_in() {
+        let mut d = subtask();
+        d.s.choose_base("main");
+        d.s.set_changeset(against("main"));
+        let mut pr = super::pr_details();
+        pr.base = "release".into();
+        d.s.set_pr_details(Ok(Arc::new(pr)));
+        assert_eq!(d.s.follow_default(), []);
+        assert_eq!(d.s.base_header().note, "default: release");
+    }
+
+    #[test]
+    fn revert_reads_the_base_on_show_and_refuses_another_branch() {
+        let mut d = subtask();
+        d.goto_text("new thing");
+        let effects = d.press("g r");
+        let [DiffEffect::PlanRevert(spec)] = effects.as_slice() else { panic!("{effects:?}") };
+        assert_eq!(spec.base, "task/parent");
+
+        d.s.choose_base("main");
+        d.s.set_changeset(against("main"));
+        d.goto_text("new thing");
+        assert_eq!(d.press("g r"), []);
+        assert!(d.s.flash().unwrap().contains("task/parent, the default base"), "{:?}", d.s.flash());
+
+        // One commit's changes don't depend on the base.
+        let one = Changeset { scope: CommitScope::Commit("abcdef1".into()), ..(*against("main")).clone() };
+        d.s.set_changeset(Arc::new(one));
+        d.goto_text("new thing");
+        assert!(matches!(d.press("g r").as_slice(), [DiffEffect::PlanRevert(_)]));
+    }
+
+    #[test]
+    fn search_runs_again_over_the_new_base() {
+        let mut d = subtask();
+        d.press("/");
+        d.typed("thing");
+        d.press("enter");
+        let before = d.s.match_count();
+        assert!(before > 0);
+        d.s.choose_base("main");
+        let fewer = Changeset { files: Vec::new(), against: "main".into(), ..Changeset::default() };
+        d.s.set_changeset(Arc::new(fewer));
+        assert_eq!(d.s.match_count(), 0);
     }
 }

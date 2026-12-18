@@ -95,7 +95,7 @@ impl Repo {
     fn spec(&self, scope: CommitScope, path: &str, hunk: Option<u32>) -> RevertSpec {
         let changes = self.changes(&scope);
         let file = changes.files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no {path}"));
-        RevertSpec { scope, path: path.into(), hunk, fingerprint: file.fingerprint }
+        RevertSpec { scope, path: path.into(), hunk, fingerprint: file.fingerprint, base: String::new() }
     }
 
     fn plan(&self, spec: &RevertSpec) -> Result<RevertPlan, String> {

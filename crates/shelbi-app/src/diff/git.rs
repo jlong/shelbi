@@ -126,6 +126,9 @@ fn diff_args(from: &str, to: Option<&str>) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RawChangeset {
     pub scope: CommitScope,
+    /// The branch (or ref) it was read against: what the header names.
+    #[serde(default)]
+    pub against: String,
     pub base: String,
     pub head: String,
     /// `git diff`'s output, and each new file's after it.
@@ -143,7 +146,7 @@ impl RawChangeset {
     /// changed nothing.
     pub fn digest(&self) -> u64 {
         let mut hash = Fnv::new();
-        for part in [&self.base, &self.head, &self.patch] {
+        for part in [&self.against, &self.base, &self.head, &self.patch] {
             hash.write(part.as_bytes());
             hash.write(&[0]);
         }
@@ -192,6 +195,7 @@ impl RawChangeset {
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Changeset {
             scope: self.scope.clone(),
+            against: self.against.clone(),
             base: self.base.clone(),
             head: self.head.clone(),
             additions: files.iter().map(|f| f.additions).sum(),
@@ -218,6 +222,7 @@ fn capture(git: &dyn GitRunner, list: &[&str]) -> Result<String, String> {
 /// otherwise show every commit between them), and can lead it in a repo whose
 /// base only moves locally.
 pub fn merge_base(git: &dyn GitRunner, base_branch: &str) -> Result<String, String> {
+    super::base::check_ref(base_branch)?;
     let local = capture(git, &["merge-base", base_branch, "HEAD"]);
     let remote = capture(git, &["merge-base", &format!("origin/{base_branch}"), "HEAD"]);
     match (local, remote) {
@@ -229,8 +234,41 @@ pub fn merge_base(git: &dyn GitRunner, base_branch: &str) -> Result<String, Stri
         }
         (Ok(a), Err(_)) => Ok(a),
         (Err(_), Ok(b)) => Ok(b),
-        (Err(e), Err(_)) => Err(format!("Couldn't find where this branch left `{base_branch}`: {e}")),
+        (Err(e), Err(_)) => {
+            let exists = |name: &str| capture(git, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]).is_ok();
+            if !exists(base_branch) && !exists(&format!("origin/{base_branch}")) {
+                return Err(format!("There's no branch or commit `{base_branch}` in this repository."));
+            }
+            Err(format!("Couldn't find where this branch left `{base_branch}`: {e}"))
+        }
     }
+}
+
+/// The most branches a picker lists.
+pub const MAX_BRANCHES: usize = 500;
+
+/// The repository's branches, for a base picker: local, then remote, the most
+/// recently changed first. Leaves out the branch checked out here, which has
+/// nothing to compare with itself, and each remote's `HEAD`.
+pub fn branches(git: &dyn GitRunner) -> Result<super::base::BranchList, String> {
+    let current = capture(git, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
+    let listing = git.git(
+        &args(&["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"]),
+        &[0],
+    )?;
+    let mut list = super::base::BranchList::default();
+    for refname in listing.lines().map(str::trim) {
+        if let Some(name) = refname.strip_prefix("refs/heads/") {
+            if name != current && list.local.len() < MAX_BRANCHES {
+                list.local.push(name.to_string());
+            }
+        } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
+            if !name.ends_with("/HEAD") && list.local.len() + list.remote.len() < MAX_BRANCHES {
+                list.remote.push(name.to_string());
+            }
+        }
+    }
+    Ok(list)
 }
 
 /// Whether `rev` is a commit id: anything else from a far client is refused
@@ -311,6 +349,7 @@ pub fn collect(
     let fork = merge_base(git, base_branch)?;
     let mut raw = RawChangeset {
         scope: scope.clone(),
+        against: base_branch.to_string(),
         head: head.clone(),
         commits: commits(git, &fork)?,
         ..RawChangeset::default()

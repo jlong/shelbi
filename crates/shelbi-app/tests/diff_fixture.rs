@@ -561,6 +561,7 @@ fn a_far_daemons_answer_survives_the_wire() {
         path: "a.txt".into(),
         hunk: None,
         fingerprint: 0,
+        base: String::new(),
     };
     let DiffReply::RevertPlanned(Err(e)) = ask(DiffOp::PlanRevert(spec)) else { panic!() };
     assert!(e.contains("checkout of the branch"), "{e}");
@@ -591,8 +592,11 @@ fn a_workspace_on_another_machine_reads_through_its_host() {
     };
     assert_eq!(target.state_key(), "ws-dev");
     let backend = HostBackend::for_target(&target, no_agent()).unwrap();
-    let raw = backend.changeset(&CommitScope::All).unwrap();
+    let default = backend.default_base().unwrap();
+    assert_eq!((default.branch.as_str(), &default.source), ("main", &shelbi_app::diff::BaseSource::Project));
+    let raw = backend.changeset(&CommitScope::All, &default.branch).unwrap();
     assert_eq!(raw.untracked, ["b.txt"]);
+    assert_eq!(raw.against, "main");
 }
 
 fn comment(id: &str, path: &str, line: u32, code: &str) -> Comment {
@@ -853,4 +857,149 @@ fn the_large_diff_opens_in_under_a_second() {
     assert!(lines >= 5_000, "the fixture is the size it says: {lines} lines");
     eprintln!("{lines} lines in 80 files opened in {best:?}");
     assert!(best < Duration::from_secs(1), "took {best:?}");
+}
+
+/// `main`, a parent task's branch with a sibling subtask merged into it, and a
+/// subtask cut from the parent. Checked out on the subtask, which changed
+/// `mine.txt` only.
+fn stacked_repo() -> Repo {
+    let repo = Repo::with_base(&[("a.txt", TEN)]);
+    repo.git(&["checkout", "-q", "-b", "task/parent"]);
+    repo.write("sibling.txt", "a sibling's work\n");
+    repo.commit("sibling");
+    repo.git(&["checkout", "-q", "-b", "subtask/mine"]);
+    repo.write("mine.txt", "this subtask's work\n");
+    repo.commit("mine");
+    repo
+}
+
+fn paths(s: &DiffSession) -> Vec<String> {
+    s.state().changeset().files.iter().map(|f| f.path.clone()).collect()
+}
+
+#[test]
+fn a_subtask_diffs_against_its_parent_and_can_switch_bases() {
+    let repo = stacked_repo();
+    let store = tempfile::tempdir().unwrap();
+    let backend: Arc<dyn DiffBackend> = Arc::new(
+        HostBackend::over(
+            Host::Local,
+            repo.path.to_string_lossy().into_owned(),
+            target_of(TargetKind::Review),
+            "main",
+            DiffStore::at(store.path()),
+            no_agent(),
+        )
+        .with_default(shelbi_app::diff::DefaultBase {
+            branch: "task/parent".into(),
+            source: shelbi_app::diff::BaseSource::Workflow,
+            project_base: "main".into(),
+        }),
+    );
+    let (options, _) = options(None);
+    let mut s = DiffSession::open(move || Ok(backend), options);
+
+    // By default: the parent task's branch, so only this subtask's work.
+    wait(&mut s, "the first read", |s| !s.state().loading());
+    assert_eq!(paths(&s), ["mine.txt"]);
+    assert_eq!(s.state().changeset().commits.len(), 1);
+    let header = s.state().base_header();
+    assert_eq!((header.branch.as_str(), header.is_default), ("task/parent", true));
+
+    // The picker lists the branches, read on the loader.
+    let keymap = validate_keymaps_yaml("", None).0.diff;
+    s.key(KeyChord::parse("g").unwrap(), &keymap);
+    s.key(KeyChord::parse("b").unwrap(), &keymap);
+    wait(&mut s, "the branches", |s| s.state().base().branches.is_some());
+    let Some(Ok(list)) = &s.state().base().branches else { panic!("{:?}", s.state().base().branches) };
+    assert!(list.local.contains(&"main".to_string()) && list.local.contains(&"task/parent".to_string()));
+    assert!(!list.local.contains(&"subtask/mine".to_string()), "not the branch checked out");
+
+    // Against main: the sibling's work too, and both commits.
+    let effects = s.state_mut().choose_base("main");
+    s.carry_out(effects);
+    wait(&mut s, "main", |s| !s.state().loading());
+    assert_eq!(paths(&s), ["mine.txt", "sibling.txt"]);
+    assert_eq!(s.state().changeset().commits.len(), 2);
+    assert_eq!(s.state().changeset().against, "main");
+    assert!(!s.state().base_header().is_default);
+
+    // A ref that isn't there: the diff stays, the header says why.
+    let effects = s.state_mut().choose_base("no-such-branch");
+    s.carry_out(effects);
+    wait(&mut s, "the refusal", |s| s.state().base().failed.is_some());
+    assert_eq!(paths(&s), ["mine.txt", "sibling.txt"]);
+    let header = s.state().base_header();
+    assert_eq!(header.branch, "main");
+    assert!(header.error.unwrap().contains("There's no branch or commit `no-such-branch`"));
+    // `r` reads against what's on show, not the ref that failed.
+    s.refresh();
+    wait(&mut s, "the refresh", |s| !s.state().loading());
+    assert_eq!(s.state().changeset().against, "main");
+
+    // A typed commit works as well as a branch.
+    let parent = repo.git(&["rev-parse", "task/parent"]);
+    let effects = s.state_mut().choose_base(&parent);
+    s.carry_out(effects);
+    wait(&mut s, "the commit", |s| !s.state().loading() && s.state().changeset().against == parent);
+    assert_eq!(paths(&s), ["mine.txt"]);
+}
+
+#[test]
+fn an_open_prs_base_takes_over_from_the_workflows() {
+    use shelbi_app::diff::pr::{PrDetails, PrSource, PrWrite};
+    use shelbi_core::{IssuePr, PrState};
+
+    /// A PR open on `main`, though the workflow would merge into the parent.
+    struct OpenOnMain;
+    impl PrSource for OpenOnMain {
+        fn lookup(&self) -> Result<Option<IssuePr>, String> {
+            Ok(Some(IssuePr::new(42, None)))
+        }
+        fn details(&self, _pr: &IssuePr) -> Result<PrDetails, String> {
+            Ok(PrDetails {
+                number: 42,
+                title: "Mine".into(),
+                url: "https://github.com/o/r/pull/42".into(),
+                body: String::new(),
+                author: "ada".into(),
+                head: "subtask/mine".into(),
+                base: "main".into(),
+                state: PrState::Open,
+                draft: false,
+                reviews: Vec::new(),
+                checks: Vec::new(),
+                threads: Vec::new(),
+                threads_cut: false,
+            })
+        }
+        fn write(&self, _pr: &IssuePr, _change: &PrWrite) -> Result<String, String> {
+            Err("read only".into())
+        }
+    }
+
+    let repo = stacked_repo();
+    let store = tempfile::tempdir().unwrap();
+    let backend: Arc<dyn DiffBackend> = Arc::new(
+        HostBackend::over(
+            Host::Local,
+            repo.path.to_string_lossy().into_owned(),
+            target_of(TargetKind::Review),
+            "main",
+            DiffStore::at(store.path()),
+            no_agent(),
+        )
+        .with_default(shelbi_app::diff::DefaultBase {
+            branch: "task/parent".into(),
+            source: shelbi_app::diff::BaseSource::Workflow,
+            project_base: "main".into(),
+        })
+        .with_pr(Arc::new(OpenOnMain)),
+    );
+    let (options, _) = options(None);
+    let mut s = DiffSession::open(move || Ok(backend), options);
+    wait(&mut s, "the PR's base", |s| !s.state().loading() && s.state().changeset().against == "main");
+    assert_eq!(paths(&s), ["mine.txt", "sibling.txt"]);
+    let header = s.state().base_header();
+    assert_eq!((header.is_default, header.note.as_str()), (true, "PR #42 base · default"));
 }

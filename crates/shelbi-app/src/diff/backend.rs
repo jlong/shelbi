@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use shelbi_core::{Host, IssuePr};
 
+use super::base::{self, BranchList, DefaultBase};
 use super::comments::{CommentDoc, CommentOp};
 use super::git::{self, BlameLine, GitRunner, HostGit, RawChangeset};
 use super::model::CommitScope;
@@ -76,7 +77,13 @@ pub type AgentSend = Arc<dyn Fn(&DiffTarget, &str) -> Result<AgentDelivery, Stri
 
 /// A diff's reads and writes. Blocking: only worker threads call these.
 pub trait DiffBackend: Send + Sync {
-    fn changeset(&self, scope: &CommitScope) -> Result<RawChangeset, String>;
+    /// `scope`'s changes, compared with `base` ([`super::base`]).
+    fn changeset(&self, scope: &CommitScope, base: &str) -> Result<RawChangeset, String>;
+    /// What the diff is compared with until the reader picks something else,
+    /// short of a pull request (the session's PR reader brings that).
+    fn default_base(&self) -> Result<DefaultBase, String>;
+    /// The branches a base picker lists.
+    fn branches(&self) -> Result<BranchList, String>;
     /// Blame `path` at `rev`, or the worktree.
     fn blame(&self, path: &str, rev: Option<&str>) -> Result<Vec<BlameLine>, String>;
     fn comments(&self) -> Result<CommentDoc, String>;
@@ -101,7 +108,12 @@ pub trait DiffBackend: Send + Sync {
 /// over SSH.
 pub struct HostBackend {
     pub target: DiffTarget,
+    /// The project's base branch: a revert from a client that doesn't say
+    /// its base reads against it, as every diff did before bases.
     pub base_branch: String,
+    /// The default base, when it's known without the project's config (a
+    /// fixture's). `None` works it out from the task and its workflow.
+    pub default: Option<DefaultBase>,
     pub git: Arc<dyn GitRunner>,
     pub store: DiffStore,
     pub agent: AgentSend,
@@ -128,6 +140,7 @@ impl HostBackend {
             target: target.clone(),
             agent,
             base_branch: project.base_branch().to_string(),
+            default: None,
             pr: Arc::new(TaskPr {
                 project: target.project.clone(),
                 task: target.task.clone(),
@@ -149,13 +162,30 @@ impl HostBackend {
         store: DiffStore,
         agent: AgentSend,
     ) -> HostBackend {
+        let base_branch = base_branch.into();
         HostBackend {
             target,
             agent,
-            base_branch: base_branch.into(),
+            default: Some(DefaultBase::project(base_branch.clone())),
+            base_branch,
             git: Arc::new(HostGit { host, worktree: worktree.into() }),
             store,
             pr: Arc::new(NoPr),
+        }
+    }
+
+    /// With this default base, for a test or a fixture.
+    pub fn with_default(mut self, default: DefaultBase) -> HostBackend {
+        self.default = Some(default);
+        self
+    }
+
+    /// The base a revert reads against: the one its diff was drawn against.
+    fn revert_base<'a>(&'a self, spec: &'a RevertSpec) -> &'a str {
+        if spec.base.is_empty() {
+            &self.base_branch
+        } else {
+            &spec.base
         }
     }
 
@@ -167,8 +197,26 @@ impl HostBackend {
 }
 
 impl DiffBackend for HostBackend {
-    fn changeset(&self, scope: &CommitScope) -> Result<RawChangeset, String> {
-        git::collect(&*self.git, self.target.kind, &self.base_branch, scope)
+    fn changeset(&self, scope: &CommitScope, base: &str) -> Result<RawChangeset, String> {
+        git::collect(&*self.git, self.target.kind, base, scope)
+    }
+
+    fn default_base(&self) -> Result<DefaultBase, String> {
+        if let Some(default) = &self.default {
+            return Ok(default.clone());
+        }
+        let project = shelbi_state::load_project(&self.target.project).map_err(|e| e.to_string())?;
+        // The task is read for its workflow and params. One that can't be read
+        // leaves the project's base, which is what the diff always showed.
+        let task = self.target.task.as_deref().and_then(|id| {
+            let store = shelbi_state::issue_store_for_project(&project).ok()?;
+            store.get(id).ok().flatten().map(|file| file.task)
+        });
+        Ok(base::resolve_default(&self.target.project, &project, task.as_ref()))
+    }
+
+    fn branches(&self) -> Result<BranchList, String> {
+        git::branches(&*self.git)
     }
 
     fn blame(&self, path: &str, rev: Option<&str>) -> Result<Vec<BlameLine>, String> {
@@ -196,11 +244,11 @@ impl DiffBackend for HostBackend {
     }
 
     fn plan_revert(&self, spec: &RevertSpec) -> Result<RevertPlan, String> {
-        revert::plan(&*self.git, self.target.kind, &self.base_branch, spec)
+        revert::plan(&*self.git, self.target.kind, self.revert_base(spec), spec)
     }
 
     fn revert(&self, plan: &RevertPlan) -> Result<String, String> {
-        revert::run(&*self.git, self.target.kind, &self.base_branch, plan)
+        revert::run(&*self.git, self.target.kind, self.revert_base(&plan.spec), plan)
     }
 
     fn pr_lookup(&self) -> Result<Option<IssuePr>, String> {
@@ -232,7 +280,11 @@ pub struct DiffRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffOp {
+    /// Against the project's base branch: what a client from before bases asks.
     Changeset(CommitScope),
+    ChangesetAgainst { scope: CommitScope, base: String },
+    DefaultBase,
+    Branches,
     Blame { path: String, rev: Option<String> },
     Comments,
     ApplyComment(CommentOp),
@@ -251,6 +303,8 @@ pub enum DiffOp {
 #[serde(rename_all = "snake_case")]
 pub enum DiffReply {
     Changeset(Result<RawChangeset, String>),
+    DefaultBase(Result<DefaultBase, String>),
+    Branches(Result<BranchList, String>),
     Blame(Result<Vec<BlameLine>, String>),
     Comments(Result<CommentDoc, String>),
     Viewed(Result<ViewedDoc, String>),
@@ -286,21 +340,28 @@ pub fn answer_with(backend: Result<&HostBackend, String>, op: &DiffOp) -> DiffRe
         Ok(b) => f(b),
         Err(e) => fail(e.clone()),
     };
+    let sized = |raw: Result<RawChangeset, String>| {
+        DiffReply::Changeset(raw.and_then(|raw| {
+            if raw.len() > MAX_FAR_PATCH {
+                return Err(format!(
+                    "This diff is too large to send from the project's machine (over {} MB).",
+                    MAX_FAR_PATCH / (1024 * 1024)
+                ));
+            }
+            Ok(raw)
+        }))
+    };
     match op {
         DiffOp::Changeset(scope) => run(
-            &|b| {
-                DiffReply::Changeset(b.changeset(scope).and_then(|raw| {
-                    if raw.len() > MAX_FAR_PATCH {
-                        return Err(format!(
-                            "This diff is too large to send from the project's machine (over {} MB).",
-                            MAX_FAR_PATCH / (1024 * 1024)
-                        ));
-                    }
-                    Ok(raw)
-                }))
-            },
+            &|b| sized(b.changeset(scope, &b.base_branch)),
             &|e| DiffReply::Changeset(Err(e)),
         ),
+        DiffOp::ChangesetAgainst { scope, base } => run(
+            &|b| sized(b.changeset(scope, base)),
+            &|e| DiffReply::Changeset(Err(e)),
+        ),
+        DiffOp::DefaultBase => run(&|b| DiffReply::DefaultBase(b.default_base()), &|e| DiffReply::DefaultBase(Err(e))),
+        DiffOp::Branches => run(&|b| DiffReply::Branches(b.branches()), &|e| DiffReply::Branches(Err(e))),
         DiffOp::Blame { path, rev } => run(
             &|b| DiffReply::Blame(b.blame(path, rev.as_deref())),
             &|e| DiffReply::Blame(Err(e)),
@@ -360,9 +421,24 @@ fn wrong(reply: DiffReply) -> String {
 }
 
 impl DiffBackend for FarBackend {
-    fn changeset(&self, scope: &CommitScope) -> Result<RawChangeset, String> {
-        match self.ask(DiffOp::Changeset(scope.clone()))? {
+    fn changeset(&self, scope: &CommitScope, base: &str) -> Result<RawChangeset, String> {
+        let op = DiffOp::ChangesetAgainst { scope: scope.clone(), base: base.to_string() };
+        match self.ask(op)? {
             DiffReply::Changeset(result) => result,
+            other => Err(wrong(other)),
+        }
+    }
+
+    fn default_base(&self) -> Result<DefaultBase, String> {
+        match self.ask(DiffOp::DefaultBase)? {
+            DiffReply::DefaultBase(result) => result,
+            other => Err(wrong(other)),
+        }
+    }
+
+    fn branches(&self) -> Result<BranchList, String> {
+        match self.ask(DiffOp::Branches)? {
+            DiffReply::Branches(result) => result,
             other => Err(wrong(other)),
         }
     }

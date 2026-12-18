@@ -351,6 +351,56 @@ fn the_commit_picker_reads_one_commit(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_header_names_the_base_and_its_picker_switches_it(cx: &mut TestAppContext) {
+    use super::canned::DEFAULT_BASE;
+    let mut h = open(cx);
+    assert!(h.drawn("diff-header"));
+    let header = h.read(|v| v.state().base_header());
+    assert_eq!((header.branch.as_str(), header.is_default), (DEFAULT_BASE, true));
+    assert_eq!(header.note, "merge target · default");
+
+    h.click("diff-base");
+    assert_eq!(h.mode(), "PALETTE");
+    h.wait(|s| matches!(s.base().branches, Some(Ok(_))));
+    assert!(h.drawn("diff-palette-marked"), "the base on show is checked");
+    // The default, then the project's base.
+    h.click("diff-palette-row-1");
+    h.wait(|s| !s.loading() && s.changeset().against == "main");
+    let header = h.read(|v| v.state().base_header());
+    assert!(!header.is_default);
+    assert_eq!(header.note, format!("default: {DEFAULT_BASE}"));
+    assert!(h.drawn("diff-base-note"));
+
+    // `g b` opens it from the keys as well, and the default goes back.
+    h.keys("g b");
+    assert_eq!(h.mode(), "PALETTE");
+    h.wait(|s| matches!(s.base().branches, Some(Ok(_))));
+    h.click("diff-palette-row-0");
+    h.wait(|s| !s.loading() && s.changeset().against == DEFAULT_BASE);
+    assert!(h.read(|v| v.state().base_header().is_default));
+}
+
+#[gpui::test]
+fn a_base_that_isnt_there_keeps_the_diff_and_says_why(cx: &mut TestAppContext) {
+    use super::canned::MISSING_BASE;
+    let mut h = open(cx);
+    let files = h.read(|v| v.state().changeset().files.len());
+    let view = h.view.clone();
+    h.cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let effects = v.session.state_mut().choose_base(MISSING_BASE);
+            let effects = v.session.carry_out(effects);
+            v.client_effects(effects, cx);
+        })
+    });
+    h.wait(|s| s.base().failed.is_some());
+    assert!(h.drawn("diff-base-error"));
+    assert!(h.drawn("diff-file-0"), "the diff on show stays");
+    assert_eq!(h.read(|v| v.state().changeset().files.len()), files);
+    assert!(!h.drawn("diff-failed"));
+}
+
+#[gpui::test]
 fn help_lists_the_live_bindings_and_any_key_closes_it(cx: &mut TestAppContext) {
     let mut h = open(cx);
     h.keys("?");

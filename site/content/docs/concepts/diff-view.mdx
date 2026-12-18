@@ -16,12 +16,29 @@ keep using another tool, see [Using another tool](#using-another-tool).
 ## What it shows
 
 The changeset is everything on the branch since it left its base:
-`merge-base(<base branch>, HEAD)` to the worktree.
+`merge-base(<base>, HEAD)` to the worktree.
 
 - **A review** shows the review slot's worktree: the branch as it was handed off.
 - **A workspace** shows the agent's live worktree, including uncommitted and
   untracked files. It looks again every couple of seconds and follows the agent's
   edits by itself.
+
+### What it's compared with
+
+By default the base is the branch the work will merge into, so what you review is
+what will merge:
+
+1. the base of the task's open pull request, if it has one;
+2. else the branch the task's workflow merges into, such as a subtask's parent task
+   branch or a templated `base_branch`;
+3. else the project's base branch.
+
+The header names the branch and marks the default. Click it, or press `g b`, to
+compare with another branch: the list has the default, the project's base branch,
+and every local and remote branch, and you can type any branch, tag or commit.
+The diff, the commit list and the file list follow. The choice lasts while the
+diff stays open; reopening starts from the default again. A ref that isn't there
+keeps the diff you had and says why in the header.
 
 On the left is the file list: each file's status, name and `+` / `-` counts, and
 a check once you've marked it viewed (`m`). A viewed file loses its check if it
@@ -90,6 +107,11 @@ status bar: an edit that conflicts on those lines, a change that moved since it 
 drawn, or a merge, rebase or cherry-pick in progress. A review has no revert: it
 shows a branch to decide on, not work in progress.
 
+While the diff is compared with a branch other than its default, reverting all
+the changes is off: they include work that isn't this branch's to undo. Compare
+with the default again first, or pick one commit (`c`), whose changes don't depend
+on the base.
+
 ## The task's pull request
 
 When the task has a pull request, a block above the first file shows its number,
@@ -154,6 +176,7 @@ motion repeats it: `3j`, `2]h`.
 | `B` | Blame gutter | `toggle_blame` |
 | `Ctrl-b`, `\` | Show or hide the file list | `toggle_file_list` |
 | `c` | Review one commit | `pick_commit` |
+| `g b` | Compare with another branch | `pick_base` |
 | `m` | Mark the file viewed | `toggle_viewed` |
 
 ### Fold

@@ -71,6 +71,7 @@ pub const SECTIONS: &[(&str, &[DiffAction])] = &[
             DiffAction::ToggleBlame,
             DiffAction::ToggleFileList,
             DiffAction::PickCommit,
+            DiffAction::PickBase,
             DiffAction::ToggleViewed,
         ],
     ),

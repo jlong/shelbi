@@ -183,6 +183,8 @@ pub enum CommitScope {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Changeset {
     pub scope: CommitScope,
+    /// The branch (or ref) it's compared with.
+    pub against: String,
     /// What the diff compares from: the merge-base, or a commit's parent.
     pub base: String,
     /// `HEAD` when it was read.

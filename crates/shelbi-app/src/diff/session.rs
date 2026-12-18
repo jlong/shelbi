@@ -6,9 +6,11 @@
 //! frames). Threads and `std::sync::mpsc` only, so a gpui client takes it
 //! without tokio, like [`crate::refresh`].
 //!
-//! - The **loader** reads changesets: on open, on `r`, on a scope change, and
-//!   every [`DiffOptions::watch`] interval for a live workspace. A re-read whose
-//!   digest matches what's on show publishes nothing.
+//! - The **loader** reads changesets: on open, on `r`, on a scope or base
+//!   change, and every [`DiffOptions::watch`] interval for a live workspace. A
+//!   re-read whose digest matches what's on show publishes nothing. Before its
+//!   first read it asks the backend for the default base, and it lists the
+//!   branches a base picker offers.
 //! - The **highlighter** works through a changeset's files, the one in view
 //!   first. A newer changeset abandons the old one's.
 //! - The **store** applies comment and viewed changes in order, so a slow
@@ -35,6 +37,7 @@ use shelbi_core::IssuePr;
 use shelbi_state::keymap::{DiffAction, KeyChord, ModeKeymap};
 
 use super::backend::{backend_for, AgentDelivery, AgentSend, DiffBackend, DiffTarget, TargetKind};
+use super::base::{BranchList, DefaultBase};
 use super::comments::{Author, CommentDoc, CommentOp};
 use super::git::BlameLine;
 use super::highlight::{highlight_file, FileHighlights};
@@ -91,6 +94,9 @@ enum Event {
     /// Highlights for changeset `published`.
     Highlights { published: u64, file: u32, highlights: Arc<FileHighlights> },
     Blame { path: String, blame: Vec<BlameLine> },
+    /// The backend's default base.
+    DefaultBase(DefaultBase),
+    Branches(Result<BranchList, String>),
     /// The task's comments as read.
     Comments(CommentDoc),
     /// The oldest comment save still out landed, with the file it left.
@@ -107,8 +113,11 @@ enum Event {
 }
 
 enum LoadCommand {
-    Load { scope: CommitScope, generation: u64 },
+    /// Read `scope` against `base`, or the default base when `None`.
+    Load { scope: CommitScope, base: Option<String>, generation: u64 },
     Blame { path: String, rev: Option<String> },
+    /// List the branches for a base picker.
+    Branches,
     /// The watch is back on: read now, not at the next interval.
     Resume,
 }
@@ -222,7 +231,7 @@ impl DiffSession {
         });
         match spawned {
             Ok(_) => {
-                let _ = load.send(LoadCommand::Load { scope: CommitScope::All, generation: 0 });
+                let _ = load.send(LoadCommand::Load { scope: CommitScope::All, base: None, generation: 0 });
             }
             Err(e) => session.state.set_error(format!("Couldn't start reading the diff: {e}")),
         }
@@ -292,6 +301,14 @@ impl DiffSession {
                     self.scope = scope.clone();
                     self.request_load(scope);
                 }
+                // The state has taken the base as its pick: the read follows it.
+                DiffEffect::LoadBase(_) => {
+                    self.scope = CommitScope::All;
+                    self.request_load(CommitScope::All);
+                }
+                DiffEffect::ListBranches => {
+                    let _ = self.load.send(LoadCommand::Branches);
+                }
                 DiffEffect::LoadBlame { path, rev } => self.ask_blame(path, rev),
                 DiffEffect::SaveComment(op) => {
                     self.unsaved.push_back(op.clone());
@@ -334,9 +351,12 @@ impl DiffSession {
         self.request_load(self.scope.clone());
     }
 
+    /// Read `scope` against the base the view wants (the reader's pick, else
+    /// the default; before the default is known the loader works it out).
     fn request_load(&mut self, scope: CommitScope) {
         self.generation += 1;
-        let _ = self.load.send(LoadCommand::Load { scope, generation: self.generation });
+        let base = self.state.base().wanted().map(str::to_string);
+        let _ = self.load.send(LoadCommand::Load { scope, base, generation: self.generation });
     }
 
     /// Tell the workers where the cursor is: its file highlights next, and
@@ -395,6 +415,8 @@ impl DiffSession {
                     }
                 }
                 Event::Blame { path, blame } => self.state.set_blame(path, blame),
+                Event::DefaultBase(default) => self.state.set_default_base(default),
+                Event::Branches(branches) => self.state.set_branches(branches),
                 Event::Comments(doc) => {
                     self.store_error = None;
                     self.show_comments(doc);
@@ -436,6 +458,12 @@ impl DiffSession {
                     }
                 }
             }
+        }
+        if changed {
+            // The default may have moved under a view following it (the PR's
+            // base came): read against it.
+            let effects = self.state.follow_default();
+            for_client.extend(self.carry_out(effects));
         }
         self.from_workers.extend(for_client);
         changed
@@ -665,25 +693,27 @@ fn run_loader(
     let mut generation = 0;
     let mut digest: Option<u64> = None;
     let mut next_watch = watch.map(|w| Instant::now() + w);
+    let mut bases = LoaderBases::default();
     loop {
         if shared.stopped() {
             return;
         }
         let wait = next_watch.map_or(Duration::from_secs(60), |at| at.saturating_duration_since(Instant::now()));
         match commands.recv_timeout(wait) {
-            Ok(LoadCommand::Load { scope: asked, generation: asked_generation }) => {
+            Ok(LoadCommand::Load { scope: asked, base, generation: asked_generation }) => {
                 scope = asked;
                 generation = asked_generation;
                 // Asked for: it publishes even if nothing changed, which is
                 // what ends the client's wait.
                 digest = None;
-                read_changeset(&*backend, &scope, generation, &mut digest, &shared);
+                bases.read(&*backend, base, &scope, generation, &mut digest, &shared);
             }
             Ok(LoadCommand::Blame { path, rev }) => {
                 if let Ok(blame) = backend.blame(&path, rev.as_deref()) {
                     shared.send(Event::Blame { path, blame });
                 }
             }
+            Ok(LoadCommand::Branches) => shared.send(Event::Branches(backend.branches())),
             Ok(LoadCommand::Resume) => {
                 if watch.is_some() {
                     next_watch = Some(Instant::now());
@@ -696,7 +726,7 @@ fn run_loader(
                         next_watch = Some(Instant::now() + interval);
                     } else if Instant::now() >= next_watch.unwrap_or_else(Instant::now) {
                         let started = Instant::now();
-                        read_changeset(&*backend, &scope, generation, &mut digest, &shared);
+                        bases.read(&*backend, None, &scope, generation, &mut digest, &shared);
                         // A slow read (a remote worktree, a loaded machine)
                         // backs the watch off instead of filling the interval.
                         next_watch = Some(Instant::now() + interval.max(started.elapsed() * WATCH_BACKOFF));
@@ -708,30 +738,80 @@ fn run_loader(
     }
 }
 
-/// Read `scope`, and publish it if it differs from the last one published.
+/// The loader's bases: the default, once the backend has said, and the base of
+/// the last read that worked, which a watch keeps reading against. A picked
+/// base that can't be read leaves it, so the diff on show stays as it is.
+#[derive(Default)]
+struct LoaderBases {
+    default: Option<String>,
+    last_good: Option<String>,
+}
+
+impl LoaderBases {
+    /// Read `scope` against `asked`, or the base the last read used, or the
+    /// default.
+    fn read(
+        &mut self,
+        backend: &dyn DiffBackend,
+        asked: Option<String>,
+        scope: &CommitScope,
+        generation: u64,
+        digest: &mut Option<u64>,
+        shared: &Shared,
+    ) {
+        let base = match asked.or_else(|| self.last_good.clone()) {
+            Some(base) => base,
+            None => match self.resolve_default(backend, shared) {
+                Ok(base) => base,
+                Err(e) => {
+                    shared.send(Event::Loaded { generation, published: 0, loaded: Loaded::Failed(e) });
+                    return;
+                }
+            },
+        };
+        if read_changeset(backend, scope, &base, generation, digest, shared) {
+            self.last_good = Some(base);
+        }
+    }
+
+    fn resolve_default(&mut self, backend: &dyn DiffBackend, shared: &Shared) -> Result<String, String> {
+        if let Some(base) = &self.default {
+            return Ok(base.clone());
+        }
+        let default = backend.default_base()?;
+        self.default = Some(default.branch.clone());
+        shared.send(Event::DefaultBase(default.clone()));
+        Ok(default.branch)
+    }
+}
+
+/// Read `scope` against `base`, and publish it if it differs from the last one
+/// published. Returns whether the read worked.
 fn read_changeset(
     backend: &dyn DiffBackend,
     scope: &CommitScope,
+    base: &str,
     generation: u64,
     digest: &mut Option<u64>,
     shared: &Shared,
-) {
-    let raw = match backend.changeset(scope) {
+) -> bool {
+    let raw = match backend.changeset(scope, base) {
         Ok(raw) => raw,
         Err(e) => {
             shared.send(Event::Loaded { generation, published: 0, loaded: Loaded::Failed(e) });
-            return;
+            return false;
         }
     };
     let new_digest = raw.digest();
     if *digest == Some(new_digest) {
-        return;
+        return true;
     }
     *digest = Some(new_digest);
     let changeset = Arc::new(raw.parse());
     let published = shared.published.fetch_add(1, Ordering::SeqCst) + 1;
     shared.send(Event::Loaded { generation, published, loaded: Loaded::Changeset(changeset.clone()) });
     start_highlighter(changeset, published, shared.clone());
+    true
 }
 
 /// Highlight `changeset`'s files, the one in view next each time.
