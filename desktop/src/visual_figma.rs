@@ -2978,6 +2978,7 @@ impl Run {
         let ids: Vec<String> = jobs.read_with(&self.cx, |v, _| v.model().rows().iter().map(|r| r.id.clone()).collect());
         self.expect("jobs: running newest first, then finished", ids == ["j7", "j6", "j5", "j4", "j3", "j2", "j1", "j0"]);
         self.save(handle, "jobs");
+        self.jobs_nav_count(4);
 
         // The bundle job's sheet, floating over the cards: its properties
         // (an estimate bar a third full), its output so far, and Cancel.
@@ -3009,6 +3010,40 @@ impl Run {
         });
         self.expect("jobs-empty: no jobs says so", empty);
         self.save(handle, "jobs-empty");
+    }
+
+    /// The Jobs & Reminders nav row counting the `running` jobs the Jobs
+    /// screen lists (`jobs-nav-count`): its row selected over the screen
+    /// (`jobs-nav-count-selected`), the orchestrator's chat shown
+    /// (`jobs-nav-count`), and at the narrowest sidebar (`jobs-nav-count-narrow`,
+    /// `-narrow-selected`). The sidebar model is the fixture's, with the row
+    /// turned on in the nav and the count the hub would read.
+    fn jobs_nav_count(&mut self, running: usize) {
+        use shelbi_core::NavView;
+        let plain = self.sidebar.clone();
+        self.sidebar.nav = shelbi_app::view::nav_items(&[
+            NavView::Orchestrator,
+            NavView::Issues,
+            NavView::JobsReminders,
+            NavView::Docs,
+            NavView::Changelog,
+        ]);
+        self.sidebar.active_jobs = running;
+        let narrow = shelbi_app::nav::SIDEBAR_MIN_COLS;
+        for (name, view, width) in [
+            ("jobs-nav-count-selected", View::Jobs, None),
+            ("jobs-nav-count", View::Session("orch".into()), None),
+            ("jobs-nav-count-narrow-selected", View::Jobs, Some(narrow)),
+            ("jobs-nav-count-narrow", View::Session("orch".into()), Some(narrow)),
+        ] {
+            let handle = self.open();
+            if let Some(cols) = width {
+                handle.update(&mut self.cx, |w, _, cx| w.offscreen_sidebar_width(cols, cx)).unwrap();
+            }
+            self.click(handle, view);
+            self.save(handle, name);
+        }
+        self.sidebar = plain;
     }
 
     /// The Documentation (no Figma frame; checked by eye), over a fake hub

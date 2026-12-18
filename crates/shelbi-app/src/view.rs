@@ -95,6 +95,13 @@ pub struct SidebarModel {
     /// bring back (e.g. `supervisor gave up: <reason>`), painted on the
     /// sidebar's status row. `None` while the orchestrator is healthy.
     pub orchestrator_status: Option<String>,
+    /// How many jobs are running in the project: the ones `shelbi job list`
+    /// (without `--all`) shows, which are the Jobs screen's running rows
+    /// ([`crate::jobs::active_job_count`]). The Jobs & Reminders nav row shows
+    /// it while it is above zero ([`SidebarModel::nav_count`]). Read with the
+    /// rest of the sidebar, off the UI thread; `0` from a far machine too old
+    /// to send it.
+    pub active_jobs: usize,
 }
 
 /// A nav row: one of the views Settings ▸ Navigation shows ([`nav_items`]).
@@ -550,6 +557,26 @@ impl SidebarModel {
     pub fn nav_shows(&self, view: &View) -> bool {
         self.nav.iter().any(|n| n.shows(view))
     }
+
+    /// The count `item`'s nav row shows: the running jobs on Jobs &
+    /// Reminders while there are any. `None` (no number, no empty badge, no
+    /// `0`) for every other row and for Jobs & Reminders with nothing running.
+    pub fn nav_count(&self, item: &NavItem) -> Option<usize> {
+        match item.view {
+            View::Jobs if self.active_jobs > 0 => Some(self.active_jobs),
+            _ => None,
+        }
+    }
+}
+
+/// What a screen reader hears for a nav row: its label, then its count in
+/// words (`Jobs & Reminders, 3 running jobs`). The label alone without one.
+pub fn nav_accessible_label(label: &str, count: Option<usize>) -> String {
+    match count {
+        Some(1) => format!("{label}, 1 running job"),
+        Some(n) => format!("{label}, {n} running jobs"),
+        None => label.to_string(),
+    }
 }
 
 /// Uppercase the first character of a lowercase identifier (`developer` →
@@ -567,8 +594,9 @@ pub fn title_case(s: &str) -> String {
 /// same labels. Built by [`SidebarModel::rows`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
-    /// A fixed nav builtin.
-    Nav { label: String, view: View },
+    /// A fixed nav builtin, with the count it shows at its right
+    /// ([`SidebarModel::nav_count`]): `None` draws no number at all.
+    Nav { label: String, view: View, count: Option<usize> },
     /// A section header (`Workspaces`, `Ready for Review`, `Queued for Review`).
     Section(String),
     /// A present-but-broken project config, shown under the Workspaces header.
@@ -660,6 +688,7 @@ impl SidebarModel {
             unread_errors: 0,
             session_lost: None,
             orchestrator_status: None,
+            active_jobs: 0,
         }
     }
 
@@ -699,6 +728,7 @@ impl SidebarModel {
             .map(|nav| SidebarRow::Nav {
                 label: nav.label.clone(),
                 view: nav.view.clone(),
+                count: self.nav_count(nav),
             })
             .collect();
 
@@ -881,6 +911,7 @@ impl SidebarModel {
             // and sets this (`sidebar_model::read_sidebar_model`).
             session_lost: None,
             orchestrator_status: None,
+            active_jobs: 0,
         }
     }
 }
@@ -2352,6 +2383,59 @@ mod tests {
         assert!(model.nav_shows(&View::Changelog));
         model.nav = nav_items(&[NavView::Docs]);
         assert!(model.nav_shows(&View::Docs) && !model.nav_shows(&View::Changelog));
+    }
+
+    /// The Jobs & Reminders row carries the running-job count while it is
+    /// above zero, and no other row ever carries one: none, one, several,
+    /// and back to none once the last job finishes.
+    #[test]
+    fn only_jobs_and_reminders_counts_its_running_jobs() {
+        let mut model = SidebarModel::skeleton("demo");
+        model.nav = nav_items(&[NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs]);
+        let counts = |model: &SidebarModel| -> Vec<(String, Option<usize>)> {
+            model
+                .rows()
+                .into_iter()
+                .filter_map(|r| match r {
+                    SidebarRow::Nav { label, count, .. } => Some((label, count)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let jobs_count = |model: &SidebarModel| {
+            counts(model).into_iter().find(|(l, _)| l == JOBS_REMINDERS_LABEL).and_then(|(_, c)| c)
+        };
+        assert_eq!(jobs_count(&model), None, "no jobs: no number, no 0");
+        for (running, shown) in [(1, Some(1)), (3, Some(3)), (12, Some(12)), (0, None)] {
+            model.active_jobs = running;
+            assert_eq!(jobs_count(&model), shown, "{running} running");
+        }
+        model.active_jobs = 3;
+        for (label, count) in counts(&model) {
+            if label != JOBS_REMINDERS_LABEL {
+                assert_eq!(count, None, "{label} shows no count");
+            }
+        }
+        // Hidden from the nav (its default): no row, so no count anywhere.
+        model.nav = default_nav_items();
+        assert!(counts(&model).iter().all(|(_, c)| c.is_none()));
+    }
+
+    #[test]
+    fn a_screen_reader_hears_the_count_with_the_name() {
+        assert_eq!(nav_accessible_label(JOBS_REMINDERS_LABEL, None), "Jobs & Reminders");
+        assert_eq!(nav_accessible_label(JOBS_REMINDERS_LABEL, Some(1)), "Jobs & Reminders, 1 running job");
+        assert_eq!(nav_accessible_label(JOBS_REMINDERS_LABEL, Some(4)), "Jobs & Reminders, 4 running jobs");
+    }
+
+    /// An older far machine sends no count: it reads as none.
+    #[test]
+    fn a_sidebar_without_a_count_decodes_as_none_running() {
+        let json = serde_json::to_value(SidebarModel::skeleton("demo")).unwrap();
+        let mut json = json.as_object().unwrap().clone();
+        json.remove("active_jobs").expect("the field serializes");
+        let model: SidebarModel = serde_json::from_value(serde_json::Value::Object(json)).unwrap();
+        assert_eq!(model.active_jobs, 0);
     }
 
     #[test]
