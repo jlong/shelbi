@@ -752,3 +752,21 @@ Each has a recommendation; the plan is written to it.
 - Importing a Linear custom view as a rule (Linear views carry a filter).
 - Several GitHub repos per project.
 - Webhooks to replace polling (the robustness plan's position stands).
+## Decisions (user, 2026-12-18)
+
+These override the recommendations above where they differ. Sections 1–6 still describe the recommended design; implementation follows these answers.
+
+- **U1. Where rules live: inside each tracker's block** (`issue_tracker.github.rules`, `issue_tracker.linear.rules`), not a tracker-neutral `issue_tracker.rules`. Switching trackers doesn't carry rules over. The evaluator and condition model stay tracker-neutral in `shelbi-core`; only the storage location changes.
+- **U2. How rules combine: as recommended.** On the board if any enabled include rule matches and no enabled exclude rule does; exclude rules win regardless of order; with no include rules, everything in scope.
+- **U3. What a rule carries: as recommended.** Name, on/off, workflow for native issues, agent-rule overrides. No starting status, no card badge.
+- **U4. An issue that stops matching: hold it only once work has started.** If it's in an active-category status or later (in progress, review, any gate after), it stays on the board with a "No longer matches" note until it's done or removed. If it's still in backlog or ready, it drops off at once.
+- **U5. Several Linear teams: yes, as recommended** (primary team's statuses are the catalog; other teams map by state name, then type).
+- **U6. GitHub Projects: as recommended.** Offer project conditions with a one-click "Grant access" running `gh auth refresh -s read:project`; hide the field until granted.
+- **U7. Creating an issue no rule would show:**
+  - **CLI:** refuse, with a good error message that names the rules and what the issue is missing (and how to fix it). (The plan's `--allow-unmatched` override is not part of this answer; leave it out unless a later decision adds it.)
+  - **Board (new-issue flow in the desktop app and TUI):** new issues are created to match the rules by default: prefill the labels, project, assignee, team etc. the matching rule requires.
+  - **When a rule needs one of several options** (e.g. project A or B), the issue can't be saved until one is picked.
+  - **"Have the orchestrator write it up"** in the new-issue flow fills in whatever the rules require that the user didn't pick.
+- **U8. Existing Linear filters: rewrite automatically.** A config-upgrade AutoHeal sniffer rewrites `linear.project` / `label` / `assignee` into an equivalent rule on the next launch (not a manual `rules migrate`).
+- **U9. No generic `not` group, as recommended.**
+- **U10. An exclude rule naming something that no longer exists: ignore that rule** (not fail closed). The board keeps refreshing without the broken exclude rule; surface the problem clearly (Settings ▸ Issues marks the rule broken with the reason, `shelbi config lint` reports it, and the board shows a non-blocking notice) so the user can fix it.
