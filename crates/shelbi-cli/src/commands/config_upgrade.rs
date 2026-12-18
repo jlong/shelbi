@@ -459,6 +459,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_job_estimate(entry, &text, out);
         sniff_orchestrator_worker_jobs(entry, &text, out);
         sniff_orchestrator_dialog_keys(entry, &text, out);
+        sniff_orchestrator_first_boot_agent_files(entry, &text, out);
         sniff_deprecated_task_command(entry, &text, out);
         sniff_zen_merge_reason_format(entry, &text, out);
         sniff_zen_assignee_scope(entry, &text, out);
@@ -3006,7 +3007,7 @@ fn sniff_orchestrator_worker_jobs(entry: &InventoryEntry, text: &str, out: &mut 
     ));
 }
 
-/// Detect the pre-rename `shelbi task <verb>` board command in an agent's prose/// The stable code for "the orchestrator instructions predate closing a dialog
+/// The stable code for "the orchestrator instructions predate closing a dialog
 /// with `shelbi session key`".
 pub(crate) const ORCH_DIALOG_KEYS_CODE: &str = "ORCH_DIALOG_KEYS_MISSING";
 
@@ -3040,6 +3041,159 @@ fn sniff_orchestrator_dialog_keys(entry: &InventoryEntry, text: &str, out: &mut 
          `shelbi session snapshot <workspace>` and `shelbi session key <workspace> <key>...`. \
          Mirror the shipped default template.",
         locate_line_containing(text, "reason=dialog"),
+    ));
+}
+
+/// Heading of the first-boot step that offers to set up `AGENTS.md` /
+/// `CLAUDE.md`. The sniffer keys on it and the healer inserts the shipped
+/// section under it, so the two can never disagree.
+pub(crate) const ORCH_FIRST_BOOT_AGENT_FILES_HEADING: &str = "## First-boot agent instruction files";
+
+/// Heading of the first-boot workspace interview. The agent-files step goes
+/// right before it, so it runs before any workspace is created.
+const ORCH_FIRST_BOOT_WORKSPACES_HEADING: &str = "## First-boot workspace provisioning";
+
+/// A command the agent-files step necessarily names. A copy that has it
+/// anywhere already carries the step in some form, so it's left alone even
+/// without the heading.
+const ORCH_FIRST_BOOT_AGENT_FILES_MARKER: &str = "ln -s AGENTS.md CLAUDE.md";
+
+/// The stable code for "the orchestrator's first boot predates the agent
+/// instruction files step". An auto-heal: the shipped section is inserted
+/// before the workspace interview, and nothing the user wrote is rewritten.
+pub(crate) const ORCH_FIRST_BOOT_AGENT_FILES_CODE: &str = "ORCH_FIRST_BOOT_AGENT_FILES_MISSING";
+
+/// The same for a copy whose first-boot section was renamed or rewritten, so
+/// there is no heading to insert before: needs judgment.
+pub(crate) const ORCH_FIRST_BOOT_AGENT_FILES_EDITED_CODE: &str = "ORCH_FIRST_BOOT_AGENT_FILES_EDITED";
+
+/// The bootstrap pointer to first boot as it shipped before the agent-files
+/// step, byte for byte. The healer swaps it for the shipped one when present;
+/// an edited pointer is left as the user wrote it (the inserted section says
+/// on its own that it runs before the workspace interview).
+pub(crate) const LEGACY_FIRST_BOOT_POINTER: &str = "\
+If the Workspaces snapshot shows the pool is **empty**, run the first-boot
+workspace-provisioning interview below before you start dispatching — a project
+with no workspaces can't do any work.
+";
+
+/// The shipped first-boot section for agent instruction files (heading and
+/// body), read out of the default orchestrator template so the inserted copy is
+/// always the current shipped wording.
+pub(crate) fn shipped_first_boot_agent_files_section() -> String {
+    let template = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+    let body = markdown_section(template, ORCH_FIRST_BOOT_AGENT_FILES_HEADING)
+        .expect("the shipped orchestrator template carries the first-boot agent files section");
+    format!("{ORCH_FIRST_BOOT_AGENT_FILES_HEADING}\n{}", body.trim_end())
+}
+
+/// The shipped bootstrap pointer to first boot: the template's paragraph that
+/// starts like [`LEGACY_FIRST_BOOT_POINTER`], through its last line.
+pub(crate) fn shipped_first_boot_pointer() -> &'static str {
+    let template = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+    let start = template
+        .find("If the Workspaces snapshot shows the pool is **empty**")
+        .expect("the shipped orchestrator template points at first boot");
+    let len = template[start..]
+        .find("\n\n")
+        .expect("the first-boot pointer is a paragraph");
+    &template[start..start + len + 1]
+}
+
+/// Byte offset of the first line equal (trailing whitespace aside) to
+/// `heading`.
+fn heading_offset(text: &str, heading: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end() == heading {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Whether an orchestrator `instructions.md` already carries the agent-files
+/// step: its heading, or the symlink command anywhere in the file.
+fn has_first_boot_agent_files(text: &str) -> bool {
+    heading_offset(text, ORCH_FIRST_BOOT_AGENT_FILES_HEADING).is_some()
+        || text.contains(ORCH_FIRST_BOOT_AGENT_FILES_MARKER)
+}
+
+/// Insert the shipped agent-files section right before the first-boot
+/// workspace interview of an orchestrator `instructions.md` that lacks it, and
+/// refresh the shipped bootstrap pointer to name both steps. Returns the text
+/// unchanged when the step is already there, or there is no workspace-interview
+/// heading to insert before. Shares [`has_first_boot_agent_files`] with the
+/// sniffer so the two can never diverge.
+pub(crate) fn insert_first_boot_agent_files_section(text: &str) -> String {
+    if text.trim().is_empty() || has_first_boot_agent_files(text) {
+        return text.to_string();
+    }
+    let Some(at) = heading_offset(text, ORCH_FIRST_BOOT_WORKSPACES_HEADING) else {
+        return text.to_string();
+    };
+    let section = shipped_first_boot_agent_files_section();
+    let out = format!("{}{section}\n\n{}", &text[..at], &text[at..]);
+    out.replacen(LEGACY_FIRST_BOOT_POINTER, shipped_first_boot_pointer(), 1)
+}
+
+/// Sniff an orchestrator `instructions.md` whose first boot predates the step
+/// that checks the project folder for `AGENTS.md` / `CLAUDE.md` and offers to
+/// set them up (a symlink to the one that exists, or an interview that writes
+/// `AGENTS.md` when neither does).
+///
+/// A copy with the `## First-boot workspace provisioning` heading gets the
+/// shipped section inserted before it ([`Classification::AutoHeal`]): a
+/// self-contained section added in place, rewriting nothing the user wrote but
+/// the shipped bootstrap pointer, when it is still verbatim. A copy that talks
+/// about first boot without that heading (renamed or rewritten) needs
+/// judgment. A copy with no first boot at all predates workspace provisioning
+/// at first boot, and the step only belongs beside it, so it never fires; nor
+/// does one that has the heading or the symlink command, so the sniff is
+/// idempotent.
+fn sniff_orchestrator_first_boot_agent_files(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if text.trim().is_empty() || has_first_boot_agent_files(text) {
+        return;
+    }
+    if heading_offset(text, ORCH_FIRST_BOOT_WORKSPACES_HEADING).is_some() {
+        out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            ORCH_FIRST_BOOT_AGENT_FILES_CODE,
+            "orchestrator first boot never checks the project folder for `AGENTS.md` or \
+             `CLAUDE.md`, so a new project's workers can start with no project context",
+            "Insert the shipped `## First-boot agent instruction files` section before `## \
+             First-boot workspace provisioning`: in an interactive session, offer a relative \
+             symlink to whichever of the two exists, or interview the user and write `AGENTS.md` \
+             (then `CLAUDE.md -> AGENTS.md`) when neither does, never overwriting either.",
+            locate_line(text, ORCH_FIRST_BOOT_WORKSPACES_HEADING),
+        ));
+        return;
+    }
+    let names_first_boot = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        l.contains("first-boot") || l.contains("first boot")
+    };
+    let Some(line) = text.lines().position(names_first_boot) else {
+        return;
+    };
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_FIRST_BOOT_AGENT_FILES_EDITED_CODE,
+        "orchestrator first boot never checks the project folder for `AGENTS.md` or \
+         `CLAUDE.md`, so a new project's workers can start with no project context",
+        "Before the first-boot workspace interview, add the shipped `## First-boot agent \
+         instruction files` step: interactive sessions only; in the hub machine's `work_dir`, \
+         with only `CLAUDE.md` offer `ln -s CLAUDE.md AGENTS.md`, with only `AGENTS.md` offer \
+         `ln -s AGENTS.md CLAUDE.md`, with neither interview the user (what the project is, its \
+         languages and frameworks, how to build, test and run it, its conventions; each \
+         skippable) then write `AGENTS.md` and `ln -s AGENTS.md CLAUDE.md`, with both do \
+         nothing. Never overwrite a file, symlink or broken symlink; declining moves on to \
+         workspace provisioning; don't commit the new files. Mirror the shipped default \
+         template.",
+        Location { line: line + 1, column: 1 },
     ));
 }
 
@@ -4514,6 +4668,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "These are prose instructions a project may have forked and customized, so the \
              dialog reaction rule can't be merged in mechanically without risking local edits; \
              the orchestrator refreshes its own copy instead."
+        }
+        ORCH_FIRST_BOOT_AGENT_FILES_EDITED_CODE => {
+            "The first-boot section was renamed or rewritten, so there is no shipped heading to \
+             insert the agent instruction files step before, and placing it is a judgment call; \
+             the orchestrator adds the step to its own copy instead."
         }
         ORCH_WORKER_JOBS_CODE => {
             "These are prose instructions a project may have forked and customized, so the \
@@ -7105,6 +7264,107 @@ My own rule: keep bodies short.
         let mut out = Vec::new();
         sniff_orchestrator_dialog_keys(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
         assert!(find(&out, ORCH_DIALOG_KEYS_CODE).is_none(), "shipped default trips it: {:?}", codes(&out));
+    }
+
+    // ---- first-boot agent instruction files ----------------------------------
+
+    /// The orchestrator template as it shipped before the agent-files step:
+    /// no section, and the bootstrap pointer naming only the workspace
+    /// interview.
+    fn template_before_agent_files() -> String {
+        let t = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let section = format!("{}\n\n", shipped_first_boot_agent_files_section());
+        assert!(t.contains(&section), "the template carries the section as the healer inserts it");
+        assert!(t.contains(shipped_first_boot_pointer()));
+        assert!(!t.contains(LEGACY_FIRST_BOOT_POINTER));
+        t.replace(&section, "").replace(shipped_first_boot_pointer(), LEGACY_FIRST_BOOT_POINTER)
+    }
+
+    #[test]
+    fn first_boot_without_agent_files_step_is_auto_healed_into_the_shipped_template() {
+        let old = template_before_agent_files();
+        let mut out = Vec::new();
+        sniff_orchestrator_first_boot_agent_files(&orch_entry(), &old, &mut out);
+        let f = find(&out, ORCH_FIRST_BOOT_AGENT_FILES_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::AutoHeal);
+        assert!(find(&out, ORCH_FIRST_BOOT_AGENT_FILES_EDITED_CODE).is_none());
+        assert_eq!(
+            old.lines().nth(f.location.line - 1),
+            Some(ORCH_FIRST_BOOT_WORKSPACES_HEADING),
+            "anchored on the workspace interview"
+        );
+
+        // An unedited copy heals into exactly what a new project gets.
+        let healed = insert_first_boot_agent_files_section(&old);
+        assert_eq!(healed, shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS);
+        // Idempotent: nothing left to find or insert.
+        let mut out = Vec::new();
+        sniff_orchestrator_first_boot_agent_files(&orch_entry(), &healed, &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
+        assert_eq!(insert_first_boot_agent_files_section(&healed), healed);
+    }
+
+    #[test]
+    fn first_boot_agent_files_insert_keeps_an_edited_copy_as_written() {
+        let text = "# Orchestrator\n\nOn an empty pool, do first boot below.\n\n\
+                    ## First-boot workspace provisioning\n\nMake three workspaces named after birds.\n";
+        let mut out = Vec::new();
+        sniff_orchestrator_first_boot_agent_files(&orch_entry(), text, &mut out);
+        assert_eq!(
+            find(&out, ORCH_FIRST_BOOT_AGENT_FILES_CODE).map(|f| f.classification),
+            Some(Classification::AutoHeal)
+        );
+        let healed = insert_first_boot_agent_files_section(text);
+        let section = shipped_first_boot_agent_files_section();
+        assert_eq!(
+            healed,
+            format!(
+                "# Orchestrator\n\nOn an empty pool, do first boot below.\n\n{section}\n\n\
+                 ## First-boot workspace provisioning\n\nMake three workspaces named after birds.\n"
+            ),
+            "only the section is added; the user's pointer and interview stay as written"
+        );
+        for needle in [
+            "ln -s CLAUDE.md AGENTS.md",
+            "ln -s AGENTS.md CLAUDE.md",
+            "**Interactive sessions only.**",
+            "**before** creating any workspace",
+        ] {
+            assert!(section.contains(needle), "section lacks {needle:?}");
+        }
+    }
+
+    #[test]
+    fn rewritten_first_boot_needs_judgment_and_others_are_left_alone() {
+        let text = "# Orchestrator\n\n## Getting started\n\nOn first boot, ask how many workspaces to make.\n";
+        let mut out = Vec::new();
+        sniff_orchestrator_first_boot_agent_files(&orch_entry(), text, &mut out);
+        let f = find(&out, ORCH_FIRST_BOOT_AGENT_FILES_EDITED_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert!(!f.rationale.is_empty());
+        assert!(!f.rationale.starts_with("This form is ambiguous"), "has its own rationale");
+        assert_eq!(f.location.line, 5);
+        assert!(find(&out, ORCH_FIRST_BOOT_AGENT_FILES_CODE).is_none());
+        assert_eq!(insert_first_boot_agent_files_section(text), text, "nothing to insert before");
+
+        for clean in [
+            // No first boot at all: predates first-boot provisioning.
+            "# Orchestrator\n\n## Reaction rules\n\nReact.\n",
+            // The step in the user's own words.
+            "## First-boot workspace provisioning\n\nFirst `ln -s AGENTS.md CLAUDE.md` if needed.\n",
+            // The heading, kept with an edited body.
+            "## First-boot agent instruction files\n\nWe manage these by hand.\n\n\
+             ## First-boot workspace provisioning\n\nTwo.\n",
+            "",
+        ] {
+            let mut out = Vec::new();
+            sniff_orchestrator_first_boot_agent_files(&orch_entry(), clean, &mut out);
+            assert!(out.is_empty(), "{clean:?}: {:?}", codes(&out));
+            assert_eq!(insert_first_boot_agent_files_section(clean), clean);
+        }
+        let mut out = Vec::new();
+        sniff_orchestrator_first_boot_agent_files(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
+        assert!(out.is_empty(), "shipped default trips it: {:?}", codes(&out));
     }
 
     /// Drift guard: the shipped orchestrator template teaches job estimates

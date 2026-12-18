@@ -373,6 +373,13 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
         heal_orchestrator_changelog(entry, applied);
     }
 
+    // Insert the first-boot agent instruction files step before the first-boot
+    // workspace interview. Additive Markdown in place (plus the shipped
+    // bootstrap pointer, when verbatim); it re-reads the file.
+    if codes.contains(super::config_upgrade::ORCH_FIRST_BOOT_AGENT_FILES_CODE) {
+        heal_first_boot_agent_files(entry, applied);
+    }
+
     // Append the shared preamble's `## Jobs` section. Additive like the
     // Changelog rule; it runs after a missing preamble was materialized above
     // (which already carries it) and re-reads the file.
@@ -1497,6 +1504,33 @@ fn heal_orchestrator_changelog(entry: &InventoryEntry, applied: &mut Vec<Applied
         ORCH_CHANGELOG_RULE_MISSING,
         path,
         "append-changelog-section".into(),
+    );
+}
+
+/// Insert the shipped first-boot agent instruction files section into an
+/// orchestrator `instructions.md` that lacks it. A no-op for a file that gained
+/// the step (or lost its workspace-interview heading) between detection and
+/// apply.
+fn heal_first_boot_agent_files(entry: &InventoryEntry, applied: &mut Vec<AppliedChange>) {
+    use super::config_upgrade::{insert_first_boot_agent_files_section, ORCH_FIRST_BOOT_AGENT_FILES_CODE};
+    let path = &entry.canonical_path;
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let out = insert_first_boot_agent_files_section(&text);
+    if out == text {
+        return;
+    }
+    if let Err(e) = write_atomic(path, &out) {
+        eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
+        return;
+    }
+    record(
+        applied,
+        entry,
+        ORCH_FIRST_BOOT_AGENT_FILES_CODE,
+        path,
+        "insert-first-boot-agent-files-section".into(),
     );
 }
 
@@ -2719,6 +2753,61 @@ zen:
             apply_auto_heal(&["demo".to_string()], &report);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "file was modified");
         }
+    }
+
+    /// The first-boot agent instruction files step reaches existing projects:
+    /// an orchestrator copy from before it is healed on boot into exactly the
+    /// shipped template, disclosed, and a second pass is a no-op. A rewritten
+    /// first boot goes to the orchestrator and is left as written.
+    #[test]
+    fn first_boot_agent_files_step_is_inserted_on_start_or_handed_over_when_rewritten() {
+        use crate::commands::config_upgrade::{
+            shipped_first_boot_agent_files_section, shipped_first_boot_pointer, ORCH_FIRST_BOOT_AGENT_FILES_CODE,
+            ORCH_FIRST_BOOT_AGENT_FILES_EDITED_CODE, LEGACY_FIRST_BOOT_POINTER,
+        };
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        let current = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let old = current
+            .replace(&format!("{}\n\n", shipped_first_boot_agent_files_section()), "")
+            .replace(shipped_first_boot_pointer(), LEGACY_FIRST_BOOT_POINTER);
+        assert_ne!(old, current);
+
+        let (_home, path) = home_with_orchestrator_instructions(&guard, &old);
+        let report = detect(&["demo".to_string()]).unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == ORCH_FIRST_BOOT_AGENT_FILES_CODE && f.classification == Classification::AutoHeal),
+            "{:?}",
+            report.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
+        );
+        let applied = apply_auto_heal(&["demo".to_string()], &report);
+        assert!(applied.iter().any(|c| c.code == ORCH_FIRST_BOOT_AGENT_FILES_CODE), "{applied:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current, "it reads as a new project's");
+        let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap_or_default();
+        assert!(log.contains(ORCH_FIRST_BOOT_AGENT_FILES_CODE), "no disclosure: {log}");
+        let report2 = detect(&["demo".to_string()]).unwrap();
+        assert!(!has_code(&report2, ORCH_FIRST_BOOT_AGENT_FILES_CODE), "{report2:?}");
+        assert!(!apply_auto_heal(&["demo".to_string()], &report2)
+            .iter()
+            .any(|c| c.code == ORCH_FIRST_BOOT_AGENT_FILES_CODE));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+
+        // First boot renamed: needs judgment, and the file stays as written.
+        let renamed = old.replace("## First-boot workspace provisioning", "## Setting up a new project");
+        let (_home, path) = home_with_orchestrator_instructions(&guard, &renamed);
+        let report = detect(&["demo".to_string()]).unwrap();
+        assert!(
+            report.findings.iter().any(|f| f.code == ORCH_FIRST_BOOT_AGENT_FILES_EDITED_CODE
+                && f.classification == Classification::NeedsJudgment),
+            "{:?}",
+            report.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
+        );
+        assert!(!has_code(&report, ORCH_FIRST_BOOT_AGENT_FILES_CODE));
+        apply_auto_heal(&["demo".to_string()], &report);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), renamed);
     }
 
     #[test]

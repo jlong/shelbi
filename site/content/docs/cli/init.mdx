@@ -43,8 +43,13 @@ creates the project with an **empty workspace pool**: the orchestrator sets the
 pool up on first boot by asking how many dev workspaces and which naming scheme
 you want, and how many review workspaces (at least one) and what to call them,
 then creating each one (on the runner you chose) with
-[`shelbi workspace add`](/docs/cli/workspace). Run `shelbi` interactively for
-that first-boot interview.
+[`shelbi workspace add`](/docs/cli/workspace). Before that, it checks the
+project folder for `AGENTS.md` and `CLAUDE.md`, the files coding agents read
+for project context. With one of them, it offers to make the other a symlink to
+it; with neither, it offers to interview you about the project and write
+`AGENTS.md`, with `CLAUDE.md` linked to it. It never overwrites either file, and
+leaves committing them to you. Run `shelbi` interactively for that first-boot
+interview.
 
 Every setup also installs a `pre-commit` hook in the repository that blocks
 commits to the default branch from inside Shelbi's agent sessions only; your own
