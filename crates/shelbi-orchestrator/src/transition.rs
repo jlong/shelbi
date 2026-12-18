@@ -385,29 +385,15 @@ fn run_transition_actions(
 }
 
 /// The branch a `merge` / `open_pr` on the `from -> to` edge should land
-/// on: the edge's own `target:` override, else the workflow's resolved
-/// `git.base_branch`. `None` means the primitive's own default (the
-/// project base) wins. The `git.base_branch` fallback is only resolved
-/// when the edge actually declares an action that consumes a target, so
-/// an unresolvable placeholder can't fail an edge that never needed it.
+/// on ([`Workflow::effective_target`], which the diff view's default base
+/// shares through [`Workflow::merge_target`]).
 fn resolve_effective_target(
     workflow: &Workflow,
     task: &Issue,
     from: &str,
     to: &str,
 ) -> Result<Option<String>> {
-    let params = task.string_params();
-    if let Some(t) = workflow.resolve_transition_target(from, to, &params)? {
-        return Ok(Some(t));
-    }
-    let needs_target = workflow
-        .actions_for_transition(from, to)
-        .iter()
-        .any(|a| matches!(a, TransitionAction::Merge | TransitionAction::OpenPr));
-    if !needs_target {
-        return Ok(None);
-    }
-    Ok(workflow.resolve_git(&params)?.and_then(|g| g.base_branch))
+    workflow.effective_target(from, to, &task.string_params())
 }
 
 /// Execute a transition's `run:` commands (in order) and then poll its

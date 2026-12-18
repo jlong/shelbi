@@ -4,12 +4,13 @@
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, Hsla, MouseButton, SharedString, Window};
 use shelbi_app::diff::draft::{CommentDraft, DraftTarget};
 use shelbi_app::diff::help::help_sections;
-use shelbi_app::diff::palette::{DiffPalette, PaletteMode};
+use shelbi_app::diff::palette::{DiffPalette, PaletteMode, PaletteTarget};
 use shelbi_app::diff::pr::review_title;
 use shelbi_app::diff::{Mode, PrTone};
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 
 use super::{diff_keys, DiffView, STATUS_H};
+use crate::assets::{heroicon, icons};
 use crate::elements::terminal::TerminalSettings;
 use crate::theme::style::{self, Type, Typography};
 use crate::theme::Theme;
@@ -219,13 +220,15 @@ impl DiffView {
         let (first, shown) = window_of(palette.selected, items.len(), PALETTE_ROWS);
         let prompt = match palette.mode {
             PaletteMode::Commands => "❯ >",
-            PaletteMode::Files | PaletteMode::Commits => "❯",
+            PaletteMode::Files | PaletteMode::Commits | PaletteMode::Bases => "❯",
         };
         let placeholder = match palette.mode {
             PaletteMode::Files => "Go to a file (> for commands)",
             PaletteMode::Commands => "Run a command",
             PaletteMode::Commits => "Review one commit",
+            PaletteMode::Bases => "Compare with a branch, or type a tag or commit",
         };
+        let bases = palette.mode == PaletteMode::Bases;
         let query_empty = palette.query.is_empty();
         let query = div()
             .debug_selector(|| "diff-palette-query".into())
@@ -243,6 +246,18 @@ impl DiffView {
             .when(query_empty, |d| d.child(div().flex_none().text_color(theme.muted).child(placeholder)));
         let rows = items.iter().enumerate().skip(first).take(shown).map(|(index, item)| {
             let selected = index == palette.selected;
+            let note = item.target == PaletteTarget::Nothing;
+            // The base on show is checked; every base row keeps the column.
+            let mark = bases.then(|| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(14.0))
+                    .when(item.marked, |d| {
+                        d.debug_selector(|| "diff-palette-marked".into())
+                            .child(heroicon(icons::CHECK).size(px(14.0)).text_color(theme.text_loud))
+                    })
+            });
             div()
                 .id(("diff-palette-row", index))
                 .debug_selector(move || format!("diff-palette-row-{index}"))
@@ -263,12 +278,22 @@ impl DiffView {
                 .hover(|d| d.bg(theme.background))
                 .child(
                     div()
-                        .when(selected, |d| d.debug_selector(|| "diff-palette-selected".into()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
                         .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(item.label.clone()),
+                        .children(mark)
+                        .child(
+                            div()
+                                .when(selected, |d| d.debug_selector(|| "diff-palette-selected".into()))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .when(note, |d| d.text_color(theme.muted))
+                                .child(item.label.clone()),
+                        ),
                 )
                 .child(div().flex_none().text_color(theme.muted).child(item.detail.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| this.palette_clicked(index, window, cx)))

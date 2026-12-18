@@ -168,6 +168,7 @@ pub const CONTEXTS: &[KeymapContext] = &[
             Action::Diff(DiffAction::OpenInEditor),
             Action::Diff(DiffAction::ToggleViewed),
             Action::Diff(DiffAction::PickCommit),
+            Action::Diff(DiffAction::PickBase),
             Action::Diff(DiffAction::ToggleFileList),
             Action::Diff(DiffAction::ToggleResolved),
             Action::Diff(DiffAction::ToggleCommentTarget),

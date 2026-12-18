@@ -218,6 +218,15 @@ paths on every `cargo test`.
   `Commits: all ▾`; palette rows, fold chevrons and clicking off an overlay stay
   desktop only. Below 70 columns the TUI's file list starts hidden. `Ctrl-g` hands
   its terminal to the editor at the line, or says the file is on another machine.
+- **The diff's base** (`diff-base-branch`): both clients draw
+  `DiffState::base_header` along the top of the diff ("Compared with
+  `<branch> ▾`", the default marked, why a pick failed) and the same base
+  picker (`PaletteMode::Bases`, `g b`), whose branches the session lists on its
+  loader thread. The desktop's header is a dropdown button over the file list
+  and rows; the TUI's is a row above its frames, shown once a base is known,
+  and clicking it opens the picker. The default (the open PR's base, else the
+  workflow's merge target, else the project's base) is worked out in
+  `shelbi_app::diff::base`, so the two can't disagree.
 - **What the diff view decided, for both clients** (`native-diff-view`):
   - Asking for it hands it the keyboard. It has nothing to do without keys. Going
     to another view with it held, by a chord or a click, moves the keyboard to that

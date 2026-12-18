@@ -249,6 +249,8 @@ impl DiffView {
                 // The session's own: it never hands these back.
                 DiffEffect::Refresh
                 | DiffEffect::LoadScope(_)
+                | DiffEffect::LoadBase(_)
+                | DiffEffect::ListBranches
                 | DiffEffect::LoadBlame { .. }
                 | DiffEffect::SaveComment(_)
                 | DiffEffect::SaveViewed(_)
@@ -288,7 +290,10 @@ impl DiffView {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if at.commits.is_some_and(|r| contains(r, m.column, m.row)) {
+                if at.header.is_some_and(|r| contains(r, m.column, m.row)) {
+                    let effects = self.session.action(DiffAction::PickBase);
+                    self.carry_out(effects);
+                } else if at.commits.is_some_and(|r| contains(r, m.column, m.row)) {
                     let effects = self.session.action(DiffAction::PickCommit);
                     self.carry_out(effects);
                 } else if contains(at.files, m.column, m.row) {
@@ -331,7 +336,7 @@ impl DiffView {
             self.narrow = Some(narrow);
             self.session.state_mut().set_file_list(!narrow);
         }
-        let at = layout(area, self.session.state().file_list_open());
+        let at = layout(area, self.session.state().file_list_open(), has_header(self.session.state()));
         self.session.state_mut().set_viewport(usize::from(at.rows.height));
         // The panel's frame and its margin.
         self.session.state_mut().set_pr_info_height(usize::from(area.height.saturating_sub(4)));
@@ -388,6 +393,11 @@ fn wait_for_review(target: &DiffTarget) -> Result<(), String> {
             Err(_) => std::thread::sleep(READY_POLL),
         }
     }
+}
+
+/// Whether the "compared with" row shows: once there's a base to name.
+fn has_header(state: &shelbi_app::diff::DiffState) -> bool {
+    !state.base_header().branch.is_empty()
 }
 
 fn contains(area: Rect, x: u16, y: u16) -> bool {

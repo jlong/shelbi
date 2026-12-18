@@ -32,6 +32,10 @@ pub struct RevertSpec {
     /// [`FileDiff::fingerprint`] as drawn: a different one now means it changed
     /// under the reader, and what they confirmed isn't what's there.
     pub fingerprint: u64,
+    /// The branch the diff was drawn against, so the revert reads the same
+    /// changes. Empty: the backend's own base (a client from before bases).
+    #[serde(default)]
+    pub base: String,
 }
 
 /// Whose work a revert would change.

@@ -881,6 +881,49 @@ impl Workflow {
         }
         Ok(Some(resolved))
     }
+
+    /// The branch a `merge` / `open_pr` on the `from -> to` edge lands on:
+    /// the edge's own `target:`, else the workflow's resolved
+    /// `git.base_branch`. `Ok(None)` means the primitive's own default (the
+    /// project base) wins. The `git.base_branch` fallback is resolved only
+    /// when the edge declares an action that takes a target, so an
+    /// unresolvable placeholder can't fail an edge that never needed it.
+    ///
+    /// The transition executor uses this for every edge it runs; the diff
+    /// view asks [`Self::merge_target`], which is this on the merge edge.
+    pub fn effective_target(
+        &self,
+        from: &str,
+        to: &str,
+        params: &BTreeMap<String, String>,
+    ) -> crate::Result<Option<String>> {
+        if let Some(target) = self.resolve_transition_target(from, to, params)? {
+            return Ok(Some(target));
+        }
+        let needs_target = self
+            .actions_for_transition(from, to)
+            .iter()
+            .any(|a| matches!(a, TransitionAction::Merge | TransitionAction::OpenPr));
+        if !needs_target {
+            return Ok(None);
+        }
+        Ok(self.resolve_git(params)?.and_then(|g| g.base_branch))
+    }
+
+    /// The branch a task on this workflow merges into: [`Self::effective_target`]
+    /// on the first edge that merges (or, with none, the first that opens a
+    /// PR), else the resolved `git.base_branch`. `Ok(None)`: the project's base
+    /// branch.
+    pub fn merge_target(&self, params: &BTreeMap<String, String>) -> crate::Result<Option<String>> {
+        let transitions = self.transitions.as_deref().unwrap_or(&[]);
+        let edge = [TransitionAction::Merge, TransitionAction::OpenPr]
+            .iter()
+            .find_map(|action| transitions.iter().find(|t| t.actions.contains(action)));
+        match edge {
+            Some(t) => self.effective_target(&t.from, &t.to, params),
+            None => Ok(self.resolve_git(params)?.and_then(|g| g.base_branch)),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Workflow {

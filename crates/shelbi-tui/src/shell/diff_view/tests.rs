@@ -109,7 +109,7 @@ fn draw(state: &mut DiffState, width: u16, height: u16, truecolor: bool) -> Buff
     let km = keymaps();
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
-    let at = layout(area, state.file_list_open());
+    let at = layout(area, state.file_list_open(), super::has_header(state));
     state.set_viewport(usize::from(at.rows.height));
     let p = Paint {
         state,
@@ -277,7 +277,7 @@ fn the_help_overlay_shows_a_rebound_key_and_scrolls() {
     s.key(shelbi_state::keymap::KeyChord::parse("?").unwrap(), &km.diff);
     let area = Rect::new(0, 0, 80, 40);
     let mut buf = Buffer::empty(area);
-    let at = layout(area, false);
+    let at = layout(area, false, false);
     let p = Paint {
         state: &s,
         keymaps: &km,
@@ -335,6 +335,54 @@ fn the_commit_picker_lists_the_branchs_commits() {
     assert!(text.contains("┌ Commits "), "{text}");
     assert!(text.contains("All changes"), "{text}");
     assert!(text.contains("abc1234 Fix the thing"), "{text}");
+}
+
+/// A subtask's view: compared with its parent task's branch, by default.
+fn on_parent() -> DiffState {
+    let mut s = DiffState::new(Author::human("j"));
+    s.set_default_base(shelbi_app::diff::DefaultBase {
+        branch: "task/parent".into(),
+        source: shelbi_app::diff::BaseSource::Workflow,
+        project_base: "main".into(),
+    });
+    s.set_changeset(Arc::new(Changeset { against: "task/parent".into(), ..changeset() }));
+    s
+}
+
+#[test]
+fn the_header_names_the_base_and_marks_the_default() {
+    let mut s = on_parent();
+    let lines = screen(&mut s, 100, 10);
+    assert_eq!(lines[0], " Compared with  task/parent ▾  merge target · default  · g b to change");
+    assert!(lines[1].starts_with("┌ Files 5"), "{lines:?}");
+
+    // Another branch: the default is named beside it.
+    let effects = s.choose_base("main");
+    assert_eq!(effects, [shelbi_app::diff::DiffEffect::LoadBase("main".into())]);
+    assert_eq!(screen(&mut s, 100, 10)[0], " Compared with  main ▾  reading…  · g b to change");
+    s.set_changeset(Arc::new(Changeset { against: "main".into(), ..changeset() }));
+    assert_eq!(screen(&mut s, 100, 10)[0], " Compared with  main ▾  default: task/parent  · g b to change");
+
+    // A ref that isn't there says so, over the diff that was there.
+    s.choose_base("nope");
+    s.set_error("There's no branch or commit `nope` in this repository.".into());
+    let lines = screen(&mut s, 120, 10);
+    assert!(lines[0].contains("main ▾") && lines[0].contains("Couldn't compare with `nope`"), "{lines:?}");
+    assert!(lines.join("\n").contains("review.rs"));
+}
+
+#[test]
+fn the_base_picker_marks_what_is_on_show() {
+    let mut s = on_parent();
+    press(&mut s, "g b");
+    s.set_branches(Ok(shelbi_app::diff::BranchList { local: vec!["main".into()], remote: vec!["origin/main".into()] }));
+    let text = screen(&mut s, 80, 20).join("\n");
+    assert!(text.contains("┌ Compare with "), "{text}");
+    assert!(text.contains("✓ task/parent"), "{text}");
+    assert!(text.contains("merge target (default)"), "{text}");
+    assert!(text.contains("  main") && text.contains("project base"), "{text}");
+    assert!(text.contains("origin/main") && text.contains("remote"), "{text}");
+    assert!(text.contains("or type a branch, tag or commit"), "{text}");
 }
 
 #[test]

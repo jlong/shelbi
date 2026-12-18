@@ -6,7 +6,8 @@
 //! The view holds a [`DiffSession`] and draws what it says:
 //!
 //! ```text
-//! ┌ file list ──────────┬ the rows ([`body::DiffBody`]) ────────────────────┐
+//! │ Compared with [ task/parent ▾ ]  merge target · default                 │
+//! ├ file list ──────────┬ the rows ([`body::DiffBody`]) ────────────────────┤
 //! │ Files 7 · +412 −37  │ ▾ M crates/shelbi-app/src/review.rs     +42 −3 ✓  │
 //! │ Commits: all ▾      │ ▾ @@ -120,6 +120,9 @@ impl ReviewDecisions        │
 //! │ ✓ M review.rs +42 −3│  120  120 │     fn begin(&mut self, id: &str) {   │
@@ -30,6 +31,9 @@
 //! - **The pull request** is rows like any other: the description block above the
 //!   first file and GitHub's threads at their lines (`DiffState::pr_row`,
 //!   `thread_tag`), with the `i` panel over the view. `gh` is the session's.
+//! - **The header** names the branch the changes are compared with and marks
+//!   the default ([`DiffState::base_header`]); its button opens the base picker
+//!   (`g b`), whose branches the session lists on a worker.
 //! - **Esc** lets go of what's held (a count, a selection, a search's marks);
 //!   with nothing held it hands the keyboard back to the host's panel.
 
@@ -71,6 +75,8 @@ const LIST_W: f32 = 280.0;
 const FILE_ROW_H: f32 = 28.0;
 /// The status bar's height.
 const STATUS_H: f32 = 26.0;
+/// The "compared with" header's height.
+const HEADER_H: f32 = 36.0;
 
 /// The `diff` keymap as loaded: the window keeps it current from `keys.yaml`.
 #[derive(Clone)]
@@ -406,6 +412,8 @@ impl DiffView {
                 // The session's own: it never hands these back.
                 DiffEffect::Refresh
                 | DiffEffect::LoadScope(_)
+                | DiffEffect::LoadBase(_)
+                | DiffEffect::ListBranches
                 | DiffEffect::LoadBlame { .. }
                 | DiffEffect::SaveComment(_)
                 | DiffEffect::SaveViewed(_)
@@ -674,6 +682,63 @@ impl DiffView {
             .into_any_element()
     }
 
+    /// Along the top: what the changes are compared with, the picker's button,
+    /// and whether that's the default.
+    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let header = self.state().base_header();
+        let button = style::content_button(
+            "diff-base",
+            style::ButtonContent::label(header.label()).dropdown(),
+            ButtonKind::Secondary,
+            ButtonSize::Small,
+            false,
+            theme,
+        )
+        .debug_selector(|| "diff-base".into())
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.take_focus(window, cx);
+            let effects = this.session.action(DiffAction::PickBase);
+            this.client_effects(effects, cx);
+            cx.notify();
+        }));
+        let note = if header.reading { "Reading…".to_string() } else { header.note.clone() };
+        let note_color = if header.is_default || header.reading { theme.muted } else { theme.warning };
+        div()
+            .debug_selector(|| "diff-header".into())
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(HEADER_H))
+            .px(px(12.0))
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .type_style(Type::XSmall)
+            .child(div().flex_none().text_color(theme.muted).child("Compared with"))
+            .child(div().flex_none().child(button))
+            .when(!note.is_empty(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "diff-base-note".into())
+                        .flex_none()
+                        .text_color(note_color)
+                        .child(note),
+                )
+            })
+            .children(header.error.map(|error| {
+                div()
+                    .debug_selector(|| "diff-base-error".into())
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_color(theme.error)
+                    .child(error)
+            }))
+            .into_any_element()
+    }
+
     /// In place of the rows: reading, an error, or nothing to show.
     fn render_placeholder(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.state();
@@ -772,6 +837,7 @@ impl Render for DiffView {
             Some(placeholder) => body.child(placeholder),
             None => body.child(DiffBody::new(cx.entity())),
         };
+        let header = self.render_header(&theme, cx);
         let draft = self.render_draft(&theme);
         let status = self.render_status(&theme);
         let overlay = self.render_overlay(&theme, window, cx);
@@ -789,6 +855,8 @@ impl Render for DiffView {
             .bg(theme.nested(theme.canvas))
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.take_focus(window, cx)))
+            .child(header)
+            .child(div().flex_none().h(px(1.0)).bg(theme.divider))
             .child(
                 div()
                     .flex()

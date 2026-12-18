@@ -15,6 +15,7 @@ use shelbi_core::IssuePr;
 use shelbi_state::keymap::{DiffAction, Key, KeyChord, Mods, ModeKeymap};
 
 use super::backend::{AgentDelivery, DiffTarget, TargetKind};
+use super::base::{BaseHeader, BaseView, BranchList, DefaultBase};
 use super::comments::{
     agent_message, anchor_for, format_comment, format_comments, place, Author, Comment, CommentDoc, CommentOp,
     CommentReply, Placement,
@@ -50,6 +51,11 @@ pub enum DiffEffect {
     Refresh,
     /// Read another commit's changes.
     LoadScope(CommitScope),
+    /// Read the changes again compared with this branch (or ref), from all of
+    /// them ([`super::base`]).
+    LoadBase(String),
+    /// List the branches a base picker offers.
+    ListBranches,
     /// Read `path`'s blame at `rev` (the worktree when `None`).
     LoadBlame { path: String, rev: Option<String> },
     /// Save this change to the task's comments.
@@ -179,6 +185,8 @@ pub struct DiffState {
     sending: bool,
     loading: bool,
     error: Option<String>,
+    /// What the changes are compared with.
+    base: BaseView,
 }
 
 impl DiffState {
@@ -224,6 +232,7 @@ impl DiffState {
             sending: false,
             loading: true,
             error: None,
+            base: BaseView::default(),
         }
     }
 
@@ -468,6 +477,17 @@ impl DiffState {
         }
     }
 
+    /// What the changes are compared with: the default, the reader's pick, and
+    /// what's on its way.
+    pub fn base(&self) -> &BaseView {
+        &self.base
+    }
+
+    /// The header's "compared with" control, as both clients word it.
+    pub fn base_header(&self) -> BaseHeader {
+        BaseHeader::of(&self.base, &self.changeset.against)
+    }
+
     /// Whether the mode reads typed text rather than the keymap: a client
     /// passes it the character typed, not the key pressed.
     pub fn takes_text(&self) -> bool {
@@ -594,6 +614,7 @@ impl DiffState {
         let (top_offset, had_rows) = (self.cursor.saturating_sub(self.top), !self.table.is_empty());
         let same_files = self.changeset.files.len() == changeset.files.len();
         self.changeset = changeset;
+        self.base.loaded(&self.changeset.against);
         self.highlights.clear();
         self.blame.clear();
         self.loading = false;
@@ -615,10 +636,81 @@ impl DiffState {
         }
     }
 
-    /// Reading failed, with why. What's on show stays.
+    /// Reading failed, with why. What's on show stays. A read against a newly
+    /// picked base that fails takes the pick back, and the header says why.
     pub fn set_error(&mut self, error: String) {
         self.loading = false;
+        if let Some(asked) = self.base.asked.clone() {
+            self.base.refused(asked, error.clone(), &self.changeset.against);
+            if !self.table.is_empty() {
+                return;
+            }
+        }
         self.error = Some(error);
+    }
+
+    /// The backend's default base arrived.
+    pub fn set_default_base(&mut self, default: DefaultBase) {
+        self.base.set_default(default);
+        self.update_base_palette();
+    }
+
+    /// The branches a base picker lists, or why they couldn't be.
+    pub fn set_branches(&mut self, branches: Result<BranchList, String>) {
+        self.base.listing = false;
+        self.base.branches = Some(branches);
+        self.update_base_palette();
+    }
+
+    /// A base picker that's open shows what's known now.
+    fn update_base_palette(&mut self) {
+        let choices = self.base_choices();
+        if let Mode::Palette(palette) = &mut self.mode {
+            if palette.mode == PaletteMode::Bases {
+                palette.bases = choices;
+            }
+        }
+    }
+
+    fn base_choices(&self) -> super::palette::BaseChoices {
+        super::palette::BaseChoices {
+            default: self.base.default.clone(),
+            shown: self.changeset.against.clone(),
+            branches: self.base.branches.clone(),
+        }
+    }
+
+    /// Compare with `name` (a branch, or a ref typed in). The scope goes back
+    /// to all the changes: a base changes which commits there are.
+    pub fn choose_base(&mut self, name: &str) -> Vec<DiffEffect> {
+        let shown = self.changeset.against.clone();
+        match self.base.choose(name, &shown) {
+            Err(why) => {
+                self.flash = Some(why);
+                Vec::new()
+            }
+            Ok(None) => Vec::new(),
+            Ok(Some(base)) => {
+                self.loading = true;
+                vec![DiffEffect::LoadBase(base)]
+            }
+        }
+    }
+
+    /// When the default moved under a view following it (the PR's base came),
+    /// read against the new one. The session asks after each batch of answers.
+    pub fn follow_default(&mut self) -> Vec<DiffEffect> {
+        if self.loading {
+            return Vec::new();
+        }
+        match self.base.drift(&self.changeset.against) {
+            Some(base) => {
+                self.base.asked = Some(base.clone());
+                self.loading = true;
+                vec![DiffEffect::LoadBase(base)]
+            }
+            None => Vec::new(),
+        }
     }
 
     /// The task's comments as stored (a save's answer, another client's).
@@ -649,6 +741,13 @@ impl DiffState {
     /// What a read of the pull request found. The rows change above and among
     /// what's on show, so the view stays on the same text.
     pub fn set_pr_details(&mut self, details: Result<Arc<PrDetails>, String>) {
+        // An open PR's base is what it merges into: the diff's default.
+        if let Ok(d) = &details {
+            if d.state == shelbi_core::PrState::Open {
+                self.base.adopt_pr(d.number, &d.base);
+                self.update_base_palette();
+            }
+        }
         self.keeping_view(|state| state.pr.set_details(details));
     }
 
@@ -1071,9 +1170,24 @@ impl DiffState {
                     PaletteTarget::Action(DiffAction::ReplyOrRefresh) => vec![DiffEffect::Refresh],
                     PaletteTarget::Action(action) => self.apply(action, None),
                     PaletteTarget::Scope(scope) => self.choose_scope(scope),
+                    PaletteTarget::Base(name) => self.choose_base(&name),
+                    PaletteTarget::Nothing => Vec::new(),
                 }
             }
         }
+    }
+
+    /// The base picker. Its branches are read on a worker the first time, and
+    /// again each time it opens, so a branch made since shows.
+    fn open_base_picker(&mut self) -> Vec<DiffEffect> {
+        let mut palette = DiffPalette::new(PaletteMode::Bases);
+        palette.bases = self.base_choices();
+        self.mode = Mode::Palette(palette);
+        if self.base.listing {
+            return Vec::new();
+        }
+        self.base.listing = true;
+        vec![DiffEffect::ListBranches]
     }
 
     /// Choose the palette's row `index`, as if it were selected and Enter
@@ -1212,6 +1326,7 @@ impl DiffState {
                 return self.set_viewed(file, viewed);
             }
             DiffAction::PickCommit => self.mode = Mode::Palette(DiffPalette::new(PaletteMode::Commits)),
+            DiffAction::PickBase => return self.open_base_picker(),
             DiffAction::ToggleFileList => self.file_list = !self.file_list,
             DiffAction::ToggleResolved => return self.toggle_resolved(),
             DiffAction::ToggleCommentTarget => self.toggle_comment_target(),
@@ -1784,11 +1899,23 @@ impl DiffState {
             self.flash = Some("Move onto a hunk to revert it: gR reverts the whole file".to_string());
             return Vec::new();
         }
+        // Against another branch, all the changes include work that isn't this
+        // branch's to undo: a revert would write the other branch's changes
+        // back out of this worktree.
+        let against = self.changeset.against.clone();
+        if self.changeset.scope == CommitScope::All && !against.is_empty() && !self.base.is_default(&against) {
+            let default = self.base.default.as_ref().map_or("the default base", |d| d.branch.as_str());
+            self.flash = Some(format!(
+                "Revert works against {default}, the default base: compare with it again first (or pick one commit)"
+            ));
+            return Vec::new();
+        }
         let spec = RevertSpec {
             scope: self.changeset.scope.clone(),
             path: file.path.clone(),
             hunk: if whole_file { None } else { hunk },
             fingerprint: file.fingerprint,
+            base: against,
         };
         self.flash = Some("Checking the worktree…".to_string());
         vec![DiffEffect::PlanRevert(spec)]
