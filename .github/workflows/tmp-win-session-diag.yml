@@ -1,0 +1,30 @@
+name: tmp-win-session-diag
+on:
+  push:
+    branches: [jlong/deflake-windows-session-diag]
+jobs:
+  diag:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+      - name: Configure git
+        run: git config --global core.autocrlf false
+      - name: Build tests
+        run: cargo test -p shelbi-session --test session_integration --no-run
+      - name: Stress (3000 hang probes, server timings)
+        shell: bash
+        env:
+          SHELBI_DIAG: "1"
+        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag|test result|panicked" | head -200; true
+      - name: Whole binary 25 times
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 1 25); do
+            cargo test -p shelbi-session --test session_integration > run.log 2>&1 || { fails=$((fails+1)); grep -E "panicked|FAILED|10060" run.log | head -5; }
+          done
+          echo "whole-binary failures: $fails/25"

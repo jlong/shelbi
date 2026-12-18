@@ -363,13 +363,21 @@ pub fn serve_client(stream: UnixStream, shared: Arc<Shared>) {
         })
     };
 
-    let _ = read_loop(stream, &shared, &ch);
+    let diag = std::env::var_os("SHELBI_DIAG").is_some();
+    let t0 = Instant::now();
+    let r = read_loop(stream, &shared, &ch);
+    if diag && t0.elapsed() > Duration::from_millis(1000) {
+        eprintln!("diag srv id={} read_loop={:?} after={:?}", ch.id, r.as_ref().map_err(|e| e.raw_os_error()), t0.elapsed());
+    }
 
     // Wind down: stop the writer, forget the client, release its sizing slot.
     ch.close();
     shared.clients.deregister(ch.id);
     shared.forget_client(ch.id);
     let _ = writer.join();
+    if diag && t0.elapsed() > Duration::from_millis(1000) {
+        eprintln!("diag srv id={} joined after={:?}", ch.id, t0.elapsed());
+    }
 }
 
 /// The per-client writer: drain the outbox to the socket, refreshing a
@@ -509,6 +517,9 @@ fn read_loop(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
             {
+                if std::env::var_os("SHELBI_DIAG").is_some() && Instant::now() > hello_deadline + Duration::from_millis(500) {
+                    eprintln!("diag srv id={} pre-hello read timed out: {:?} at {:?} past window", ch.id, e.raw_os_error(), Instant::now().saturating_duration_since(hello_deadline));
+                }
                 return Ok(());
             }
             Err(e) => return Err(e),

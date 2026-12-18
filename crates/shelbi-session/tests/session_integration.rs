@@ -1144,3 +1144,46 @@ fn an_empty_input_claims_the_pty_size() {
 
     sess.kill_and_join().expect("session exits on kill");
 }
+
+#[test]
+fn diag_hang_stress() {
+    if std::env::var_os("SHELBI_DIAG").is_none() {
+        return;
+    }
+    let _g = serial();
+    std::env::set_var("SHELBI_HELLO_TIMEOUT_MS", "300");
+    let dir = tempfile::tempdir().unwrap();
+    let mut sess = RunningSession::start(
+        "demo/ws/diag",
+        dir.path(),
+        80,
+        24,
+        vec![sh(), "-c".into(), "exec sleep 600".into()],
+    );
+    let start = Instant::now();
+    let mut slow = 0;
+    for batch in 0..150 {
+        let t0 = Instant::now();
+        let mut probes: Vec<UnixStream> = (0..20).map(|_| sess.connect()).collect();
+        let connected = t0.elapsed();
+        for (i, p) in probes.iter_mut().enumerate() {
+            let _ = p.set_read_timeout(Some(Duration::from_secs(90)));
+            let mut b = [0u8; 1];
+            let r = p.read(&mut b);
+            let el = t0.elapsed();
+            let bad = !matches!(r, Ok(0));
+            if bad || el > Duration::from_millis(2000) {
+                slow += 1;
+                eprintln!(
+                    "diag cli batch={batch} probe={i} at={:?} connected_in={connected:?} closed_after={el:?} r={:?}",
+                    start.elapsed(),
+                    r.map_err(|e| (e.kind(), e.raw_os_error()))
+                );
+            }
+        }
+        drop(probes);
+    }
+    eprintln!("diag cli done: 3000 probes, {slow} slow/odd, total {:?}", start.elapsed());
+    std::env::remove_var("SHELBI_HELLO_TIMEOUT_MS");
+    sess.kill_and_join().unwrap();
+}
