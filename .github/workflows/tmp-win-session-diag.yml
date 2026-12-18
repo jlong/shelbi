@@ -15,13 +15,32 @@ jobs:
         run: git config --global core.autocrlf false
       - name: Build tests
         run: cargo test -p shelbi-session --test session_integration --no-run
-      - name: Stress (3000 hang probes, server timings)
+      - name: V0 baseline, blocking client
         shell: bash
         env:
           SHELBI_DIAG: "1"
-        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag|test result|panicked" | head -200; true
-      - name: Stress again
+        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
+      - name: V0 baseline, polling client
         shell: bash
         env:
           SHELBI_DIAG: "1"
-        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag|test result|panicked" | head -200; true
+          SHELBI_DIAG_POLL: "1"
+        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
+      - name: V1 shutdown after the timed-out recv
+        shell: bash
+        env:
+          SHELBI_DIAG: "1"
+          SHELBI_DIAG_VARIANT: "1"
+        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
+      - name: V2 watchdog shutdown, no SO_RCVTIMEO
+        shell: bash
+        env:
+          SHELBI_DIAG: "1"
+          SHELBI_DIAG_VARIANT: "2"
+        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
+      - name: V2 again
+        shell: bash
+        env:
+          SHELBI_DIAG: "1"
+          SHELBI_DIAG_VARIANT: "2"
+        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true

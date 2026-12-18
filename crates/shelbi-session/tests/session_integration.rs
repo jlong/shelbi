@@ -1167,9 +1167,22 @@ fn diag_hang_stress() {
         let mut probes: Vec<UnixStream> = (0..20).map(|_| sess.connect()).collect();
         let connected = t0.elapsed();
         for (i, p) in probes.iter_mut().enumerate() {
-            let _ = p.set_read_timeout(Some(Duration::from_secs(20)));
             let mut b = [0u8; 1];
-            let r = p.read(&mut b);
+            let r = if std::env::var_os("SHELBI_DIAG_POLL").is_some() {
+                p.set_nonblocking(true).unwrap();
+                let until = Instant::now() + Duration::from_secs(20);
+                loop {
+                    match p.read(&mut b) {
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        r => break r,
+                    }
+                }
+            } else {
+                let _ = p.set_read_timeout(Some(Duration::from_secs(20)));
+                p.read(&mut b)
+            };
             let el = t0.elapsed();
             let bad = !matches!(r, Ok(0));
             if bad {

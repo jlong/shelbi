@@ -499,7 +499,21 @@ fn read_loop(
     // — buffered frames may still be waiting and the read below returns them (or
     // a prompt EOF). The bound matters only for a still-connected silent peer,
     // and on a live socket the call succeeds, so ignoring the error is safe.
-    let _ = stream.set_read_timeout(Some(window));
+    let variant: u8 = std::env::var("SHELBI_DIAG_VARIANT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let seen_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if variant == 2 {
+        let flag = seen_flag.clone();
+        if let Ok(clone) = stream.try_clone() {
+            std::thread::spawn(move || {
+                std::thread::sleep(window);
+                if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = clone.shutdown(Shutdown::Both);
+                }
+            });
+        }
+    } else {
+        let _ = stream.set_read_timeout(Some(window));
+    }
     loop {
         loop {
             match decode_any(&buf) {
@@ -511,6 +525,7 @@ fn read_loop(
                         // Handshake done: drop the bound so steady-state reads
                         // (which wait for input that may be minutes away) block.
                         hello_seen = true;
+                        seen_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         let _ = stream.set_read_timeout(None);
                     }
                 }
@@ -525,7 +540,9 @@ fn read_loop(
             if remaining.is_zero() {
                 return Ok(());
             }
-            let _ = stream.set_read_timeout(Some(remaining));
+            if variant != 2 {
+                let _ = stream.set_read_timeout(Some(remaining));
+            }
         }
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(()),
@@ -543,6 +560,9 @@ fn read_loop(
             {
                 if std::env::var_os("SHELBI_DIAG").is_some() && Instant::now() > hello_deadline + Duration::from_millis(500) {
                     eprintln!("diag srv id={} pre-hello read timed out: {:?} at {:?} past window", ch.id, e.raw_os_error(), Instant::now().saturating_duration_since(hello_deadline));
+                }
+                if variant == 1 {
+                    let _ = stream.shutdown(Shutdown::Both);
                 }
                 return Ok(());
             }
