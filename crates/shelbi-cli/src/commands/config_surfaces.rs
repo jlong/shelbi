@@ -965,6 +965,7 @@ fn lint_project(
                         }
                         lint_releases(entry, text, &p, out);
                         lint_docs(entry, text, &p, out);
+                        lint_changelog(entry, text, out);
                         match p.validate_workspaces() {
                             Ok(()) => Some(p),
                             Err(e) => {
@@ -1013,6 +1014,7 @@ fn lint_project(
                         }
                         lint_releases(shared_entry, shared, &p, out);
                         lint_docs(shared_entry, shared, &p, out);
+                        lint_changelog(shared_entry, shared, out);
                         match p.validate_workspaces() {
                             Ok(()) => Some(p),
                             Err(e) => {
@@ -1649,6 +1651,37 @@ fn lint_docs(entry: &InventoryEntry, text: &str, project: &Project, out: &mut Ve
             locate_key(text, "docs"),
         ));
     }
+}
+
+/// A `changelog:` block that doesn't parse (an unknown `source:`), or whose
+/// branch git won't take or whose path leaves the repo. It never fails the
+/// project's load (a block that doesn't parse reads as none); setting the
+/// changelog up refuses it, and lint says why.
+fn lint_changelog(entry: &InventoryEntry, text: &str, out: &mut Vec<Diagnostic>) {
+    let Ok(tree) = yaml_serde::from_str::<yaml_serde::Value>(text) else {
+        return;
+    };
+    let Some(block) = tree.get("changelog").filter(|v| !v.is_null()) else {
+        return;
+    };
+    let message = match yaml_serde::from_value::<shelbi_core::ChangelogConfig>(block.clone()) {
+        Ok(cfg) => match cfg.validate() {
+            Ok(()) => return,
+            Err(e) => e.to_string(),
+        },
+        Err(e) => format!("changelog: {e}"),
+    };
+    out.push(diag(
+        entry,
+        Severity::Error,
+        "PROJECT_CHANGELOG_INVALID",
+        message,
+        Some(
+            "Set changelog.source to branch, folder or state, changelog.branch to a branch name git takes (docs/changelog by default) and changelog.path to a folder inside the repo, relative to its root (changelog by default)."
+                .into(),
+        ),
+        locate_key(text, "changelog"),
+    ));
 }
 
 fn semantic(

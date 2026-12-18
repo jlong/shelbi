@@ -5,6 +5,8 @@ summary: Record what has shipped in a project and read it back, as a list, as bl
 ---
 
 ```text
+shelbi changelog init    [--source branch|folder|state] [--branch <BRANCH>] [--path <PATH>]
+shelbi changelog storage [--source branch|folder|state] [--branch <BRANCH>] [--path <PATH>] [--move]
 shelbi changelog add    --title <TITLE> [--date <DATE>] [--author <NAME>]
                         [--issue <ID>]... [--pr <N|URL>]... [--link <URL>]...
                         [-d <DESC> | stdin] [--image <FILE>[:<ALT>]]...
@@ -16,26 +18,59 @@ shelbi changelog search <QUERY> [--limit <N>] [--format text|markdown|json]
 shelbi changelog show   <ENTRY-ID> [--format text|markdown|json]
 ```
 
-Every project keeps a changelog: a blog-style record of what has shipped, so
-you and your agents can see what recently landed. The orchestrator adds an
-entry each time it merges work (see [Changelog](/docs/concepts/changelog) for
-the rule it follows), and you can add your own. The Changelog page in the
-sidebar of the TUI and the desktop app shows it, newest first.
+A project's changelog is a blog-style record of what has shipped, so you and
+your agents can see what recently landed. The orchestrator adds an entry each
+time it merges work (see [Changelog](/docs/concepts/changelog) for the rule it
+follows), and you can add your own. The Changelog page in the sidebar of the
+TUI and the desktop app shows it, newest first.
+
+A project has a changelog once it is set up, the way its docs are: with
+`shelbi changelog init`, the set-up screen the Changelog page shows until
+then, or Settings ▸ Changelog. Until then `add` and `attach` refuse:
+
+```text
+Error: project `shelbi` has no changelog yet; `shelbi changelog init` sets one up (on the orphan branch docs/changelog unless told otherwise)
+```
+
+and the orchestrator skips its entry. `list` and `search` find nothing.
 
 ## Where entries live
 
-Each entry is one markdown file with YAML frontmatter, in the project's Shelbi
-state directory:
+A project chooses where its changelog is stored with the `changelog:` block of
+its project YAML, which `init` and `storage` write for you:
+
+```yaml
+changelog:
+  source: branch          # branch, folder or state
+  branch: docs/changelog  # branch only; this is the default
+  # path: changelog       # folder only; this is the default
+```
+
+| Source | Where | How entries land |
+| --- | --- | --- |
+| `branch` (the default) | An orphan branch of the repository, `docs/changelog` unless `branch:` says. The hub checks it out under `~/.shelbi/projects/<project>/changelog-git/`, and creates it (with a README) when origin doesn't have it. | The hub commits each new entry and pushes the branch. |
+| `folder` | A folder of the repository, `changelog/` unless `path:` says. | The hub commits entries to their own branch, `shelbi/changelog`, and keeps one rolling pull request open for them. |
+| `state` | Shelbi's project state folder, `~/.shelbi/projects/<project>/changelog/`, on this machine only. | Written in place. Nothing is committed. |
+
+A project from before the `changelog:` block whose state folder already has
+entries keeps working as `state` with nothing to do. Settings ▸ Changelog (or
+`storage --move`) moves them to a branch or folder when you want them shared.
+
+`shelbi config lint` reports a block it can't use: an unknown `source:`, a
+branch name git won't take, or a path outside the repository. A bad block never
+stops the project from loading; the changelog reads as not set up until it is
+fixed. The changelog can't share a branch with the project's docs.
+
+Each entry is one markdown file with YAML frontmatter:
 
 ```text
-~/.shelbi/projects/<project>/changelog/2026-10-28-213005-changelog-lands-in-the-sidebar.md
+2026-10-28-213005-changelog-lands-in-the-sidebar.md
 ```
 
 Files are named `<date>-<time>-<slug>.md` from the entry's date in UTC, so they
 sort by date. The slug is the title in lowercase words joined by `-`, cut at a
 word boundary to at most 48 characters. The file name without `.md` is the
-entry's id. Entries stay out
-of your repository whatever the project's config mode.
+entry's id.
 
 ```markdown
 ---
@@ -179,9 +214,57 @@ whose template is still exactly that default moves to the current one on
 start. A template you have edited is never changed. Entries written with the
 old template keep their list until you run [`strip-links`](#strip-links).
 
+## init
+
+Sets the changelog up: writes the `changelog:` block and has the hub create its
+place. With no options, the orphan branch `docs/changelog`.
+
+| Option | Meaning |
+| --- | --- |
+| `--source <SOURCE>` | `branch`, `folder` or `state`. Defaults to `branch`, or to the source `--branch` or `--path` implies. |
+| `--branch <BRANCH>` | The orphan branch. Implies `--source branch`. Default `docs/changelog`. |
+| `--path <PATH>` | The repository folder, relative to its root. Implies `--source folder`. Default `changelog`. |
+
+```text
+$ shelbi changelog init
+The changelog is set up on the orphan branch docs/changelog.
+  source   branch
+  branch   docs/changelog
+  entries  0
+  at       /Users/you/.shelbi/projects/shelbi/changelog-git/docs/changelog
+  sync     synced
+```
+
+`init` refuses `--branch` with `--source folder`, `--path` with `--source
+branch`, and either with `--source state`. On a changelog already set up
+somewhere else it refuses and points to `storage`; on the same place it only
+checks that place out again.
+
+## storage
+
+With no options, shows where the changelog is stored and how many entries it
+has. With `--source`, `--branch` or `--path` (as for [init](#init)), stores it
+there from now on:
+
+| Option | Meaning |
+| --- | --- |
+| `--move` | Move every entry and its files to the new place: one commit in a `branch` or `folder` source, and one removing them from the old one. Without it, the entries stay where they were and the new place starts empty. |
+
+```text
+$ shelbi changelog storage --source branch --move
+✓ moved 42 entries to the orphan branch docs/changelog
+  source   branch
+  branch   docs/changelog
+  entries  42
+```
+
+A move refuses, and changes nothing, when the new place already has an entry by
+the same name with different contents.
+
 ## add
 
-Adds an entry and prints its id and file.
+Adds an entry and prints its id and file. Refused when the project has no
+changelog yet.
 
 | Option | Meaning |
 | --- | --- |

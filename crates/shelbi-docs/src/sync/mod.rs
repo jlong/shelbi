@@ -74,6 +74,30 @@ pub struct Layout {
     /// Folder mode: the docs' folder in the worktree, and the base branch
     /// the rolling branch is cut from and kept merged with.
     pub folder: Option<FolderMode>,
+    /// What the worktree holds: the docs, or the project's changelog (which
+    /// rides the same sync with its own starter files).
+    pub content: Content,
+}
+
+/// What a synced worktree holds, for the files and commit a new orphan
+/// branch starts with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Content {
+    /// The project's docs: a ContextStore space with a README.
+    #[default]
+    Docs,
+    /// The project's changelog: one Markdown file per entry, with a README.
+    Changelog,
+}
+
+impl Content {
+    /// The first commit of a new orphan branch.
+    pub fn create_message(self) -> &'static str {
+        match self {
+            Content::Docs => "Create docs",
+            Content::Changelog => "Create changelog",
+        }
+    }
 }
 
 /// The folder-mode half of a [`Layout`].
@@ -91,6 +115,7 @@ impl Layout {
             worktree: worktree.into(),
             branch: branch.to_string(),
             folder: None,
+            content: Content::Docs,
         }
     }
 
@@ -111,7 +136,14 @@ impl Layout {
                 path: path.trim_matches('/').to_string(),
                 base: base.to_string(),
             }),
+            content: Content::Docs,
         }
+    }
+
+    /// This layout holding `content`.
+    pub fn with_content(mut self, content: Content) -> Self {
+        self.content = content;
+        self
     }
 
     /// The docs' root: the worktree, or its folder.
@@ -812,11 +844,14 @@ fn setup_branch(git: &Git, layout: &Layout, name: &str, env: &[(String, String)]
     } else {
         git.ok(&["worktree", "add", "-q", "--orphan", "-b", &layout.branch, &wt])?;
     }
-    write_starter_files(&layout.worktree, name)?;
+    match layout.content {
+        Content::Docs => write_starter_files(&layout.worktree, name)?,
+        Content::Changelog => write_changelog_starter_files(&layout.worktree, name)?,
+    }
     let mut wt_git = Git::new(&layout.worktree).with_env(env);
     wt_git.ensure_identity();
     wt_git.ok(&["add", "-A", "--", "."])?;
-    wt_git.ok(&["commit", "-q", "--no-verify", "-m", "Create docs"])?;
+    wt_git.ok(&["commit", "-q", "--no-verify", "-m", layout.content.create_message()])?;
     Ok(Setup::Created)
 }
 
@@ -851,6 +886,24 @@ pub fn write_starter_files(root: &Path, name: &str) -> Result<(), SyncError> {
     let readme = root.join("README.md");
     if !readme.exists() {
         write_file(&readme, &starter_readme(name))?;
+    }
+    Ok(())
+}
+
+/// The README a new changelog branch starts with.
+pub fn changelog_starter_readme(name: &str) -> String {
+    format!(
+        "# {name} changelog\n\nThis branch is the project's changelog: what has shipped, one Markdown file per entry \
+         (`<date>-<time>-<slug>.md`, with YAML frontmatter), and the entries' files under `assets/`.\n\
+         Shelbi keeps it in sync on its own; add entries from the Changelog in Shelbi or with `shelbi changelog add`.\n"
+    )
+}
+
+/// The files a new branch-mode changelog starts with: a README.
+pub fn write_changelog_starter_files(root: &Path, name: &str) -> Result<(), SyncError> {
+    let readme = root.join("README.md");
+    if !readme.exists() {
+        write_file(&readme, &changelog_starter_readme(name))?;
     }
     Ok(())
 }

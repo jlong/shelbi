@@ -30,12 +30,42 @@ pub const PR_TITLE: &str = "Documentation edits";
 pub const PR_BODY: &str = "Edits to the project's docs made in Shelbi's docs. Shelbi keeps this pull request up to date \
      as the docs change; merge it to land them. The next edit after it merges opens a new one.";
 
+/// The title a changelog's rolling PR opens with.
+pub const CHANGELOG_PR_TITLE: &str = "Changelog entries";
+
+/// The body a changelog's rolling PR opens with.
+pub const CHANGELOG_PR_BODY: &str = "Changelog entries added in Shelbi. Shelbi keeps this pull request up to date \
+     as entries are added; merge it to land them. The next entry after it merges opens a new one.";
+
 /// [`PullRequests`] through the `gh` CLI.
 #[derive(Debug, Clone)]
 pub struct GhPullRequests {
     /// Makes each `gh` command, ready for its arguments: the caller knows
     /// where `gh` is (`shelbi_core::gh_cli::command`).
     pub gh: fn() -> std::process::Command,
+    /// The title and body a new PR opens with.
+    pub title: &'static str,
+    pub body: &'static str,
+}
+
+impl GhPullRequests {
+    /// The docs' rolling PR.
+    pub fn docs(gh: fn() -> std::process::Command) -> Self {
+        Self {
+            gh,
+            title: PR_TITLE,
+            body: PR_BODY,
+        }
+    }
+
+    /// The changelog's rolling PR.
+    pub fn changelog(gh: fn() -> std::process::Command) -> Self {
+        Self {
+            gh,
+            title: CHANGELOG_PR_TITLE,
+            body: CHANGELOG_PR_BODY,
+        }
+    }
 }
 
 const GH_DEADLINE: Duration = Duration::from_secs(45);
@@ -53,7 +83,7 @@ impl PullRequests for GhPullRequests {
         let created = gh(
             (self.gh)(),
             worktree,
-            &["pr", "create", "--head", head, "--base", base, "--title", PR_TITLE, "--body", PR_BODY],
+            &["pr", "create", "--head", head, "--base", base, "--title", self.title, "--body", self.body],
         )?;
         // `gh pr create` prints the new PR's URL; its number ends it.
         let url = created

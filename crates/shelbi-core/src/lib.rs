@@ -18,6 +18,7 @@ pub mod pool;
 pub mod releases;
 pub mod review_path;
 pub mod docs;
+pub mod changelog;
 pub mod scaffold;
 pub mod session_health;
 pub mod shell;
@@ -77,6 +78,7 @@ pub use runner_models::{
 pub use process_group::signal_process_group;
 pub use releases::{ReleasesConfig, TagGlob};
 pub use docs::{DocsConfig, DocsSource, DocsSyncMode};
+pub use changelog::{ChangelogConfig, ChangelogSource};
 pub use nav::{NavConfig, NavView};
 pub use placeholders::{extract_placeholders, substitute_placeholders};
 pub use session_health::{

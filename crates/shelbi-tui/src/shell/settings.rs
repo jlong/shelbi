@@ -126,6 +126,7 @@ pub(crate) mod properties;
 mod ssh_layer;
 mod theme_list;
 mod tool_picker;
+pub(crate) mod changelog;
 pub(crate) mod docs;
 mod workflow_editor;
 mod workflows;
@@ -136,6 +137,7 @@ use agent_editor::{AgentEditorPage, Back as AgentBack, EditorAction as AgentActi
 pub(crate) use agents::CommitJob;
 use agents::{AgentsHit, AgentsPage, Outcome};
 use issues::IssuesPage;
+use changelog::ChangelogSettingsPage;
 use docs::DocsPage;
 use properties::PropertiesPage;
 use ssh_layer::SshLayer;
@@ -182,6 +184,7 @@ pub(crate) const OFFERED: PageSet = PageSet::NONE
     .with(SettingsPage::Properties)
     .with(SettingsPage::Issues)
     .with(SettingsPage::Docs)
+    .with(SettingsPage::Changelog)
     .with(SettingsPage::Navigation);
 
 /// A page's background read the shell starts ([`SettingsShell::begin_page_load`]).
@@ -332,6 +335,9 @@ pub(crate) enum SettingsAction {
     /// The Documentation page has work (a read, a save, Sync now, Set up) to run off
     /// the UI thread ([`SettingsShell::take_docs_work`]).
     DocsWork,
+    /// The Changelog page has work (the hub's answer, a switch) to run off
+    /// the UI thread ([`SettingsShell::take_changelog_work`]).
+    ChangelogWork,
 }
 
 /// The Properties page's save: `project`'s config with the edited
@@ -365,6 +371,15 @@ fn issues_action(page: &IssuesPage) -> SettingsAction {
 fn docs_action(page: &DocsPage) -> SettingsAction {
     if page.work_due() {
         SettingsAction::DocsWork
+    } else {
+        SettingsAction::Stay
+    }
+}
+
+/// What a Changelog key or click asks for: the page's work, if it has some.
+fn changelog_action(page: &ChangelogSettingsPage) -> SettingsAction {
+    if page.work_due() {
+        SettingsAction::ChangelogWork
     } else {
         SettingsAction::Stay
     }
@@ -525,6 +540,7 @@ fn page_glyph(page: SettingsPage) -> &'static str {
         SettingsPage::Properties => "📋",
         SettingsPage::Issues => "🎫",
         SettingsPage::Docs => "📖",
+        SettingsPage::Changelog => "🚀",
         SettingsPage::Navigation => "🧭",
     }
 }
@@ -605,6 +621,7 @@ pub(crate) struct SettingsShell {
     issues: IssuesPage,
     /// The Documentation page, loaded per project.
     docs: DocsPage,
+    changelog: ChangelogSettingsPage,
     /// The page's text start column at the last draw (editor clicks).
     page_x: u16,
     /// The workflow editor, while it shows (over both columns).
@@ -677,6 +694,7 @@ impl Default for SettingsShell {
             prompt_properties: false,
             issues: IssuesPage::default(),
             docs: DocsPage::default(),
+            changelog: ChangelogSettingsPage::default(),
             page_x: 0,
             editor: None,
             agent_editor: None,
@@ -783,6 +801,11 @@ impl SettingsShell {
     #[cfg(test)]
     pub(crate) fn docs(&self) -> &DocsPage {
         &self.docs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changelog(&self) -> &ChangelogSettingsPage {
+        &self.changelog
     }
 
     #[cfg(test)]
@@ -1230,6 +1253,7 @@ impl SettingsShell {
         self.properties.cancel_typing();
         self.issues.cancel_typing();
         self.docs.cancel_typing();
+        self.changelog.cancel_typing();
         self.agents.close_editor();
         if let Some(editor) = self.editor.as_mut() {
             editor.discard_for_settings();
@@ -1423,6 +1447,9 @@ impl SettingsShell {
         if self.nav.page() == SettingsPage::Docs {
             return self.region == Region::Page && self.docs.paste(text);
         }
+        if self.nav.page() == SettingsPage::Changelog {
+            return self.region == Region::Page && self.changelog.paste(text);
+        }
         if self.tools.paste(text) {
             return true;
         }
@@ -1511,6 +1538,7 @@ impl SettingsShell {
         self.properties.project_changed();
         self.issues.project_changed();
         self.docs.project_changed();
+        self.changelog.project_changed();
         self.save.reset();
         self.action = 0;
         self.scroll = 0;
@@ -1542,6 +1570,7 @@ impl SettingsShell {
             | SettingsPage::Properties
             | SettingsPage::Issues
             | SettingsPage::Docs
+            | SettingsPage::Changelog
             | SettingsPage::Navigation => None,
         }
     }
@@ -1610,6 +1639,12 @@ impl SettingsShell {
                 self.docs.visit(project);
                 None
             }
+            // Asked on every visit, as the page's own work
+            // ([`Self::take_changelog_work`]).
+            SettingsPage::Changelog => {
+                self.changelog.visit(project);
+                None
+            }
             SettingsPage::Terminal => None,
         }
     }
@@ -1651,6 +1686,25 @@ impl SettingsShell {
             self.dropped += 1;
         }
         docs_action(&self.docs)
+    }
+
+    /// The Changelog page's work to run now, for its project.
+    pub(crate) fn take_changelog_work(
+        &mut self,
+    ) -> Option<(String, Vec<shelbi_app::changelog_storage::StorageWork>)> {
+        self.changelog.take_work()
+    }
+
+    /// A piece of the Changelog page's work landed for `project`.
+    pub(crate) fn changelog_done(
+        &mut self,
+        project: &str,
+        done: shelbi_app::changelog_storage::StorageDone,
+    ) -> SettingsAction {
+        if !self.changelog.done(project, done) {
+            self.dropped += 1;
+        }
+        changelog_action(&self.changelog)
     }
 
     /// The Issues page's work to run now, for its project.
@@ -2047,7 +2101,8 @@ impl SettingsShell {
             | SettingsPage::Agents
             | SettingsPage::Properties
             | SettingsPage::Issues
-            | SettingsPage::Docs => Vec::new(),
+            | SettingsPage::Docs
+            | SettingsPage::Changelog => Vec::new(),
         }
     }
 
@@ -2365,6 +2420,11 @@ impl SettingsShell {
             self.docs.key(k, nav);
             return docs_action(&self.docs);
         }
+        if self.region == Region::Page && self.nav.page() == SettingsPage::Changelog && self.changelog.typing() {
+            let nav = Nav { up: false, down: false, activate: false };
+            self.changelog.key(k, nav);
+            return changelog_action(&self.changelog);
+        }
         let chord = crate::keymap::chord_from_event(k);
         let sidebar = chord.and_then(|c| keymaps.sidebar.dispatch(c));
         let up = k.code == KeyCode::Up || sidebar == Some(SidebarAction::NavUp);
@@ -2424,6 +2484,19 @@ impl SettingsShell {
                         self.docs.refresh();
                         return docs_action(&self.docs);
                     }
+                    _ => {}
+                }
+                SettingsAction::Stay
+            }
+            Region::Page if self.nav.page() == SettingsPage::Changelog => {
+                if self.changelog.key(k, nav) {
+                    return changelog_action(&self.changelog);
+                }
+                match k.code {
+                    KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(8),
+                    KeyCode::PageDown => self.scroll = self.scroll.saturating_add(8),
+                    KeyCode::Home => self.scroll = 0,
+                    KeyCode::End => self.scroll = u16::MAX,
                     _ => {}
                 }
                 SettingsAction::Stay
@@ -2775,6 +2848,16 @@ impl SettingsShell {
                         self.docs.activate(i);
                         docs_action(&self.docs)
                     }
+                    Some(Hit::Action(i)) if self.nav.page() == SettingsPage::Changelog => {
+                        if self.changelog.typing() {
+                            if i == self.changelog.cursor() {
+                                return SettingsAction::Stay;
+                            }
+                            self.changelog.commit_typing();
+                        }
+                        self.changelog.activate(i);
+                        changelog_action(&self.changelog)
+                    }
                     Some(Hit::Action(i)) => self.run_action(i),
                     Some(Hit::Agents(h)) => {
                         let column = m.column.saturating_sub(self.page_x);
@@ -3076,6 +3159,7 @@ impl SettingsShell {
             SettingsPage::Properties => self.properties.cursor(),
             SettingsPage::Issues => self.issues.cursor(),
             SettingsPage::Docs => self.docs.cursor(),
+            SettingsPage::Changelog => self.changelog.cursor(),
             _ => self.action,
         };
         // Keep the focused rows in view: the last marked, then the first (an
@@ -3181,6 +3265,7 @@ impl SettingsShell {
             SettingsPage::Properties => self.properties.rows(width, self.region == Region::Page, self.has_project),
             SettingsPage::Issues => self.issues.rows(width, self.region == Region::Page, self.has_project),
             SettingsPage::Docs => self.docs.rows(width, self.region == Region::Page, self.has_project),
+            SettingsPage::Changelog => self.changelog.rows(width, self.region == Region::Page, self.has_project),
             SettingsPage::Agents => {
                 let focused = self.region == Region::Page;
                 self.agents.rows(width, height, focused)
@@ -4799,6 +4884,7 @@ mod tests {
                 Stop::Page(SettingsPage::Agents),
                 Stop::Page(SettingsPage::Issues),
                 Stop::Page(SettingsPage::Docs),
+                Stop::Page(SettingsPage::Changelog),
                 Stop::Page(SettingsPage::Workflows),
                 Stop::Page(SettingsPage::Workspaces)
             ]
@@ -4826,6 +4912,7 @@ mod tests {
             SettingsPage::Agents,
             SettingsPage::Issues,
             SettingsPage::Docs,
+            SettingsPage::Changelog,
             SettingsPage::Workflows,
             SettingsPage::Workspaces,
         ] {
@@ -4834,6 +4921,7 @@ mod tests {
         }
         s.handle_key(key(KeyCode::Down), &km);
         assert_eq!(s.stop, Stop::Page(SettingsPage::Workspaces), "stops at the bottom");
+        s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);

@@ -95,7 +95,7 @@ use std::sync::Arc;
 use yaml_serde::Value;
 use shelbi_core::{
     default_project_statuses, AwarenessMode, ConfigMode, RunnerKind, default_workflow, validate_workflow_name, GitConfig, Owner,
-    NavConfig, NavView, ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, Workflow,
+    NavConfig, NavView, ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, ChangelogConfig, Workflow,
     WorkflowStatus,
 };
 
@@ -347,6 +347,9 @@ pub struct WorkflowConfig {
     /// The project YAML's `docs:` block (Settings ▸ Documentation, `shelbi docs
     /// init`), saved through the same project-file write. `None`: no block.
     docs: Option<DocsConfig>,
+    /// The project YAML's `changelog:` block (Settings ▸ Changelog, `shelbi
+    /// changelog init`), saved the same way. `None`: no block.
+    changelog: Option<ChangelogConfig>,
     /// `None` when the project has no `agents/` directory: like the loader,
     /// agent references aren't checked then.
     agents: Option<Vec<String>>,
@@ -394,6 +397,9 @@ struct Disk {
     docs: Option<DocsConfig>,
     /// Why the file's `docs:` block doesn't parse, if it doesn't.
     docs_unreadable: Option<String>,
+    changelog: Option<ChangelogConfig>,
+    /// Why the file's `changelog:` block doesn't parse, if it doesn't.
+    changelog_unreadable: Option<String>,
     issue_tracker: IssueTracker,
     layout: ConfigMode,
     /// An in-repo project's `local.yaml`.
@@ -508,6 +514,7 @@ impl WorkflowConfig {
         let nav = NavConfig::from_project_tree(&shared_tree);
         let properties = project_properties::read(&shared_tree);
         let (docs, docs_unreadable) = docs_in(&shared_tree);
+        let (changelog, changelog_unreadable) = changelog_in(&shared_tree);
         let issue_tracker = project_properties::issue_tracker(&shared_tree);
         let orchestrator_runner = orchestrator_runner_in(&shared_tree);
         let layout = if local.is_some() || project_path.ends_with(Path::new(".shelbi").join("project.yaml")) {
@@ -532,6 +539,7 @@ impl WorkflowConfig {
             nav: nav.clone(),
             properties: properties.clone(),
             docs: docs.clone(),
+            changelog: changelog.clone(),
             agents,
             unreadable,
             disk: Arc::new(Disk {
@@ -548,6 +556,8 @@ impl WorkflowConfig {
                 properties,
                 docs,
                 docs_unreadable,
+                changelog,
+                changelog_unreadable,
                 issue_tracker,
                 layout,
                 local,
@@ -643,6 +653,19 @@ impl WorkflowConfig {
     /// replaces it.
     pub fn docs_unreadable(&self) -> Option<&str> {
         self.disk.docs_unreadable.as_deref()
+    }
+
+    /// The project YAML's `changelog:` block, as edited (`None`: the project
+    /// has none).
+    pub fn changelog(&self) -> Option<&ChangelogConfig> {
+        self.changelog.as_ref()
+    }
+
+    /// Why the file's `changelog:` block doesn't parse, if it doesn't. A save
+    /// leaves such a block alone unless [`set_changelog`](Self::set_changelog)
+    /// replaces it.
+    pub fn changelog_unreadable(&self) -> Option<&str> {
+        self.disk.changelog_unreadable.as_deref()
     }
 
     /// The project's issue tracker, as the project YAML sets it (read-only
@@ -1005,6 +1028,18 @@ impl WorkflowConfig {
         }
         let mut next = self.clone();
         next.docs = docs;
+        Ok(next)
+    }
+
+    /// Set (or, with `None`, remove) the project YAML's `changelog:` block.
+    /// Refuses a branch or path [`ChangelogConfig::validate`] refuses, with
+    /// its message.
+    pub fn set_changelog(&self, changelog: Option<ChangelogConfig>) -> Result<Self> {
+        if let Some(cfg) = &changelog {
+            cfg.validate().map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
+        let mut next = self.clone();
+        next.changelog = changelog;
         Ok(next)
     }
 
@@ -1378,7 +1413,14 @@ impl WorkflowConfig {
         // A block that didn't parse reads as `None`: it changes only when
         // something replaces it.
         let docs_changed = self.docs != disk.docs;
-        if default_changed || awareness_changed || nav_changed || properties_changed || docs_changed {
+        let changelog_changed = self.changelog != disk.changelog;
+        if default_changed
+            || awareness_changed
+            || nav_changed
+            || properties_changed
+            || docs_changed
+            || changelog_changed
+        {
             let raw = yaml_edit::parse(&disk.project_text)
                 .map_err(|e| file_err(&disk.project_path, e))?;
             let mut target = raw.clone();
@@ -1446,9 +1488,21 @@ impl WorkflowConfig {
                 // A save writes the block under its current name only.
                 map.remove(LEGACY_DOCS_KEY);
             }
+            if changelog_changed {
+                match &self.changelog {
+                    Some(changelog) => {
+                        let block =
+                            yaml_serde::to_value(changelog).map_err(|e| file_err(&disk.project_path, e))?;
+                        map.insert("changelog".into(), block);
+                    }
+                    None => {
+                        map.remove("changelog");
+                    }
+                }
+            }
             let patched = yaml_edit::patch(&disk.project_text, &target)
                 .map_err(|e| file_err(&disk.project_path, e))?;
-            if properties_changed || docs_changed {
+            if properties_changed || docs_changed || changelog_changed {
                 // What `shelbi config lint` would say of the file as
                 // written: it must still load as this project.
                 self.lint_project(&patched.text, disk.local.as_ref().map(|l| l.text.as_str()))?;
@@ -1797,6 +1851,18 @@ fn docs_in(tree: &Value) -> (Option<DocsConfig>, Option<String>) {
         Some(block) => match yaml_serde::from_value::<DocsConfig>(block.clone()) {
             Ok(cfg) => (Some(cfg), None),
             Err(e) => (None, Some(format!("docs: {e}"))),
+        },
+    }
+}
+
+/// The `changelog:` block of a project YAML's tree: the block (`None` with
+/// none), and why it doesn't parse when it doesn't (then `None` too).
+fn changelog_in(tree: &Value) -> (Option<ChangelogConfig>, Option<String>) {
+    match tree.get("changelog") {
+        None | Some(Value::Null) => (None, None),
+        Some(block) => match yaml_serde::from_value::<ChangelogConfig>(block.clone()) {
+            Ok(cfg) => (Some(cfg), None),
+            Err(e) => (None, Some(format!("changelog: {e}"))),
         },
     }
 }

@@ -77,6 +77,7 @@ pub mod tracker_connect;
 pub mod transition;
 pub mod wake;
 pub mod docs;
+pub mod changelog_sync;
 pub mod workspace;
 pub mod workspace_session;
 pub mod zen;

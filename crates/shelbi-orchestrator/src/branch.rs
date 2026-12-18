@@ -191,6 +191,7 @@ mod tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
             git: GitConfig {
                 branch_prefix: prefix.map(str::to_string),
                 ..Default::default()

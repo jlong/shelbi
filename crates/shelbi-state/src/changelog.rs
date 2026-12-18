@@ -1,8 +1,10 @@
 //! The per-project changelog: a blog-style record of what has shipped.
 //!
-//! Each entry is one markdown file with YAML frontmatter under the project's
-//! *state* half, `~/.shelbi/projects/<name>/changelog/` (never `.claude/`, and
-//! never the repo, whatever the project's config mode). The frontmatter carries
+//! Each entry is one markdown file with YAML frontmatter, where the project's
+//! `changelog:` block says ([`storage`]): an orphan branch of the repo, a
+//! folder of it, or the project's *state* half,
+//! `~/.shelbi/projects/<name>/changelog/` (never `.claude/`). A project with no
+//! block and no entries has no changelog until it's set up. The frontmatter carries
 //! the title, the date (with time and offset), the author (`orchestrator`,
 //! `user`, or an agent's name) and the structured links; the body is the
 //! description, in markdown:
@@ -67,12 +69,14 @@
 
 pub mod attachments;
 pub mod releases;
+pub mod storage;
 
 pub use attachments::{
     attach_files, attach_to_entry, format_size, prepare_attachments, Attachment, AttachmentKind, NewAttachment,
     PreparedAttachment, StoredAttachment,
 };
 pub use releases::{read_releases, read_releases_of, Release, ReleaseRead};
+pub use storage::{not_set_up_message, storage, storage_for, writable_storage, Storage};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -86,7 +90,7 @@ use chrono::{
 use serde::{Deserialize, Serialize};
 use shelbi_core::{Error, Result};
 
-use crate::{atomic_write, config_project_dir, ensure_dir, expand_tilde_str, project_dir};
+use crate::{atomic_write, config_project_dir, ensure_dir, expand_tilde_str};
 
 /// The directory under a project's state root holding one file per entry.
 pub const CHANGELOG_DIR: &str = "changelog";
@@ -113,10 +117,13 @@ pub fn is_prior_default_changelog_template(text: &str) -> bool {
 /// The author an entry gets when none is named.
 pub const DEFAULT_AUTHOR: &str = "user";
 
-/// `~/.shelbi/projects/<name>/changelog/`: always the state half, so an in-repo
-/// project's changelog stays out of its repository too.
+/// The folder `project`'s entries are read from and written to, as its
+/// `changelog:` block says ([`storage`]): the state folder
+/// `~/.shelbi/projects/<name>/changelog/`, or the hub's worktree of the
+/// changelog's branch (its repo folder in `folder` mode). A changelog that
+/// isn't set up reads from the (empty) state folder.
 pub fn changelog_dir(project: &str) -> Result<PathBuf> {
-    Ok(project_dir(project)?.join(CHANGELOG_DIR))
+    storage(project)?.dir(project)
 }
 
 /// `<config_root>/changelog-template.md`, config-mode-aware like
@@ -563,12 +570,13 @@ pub fn read_entries_in(dir: &Path) -> Result<ChangelogRead> {
 
 /// The entry id of a changelog file (its stem), or `None` for anything that
 /// isn't one: another extension, a dotfile, or an in-flight temp file.
-fn entry_id(path: &Path) -> Option<String> {
+pub(crate) fn entry_id(path: &Path) -> Option<String> {
     if path.extension()? != "md" {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
-    (!stem.starts_with('.')).then(|| stem.to_string())
+    // A git-mode changelog's branch starts with a README, which isn't one.
+    (!stem.starts_with('.') && !stem.eq_ignore_ascii_case("readme")).then(|| stem.to_string())
 }
 
 /// Find one entry by id: an exact id, else a unique prefix of one. A trailing
@@ -797,8 +805,9 @@ fn write_new_file(dir: &Path, stem: &str, text: &str) -> Result<PathBuf> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     ensure_dir(dir)?;
+    // `.tmp…`: the hub's changelog sync ignores it while it's being written.
     let tmp = dir.join(format!(
-        ".{stem}.tmp.{}.{}",
+        ".tmp.{stem}.{}.{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -1034,14 +1043,23 @@ fn origin_from_config(config: &str) -> Option<String> {
 pub struct ChangelogStamp {
     pub entries: usize,
     pub modified: Option<SystemTime>,
+    /// The project has no changelog yet ([`Storage::NotSetUp`]), so setting
+    /// one up changes the stamp even when it starts empty.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_set_up: bool,
 }
 
 /// The [`ChangelogStamp`] of `project`'s changelog. A missing directory is the
 /// default (empty) stamp.
 pub fn changelog_stamp(project: &str) -> ChangelogStamp {
-    changelog_dir(project)
-        .map(|d| changelog_stamp_in(&d))
-        .unwrap_or_default()
+    match storage(project) {
+        Ok(Storage::NotSetUp) => ChangelogStamp {
+            not_set_up: true,
+            ..ChangelogStamp::default()
+        },
+        Ok(storage) => storage.dir(project).map(|d| changelog_stamp_in(&d)).unwrap_or_default(),
+        Err(_) => ChangelogStamp::default(),
+    }
 }
 
 /// [`changelog_stamp`] over an explicit directory.
@@ -1049,6 +1067,7 @@ pub fn changelog_stamp_in(dir: &Path) -> ChangelogStamp {
     let mut stamp = ChangelogStamp {
         entries: 0,
         modified: fs::metadata(dir).and_then(|m| m.modified()).ok(),
+        not_set_up: false,
     };
     let Ok(rd) = fs::read_dir(dir) else {
         return ChangelogStamp::default();

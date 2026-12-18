@@ -19,6 +19,7 @@
 pub(crate) mod caps;
 mod acknowledgements;
 mod changelog;
+mod changelog_storage;
 mod diff_view;
 mod overlays;
 pub(crate) mod panes;
@@ -191,7 +192,15 @@ enum SettingsMsg {
     /// A piece of the Documentation page's work, for a project and the page's
     /// generation.
     Docs(String, u64, Box<shelbi_app::settings::docs::DocsDone>),
+    /// A piece of Settings ▸ Changelog's work, for a project.
+    Changelog(String, Box<shelbi_app::changelog_storage::StorageDone>),
+    /// A piece of the Changelog page's set-up work, for a project.
+    ChangelogSetup(String, Box<shelbi_app::changelog_storage::StorageDone>),
 }
+
+/// How the Changelog's storage asks a project's hub: this machine's in
+/// production, a refusal (or a test's fake) in tests.
+pub(crate) type ChangelogAskFor = Arc<dyn Fn(&str) -> shelbi_app::changelog_storage::Ask + Send + Sync>;
 
 /// The tracker service for a project (Settings ▸ Issues, Workflows' Sync
 /// now): this machine's in production, a test's fake.
@@ -1720,6 +1729,9 @@ struct ShellState {
     tracker_service: TrackerServiceFor,
     /// The Documentation page's store and hub.
     docs_ports: DocsPortsFor,
+    /// Where the Changelog is stored: Settings ▸ Changelog's and the
+    /// Changelog page's set-up screen's hub.
+    changelog_ask: ChangelogAskFor,
     /// Detects General's installed tools (disk in production; a fixture in
     /// tests).
     tools_reader: ToolsReader,
@@ -1955,6 +1967,15 @@ impl ShellState {
         #[cfg(test)]
         let docs_ports: DocsPortsFor = Arc::new(|_: &str| tests::refusing_docs_ports());
         #[cfg(not(test))]
+        let changelog_ask: ChangelogAskFor = Arc::new(|project: &str| {
+            let name = project.to_string();
+            Arc::new(move |req| shelbi_app::changelog_storage::ask_local(&name, req))
+        });
+        #[cfg(test)]
+        let changelog_ask: ChangelogAskFor = Arc::new(|_: &str| {
+            Arc::new(|_| shelbi_app::changelog_storage::StorageReply::Failed("tests reach no hub".into()))
+        });
+        #[cfg(not(test))]
         let orchestrator_restarter: OrchestratorRestarter =
             Arc::new(|project| shelbi_app::settings::orchestrator::restart(project, None));
         #[cfg(test)]
@@ -2102,6 +2123,7 @@ impl ShellState {
             workflows_reader,
             tracker_service,
             docs_ports,
+            changelog_ask,
             tools_reader,
             tailscale_reader,
             panel_tools,
@@ -3330,6 +3352,7 @@ impl ShellState {
             // The platform opener (`open`, `xdg-open`) takes a path too.
             changelog::Step::OpenFile(path) => self.open_url(path.display().to_string()),
             changelog::Step::OpenIssue(id) => self.open_issue(id),
+            changelog::Step::StorageWork => self.start_changelog_setup_work(),
         }
     }
 
@@ -3371,6 +3394,10 @@ impl ShellState {
         let landed = read.is_some();
         if let Some(data) = read {
             self.changelog.set_data(data);
+            // A set-up screen that just showed asks the hub where to start.
+            if self.changelog.storage_work_due() {
+                self.start_changelog_setup_work();
+            }
         }
         self.poll_changelog_issue() || landed
     }
@@ -4065,8 +4092,9 @@ impl ShellState {
             self.start_agent_work();
         }
         let load = self.settings.begin_page_load(project.as_deref(), force);
-        // The Documentation page reads through its own work.
+        // The Documentation and Changelog pages read through their own work.
         self.start_docs_work();
+        self.start_changelog_work();
         let Some(load) = load else {
             return;
         };
@@ -4545,6 +4573,45 @@ impl ShellState {
         }
     }
 
+    /// Start Settings ▸ Changelog's waiting work off the UI thread, in
+    /// order on one thread; each result comes back under its project.
+    fn start_changelog_work(&mut self) {
+        let Some((project, work)) = self.settings.take_changelog_work() else {
+            return;
+        };
+        self.spawn_changelog_work(project, work, false);
+    }
+
+    /// Start the Changelog page's set-up work off the UI thread.
+    fn start_changelog_setup_work(&mut self) {
+        let Some(project) = self.client.project().map(str::to_string) else {
+            return;
+        };
+        let work = self.changelog.take_storage_work();
+        if !work.is_empty() {
+            self.spawn_changelog_work(project, work, true);
+        }
+    }
+
+    fn spawn_changelog_work(&mut self, project: String, work: Vec<shelbi_app::changelog_storage::StorageWork>, setup: bool) {
+        let ask = (self.changelog_ask)(&project);
+        let tx = self.settings_tx.clone();
+        let spawned = std::thread::Builder::new().name("shelbi-shell-changelog".into()).spawn(move || {
+            for item in work {
+                let done = Box::new(item.run(&ask));
+                let msg = if setup {
+                    SettingsMsg::ChangelogSetup(project.clone(), done)
+                } else {
+                    SettingsMsg::Changelog(project.clone(), done)
+                };
+                let _ = tx.send(msg);
+            }
+        });
+        if let Err(e) = spawned {
+            self.status = Some(format!("Couldn't start the changelog's work: {e}"));
+        }
+    }
+
     /// Workflows' Sync now off the UI thread.
     fn sync_statuses(&mut self, project: String) {
         let service = (self.tracker_service)(&project);
@@ -4745,6 +4812,26 @@ impl ShellState {
                     let action = self.settings.docs_done(&project, generation, *done);
                     self.apply_settings_action(action);
                 }
+                SettingsMsg::Changelog(project, done) => {
+                    let applied = matches!(
+                        &*done,
+                        shelbi_app::changelog_storage::StorageDone::Applied(
+                            shelbi_app::changelog_storage::StorageReply::Status(_)
+                        )
+                    );
+                    let action = self.settings.changelog_done(&project, *done);
+                    if applied {
+                        // The Changelog page follows it to its new place.
+                        self.request_refresh();
+                    }
+                    self.apply_settings_action(action);
+                }
+                SettingsMsg::ChangelogSetup(project, done) => {
+                    if self.client.project() == Some(project.as_str()) && self.changelog.storage_done(*done) {
+                        self.request_refresh();
+                    }
+                    self.start_changelog_setup_work();
+                }
                 SettingsMsg::StatusesSynced(project, sync) => {
                     let action = self.settings.statuses_synced(&project, sync);
                     self.request_refresh();
@@ -4932,6 +5019,7 @@ impl ShellState {
             SettingsAction::RestartOrchestrator(ticket, project) => self.restart_orchestrator(ticket, project),
             SettingsAction::SaveProperties(save) => self.save_properties(*save),
             SettingsAction::DocsWork => self.start_docs_work(),
+            SettingsAction::ChangelogWork => self.start_changelog_work(),
         }
         self.dirty = true;
     }
@@ -14212,8 +14300,10 @@ mod tests {
         let mut st = settings_state();
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.dispatch_effect(Effect::OpenSettings);
-        // Workflows has no number: Issues' (9), then two down.
+        // Workflows has no number: Issues' (9), then three down
+        // (Documentation, Changelog).
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
@@ -15140,6 +15230,80 @@ mod tests {
     }
 
     #[test]
+    fn the_changelog_settings_page_moves_the_entries_to_a_branch() {
+        use crate::shell::changelog_storage::{Item, Press};
+        use shelbi_app::changelog_storage::{StorageReply, StorageRequest, StorageStatus};
+        use shelbi_core::{ChangelogConfig, ChangelogSource};
+        let _home = agents_home("changelog");
+        let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
+        // An existing project: 3 entries in its state folder.
+        let status = Arc::new(std::sync::Mutex::new(StorageStatus {
+            config: Some(ChangelogConfig::state()),
+            entries: 3,
+            ..StorageStatus::default()
+        }));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (st_status, st_asked) = (status.clone(), asked.clone());
+        st.changelog_ask = Arc::new(move |_: &str| {
+            let (status, asked) = (st_status.clone(), st_asked.clone());
+            Arc::new(move |req: StorageRequest| {
+                asked.lock().unwrap().push(req.clone());
+                let mut s = status.lock().unwrap();
+                if let StorageRequest::Configure { config, move_entries } = req {
+                    s.moved = move_entries.then_some(s.entries);
+                    s.block = Some(config.clone());
+                    s.config = Some(config);
+                }
+                StorageReply::Status(s.clone())
+            })
+        });
+        st.dispatch_effect(Effect::OpenSettings);
+        // No number: Issues' (9), then two down.
+        type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
+        assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Changelog);
+        settle_agents(&mut st, "the hub answers", |st| st.settings.changelog().editor().form().loaded());
+        press(&mut st, KeyCode::Tab);
+        let text = capture_screen(&mut st, "settings-changelog");
+        for want in [
+            "🚀  Changelog  ",
+            "Where the changelog is stored",
+            "( ) A branch of the repository",
+            "(•) Shelbi's project settings",
+            "3 entries, on",
+        ] {
+            assert!(text.contains(want), "missing {want:?}:\n{text}");
+        }
+        // Up to the branch and pick it: the move is offered.
+        let editor = |st: &ShellState| st.settings.changelog().editor().clone();
+        while editor(&st).cursor() > 0 {
+            press(&mut st, KeyCode::Up);
+        }
+        press(&mut st, KeyCode::Enter);
+        assert_eq!(editor(&st).form().source(), ChangelogSource::Branch);
+        let text = capture_screen(&mut st, "settings-changelog-move");
+        assert!(text.contains("3 entries will be moved to the new location."), "{text}");
+        assert!(text.contains("[ Switch without moving ]") && text.contains("[ Move ]"), "{text}");
+        // Down to Move, and press it.
+        while editor(&st).items().get(editor(&st).cursor()) != Some(&Item::Button(Press::Move)) {
+            press(&mut st, KeyCode::Down);
+        }
+        press(&mut st, KeyCode::Enter);
+        settle_agents(&mut st, "the move lands", |st| st.settings.changelog().editor().form().notice().is_some());
+        let configure = asked.lock().unwrap().iter().find(|r| matches!(r, StorageRequest::Configure { .. })).cloned();
+        assert_eq!(
+            configure,
+            Some(StorageRequest::Configure {
+                config: ChangelogConfig { source: ChangelogSource::Branch, branch: Some("docs/changelog".into()), path: None },
+                move_entries: true,
+            })
+        );
+        assert!(!editor(&st).form().can_apply(), "it is on the branch now");
+    }
+
+    #[test]
     fn the_docs_page_sets_up_the_docs_edits_its_block_and_syncs_now() {
         use settings::docs::Item;
         use shelbi_app::docs::{SyncOp, DocsRequest, DocsStatus};
@@ -15438,8 +15602,10 @@ mod tests {
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.tracker_service = recording_tracker(Arc::new(std::sync::Mutex::new(Vec::new())));
         st.dispatch_effect(Effect::OpenSettings);
-        // Workflows has no number: Issues' (9), then two down.
+        // Workflows has no number: Issues' (9), then three down
+        // (Documentation, Changelog).
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);

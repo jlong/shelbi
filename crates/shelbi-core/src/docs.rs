@@ -98,9 +98,22 @@ impl DocsConfig {
 /// `branch` is a branch name git takes (`git check-ref-format --branch`'s
 /// rules) and isn't [`DOCS_EDIT_BRANCH`], which folder mode owns.
 pub fn check_branch(branch: &str) -> Result<(), String> {
+    if branch.trim().is_empty() {
+        return Err("name a branch (or leave it out for docs/planning)".into());
+    }
+    check_branch_name(branch)?;
+    if branch == DOCS_EDIT_BRANCH {
+        return Err(format!("`{DOCS_EDIT_BRANCH}` is the branch folder mode commits to; pick another"));
+    }
+    Ok(())
+}
+
+/// `branch` is a non-empty branch name git takes (`git check-ref-format
+/// --branch`'s rules), whatever it's for.
+pub fn check_branch_name(branch: &str) -> Result<(), String> {
     let b = branch;
     if b.trim().is_empty() {
-        return Err("name a branch (or leave it out for docs/planning)".into());
+        return Err("name a branch".into());
     }
     if b.trim() != b {
         return Err("a branch name can't start or end with a space".into());
@@ -126,9 +139,6 @@ pub fn check_branch(branch: &str) -> Result<(), String> {
     }
     if b.split('/').any(|part| part.starts_with('.')) {
         return Err("no part of a branch name can start with `.`".into());
-    }
-    if b == DOCS_EDIT_BRANCH {
-        return Err(format!("`{DOCS_EDIT_BRANCH}` is the branch folder mode commits to; pick another"));
     }
     Ok(())
 }

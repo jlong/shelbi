@@ -6,7 +6,9 @@
 //! request for a project whose service isn't running starts it on demand
 //! (`shelbi_orchestrator::docs::answer`), so the tick only matters for the
 //! sync clock of docs nobody has asked about since the daemon started.
-//! On stop every service commits what's pending and exits.
+//! On stop every service commits what's pending and exits. The same tick
+//! keeps the git-mode changelogs' services
+//! ([`shelbi_orchestrator::changelog_sync`]) running.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,6 +43,7 @@ pub(super) fn spawn_docs_manager(stop: Arc<AtomicBool>) {
             while !stop.load(Ordering::SeqCst) {
                 let open = shelbi_state::list_open_projects().unwrap_or_default();
                 shelbi_orchestrator::docs::reconcile(&open);
+                shelbi_orchestrator::changelog_sync::reconcile(&open);
                 let mut waited = Duration::ZERO;
                 while waited < tick && !stop.load(Ordering::SeqCst) {
                     thread::sleep(STOP_POLL_SLICE);
@@ -48,6 +51,7 @@ pub(super) fn spawn_docs_manager(stop: Arc<AtomicBool>) {
                 }
             }
             shelbi_orchestrator::docs::stop_all();
+            shelbi_orchestrator::changelog_sync::stop_all();
         })
         .ok();
 }

@@ -55,6 +55,8 @@ impl PageLook for SettingsPage {
             // The sidebar's Issues view's stack.
             SettingsPage::Issues => icons::RECTANGLE_STACK,
             SettingsPage::Docs => icons::BOOK_OPEN,
+            // The sidebar's Changelog row's rocket.
+            SettingsPage::Changelog => icons::ROCKET_LAUNCH,
             // The sidebar's own list.
             SettingsPage::Navigation => icons::QUEUE_LIST,
         }
@@ -73,6 +75,7 @@ impl PageLook for SettingsPage {
             SettingsPage::Properties => "settings-nav-properties",
             SettingsPage::Issues => "settings-nav-issues",
             SettingsPage::Docs => "settings-nav-docs",
+            SettingsPage::Changelog => "settings-nav-changelog",
             SettingsPage::Navigation => "settings-nav-navigation",
         }
     }
@@ -279,11 +282,11 @@ mod tests {
         let distinct: std::collections::HashSet<_> = icons.iter().collect();
         assert_eq!(distinct.len(), all.len() - 1);
         // This client offers every page, numbered ⌃1 to ⌃9 in sidebar order
-        // (the last three have no number).
+        // (the last four have no number).
         assert_eq!(SettingsNav::default().available(), shelbi_app::settings::PageSet::ALL);
         assert_eq!(
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None, None]).collect::<Vec<_>>()
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None, None, None]).collect::<Vec<_>>()
         );
         assert_eq!(SettingsPage::Appearance.icon(), icons::SWATCH);
         assert_eq!(SettingsPage::Appearance.selector(), "settings-nav-appearance");
@@ -295,6 +298,7 @@ mod tests {
         assert_eq!(SettingsPage::Workflows.icon(), icons::VIEW_COLUMNS);
         assert_eq!(SettingsPage::Issues.icon(), icons::RECTANGLE_STACK);
         assert_eq!(SettingsPage::Docs.icon(), icons::BOOK_OPEN);
+        assert_eq!(SettingsPage::Changelog.icon(), icons::ROCKET_LAUNCH);
         assert_eq!(SettingsPage::Navigation.icon(), icons::QUEUE_LIST);
     }
 }

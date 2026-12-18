@@ -447,6 +447,17 @@ paths on every `cargo test`.
   project again on every visit and after a connection lands. The board's
   ⋮ ▸ Settings opens it in the desktop app; the TUI opens it for Connect to
   an Issue tracker (the desktop runs its guided flow instead).
+- **Settings ▸ Changelog** and the Changelog's set-up screen
+  (`changelog-storage`): both clients draw one form
+  (`shelbi_app::changelog_storage::StorageForm`): a branch of the
+  repository (`docs/changelog`), a folder in it (`changelog`) or Shelbi's
+  project settings, the branch or folder's field, and what applying does
+  ("42 entries will be moved to the new location.", then Switch without
+  moving / Move; Set up the changelog before there is one). The page sits
+  right after Documentation, so it has no number. A project with no
+  changelog yet (no `changelog:` block and no entries in its state folder)
+  shows the same options in place of the Changelog page's entries, with
+  the branch picked. The hub does the work in both (`far::Request::Changelog`).
 - **Settings ▸ Workspaces** (`tui-settings-workspaces`): both clients show
   the same rows (`shelbi_app::settings::workspaces`: each workspace's name,
   derived worktree, machine and Local or SSH, own and inherited tags, and

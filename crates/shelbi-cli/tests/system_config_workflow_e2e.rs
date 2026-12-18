@@ -831,6 +831,34 @@ fn a_docs_block_lints_and_a_bad_path_or_branch_is_a_config_error() {
     }
 }
 
+/// The registration's `changelog:` block: a good one lints clean; an unknown
+/// source, a branch git won't take or a path out of the repo is a config
+/// error, and none of them fails the project's load.
+#[test]
+fn a_changelog_block_lints_and_a_bad_value_is_a_config_error() {
+    let base = "name: Demo\ndefault_branch: main\ndefault_workflow: task\norchestrator:\n  runner: claude\nagent_runners:\n  claude:\n    command: claude\n    flags: []\nrepo: /tmp/demo-repo\nmachines:\n  - name: hub\n    kind: local\n    work_dir: /tmp\nworkspaces:\n  - name: alpha\n    machine: hub\n    runner: claude\n    tags: [build]\n";
+    for good in ["changelog:\n  source: folder\n  path: notes\n", "changelog:\n  source: state\n", "changelog: {}\n"] {
+        let (_fixture, root) = scaffold_flat("claude");
+        let session = Session::open(&root, "demo");
+        session.edit("project.demo.registration", &format!("{base}{good}"));
+        let (clean, report) = session.lint_staged();
+        assert!(clean, "a good changelog block lints clean: {good}{report}");
+    }
+    for bad in [
+        "changelog:\n  source: git\n",
+        "changelog:\n  source: folder\n  path: ../elsewhere\n",
+        "changelog:\n  branch: \"has space\"\n",
+    ] {
+        let (_fixture, root) = scaffold_flat("claude");
+        let session = Session::open(&root, "demo");
+        session.edit("project.demo.registration", &format!("{base}{bad}"));
+        let (clean, report) = session.lint_staged();
+        assert!(!clean, "a bad changelog block fails lint: {report}");
+        assert!(has_code(&report, "PROJECT_CHANGELOG_INVALID"), "expected PROJECT_CHANGELOG_INVALID: {report}");
+        assert!(!has_code(&report, "PROJECT_INVALID"), "the project still loads: {report}");
+    }
+}
+
 /// The split registration family (`project.yaml` + `local.yaml`) only exists in
 /// the in-repo layout, so it gets its own valid/invalid pair.
 #[test]

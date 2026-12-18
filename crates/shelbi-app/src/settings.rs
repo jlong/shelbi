@@ -118,6 +118,9 @@ pub enum SettingsPage {
     /// Where the project's docs live (the `docs:` block), its auto-sync,
     /// and the hub's sync status.
     Docs,
+    /// Where the project's Changelog is stored (the `changelog:` block),
+    /// set up or moved ([`crate::changelog_storage`]).
+    Changelog,
     /// Which views the sidebar's project nav lists (the `nav:` key).
     Navigation,
 }
@@ -145,6 +148,7 @@ impl SettingsPage {
             SettingsPage::Properties => "Project",
             SettingsPage::Issues => "Issues",
             SettingsPage::Docs => "Documentation",
+            SettingsPage::Changelog => "Changelog",
             SettingsPage::Navigation => "Navigation",
         }
     }
@@ -179,6 +183,7 @@ impl SettingsPage {
             | SettingsPage::Orchestrator
             | SettingsPage::Issues
             | SettingsPage::Docs
+            | SettingsPage::Changelog
             | SettingsPage::Navigation => Scope::Project,
         }
     }
@@ -198,6 +203,7 @@ impl SettingsPage {
             SettingsPage::Docs => 1 << 9,
             SettingsPage::Appearance => 1 << 10,
             SettingsPage::Navigation => 1 << 11,
+            SettingsPage::Changelog => 1 << 12,
         }
     }
 }
@@ -239,6 +245,7 @@ pub const SECTIONS: &[Section] = &[
             SettingsPage::Agents,
             SettingsPage::Issues,
             SettingsPage::Docs,
+            SettingsPage::Changelog,
             SettingsPage::Workflows,
             SettingsPage::Workspaces,
         ],
@@ -268,6 +275,7 @@ impl PageSet {
             | SettingsPage::Properties.bit()
             | SettingsPage::Issues.bit()
             | SettingsPage::Docs.bit()
+            | SettingsPage::Changelog.bit()
             | SettingsPage::Navigation.bit(),
     );
 
@@ -658,14 +666,15 @@ mod tests {
                 SettingsPage::Agents,
                 SettingsPage::Issues,
                 SettingsPage::Docs,
+                SettingsPage::Changelog,
                 SettingsPage::Workflows,
                 SettingsPage::Workspaces,
             ]
         );
-        // Numbered ⌃1 to ⌃9 in that order; the last three have no key.
+        // Numbered ⌃1 to ⌃9 in that order; the last four have no key.
         assert_eq!(
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None, None]).collect::<Vec<_>>()
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None, None, None]).collect::<Vec<_>>()
         );
         assert_eq!(SettingsPage::for_shortcut(2), Some(SettingsPage::Appearance), "right under General");
         assert_eq!(SettingsPage::Appearance.scope(), Scope::Global);
@@ -683,7 +692,7 @@ mod tests {
         assert_eq!(SettingsPage::for_shortcut(0), None);
         assert_eq!(
             SECTIONS.iter().map(|s| (s.header, s.pages.len())).collect::<Vec<_>>(),
-            [(Header::Title("Global"), 4), (Header::Project, 8)]
+            [(Header::Title("Global"), 4), (Header::Project, 9)]
         );
         assert_eq!(SettingsPage::Terminal.scope(), Scope::Global);
         assert_eq!(SettingsPage::Properties.scope(), Scope::Project);
@@ -692,6 +701,8 @@ mod tests {
         assert_eq!(SettingsPage::Orchestrator.scope(), Scope::Project);
         assert_eq!(SettingsPage::Issues.scope(), Scope::Project);
         assert_eq!(SettingsPage::Docs.scope(), Scope::Project);
+        assert_eq!(SettingsPage::Changelog.scope(), Scope::Project);
+        assert_eq!(SettingsPage::Changelog.label(), "Changelog");
         assert_eq!(SettingsPage::Navigation.scope(), Scope::Project);
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
@@ -716,7 +727,7 @@ mod tests {
         assert_eq!(tui.pages().collect::<Vec<_>>(), [SettingsPage::General]);
         assert_eq!(tui.for_shortcut(1), Some(SettingsPage::General));
         assert_eq!(tui.for_shortcut(7), None, "Agents isn't offered");
-        assert_eq!(PageSet::ALL.pages().count(), 12);
+        assert_eq!(PageSet::ALL.pages().count(), 13);
         assert_eq!(PageSet::NONE.first(), None);
         // Reversed input still walks in sidebar order.
         let set = PageSet::of(&[SettingsPage::Agents, SettingsPage::General]);
@@ -773,7 +784,7 @@ mod tests {
         assert_eq!(nav.selected(), SettingsPage::General, "stops at the top");
         nav.step(true);
         assert_eq!(nav.selected(), SettingsPage::Appearance, "right under General");
-        for _ in 0..10 {
+        for _ in 0..11 {
             nav.step(true);
         }
         assert_eq!(

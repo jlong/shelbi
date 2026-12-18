@@ -84,6 +84,7 @@ pub mod add_project_wizard;
 pub mod board;
 pub mod board_search;
 pub mod changelog;
+pub mod changelog_storage;
 pub mod changes;
 pub mod close_others;
 pub mod daemon_link;

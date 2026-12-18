@@ -22,6 +22,10 @@ use shelbi_state::changelog::{
     PrRef, StoredAttachment,
 };
 
+use shelbi_app::changelog_storage::{self as storage_req, StorageReply, StorageRequest, StorageStatus};
+use shelbi_core::changelog::{DEFAULT_CHANGELOG_BRANCH, DEFAULT_CHANGELOG_PATH};
+use shelbi_core::{ChangelogConfig, ChangelogSource};
+
 use super::require_project;
 
 /// The link syntax, shared by the command's and `add`'s long help.
@@ -53,8 +57,51 @@ Attachments:
   directory, at most 50 MB each. A name already taken there gets a number
   (shot.png, then shot-2.png, shot-3.png); each file's final path is printed.";
 
+/// Where the changelog is stored, shared by `init`'s and `storage`'s long
+/// help.
+pub const STORAGE_HELP: &str = "\
+Storage:
+  --source branch   an orphan branch of the repo (docs/changelog unless
+                    --branch says), checked out by the hub beside the repo and
+                    created (and pushed) when origin doesn't have it
+  --source folder   a folder of the repo (changelog/ unless --path says);
+                    entries land through one rolling pull request
+  --source state    Shelbi's project state folder, on this machine only
+
+  --branch implies --source branch and --path implies --source folder. The
+  hub commits and pushes entries in the git sources on its own.";
+
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCmd {
+    /// Set up the project's changelog: write the project YAML's `changelog:`
+    /// block and have the hub create its place. By default the orphan branch
+    /// docs/changelog.
+    #[command(after_long_help = format!("{STORAGE_HELP}\n\n\
+EXAMPLES
+  shelbi changelog init                       The orphan branch docs/changelog
+  shelbi changelog init --branch changelog    Another orphan branch
+  shelbi changelog init --source folder       The repo's changelog/ folder
+  shelbi changelog init --source state        This machine's state folder"))]
+    Init {
+        #[command(flatten)]
+        place: PlaceArgs,
+    },
+    /// Show where the changelog is stored, or change it. With --move, every
+    /// entry and its files move to the new place (one commit in a git
+    /// source); without, they stay where they are and the new place starts
+    /// empty.
+    #[command(after_long_help = format!("{STORAGE_HELP}\n\n\
+EXAMPLES
+  shelbi changelog storage                          Where it is now
+  shelbi changelog storage --source branch --move   Move the entries to docs/changelog
+  shelbi changelog storage --path notes --move      Move them to the repo's notes/"))]
+    Storage {
+        #[command(flatten)]
+        place: PlaceArgs,
+        /// Move every existing entry and its files to the new place.
+        #[arg(long = "move")]
+        move_entries: bool,
+    },
     /// Add an entry, its description laid out by the project's
     /// changelog-template.md.
     #[command(after_long_help = format!("{LINK_HELP}\n\n{ATTACH_HELP}"))]
@@ -106,6 +153,92 @@ pub enum ChangelogCmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+/// Where to store the changelog.
+#[derive(Debug, Args, Default)]
+pub struct PlaceArgs {
+    /// Where the entries live: `branch`, `folder` or `state`. Inferred from
+    /// --branch or --path when left out.
+    #[arg(long, value_enum)]
+    source: Option<SourceArg>,
+    /// The orphan branch (`--source branch`; default docs/changelog).
+    #[arg(long, value_name = "BRANCH")]
+    branch: Option<String>,
+    /// The repo folder, relative to its root (`--source folder`; default
+    /// changelog).
+    #[arg(long, value_name = "PATH")]
+    path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SourceArg {
+    Branch,
+    Folder,
+    State,
+}
+
+impl From<SourceArg> for ChangelogSource {
+    fn from(s: SourceArg) -> Self {
+        match s {
+            SourceArg::Branch => ChangelogSource::Branch,
+            SourceArg::Folder => ChangelogSource::Folder,
+            SourceArg::State => ChangelogSource::State,
+        }
+    }
+}
+
+impl PlaceArgs {
+    fn is_empty(&self) -> bool {
+        self.source.is_none() && self.branch.is_none() && self.path.is_none()
+    }
+
+    /// The block the flags ask for. `current` fills what they leave out when
+    /// it's on the same source.
+    fn config(&self, current: Option<&ChangelogConfig>) -> Result<ChangelogConfig> {
+        let source = match (self.source, &self.branch, &self.path) {
+            (Some(s), _, _) => ChangelogSource::from(s),
+            (None, Some(_), Some(_)) => bail!("pass --branch (an orphan branch) or --path (a repo folder), not both"),
+            (None, Some(_), None) => ChangelogSource::Branch,
+            (None, None, Some(_)) => ChangelogSource::Folder,
+            (None, None, None) => ChangelogSource::Branch,
+        };
+        match source {
+            ChangelogSource::Folder if self.branch.is_some() => {
+                bail!("--branch is for --source branch; a folder takes --path")
+            }
+            ChangelogSource::Branch if self.path.is_some() => bail!("--path is for --source folder; a branch takes --branch"),
+            ChangelogSource::State if self.branch.is_some() || self.path.is_some() => {
+                bail!("--source state takes neither --branch nor --path")
+            }
+            _ => {}
+        }
+        let kept = current.filter(|c| c.source == source);
+        let config = ChangelogConfig {
+            source,
+            branch: match source {
+                ChangelogSource::Branch => Some(
+                    self.branch
+                        .clone()
+                        .map(|b| b.trim().to_string())
+                        .unwrap_or_else(|| kept.map_or(DEFAULT_CHANGELOG_BRANCH, |c| c.branch_name()).to_string()),
+                ),
+                _ => None,
+            },
+            path: match source {
+                ChangelogSource::Folder => Some(
+                    self.path
+                        .clone()
+                        .map(|p| p.trim().trim_matches('/').to_string())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| kept.map_or(DEFAULT_CHANGELOG_PATH, |c| c.folder_path()).to_string()),
+                ),
+                _ => None,
+            },
+        };
+        config.validate().map_err(|e| anyhow!(e))?;
+        Ok(config)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -217,7 +350,60 @@ pub fn run(project_opt: Option<String>, cmd: ChangelogCmd) -> Result<()> {
     let repo = changelog::project_github_repo(&project);
     let repo = repo.as_deref();
     match cmd {
+        ChangelogCmd::Init { place } => {
+            let status = hub_status(&project)?;
+            let config = place.config(status.config.as_ref())?;
+            if let Some(now) = &status.config {
+                if now.same_place(&config) {
+                    // Set up (again): the hub checks the place out if it must.
+                    let s = configure(&project, config, false)?;
+                    println!("The changelog was already set up on {}.", now.describe());
+                    print!("{}", render_storage(&s));
+                    return Ok(());
+                }
+                bail!(
+                    "the changelog is already set up on {}; `shelbi changelog storage` changes where it is (with \
+                     --move to take its {} along)",
+                    now.describe(),
+                    entries_word(status.entries)
+                );
+            }
+            let s = configure(&project, config.clone(), false)?;
+            println!("The changelog is set up on {}.", config.describe());
+            print!("{}", render_storage(&s));
+        }
+        ChangelogCmd::Storage { place, move_entries } => {
+            let status = hub_status(&project)?;
+            if place.is_empty() {
+                if move_entries {
+                    bail!("--move needs somewhere to move to: give --source, --branch or --path");
+                }
+                print!("{}", render_storage(&status));
+                return Ok(());
+            }
+            let config = place.config(status.config.as_ref())?;
+            let left = match &status.config {
+                Some(now) if !now.same_place(&config) && !move_entries && status.entries > 0 => {
+                    Some(format!(
+                        "{} stay on {}; run again with --move to move them.\n",
+                        entries_word(status.entries),
+                        now.describe()
+                    ))
+                }
+                _ => None,
+            };
+            let s = configure(&project, config.clone(), move_entries)?;
+            match s.moved {
+                Some(n) => println!("✓ moved {} to {}", entries_word(n), config.describe()),
+                None => println!("✓ the changelog is stored on {}", config.describe()),
+            }
+            if let Some(left) = left {
+                print!("{left}");
+            }
+            print!("{}", render_storage(&s));
+        }
         ChangelogCmd::Add(args) => {
+            ensure_writable(&project)?;
             let format = args.format;
             // Every file is checked before the entry is written, so a bad one
             // fails the command without leaving an entry behind.
@@ -225,6 +411,7 @@ pub fn run(project_opt: Option<String>, cmd: ChangelogCmd) -> Result<()> {
                 .map_err(|e| anyhow!(e))?;
             let new = new_entry(args, read_stdin_description)?;
             let entry = changelog::add_entry(&project, new).map_err(|e| anyhow!(e))?;
+            poke_sync(&project);
             let (entry, stored) = if files.is_empty() {
                 (entry, Vec::new())
             } else {
@@ -255,10 +442,12 @@ pub fn run(project_opt: Option<String>, cmd: ChangelogCmd) -> Result<()> {
             if files.is_empty() {
                 bail!("nothing to attach: give --image <file> or --attach <file>");
             }
+            ensure_writable(&project)?;
             let prepared =
                 changelog::prepare_attachments(&files.new_attachments()?).map_err(|e| anyhow!(e))?;
             let (entry, stored) = changelog::attach_to_entry(&project, &entry_id, &prepared)
                 .map_err(|e| anyhow!(e))?;
+            poke_sync(&project);
             let out = match format {
                 Format::Text => {
                     let n = stored.len();
@@ -329,6 +518,75 @@ pub fn run(project_opt: Option<String>, cmd: ChangelogCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse a write to a changelog that isn't set up. A git-mode one whose
+/// branch isn't checked out on this machine yet is set up by the hub first.
+fn ensure_writable(project: &str) -> Result<()> {
+    let storage = changelog::storage(project).map_err(|e| anyhow!(e))?;
+    if storage.needs_checkout() {
+        if let StorageReply::Failed(e) = storage_req::ask_local(project, StorageRequest::Sync) {
+            bail!("couldn't set up the changelog's branch: {e}");
+        }
+    }
+    changelog::writable_storage(project).map(|_| ()).map_err(|e| anyhow!(e))
+}
+
+/// Tell a running hub a git-mode changelog changed, so its sync is running
+/// (it commits and pushes on its own). Starts nothing; a hub that isn't
+/// running commits the entry when it next starts.
+fn poke_sync(project: &str) {
+    if matches!(changelog::storage(project), Ok(changelog::Storage::Git { .. })) {
+        let _ = storage_req::ask_running(project, StorageRequest::Sync);
+    }
+}
+
+/// Where the changelog stands, from the hub.
+fn hub_status(project: &str) -> Result<StorageStatus> {
+    match storage_req::ask_local(project, StorageRequest::Status) {
+        StorageReply::Status(s) => Ok(s),
+        StorageReply::Failed(e) => bail!("{e}"),
+    }
+}
+
+/// Have the hub store the changelog as `config` says.
+fn configure(project: &str, config: ChangelogConfig, move_entries: bool) -> Result<StorageStatus> {
+    match storage_req::ask_local(project, StorageRequest::Configure { config, move_entries }) {
+        StorageReply::Status(s) => Ok(s),
+        StorageReply::Failed(e) => bail!("{e}"),
+    }
+}
+
+fn entries_word(n: usize) -> String {
+    if n == 1 {
+        "1 entry".to_string()
+    } else {
+        format!("{n} entries")
+    }
+}
+
+/// `storage`'s report.
+fn render_storage(s: &StorageStatus) -> String {
+    let Some(config) = &s.config else {
+        return format!("No changelog yet. {}\n", "`shelbi changelog init` sets one up.");
+    };
+    let mut out = format!("  source   {}\n", config.source);
+    match config.source {
+        ChangelogSource::Branch => out.push_str(&format!("  branch   {}\n", config.branch_name())),
+        ChangelogSource::Folder => out.push_str(&format!("  folder   {}/\n", config.folder_path())),
+        ChangelogSource::State => {}
+    }
+    if s.block.is_none() {
+        out.push_str("           (no `changelog:` block: the state folder already had entries)\n");
+    }
+    out.push_str(&format!("  entries  {}\n", s.entries));
+    if let Some(root) = &s.root {
+        out.push_str(&format!("  at       {root}\n"));
+    }
+    if let Some(sync) = &s.sync {
+        out.push_str(&format!("  sync     {sync}\n"));
+    }
+    out
 }
 
 /// The project's entries, newest first, warning on stderr about any file that
@@ -897,5 +1155,63 @@ mod tests {
             "  file  /h/projects/p/changelog/assets/2026-10-28-213005-changelog/bench.csv  \
              (assets/2026-10-28-213005-changelog/bench.csv)\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    fn place(source: Option<SourceArg>, branch: Option<&str>, path: Option<&str>) -> PlaceArgs {
+        PlaceArgs {
+            source,
+            branch: branch.map(Into::into),
+            path: path.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn no_flags_is_the_docs_changelog_branch() {
+        let cfg = place(None, None, None).config(None).unwrap();
+        assert_eq!(cfg.source, ChangelogSource::Branch);
+        assert_eq!(cfg.branch.as_deref(), Some("docs/changelog"));
+        assert_eq!(cfg.path, None);
+    }
+
+    #[test]
+    fn branch_and_path_imply_their_source() {
+        let cfg = place(None, Some("shipped"), None).config(None).unwrap();
+        assert_eq!((cfg.source, cfg.branch_name()), (ChangelogSource::Branch, "shipped"));
+        let cfg = place(None, None, Some("notes/")).config(None).unwrap();
+        assert_eq!((cfg.source, cfg.path.as_deref()), (ChangelogSource::Folder, Some("notes")));
+        let cfg = place(Some(SourceArg::Folder), None, None).config(None).unwrap();
+        assert_eq!(cfg.path.as_deref(), Some("changelog"));
+        let cfg = place(Some(SourceArg::State), None, None).config(None).unwrap();
+        assert_eq!(cfg, ChangelogConfig::state());
+    }
+
+    #[test]
+    fn flags_that_disagree_or_values_git_refuses_fail() {
+        for (p, says) in [
+            (place(None, Some("a"), Some("b")), "not both"),
+            (place(Some(SourceArg::Folder), Some("a"), None), "--branch is for"),
+            (place(Some(SourceArg::Branch), None, Some("x")), "--path is for"),
+            (place(Some(SourceArg::State), Some("a"), None), "neither"),
+            (place(None, Some("a..b"), None), "changelog.branch"),
+            (place(None, None, Some("../x")), "changelog.path"),
+        ] {
+            let err = p.config(None).unwrap_err().to_string();
+            assert!(err.contains(says), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_source_left_the_same_keeps_its_branch() {
+        let now = ChangelogConfig {
+            branch: Some("shipped".into()),
+            ..ChangelogConfig::default()
+        };
+        let cfg = place(Some(SourceArg::Branch), None, None).config(Some(&now)).unwrap();
+        assert_eq!(cfg.branch_name(), "shipped");
     }
 }

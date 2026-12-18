@@ -9393,6 +9393,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 

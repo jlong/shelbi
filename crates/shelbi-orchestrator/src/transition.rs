@@ -674,6 +674,7 @@ mod tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
             git: shelbi_core::GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         }
