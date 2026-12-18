@@ -261,6 +261,21 @@ Checked against: `FIXED_SHORTCUTS` and `RESERVED` (`menus/tree.rs:201-289`), `NA
   - The defaults ship in the binary, not in a copied project file, so no config-upgrade sniffer is needed. A user's `keys.yml` that already binds one of these chords is reported by the loader's existing collision check.
 - **Desktop**: app chords in a `PANE_CHORDS` table in `keys.rs`, next to `NAV_VIEW_CHORDS`, with mac and Linux columns. They are added to `takes_from_terminal`, and shown on menu items (section 3.3).
   - Making the desktop's pane chords rebindable through `keys.yaml` is a follow-up, the same as the nav chords today (open question 9).
+**Ctrl+H, J, K and L also move between panes** (`ctrl-hjkl-panes`, asked for by John on 2026-12-16), in both apps, with the sidebar as the leftmost place. They sit beside the pane chords above, which keep working.
+
+| Key | Action (`keys.yaml`, global) | Moves to |
+|---|---|---|
+| Ctrl+H | `focus_sidebar` | The pane on the left. With none, the sidebar (or a review's or workspace's panel). |
+| Ctrl+L | `focus_main` | The pane on the right. With none, focus stays. From the sidebar, the pane that last had focus. The TUI still redraws. |
+| Ctrl+J | `focus_below` (new) | The pane below. |
+| Ctrl+K | `focus_above` (new) | The pane above. |
+
+- **Ctrl+J and Ctrl+K are taken only while the focused pane has a pane above or below it**, and then even at the end of the stack (an extra Ctrl+J in the bottom pane never runs a shell's half-typed command). Otherwise they reach the program: Ctrl+J is a new line in Claude Code and Enter in a shell, Ctrl+K kills to the end of the line. From the sidebar they do what they did before. A desktop text field keeps them.
+- **Review and workspace**: Ctrl+H walks the split panes, then the main pane's content, then the panel. Ctrl+L walks back.
+- The decision is shared: `shelbi_app::panes::focus_keys::step`, over `Layout::neighbour` (the same neighbor as Focus Pane Left/Down/Up/Right, the most recently focused when several touch; a zoomed pane moves as the Alt and arrow chords do).
+- **Existing `keys.yaml` files**: the two new defaults yield. A `ctrl-j` or `ctrl-k` the file binds to another action, in any mode, keeps its meaning, with no new collision or shadow warning.
+- **Linux desktop**: a terminal keeps every plain Ctrl key, these four included. Ctrl+Shift+H, the stand-in for Ctrl+H, now steps left through the panes first.
+- A raw-mode terminal sends Ctrl+J as LF, which crossterm reads as Ctrl+J (Enter is CR), so Ctrl+J works without the kitty protocol. Backspace, a legacy terminal's Ctrl+H, never moves focus.
 
 ### 3.3 Menus (desktop)
 
