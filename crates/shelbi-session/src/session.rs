@@ -224,6 +224,8 @@ pub struct Shared {
     job: Option<platform::ProcessJob>,
     /// Connected clients the reader broadcasts output to.
     pub clients: ClientRegistry,
+    /// The opt-in PTY capture (see [`crate::capture`]).
+    pub capture: crate::capture::Capture,
 }
 
 impl Shared {
@@ -231,6 +233,9 @@ impl Shared {
     /// Each call is whole and ordered relative to others (input arbitration).
     pub fn write_to_child(&self, bytes: &[u8]) {
         let mut w = self.writer.lock().unwrap();
+        // Under the writer lock, so the capture has inputs in the order the
+        // child got them.
+        self.capture.record(crate::capture::kind::INPUT, bytes);
         let _ = w.write_all(bytes);
         let _ = w.flush();
     }
@@ -300,6 +305,7 @@ impl Shared {
         if ch.wants_resync() {
             let seq = gate.next_seq;
             let replay = self.emu.lock().unwrap().replay();
+            self.capture.record(crate::capture::kind::ATTACH, &replay);
             if let Ok(bytes) = ExtFrame::Resync(shelbi_proto::Resync { seq, replay }).encode() {
                 ch.enqueue_priority(&bytes);
             }
@@ -366,6 +372,10 @@ impl Shared {
         {
             let mut gate = self.output.lock().unwrap();
             self.emu.lock().unwrap().resize(cols, rows);
+            self.capture.record(
+                crate::capture::kind::RESIZE,
+                format!("{cols} {rows}").as_bytes(),
+            );
             let seq = gate.next_seq;
             gate.next_seq += 1;
             if self.clients.has_attached() {
@@ -400,6 +410,15 @@ impl Shared {
         gate.next_seq += 1;
         let result = {
             let mut emu = self.emu.lock().unwrap();
+            // Record before feeding: a capture switched on just now first
+            // records the state this chunk applies to.
+            if self.capture.is_on() {
+                if self.capture.needs_state() {
+                    let (cols, rows) = emu.size();
+                    self.capture.state(cols, rows, &emu.replay());
+                }
+                self.capture.output(data);
+            }
             emu.feed(data);
             (emu.cursor_1based(), emu.drain_events())
         };
@@ -426,6 +445,7 @@ impl Shared {
         let gate = self.output.lock().unwrap();
         let seq = gate.next_seq;
         let replay = self.emu.lock().unwrap().replay();
+        self.capture.record(crate::capture::kind::ATTACH, &replay);
         drop(gate);
         (seq, replay)
     }
@@ -616,6 +636,28 @@ pub fn run(args: RunArgs) -> Result<()> {
         .take_writer()
         .map_err(|e| anyhow::anyhow!("taking PTY writer failed: {e}"))?;
 
+    // Which ConPTY the session loaded (Windows), for the capture header.
+    #[cfg(windows)]
+    let conpty = crate::conhost::conpty_in_use();
+    #[cfg(not(windows))]
+    let conpty = String::from("none");
+    let capture = crate::capture::Capture::for_session(
+        &paths.dir,
+        &args.id,
+        serde_json::json!({
+            "session": args.name,
+            "id": args.id,
+            "pid": std::process::id(),
+            "child_pid": child_pid,
+            "argv": args.child_argv,
+            "cols": args.cols,
+            "rows": args.rows,
+            "conpty": conpty,
+            "os": std::env::consts::OS,
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+    );
+
     let shared = Arc::new(Shared {
         emu: Mutex::new(Emulator::new(args.cols, args.rows)),
         colors: ColorState::default(),
@@ -638,6 +680,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         #[cfg(windows)]
         job,
         clients: ClientRegistry::default(),
+        capture,
     });
 
     // Optional raw output log (owned by the reader thread).
@@ -651,6 +694,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     let reader_thread = spawn_reader_thread(shared.clone(), reader, raw_log);
     spawn_resize_debouncer(shared.clone());
     spawn_keepalive_thread(shared.clone());
+    spawn_capture_thread(shared.clone(), child_pid);
 
     // --- socket server ---------------------------------------------------
     let sock_path = paths.sock();
@@ -971,6 +1015,153 @@ fn spawn_keepalive_thread(shared: Arc<Shared>) {
         }
         shared.clients.send_keepalives();
     });
+}
+
+/// How often the capture thread looks at the capture (its switches are re-read
+/// at most once a second regardless) and, on Windows, may check conhost.
+const CAPTURE_TICK: Duration = Duration::from_millis(100);
+
+/// Keep the [`capture`](crate::capture) in step with its on/off switches, so it
+/// starts and stops even while the session is silent, and on Windows compare
+/// conhost's screen with the emulator's while it records.
+fn spawn_capture_thread(shared: Arc<Shared>, child_pid: i32) {
+    thread::spawn(move || {
+        #[cfg(windows)]
+        let mut check = ConhostCheck::new(child_pid);
+        #[cfg(not(windows))]
+        let _ = child_pid;
+        loop {
+            thread::sleep(CAPTURE_TICK);
+            if shared.sizing.lock().unwrap().closed {
+                return;
+            }
+            if !shared.capture.refresh() {
+                continue;
+            }
+            #[cfg(windows)]
+            check.tick(&shared);
+        }
+    });
+}
+
+/// Output must have stopped this long before conhost's screen is read: conhost
+/// paints what an app wrote within a frame (~16 ms) and the reader sees it at
+/// once, so a quiet spell this long means conhost has sent all it has.
+#[cfg(windows)]
+const CONHOST_QUIET: Duration = Duration::from_millis(60);
+
+/// After reading conhost's screen, wait this long for output again: anything
+/// the app wrote while the helper ran gets painted (so output moves on) within
+/// it, and the reading is then thrown away rather than compared.
+#[cfg(windows)]
+const CONHOST_SETTLE: Duration = Duration::from_millis(50);
+
+/// The capture's conhost check (Windows): when the screen has settled, read
+/// conhost's own screen buffer and compare it with the emulator's. A
+/// difference is the glitch the capture is for (Shelbi's screen no longer
+/// matches what ConPTY means it to be), recorded as a `d` record with both
+/// screens, once per distinct difference.
+#[cfg(windows)]
+struct ConhostCheck {
+    pid: u32,
+    exe: Option<PathBuf>,
+    enabled: bool,
+    /// The output count at the last comparison: nothing to check until it
+    /// moves.
+    compared_at: u64,
+    failures: u32,
+    reported: Option<u64>,
+    /// Whether a comparison has been made yet (the first is noted in the
+    /// capture, so a capture without divergences shows the check ran).
+    compared: bool,
+}
+
+#[cfg(windows)]
+impl ConhostCheck {
+    fn new(child_pid: i32) -> Self {
+        let off = std::env::var(crate::capture::CHECK_ENV).is_ok_and(|v| v == "0");
+        Self {
+            pid: child_pid.max(0) as u32,
+            exe: std::env::current_exe().ok(),
+            enabled: !off && child_pid > 0,
+            compared_at: 0,
+            failures: 0,
+            reported: None,
+            compared: false,
+        }
+    }
+
+    fn tick(&mut self, shared: &Shared) {
+        use std::hash::{Hash, Hasher};
+        let Some(exe) = self.exe.as_deref().filter(|_| self.enabled) else {
+            return;
+        };
+        let (count, since) = shared.capture.output_activity();
+        if count == self.compared_at || since.is_none_or(|d| d < CONHOST_QUIET) {
+            return;
+        }
+        let conhost = match crate::conhost::probe(exe, self.pid) {
+            Ok(screen) => screen,
+            Err(e) => {
+                self.failures += 1;
+                if self.failures >= 3 {
+                    self.enabled = false;
+                    let note = format!("conhost check off: {e:#}");
+                    shared
+                        .capture
+                        .record(crate::capture::kind::NOTE, note.as_bytes());
+                }
+                return;
+            }
+        };
+        self.failures = 0;
+        thread::sleep(CONHOST_SETTLE);
+        let (emulator, wrap_pending) = {
+            let emu = shared.emu.lock().unwrap();
+            (emu.screen_grid(), emu.wrap_pending())
+        };
+        if shared.capture.output_activity().0 != count {
+            return; // the screen moved on under the reading: try again later
+        }
+        self.compared_at = count;
+        if !self.compared {
+            self.compared = true;
+            let note = format!(
+                "conhost check running (helper {}, child pid {})",
+                exe.display(),
+                self.pid
+            );
+            shared
+                .capture
+                .record(crate::capture::kind::NOTE, note.as_bytes());
+        }
+        if conhost.rows.len() != emulator.rows.len() || conhost.agrees_with(&emulator) {
+            self.reported = None;
+            return;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            &conhost.rows,
+            conhost.cursor,
+            &emulator.rows,
+            emulator.cursor,
+        )
+            .hash(&mut h);
+        let key = h.finish();
+        if self.reported == Some(key) {
+            return;
+        }
+        self.reported = Some(key);
+        let record = serde_json::json!({
+            "conhost": conhost,
+            "emulator": emulator,
+            "emulator_wrap_pending": wrap_pending,
+        });
+        shared.capture.record(
+            crate::capture::kind::DIVERGENCE,
+            record.to_string().as_bytes(),
+        );
+    }
 }
 
 /// Backoff after an `accept()` that failed on resource exhaustion

@@ -27,6 +27,10 @@
 //! - [`emulator`] — the headless `alacritty_terminal` emulator, kitty keyboard
 //!   protocol enabled, 10,000 lines of scrollback.
 //! - [`history`] — the bounded recent-bytes ring and the optional raw output log.
+//! - [`capture`] — the opt-in, timestamped PTY capture (output, input,
+//!   resizes, attaches) for finding a rendering glitch after the fact; on
+//!   Windows it also checks the emulator against conhost's own screen
+//!   (`conhost`).
 //! - [`transport`] — the Unix-socket frame server: the full session protocol
 //!   (frozen core plus every additive capability — `info`, `paste`, `set-meta`,
 //!   `detach`, `cwd`, the pushed title/bell/resized events, in-band sequenced
@@ -47,6 +51,10 @@
 //!   daemon while this session's project is open (the service units are retired,
 //!   so sessions are the watchers).
 
+pub mod capture;
+pub mod capture_show;
+#[cfg(windows)]
+pub mod conhost;
 pub mod cwd;
 pub mod daemon_watchdog;
 pub mod emulator;
