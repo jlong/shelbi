@@ -607,10 +607,11 @@ session in the focused pane's directory.
   closes a shell at its prompt at once. A shell running a plain foreground
   job (a build) closes without asking. A session capability for the
   foreground process group would close that gap.
-- **Ctrl+H from a session pane focuses the sidebar and keeps the pane's
-  focus in the layout**, so Ctrl+L returns to the same pane. From a pane
-  while a review or workspace is open, Ctrl+H first moves the layout focus
-  to the main pane, whose panel is the left column.
+- **Ctrl+H from a session pane focuses the pane on its left, and only
+  from the leftmost pane the sidebar**, keeping the pane's focus in the
+  layout so Ctrl+L returns to the same pane (`ctrl-hjkl-panes`, below). From
+  a pane while a review or workspace is open, Ctrl+H reaches the main pane
+  (its content) before the panel in the left column.
 - **A focusing click in the main pane reaches the main view, except over a
   session terminal**, where (as in a session pane) it only focuses.
 - **The main pane's split directory** is the open workspace's or review's
@@ -1372,3 +1373,32 @@ on two test call sites that wrote `.join("projects")` by hand.
 - `store::path_for` resolves `SHELBI_HOME` at call time. The rig sets it to
   its own throwaway home and holds the env lock for its whole life, so the
   path is the rig's home, as before.
+
+## ctrl-hjkl-panes
+
+Ctrl+H, J, K and L move focus between panes in both apps, the sidebar the
+leftmost place. The decision is shared, `shelbi_app::panes::focus_keys::step`:
+
+- **Ctrl+H**: the pane on the left (`Layout::neighbour`, the most recently
+  focused when several touch), else the sidebar's column. **Ctrl+L**: the
+  pane on the right, else focus stays; from the column, the pane that last
+  had focus. The TUI's redraw on Ctrl+L is unchanged.
+- **Ctrl+J / Ctrl+K** (new global actions `focus_below` / `focus_above`) are
+  taken only while the focused pane has a pane above or below it, then even
+  at the end of the stack. Otherwise, and from the sidebar, they go on to
+  what has focus. On the desktop a text field (the `Input`, `DocEditor`,
+  `DocFind` and `DocLinkPrompt` key contexts) keeps them.
+- **Review and workspace**: moving into the main pane gives its content the
+  keys; when nothing there is live, Ctrl+L carries on to the pane beside it.
+  The desktop review and workspace views gained `focus_content` (Tab from
+  the panel uses it too), so desktop Ctrl+L now leaves the panel for the
+  content as the TUI's did.
+- **keys.yaml**: the two new defaults *yield*. A chord `keys.yaml` binds to
+  another action, in any mode, is dropped from them unless `keys.yaml` names
+  them too, so an existing file loads with no new collision or shadow.
+- **Linux desktop**: a terminal keeps every plain Ctrl key, so over a
+  terminal these four are the program's there; Ctrl+Shift+H stands in for
+  Ctrl+H and now steps left through the panes first.
+- **Raw-mode terminals send Ctrl+J as LF** (crossterm reads it as Ctrl+J,
+  Enter is CR), so the Keybindings page no longer says Ctrl+J arrives as
+  Enter. Backspace (and a legacy terminal's Ctrl+H) never moves focus.

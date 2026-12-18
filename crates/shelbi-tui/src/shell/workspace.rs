@@ -430,7 +430,6 @@ impl WorkspaceInterface {
         moved
     }
 
-    #[cfg(test)]
     pub fn content_focused(&self) -> bool {
         matches!(self.focus, WsFocus::Content)
     }

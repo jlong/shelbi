@@ -2025,3 +2025,65 @@ fn a_task_panel_is_dark_while_it_has_the_keys(cx: &mut TestAppContext) {
     });
     assert_eq!(c.nav_dark(), review_has, "with the panel, whoever has the keys");
 }
+
+
+/// While a review or workspace is open its panel holds the sidebar's column
+/// (`ctrl-hjkl-panes`): Ctrl+L goes from the panel to the content, then on to
+/// a split pane beside it; Ctrl+H walks back the same way, the main pane's
+/// content before the panel. macOS's: on Linux a terminal keeps plain Ctrl
+/// keys.
+#[gpui::test]
+fn ctrl_h_and_l_step_through_the_panel_and_the_panes_in_order(cx: &mut TestAppContext) {
+    use super::pane_tests::{FakePanes, State};
+    use crate::views::overlay::OverlayEvent;
+    use shelbi_app::panes::{LaunchKind, PaneCommand};
+    if !crate::keys::MAC {
+        return;
+    }
+    for review in [true, false] {
+        let mut c = Column::open(cx);
+        c.live();
+        let state = Arc::new(State::default());
+        c.h.cx.update(|_, cx| cx.set_global(crate::panes::TestPanes(Arc::new(FakePanes(state)))));
+        if review {
+            c.open_review();
+        } else {
+            c.open_workspace();
+        }
+        c.settle();
+        let panel = |c: &mut Column| if review { c.review_panel_focused() } else { c.workspace_panel_focused() };
+        let content = |c: &mut Column| if review { c.review_content_has_keys() } else { c.workspace_content_has_keys() };
+        assert!(panel(&mut c), "review={review}");
+        // Ctrl+L: the panel to the content.
+        c.h.cx.simulate_keystrokes("ctrl-l");
+        c.settle();
+        assert!(content(&mut c), "review={review}: the content has the keys");
+        // A shell beside the main pane.
+        c.update(|w, window, cx| w.run_pane_command(PaneCommand::SplitRight, window, cx));
+        c.h.draw();
+        c.h.draw();
+        c.update(|w, window, cx| w.apply_overlay_event(OverlayEvent::LoadPane(LaunchKind::Shell), window, cx));
+        c.h.draw();
+        let focused = |c: &Column| c.read(|w, _| w.shown_panes().map(|s| s.layout.focused().clone()));
+        let main = |c: &Column| c.read(|w, _| w.shown_panes().and_then(|s| s.layout.main_pane().cloned()));
+        let shell = focused(&c).expect("a split");
+        assert_ne!(Some(shell.clone()), main(&c), "review={review}");
+        // Ctrl+H: the content first, then the panel.
+        c.h.cx.simulate_keystrokes("ctrl-h");
+        c.settle();
+        assert_eq!(focused(&c), main(&c), "review={review}");
+        assert!(content(&mut c), "review={review}: the main pane's content, not the panel");
+        c.h.cx.simulate_keystrokes("ctrl-h");
+        c.settle();
+        assert!(panel(&mut c), "review={review}");
+        assert_eq!(c.read(|w, _| w.client.focus()), Focus::Main, "never out to the nav sidebar");
+        // Ctrl+L: back to the content, then the shell.
+        c.h.cx.simulate_keystrokes("ctrl-l");
+        c.settle();
+        assert!(content(&mut c), "review={review}");
+        c.h.cx.simulate_keystrokes("ctrl-l");
+        c.settle();
+        assert_eq!(focused(&c), Some(shell), "review={review}");
+        assert!(!content(&mut c) && !panel(&mut c));
+    }
+}

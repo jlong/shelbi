@@ -3484,19 +3484,23 @@ impl ShellState {
             self.dirty = true;
             return;
         }
-        // Vim-style focus moves (`Ctrl+H` / `Ctrl+L` by default) are global:
-        // they fire from a focused terminal session the same as from the
-        // sidebar, so they're intercepted here before focus routing and the
-        // key is never forwarded to the session. Routing them through the
-        // keymap means they only match the unambiguous `Char('h')`/`Char('l')`
-        // + CONTROL form — on a terminal without keyboard-enhancement, Ctrl+H
-        // arrives as `Backspace` and so can't be confused for this action
+        // Vim-style focus moves (`Ctrl+H` / `J` / `K` / `L` by default) are
+        // global: they fire from a focused terminal session the same as from
+        // the sidebar, so they're intercepted here before focus routing and
+        // the key is never forwarded to the session. Routing them through the
+        // keymap means they only match the unambiguous `Char('h')` + CONTROL
+        // form: on a terminal without keyboard-enhancement, Ctrl+H arrives as
+        // `Backspace` and so can't be confused for this action
         // (`chord_from_event` maps it to `Key::Backspace`, which `ctrl-h`
-        // never matches), leaving plain Backspace to reach the session.
-        if let Some(action) = self.focus_move_action(&k) {
-            self.move_focus(action);
-            self.dirty = true;
-            return;
+        // never matches), leaving plain Backspace to reach the session. Enter
+        // arrives as `Enter` (CR), never as Ctrl+J (LF), with or without it.
+        // Ctrl+J and Ctrl+K are taken only between stacked panes; otherwise
+        // they go on to the program (`focus_keys::step`'s `Pass`).
+        if let Some(dir) = self.focus_move_action(&k) {
+            if self.move_focus(dir) {
+                self.dirty = true;
+                return;
+            }
         }
         // The shown session's provider chip, from the keyboard: global like
         // the focus moves, so it fires from a focused session too. Where no
@@ -3681,15 +3685,13 @@ impl ShellState {
         diff_view::DiffSetup { keymaps: self.keymaps.clone(), style: self.display_style }
     }
 
-    /// Resolve `k` to a focus-move action (`FocusSidebar` / `FocusMain`) via
-    /// the global keymap, or `None` for any other key. The keymap lookup is
-    /// what keeps Ctrl+H distinct from Backspace (see [`ShellState::handle_key`]).
-    fn focus_move_action(&self, k: &KeyEvent) -> Option<GlobalAction> {
+    /// Resolve `k` to a focus move (`FocusSidebar`, `FocusMain`,
+    /// `FocusBelow` or `FocusAbove`'s direction) via the global keymap, or
+    /// `None` for any other key. The keymap lookup is what keeps Ctrl+H
+    /// distinct from Backspace (see [`ShellState::handle_key`]).
+    fn focus_move_action(&self, k: &KeyEvent) -> Option<shelbi_app::panes::Direction> {
         let chord = crate::keymap::chord_from_event(*k)?;
-        match self.keymaps.global.dispatch(chord) {
-            Some(a @ (GlobalAction::FocusSidebar | GlobalAction::FocusMain)) => Some(a),
-            _ => None,
-        }
+        self.keymaps.global.dispatch(chord).and_then(shelbi_app::panes::focus_keys::direction)
     }
 
     /// Whether `k` is the global `switch_provider` chord.
@@ -3698,61 +3700,108 @@ impl ShellState {
             .is_some_and(|chord| self.keymaps.global.dispatch(chord) == Some(GlobalAction::SwitchProvider))
     }
 
-    /// Carry out a focus-move action. With a review open the review interface
-    /// owns the main area, so the moves step between its panel (left) and its
-    /// content view (right); otherwise they step between the nav sidebar
-    /// (left) and the main pane (right). Moving to the pane that already has
-    /// focus is a harmless no-op.
-    fn move_focus(&mut self, action: GlobalAction) {
+    /// Carry out a focus key (`focus_keys::step`): Ctrl+H to the pane on the
+    /// left, else the left column (the nav sidebar, or the review's or
+    /// workspace's panel standing in it); Ctrl+L to the pane on the right, or
+    /// from the left column the pane that last had focus; Ctrl+J and Ctrl+K
+    /// between stacked panes. Moving into the main pane while a review or
+    /// workspace is open lands on its content view. False when the key isn't
+    /// Shelbi's here, so it goes on to what has focus.
+    fn move_focus(&mut self, dir: shelbi_app::panes::Direction) -> bool {
+        use shelbi_app::panes::focus_keys::{self, FocusStep};
+        use shelbi_app::panes::Direction;
         // Over Settings the moves step between its sidebar and its page.
         if self.settings_open() {
-            match action {
-                GlobalAction::FocusSidebar => self.settings.set_region(settings::Region::Sidebar),
-                GlobalAction::FocusMain => self.settings.set_region(settings::Region::Page),
-                _ => {}
+            match dir {
+                Direction::Left => self.settings.set_region(settings::Region::Sidebar),
+                Direction::Right => self.settings.set_region(settings::Region::Page),
+                Direction::Up | Direction::Down => return false,
             }
-            return;
+            return true;
         }
-        // While a review or workspace interface is open its panel is the left
-        // column: moving left from a split pane goes to the panel, through
-        // the main pane that holds its interface.
-        if matches!(self.main_view, MainView::Review(_) | MainView::Workspace(_))
-            && action == GlobalAction::FocusSidebar
-        {
+        match focus_keys::step(self.panes.layout(), self.focus_in_column(), dir) {
+            FocusStep::Pass => return false,
+            FocusStep::Stay => {}
+            FocusStep::Column => self.focus_column(),
+            FocusStep::Pane(id) => self.focus_pane_by_key(&id, dir),
+        }
+        true
+    }
+
+    /// Whether the keyboard is in the left column: the nav sidebar, or while
+    /// a review or workspace is open its panel (with the main pane focused in
+    /// the layout, since a split pane's keys go to that pane).
+    fn focus_in_column(&self) -> bool {
+        if !self.focus_is_main() {
+            return true;
+        }
+        let main = self.panes.main_focused();
+        match self.main_view {
+            MainView::Review(_) => main && self.review.as_ref().is_some_and(|r| !r.content_focused()),
+            MainView::Workspace(_) => main && self.workspace.as_ref().is_some_and(|w| !w.content_focused()),
+            _ => false,
+        }
+    }
+
+    /// Ctrl+H with no pane to the left: the left column. A review's or
+    /// workspace's panel is part of the main pane's interface, so the layout's
+    /// focus moves to the main pane first. The nav sidebar leaves the
+    /// layout's focus alone, so Ctrl+L comes back to the same pane.
+    fn focus_column(&mut self) {
+        if matches!(self.main_view, MainView::Review(_) | MainView::Workspace(_)) {
             if let Some((from, to)) = self.panes.focus_main() {
                 self.pane_focus_moved(&from, &to);
             }
-        }
-        if matches!(self.main_view, MainView::Review(_)) {
-            // The review always owns the main area while open (opening it
-            // focuses main); keep that invariant, then move within it.
+            // The interface owns the main area while open: keep that
+            // invariant, then move within it.
             self.client.focus_main();
-            if let Some(r) = self.review.as_mut() {
-                match action {
-                    GlobalAction::FocusSidebar => r.focus_panel(),
-                    GlobalAction::FocusMain => r.focus_content(),
-                    _ => {}
+            match self.main_view {
+                MainView::Review(_) => {
+                    if let Some(r) = self.review.as_mut() {
+                        r.focus_panel();
+                    }
+                }
+                _ => {
+                    if let Some(w) = self.workspace.as_mut() {
+                        w.focus_panel();
+                    }
                 }
             }
             return;
         }
-        if matches!(self.main_view, MainView::Workspace(_)) {
-            // Same invariant as review: the workspace interface owns the main
-            // area, so the focus moves step between its panel and content view.
-            self.client.focus_main();
-            if let Some(w) = self.workspace.as_mut() {
-                match action {
-                    GlobalAction::FocusSidebar => w.focus_panel(),
-                    GlobalAction::FocusMain => w.focus_content(),
-                    _ => {}
-                }
-            }
+        self.client.focus_sidebar();
+    }
+
+    /// A focus key's move to pane `id` (a neighbor, or from the left column
+    /// the pane last focused). The main pane of an open review or workspace
+    /// hands the keys to its content view; when that can't take them yet (no
+    /// live content), a move right carries on to the pane beside it, so
+    /// Ctrl+L from the panel never sticks short of the split panes.
+    fn focus_pane_by_key(&mut self, id: &shelbi_app::panes::PaneId, dir: shelbi_app::panes::Direction) {
+        if let Some((from, to)) = self.panes.focus_pane(id) {
+            self.pane_focus_moved(&from, &to);
+        }
+        self.client.focus_main();
+        if *id != self.panes.main_id() {
             return;
         }
-        match action {
-            GlobalAction::FocusSidebar => self.client.focus_sidebar(),
-            GlobalAction::FocusMain => self.client.focus_main(),
-            _ => {}
+        let content = match self.main_view {
+            MainView::Review(_) => self.review.as_mut().map(|r| {
+                r.focus_content();
+                r.content_focused()
+            }),
+            MainView::Workspace(_) => self.workspace.as_mut().map(|w| {
+                w.focus_content();
+                w.content_focused()
+            }),
+            _ => None,
+        };
+        if content == Some(false) && dir == shelbi_app::panes::Direction::Right {
+            if let Some(next) = self.panes.layout().neighbour(dir) {
+                if let Some((from, to)) = self.panes.focus_pane(&next) {
+                    self.pane_focus_moved(&from, &to);
+                }
+            }
         }
     }
 
@@ -9079,24 +9128,24 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_h_and_ctrl_l_resolve_to_the_focus_actions() {
+    fn ctrl_h_j_k_and_l_resolve_to_the_focus_moves() {
+        use shelbi_app::panes::Direction;
         let st = test_state();
-        assert_eq!(
-            st.focus_move_action(&KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)),
-            Some(GlobalAction::FocusSidebar),
-        );
-        assert_eq!(
-            st.focus_move_action(&KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
-            Some(GlobalAction::FocusMain),
-        );
+        let ctrl = |c| st.focus_move_action(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        assert_eq!(ctrl('h'), Some(Direction::Left));
+        assert_eq!(ctrl('j'), Some(Direction::Down));
+        assert_eq!(ctrl('k'), Some(Direction::Up));
+        assert_eq!(ctrl('l'), Some(Direction::Right));
     }
 
     #[test]
-    fn backspace_is_never_mistaken_for_a_focus_move() {
+    fn backspace_and_enter_are_never_mistaken_for_a_focus_move() {
         // On a terminal without keyboard enhancement Ctrl+H arrives as
         // Backspace; it must not steal focus, and plain Backspace stays a
         // session key. The action only matches the unambiguous Char('h') +
         // CONTROL form, so every Backspace shape resolves to no focus move.
+        // Ctrl+J arrives as Char('j') + CONTROL either way (LF in raw mode);
+        // Enter is CR, its own key, with the kitty protocol or without.
         let st = test_state();
         assert!(
             st.focus_move_action(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
@@ -9108,6 +9157,12 @@ mod tests {
                 .is_none(),
             "Ctrl+Backspace is not Ctrl+H either",
         );
+        for mods in [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
+            assert!(
+                st.focus_move_action(&KeyEvent::new(KeyCode::Enter, mods)).is_none(),
+                "Enter ({mods:?}) is not Ctrl+J",
+            );
+        }
     }
 
     #[test]

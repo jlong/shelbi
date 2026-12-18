@@ -691,7 +691,6 @@ impl ReviewInterface {
 
     /// Whether the content view currently holds focus. For the shell's focus
     /// routing and tests.
-    #[cfg(test)]
     pub fn content_focused(&self) -> bool {
         matches!(self.focus, ReviewFocus::Content)
     }

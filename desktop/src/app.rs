@@ -8982,7 +8982,7 @@ impl ShelbiWindow {
         if self.diff_wants(chord, window, cx) {
             return;
         }
-        if takes_from_terminal(&self.keymaps, chord) {
+        if takes_from_terminal(&self.keymaps, chord) || self.takes_vertical_focus(chord, window, cx) {
             self.on_key_down(event, window, cx);
         }
     }
@@ -8995,6 +8995,145 @@ impl ShelbiWindow {
             .and_then(|r| r.read(cx).diff_with_focus(window, cx))
             .or_else(|| workspace.and_then(|w| w.read(cx).diff_with_focus(window, cx)))
             .is_some_and(|diff| diff.read(cx).wants_key(chord, cx))
+    }
+
+    /// Carry out a focus key, Ctrl+H, J, K or L (`focus_keys::step`): to the
+    /// pane that way, else Ctrl+H to the sidebar's column and Ctrl+L from it
+    /// back to the pane last focused. Moving into the main pane while a
+    /// review or workspace is open lands on its content. False when the key
+    /// isn't Shelbi's here (Ctrl+J or Ctrl+K without stacked panes, from the
+    /// sidebar, or in a text field), so it goes on as any other key.
+    pub(crate) fn focus_key(
+        &mut self,
+        dir: shelbi_app::panes::Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use shelbi_app::panes::focus_keys::{self, FocusStep};
+        use shelbi_app::panes::Direction;
+        let vertical = matches!(dir, Direction::Up | Direction::Down);
+        // Settings steps between its sidebar and its page, as it did.
+        if matches!(self.route, Route::Settings(_)) {
+            match dir {
+                Direction::Left => self.focus_sidebar(window, cx),
+                Direction::Right => self.focus_main(window, cx),
+                Direction::Up | Direction::Down => return false,
+            }
+            return true;
+        }
+        // A text field's Ctrl+J and Ctrl+K are its own (Ctrl+K deletes to the
+        // end of the line).
+        if vertical && text_has_keys(window) {
+            return false;
+        }
+        let in_column = self.focus_in_column(window, cx);
+        let step = match self.shown_panes() {
+            Some(set) => focus_keys::step(&set.layout, in_column, dir),
+            None => focus_keys::step(&shelbi_app::panes::Layout::project(), in_column, dir),
+        };
+        match step {
+            FocusStep::Pass => return false,
+            // At the right edge Ctrl+L still hands the keys back to what has
+            // focus, as it always did (a view that lost them gets them back).
+            FocusStep::Stay if dir == Direction::Right => self.focus_main(window, cx),
+            FocusStep::Stay => {}
+            FocusStep::Column => {
+                // A review's or workspace's panel belongs to the main pane.
+                if matches!(self.route, Route::Review) || self.column.target() == Occupant::Workspace {
+                    if let Some(set) = self.shown_panes_mut() {
+                        if let Some(main) = set.layout.main_pane().cloned() {
+                            set.layout.focus_pane(&main);
+                        }
+                    }
+                }
+                self.focus_sidebar(window, cx);
+            }
+            FocusStep::Pane(id) => self.focus_pane_by_key(&id, dir, window, cx),
+        }
+        true
+    }
+
+    /// Whether the keyboard is in the sidebar's column: the sidebar, or the
+    /// review's, workspace's or Documentation's panel standing in it (with the
+    /// main pane focused in the layout: a split pane's keys are that pane's).
+    fn focus_in_column(&self, window: &Window, cx: &App) -> bool {
+        if self.client.focus() == Focus::Sidebar {
+            return true;
+        }
+        if !self.shown_panes().is_none_or(|set| set.main_focused()) {
+            return false;
+        }
+        if matches!(self.route, Route::Review) {
+            return self.review.as_ref().is_some_and(|r| r.read(cx).panel_focused(window));
+        }
+        match self.column.target() {
+            Occupant::Workspace => self.workspace.as_ref().is_some_and(|w| w.read(cx).panel_focused(window)),
+            Occupant::Docs if !self.collapsed => {
+                self.docs.as_ref().is_some_and(|d| d.read(cx).focus_handle().is_focused(window))
+            }
+            _ => false,
+        }
+    }
+
+    /// A focus key's move to pane `id`: a neighbor, or from the sidebar's
+    /// column the pane last focused. The main pane of a review or workspace
+    /// hands the keys to its content; when nothing there is live yet, a move
+    /// right goes on to the pane beside it.
+    fn focus_pane_by_key(
+        &mut self,
+        id: &shelbi_app::panes::PaneId,
+        dir: shelbi_app::panes::Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename(window, cx);
+        let mut main = true;
+        if let Some(set) = self.shown_panes_mut() {
+            set.close_confirm = None;
+            set.layout.focus_pane(id);
+            main = set.layout.main_pane() == Some(id);
+        }
+        self.client.focus_main();
+        if main {
+            let content = if matches!(self.route, Route::Review) {
+                self.review.clone().map(|r| r.update(cx, |r, cx| r.focus_content(window, cx)))
+            } else if self.column.target() == Occupant::Workspace {
+                self.workspace.clone().map(|w| w.update(cx, |w, cx| w.focus_content(window, cx)))
+            } else {
+                None
+            };
+            if content == Some(false) && dir == shelbi_app::panes::Direction::Right {
+                if let Some(set) = self.shown_panes_mut() {
+                    if let Some(next) = set.layout.neighbour(dir) {
+                        set.layout.focus_pane(&next);
+                    }
+                }
+            }
+        }
+        self.focus_main_view(window, cx);
+        cx.notify();
+    }
+
+    /// Whether Ctrl+J or Ctrl+K (`chord`) is Shelbi's from a focused
+    /// terminal: only between stacked panes (`focus_keys`). On Linux a
+    /// terminal keeps every plain Ctrl key, these two included.
+    fn takes_vertical_focus(&self, chord: shelbi_state::keymap::KeyChord, window: &Window, cx: &App) -> bool {
+        use shelbi_app::panes::focus_keys::{self, FocusStep};
+        if !crate::keys::MAC && chord.mods == shelbi_state::keymap::Mods::CONTROL {
+            return false;
+        }
+        let Some(dir) = self.keymaps.global.dispatch(chord).and_then(focus_keys::direction) else {
+            return false;
+        };
+        if !matches!(dir, shelbi_app::panes::Direction::Up | shelbi_app::panes::Direction::Down)
+            || matches!(self.route, Route::Settings(_))
+        {
+            return false;
+        }
+        let Some(set) = self.shown_panes() else {
+            return false;
+        };
+        focus_keys::step(&set.layout, self.focus_in_column(window, cx), dir) != FocusStep::Pass
     }
 
     /// Move keyboard focus to the sidebar (the `focus_sidebar` chord).
@@ -9243,25 +9382,33 @@ impl ShelbiWindow {
         if self.chooser {
             return;
         }
-        // Linux's Ctrl+Shift+H, which a terminal never keeps.
+        // Linux's Ctrl+Shift+H, which a terminal never keeps: Ctrl+H's
+        // stand-in there, the pane on the left first.
         if crate::keys::focus_sidebar_chord() == Some(chord) {
-            self.focus_sidebar(window, cx);
+            self.focus_key(shelbi_app::panes::Direction::Left, window, cx);
             cx.stop_propagation();
             return;
         }
         match self.keymaps.global.dispatch(chord) {
-            Some(GlobalAction::FocusSidebar) => {
-                self.focus_sidebar(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            Some(GlobalAction::FocusMain) => {
-                // Ctrl+L's redraw half: the TUI clears and repaints its
-                // terminal; here a fresh frame is all it takes.
-                self.focus_main(window, cx);
-                window.refresh();
-                cx.stop_propagation();
-                return;
+            // Ctrl+H, J, K and L (`focus_keys`): between the panes, the
+            // sidebar the leftmost place. Ctrl+J and Ctrl+K go on as any
+            // other key where they aren't Shelbi's.
+            Some(
+                action @ (GlobalAction::FocusSidebar
+                | GlobalAction::FocusMain
+                | GlobalAction::FocusBelow
+                | GlobalAction::FocusAbove),
+            ) => {
+                let dir = shelbi_app::panes::focus_keys::direction(action).expect("a focus key");
+                if self.focus_key(dir, window, cx) {
+                    // Ctrl+L's redraw half: the TUI clears and repaints its
+                    // terminal; here a fresh frame is all it takes.
+                    if action == GlobalAction::FocusMain {
+                        window.refresh();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
             }
             Some(GlobalAction::ZenToggle) => {
                 self.run(CommandKind::ToggleZen, window, cx);
@@ -9547,6 +9694,9 @@ fn row_key(target: &SidebarTarget) -> String {
 /// over a terminal (Ctrl+Shift+H to the sidebar, Ctrl+Shift+K for the
 /// palette). The app chords are Ctrl+Shift (Ctrl+Shift+N, Ctrl+Shift+1 ...)
 /// and the rows Alt+1 to Alt+9.
+///
+/// Ctrl+J and Ctrl+K aren't here: they are taken only between stacked panes
+/// ([`ShelbiWindow::takes_vertical_focus`]).
 fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord) -> bool {
     if !crate::keys::MAC && chord.mods == shelbi_state::keymap::Mods::CONTROL {
         return false;
@@ -9565,6 +9715,14 @@ fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord)
         || font_zoom(&chord).is_some()
         || window_chord(keymaps, &chord).is_some()
         || crate::keys::pane_chord(&chord).is_some()
+}
+
+/// Whether a text field has the keyboard: a gpui-kit input or a document
+/// editor (its find and link fields too), by the key contexts on the focus's
+/// path.
+fn text_has_keys(window: &Window) -> bool {
+    const TEXT: [&str; 4] = ["Input", "DocEditor", "DocFind", "DocLinkPrompt"];
+    window.context_stack().iter().any(|c| TEXT.iter().any(|name| c.contains(name)))
 }
 
 /// [`nav_chord`], except that a row chord (⌃1 to ⌃9) a user's `keys.yaml`

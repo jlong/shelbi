@@ -35,14 +35,23 @@ pub enum GlobalAction {
     Quit,
     ZenToggle,
     OpenPalette,
-    /// Move keyboard focus left: to the nav sidebar (or, while a review is
-    /// open, the review panel). Vim-style `Ctrl+H`.
+    /// Move keyboard focus left: to the split pane on the left, else to the
+    /// nav sidebar (or, while a review or workspace is open, its panel).
+    /// Vim-style `Ctrl+H`. The key name stays `focus_sidebar`.
     FocusSidebar,
-    /// Move keyboard focus right: to the main pane (or, while a review is
-    /// open, the review content view). Vim-style `Ctrl+L`, so it also does
-    /// what Ctrl+L conventionally does: a full clear-and-redraw of the screen,
-    /// which recovers the TUI from anything written over it.
+    /// Move keyboard focus right: to the split pane on the right, or from
+    /// the sidebar back to the pane that last had focus (the main pane, or
+    /// while a review is open its content view). Vim-style `Ctrl+L`, so it
+    /// also does what Ctrl+L conventionally does: a full clear-and-redraw of
+    /// the screen, which recovers the TUI from anything written over it.
     FocusMain,
+    /// Move keyboard focus to the split pane below (`Ctrl+J`). Taken only
+    /// while the focused pane has a pane above or below it; otherwise the key
+    /// is the program's (a new line in Claude Code, Enter in a shell).
+    FocusBelow,
+    /// Move keyboard focus to the split pane above (`Ctrl+K`), on the same
+    /// terms as [`GlobalAction::FocusBelow`].
+    FocusAbove,
     /// Open the Switch provider dialog for the session the main area shows
     /// (the Orchestrator, a workspace's agent, a review's Review agent): the
     /// provider chip's click, from the keyboard.
@@ -224,8 +233,10 @@ impl Action {
                 GlobalAction::Quit => "Quit shelbi",
                 GlobalAction::ZenToggle => "Toggle Zen Mode",
                 GlobalAction::OpenPalette => "Open command palette",
-                GlobalAction::FocusSidebar => "Focus the nav sidebar (left)",
-                GlobalAction::FocusMain => "Focus the main pane (right) and redraw the screen",
+                GlobalAction::FocusSidebar => "Focus the pane on the left, else the nav sidebar",
+                GlobalAction::FocusMain => "Focus the pane on the right (from the sidebar, the last one) and redraw the screen",
+                GlobalAction::FocusBelow => "Focus the pane below (only between stacked panes)",
+                GlobalAction::FocusAbove => "Focus the pane above (only between stacked panes)",
                 GlobalAction::SwitchProvider => "Switch the shown session's provider (harness and model)",
             },
             Action::Sidebar(a) => match a {
@@ -381,8 +392,10 @@ impl Action {
                 GlobalAction::Quit => "Quit Shelbi",
                 GlobalAction::ZenToggle => "Toggle Zen mode",
                 GlobalAction::OpenPalette => "Open command palette",
-                GlobalAction::FocusSidebar => "Focus sidebar",
-                GlobalAction::FocusMain => "Focus main pane and redraw",
+                GlobalAction::FocusSidebar => "Focus left (pane, else sidebar)",
+                GlobalAction::FocusMain => "Focus right and redraw",
+                GlobalAction::FocusBelow => "Focus pane below",
+                GlobalAction::FocusAbove => "Focus pane above",
                 GlobalAction::SwitchProvider => "Switch provider",
             },
             Action::Sidebar(a) => match a {
@@ -536,6 +549,11 @@ impl Action {
                 GlobalAction::OpenPalette => &["ctrl-p"],
                 GlobalAction::FocusSidebar => &["ctrl-h"],
                 GlobalAction::FocusMain => &["ctrl-l"],
+                // Vim's other two. A `keys.yaml` that already binds either
+                // to something else keeps it: these two defaults yield
+                // ([`Action::default_yields`]).
+                GlobalAction::FocusBelow => &["ctrl-j"],
+                GlobalAction::FocusAbove => &["ctrl-k"],
                 // Alt like the Zen toggle (`s` for switch): a terminal's
                 // Ctrl chords are its programs', and Claude Code keeps Alt+P
                 // (its own model picker) and Alt+T.
@@ -697,6 +715,15 @@ impl Action {
     }
 
     /// The mode this action belongs to — one of [`MODE_NAMES`].
+    /// Whether this action's built-in chords give way to a user's: a default
+    /// chord that `keys.yaml` binds to another action is dropped from this
+    /// one (instead of the two colliding), unless `keys.yaml` sets this
+    /// action itself. For defaults added after people already had a
+    /// `keys.yaml`: Ctrl+J and Ctrl+K, which some bound to their own use.
+    pub const fn default_yields(&self) -> bool {
+        matches!(self, Action::Global(GlobalAction::FocusBelow | GlobalAction::FocusAbove))
+    }
+
     pub const fn mode(&self) -> &'static str {
         match self {
             Action::Global(_) => "global",
@@ -728,6 +755,8 @@ impl Action {
                 GlobalAction::OpenPalette => "open_palette",
                 GlobalAction::FocusSidebar => "focus_sidebar",
                 GlobalAction::FocusMain => "focus_main",
+                GlobalAction::FocusBelow => "focus_below",
+                GlobalAction::FocusAbove => "focus_above",
                 GlobalAction::SwitchProvider => "switch_provider",
             },
             Action::Sidebar(a) => match a {
@@ -879,6 +908,8 @@ impl Action {
             GlobalAction::OpenPalette,
             GlobalAction::FocusSidebar,
             GlobalAction::FocusMain,
+            GlobalAction::FocusBelow,
+            GlobalAction::FocusAbove,
             GlobalAction::SwitchProvider,
         ];
         const SIDEBAR: &[SidebarAction] = &[

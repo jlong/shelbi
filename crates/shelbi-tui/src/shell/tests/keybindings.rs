@@ -154,26 +154,26 @@ fn a_rebind_saves_and_the_whole_shell_takes_it_at_once() {
     assert_eq!(st.settings.keys().stop(), KeyStop::Row(PALETTE));
     press(&mut st, KeyCode::Enter);
     assert!(st.settings.keys().state().capture().is_some(), "Enter captures");
-    ctrl(&mut st, 'k');
+    ctrl(&mut st, 'y');
     assert!(st.overlay.is_none(), "nothing opened while capturing");
     // Not until it is written.
     assert_eq!(chords(&st, PALETTE), [chord("ctrl-p")]);
     settle_keys(&mut st);
-    assert_eq!(chords(&st, PALETTE), [chord("ctrl-k")]);
-    assert_eq!(mem.text(), "defaults:\n  global:\n    open_palette: ctrl-k\n");
-    assert_eq!(st.palette_chord, Some(chord("ctrl-k")));
+    assert_eq!(chords(&st, PALETTE), [chord("ctrl-y")]);
+    assert_eq!(mem.text(), "defaults:\n  global:\n    open_palette: ctrl-y\n");
+    assert_eq!(st.palette_chord, Some(chord("ctrl-y")));
     // The sidebar footer's palette hint, the board's and the feed's keymaps.
-    assert!(st.sidebar_chrome().palette().contains('K'), "{}", st.sidebar_chrome().palette());
-    assert_eq!(st.kanban.keymaps.chords(PALETTE), [chord("ctrl-k")]);
-    assert_eq!(st.activity.keymaps().chords(PALETTE), [chord("ctrl-k")]);
+    assert!(st.sidebar_chrome().palette().contains('Y'), "{}", st.sidebar_chrome().palette());
+    assert_eq!(st.kanban.keymaps.chords(PALETTE), [chord("ctrl-y")]);
+    assert_eq!(st.activity.keymaps().chords(PALETTE), [chord("ctrl-y")]);
 
     // Out of Settings, the new chord opens the palette and the old one doesn't.
     press(&mut st, KeyCode::Esc);
     assert!(!st.settings_open());
     ctrl(&mut st, 'p');
     assert!(st.overlay.is_none(), "Ctrl+P is free now");
-    ctrl(&mut st, 'k');
-    assert!(matches!(st.overlay, Some(ActiveOverlay::Palette(_))), "Ctrl+K opens it");
+    ctrl(&mut st, 'y');
+    assert!(matches!(st.overlay, Some(ActiveOverlay::Palette(_))), "Ctrl+Y opens it");
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn a_failed_save_says_so_and_changes_nothing() {
     *mem.fail.lock().unwrap() = Some("couldn't write keys.yaml: disk full".into());
     go_to(&mut st, "command palette");
     press(&mut st, KeyCode::Enter);
-    ctrl(&mut st, 'k');
+    ctrl(&mut st, 'y');
     settle_keys(&mut st);
     assert_eq!(chords(&st, PALETTE), [chord("ctrl-p")]);
     assert_eq!(st.settings.keys().state().chords(PALETTE), [chord("ctrl-p")], "shown = running");
@@ -351,9 +351,9 @@ fn a_failed_save_says_so_and_changes_nothing() {
     // The next one goes through.
     *mem.fail.lock().unwrap() = None;
     press(&mut st, KeyCode::Enter);
-    ctrl(&mut st, 'k');
+    ctrl(&mut st, 'y');
     settle_keys(&mut st);
-    assert_eq!(chords(&st, PALETTE), [chord("ctrl-k")]);
+    assert_eq!(chords(&st, PALETTE), [chord("ctrl-y")]);
     assert_eq!(st.settings.keys().error(), None);
 }
 

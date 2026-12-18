@@ -116,7 +116,9 @@ pub(crate) fn chord_note(chord: &KeyChord, kitty: bool) -> Option<&'static str> 
         match chord.code {
             Key::Char('h') => return Some("arrives as Backspace in this terminal"),
             Key::Char('i') => return Some("arrives as Tab in this terminal"),
-            Key::Char('m') | Key::Char('j') => return Some("arrives as Enter in this terminal"),
+            // Ctrl+M is CR, Enter's byte. Ctrl+J is LF, which a raw-mode
+            // terminal hands over as Ctrl+J (Enter is CR), so it works.
+            Key::Char('m') => return Some("arrives as Enter in this terminal"),
             Key::Char('[') => return Some("arrives as Esc in this terminal"),
             _ => {}
         }
@@ -1054,7 +1056,7 @@ mod tests {
             let note = chord_note(&chord(spec), false).unwrap_or_else(|| panic!("{spec}"));
             assert!(note.contains(want), "{spec}: {note}");
         }
-        for spec in ["ctrl-p", "alt-z", "k", "shift-k", "up", "f5", "back-tab", "alt-enter"] {
+        for spec in ["ctrl-p", "ctrl-j", "alt-z", "k", "shift-k", "up", "f5", "back-tab", "alt-enter"] {
             assert_eq!(chord_note(&chord(spec), false), None, "{spec}");
         }
         // The kitty protocol sends them all, but Ctrl+Space stays the
