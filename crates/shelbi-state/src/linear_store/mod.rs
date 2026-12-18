@@ -691,6 +691,7 @@ impl IssueStore for LinearStore {
                 rest_fallback: false,
                 reopened: Vec::new(),
                 viewer_login: viewer_login.clone(),
+                rules: None,
             })
         };
         let Some(since) = since else {
@@ -752,6 +753,7 @@ impl IssueStore for LinearStore {
             rest_fallback: false,
             reopened: Vec::new(),
             viewer_login,
+            rules: None,
         })
     }
 

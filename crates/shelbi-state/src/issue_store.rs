@@ -102,14 +102,12 @@ pub(crate) fn build_store(
         IssueTrackerBackend::Github => {
             // `validate()` above guarantees a well-formed `github.repo`, so the
             // unwrap is unreachable — kept as a typed error rather than a panic.
-            let repo = cfg
-                .github
-                .as_ref()
-                .map(|g| g.repo.clone())
-                .ok_or_else(|| {
-                    Error::InvalidIssueTracker("issue_tracker.github.repo is required".into())
-                })?;
-            Ok(Box::new(crate::GitHubStore::new(project, repo)))
+            let gh = cfg.github.as_ref().ok_or_else(|| {
+                Error::InvalidIssueTracker("issue_tracker.github.repo is required".into())
+            })?;
+            // The board rules decide which open issues the board read publishes
+            // (`Plans/tracker-matching-rules.md`); none means every open issue.
+            Ok(Box::new(crate::GitHubStore::new(project, gh.repo.clone()).with_rules(gh.rules.clone())))
         }
         IssueTrackerBackend::Linear => {
             // `validate()` above guarantees a `linear` block with a team.
@@ -479,6 +477,12 @@ pub struct BoardRead {
     /// filesystem board, the process cache); the daemon then carries the previous
     /// index's login forward rather than clearing it.
     pub viewer_login: Option<String>,
+    /// What the project's board rules did to this read (`Plans/tracker-matching-rules.md`):
+    /// which rules matched each issue, which issues are held, which open ones
+    /// the rules keep off the board, and which exclude rules were ignored as
+    /// broken. `None` for a backend that doesn't apply rules here (the
+    /// filesystem board, the process cache, Linear's own filters for now).
+    pub rules: Option<crate::board_rules::RulesRead>,
 }
 
 /// One lazily-fetched page of the terminal `done`/`canceled` history
@@ -680,7 +684,25 @@ pub trait IssueStore {
             reopened: Vec::new(),
             // No tracker identity to resolve on a non-GitHub backend.
             viewer_login: None,
+            rules: None,
         })
+    }
+
+    /// The fingerprint of the board rules this store applies
+    /// ([`crate::board_rules::rules_fingerprint`]), or `None` when it applies
+    /// none. The daemon compares it with the published index's to notice a
+    /// rules edit.
+    fn rules_fingerprint(&self) -> Option<String> {
+        None
+    }
+
+    /// Rebuild the board from what the store already holds, with no backend
+    /// call: the answer to a rules edit. `previous` is the published board
+    /// (an issue that stops matching is held only if it was on it). `None`
+    /// when the store holds nothing to rebuild from; the daemon then reads.
+    fn republish(&self, previous: &[IssueFile]) -> Result<Option<BoardRead>> {
+        let _ = previous;
+        Ok(None)
     }
 
     /// Fetch a freshly-read copy of several issues by id in as few backend round

@@ -24,6 +24,7 @@ mod agent_workspaces;
 pub mod awareness;
 mod awareness_variants;
 pub mod board_index;
+pub mod board_rules;
 pub mod change_bus;
 pub mod changelog;
 pub mod config_write;

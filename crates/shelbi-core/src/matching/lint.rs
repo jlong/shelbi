@@ -267,13 +267,16 @@ pub fn check_references(
             ""
         };
         for broken in broken_references(rule, res) {
-            let code = match broken.problem {
-                BrokenProblem::Ambiguous(_) => "rules.reference-ambiguous",
-                BrokenProblem::Unknown | BrokenProblem::NoAccount => "rules.reference-unknown",
+            let (code, level) = match broken.problem {
+                BrokenProblem::Ambiguous(_) => ("rules.reference-ambiguous", DiagnosticLevel::Error),
+                BrokenProblem::Unknown | BrokenProblem::NoAccount => {
+                    ("rules.reference-unknown", DiagnosticLevel::Error)
+                }
+                BrokenProblem::NeedsScope(_) => ("rules.projects-scope", DiagnosticLevel::Warning),
             };
             out.push(RuleDiagnostic::new(
                 code,
-                DiagnosticLevel::Error,
+                level,
                 Some(name),
                 format!("rule `{name}` {}{consequence}", broken.describe()),
             ));

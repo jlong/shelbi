@@ -605,6 +605,9 @@ pub enum Lookup {
     Found(Vec<String>),
     /// Two or more objects share the name; the YAML must use an id.
     Ambiguous(Vec<String>),
+    /// The tracker can't be asked about this name without a token scope the
+    /// connection lacks (GitHub Projects need `read:project`).
+    NeedsScope(String),
 }
 
 /// The tracker's ids for every name the rules use, built by a per-backend
@@ -640,6 +643,12 @@ impl Resolution {
     pub fn insert(&mut self, field: Field, name: &str, ids: impl IntoIterator<Item = impl Into<String>>) {
         let ids = ids.into_iter().map(Into::into).collect();
         self.names.insert(Self::key(field, name), Lookup::Found(ids));
+    }
+
+    /// Record that `name` in `field` can't be checked without the token scope
+    /// `scope` (it matches nothing until the scope is granted).
+    pub fn insert_needs_scope(&mut self, field: Field, name: &str, scope: &str) {
+        self.names.insert(Self::key(field, name), Lookup::NeedsScope(scope.to_string()));
     }
 
     /// Record that `name` in `field` matches several objects.
@@ -715,6 +724,9 @@ pub enum BrokenProblem {
     Ambiguous(Vec<String>),
     /// `me`, but the connected account isn't known.
     NoAccount,
+    /// The tracker can't be read for this field without the token scope named
+    /// (GitHub Projects need `read:project`).
+    NeedsScope(String),
 }
 
 impl BrokenRef {
@@ -734,6 +746,11 @@ impl BrokenRef {
             BrokenProblem::NoAccount => {
                 format!("uses {} `me`, but the connected account isn't known", self.field)
             }
+            BrokenProblem::NeedsScope(scope) => format!(
+                "names {} `{}`, which Shelbi can't read without the `{scope}` scope \
+                 (run `gh auth refresh -s {scope}`)",
+                self.field, self.name
+            ),
         }
     }
 }
@@ -759,6 +776,11 @@ pub fn broken_references(rule: &BoardRule, res: &Resolution) -> Vec<BrokenRef> {
                         field: fc.field,
                         name: name.clone(),
                         problem: BrokenProblem::Ambiguous(ids.clone()),
+                    }),
+                    Some(Lookup::NeedsScope(scope)) => Some(BrokenRef {
+                        field: fc.field,
+                        name: name.clone(),
+                        problem: BrokenProblem::NeedsScope(scope.clone()),
                     }),
                     Some(Lookup::Found(_)) => None,
                 },
