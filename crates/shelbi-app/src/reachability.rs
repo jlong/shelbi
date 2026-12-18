@@ -345,24 +345,31 @@ mod tests {
 
     #[test]
     fn set_targets_and_snapshot_never_block_on_a_slow_probe() {
-        // A probe that takes 150ms must not make set_targets/snapshot wait on it:
-        // they only touch the in-memory state, never the SSH call.
+        // A probe that is still out must not make set_targets/snapshot wait on
+        // it: they only touch the in-memory state, never the SSH call. The probe
+        // holds until the test releases it, so no probe having finished when
+        // both calls return is the evidence, not how long they took. Had either
+        // waited, the probe would have finished on its fallback first.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
         let prober = ReachabilityProber::spawn(
             Duration::from_millis(20),
             Duration::from_millis(80),
-            |_m, _h| {
-                std::thread::sleep(Duration::from_millis(150));
+            move |_m, _h| {
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                done.store(true, Ordering::Release);
                 Reachability::Reachable
             },
         );
-        let t0 = Instant::now();
         prober.set_targets(vec![("gpu".to_string(), "gpu.local".to_string())]);
         let _ = prober.snapshot();
         assert!(
-            t0.elapsed() < Duration::from_millis(50),
-            "set_targets + snapshot must not block on the probe, took {:?}",
-            t0.elapsed()
+            !finished.load(Ordering::Acquire),
+            "set_targets + snapshot waited on the probe"
         );
+        drop(release);
     }
 
     #[test]

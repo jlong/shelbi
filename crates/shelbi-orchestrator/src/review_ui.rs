@@ -936,7 +936,16 @@ mod tests {
 
         let path = shelbi_state::review_serve_pgid_path(&proj, "review-1").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("{pgid}\n")).unwrap();
+        // Write the record the way the `__review-serve` wrapper does, start
+        // time included where the platform has one (Windows). Teardown leaves
+        // an unverified Windows pid alone, so a pgid-only record there meant
+        // nothing was reaped: `child.wait()` below then sat out the whole
+        // `sleep 300`, holding the test lock and stalling every test behind it.
+        let body = match shelbi_core::platform::process_start_time(child.id()) {
+            Some(started) => format!("{pgid}\n{started}\n"),
+            None => format!("{pgid}\n"),
+        };
+        std::fs::write(&path, body).unwrap();
         assert!(pgroup_alive(pgid), "server group alive before close");
 
         // Close the review: the daemon's half ends the sessions and frees the

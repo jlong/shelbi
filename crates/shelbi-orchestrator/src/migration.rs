@@ -640,7 +640,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
 
     /// What a stub probe answers for a session-existence query.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -660,8 +660,66 @@ mod tests {
         killed: Mutex<Vec<String>>,
         /// Every `session_exists` query, in order.
         queried: Mutex<Vec<String>>,
-        /// How long each remote query takes (a slow or unreachable machine).
-        remote_delay: Duration,
+        /// What holds a remote query before it answers (a slow machine).
+        /// `None` answers at once.
+        hold: Option<Hold>,
+        gate: RemoteGate,
+    }
+
+    /// When a held remote query may answer. Tests hold queries on an event
+    /// rather than a sleep, so what they check (the open didn't wait, the
+    /// machines overlapped) doesn't depend on how fast the runner is.
+    #[derive(Clone, Copy)]
+    enum Hold {
+        /// Until the test calls [`RemoteGate::release`].
+        UntilReleased,
+        /// Until this many queries have been in flight at once.
+        UntilOverlap(usize),
+    }
+
+    /// How long a held query waits for its event before answering anyway, so a
+    /// regression fails its test's assertions instead of hanging the suite.
+    /// Far longer than any wait a passing run makes.
+    const HOLD_FALLBACK: Duration = Duration::from_secs(10);
+
+    #[derive(Default)]
+    struct RemoteGate {
+        state: Mutex<GateState>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        in_flight: usize,
+        most_in_flight: usize,
+        released: bool,
+    }
+
+    impl RemoteGate {
+        fn pass(&self, hold: Hold) {
+            let mut s = self.state.lock().unwrap();
+            s.in_flight += 1;
+            s.most_in_flight = s.most_in_flight.max(s.in_flight);
+            self.changed.notify_all();
+            let (mut s, _) = self
+                .changed
+                .wait_timeout_while(s, HOLD_FALLBACK, |s| match hold {
+                    Hold::UntilReleased => !s.released,
+                    Hold::UntilOverlap(n) => s.most_in_flight < n,
+                })
+                .unwrap();
+            s.in_flight -= 1;
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().released = true;
+            self.changed.notify_all();
+        }
+
+        /// The most remote queries that were ever in flight at once.
+        fn most_in_flight(&self) -> usize {
+            self.state.lock().unwrap().most_in_flight
+        }
     }
 
     impl StubProbe {
@@ -672,7 +730,8 @@ mod tests {
                 answers: Mutex::new(HashMap::new()),
                 killed: Mutex::new(Vec::new()),
                 queried: Mutex::new(Vec::new()),
-                remote_delay: Duration::ZERO,
+                hold: None,
+                gate: RemoteGate::default(),
             }
         }
         fn queried(&self) -> Vec<String> {
@@ -689,8 +748,8 @@ mod tests {
         }
         fn session_exists(&self, host: &Host, name: &str) -> Result<bool> {
             self.queried.lock().unwrap().push(name.to_string());
-            if !matches!(host, Host::Local) {
-                std::thread::sleep(self.remote_delay);
+            if let (false, Some(hold)) = (matches!(host, Host::Local), self.hold) {
+                self.gate.pass(hold);
             }
             match self
                 .answers
@@ -1079,12 +1138,15 @@ mod tests {
     fn slow_machine_moves_to_the_background_and_records_itself() {
         let _g = HomeGuard::new("demo");
         let p = wide_project("demo");
+        // The remote machine answers only once the test lets it, so the pass
+        // returning at all (with the machine backgrounded) shows the open
+        // didn't wait on it. Had it waited, the machine would answer after
+        // HOLD_FALLBACK and land in the foreground instead.
         let mut stub = StubProbe::new(true, true);
-        stub.remote_delay = Duration::from_millis(300);
+        stub.hold = Some(Hold::UntilReleased);
         let probe = Arc::new(stub);
         probe.set("shelbi-w-carol", Answer::Exists);
 
-        let started = Instant::now();
         let report = run_migration_pass_with(
             &p,
             probe.clone(),
@@ -1092,11 +1154,6 @@ mod tests {
             &mut always_consent,
         )
         .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "the open waited on the slow machine: {:?}",
-            started.elapsed()
-        );
         // Locals settled in the foreground; the remote machine is backgrounded.
         let settled: Vec<_> = report.workspaces.iter().map(|w| w.workspace.as_str()).collect();
         assert_eq!(settled, ["alpha", "beta"]);
@@ -1111,6 +1168,7 @@ mod tests {
             assert!(ensure_workspace_dispatchable("demo", ws).is_err(), "{ws} dispatchable");
         }
 
+        probe.gate.release();
         report.background.join();
         assert_eq!(
             shelbi_state::workspace_migration_state("demo", "bob").unwrap(),
@@ -1144,16 +1202,21 @@ mod tests {
             tags: Vec::new(),
             slot: None,
         });
+        // Each machine's query holds until both are in flight at once, which
+        // only happens if they're probed concurrently: probed in a row, the
+        // first would sit out HOLD_FALLBACK alone. Overlap is the evidence,
+        // not elapsed time. The budget is generous so a slow runner never
+        // backgrounds a machine; it only matters if the probes didn't overlap.
         let mut stub = StubProbe::new(true, true);
-        stub.remote_delay = Duration::from_millis(200);
+        stub.hold = Some(Hold::UntilOverlap(2));
         let probe = Arc::new(stub);
-        let started = Instant::now();
         let report =
-            run_migration_pass_with(&p, probe.clone(), FOREGROUND_BUDGET, &mut always_consent).unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(380),
-            "two machines probed in a row: {:?}",
-            started.elapsed()
+            run_migration_pass_with(&p, probe.clone(), Duration::from_secs(60), &mut always_consent)
+                .unwrap();
+        assert_eq!(
+            probe.gate.most_in_flight(),
+            2,
+            "the two machines were probed in a row, not concurrently"
         );
         assert_eq!(report.pending().count(), 0);
         assert!(report.background.is_empty());
@@ -1172,17 +1235,19 @@ mod tests {
 
         // Next open: the machine is back but slow. The open doesn't wait on a
         // machine that was down, however long the budget.
+        // Its query holds until released, under a budget longer than
+        // HOLD_FALLBACK: had the open waited on it, it would have answered in
+        // the foreground. Backgrounded means it wasn't waited on.
         let mut stub = StubProbe::new(true, true);
-        stub.remote_delay = Duration::from_millis(200);
+        stub.hold = Some(Hold::UntilReleased);
         let probe = Arc::new(stub);
         let pass = MigrationPass::start(&p, probe.clone());
         assert!(pass.waits_for().is_empty());
-        let started = Instant::now();
-        let report = pass.finish(Duration::from_secs(5), &mut always_consent).unwrap();
-        assert!(started.elapsed() < Duration::from_millis(150), "{:?}", started.elapsed());
+        let report = pass.finish(Duration::from_secs(60), &mut always_consent).unwrap();
         assert_eq!(report.background.machines.len(), 1);
 
         // It answered in the background, so the open after that waits on it.
+        probe.gate.release();
         report.background.join();
         assert!(shelbi_state::migration_unreachable_machines("demo").unwrap().is_empty());
         for ws in ["bob", "carol", "dave"] {

@@ -53,7 +53,9 @@ pub use shelbi_app::refresh::spawn_worker as spawn;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn empty(_generation: u64) -> ShellSnapshot {
         ShellSnapshot {
@@ -69,18 +71,21 @@ mod tests {
     #[test]
     fn request_returns_immediately_even_with_a_slow_reader() {
         // The "no native view blocks the event loop while refreshing" criterion:
-        // a reader that takes 150ms must not stall `request()`.
-        let handle = super::spawn(|gen| {
-            std::thread::sleep(Duration::from_millis(150));
+        // a read still in flight must not stall `request()`. The reader holds
+        // until the test releases it, so the read not having finished when
+        // `request()` returns is the evidence, not how long it took.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let handle = super::spawn(move |gen| {
+            let _ = held.recv_timeout(Duration::from_secs(10));
+            done.store(true, Ordering::Release);
             empty(gen)
         });
-        let t0 = Instant::now();
         assert!(handle.request());
-        let cost = t0.elapsed();
-        assert!(
-            cost < Duration::from_millis(50),
-            "request() must not block on a slow read, took {cost:?}"
-        );
+        assert!(!finished.load(Ordering::Acquire), "request() waited on the read");
+        // Let the read finish before the handle's drop joins the worker.
+        drop(release);
     }
 
     #[test]
