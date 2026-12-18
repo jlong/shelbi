@@ -2336,6 +2336,7 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
         "properties-repository",
         "properties-default-branch",
         "properties-default-workflow-button",
+        "properties-git-host-button",
         "properties-poll-interval",
         "properties-reconcile-interval",
     ] {
@@ -2352,6 +2353,7 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
         "properties-repository",
         "properties-default-branch",
         "properties-default-workflow-button",
+        "properties-git-host-button",
         "properties-polling-title",
         "properties-poll-interval",
         "properties-reconcile-interval",
@@ -2414,6 +2416,21 @@ fn the_properties_default_workflow_is_a_select(cx: &mut TestAppContext) {
     s.saved();
     assert_eq!(shelbi_state::load_project("alpha").unwrap().default_workflow.as_deref(), Some(all[other].as_str()));
     assert!(!s.drawn("properties-default-workflow-menu"), "the menu closes");
+}
+
+#[gpui::test]
+fn the_properties_code_host_is_a_select(cx: &mut TestAppContext) {
+    let _home = Home::with_project("props-git-host", "alpha");
+    let mut s = Settings::open_properties(cx);
+    let page = s.properties();
+    assert_eq!(s.read(|_, cx| page.read(cx).form().git_host()), None, "automatic by default");
+    s.click("properties-git-host-button");
+    assert!(s.drawn("properties-git-host-menu"));
+    // Automatic, GitHub, Local git: the third is local.
+    s.click("properties-git-host-option-2");
+    s.saved();
+    assert_eq!(shelbi_state::load_project("alpha").unwrap().git_host(), Some(shelbi_core::GitHost::Local));
+    assert!(!s.drawn("properties-git-host-menu"), "the menu closes");
 }
 
 #[gpui::test]

@@ -16,12 +16,15 @@
 //!  ▐ main                                ▌
 //!  Default workflow
 //!  ▐ app                               ▾ ▌
+//!  Code host
+//!  ▐ Automatic                         ▾ ▌
 //!  ▸ Advanced
 //! ```
 //!
 //! ↑/↓ move between the rows. Enter on a text field starts typing in it;
 //! Enter saves what was typed and Esc puts the field back. The Default
-//! workflow changes with ←/→ (Enter steps it too) and saves at once.
+//! workflow and the Code host change with ←/→ (Enter steps them too) and
+//! save at once.
 //! Enter (or ←/→) on Advanced opens or closes the intervals. A value the
 //! form refuses keeps its text, shows its error in red under the field and
 //! isn't written.
@@ -34,7 +37,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use shelbi_app::settings::general::LineInput;
 use shelbi_app::settings::properties::{
-    PropertiesForm, Text, ADVANCED_LABEL, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL, SECONDS, TEXTS, TITLE,
+    git_host_label, PropertiesForm, Text, ADVANCED_LABEL, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
+    GIT_HOST_HELP, GIT_HOST_LABEL, SECONDS, TEXTS, TITLE,
 };
 use shelbi_app::settings::{Job, Ticket};
 use shelbi_state::workflow_config::WorkflowConfig;
@@ -49,6 +53,7 @@ use crate::theme::palette;
 pub(crate) enum Item {
     Text(Text),
     Workflow,
+    GitHost,
     Advanced,
 }
 
@@ -81,6 +86,7 @@ impl PropertiesPage {
             Item::Text(Text::Repository),
             Item::Text(Text::DefaultBranch),
             Item::Workflow,
+            Item::GitHost,
             Item::Advanced,
         ];
         if self.form.advanced_open() {
@@ -256,6 +262,7 @@ impl PropertiesPage {
         };
         let next = match self.items().get(self.cursor).copied() {
             Some(Item::Workflow) => self.form.step_workflow(step),
+            Some(Item::GitHost) => self.form.step_git_host(step),
             Some(Item::Advanced) => {
                 self.form.toggle_advanced();
                 None
@@ -273,6 +280,10 @@ impl PropertiesPage {
             Item::Text(t) => self.begin_typing(t),
             Item::Workflow => {
                 let next = self.form.step_workflow(1);
+                return self.begin_save(next);
+            }
+            Item::GitHost => {
+                let next = self.form.step_git_host(1);
                 return self.begin_save(next);
             }
             Item::Advanced => {
@@ -328,6 +339,10 @@ impl PropertiesPage {
                 Item::Workflow => {
                     picker_rows(&mut rows, DEFAULT_WORKFLOW_LABEL, self.form.default_workflow(), on, false, Some(i), width);
                     wrapped(&mut rows, DEFAULT_WORKFLOW_HELP, width, muted);
+                }
+                Item::GitHost => {
+                    picker_rows(&mut rows, GIT_HOST_LABEL, git_host_label(self.form.git_host()), on, false, Some(i), width);
+                    wrapped(&mut rows, GIT_HOST_HELP, width, muted);
                 }
                 Item::Advanced => {
                     let open = self.form.advanced_open();

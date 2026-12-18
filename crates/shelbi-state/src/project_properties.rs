@@ -1,6 +1,6 @@
 //! The project YAML's own settings, as Settings ▸ Project edits them: the
-//! human label (`name:`), the repository (`github_url:`), the default branch
-//! and the two poll intervals.
+//! human label (`name:`), the repository (`github_url:`), the default branch,
+//! where the repository is hosted (`git.host:`) and the two poll intervals.
 //!
 //! The values travel inside [`WorkflowConfig`](crate::workflow_config::WorkflowConfig),
 //! which already reads and writes the project YAML (`default_workflow:`,
@@ -29,7 +29,7 @@
 //!   default (no `workspace_poll_interval_secs:`) doesn't grow the key when
 //!   something else is saved.
 
-use shelbi_core::{IssueTrackerBackend, IssueTrackerConfig};
+use shelbi_core::{GitHost, IssueTrackerBackend, IssueTrackerConfig};
 use yaml_serde::{Mapping, Value};
 
 /// The default `default_branch:` ([`shelbi_core::Project`]'s).
@@ -56,6 +56,9 @@ pub struct Properties {
     /// `github_url:`.
     pub github_url: Option<String>,
     pub default_branch: String,
+    /// `git.host:`; `None` auto-detects from the repository's `origin`
+    /// ([`crate::git_host`]).
+    pub git_host: Option<GitHost>,
     pub workspace_poll_interval_secs: u64,
     pub github_reconcile_interval_secs: u64,
 }
@@ -66,6 +69,7 @@ impl Default for Properties {
             label: None,
             github_url: None,
             default_branch: DEFAULT_BRANCH.into(),
+            git_host: None,
             workspace_poll_interval_secs: DEFAULT_POLL_SECS,
             github_reconcile_interval_secs: DEFAULT_RECONCILE_SECS,
         }
@@ -128,6 +132,10 @@ pub fn read(shared: &Value) -> Properties {
         label: text("display_name").or_else(|| text("name")),
         github_url: text("github_url"),
         default_branch: text("default_branch").unwrap_or_else(|| DEFAULT_BRANCH.into()),
+        git_host: shared
+            .get("git")
+            .and_then(|git| git.get("host"))
+            .and_then(|host| yaml_serde::from_value(host.clone()).ok()),
         workspace_poll_interval_secs: secs("workspace_poll_interval_secs", DEFAULT_POLL_SECS),
         github_reconcile_interval_secs: secs("github_reconcile_interval_secs", DEFAULT_RECONCILE_SECS),
     }
@@ -232,6 +240,10 @@ pub fn apply(shared: &mut Mapping, before: &Properties, after: &Properties) -> b
         set(shared, "default_branch", Some(after.default_branch.clone().into()));
         shared_changed = true;
     }
+    if before.git_host != after.git_host {
+        set_git_host(shared, after.git_host);
+        shared_changed = true;
+    }
     if before.workspace_poll_interval_secs != after.workspace_poll_interval_secs {
         set(
             shared,
@@ -249,6 +261,28 @@ pub fn apply(shared: &mut Mapping, before: &Properties, after: &Properties) -> b
         shared_changed = true;
     }
     shared_changed
+}
+
+/// Set (or, for `None`, remove) `git.host` in `shared`, keeping the `git:`
+/// block's other keys. A `git:` block left empty goes too.
+fn set_git_host(shared: &mut Mapping, host: Option<GitHost>) {
+    let mut git = match shared.get("git") {
+        Some(Value::Mapping(m)) => m.clone(),
+        _ => Mapping::new(),
+    };
+    match host {
+        Some(h) => {
+            git.insert("host".into(), Value::from(h.as_str()));
+        }
+        None => {
+            git.remove("host");
+        }
+    }
+    if git.is_empty() {
+        shared.remove("git");
+    } else {
+        shared.insert("git".into(), Value::Mapping(git));
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +326,7 @@ mod tests {
             label: Some("a\nb".into()),
             github_url: Some("git@x .git".into()),
             default_branch: "feature..x".into(),
+            git_host: None,
             workspace_poll_interval_secs: 0,
             github_reconcile_interval_secs: 30,
         };
@@ -333,6 +368,25 @@ mod tests {
             yaml("editor: vim\nname: New\n"),
             "display_name gives way to name; editor: is left alone"
         );
+
+        // The host goes in the `git:` block beside its other keys, and
+        // automatic removes it (and a block left empty).
+        let text = "git:\n  merge_strategy: merge\n";
+        let before = read(&yaml(text));
+        assert_eq!(before.git_host, None);
+        let mut shared = yaml(text).as_mapping().unwrap().clone();
+        let local = Properties { git_host: Some(GitHost::Local), ..before.clone() };
+        assert!(apply(&mut shared, &before, &local));
+        assert_eq!(
+            Value::Mapping(shared.clone()),
+            yaml("git:\n  merge_strategy: merge\n  host: local\n")
+        );
+        assert_eq!(read(&Value::Mapping(shared.clone())).git_host, Some(GitHost::Local));
+        let mut bare = yaml("git:\n  host: github\n").as_mapping().unwrap().clone();
+        let github = read(&Value::Mapping(bare.clone()));
+        assert_eq!(github.git_host, Some(GitHost::Github));
+        assert!(apply(&mut bare, &github, &Properties { git_host: None, ..github.clone() }));
+        assert!(bare.is_empty(), "an emptied git: block goes");
 
         // Nothing changed: nothing is written, defaults included.
         let mut shared = Mapping::new();

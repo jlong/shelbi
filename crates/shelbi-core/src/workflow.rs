@@ -847,6 +847,8 @@ impl Workflow {
             branch: git.branch.clone(),
             branch_prefix,
             merge_strategy: git.merge_strategy,
+            // The host is the project's to say (see `GitConfig::host`).
+            host: None,
         }))
     }
 
@@ -1124,6 +1126,7 @@ pub fn task_workflow() -> Workflow {
         // task fields.
         required_params: Vec::new(),
         git: Some(GitConfig {
+            host: None,
             base_branch: Some("main".into()),
             // Full-name template: `<github_user>/<id>`, e.g. `jlong/fix-login`.
             // Rendered by the branch resolver against `{{github_user}}` (the
@@ -1220,6 +1223,7 @@ pub fn subtask_workflow() -> Workflow {
         // accepts the templated base branch.
         required_params: vec!["task".into()],
         git: Some(GitConfig {
+            host: None,
             // Interpolated from the subtask's `task:` frontmatter (the parent
             // task's id) at dispatch — see [`Workflow::resolve_git`].
             base_branch: Some("task/{{task}}".into()),

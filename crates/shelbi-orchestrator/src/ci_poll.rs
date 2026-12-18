@@ -113,7 +113,13 @@ enum PrRead {
 /// Best-effort: a failed query is logged and tried again next tick, and one
 /// unreadable PR doesn't hold up the rest. Grades with the same
 /// [`zen::classify_ci_snapshot`] as the blocking [`zen::ci_watch`].
+///
+/// A project that isn't on GitHub has no PRs or hosted CI, so it is never
+/// polled ([`shelbi_state::git_host`]).
 pub fn scoped_ci_poll(project: &Project, state: &mut ScopedCiState) -> Result<()> {
+    if !shelbi_state::git_host::for_project(project).on_github() {
+        return Ok(());
+    }
     scoped_ci_poll_at(project, state, Instant::now(), CI_SETTLE_GRACE)
 }
 

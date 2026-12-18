@@ -1252,6 +1252,8 @@ impl EditorState {
             branch,
             branch_prefix,
             merge_strategy: form.merge_strategy,
+            // A workflow can't say where the repository lives; the project does.
+            host: None,
         };
         let inherits = git.base_branch.is_none()
             && git.branch.is_none()

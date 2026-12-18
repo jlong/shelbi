@@ -223,17 +223,12 @@ fn review_tasks_missing_pr(project: &str) -> Vec<String> {
     let Ok(p) = shelbi_state::load_project(project) else {
         return Vec::new();
     };
-    // Run the `gh pr list --head <branch>` probe from the hub's checkout: it
-    // queries GitHub for the branch regardless of any worktree, and gh reads
-    // the repo from the cwd, so the hub work_dir names the right repository.
-    let Some((host, hub_wt)) = p
-        .machines
-        .iter()
-        .find(|m| matches!(m.kind, MachineKind::Local))
-        .map(|m| (m.host(), m.work_dir.to_string_lossy().into_owned()))
-    else {
+    // A project that isn't on GitHub reviews and merges without PRs, so none
+    // of its cards is missing one. On GitHub the `gh pr list --head <branch>`
+    // probe runs from the hub's checkout, which names the right repository.
+    if !shelbi_state::git_host::for_project(&p).on_github() {
         return Vec::new();
-    };
+    }
     let Ok(board) = shelbi_state::read_board(project) else {
         return Vec::new();
     };
@@ -254,7 +249,7 @@ fn review_tasks_missing_pr(project: &str) -> Vec<String> {
         }
         // Ok(None) is a clean "no open PR"; a real gh error (auth/network)
         // propagates as Err and we skip rather than cry wolf.
-        if let Ok(None) = shelbi_orchestrator::actions::detect_open_pr(&host, &hub_wt, branch) {
+        if let Ok(None) = shelbi_orchestrator::actions::detect_open_pr(&p, branch) {
             missing.push(tf.task.id.clone());
         }
     }
@@ -1413,7 +1408,15 @@ issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n    project: Shelbi
         let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        let _repo = crate::commands::test_support::provision_hub_repo_for_project(&home, "p");
+        let repo = crate::commands::test_support::provision_hub_repo_for_project(&home, "p");
+        // On GitHub: only a GitHub project's cards can be missing a PR.
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["remote", "add", "origin", "git@github.com:owner/repo.git"])
+            .status()
+            .unwrap();
+        assert!(added.success());
 
         let mut task = make_task("r1", Column::review());
         task.branch = Some("shelbi/r1".into());
@@ -1452,6 +1455,24 @@ issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n    project: Shelbi
             missing.iter().any(|id| id == "r1"),
             "a review card with no PR must be flagged; got {missing:?}"
         );
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn review_tasks_missing_pr_skips_a_project_that_is_not_on_github() {
+        // The hub repo has no remote, so the project reviews and merges
+        // locally: no card is missing a PR, and `gh` is never asked.
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let _repo = crate::commands::test_support::provision_hub_repo_for_project(&home, "p");
+        let mut task = make_task("r1", Column::review());
+        task.branch = Some("shelbi/r1".into());
+        shelbi_state::save_task("p", &task, "").unwrap();
+
+        assert!(review_tasks_missing_pr("p").is_empty());
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);

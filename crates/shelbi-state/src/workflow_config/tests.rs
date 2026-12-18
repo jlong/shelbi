@@ -1417,6 +1417,7 @@ fn the_properties_save_to_the_project_yaml_keeping_its_comments() {
             label: Some("Workflow Config".into()),
             github_url: Some("git@github.com:a/wfc.git".into()),
             default_branch: "trunk".into(),
+            git_host: Some(shelbi_core::GitHost::Local),
             workspace_poll_interval_secs: 10,
             github_reconcile_interval_secs: 0,
         })
@@ -1433,6 +1434,7 @@ fn the_properties_save_to_the_project_yaml_keeping_its_comments() {
     assert_eq!(project.default_branch, "trunk");
     assert_eq!(project.workspace_poll_interval_secs, 10);
     assert_eq!(project.github_reconcile_interval_secs, 0);
+    assert_eq!(project.git_host(), Some(shelbi_core::GitHost::Local), "the loader reads git.host");
     assert_eq!(load().properties(), edited.properties(), "it reads back as saved");
 
     // Clearing the label removes the key.

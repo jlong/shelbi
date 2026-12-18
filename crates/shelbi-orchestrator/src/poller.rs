@@ -13163,7 +13163,9 @@ transitions:
         // Workspace worktree on the task branch with a commit of its own; NOT
         // pushed here — the handoff push publishes it, after which the
         // transition's `push_branch` no-ops and only `open_pr` runs.
-        let project = local_project(&work_dir);
+        let mut project = local_project(&work_dir);
+        // On GitHub by setting: the origin is a path, and `gh` is the one that fails.
+        project.git.host = Some(shelbi_core::GitHost::Github);
         let wt = crate::workspace::workspace_worktree(
             &project.machines[0],
             &project.workspaces[0],
@@ -13537,7 +13539,9 @@ transitions:
         assert!(git_in(&work_dir, &["push", "-q", "-u", "origin", "feature/x"]).status.success());
         assert!(git_in(&work_dir, &["checkout", "-q", "main"]).status.success());
 
-        let project = local_project(&work_dir);
+        let mut project = local_project(&work_dir);
+        // On GitHub by setting: the origin is a path, and `gh` is the one that fails.
+        project.git.host = Some(shelbi_core::GitHost::Github);
         let wt = crate::workspace::workspace_worktree(
             &project.machines[0],
             &project.workspaces[0],

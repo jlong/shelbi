@@ -566,8 +566,11 @@ fn run_action(
             Ok("pushed".to_string())
         }
         TransitionAction::OpenPr => {
-            let pr = actions::open_pr(project, project_name, task, task_body, target)?;
-            Ok(pr.to_string())
+            match actions::open_pr(project, project_name, task, task_body, target)? {
+                Some(pr) => Ok(pr.to_string()),
+                // Not on GitHub: review and merge happen locally, without a PR.
+                None => Ok("skipped:not-on-github".to_string()),
+            }
         }
         TransitionAction::ClosePr => match actions::close_pr(project, task)? {
             Some(pr) => Ok(pr.to_string()),

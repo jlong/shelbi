@@ -349,6 +349,7 @@ pub fn pr_create_at_head(
     task_body: &str,
     expected: &PinnedPrIdentity,
 ) -> Result<u64> {
+    require_github(project)?;
     let pr = pr_create_impl(
         project,
         project_name,
@@ -1052,7 +1053,18 @@ pub fn ci_watch(
     expected: &PinnedPrIdentity,
     timeout: Duration,
 ) -> Result<CiVerdict> {
+    require_github(project)?;
     ci_watch_with_poll_interval(project, pr, expected, timeout, CI_POLL_INTERVAL, CI_SETTLE_GRACE)
+}
+
+/// Refuse a PR or CI step on a project that isn't on GitHub, saying so
+/// plainly ([`shelbi_state::git_host::not_on_github_message`]) instead of
+/// letting `gh` fail with its own words.
+fn require_github(project: &Project) -> Result<()> {
+    if shelbi_state::git_host::for_project(project).on_github() {
+        return Ok(());
+    }
+    Err(Error::Other(shelbi_state::git_host::not_on_github_message(project)))
 }
 
 fn ci_watch_with_poll_interval(
@@ -1242,6 +1254,10 @@ struct GithubReconcileCandidate {
 /// still open or closed-unmerged produces no merged-PR row and is left in
 /// review, untouched.
 pub fn github_merge_reconcile(project: &Project) -> Result<Vec<GithubMergeReconcile>> {
+    // Nothing merges out-of-band on GitHub for a project that isn't there.
+    if !shelbi_state::git_host::for_project(project).on_github() {
+        return Ok(Vec::new());
+    }
     let candidates = github_merge_reconcile_candidates(project)?;
     if candidates.is_empty() {
         // No auto-mergeable review task on the board — make no GitHub call at
@@ -2077,6 +2093,7 @@ pub fn pr_merge(
     pr: u64,
     expected: &PinnedPrIdentity,
 ) -> Result<PrMergeOutcome> {
+    require_github(project)?;
     let outcome = land_pr(project, pr, expected)?;
     crate::pr_record::note_finished(project, pr, None, PrState::Merged);
     Ok(outcome)
@@ -3458,7 +3475,11 @@ esac
             releases: None,
             docs: None,
             changelog: None,
-            git: GitConfig::default(),
+            // The stub `gh` stands in for GitHub; the origin is a path.
+            git: GitConfig {
+                host: Some(shelbi_core::GitHost::Github),
+                ..GitConfig::default()
+            },
             review: shelbi_core::ReviewConfig::default(),
         }
     }
@@ -8038,6 +8059,12 @@ pub struct ProbeReport {
     /// small clean change.
     pub branch_divergence: BranchDivergence,
     pub danger_paths: DangerPaths,
+    /// Whether the project is on GitHub ([`shelbi_state::git_host`]). When
+    /// `false` the Zen flow has no PR to open and no hosted CI to watch:
+    /// the orchestrator skips `pr-create` / `ci-watch` and moves a passing
+    /// issue straight to done, where the workflow's `merge` integrates it
+    /// with git, locally.
+    pub on_github: bool,
 }
 
 /// Whether [`probe_in_workflow`] rebases the branch onto its current resolved
@@ -8103,8 +8130,9 @@ pub fn probe_in_workflow(
     let host = machine.host();
     let repository_anchor = workspace_worktree(&machine, workspace);
     let repository_anchor_string = repository_anchor.to_string_lossy();
+    let hosting = shelbi_state::git_host::for_project(project);
     let (repository, origin_push_target) =
-        lookup_probe_repository_identity(&host, repository_anchor_string.as_ref())?;
+        lookup_probe_repository_identity(hosting, &host, repository_anchor_string.as_ref())?;
     let shared_cargo_target = machine.work_dir.join("target");
     let shared_node_cache = machine.work_dir.join(".shelbi/cache/zen-node");
     let branch = normalize_probe_branch(branch)?;
@@ -8208,6 +8236,7 @@ pub fn probe_in_workflow(
             &origin_push_target,
             policy,
         )
+        .map(|report| ProbeReport { on_github: hosting.on_github(), ..report })
     });
     let cleanup_result = remove_probe_worktree(&host, &repository_anchor, &probe_worktree);
 
@@ -8454,6 +8483,8 @@ fn probe_isolated_task_ref(
         diff_size,
         branch_divergence,
         danger_paths,
+        // Filled in by `probe_in_workflow`, which resolved the hosting.
+        on_github: true,
     })
 }
 
@@ -9754,9 +9785,15 @@ fn resolve_probe_base(
 /// in `probe_in_workflow`), so it must be resolved once alongside the identity
 /// rather than re-derived from a mutable remote name later.
 fn lookup_probe_repository_identity(
+    hosting: shelbi_state::git_host::GitHosting,
     host: &Host,
     repository_anchor: &str,
 ) -> Result<(RepositoryIdentity, String)> {
+    // Off GitHub there is nothing for `gh` to identify: the identity is the
+    // remote git names, or the repository itself when there is none.
+    if !hosting.on_github() {
+        return crate::git::local_repository_identity(host, repository_anchor, hosting.has_origin());
+    }
     match lookup_origin_repository_with_push_target(host, repository_anchor) {
         Ok(resolved) => Ok(resolved),
         Err(github_error) => {
@@ -16500,6 +16537,7 @@ mod dry_run_tests {
 
     fn ok_report() -> ProbeReport {
         ProbeReport {
+            on_github: true,
             repository_id: "R_test".into(),
             repository: "github.com/example/repo".into(),
             base_branch: "main".into(),

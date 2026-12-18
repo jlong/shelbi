@@ -114,6 +114,17 @@ steps run:
    one-line summary. For a project that wants a genuinely independent,
    de-biased reviewer instead of this self-review, wire a `qa`/`adversarial`
    gate into the workflow (a first-class status) rather than reviewing here.
+
+**A project that isn't on GitHub has no PR or CI steps.** When the probe
+report's `on_github` is `false` (the repository has no remote, or its remote
+isn't GitHub), skip steps 6 and 7 entirely: there is no PR to open and no hosted
+CI to watch, and `shelbi zen pr-create` / `ci-watch` refuse on such a project.
+Once conditions 1-4 and your review (step 5) pass, finalize by moving the issue
+to `done`: `shelbi issue move <task-id> --to done --reason "orchestrator:zen-merge"`.
+The `review -> done` transition's `merge` squash-merges the branch into
+`<base_branch>` with git, in the hub checkout (fetching from and pushing to the
+remote when there is one). Add the Changelog entry without `--pr`.
+
 **The workflow's `review -> done` transition owns the merge — do NOT run `shelbi
 zen pr-merge` as part of this finalize.** In the default `task` workflow that
 transition is `actions: [push_branch, merge]`, and the earlier `in-progress ->
