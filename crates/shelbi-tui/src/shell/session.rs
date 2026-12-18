@@ -687,10 +687,13 @@ pub(crate) mod tests {
 
     impl Connector for BlockingConnector {
         fn connect(&self, _p: &str, _t: &SessionRef) -> Result<Connected, ConnectFailure> {
-            // Block until the test drops its sender.
+            // Block until the test drops its sender, or for a while longer
+            // than any test holds it: a caller that wrongly waited on the
+            // connect then sees it settle and fails its assertion, instead of
+            // hanging the suite.
             let rx = self.release.lock().unwrap().take();
             if let Some(rx) = rx {
-                let _ = rx.recv();
+                let _ = rx.recv_timeout(Duration::from_secs(10));
             }
             Err(ConnectFailure::Message("released".into()))
         }
@@ -771,26 +774,17 @@ pub(crate) mod tests {
         };
         let mut mgr = SessionManager::new("proj", std::sync::Arc::new(connector));
 
-        // Issuing the connect returns immediately, even though the connector is
-        // still blocked inside its worker thread.
-        let start = Instant::now();
+        // Issuing the connect returns while the connector is still blocked
+        // inside its worker thread, and polling reports "nothing yet". The
+        // connector stays blocked until `tx` drops, so that is the evidence
+        // neither call waited on it, not how long they took: had either one
+        // waited, the connect would have settled (on the connector's
+        // fallback) and a poll would report it.
         mgr.show(SessionRef::Orchestrator);
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "show() must not block on the connect"
-        );
         assert!(connecting(&mgr));
-
-        // Polling is non-blocking and reports "nothing yet" while the worker is
-        // still stuck.
-        let start = Instant::now();
         for _ in 0..50 {
             assert!(!mgr.poll(), "nothing ready while the connector blocks");
         }
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "poll() must never block"
-        );
         assert!(connecting(&mgr), "still connecting");
 
         // Release the worker; the next poll observes the (failed) outcome.

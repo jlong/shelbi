@@ -3165,12 +3165,17 @@ workspaces: []\n";
         strand_cursor_before_retained_window(1000);
         shelbi_state::write_event_cursor("demo", 0).unwrap();
 
+        // The loop ends on the first delivery after the resync, by raising the
+        // cancel flag a signal handler would set, not on a lifetime cap. A
+        // 150ms cap here failed on a slow Windows runner: it elapsed after the
+        // resync but before the next scan, so nothing was delivered. The cap
+        // left is only a backstop, so a regression fails instead of hanging.
         let signal = AtomicUsize::new(0);
         let mut delivered_from: Vec<String> = Vec::new();
         let mut notices: Vec<String> = Vec::new();
         let outcome = feed_loop_with(
             "demo",
-            Some(Duration::from_millis(150)),
+            Some(Duration::from_secs(30)),
             &signal,
             Duration::from_millis(5),
             FEED_VISIBILITY_TIMEOUT,
@@ -3178,6 +3183,7 @@ workspaces: []\n";
             &|| false,
             &mut |batch| {
                 delivered_from.push(batch.cursor.from.clone());
+                signal.store(SIGTERM as usize, Ordering::Relaxed);
                 Ok(())
             },
             &mut |notice| {
@@ -3187,7 +3193,9 @@ workspaces: []\n";
         )
         .unwrap();
 
-        assert!(matches!(outcome, FeedOutcome::Expired { .. }), "{outcome:?}");
+        // Stopped by the flag after delivering, never by an Err: the poison
+        // cursor didn't kill the loop.
+        assert_eq!(outcome, FeedOutcome::Terminated { signal: SIGTERM });
         assert!(
             notices.iter().any(|feed| feed == "resynchronized"),
             "a self-healed poison cursor must emit a visible resync notice: {notices:?}"
@@ -3241,11 +3249,14 @@ workspaces: []\n";
         append_workspace_event("demo", "alpha", None, WorkspaceState::Working).unwrap();
         let before = read_cursor("demo");
 
+        // The loop ends when the quarantine notice lands, not on a lifetime
+        // cap: tripping the quarantine takes four scans, and a 150ms cap could
+        // elapse first on a slow runner. The cap left is only a backstop.
         let signal = AtomicUsize::new(0);
         let mut notices: Vec<String> = Vec::new();
         let outcome = feed_loop_with(
             "demo",
-            Some(Duration::from_millis(150)),
+            Some(Duration::from_secs(30)),
             &signal,
             Duration::from_millis(2),
             // Zero visibility timeout: every tick past the first is a redelivery.
@@ -3255,12 +3266,15 @@ workspaces: []\n";
             &mut |_batch| Ok(()),
             &mut |notice| {
                 notices.push(notice.feed.to_string());
+                if notice.feed == "quarantined" {
+                    signal.store(SIGTERM as usize, Ordering::Relaxed);
+                }
                 Ok(())
             },
         )
         .unwrap();
 
-        assert!(matches!(outcome, FeedOutcome::Expired { .. }), "{outcome:?}");
+        assert_eq!(outcome, FeedOutcome::Terminated { signal: SIGTERM });
         assert!(
             notices.iter().any(|feed| feed == "quarantined"),
             "an un-ackable batch must be quarantined past the cap: {notices:?}"

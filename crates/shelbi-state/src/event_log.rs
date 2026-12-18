@@ -3983,6 +3983,12 @@ const SOCKET_EMIT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// have already sanitized whitespace. Embedded newlines would tear the
 /// record, so we reject them up front — the daemon rejects them too.
 pub fn emit_event_body(body: &str) -> Result<()> {
+    emit_event_body_with(body, &std::thread::sleep)
+}
+
+/// [`emit_event_body`] with the retry wait injected, so a test can see
+/// whether the retry was taken without timing it.
+fn emit_event_body_with(body: &str, sleep: &dyn Fn(Duration)) -> Result<()> {
     if body.contains('\n') || body.contains('\r') {
         return Err(shelbi_core::Error::Other(
             "emit_event_body: body may not contain newlines".into(),
@@ -4000,7 +4006,7 @@ pub fn emit_event_body(body: &str) -> Result<()> {
             // path doesn't want to wait on it.
         }
         Err(_) => {
-            std::thread::sleep(SOCKET_EMIT_RETRY_DELAY);
+            sleep(SOCKET_EMIT_RETRY_DELAY);
             if try_emit_via_socket(&sock, body).is_ok() {
                 return Ok(());
             }
@@ -6899,18 +6905,15 @@ mod tests {
         let sock = short_test_socket("dn-down");
         std::env::set_var("SHELBI_HUB_SOCK", &sock);
         // No listener, no file at hub_socket_path — the connect should
-        // fail with NotFound and we skip the retry sleep entirely.
-        let started = std::time::Instant::now();
-        emit_event_body("workspace=delta pane_alive=false reason=exit:0").unwrap();
-        // The NotFound fast-path must skip the 500ms retry; if it
-        // didn't, this assertion would catch the regression. Tight bound
-        // (< 400ms) leaves headroom for CI scheduling jitter without
-        // letting an accidental sleep slip past.
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(400),
-            "fallback took too long; retry sleep probably wasn't skipped: {:?}",
-            started.elapsed(),
-        );
+        // fail with NotFound and we skip the retry sleep entirely. The
+        // sleep is injected, so the test sees whether it was asked for
+        // rather than timing the call against the 500ms it would add.
+        let retried = std::cell::Cell::new(false);
+        emit_event_body_with("workspace=delta pane_alive=false reason=exit:0", &|_| {
+            retried.set(true)
+        })
+        .unwrap();
+        assert!(!retried.get(), "the NotFound fast path waited to retry");
 
         let log = std::fs::read_to_string(events_log_path().unwrap()).unwrap();
         let line = log.lines().next().unwrap();

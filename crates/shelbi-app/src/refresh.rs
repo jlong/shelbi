@@ -418,20 +418,23 @@ mod tests {
 
     #[test]
     fn request_does_not_block_on_a_slow_read() {
-        // A reader that takes 100ms must not stall `request()`.
-        let handle = spawn_refresher(|gen| {
-            std::thread::sleep(Duration::from_millis(100));
+        // A read still in flight must not stall `request()`. The reader holds
+        // until the test releases it, so the read not having finished when
+        // `request()` returns is the evidence, not how long it took: had it
+        // waited, the read would have finished on its fallback first.
+        let (release, held) = mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let handle = spawn_refresher(move |gen| {
+            let _ = held.recv_timeout(Duration::from_secs(10));
+            done.store(true, Ordering::Release);
             canned(gen)
         });
-        let t0 = Instant::now();
         assert!(handle.request());
-        let request_cost = t0.elapsed();
-        assert!(
-            request_cost < Duration::from_millis(50),
-            "request() should return immediately, took {request_cost:?}"
-        );
+        assert!(!finished.load(Ordering::Acquire), "request() waited on the read");
         // The snapshot still arrives, after the read completes.
-        let snap = handle.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(release);
+        let snap = handle.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(snap.taken_at.is_some());
     }
 
@@ -492,11 +495,18 @@ mod tests {
 
     #[test]
     fn stopping_without_waiting_returns_before_a_slow_read_finishes() {
+        // The read holds until the test releases it, so the read not having
+        // finished when stop + drop return is the evidence they didn't wait on
+        // it, not how long they took.
+        let (release, held) = mpsc::channel::<()>();
         let started = Arc::new(AtomicBool::new(false));
         let flag = started.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = finished.clone();
         let mut worker = spawn_worker(move |_| {
             flag.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(400));
+            let _ = held.recv_timeout(Duration::from_secs(10));
+            done.store(true, Ordering::Release);
         });
         assert!(worker.request());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -504,10 +514,10 @@ mod tests {
             assert!(Instant::now() < deadline, "the read never started");
             std::thread::sleep(Duration::from_millis(2));
         }
-        let t0 = Instant::now();
         worker.stop_without_waiting();
         drop(worker);
-        assert!(t0.elapsed() < Duration::from_millis(100), "took {:?}", t0.elapsed());
+        assert!(!finished.load(Ordering::Acquire), "stopping waited on the read");
+        drop(release);
     }
 
     #[test]
