@@ -26,6 +26,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-ssh-ui` | The switch, each machine's choice, and the dialog that asks first, in both clients and the CLI | Landed. Nothing was turned on at a real machine yet |
 | `tn-merge-main` | Current `main` (`de95918c`) in the umbrella, and what that changed here | Landed |
 | `tn-qa-c` | Part C on real machines, what that fixed, and the docs | Landed, with the checks under "Not checked" left |
+| `tailscale-ssh-live-qa` | Turning Tailscale SSH on and off for real, on a throwaway container, and what that fixed | Landed. The approval steps can't run on this tailnet |
 
 ## tn-relay-reason
 
@@ -1505,7 +1506,9 @@ undo, still haven't run for real. "Not checked" has the steps.
 ### Not checked
 
 Each needs something nobody has agreed to yet. `sandbox` is a home of its own
-(`SHELBI_ROOT`), never the live one.
+(`SHELBI_ROOT`), never the live one. `tailscale-ssh-live-qa` has since run the
+container steps, the operator check, the stopped SSH server and the old glibc. Its
+section says how they went, and why step 7's approvals couldn't run.
 
 - **Turning it on and off, and the undo.** Needs a container on devbox (q-001), a
   single-use ephemeral auth key in `~/.shelbi-tnqa-key` (q-002), and John to edit the
@@ -1576,3 +1579,101 @@ Each needs something nobody has agreed to yet. `sandbox` is a home of its own
 - `desktop/`: build, clippy with `-D warnings`, and every test.
 - `site/`: lint and build.
 - Captures are in the project's `scratch/tailnet-machines/tn-qa-c/`.
+
+## tailscale-ssh-live-qa: turning it on and off for real
+
+`tn-qa-c` changed no Tailscale setting anywhere, so turning a machine's Tailscale SSH
+server on and off, and the undo the machine runs by itself, had only run against a
+scripted `tailscale`. This pass ran them once for real, on throwaway LXD containers
+on devbox, from this Mac in a sandbox home (`SHELBI_ROOT`, with the live hub's
+sockets unset). Tailscale settings changed only inside the containers.
+
+### The rig
+
+- `tnqa`: Ubuntu 24.04, Tailscale 1.106.6, `openssh-server`, a user `qa` with this
+  Mac's key, joined with a single-use ephemeral key as `--operator=qa`.
+- This Mac is tagged (`tag:thirty-two-pixels`), and a tagged machine can only use
+  Tailscale SSH on tagged machines. Untagged, `tnqa` wasn't even among this Mac's
+  peers. John tagged it `tag:tnqa` and added a grant from `tag:thirty-two-pixels`
+  to it on every port, with no `ssh` rule. The undo listens on a tailnet port other
+  than 22, so a grant for port 22 only wouldn't have done.
+- Release v0.17.0 predates the lease (`__tailnet-lease`), so after the clean
+  install the container got this branch's own Linux build (cross-built with
+  `zig cc` for glibc 2.31).
+- Workers: a project with a workspace on `tnqa`, run by a fake agent that reports
+  to the hub every 10 seconds and logs each answer.
+- `tnqa-old`: Ubuntu 18.04 (glibc 2.27), reached through devbox, not on the
+  tailnet.
+
+### Checked live
+
+| Step | Result |
+|---|---|
+| 3. Setup on the clean container | Release 0.17.0 installed in 12 s |
+| Turning it on against that release | "The Shelbi on tnqa is too old to undo this. Update it first." Nothing changed |
+| 4. On, with no `ssh` rule | Refused in 12 s, with the rule to add (`tag:thirty-two-pixels` to `tag:tnqa`, user `qa`) and the narrower `tag:shelbi-hub` form. The container was on for about 4 s, then back to `false`. The SSH key still worked |
+| 5. The hub's `shelbi` SIGKILLed at "Signing in" | The container turned it back off 60 to 61 s after the kill (sampled every second): the 60 s lease. The SSH key still worked |
+| 6. On, with the rule | 8 s. On at the container 1 s after the change. This Mac had its host keys and signed in 6 s after it, with no refusal on the way |
+| A worker over it | Ran under `tailscaled be-child ssh`, and reported every 10 s over the Unix forward, all answered |
+| On, or off, with that worker running | Refused: "tnqa-worker is running on tnqa (w1). Turn this off when it's done." The server stayed on |
+| 6. Off, idle | 8 s. Off at the container 2 s in, then signed in with the key. Back to `plain`, and `turned_on_by_shelbi` cleared |
+| Open connections, at either change | Tailscale ended its own SSH sessions at once when turned off. The plain sessions open before a change are left half-open (below) |
+| `qa` not the operator | `tailscale set` as `qa` says "Access denied". Shelbi says the change needs sudo and gives the steps by hand. Nothing changed |
+| A stopped SSH server | "Connection refused. Turn on SSH on qa@tnqa ... `sudo systemctl enable --now ssh`", then "Tailscale reaches tnqa directly (12 ms), but nothing accepted SSH there." |
+| An old glibc (18.04) | "Shelbi 0.17.0 doesn't run on tnqa-old: ... `GLIBC_2.29' not found. Nothing on tnqa-old was changed." in 14 s. It left an empty `~/.shelbi/bin` (fixed) |
+
+### Fixed
+
+- **A turn whose command was killed left every `ssh` failing.** Step 5 killed the
+  hub's `shelbi` after it had switched its own connections to Tailscale SSH. The
+  machine undid the change, and with no daemon nothing switched them back, so the
+  next command said "Host key verification failed". `turn` and `check` now settle
+  the connection first, as `shelbi remote connect` already did
+  (`settle_before_connecting`). With a daemon, its tick did that already.
+- **A log line above the answer.** After a change closes the shared connection,
+  the next one found no master, or the old landing socket, and printed
+  `WARN reverse-forward probe failed; repairing`. That line is debug now. A repair
+  that fails is still reported, where it was.
+- **"Update it first" didn't say how.** The CLI adds "Run `shelbi machine setup
+  tnqa`, then this again." where the clients offer Set Up or Update.
+- **`off` on a busy machine asked first, then refused.** It refuses first now, as
+  `on` did.
+- **A refused setup left an empty `~/.shelbi/bin`.** The install script removes the
+  folders it made when nothing was installed in them.
+
+### Not checked
+
+- **Step 7, the approval in a browser and the off-again after 10 minutes.**
+  Tailscale refused a `"check"` rule here: `[ssh] "check" action does not support
+  tags in src`. Every machine on John's tailnet that would sign in is tagged, and
+  no machine was retagged for this. So `NeedsApproval`, its link, the 15 s keeps
+  and `NotApproved` after `MOST` have still only run against the fake. Where the
+  hub is tagged, as here, Tailscale can't ask for an approval at all.
+- **The hub's `tailscale` reading during the wait for host keys**, beyond the 6 s
+  seen once.
+- From `tn-qa-c`: a real sleep and wake, the desktop app's real window, and a Mac
+  with the open-source `tailscaled` or a NAS.
+
+### Found, and left alone
+
+- **A change strands the plain sessions that were open.** Shelbi closes its shared
+  connections on purpose, but by then port 22 is Tailscale's, so their end never
+  reaches the machine's `sshd`. Their sessions there, and the `shelbi relay` in
+  each, stay until TCP keepalive drops them, about 2 hours with `sshd`'s defaults.
+  They hold nothing. The dialog already says open connections will hang.
+- **Shelbi's shared connections leave a hub landing socket in the machine's
+  `/tmp`**, setup's too, as they always have. It isn't setup's own.
+- **A rule Shelbi suggests is never `"check"`**, and for a tagged hub it can't be,
+  so the approval path only matters for an untagged hub.
+
+### Verified
+
+- `cargo build`, and `cargo clippy --workspace --all-targets -- -D warnings`.
+- The tests of what changed: the CLI's `tailscale::ssh`, `shelbi-ssh`, and
+  `shelbi-orchestrator`'s `machine::`, which runs the install script against a
+  fake binary that wants a newer glibc.
+- Cleanup: both containers, their images, and the pool, network and profile
+  devices `lxd init` made are deleted, so LXD is as it was before. LXD itself
+  stays. The auth key was never printed, and is gone from this Mac, devbox and the
+  container. `tnqa` logged out of the tailnet. The host keys added to
+  `~/.ssh/known_hosts` and the sandbox home are gone.

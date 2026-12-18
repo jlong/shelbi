@@ -113,7 +113,7 @@ fn change(
     let progress = |turn, progress| tell(progress_line(name, turn, progress));
     let turned = |turn, result: Result<(), Failed>| match result {
         Ok(()) => Ok(View { phase: Phase::Done, ..View::ask(name, turn, 0) }.message().unwrap_or_default()),
-        Err(failed) => Err(anyhow!(failure(&failed))),
+        Err(failed) => Err(anyhow!(failure(name, &failed))),
     };
     let turn = |turn| turned(turn, actions.turn(&machine.host, name, turn, &|p| progress(turn, p), cancel));
     let choose = || {
@@ -139,6 +139,10 @@ fn change(
             }
         }
         (Some(Use::Off), Offers::Yes) if machine.is_ours => {
+            // As for on: nothing to agree to while it couldn't be done.
+            if let Some(busy) = &machine.busy {
+                bail!("{busy}. Turn this off when it's done.");
+            }
             match agrees(asks, &View::ask(name, Turn::Off, 0), tell)? {
                 Some(true) => turn(Turn::Off),
                 _ => Ok(format!("{}. {name} still accepts Tailscale SSH, which Shelbi turned on there.", choose()?)),
@@ -172,9 +176,14 @@ fn progress_line(name: &str, turn: Turn, progress: Progress) -> String {
     }
 }
 
-/// What went wrong, what to do by hand, and the rule.
-fn failure(failed: &Failed) -> String {
+/// What went wrong, what to do by hand, and the rule. `name` is the machine's
+/// name in the project.
+fn failure(name: &str, failed: &Failed) -> String {
     let mut out = failed.message.clone();
+    // The clients' Set Up and Update buttons.
+    if failed.setup.is_some() {
+        out += &format!("\n\nRun `shelbi machine setup {name}`, then this again.");
+    }
     for (n, step) in failed.steps.iter().enumerate() {
         out += &format!("\n\n{}. {}", n + 1, step.text);
         if let Some(copy) = step.copy {
@@ -201,6 +210,7 @@ fn failure(failed: &Failed) -> String {
 mod tests {
     use std::cell::RefCell;
 
+    use shelbi_app::launch::setup::SetupKind;
     use shelbi_app::settings::tailscale_ssh::test_support::{by_hand, machine, refused, FakeSsh};
 
     use super::*;
@@ -260,6 +270,13 @@ mod tests {
         let mac2 = machine("mac2", Offers::Cant(tailnet::ssh::WhyNot::App));
         let said = run(FakeSsh::default(), &mac2, Some(Use::On), true, None).said.unwrap_err();
         assert_eq!(said, "mac2: No · uses the Tailscale app, which can't accept it");
+
+        // Found live: off said what it would do, and only then that it couldn't.
+        let ours = Machine { is_ours: true, ..machine("ohmacky", Offers::Yes) };
+        let busy = Machine { busy: Some("fix-login is running on ohmacky (delta)".into()), ..ours };
+        let ran = run(FakeSsh::default(), &busy, Some(Use::Off), true, None);
+        assert_eq!(ran.said.unwrap_err(), "fix-login is running on ohmacky (delta). Turn this off when it's done.");
+        assert_eq!((ran.told.as_str(), ran.calls), ("", Vec::<String>::new()));
     }
 
     #[test]
@@ -287,6 +304,10 @@ mod tests {
         for (failed, parts) in [
             (refused("ohmacky"), vec!["Or allow only this computer", "tag:shelbi-hub", "iphone-14-pro"]),
             (by_hand("ohmacky"), vec!["2. At ohmacky itself", "     sudo tailscale set --ssh\n", ACCESS_CONTROLS]),
+            (
+                Failed { setup: Some(SetupKind::Update { from: "0.17.0".into() }), ..by_hand("ohmacky") },
+                vec!["\n\nRun `shelbi machine setup ohmacky`, then this again.\n\n1. Add the rule"],
+            ),
         ] {
             let fake = FakeSsh::default();
             fake.answer(&[], Err(failed));
