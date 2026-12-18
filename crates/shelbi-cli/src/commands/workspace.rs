@@ -615,24 +615,31 @@ fn stop(project: &str, name: &str, keep_task: bool) -> Result<()> {
     // there's no window for the churn loop. `--keep-task` skips this entirely
     // (a bare pane bounce that resume is meant to bring back).
     if !keep_task {
-        // A review slot serves a handoff-category task that lives in the review
-        // column, not `in_progress`. Releasing it to `todo` (the dev-slot path
-        // below) would be wrong — it belongs in review — and leaving it
-        // assigned makes the stranded-slot resume relaunch the pane on the next
-        // tick (the churn loop). So *park* it: unassign it from the slot and
-        // mark it so neither the auto-loader nor the resume re-grabs it. It
-        // stays in the review column, and the slot returns to idle.
-        if p.effective_tags(workspace).contains("review") {
-            for id in park_review_workspace_tasks(project, name)? {
-                println!("✓ {id} unloaded from review (parked — won't auto-reload)");
+        let review_slot = p.effective_tags(workspace).contains("review");
+        let report = release_workspace_issues(&p, name, review_slot).map_err(|e| {
+            anyhow!(
+                "{name} is still running: reading its issues failed, so nothing was \
+                 released and its session was not stopped: {e}"
+            )
+        })?;
+        report.print(name);
+        if !report.failed.is_empty() {
+            if !report.changed_any() {
+                return Err(anyhow!(still_running_message(name, &report)));
             }
-        }
-        // Also release any in-progress task assigned here. Normally a review
-        // slot holds none, but running this unconditionally reconciles a slot
-        // whose state diverged (an in-progress card still pinned to it) rather
-        // than leaving it dangling.
-        for id in release_workspace_tasks(project, name)? {
-            println!("✓ {id} released → todo (was assigned to {name})");
+            // An issue already went back to todo (or left its review slot), so
+            // the agent must not keep working on it: stop the session anyway,
+            // then fail on the issues that could not be released.
+            orch_workspace::kill_workspace_pane(
+                project,
+                &host,
+                &addr,
+                &workspace.name,
+                KillReason::Stop,
+            )
+            .map_err(|e| anyhow!(e))?;
+            println!("✓ {name} pane stopped");
+            return Err(anyhow!(stopped_with_failures_message(name, &report)));
         }
     }
 
@@ -647,26 +654,196 @@ fn stop(project: &str, name: &str, keep_task: bool) -> Result<()> {
     Ok(())
 }
 
-/// Park every review-column task assigned to `workspace_name`: unassign it and
-/// set its parked marker so the auto-loader and the stranded-slot resume leave
-/// it alone. Returns the parked task ids. There is normally at most one, but a
-/// diverged board is reconciled by parking them all. Used by [`stop`] on a
-/// `review`-tagged slot.
-fn park_review_workspace_tasks(project: &str, workspace_name: &str) -> Result<Vec<String>> {
-    let store = shelbi_state::issue_store_for(project).map_err(|e| anyhow!(e))?;
-    let review = store
-        .list_in_status(&Column::review())
-        .map_err(|e| anyhow!(e))?;
-    let mut parked = Vec::new();
-    for tf in review {
-        if tf.task.assigned_to.as_deref() != Some(workspace_name) {
-            continue;
-        }
-        let id = tf.task.id.clone();
-        store.park_review(&id).map_err(|e| anyhow!(e))?;
-        parked.push(id);
+/// What stopping a workspace did to the issues assigned to it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Release {
+    /// Review issues unloaded from a review slot (unassigned and parked).
+    parked: Vec<String>,
+    /// In-progress issues moved back to todo and unassigned.
+    released: Vec<String>,
+    /// Issues the board listed for this workspace that the live read showed
+    /// somewhere else, with why. Left exactly as they are.
+    left: Vec<(String, String)>,
+    /// Issues that could not be checked or released, with the error.
+    failed: Vec<(String, String)>,
+}
+
+impl Release {
+    /// Whether any issue was changed: one released to todo or parked.
+    fn changed_any(&self) -> bool {
+        !self.parked.is_empty() || !self.released.is_empty()
     }
-    Ok(parked)
+
+    fn print(&self, name: &str) {
+        for id in &self.parked {
+            println!("✓ {id} unloaded from review (parked — won't auto-reload)");
+        }
+        for id in &self.released {
+            println!("✓ {id} released → todo (was assigned to {name})");
+        }
+        for (id, why) in &self.left {
+            println!("· {id} left as it is: {why}");
+        }
+    }
+
+    fn failure_lines(&self) -> String {
+        self.failed
+            .iter()
+            .map(|(id, e)| format!("  {id}: {e}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The error for a stop that released nothing because an issue failed: the
+/// session is left running, and the command says so.
+fn still_running_message(name: &str, report: &Release) -> String {
+    format!(
+        "{name} is still running: releasing its issue failed, so its session was not stopped.\n\
+         {}\n\
+         Run `shelbi workspace stop {name}` again once the cause is fixed.",
+        report.failure_lines()
+    )
+}
+
+/// The error for a stop that released some issues and failed on others: the
+/// session was stopped, and the failed issues may still name the workspace.
+fn stopped_with_failures_message(name: &str, report: &Release) -> String {
+    format!(
+        "{name} was stopped, but releasing some of its issues failed; they may still \
+         be assigned to {name}:\n{}",
+        report.failure_lines()
+    )
+}
+
+/// Release the issues assigned to `workspace_name` before its session stops:
+/// on a review slot, park its review issue; on any slot, move its in-progress
+/// issue back to todo.
+///
+/// The board only *proposes* the issues: the CLI's board (the daemon's
+/// `board-index.json` on a tracker, with owners from the assignment overlay)
+/// can lag, and the per-process `board-snapshot.json` the store's
+/// `list_in_status` serves to a CLI one-shot can be days old. An issue that
+/// merged since still reads as in progress there, and its assignment marker
+/// still names the workspace that built it, so releasing from the list alone
+/// once reopened a Done issue to todo. Each proposed issue is read live first
+/// ([`release_from_board`]), and only one still in the expected column and
+/// still assigned here is changed.
+fn release_workspace_issues(
+    project: &shelbi_core::Project,
+    workspace_name: &str,
+    review_slot: bool,
+) -> Result<Release> {
+    let mut board = super::read_open_board_for_cli(&project.name)?;
+    shelbi_state::fold_assignment_overlay(&project.name, &project.issue_tracker, &mut board);
+    let store = shelbi_state::issue_store_for(&project.name).map_err(|e| anyhow!(e))?;
+    Ok(release_from_board(
+        &project.name,
+        store.as_ref(),
+        &board,
+        workspace_name,
+        review_slot,
+    ))
+}
+
+/// The core of [`release_workspace_issues`]: `board` names the candidates,
+/// `store` is read live for each before anything is written.
+///
+/// A review slot's review issues are parked (unassigned and marked so neither
+/// the auto-loader nor the stranded-slot resume re-grabs them); they stay in
+/// review. In-progress issues go back to todo. The in-progress pass runs on a
+/// review slot too, so a slot whose state diverged is reconciled rather than
+/// left with a dangling card. There is normally at most one issue of either.
+fn release_from_board(
+    project: &str,
+    store: &dyn shelbi_state::IssueStore,
+    board: &[shelbi_state::IssueFile],
+    workspace_name: &str,
+    review_slot: bool,
+) -> Release {
+    let mine = |column: &Column| -> Vec<String> {
+        board
+            .iter()
+            .filter(|tf| {
+                tf.task.column == *column && tf.task.assigned_to.as_deref() == Some(workspace_name)
+            })
+            .map(|tf| tf.task.id.clone())
+            .collect()
+    };
+    let mut out = Release::default();
+
+    if review_slot {
+        let review = Column::review();
+        for id in mine(&review) {
+            match still_held(store, &id, &review, workspace_name) {
+                Err(e) => out.failed.push((id, e)),
+                Ok(Some(why)) => out.left.push((id, why)),
+                Ok(None) => match store.park_review(&id) {
+                    Ok(_) => out.parked.push(id),
+                    Err(e) => out.failed.push((id, e.to_string())),
+                },
+            }
+        }
+    }
+
+    let in_progress = Column::in_progress();
+    for id in mine(&in_progress) {
+        match still_held(store, &id, &in_progress, workspace_name) {
+            Err(e) => out.failed.push((id, e)),
+            Ok(Some(why)) => out.left.push((id, why)),
+            Ok(None) => {
+                // Unassign + move-to-todo in one atomic locked write. A prior
+                // unassign-then-move split could crash between the two writes
+                // and strand the card unowned-but-still-in-progress, where the
+                // owner-keyed recovery scan would never see it again (F18).
+                match store.move_status_and_unassign(&id, &Column::todo(), "workspace:stop") {
+                    Ok(moved) => {
+                        if let Some(shelbi_state::StatusMove { from, to, workflow }) = moved {
+                            if let Err(e) = shelbi_state::append_task_event(
+                                project,
+                                &id,
+                                &workflow,
+                                from,
+                                to,
+                                "workspace:stop",
+                            ) {
+                                eprintln!("warning: append_task_event failed: {e}");
+                            }
+                        }
+                        out.released.push(id);
+                    }
+                    Err(e) => out.failed.push((id, e.to_string())),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read issue `id` live and say why it must be left alone, or `None` when it is
+/// still in `column` and still assigned to `workspace_name`. `Err` when the
+/// read fails: an issue whose status can't be confirmed is never written.
+fn still_held(
+    store: &dyn shelbi_state::IssueStore,
+    id: &str,
+    column: &Column,
+    workspace_name: &str,
+) -> std::result::Result<Option<String>, String> {
+    let tf = match store.get(id) {
+        Ok(Some(tf)) => tf,
+        Ok(None) => return Ok(Some("it is no longer on the board".to_string())),
+        Err(e) => return Err(format!("reading its current status failed: {e}")),
+    };
+    if tf.task.column != *column {
+        return Ok(Some(format!("it is in {} now", tf.task.column.as_str())));
+    }
+    match tf.task.assigned_to.as_deref() {
+        Some(owner) if owner == workspace_name => Ok(None),
+        Some(owner) => Ok(Some(format!("it is assigned to {owner} now"))),
+        None => Ok(Some(format!(
+            "it is no longer assigned to {workspace_name}"
+        ))),
+    }
 }
 
 fn status(project: &str, name: Option<&str>) -> Result<()> {
@@ -765,41 +942,6 @@ fn format_ago(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
     } else {
         format!("{}d", s / 86_400)
     }
-}
-
-/// Unassign and move-to-todo every in-flight task currently owned by
-/// `workspace_name`. Returns the released task ids in the order they were
-/// processed. There should be at most one, but if state diverged we
-/// release them all so the board doesn't keep dangling cards pointing at
-/// a dead pane.
-fn release_workspace_tasks(project: &str, workspace_name: &str) -> Result<Vec<String>> {
-    let store = shelbi_state::issue_store_for(project).map_err(|e| anyhow!(e))?;
-    let in_progress = store
-        .list_in_status(&Column::in_progress())
-        .map_err(|e| anyhow!(e))?;
-    let mut released = Vec::new();
-    for tf in in_progress {
-        if tf.task.assigned_to.as_deref() != Some(workspace_name) {
-            continue;
-        }
-        let id = tf.task.id.clone();
-        // Unassign + move-to-todo in one atomic locked write. A prior
-        // unassign-then-move split could crash between the two writes and
-        // strand the card unowned-but-still-in-progress, where the
-        // owner-keyed recovery scan would never see it again (F18).
-        let moved = store
-            .move_status_and_unassign(&id, &Column::todo(), "workspace:stop")
-            .map_err(|e| anyhow!(e))?;
-        if let Some(shelbi_state::StatusMove { from, to, workflow }) = moved {
-            if let Err(e) =
-                shelbi_state::append_task_event(project, &id, &workflow, from, to, "workspace:stop")
-            {
-                eprintln!("warning: append_task_event failed: {e}");
-            }
-        }
-        released.push(id);
-    }
-    Ok(released)
 }
 
 #[cfg(test)]
@@ -1338,8 +1480,12 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
         .unwrap();
         shelbi_state::save_task("p", &make_task("a", Column::todo(), 0, None), "").unwrap();
 
-        let released = release_workspace_tasks("p", "alice").unwrap();
-        assert_eq!(released, vec!["fix-login"]);
+        let report = release_for("p", "alice");
+        assert_eq!(report.released, vec!["fix-login"]);
+        assert!(
+            report.left.is_empty() && report.failed.is_empty(),
+            "{report:?}"
+        );
 
         let fix = shelbi_state::load_task("p", "fix-login").unwrap();
         assert_eq!(fix.task.column, Column::todo());
@@ -1408,9 +1554,279 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
         register_project(&home, "p");
         shelbi_state::save_task("p", &make_task("a", Column::todo(), 0, None), "").unwrap();
 
-        let released = release_workspace_tasks("p", "alice").unwrap();
-        assert!(released.is_empty());
+        let report = release_for("p", "alice");
+        assert_eq!(report, Release::default());
 
         std::env::remove_var("SHELBI_HOME");
+    }
+
+    /// Release `ws`'s issues on dev slot terms (no review parking), as `stop`.
+    fn release_for(project: &str, ws: &str) -> Release {
+        let p = shelbi_state::load_project(project).unwrap();
+        release_workspace_issues(&p, ws, false).unwrap()
+    }
+
+    fn board_entry(id: &str, column: Column, assigned_to: Option<&str>) -> shelbi_state::IssueFile {
+        shelbi_state::IssueFile {
+            task: make_task(id, column, 0, assigned_to),
+            body: String::new(),
+            tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
+        }
+    }
+
+    /// The reported bug: a Done (and a Review) issue still assigned to the
+    /// workspace, which a lagging board lists as in progress. `stop` releases
+    /// only the issue the workspace is working on now; the finished ones keep
+    /// their column and owner, because the live read shows where they are.
+    #[test]
+    fn release_leaves_finished_issues_still_assigned_to_the_workspace_alone() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        register_project(&home, "p");
+
+        shelbi_state::save_task(
+            "p",
+            &make_task("merged", Column::done(), 0, Some("alice")),
+            "",
+        )
+        .unwrap();
+        shelbi_state::save_task(
+            "p",
+            &make_task("handed-off", Column::review(), 0, Some("alice")),
+            "",
+        )
+        .unwrap();
+        shelbi_state::save_task(
+            "p",
+            &make_task("current", Column::in_progress(), 0, Some("alice")),
+            "",
+        )
+        .unwrap();
+
+        // The board as a stale snapshot would list it: all three in progress.
+        let stale = vec![
+            board_entry("merged", Column::in_progress(), Some("alice")),
+            board_entry("handed-off", Column::in_progress(), Some("alice")),
+            board_entry("current", Column::in_progress(), Some("alice")),
+        ];
+        let store = shelbi_state::issue_store_for("p").unwrap();
+        let report = release_from_board("p", store.as_ref(), &stale, "alice", false);
+
+        assert_eq!(report.released, vec!["current"]);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(
+            report.left,
+            vec![
+                ("merged".to_string(), "it is in done now".to_string()),
+                ("handed-off".to_string(), "it is in review now".to_string()),
+            ]
+        );
+        let merged = shelbi_state::load_task("p", "merged").unwrap();
+        assert_eq!(merged.task.column, Column::done());
+        assert_eq!(merged.task.assigned_to.as_deref(), Some("alice"));
+        let handed_off = shelbi_state::load_task("p", "handed-off").unwrap();
+        assert_eq!(handed_off.task.column, Column::review());
+        assert_eq!(handed_off.task.assigned_to.as_deref(), Some("alice"));
+        let current = shelbi_state::load_task("p", "current").unwrap();
+        assert_eq!(current.task.column, Column::todo());
+        assert_eq!(current.task.assigned_to, None);
+
+        // Read from the real board, the finished issues are never candidates.
+        shelbi_state::save_task(
+            "p",
+            &make_task("current-2", Column::in_progress(), 0, Some("alice")),
+            "",
+        )
+        .unwrap();
+        let report = release_for("p", "alice");
+        assert_eq!(report.released, vec!["current-2"]);
+        assert!(report.left.is_empty(), "{report:?}");
+        assert_eq!(
+            shelbi_state::load_task("p", "merged").unwrap().task.column,
+            Column::done()
+        );
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The incident on a GitHub board: the board index (like the stale
+    /// `board-snapshot.json` the store served before) lists a merged issue as
+    /// in progress, and its assignment marker still names the workspace that
+    /// built it. The live read finds it closed as done, so no write is sent:
+    /// it is never reopened to todo.
+    #[test]
+    fn release_never_reopens_a_done_github_issue_a_stale_board_lists_as_in_progress() {
+        use std::sync::{Arc, Mutex};
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        register_github_project_with_slots(&home, "gw");
+        let mut idx = shelbi_state::BoardIndex::fresh(vec![board_entry(
+            "remote-job-run-hub",
+            Column::in_progress(),
+            Some("alpha"),
+        )]);
+        idx.repo = Some(shelbi_state::github_board_repo("owner/repo"));
+        idx.numbers.insert("remote-job-run-hub".to_string(), 2796);
+        shelbi_state::write_board_index("gw", &idx).unwrap();
+        shelbi_state::set_task_assignment("gw", "remote-job-run-hub", Some("alpha")).unwrap();
+
+        let done = r#"{"number":2796,"title":"Remote job run","body":"","state":"closed","state_reason":"completed","labels":[{"name":"shelbi:id/remote-job-run-hub"},{"name":"shelbi:status/done"}],"created_at":"2026-12-14T00:00:00Z","updated_at":"2026-12-15T20:56:57Z"}"#;
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let rec = Arc::clone(&calls);
+        shelbi_state::set_test_gh_runner(move |args| {
+            let line = args.join(" ");
+            rec.lock().unwrap().push(line.clone());
+            if line.contains("-X GET") && line.contains("repos/owner/repo/issues/2796") {
+                Ok(done.to_string())
+            } else {
+                Err(shelbi_core::Error::Other(format!(
+                    "unexpected gh call: {line}"
+                )))
+            }
+        });
+
+        let p = shelbi_state::load_project("gw").unwrap();
+        let report = release_workspace_issues(&p, "alpha", false).unwrap();
+        shelbi_state::clear_test_gh_runner();
+
+        assert!(report.released.is_empty(), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(
+            report.left,
+            vec![(
+                "remote-job-run-hub".to_string(),
+                "it is in done now".to_string()
+            )]
+        );
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("PATCH") || c.contains("POST") || c.contains("PUT")),
+            "a done issue must get no write: {calls:?}"
+        );
+        assert_eq!(
+            shelbi_state::get_task_assignment("gw", "remote-job-run-hub")
+                .unwrap()
+                .as_deref(),
+            Some("alpha"),
+            "nothing about the finished issue changes"
+        );
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An issue whose status can't be read is never written, and with nothing
+    /// released `stop` leaves the session running and says so.
+    #[test]
+    fn release_failure_changes_nothing_and_stop_says_the_session_still_runs() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        register_project(&home, "p");
+        shelbi_state::save_task(
+            "p",
+            &make_task("current", Column::in_progress(), 0, Some("alice")),
+            "",
+        )
+        .unwrap();
+        // Make the live read fail: the card on disk no longer parses.
+        let path = shelbi_state::task_path("p", "current").unwrap();
+        std::fs::write(&path, "---\nnot: [valid\n---\n").unwrap();
+
+        let board = vec![board_entry("current", Column::in_progress(), Some("alice"))];
+        let store = shelbi_state::issue_store_for("p").unwrap();
+        let report = release_from_board("p", store.as_ref(), &board, "alice", false);
+
+        assert!(report.released.is_empty(), "{report:?}");
+        assert!(!report.changed_any());
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(report.failed[0].0, "current");
+        assert!(
+            report.failed[0]
+                .1
+                .starts_with("reading its current status failed"),
+            "{report:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "---\nnot: [valid\n---\n",
+            "the card is untouched"
+        );
+
+        let msg = still_running_message("alice", &report);
+        assert!(msg.starts_with("alice is still running"), "{msg}");
+        assert!(msg.contains("its session was not stopped"), "{msg}");
+        assert!(
+            msg.contains("  current: reading its current status failed"),
+            "{msg}"
+        );
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_partial_release_failure_says_the_session_was_stopped() {
+        let report = Release {
+            released: vec!["current".to_string()],
+            failed: vec![("other".to_string(), "HTTP 502".to_string())],
+            ..Release::default()
+        };
+        assert!(report.changed_any());
+        let msg = stopped_with_failures_message("alpha", &report);
+        assert!(msg.starts_with("alpha was stopped"), "{msg}");
+        assert!(msg.contains("  other: HTTP 502"), "{msg}");
+    }
+
+    /// On a review slot, a review issue the stale board lists that has since
+    /// merged is not parked; one still serving here is.
+    #[test]
+    fn review_slot_parks_only_the_issue_still_in_review() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        register_project(&home, "p");
+        shelbi_state::save_task(
+            "p",
+            &make_task("merged", Column::done(), 0, Some("rev")),
+            "",
+        )
+        .unwrap();
+        shelbi_state::save_task(
+            "p",
+            &make_task("serving", Column::review(), 0, Some("rev")),
+            "",
+        )
+        .unwrap();
+
+        let stale = vec![
+            board_entry("merged", Column::review(), Some("rev")),
+            board_entry("serving", Column::review(), Some("rev")),
+        ];
+        let store = shelbi_state::issue_store_for("p").unwrap();
+        let report = release_from_board("p", store.as_ref(), &stale, "rev", true);
+
+        assert_eq!(report.parked, vec!["serving"]);
+        assert_eq!(
+            report.left,
+            vec![("merged".to_string(), "it is in done now".to_string())]
+        );
+        let merged = shelbi_state::load_task("p", "merged").unwrap();
+        assert_eq!(merged.task.column, Column::done());
+        assert_eq!(merged.task.assigned_to.as_deref(), Some("rev"));
+        assert!(!shelbi_state::is_task_parked("p", "merged").unwrap_or(false));
+        let serving = shelbi_state::load_task("p", "serving").unwrap();
+        assert_eq!(serving.task.column, Column::review());
+        assert_eq!(serving.task.assigned_to, None);
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

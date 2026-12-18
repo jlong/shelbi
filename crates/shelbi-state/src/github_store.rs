@@ -1456,7 +1456,7 @@ impl IssueStore for GitHubStore {
                 self.repo, after.state, desired_state
             )));
         }
-        if state_changed && after.state_reason.as_deref() != desired_reason {
+        if state_changed && !reason_applied(desired_reason, after.state_reason.as_deref()) {
             return Err(Error::Other(format!(
                 "issue `{id}` in {}: move did not apply — state_reason is `{:?}`, expected `{:?}`",
                 self.repo, after.state_reason, desired_reason
@@ -5255,6 +5255,18 @@ fn terminal_reason(col: &Column) -> Option<&'static str> {
     }
 }
 
+/// Whether a state-changing move's `state_reason` reads as applied. A close
+/// must carry the reason it asked for (`completed` / `not_planned`). A reopen
+/// asks for none, and GitHub answers with `reopened` (older responses, and
+/// GitHub Enterprise, send `null`), so either is a reopen that landed: the
+/// state and the status label, checked before this, are what prove it.
+fn reason_applied(desired: Option<&str>, applied: Option<&str>) -> bool {
+    match desired {
+        Some(want) => applied == Some(want),
+        None => matches!(applied, None | Some("reopened")),
+    }
+}
+
 /// The full `shelbi:status/<id>` label name for a column.
 fn status_label_name(col: &Column) -> String {
     format!("{STATUS_LABEL_PREFIX}{}", col.as_str())
@@ -7377,6 +7389,39 @@ pub(crate) mod tests {
         let calls = calls.lock().unwrap();
         let patch = call_containing(&calls, &["-X PATCH", "state=open"]).expect("reopen PATCH");
         assert!(patch.contains("labels[]=shelbi:status/in-progress"));
+    }
+
+    /// GitHub answers a reopen with `state_reason: "reopened"`. That is the
+    /// reopen succeeding, not a failed move: moving a done issue back to todo on
+    /// purpose used to error with "state_reason is `Some(\"reopened\")`,
+    /// expected `None`" after the PATCH had already reopened it.
+    #[test]
+    fn move_status_accepts_reopened_as_the_reason_for_a_reopen() {
+        let _home = HomeGuard::new("move-reopen-reason");
+        let issue = r#"{"number":7,"title":"T","body":"","state":"closed","state_reason":"completed","labels":[{"name":"shelbi:id/t"},{"name":"shelbi:status/done"}],"created_at":"2026-08-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let after = r#"{"number":7,"title":"T","body":"","state":"open","state_reason":"reopened","labels":[{"name":"shelbi:id/t"},{"name":"shelbi:status/todo"}],"created_at":"2026-08-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let (store, calls) = recording_store(issue, issue, "", after);
+        let mv = store
+            .move_status("t", &Column::todo(), "user:move")
+            .unwrap()
+            .expect("moved");
+        assert_eq!(mv.from, Column::done());
+        assert_eq!(mv.to, Column::todo());
+        let calls = calls.lock().unwrap();
+        let patch = call_containing(&calls, &["-X PATCH", "state=open"]).expect("reopen PATCH");
+        assert!(!patch.contains("state_reason"), "a reopen sends no reason: {patch}");
+    }
+
+    #[test]
+    fn reason_applied_wants_the_close_reason_and_takes_reopened_for_a_reopen() {
+        assert!(reason_applied(Some("completed"), Some("completed")));
+        assert!(!reason_applied(Some("completed"), Some("not_planned")));
+        assert!(!reason_applied(Some("completed"), None));
+        assert!(reason_applied(None, None));
+        assert!(reason_applied(None, Some("reopened")));
+        // An issue still reading as closed-for-a-reason after a reopen was not
+        // reopened; the state check catches it first, and this agrees.
+        assert!(!reason_applied(None, Some("completed")));
     }
 
     #[test]
