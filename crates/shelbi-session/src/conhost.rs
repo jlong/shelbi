@@ -17,9 +17,8 @@
 #![cfg(windows)]
 
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -31,7 +30,6 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::emulator::ScreenGrid;
 
@@ -64,13 +62,18 @@ pub fn conpty_in_use() -> String {
 
 /// Read conhost's screen through the helper: `exe` is the `shelbi` binary,
 /// `pid` a process attached to the session's pseudoconsole (its child).
+///
+/// The helper never shows a window. The session runs detached with a console
+/// that has no window, and [`shelbi_core::platform::command`] lets the helper
+/// share it; a caller with no console at all gets `CREATE_NO_WINDOW` from it
+/// instead. The helper leaves whichever console it starts on before it
+/// attaches to the session's pseudoconsole, and ignores Ctrl+C while it reads.
 pub fn probe(exe: &Path, pid: u32) -> Result<ScreenGrid> {
-    let mut child = Command::new(exe)
+    let mut child = shelbi_core::platform::command(exe)
         .args([HELPER_COMMAND, &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .context("starting the conhost helper")?;
     let deadline = Instant::now() + PROBE_TIMEOUT;
