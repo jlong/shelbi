@@ -21,7 +21,9 @@ use shelbi_state::AppTools;
 
 use crate::nav::View;
 pub use crate::task_rows::InfoRows;
-use crate::view::{ReviewRow, ReviewState, WorkspaceRow};
+use crate::overlay::review_confirm::{Dialog, Slot as DialogSlot};
+use crate::source::ReviewSlot;
+use crate::view::{bump_waiting_message, ReviewBumpNote, ReviewRow, ReviewState, WorkspaceRow};
 use crate::ReviewRole;
 
 /// The panel's status header, beside the back button (the TUI's wording).
@@ -910,14 +912,51 @@ impl ReviewPanelState {
 pub enum ReviewTarget {
     /// Loaded on a review slot: open it.
     Serving(Box<ReviewInfo>),
-    /// In the review column but on no slot yet. `free_slots` are the review
-    /// slots nothing occupies; `total_slots` tells "every slot is busy" from
-    /// "no review workspace is configured".
-    Queued {
-        title: String,
-        free_slots: Vec<String>,
-        total_slots: usize,
-    },
+    /// In the review column but on no slot yet. `slots` are every review
+    /// slot, with what each serves and whether its agent is busy: a free one
+    /// loads, an occupied one bumps (`bump-queued-review`). None means no
+    /// review workspace is configured.
+    Queued { title: String, slots: Vec<ReviewSlot> },
+}
+
+/// The "Load for review" dialog's rows for `task` over `slots`: each slot with
+/// its occupant (title), whether its agent is busy, and any pending bump it
+/// would replace. A slot holding `task` itself reads free (a re-load there is
+/// a resume, not a bump), and a pending bump of `task` itself isn't one it
+/// replaces.
+pub fn dialog_slots(task: &str, slots: &[ReviewSlot]) -> Vec<DialogSlot> {
+    slots
+        .iter()
+        .map(|s| {
+            let occupant = s.occupant.as_ref().filter(|o| o.task_id != task);
+            DialogSlot {
+                name: s.name.clone(),
+                occupant: occupant.map(|o| o.title.clone()),
+                busy: occupant.and_then(|o| o.busy),
+                pending: s.pending.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The dialog a Queued for review row with a pending (or failed) bump opens:
+/// the wait, with Stop waiting / Keep waiting, or the failure, with Pick again
+/// / Dismiss.
+pub fn bump_dialog(note: &ReviewBumpNote) -> Dialog {
+    if note.is_waiting() {
+        Dialog::waiting(note.title.clone(), note.message())
+    } else {
+        Dialog::failed(note.title.clone(), note.message())
+    }
+}
+
+/// How a bump request landed (the daemon's reply to `ReviewSessionOp::Bump`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bumped {
+    /// Loading now: its `ReviewOpened` opens it, as a load's does.
+    Loaded,
+    /// The workspace's agent is mid-turn: the hub swaps when it's done.
+    Waiting,
 }
 
 /// What the host should do next.
@@ -928,33 +967,37 @@ pub enum LoadStep {
     Resolve(String),
     /// Open the review view.
     Open(Box<ReviewInfo>),
-    /// Ask which free slot to load `task` onto (the "Load for review" dialog).
+    /// Ask which slot to load `task` onto (the "Load for review" dialog over
+    /// every review slot).
     AskSlot {
         task: String,
         title: String,
-        free_slots: Vec<String>,
+        slots: Vec<DialogSlot>,
     },
     /// No review workspace is configured: report it.
     NoSlots { task: String, title: String },
-    /// Every review slot is busy: report it and load nothing. The task stays
-    /// queued (pending-load), and the daemon's auto-loader puts it on the
-    /// next slot that frees.
-    Busy { task: String, title: String },
-    /// Load `task` onto `slot` through the daemon, then call
+    /// Load `task` onto the free `slot` through the daemon, then call
     /// [`ReviewLoader::loaded`].
     Load { task: String, slot: String },
+    /// Bump `task` onto the occupied `slot` through the daemon
+    /// (`ReviewSessionOp::Bump`), then call [`ReviewLoader::bumped`] with
+    /// `title` (the issue's, as the dialog named it).
+    Bump { task: String, title: String, slot: String },
+    /// The bump waits for the slot's agent: show `message` (with a spinner)
+    /// until the sidebar's bump note takes over.
+    Waiting { task: String, message: String },
     /// Report a failure.
     Failed(String),
 }
 
 /// The review-open flow, the TUI's (`rt-tui-review-load-queued`) as data:
 /// resolve whether the task is serving or queued; open a serving one; ask
-/// which free slot to load a queued one onto, or report that none is free;
-/// load it through the daemon; then open it when the daemon announces the slot
-/// serving (`ReviewOpened`). Only a load this client started opens anything:
-/// a background `ReviewOpened` (another client's load, the poller's resume or
-/// auto-load) never takes the view. One resolve and one load at a time; a
-/// result for a task the flow has moved past is dropped.
+/// which slot to load a queued one onto (a free one loads, an occupied one
+/// bumps); load it through the daemon; then open it when the daemon announces
+/// the slot serving (`ReviewOpened`). Only a load this client started opens
+/// anything: a background `ReviewOpened` (another client's load, the poller's
+/// resume, auto-load or completed bump) never takes the view. One resolve and
+/// one load at a time; a result for a task the flow has moved past is dropped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewLoader {
     /// The task a resolve is running for.
@@ -963,6 +1006,9 @@ pub struct ReviewLoader {
     loading: Option<String>,
     /// The task this client loaded, waiting for its `ReviewOpened`.
     pending: Option<String>,
+    /// The slots the dialog was last asked over, for which task and title: what
+    /// tells a load from a bump when one is chosen.
+    asked: Option<(String, String, Vec<DialogSlot>)>,
 }
 
 impl ReviewLoader {
@@ -989,22 +1035,14 @@ impl ReviewLoader {
                 }
                 LoadStep::Open(info)
             }
-            Ok(ReviewTarget::Queued {
-                title,
-                free_slots,
-                total_slots,
-            }) => {
+            Ok(ReviewTarget::Queued { title, slots }) => {
                 let task = task.to_string();
-                if !free_slots.is_empty() {
-                    LoadStep::AskSlot {
-                        task,
-                        title,
-                        free_slots,
-                    }
-                } else if total_slots == 0 {
+                if slots.is_empty() {
                     LoadStep::NoSlots { task, title }
                 } else {
-                    LoadStep::Busy { task, title }
+                    let slots = dialog_slots(&task, &slots);
+                    self.asked = Some((task.clone(), title.clone(), slots.clone()));
+                    LoadStep::AskSlot { task, title, slots }
                 }
             }
             Err(e) => {
@@ -1016,15 +1054,46 @@ impl ReviewLoader {
         }
     }
 
-    /// The user picked `slot` for `task` in the "Load for review" dialog. The
-    /// task is pending from here, so a `ReviewOpened` that lands before the
-    /// load's reply still opens it.
+    /// The user picked `slot` for `task` in the "Load for review" dialog: a
+    /// load onto a free slot, a bump onto an occupied one. The task is pending
+    /// from here, so a `ReviewOpened` that lands before the reply still opens
+    /// it.
     pub fn slot_chosen(&mut self, task: &str, slot: &str) -> LoadStep {
+        let bump = self
+            .asked
+            .take()
+            .filter(|(t, _, _)| t == task)
+            .and_then(|(_, title, slots)| slots.iter().any(|s| s.name == slot && s.is_bump()).then_some(title));
         self.loading = Some(task.to_string());
         self.pending = Some(task.to_string());
-        LoadStep::Load {
-            task: task.to_string(),
-            slot: slot.to_string(),
+        let (task, slot) = (task.to_string(), slot.to_string());
+        match bump {
+            Some(title) => LoadStep::Bump { task, title, slot },
+            None => LoadStep::Load { task, slot },
+        }
+    }
+
+    /// A bump of `task` (titled `title`) onto `slot` answered. Loaded waits
+    /// for the daemon's `ReviewOpened`, as a load does; Waiting stops waiting
+    /// for one (the hub swaps later, in the background) and says so; failure
+    /// reports.
+    pub fn bumped(&mut self, task: &str, title: &str, slot: &str, result: Result<Bumped, String>) -> LoadStep {
+        match result {
+            Ok(Bumped::Loaded) => self.loaded(task, Ok(())),
+            Ok(Bumped::Waiting) => {
+                if self.loading.as_deref() != Some(task) {
+                    return LoadStep::None;
+                }
+                self.loading = None;
+                if self.pending.as_deref() == Some(task) {
+                    self.pending = None;
+                }
+                LoadStep::Waiting {
+                    task: task.to_string(),
+                    message: bump_waiting_message(slot, title),
+                }
+            }
+            Err(e) => self.loaded(task, Err(e)),
         }
     }
 
@@ -1392,12 +1461,31 @@ mod tests {
 
     // -- the load flow -------------------------------------------------------
 
-    fn queued(free: &[&str], total: usize) -> Result<ReviewTarget, String> {
+    /// Every slot named, `free` ones unoccupied and the rest serving
+    /// "Other" (busy when `busy`).
+    fn queued_over(all: &[&str], free: &[&str], busy: bool) -> Result<ReviewTarget, String> {
+        use crate::source::ReviewSlotOccupant;
         Ok(ReviewTarget::Queued {
             title: "Cold-start cache".into(),
-            free_slots: free.iter().map(|s| s.to_string()).collect(),
-            total_slots: total,
+            slots: all
+                .iter()
+                .map(|name| ReviewSlot {
+                    name: name.to_string(),
+                    occupant: (!free.contains(name)).then(|| ReviewSlotOccupant {
+                        task_id: "t-9".into(),
+                        title: "Other".into(),
+                        busy: Some(busy),
+                    }),
+                    pending: None,
+                })
+                .collect(),
         })
+    }
+
+    fn queued(free: &[&str], total: usize) -> Result<ReviewTarget, String> {
+        let all: Vec<String> = (1..=total).map(|i| format!("review-{i}")).collect();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        queued_over(&all, free, false)
     }
 
     fn serving() -> Result<ReviewTarget, String> {
@@ -1421,7 +1509,15 @@ mod tests {
             LoadStep::AskSlot {
                 task: "t-1".into(),
                 title: "Cold-start cache".into(),
-                free_slots: vec!["review-2".into()],
+                slots: vec![
+                    DialogSlot {
+                        name: "review-1".into(),
+                        occupant: Some("Other".into()),
+                        busy: Some(false),
+                        pending: None,
+                    },
+                    DialogSlot::free("review-2"),
+                ],
             }
         );
         assert_eq!(
@@ -1473,20 +1569,98 @@ mod tests {
     }
 
     #[test]
-    fn every_slot_busy_reports_and_loads_nothing() {
+    fn every_slot_busy_offers_a_bump_that_loads_at_once_or_waits() {
         let mut l = ReviewLoader::default();
         l.open("t-1");
+        let LoadStep::AskSlot { slots, .. } = l.resolved("t-1", queued_over(&["review"], &[], true)) else {
+            panic!("every slot busy still asks");
+        };
+        assert_eq!(slots[0].occupant.as_deref(), Some("Other"));
+        assert_eq!(slots[0].busy, Some(true));
+        // The occupied slot is a bump.
         assert_eq!(
-            l.resolved("t-1", queued(&[], 2)),
-            LoadStep::Busy {
+            l.slot_chosen("t-1", "review"),
+            LoadStep::Bump {
                 task: "t-1".into(),
-                title: "Cold-start cache".into()
+                title: "Cold-start cache".into(),
+                slot: "review".into()
+            }
+        );
+        // The agent is mid-turn: the bump waits, in the background.
+        assert_eq!(
+            l.bumped("t-1", "Cold-start cache", "review", Ok(Bumped::Waiting)),
+            LoadStep::Waiting {
+                task: "t-1".into(),
+                message: "Waiting for review to finish its turn, then loading \"Cold-start cache\"…".into(),
             }
         );
         assert_eq!(l.loading(), None);
-        assert_eq!(l.pending(), None, "nothing waits: the daemon's auto-loader takes it");
-        // The auto-loader's slot coming up is a background event.
+        assert_eq!(l.pending(), None, "the hub's later swap never takes the view");
         assert_eq!(l.review_opened("t-1"), LoadStep::None);
+
+        // An idle agent: it swaps at once and opens like a load.
+        l.open("t-1");
+        l.resolved("t-1", queued_over(&["review"], &[], false));
+        assert!(matches!(l.slot_chosen("t-1", "review"), LoadStep::Bump { .. }));
+        assert_eq!(l.bumped("t-1", "Cold-start cache", "review", Ok(Bumped::Loaded)), LoadStep::None);
+        assert_eq!(l.review_opened("t-1"), LoadStep::Resolve("t-1".into()));
+
+        // A failed bump reports.
+        l.open("t-1");
+        l.resolved("t-1", queued_over(&["review"], &[], false));
+        l.slot_chosen("t-1", "review");
+        assert_eq!(
+            l.bumped("t-1", "Cold-start cache", "review", Err("gone".into())),
+            LoadStep::Failed("Couldn't load the review: gone".into())
+        );
+    }
+
+    #[test]
+    fn a_slot_holding_the_task_itself_reads_free() {
+        use crate::source::ReviewSlotOccupant;
+        let slots = [ReviewSlot {
+            name: "review".into(),
+            occupant: Some(ReviewSlotOccupant {
+                task_id: "t-1".into(),
+                title: "Self".into(),
+                busy: Some(true),
+            }),
+            pending: Some("Next".into()),
+        }];
+        let rows = dialog_slots("t-1", &slots);
+        assert_eq!(rows[0].occupant, None);
+        assert_eq!(rows[0].busy, None);
+        assert_eq!(rows[0].pending.as_deref(), Some("Next"));
+        assert!(!rows[0].is_bump());
+    }
+
+    #[test]
+    fn a_pending_bump_row_opens_the_wait_or_the_failure() {
+        let mut note = ReviewBumpNote {
+            task_id: "t-1".into(),
+            workspace: "review".into(),
+            title: "Session reconnect".into(),
+            waiting_for: Some("Desktop app".into()),
+            error: None,
+        };
+        let d = bump_dialog(&note);
+        assert!(d.is_pending() && !d.is_failed());
+        assert_eq!(
+            d.pending_message(),
+            Some("Waiting for review to finish its turn, then loading \"Session reconnect\"…")
+        );
+        assert_eq!(note.row_note(), "Waiting for review…");
+        note.error = Some("branch is checked out elsewhere.".into());
+        let d = bump_dialog(&note);
+        assert!(d.is_failed());
+        assert_eq!(note.row_note(), "Couldn't load onto review");
+        assert_eq!(
+            d.pending_message(),
+            Some(
+                "Couldn't load \"Session reconnect\" onto review: branch is checked out elsewhere. \
+                 It's still queued: pick a review workspace for it again, or dismiss this."
+            )
+        );
     }
 
     #[test]

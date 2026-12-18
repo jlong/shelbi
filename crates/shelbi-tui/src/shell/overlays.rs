@@ -45,6 +45,10 @@ pub enum OverlayEvent {
     ReviewConfirmed { task_id: String, slot: String },
     /// The review-confirm / reject prompt was cancelled.
     ReviewCancelled,
+    /// A pending bump's dialog: stop the wait (or dismiss its failure).
+    ReviewStopWaiting { task_id: String },
+    /// A failed bump's dialog: dismiss it and pick a review workspace again.
+    ReviewPickAgain { task_id: String },
     /// The reject prompt submitted a reason for the task.
     Rejected { task_id: String, reason: String },
     /// The Zen intro resolved; the shell toggles Zen and/or persists the flag.
@@ -171,17 +175,13 @@ impl ActiveOverlay {
         }
     }
 
-    /// Open the "Load for review" dialog as a no-slots report — every review
-    /// slot is busy, so there is nothing free to load onto and any key just
-    /// dismisses it (`rt-tui-review-load-queued`).
-    pub fn review_busy_report(
-        task_id: impl Into<String>,
-        title: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    /// Open a pending (or failed) bump's dialog for `task_id`
+    /// (`shelbi_app::review::bump_dialog`): Stop waiting / Keep waiting, or
+    /// Pick again / Dismiss.
+    pub fn review_bump(task_id: impl Into<String>, dialog: shelbi_app::overlay::review_confirm::Dialog) -> Self {
         ActiveOverlay::ReviewConfirm {
             task_id: task_id.into(),
-            dialog: overlay::review_confirm::Dialog::informational(title, message),
+            dialog: overlay::review_confirm::Dialog::from_shared(dialog),
         }
     }
 
@@ -617,12 +617,13 @@ impl ActiveOverlay {
 }
 
 /// How many body rows the review-confirm dialog needs (picker: one per slot;
-/// confirm/informational: a fixed two). Mirrors the tmux launcher's height math.
+/// a pending bump: its wrapped sentence; confirm/informational: a fixed two).
 fn dialog_rows(dialog: &overlay::review_confirm::Dialog) -> usize {
     if dialog.is_picker() {
-        // The driver doesn't expose the slot count directly; the picker is only
-        // chosen with >1 slot, so a small fixed allowance keeps the box roomy.
-        4
+        dialog.slot_count().max(2) + 1
+    } else if let Some(message) = dialog.pending_message() {
+        // The 60-column box less its border and padding.
+        message.chars().count().div_ceil(52) + 1
     } else {
         2
     }
@@ -712,6 +713,12 @@ fn confirm_event(task_id: &str, outcome: overlay::review_confirm::Outcome) -> Ov
             slot,
         },
         overlay::review_confirm::Outcome::Cancel => OverlayEvent::ReviewCancelled,
+        overlay::review_confirm::Outcome::StopWaiting => OverlayEvent::ReviewStopWaiting {
+            task_id: task_id.to_string(),
+        },
+        overlay::review_confirm::Outcome::PickAgain => OverlayEvent::ReviewPickAgain {
+            task_id: task_id.to_string(),
+        },
     }
 }
 
@@ -765,12 +772,12 @@ mod tests {
             ActiveOverlay::review_confirm(
                 "T-1",
                 "Fix the thing",
-                vec![overlay::review_confirm::Slot {
-                    name: "review-1".into(),
-                    occupant: None,
-                }],
+                vec![overlay::review_confirm::Slot::free("review-1")],
             ),
-            ActiveOverlay::review_busy_report("T-1", "Fix the thing", "every slot is busy"),
+            ActiveOverlay::review_bump(
+                "T-1",
+                shelbi_app::overlay::review_confirm::Dialog::waiting("Fix the thing", "Waiting for review…"),
+            ),
             ActiveOverlay::reject_reason("T-1"),
             ActiveOverlay::ErrorLog {
                 project: "alpha".into(),
@@ -1070,10 +1077,7 @@ mod tests {
         let mut ov = ActiveOverlay::review_confirm(
             "T-12",
             "Fix the thing",
-            vec![overlay::review_confirm::Slot {
-                name: "review-1".into(),
-                occupant: None,
-            }],
+            vec![overlay::review_confirm::Slot::free("review-1")],
         );
         let ev = ov.handle_key(key(KeyCode::Char('l')), &keymaps());
         assert_eq!(
@@ -1090,10 +1094,7 @@ mod tests {
         let mut ov = ActiveOverlay::review_confirm(
             "T-12",
             "Fix",
-            vec![overlay::review_confirm::Slot {
-                name: "review-1".into(),
-                occupant: None,
-            }],
+            vec![overlay::review_confirm::Slot::free("review-1")],
         );
         assert_eq!(
             ov.handle_key(key(KeyCode::Esc), &keymaps()),
@@ -1242,6 +1243,7 @@ mod tests {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            review_bumps: Vec::new(),
         };
         let m = shelbi_app::command_model::command_model_from("alpha", &sidebar, false, Vec::new(), Vec::new());
         assert_eq!(m.project.as_deref(), Some("alpha"));
@@ -1296,6 +1298,7 @@ mod tests {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            review_bumps: Vec::new(),
         };
         let m = shelbi_app::command_model::command_model_from("alpha", &sidebar, false, Vec::new(), Vec::new());
         let machines = m.views.iter().filter(|v| v.id == "view:machines").count();
@@ -1328,6 +1331,7 @@ mod tests {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            review_bumps: Vec::new(),
         };
 
         let ids = |others: bool| -> Vec<String> {

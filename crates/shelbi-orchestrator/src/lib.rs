@@ -55,6 +55,7 @@ pub mod project_create;
 pub mod quit;
 pub mod ready;
 pub mod remote_session;
+pub mod review_bump;
 pub mod review_path_marker;
 pub mod review_session;
 pub mod review_ui;

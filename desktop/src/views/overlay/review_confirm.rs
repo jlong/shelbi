@@ -2,12 +2,12 @@
 //! in a cyan-bordered panel. The task's title, then one of its three shapes:
 //! the no-slots report with `[ Dismiss ]`, the one-slot "Load onto review
 //! workspace `review`?" confirm, or the slot picker (`> review-1  (free)`);
-//! `[ Load ]` / `[ Cancel ]` under it.
+//! `[ Load ]` (`[ Bump ]` onto an occupied slot) / `[ Cancel ]` under it. A
+//! pending bump's dialog shows its wait (or failure) with `[ Stop waiting ]` /
+//! `[ Keep waiting ]` (`[ Pick again ]` / `[ Dismiss ]`).
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight};
-use shelbi_app::overlay::review_confirm::{
-    ConfirmFocus, Dialog, CANCEL_LABEL, DISMISS_LABEL, LOAD_LABEL, TITLE,
-};
+use shelbi_app::overlay::review_confirm::{ConfirmFocus, Dialog, DISMISS_LABEL, TITLE};
 
 use crate::theme::style::ButtonKind;
 use crate::theme::Theme;
@@ -46,7 +46,14 @@ pub fn render<H: OverlayHost>(dialog: &Dialog, theme: &Theme, cx: &mut Context<H
                 .child(dialog.title().to_string()),
         );
 
-    if !dialog.has_slots() {
+    if let Some(message) = dialog.pending_message() {
+        body = body.child(
+            div()
+                .debug_selector(|| "review-confirm-message".into())
+                .text_color(if dialog.is_failed() { theme.error } else { theme.warning })
+                .child(message.to_string()),
+        );
+    } else if !dialog.has_slots() {
         body = body
             .child(
                 div()
@@ -60,8 +67,11 @@ pub fn render<H: OverlayHost>(dialog: &Dialog, theme: &Theme, cx: &mut Context<H
                         .on_click(cx.listener(on_dialog(|d| d.click_load()))),
                 ),
             );
-    } else {
-        if dialog.is_picker() {
+    }
+    if dialog.has_slots() || dialog.is_pending() {
+        if dialog.is_pending() {
+            // The message is all it says.
+        } else if dialog.is_picker() {
             for (i, slot) in dialog.slots().iter().enumerate() {
                 let selected = i == dialog.selected();
                 let name = slot.name.clone();
@@ -100,7 +110,11 @@ pub fn render<H: OverlayHost>(dialog: &Dialog, theme: &Theme, cx: &mut Context<H
                     .flex_row()
                     .flex_wrap()
                     .text_color(theme.foreground)
-                    .child("Load onto review workspace\u{00a0}")
+                    .child(if slot.is_bump() {
+                        "Bump onto review workspace\u{00a0}"
+                    } else {
+                        "Load onto review workspace\u{00a0}"
+                    })
                     .child(
                         div()
                             .text_color(accent)
@@ -109,12 +123,9 @@ pub fn render<H: OverlayHost>(dialog: &Dialog, theme: &Theme, cx: &mut Context<H
                     )
                     .child("?"),
             );
-            if let Some(occupant) = &slot.occupant {
-                body = body.child(
-                    div()
-                        .text_color(theme.muted)
-                        .child(format!("(returns \"{occupant}\" to the queue)")),
-                );
+            let consequence = slot.consequence();
+            if !consequence.is_empty() {
+                body = body.child(div().text_color(theme.muted).child(consequence));
             }
         }
         body = body.child(
@@ -127,7 +138,7 @@ pub fn render<H: OverlayHost>(dialog: &Dialog, theme: &Theme, cx: &mut Context<H
                 .child(
                     button(
                         "review-confirm-load",
-                        LOAD_LABEL,
+                        dialog.primary_label(),
                         dialog.focus() == ConfirmFocus::Load,
                         ButtonKind::Primary,
                         theme,
@@ -137,7 +148,7 @@ pub fn render<H: OverlayHost>(dialog: &Dialog, theme: &Theme, cx: &mut Context<H
                 .child(
                     button(
                         "review-confirm-cancel",
-                        CANCEL_LABEL,
+                        dialog.secondary_label(),
                         dialog.focus() == ConfirmFocus::Cancel,
                         ButtonKind::Secondary,
                         theme,

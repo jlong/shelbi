@@ -250,6 +250,11 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
     // pre-existing dead-but-assigned slot on purpose.
     let mut review_resume: HashMap<String, ReviewResumeState> = HashMap::new();
 
+    // Each pending review bump's run of idle readings of the agent it waits
+    // on (`crate::review_bump::IDLE_TICKS`), keyed by workspace. A restart
+    // re-seeds it to empty, which only delays a swap by a tick.
+    let mut bump_idle: HashMap<String, u32> = HashMap::new();
+
     // Per-dev-slot crash-loop bookkeeping for the resume-a-stranded-dev-slot
     // pass. Project-wide (it walks every non-review slot), so it lives on the
     // supervisor tick alongside `review_resume`, keyed by workspace name. A
@@ -395,6 +400,10 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
                 // a review task waiting on a free slot loads without a human
                 // keystroke. Idempotent and race-guarded against a manual Enter
                 // by the project-scoped lock inside the loader.
+                // First, any pending review bump whose agent finished its turn
+                // (or whose slot freed up): the bumped issue has the slot it
+                // asked for before the auto-loader hands slots out.
+                maybe_advance_review_bumps(&project, &mut bump_idle);
                 maybe_autoload_review_queue(&project);
 
                 // Deterministically dispatch any task parked in an agent-owned
@@ -5081,6 +5090,89 @@ struct PollOutcome {
 /// isn't running a turn. When the work exits and the agent resumes, the
 /// spinner row reads `Working`; only a turn that ends with nothing in flight
 /// goes idle.
+/// What a workspace's agent is doing right now, read off its pane: the review
+/// bump's "is it mid-turn?" ([`crate::review_bump`]).
+///
+/// A serving review slot can't answer this from its `status.yaml`: the poller
+/// records `Serving` for it whether its agent is mid-turn or not. So this
+/// reads the pane the way [`poll_one`] does: Claude's own busy footer / ready
+/// input box first, a runner's own state report, then the `shelbi:` title
+/// marker, with a turn end folded through the job wake (a turn that ended on a
+/// running job it started is still busy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTurn {
+    /// The turn ended and nothing will wake it without the user.
+    Idle,
+    /// Mid-turn, parked on a job or background work, blocked on a dialog, or
+    /// not readable this time (never swapped on a guess).
+    Busy,
+    /// No live session: nothing to interrupt.
+    Gone,
+}
+
+impl AgentTurn {
+    /// Nothing mid-turn would be torn down.
+    pub fn can_swap(self) -> bool {
+        matches!(self, AgentTurn::Idle | AgentTurn::Gone)
+    }
+}
+
+/// Sample `workspace`'s agent once: see [`AgentTurn`]. `task` is the issue the
+/// slot serves (what a job it started is keyed by).
+pub fn sample_agent_turn(
+    project: &Project,
+    workspace: &shelbi_core::WorkspaceSpec,
+    task: Option<&str>,
+) -> AgentTurn {
+    let Some(machine) = project.machine(&workspace.machine) else {
+        return AgentTurn::Busy;
+    };
+    let host = machine.host();
+    let Ok(addr) = crate::workspace::workspace_target(project, workspace) else {
+        return AgentTurn::Busy;
+    };
+    match crate::workspace::workspace_pane_liveness(&host, &addr) {
+        Liveness::Alive => {}
+        Liveness::Dead => return AgentTurn::Gone,
+        Liveness::Unreachable { .. } => return AgentTurn::Busy,
+    }
+    let runner_is_claude = project
+        .default_runner_spec()
+        .is_some_and(|runner| shelbi_agent::RunnerAdapter::for_spec(runner).is_claude());
+    let live = runner_is_claude
+        .then(|| backend().snapshot(&host, &addr).ok())
+        .flatten()
+        .and_then(|screen| live_workspace_state(&screen));
+    let reported = || {
+        shelbi_state::read_runner_state(&project.name, &workspace.name)
+            .filter(|report| report.is_for_task(task))
+            .map(|report| report.state.workspace_state())
+    };
+    let titled = || {
+        backend()
+            .title(&host, &addr)
+            .ok()
+            .and_then(|title| parse_pane_title_marker(&title))
+            .map(|marker| marker.workspace_state())
+    };
+    let Some(state) = live.or_else(reported).or_else(titled) else {
+        return AgentTurn::Busy;
+    };
+    agent_turn_of(state, || {
+        shelbi_state::read_turn_end_wake(&project.name, &workspace.name, task, Utc::now())
+    })
+}
+
+/// Fold one observed state into an [`AgentTurn`]: only a turn end with nothing
+/// to wake it (or an open question: that needs the user) is idle.
+fn agent_turn_of(state: WorkspaceState, wake: impl FnOnce() -> shelbi_state::TurnEndWake) -> AgentTurn {
+    let state = if state.is_turn_end() { state.with_turn_end_wake(wake()) } else { state };
+    match state {
+        WorkspaceState::AwaitingInput => AgentTurn::Idle,
+        _ => AgentTurn::Busy,
+    }
+}
+
 fn live_workspace_state(screen: &str) -> Option<WorkspaceState> {
     if crate::ready::is_claude_working(screen) {
         Some(WorkspaceState::Working)
@@ -5735,6 +5827,18 @@ fn orchestrator_gave_up_status(last_failure: Option<&str>) -> String {
 /// TUI session having witnessed the enter. The loader holds a project-scoped
 /// lock across the batch, so a concurrent manual Enter can't double-load a slot.
 /// Best-effort: a failure is logged, not fatal — the next tick retries.
+/// Work the project's pending review bumps once ([`crate::review_bump`]).
+fn maybe_advance_review_bumps(project: &Project, idle_ticks: &mut HashMap<String, u32>) {
+    match crate::review_bump::advance_review_bumps(&project.name, idle_ticks) {
+        Ok(done) => {
+            for d in done {
+                tracing::info!(project = %project.name, outcome = ?d, "review bump");
+            }
+        }
+        Err(e) => tracing::debug!(project = %project.name, error = %e, "review bump pass skipped"),
+    }
+}
+
 fn maybe_autoload_review_queue(project: &Project) {
     match crate::load::autoload_review_queue(&project.name) {
         Ok(loaded) => {

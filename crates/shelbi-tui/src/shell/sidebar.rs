@@ -193,9 +193,18 @@ enum Row {
         state: ReviewState,
         /// The decision running on the task, in place of the branch.
         note: Option<&'static str>,
+        /// A pending (or failed) bump of the task, in place of the branch:
+        /// its note and whether it still waits (`bump-queued-review`).
+        bump: Option<(String, bool)>,
         target: RowTarget,
     },
 }
+
+/// The waiting bump's spinner frames (the TUI's braille spinner).
+const BUMP_SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// How long each spinner frame shows.
+pub const BUMP_FRAME_MS: u128 = 100;
 
 impl Row {
     fn is_selectable(&self) -> bool {
@@ -232,6 +241,8 @@ pub struct SidebarView {
     /// Emoji draw on this terminal (`Caps::emoji`); else the footer's buttons
     /// fall back to words.
     emoji: bool,
+    /// The waiting bumps' spinner frame.
+    bump_frame: usize,
 }
 
 impl SidebarView {
@@ -257,7 +268,13 @@ impl SidebarView {
             zen_mode: model.zen_mode,
             unread_errors: model.unread_errors,
             emoji: true,
+            bump_frame: 0,
         }
+    }
+
+    /// Draw the waiting bumps' spinner at `frame`.
+    pub fn with_bump_frame(self, frame: usize) -> Self {
+        SidebarView { bump_frame: frame, ..self }
     }
 
     /// Note each review row with the decision running on its task.
@@ -791,7 +808,7 @@ impl SidebarView {
         let mut items: Vec<ListItem> = Vec::with_capacity(self.rows.len().saturating_sub(nav_n));
         for (i, row) in self.rows.iter().enumerate().skip(nav_n) {
             let selected = Some(i) == sel_row && row.is_selectable();
-            items.push(render_row(row, selected, focused, width));
+            items.push(render_row(row, selected, focused, width, self.bump_frame));
         }
         let mut state = ListState::default();
         if let Some(r) = sel_row {
@@ -1002,6 +1019,7 @@ fn build_rows(model: &SidebarModel) -> Vec<Row> {
                 location,
                 state,
             } => Row::Review {
+                bump: model.bump_for(&task_id).map(|b| (b.row_note(), b.is_waiting())),
                 title,
                 branch,
                 location,
@@ -1065,7 +1083,7 @@ fn nav_item_line(
     }
 }
 
-fn render_row(row: &Row, selected: bool, focused: bool, width: usize) -> ListItem<'static> {
+fn render_row(row: &Row, selected: bool, focused: bool, width: usize, bump_frame: usize) -> ListItem<'static> {
     match row {
         Row::Nav { .. } => ListItem::new(Line::raw("")), // nav never reaches the rest-list
         Row::Section(label) => ListItem::new(Line::from(Span::styled(
@@ -1141,6 +1159,7 @@ fn render_row(row: &Row, selected: bool, focused: bool, width: usize) -> ListIte
             location,
             state,
             note,
+            bump,
             ..
         } => {
             let dec = state.decoration();
@@ -1175,13 +1194,27 @@ fn render_row(row: &Row, selected: bool, focused: bool, width: usize) -> ListIte
             const BRANCH_MARKER: &str = "⎇ ";
             let avail = width.saturating_sub(BRANCH_INDENT.len() + BRANCH_MARKER.chars().count());
             let branch_text = truncate_ellipsis(branch, avail);
-            // A decision running on it takes the line.
-            let line2 = match note {
-                Some(note) => Line::from(Span::styled(
+            // A decision running on it takes the line, else a pending bump:
+            // a spinner and `Waiting for review…` (a red `Couldn't load onto
+            // review` once it failed).
+            let line2 = match (note, bump) {
+                (Some(note), _) => Line::from(Span::styled(
                     format!("{BRANCH_INDENT}{}", truncate_ellipsis(note, width.saturating_sub(BRANCH_INDENT.len()))),
                     Style::default().fg(palette().ansi_yellow),
                 )),
-                None => Line::from(Span::styled(
+                (None, Some((text, waiting))) => {
+                    let (mark, color) = if *waiting {
+                        (BUMP_SPINNER[bump_frame % BUMP_SPINNER.len()], palette().ansi_yellow)
+                    } else {
+                        ('!', palette().ansi_red)
+                    };
+                    let room = width.saturating_sub(BRANCH_INDENT.len() + 2);
+                    Line::from(Span::styled(
+                        format!("{BRANCH_INDENT}{mark} {}", truncate_ellipsis(text, room)),
+                        Style::default().fg(color),
+                    ))
+                }
+                (None, None) => Line::from(Span::styled(
                     format!("{BRANCH_INDENT}{BRANCH_MARKER}{branch_text}"),
                     branch_style,
                 )),
@@ -1484,6 +1517,7 @@ mod tests {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            review_bumps: Vec::new(),
         }
     }
 

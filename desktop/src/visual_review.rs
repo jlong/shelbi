@@ -627,6 +627,8 @@ impl Run {
         let slot = |name: &str, occupant: Option<&str>| Slot {
             name: name.into(),
             occupant: occupant.map(str::to_string),
+            busy: occupant.map(|_| false),
+            pending: None,
         };
         let mut log = ActiveOverlay::error_log("demo");
         if let ActiveOverlay::ErrorLog { viewer, .. } = &mut log {
@@ -660,7 +662,6 @@ impl Run {
                     "cold-start",
                     "Warm the application cache at startup",
                     vec![slot("review-1", None), slot("review-2", Some("fix-login"))],
-                    2,
                 )),
             ),
             ("dialog-reject.png", Some(typed_reason(ActiveOverlay::reject_reason("cold-start", Some(wrap))))),

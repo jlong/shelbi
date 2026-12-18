@@ -726,8 +726,10 @@ fn a_slot_prompt_shows_over_the_panel_and_dismissing_it_backs_out(cx: &mut TestA
     let mut c = Column::open(cx);
     *c.ops.resolve_with.lock().unwrap() = Some(Ok(ReviewTarget::Queued {
         title: "Cold-start cache".into(),
-        free_slots: vec!["review-1".into()],
-        total_slots: 1,
+        slots: vec![shelbi_app::source::ReviewSlot {
+            name: "review-1".into(),
+            ..Default::default()
+        }],
     }));
     c.ask_for_review();
     c.h.cx.run_until_parked();
@@ -743,6 +745,75 @@ fn a_slot_prompt_shows_over_the_panel_and_dismissing_it_backs_out(cx: &mut TestA
     assert!(c.read(|w, _| w.overlay.is_none()));
     c.advance(SLIDE);
     assert!(c.drawn("sidebar") && !c.drawn("column-review"));
+}
+
+#[gpui::test]
+fn a_bump_onto_a_busy_slot_waits_and_its_row_offers_to_stop(cx: &mut TestAppContext) {
+    use shelbi_app::source::{ReviewSlot, ReviewSlotOccupant};
+    use shelbi_app::ReviewSessionOp;
+    let mut c = Column::open(cx);
+    *c.ops.resolve_with.lock().unwrap() = Some(Ok(ReviewTarget::Queued {
+        title: "Session reconnect".into(),
+        slots: vec![ReviewSlot {
+            name: "review".into(),
+            occupant: Some(ReviewSlotOccupant {
+                task_id: "t-9".into(),
+                title: "Desktop app".into(),
+                busy: Some(true),
+            }),
+            pending: None,
+        }],
+    }));
+    *c.ops.bump_waits.lock().unwrap() = true;
+    c.ask_for_review();
+    c.h.cx.run_until_parked();
+    c.h.draw();
+    let is_bump = c.read(|w, _| match &w.overlay {
+        Some(ActiveOverlay::ReviewConfirm { dialog, .. }) => dialog.slots()[0].is_bump(),
+        _ => false,
+    });
+    assert!(is_bump, "the occupied slot is offered as a bump");
+
+    // [ Bump ]: the hub says it waits. The pending panel backs out (the
+    // later swap never steals the view) and a toast says what happens next.
+    c.h.key("enter");
+    c.h.cx.run_until_parked();
+    c.h.draw();
+    let bumps: Vec<_> = c.ops.ops.lock().unwrap().iter().map(|(_, op)| op.clone()).collect();
+    assert_eq!(bumps, vec![ReviewSessionOp::Bump { workspace: "review".into() }]);
+    let toast = c.read(|w, _| w.toast_showing().map(|t| t.text)).unwrap_or_default();
+    assert_eq!(toast, "Waiting for review to finish its turn, then loading \"Session reconnect\"…");
+    c.advance(SLIDE);
+    assert!(c.drawn("sidebar") && !c.drawn("column-review"));
+
+    // The row's next click opens the wait instead of the picker; Keep waiting
+    // changes nothing, Stop waiting cancels it on the hub.
+    c.update(|w, _, _| {
+        w.model.review_bumps.push(shelbi_app::view::ReviewBumpNote {
+            task_id: "t-1".into(),
+            workspace: "review".into(),
+            title: "Session reconnect".into(),
+            waiting_for: Some("Desktop app".into()),
+            error: None,
+        })
+    });
+    c.ask_for_review();
+    let pending = c.read(|w, _| match &w.overlay {
+        Some(ActiveOverlay::ReviewConfirm { dialog, .. }) => dialog.pending_message().map(str::to_string),
+        _ => None,
+    });
+    assert!(pending.is_some_and(|m| m.starts_with("Waiting for review")));
+    c.h.key("enter");
+    c.h.cx.run_until_parked();
+    assert!(c.read(|w, _| w.overlay.is_none()));
+    assert_eq!(c.ops.ops.lock().unwrap().len(), 1, "Keep waiting asks nothing");
+    c.ask_for_review();
+    c.h.key("left");
+    c.h.key("enter");
+    c.h.cx.run_until_parked();
+    let last = c.ops.ops.lock().unwrap().last().map(|(_, op)| op.clone());
+    assert_eq!(last, Some(ReviewSessionOp::CancelBump { workspace: "review".into() }));
+    assert!(c.read(|w, _| w.model.bump_for("t-1").is_none()), "the row's note drops at once");
 }
 
 #[gpui::test]

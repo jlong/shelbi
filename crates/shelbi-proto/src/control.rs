@@ -101,7 +101,17 @@ use crate::error::ProtoError;
 /// worker from the daemon, as a start does, so a worker on another machine is
 /// given the daemon's own forward to report through and not one that ends with
 /// the command.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 14;
+///
+/// v15 adds [`ReviewSessionOp::Bump`] / [`ReviewSessionOp::CancelBump`]
+/// (`bump-queued-review`): load a queued review issue onto a review workspace
+/// already serving another, at once when its agent is idle, else once its
+/// turn ends ([`BUMP_WAITING_LINE`]).
+pub const CONTROL_PROTOCOL_VERSION: u32 = 15;
+
+/// The [`ServerMsg::Line`] a [`ReviewSessionOp::Bump`] sends before its
+/// `Done` when the swap waits for the workspace's agent to finish its turn.
+/// No such line: the issue loaded at once.
+pub const BUMP_WAITING_LINE: &str = "bump:waiting";
 
 /// Upper bound on a single control frame. Generous enough for a large issue body
 /// in an `edit`/`add`, far below the session [`crate::MAX_FRAME_LEN`].
@@ -374,6 +384,17 @@ pub enum ReviewSessionOp {
     /// publishes a `ReviewOpened` layout event so the client opens the native
     /// review interface now the slot is serving (`rt-tui-review-load-queued`).
     Load { workspace: String },
+    /// Load a *queued* review-column task onto review slot `workspace` even
+    /// though another issue is serving there (protocol v15): that issue goes
+    /// back to Queued for review. At once when the slot is free or its review
+    /// agent is idle (then a `ReviewOpened` follows, as for [`Self::Load`]);
+    /// otherwise the daemon records a pending bump, replies with a
+    /// [`BUMP_WAITING_LINE`] line then `Done`, and swaps once the agent's turn
+    /// ends (`shelbi_orchestrator::review_bump`).
+    Bump { workspace: String },
+    /// Stop a pending bump of this task onto `workspace` (or dismiss its
+    /// failure). Changes nothing else. Idempotent (protocol v15).
+    CancelBump { workspace: String },
 }
 
 /// Client → daemon request to manage a review slot's content sessions

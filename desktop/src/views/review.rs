@@ -80,7 +80,7 @@ use shelbi_app::review::diff_load::{
     DiffLoad, DiffLoadView, DiffSeen, DIFF_FAILED_TITLE, DIFF_RETRY_LABEL, LOADING_DIFF,
 };
 use shelbi_app::review::{
-    sub_state_detail, sub_state_label, ActiveView, PanelEffect, PanelRow, ReviewInfo,
+    sub_state_detail, sub_state_label, ActiveView, Bumped, PanelEffect, PanelRow, ReviewInfo,
     ReviewPanelModel, ReviewPanelState, ReviewSwitch, ReviewTarget,
 };
 use shelbi_app::session::{ReviewRelauncher, SessionRef};
@@ -112,6 +112,16 @@ pub trait ReviewOps: Send + Sync {
     fn resolve(&self, project: &str, task: &str) -> Result<ReviewTarget, String>;
     /// Ask the daemon to load, start or stop one of the review's sessions.
     fn session_op(&self, project: &str, task: &str, op: ReviewSessionOp) -> Result<(), String>;
+    /// Bump queued `task` onto the occupied review slot `workspace`
+    /// (`ReviewSessionOp::Bump`): at once when its agent is idle, else the hub
+    /// waits for the agent's turn to end. The default asks through
+    /// [`Self::session_op`] and reads it as loaded.
+    fn bump(&self, project: &str, task: &str, workspace: &str) -> Result<Bumped, String> {
+        let op = ReviewSessionOp::Bump {
+            workspace: workspace.to_string(),
+        };
+        self.session_op(project, task, op).map(|()| Bumped::Loaded)
+    }
     /// Open `url` in the default browser.
     fn open_url(&self, url: &str) -> Result<(), String>;
     /// Show `path` in Finder.
@@ -169,20 +179,10 @@ impl ReviewOps for LiveOps {
                 })))
             }
             ReviewOpenTarget::Queued { title } => {
-                // The free slots only: a busy slot is left to its occupant,
-                // never evicted (the TUI's load).
-                let all = self.project.source.review_slots()?;
-                let total_slots = all.len();
-                let free_slots = all
-                    .into_iter()
-                    .filter(|s| s.occupant.is_none())
-                    .map(|s| s.name)
-                    .collect();
-                Ok(ReviewTarget::Queued {
-                    title,
-                    free_slots,
-                    total_slots,
-                })
+                // Every slot: a free one loads, an occupied one bumps
+                // (`bump-queued-review`).
+                let slots = self.project.source.review_slots()?;
+                Ok(ReviewTarget::Queued { title, slots })
             }
         }
     }
@@ -194,6 +194,21 @@ impl ReviewOps for LiveOps {
             .review_session(task, op, &mut |_, _| {})
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    fn bump(&self, project: &str, task: &str, workspace: &str) -> Result<Bumped, String> {
+        debug_assert_eq!(project, self.project.name());
+        let op = ReviewSessionOp::Bump {
+            workspace: workspace.to_string(),
+        };
+        let mut waiting = false;
+        self.project
+            .link
+            .review_session(task, op, &mut |_, line| {
+                waiting |= line.trim() == shelbi_proto::control::BUMP_WAITING_LINE
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(if waiting { Bumped::Waiting } else { Bumped::Loaded })
     }
 
     fn open_in_app(&self, project: &str, task: &str, role: ReviewRole) -> Result<(), String> {
@@ -2151,6 +2166,8 @@ pub(crate) mod tests {
         fail_shell: Mutex<bool>,
         /// What a resolve answers instead of serving [`info`].
         pub(crate) resolve_with: Mutex<Option<Result<ReviewTarget, String>>>,
+        /// A bump answers Waiting (the slot's agent is mid-turn).
+        pub(crate) bump_waits: Mutex<bool>,
     }
 
     impl ReviewOps for FakeOps {
@@ -2167,6 +2184,13 @@ pub(crate) mod tests {
             } else {
                 Ok(())
             }
+        }
+        fn bump(&self, project: &str, task: &str, workspace: &str) -> Result<Bumped, String> {
+            let op = ReviewSessionOp::Bump {
+                workspace: workspace.to_string(),
+            };
+            self.session_op(project, task, op)?;
+            Ok(if *self.bump_waits.lock().unwrap() { Bumped::Waiting } else { Bumped::Loaded })
         }
         fn open_url(&self, url: &str) -> Result<(), String> {
             self.opened.lock().unwrap().push(url.to_string());

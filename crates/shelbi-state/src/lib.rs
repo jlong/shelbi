@@ -76,6 +76,7 @@ pub mod linear_client;
 pub mod linear_statuses;
 pub mod pool_config;
 pub mod pr_status;
+pub mod review_bumps;
 pub mod project_properties;
 pub mod zen_flow;
 pub mod workflow_config;
@@ -128,6 +129,7 @@ pub use issue_migrate::{
     DEFAULT_GITHUB_PACE_SECS, DEFAULT_LINEAR_PACE_SECS,
 };
 pub use occupancy::{project_is_working, slot_reads_working, BoardOccupancy, SlotOccupancy};
+pub use review_bumps::ReviewBump;
 pub use board_index::{
     board_index_path, board_refresh_error_path, clear_board_refresh_error, expected_board_repo,
     linear_board_repo,

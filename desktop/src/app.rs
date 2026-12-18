@@ -96,7 +96,6 @@ use shelbi_app::overlay::error_log::Viewer;
 use shelbi_app::changelog::ChangelogEntryView;
 use shelbi_app::overlay::palette::ProjectEntry as PaletteProject;
 use shelbi_app::overlay::palette_search::{issue_docs, IssueDoc, PaletteSearch, SearchCorpus};
-use shelbi_app::overlay::review_confirm::Slot;
 use shelbi_app::review::{Decision, LoadStep, ReviewDecisions, ReviewInfo, ReviewLoader};
 use shelbi_app::state_write::StateWrite;
 use shelbi_app::view::{SidebarModel, SidebarTarget};
@@ -8500,6 +8499,22 @@ impl ShelbiWindow {
                 let step = self.review_loader.slot_chosen(&task_id, &slot);
                 self.run_load_step(step, window, cx);
             }
+            OverlayEvent::StopBump { task_id } => {
+                self.overlay = None;
+                self.close_overlay(window, cx);
+                self.stop_bump(&task_id, cx);
+            }
+            OverlayEvent::PickAgain { task_id } => {
+                // Dismiss the failure, then ask for a slot again, past the
+                // bump check (the sidebar still shows the failure until its
+                // next read).
+                self.overlay = None;
+                self.close_overlay(window, cx);
+                self.stop_bump(&task_id, cx);
+                let step = self.review_loader.open(&task_id);
+                self.open_review_pending(&task_id, window, cx);
+                self.run_load_step(step, window, cx);
+            }
             OverlayEvent::Rejected { task_id, reason } => {
                 self.close_overlay(window, cx);
                 self.reject(task_id, reason, window, cx);
@@ -8749,9 +8764,43 @@ impl ShelbiWindow {
             self.focus_main_view(window, cx);
             return;
         }
+        // A queued issue waiting on a bump (or whose bump failed): say so, and
+        // offer to stop it (or pick again), rather than asking for a slot.
+        if let Some(note) = self.model.bump_for(&task_id) {
+            let dialog = shelbi_app::review::bump_dialog(note);
+            self.open_overlay(ActiveOverlay::review_bump(task_id, dialog), window, cx);
+            return;
+        }
         let step = self.review_loader.open(&task_id);
         self.open_review_pending(&task_id, window, cx);
         self.run_load_step(step, window, cx);
+    }
+
+    /// Stop `task`'s pending bump (or dismiss its failure) on the hub, off the
+    /// UI thread; changes nothing else. The row's note drops at once.
+    fn stop_bump(&mut self, task: &str, cx: &mut Context<Self>) {
+        let Some(note) = self.model.bump_for(task).cloned() else {
+            return;
+        };
+        self.model.review_bumps.retain(|b| b.task_id != task);
+        let (ops, project, t) = (self.review_ops(), self.project.clone(), task.to_string());
+        let workspace = note.workspace.clone();
+        let cancel = cx.background_executor().spawn(async move {
+            ops.session_op(&project, &t, shelbi_app::ReviewSessionOp::CancelBump { workspace })
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = cancel.await {
+                this.update(cx, |this, cx| {
+                    this.show_toast(Some(shelbi_app::toast::Toast::error(format!("Couldn't stop waiting: {e}"))), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+        if note.is_waiting() {
+            self.show_toast(Some(shelbi_app::toast::Toast::info(format!("Stopped waiting for {}.", note.workspace))), cx);
+        }
+        cx.notify();
     }
 
     /// Carry out one step of the review load flow; the blocking ones run on
@@ -8775,34 +8824,49 @@ impl ShelbiWindow {
             LoadStep::Open(info) => self.open_review(*info, window, cx),
             // A review a switch reopened that would need a prompt (it left
             // its slot meanwhile): back out quietly instead.
-            LoadStep::AskSlot { task, .. } | LoadStep::NoSlots { task, .. } | LoadStep::Busy { task, .. }
+            LoadStep::AskSlot { task, .. } | LoadStep::NoSlots { task, .. }
                 if self.quiet_review.as_deref() == Some(task.as_str()) =>
             {
                 self.quiet_review = None;
                 self.review_loader.cancel(&task);
                 self.abandon_pending_review(window, cx);
             }
-            LoadStep::AskSlot {
-                task,
-                title,
-                free_slots,
-            } => {
-                let total = free_slots.len();
-                let slots = free_slots
-                    .into_iter()
-                    .map(|name| Slot { name, occupant: None })
-                    .collect();
-                self.open_overlay(ActiveOverlay::review_confirm(task, title, slots, total), window, cx);
+            // Every review slot: a free one loads, an occupied one bumps
+            // (`bump-queued-review`).
+            LoadStep::AskSlot { task, title, slots } => {
+                self.open_overlay(ActiveOverlay::review_confirm(task, title, slots), window, cx);
             }
             // The overlay's "No review workspace is configured." report.
             LoadStep::NoSlots { task, title } => {
-                self.open_overlay(ActiveOverlay::review_confirm(task, title, Vec::new(), 0), window, cx)
+                self.open_overlay(ActiveOverlay::review_confirm(task, title, Vec::new()), window, cx)
             }
-            // Every slot is busy: the overlay's busy report, and nothing is
-            // loaded. The task stays queued (pending-load) and the daemon's
-            // auto-loader puts it on the next slot that frees.
-            LoadStep::Busy { task, title } => {
-                self.open_overlay(ActiveOverlay::review_confirm(task, title, Vec::new(), 1), window, cx)
+            LoadStep::Bump { task, title, slot } => {
+                self.status = Some(format!("Bumping {task} onto {slot}…").into());
+                let (ops, project) = (self.review_ops(), self.project.clone());
+                let (t, workspace) = (task.clone(), slot.clone());
+                let bump = cx.background_executor().spawn(async move { ops.bump(&project, &t, &workspace) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = bump.await;
+                    this.update_in(cx, |this, window, cx| {
+                        let loaded = matches!(result, Ok(shelbi_app::review::Bumped::Loaded));
+                        let step = this.review_loader.bumped(&task, &title, &slot, result);
+                        this.status = (loaded && this.review_loader.pending() == Some(task.as_str()))
+                            .then(|| format!("Loaded {task}; opening the review…").into());
+                        this.run_load_step(step, window, cx);
+                        this.request_refresh();
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            // The slot's agent is mid-turn: the hub swaps once it's idle. Back
+            // out of the pending review (the swap never steals the view) and
+            // say so; the sidebar row's spinner carries it from here.
+            LoadStep::Waiting { message, .. } => {
+                self.status = None;
+                self.abandon_pending_review(window, cx);
+                self.show_toast(Some(shelbi_app::toast::Toast::info(message)), cx);
             }
             LoadStep::Load { task, slot } => {
                 self.status = Some(format!("Loading {task} onto {slot}…").into());

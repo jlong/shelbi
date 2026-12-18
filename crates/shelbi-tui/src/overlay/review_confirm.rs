@@ -31,7 +31,7 @@ use crate::theme::palette;
 // The dialog's state machine is shared with the desktop app
 // (`shelbi_app::overlay::review_confirm`).
 pub use shelbi_app::overlay::review_confirm::{ConfirmFocus as Focus, Outcome, Slot, Step};
-use shelbi_app::overlay::review_confirm::{self as shared, CANCEL_LABEL, LOAD_LABEL};
+use shelbi_app::overlay::review_confirm::{self as shared};
 
 /// The interactive dialog: the shared state machine plus the cell geometry a
 /// click hit-tests against.
@@ -60,8 +60,24 @@ impl Dialog {
         }
     }
 
+    /// Wrap the shared dialog as built elsewhere (a pending bump's,
+    /// `shelbi_app::review::bump_dialog`).
+    pub fn from_shared(inner: shared::Dialog) -> Self {
+        Dialog { inner }
+    }
+
     pub fn is_picker(&self) -> bool {
         self.inner.is_picker()
+    }
+
+    /// How many slots it lists.
+    pub fn slot_count(&self) -> usize {
+        self.inner.slots().len()
+    }
+
+    /// A pending (or failed) bump's sentence.
+    pub fn pending_message(&self) -> Option<&str> {
+        self.inner.pending_message()
     }
 
     pub fn has_slots(&self) -> bool {
@@ -81,7 +97,7 @@ impl Dialog {
 
     /// Feed a left-click at `(col, row)` within the popup `area`.
     pub fn handle_click(&mut self, area: Rect, col: u16, row: u16) -> Step {
-        if !self.has_slots() {
+        if !self.has_slots() && !self.inner.is_pending() {
             return Step::Done(Outcome::Cancel);
         }
         match hit_test(self, area, col, row) {
@@ -121,7 +137,9 @@ struct DialogLayout {
 fn layout(inner: Rect, dialog: &Dialog) -> DialogLayout {
     let mut y = inner.y + 2;
     let mut slot_rows = Vec::new();
-    if dialog.is_picker() {
+    if let Some(message) = dialog.pending_message() {
+        y += message_rows(message, inner.width) + 1;
+    } else if dialog.is_picker() {
         for _ in dialog.inner.slots() {
             slot_rows.push(y);
             y += 1;
@@ -130,7 +148,7 @@ fn layout(inner: Rect, dialog: &Dialog) -> DialogLayout {
     } else {
         y += 2;
     }
-    let (load, cancel) = button_row(inner, y);
+    let (load, cancel) = button_row(inner, y, dialog);
     DialogLayout {
         slot_rows,
         slot_x0: inner.x,
@@ -143,10 +161,10 @@ fn layout(inner: Rect, dialog: &Dialog) -> DialogLayout {
 /// Rects of the two buttons on row `y`, matching ratatui's integer centering of
 /// the rendered `[ Load ]      [ Cancel ]` line so a click hit-tests the same
 /// cells that were drawn.
-fn button_row(inner: Rect, y: u16) -> (Rect, Rect) {
+fn button_row(inner: Rect, y: u16, dialog: &Dialog) -> (Rect, Rect) {
     const GAP: u16 = 6;
-    let load_w = LOAD_LABEL.chars().count() as u16;
-    let cancel_w = CANCEL_LABEL.chars().count() as u16;
+    let load_w = dialog.inner.primary_label().chars().count() as u16;
+    let cancel_w = dialog.inner.secondary_label().chars().count() as u16;
     let total = load_w + GAP + cancel_w;
     let start = inner.x + inner.width.saturating_sub(total) / 2;
     (
@@ -186,6 +204,24 @@ fn hit_test(dialog: &Dialog, area: Rect, col: u16, row: u16) -> Option<Hit> {
     None
 }
 
+/// The rows `message` wraps to at `width` (word wrap, like the rendered
+/// paragraph's).
+fn message_rows(message: &str, width: u16) -> u16 {
+    let width = width.max(1) as usize;
+    let mut rows = 1u16;
+    let mut line = 0usize;
+    for word in message.split_whitespace() {
+        let w = word.chars().count();
+        if line > 0 && line + 1 + w > width {
+            rows += 1;
+            line = w;
+        } else {
+            line += if line > 0 { 1 + w } else { w };
+        }
+    }
+    rows
+}
+
 fn within(rect: Rect, col: u16, row: u16) -> bool {
     row == rect.y && col >= rect.x && col < rect.x + rect.width
 }
@@ -202,6 +238,27 @@ fn render(f: &mut Frame, area: Rect, dialog: &Dialog) {
     ));
 
     let mut body: Vec<Line> = vec![title_line, Line::raw("")];
+    let buttons = Line::from(vec![
+        button(dialog.inner.primary_label(), dialog.inner.focus() == Focus::Load),
+        Span::raw("      "),
+        button(dialog.inner.secondary_label(), dialog.inner.focus() == Focus::Cancel),
+    ])
+    .centered();
+    if let Some(message) = dialog.pending_message() {
+        let color = if dialog.inner.is_failed() {
+            palette().ansi_red
+        } else {
+            palette().ansi_yellow
+        };
+        // Wrapped here, with the layout's own rule, so the buttons sit on the
+        // row a click hit-tests.
+        body.push(Line::from(Span::styled(message.to_string(), Style::default().fg(color))));
+        body.push(Line::raw(""));
+        body.push(buttons);
+        let paragraph = Paragraph::new(prewrap(body, inner.width));
+        f.render_widget(paragraph, inner);
+        return;
+    }
     if !dialog.has_slots() {
         body.push(Line::from(Span::styled(
             dialog.inner.empty_message().to_string(),
@@ -220,8 +277,9 @@ fn render(f: &mut Frame, area: Rect, dialog: &Dialog) {
         body.push(Line::raw(""));
     } else {
         let slot = &dialog.inner.slots()[0];
+        let verb = if slot.is_bump() { "Bump onto review workspace " } else { "Load onto review workspace " };
         body.push(Line::from(vec![
-            Span::styled("Load onto review workspace ", Style::default().fg(palette().ansi_gray)),
+            Span::styled(verb, Style::default().fg(palette().ansi_gray)),
             Span::styled(
                 slot.name.clone(),
                 Style::default()
@@ -230,25 +288,46 @@ fn render(f: &mut Frame, area: Rect, dialog: &Dialog) {
             ),
             Span::styled("?", Style::default().fg(palette().ansi_gray)),
         ]));
-        if let Some(occ) = &slot.occupant {
+        let consequence = slot.consequence();
+        if consequence.is_empty() {
+            body.push(Line::raw(""));
+        } else {
             body.push(Line::from(Span::styled(
-                format!("(returns \"{occ}\" to the queue)"),
+                consequence,
                 Style::default().fg(palette().ansi_dark_gray),
             )));
-        } else {
-            body.push(Line::raw(""));
         }
     }
 
-    body.push(
-        Line::from(vec![
-            button(LOAD_LABEL, dialog.inner.focus() == Focus::Load),
-            Span::raw("      "),
-            button(CANCEL_LABEL, dialog.inner.focus() == Focus::Cancel),
-        ])
-        .centered(),
-    );
+    body.push(buttons);
     f.render_widget(Paragraph::new(body), inner);
+}
+
+/// Word-wrap the message line of `body` (its third) to `width`, keeping the
+/// other lines, so the rows drawn match [`message_rows`].
+fn prewrap(body: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for (i, line) in body.into_iter().enumerate() {
+        if i != 2 {
+            out.push(line);
+            continue;
+        }
+        let style = line.spans.first().map(|s| s.style).unwrap_or_default();
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let width = width.max(1) as usize;
+        let mut current = String::new();
+        for word in text.split_whitespace() {
+            if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > width {
+                out.push(Line::from(Span::styled(std::mem::take(&mut current), style)));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        out.push(Line::from(Span::styled(current, style)));
+    }
+    out
 }
 
 /// One picker row: `> review-1   (free)` / `  review-2   (serving "title")`.
@@ -288,10 +367,7 @@ mod tests {
 
     fn slots(n: usize) -> Vec<Slot> {
         (0..n)
-            .map(|i| Slot {
-                name: format!("review-{}", i + 1),
-                occupant: None,
-            })
+            .map(|i| Slot::free(format!("review-{}", i + 1)))
             .collect()
     }
 
