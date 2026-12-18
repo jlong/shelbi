@@ -2423,6 +2423,51 @@ After green, run `shelbi zen pr-merge <pr-number> --match-head-commit <head_sha>
         );
     }
 
+    /// First boot checks the project folder for `AGENTS.md` / `CLAUDE.md`
+    /// before any workspace is made, covering all four cases, in an
+    /// interactive session only, and never overwriting either name.
+    #[test]
+    fn orchestrator_template_first_boot_offers_agent_instruction_files() {
+        let t = DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let start = t.find("## First-boot agent instruction files").unwrap();
+        let end = start + t[start..].find("## First-boot workspace provisioning").unwrap();
+        let section = &t[start..end];
+        for needle in [
+            "**Interactive sessions only.**",
+            "skip it entirely",
+            "`AskUserQuestion`",
+            "`ask_user_question`",
+            "`work_dir` of the hub (local) machine",
+            "| `CLAUDE.md` only | Create `AGENTS.md` as a symlink to `CLAUDE.md` |",
+            "| `AGENTS.md` only | Create `CLAUDE.md` as a symlink to `AGENTS.md` |",
+            "| neither | Interview the user, write `AGENTS.md`, then symlink `CLAUDE.md` to it |",
+            "| both | Nothing",
+            "Only on yes",
+            "`ln -s CLAUDE.md AGENTS.md`",
+            "`ln -s AGENTS.md CLAUDE.md`",
+            "Yes, interview me and write\n  AGENTS.md (Recommended)",
+            "**before\n  writing anything**",
+            "what the project is\n  and what it's for",
+            "languages and frameworks",
+            "how to build, test and\n  run it",
+            "conventions or rules agents must follow",
+            "`Skip` option",
+            "not a transcript of the interview",
+            "always relative",
+            "Never pass `-f` to `ln`",
+            "a broken symlink",
+            "never overwrite",
+            "carry on to workspace provisioning",
+            "Don't stage or\ncommit",
+        ] {
+            assert!(section.contains(needle), "agent-files section lacks {needle:?}");
+        }
+        // It runs before the workspace interview, and the bootstrap pointer
+        // names both steps in that order.
+        assert!(start < t.find("## First-boot workspace provisioning").unwrap());
+        assert!(t.contains("run\nthe first-boot agent instruction files step and then the workspace-provisioning\ninterview below, in that order"));
+    }
+
     /// Phase 5 (review-workspaces §8/§9/§15/§16): the orchestrator prompt must
     /// carry the auto-load trigger, the pending-load queue vocabulary, and the
     /// Zen carve-out so a copy edit can't quietly drop the flow that makes

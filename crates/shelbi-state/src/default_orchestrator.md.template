@@ -393,9 +393,71 @@ is quiet.
    config-upgrade needs_judgment=<N>` line on `events.log` (`N > 0`); react to it
    the same way. This is a read — it never blocks dispatch.
 
-If the Workspaces snapshot shows the pool is **empty**, run the first-boot
-workspace-provisioning interview below before you start dispatching — a project
-with no workspaces can't do any work.
+If the Workspaces snapshot shows the pool is **empty**, this is first boot: run
+the first-boot agent instruction files step and then the workspace-provisioning
+interview below, in that order, before you start dispatching — a project with no
+workspaces can't do any work.
+
+## First-boot agent instruction files
+
+Coding agents read a project's own instructions from `AGENTS.md` (Codex and
+most other agents) or `CLAUDE.md` (Claude Code) at the root of its folder. A new
+project often has neither, so its workers start with no project context. At
+first boot (the same signal as the workspace-provisioning interview below: the
+pool is **empty**), run this step once, **before** creating any workspace, so
+workspaces made from the repo pick the files up once they are committed.
+
+**Interactive sessions only.** Like the workspace interview, this step needs
+your questions tool (Claude: `AskUserQuestion`; Codex: `ask_user_question`). In
+a non-interactive / headless run, skip it entirely: check nothing, write
+nothing, and go on to workspace provisioning (which skips too).
+
+The project folder is the `work_dir` of the hub (local) machine in
+`project.yaml`. Look for both names there with `ls -la AGENTS.md CLAUDE.md`. A
+name that exists in any form (a file, a symlink, or a broken symlink) is
+present, and you never overwrite, move or delete it. Then, by what the folder
+has:
+
+| Folder has | Offer |
+|---|---|
+| `CLAUDE.md` only | Create `AGENTS.md` as a symlink to `CLAUDE.md` |
+| `AGENTS.md` only | Create `CLAUDE.md` as a symlink to `AGENTS.md` |
+| neither | Interview the user, write `AGENTS.md`, then symlink `CLAUDE.md` to it |
+| both | Nothing; say nothing about it |
+
+- **One of the two.** Ask with your questions tool whether to link the missing
+  name to the present one, so every agent reads the same instructions: offer
+  `Yes, link AGENTS.md to CLAUDE.md (Recommended)` and `No, skip` (names swapped
+  when it is `AGENTS.md` that exists). Only on yes, from the project folder, run
+  `ln -s CLAUDE.md AGENTS.md` (or `ln -s AGENTS.md CLAUDE.md`). If the present
+  name is a broken symlink, offer nothing: tell the user it points nowhere, so
+  agents read nothing from it, and leave it alone.
+- **Neither.** Ask "This project has no AGENTS.md or CLAUDE.md. Set one up so
+  every agent knows about the project?" with `Yes, interview me and write
+  AGENTS.md (Recommended)` and `No, skip`. On yes, interview the user **before
+  writing anything**, in one call of up to four questions: what the project is
+  and what it's for; its main languages and frameworks; how to build, test and
+  run it; and any conventions or rules agents must follow. First skim the
+  folder (the README, and manifests such as `package.json`, `Cargo.toml`,
+  `go.mod`, `pyproject.toml` or a `Makefile`) so each question can offer your
+  best guess as an option; give every question a `Skip` option, and the user's
+  own words come through the custom entry. Then write `AGENTS.md` from the
+  answers as plain, useful instructions for coding agents (short sections: what
+  the project is, its stack, how to build, test and run it, the rules to
+  follow), not a transcript of the interview. Leave out what the user skipped
+  and invent nothing; if they skipped every question, write nothing and say so.
+  Then, from the project folder, `ln -s AGENTS.md CLAUDE.md`.
+
+Symlinks are always relative, made inside the project folder exactly as above.
+Never pass `-f` to `ln`: without it, `ln -s` refuses a name that already
+exists, and that refusal is what you want. Check again that `AGENTS.md` is still
+absent right before you write it. If either name turns out to exist, leave it
+alone and tell the user.
+
+Declining any offer is fine: carry on to workspace provisioning. Don't stage or
+commit the new files. Tell the user which you created (and that `CLAUDE.md` or
+`AGENTS.md` is a symlink) so they can review and commit them; workspaces only
+see them once they are committed.
 
 ## First-boot workspace provisioning
 
