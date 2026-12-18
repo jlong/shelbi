@@ -15,32 +15,31 @@ jobs:
         run: git config --global core.autocrlf false
       - name: Build tests
         run: cargo test -p shelbi-session --test session_integration --no-run
-      - name: V0 baseline, blocking client
+      - name: The fixed test, 40 times
         shell: bash
-        env:
-          SHELBI_DIAG: "1"
-        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
-      - name: V0 baseline, polling client
+        run: |
+          fails=0
+          for i in $(seq 1 40); do
+            cargo test -p shelbi-session --test session_integration connect_and_hang > run.log 2>&1 || { fails=$((fails+1)); grep -E "panicked|FAILED|still open|closed" run.log | head -5; }
+          done
+          echo "fixed-test failures: $fails/40"
+      - name: Whole binary 15 times
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 1 15); do
+            cargo test -p shelbi-session --test session_integration > run.log 2>&1 || { fails=$((fails+1)); grep -E "panicked|FAILED" run.log | head -5; }
+          done
+          echo "whole-binary failures: $fails/15"
+      - name: Polling client stress 1
         shell: bash
         env:
           SHELBI_DIAG: "1"
           SHELBI_DIAG_POLL: "1"
         run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
-      - name: V1 shutdown after the timed-out recv
+      - name: Polling client stress 2
         shell: bash
         env:
           SHELBI_DIAG: "1"
-          SHELBI_DIAG_VARIANT: "1"
-        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
-      - name: V2 watchdog shutdown, no SO_RCVTIMEO
-        shell: bash
-        env:
-          SHELBI_DIAG: "1"
-          SHELBI_DIAG_VARIANT: "2"
-        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
-      - name: V2 again
-        shell: bash
-        env:
-          SHELBI_DIAG: "1"
-          SHELBI_DIAG_VARIANT: "2"
+          SHELBI_DIAG_POLL: "1"
         run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag cli (STALL|done)|test result|panicked" | head -60; true
