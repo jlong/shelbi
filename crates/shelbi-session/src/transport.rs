@@ -73,6 +73,15 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// `SHELBI_HELLO_TIMEOUT_MS` overrides it (read fresh per connection — connects
 /// are infrequent, so the cost is irrelevant), used only by the leak tests to
 /// drive the reap on a short clock rather than waiting out the 5 s default.
+pub static DIAG_ACCEPTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_ENTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_EXITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn diag_counters() -> String {
+    use std::sync::atomic::Ordering::SeqCst;
+    format!("accepted={} entered={} exited={} joined={}", DIAG_ACCEPTED.load(SeqCst), DIAG_ENTERED.load(SeqCst), DIAG_EXITED.load(SeqCst), DIAG_JOINED.load(SeqCst))
+}
+
 fn hello_timeout() -> Duration {
     std::env::var("SHELBI_HELLO_TIMEOUT_MS")
         .ok()
@@ -365,7 +374,21 @@ pub fn serve_client(stream: UnixStream, shared: Arc<Shared>) {
 
     let diag = std::env::var_os("SHELBI_DIAG").is_some();
     let t0 = Instant::now();
+    DIAG_ENTERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if diag {
+        let done = done.clone();
+        let id = ch.id;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            if !done.load(std::sync::atomic::Ordering::SeqCst) {
+                eprintln!("diag srv id={id} STILL in read_loop after 3s");
+            }
+        });
+    }
     let r = read_loop(stream, &shared, &ch);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    DIAG_EXITED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if diag && t0.elapsed() > Duration::from_millis(1000) {
         eprintln!("diag srv id={} read_loop={:?} after={:?}", ch.id, r.as_ref().map_err(|e| e.raw_os_error()), t0.elapsed());
     }
@@ -375,6 +398,7 @@ pub fn serve_client(stream: UnixStream, shared: Arc<Shared>) {
     shared.clients.deregister(ch.id);
     shared.forget_client(ch.id);
     let _ = writer.join();
+    DIAG_JOINED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if diag && t0.elapsed() > Duration::from_millis(1000) {
         eprintln!("diag srv id={} joined after={:?}", ch.id, t0.elapsed());
     }

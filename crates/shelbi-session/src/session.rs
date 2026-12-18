@@ -1187,10 +1187,14 @@ fn spawn_accept_thread(shared: Arc<Shared>, listener: UnixListener) {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    crate::transport::DIAG_ACCEPTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let shared = shared.clone();
                     thread::spawn(move || serve_client(stream, shared));
                 }
                 Err(e) if is_transient_accept_error(&e) => {
+                    if std::env::var_os("SHELBI_DIAG").is_some() {
+                        eprintln!("diag srv accept transient error: {e:?}");
+                    }
                     // The listener is still valid; keep serving. Back off only on
                     // resource exhaustion so the loop doesn't spin while fds free
                     // — and log it, rather than spinning silently, so a session

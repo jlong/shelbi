@@ -1162,16 +1162,19 @@ fn diag_hang_stress() {
     );
     let start = Instant::now();
     let mut slow = 0;
-    for batch in 0..150 {
+    for batch in 0..300 {
         let t0 = Instant::now();
         let mut probes: Vec<UnixStream> = (0..20).map(|_| sess.connect()).collect();
         let connected = t0.elapsed();
         for (i, p) in probes.iter_mut().enumerate() {
-            let _ = p.set_read_timeout(Some(Duration::from_secs(90)));
+            let _ = p.set_read_timeout(Some(Duration::from_secs(20)));
             let mut b = [0u8; 1];
             let r = p.read(&mut b);
             let el = t0.elapsed();
             let bad = !matches!(r, Ok(0));
+            if bad {
+                eprintln!("diag cli STALL batch={batch} probe={i} counters at stall: {} (connects so far={})", shelbi_session::transport::diag_counters(), (batch + 1) * 20);
+            }
             if bad || el > Duration::from_millis(2000) {
                 slow += 1;
                 eprintln!(
@@ -1183,6 +1186,7 @@ fn diag_hang_stress() {
         }
         drop(probes);
     }
+    eprintln!("diag cli final counters: {}", shelbi_session::transport::diag_counters());
     eprintln!("diag cli done: 3000 probes, {slow} slow/odd, total {:?}", start.elapsed());
     std::env::remove_var("SHELBI_HELLO_TIMEOUT_MS");
     sess.kill_and_join().unwrap();

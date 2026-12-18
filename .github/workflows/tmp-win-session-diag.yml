@@ -20,11 +20,8 @@ jobs:
         env:
           SHELBI_DIAG: "1"
         run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag|test result|panicked" | head -200; true
-      - name: Whole binary 25 times
+      - name: Stress again
         shell: bash
-        run: |
-          fails=0
-          for i in $(seq 1 25); do
-            cargo test -p shelbi-session --test session_integration > run.log 2>&1 || { fails=$((fails+1)); grep -E "panicked|FAILED|10060" run.log | head -5; }
-          done
-          echo "whole-binary failures: $fails/25"
+        env:
+          SHELBI_DIAG: "1"
+        run: cargo test -p shelbi-session --test session_integration diag_hang_stress -- --nocapture 2>&1 | grep -E "diag|test result|panicked" | head -200; true
