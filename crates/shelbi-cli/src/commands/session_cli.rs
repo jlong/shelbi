@@ -111,6 +111,41 @@ pub enum SessionCmd {
         #[arg(long)]
         history: Option<u32>,
     },
+    /// Record everything that passes through a session's PTY (output, input,
+    /// resizes, client attaches) to `~/.shelbi/captures/<id>.cap`, to find a
+    /// rendering glitch afterwards with `capture-show`. Off by default; once on
+    /// it records until `--off`, starting within a second. On Windows it also
+    /// checks the session's screen against conhost's and records where they
+    /// differ. It records what is typed into the session too.
+    Capture {
+        /// Session selector (short-id, name, workspace, or unambiguous prefix).
+        #[arg(required_unless_present = "all")]
+        session: Option<String>,
+        /// Every session on this machine, running or started later.
+        #[arg(long, conflicts_with = "session")]
+        all: bool,
+        /// Stop recording.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Replay a capture to a moment: the session's screen then, what passed
+    /// through the PTY just before, and every divergence the capture found.
+    CaptureShow {
+        /// A capture file, or a session selector (its capture).
+        capture: String,
+        /// The moment: a local time `HH:MM:SS[.fff]` on the capture's day, or
+        /// an RFC 3339 time. Without it, only the findings are listed.
+        #[arg(long)]
+        at: Option<String>,
+        /// How much to list before `--at`, in milliseconds.
+        #[arg(long, default_value_t = 2000)]
+        window: u64,
+        /// Also check that a client attaching at any point of the capture would
+        /// have stayed in step with the session (its attach replay carries all
+        /// the state later output relies on).
+        #[arg(long)]
+        check_replay: bool,
+    },
 }
 
 /// Dispatch a `shelbi session` subcommand.
@@ -137,6 +172,21 @@ pub fn run(project: Option<String>, cmd: SessionCmd) -> Result<()> {
         SessionCmd::Snapshot { session, history } => {
             snapshot(project.as_deref(), &session, history)
         }
+        SessionCmd::Capture { session, all, off } => {
+            capture(project.as_deref(), session.as_deref(), all, off)
+        }
+        SessionCmd::CaptureShow {
+            capture,
+            at,
+            window,
+            check_replay,
+        } => capture_show(
+            project.as_deref(),
+            &capture,
+            at.as_deref(),
+            window,
+            check_replay,
+        ),
     }
 }
 
@@ -308,6 +358,139 @@ fn new(args: NewSession) -> Result<()> {
     let spawned = shelbi_client::spawn(&spec).map_err(|e| anyhow!("spawning session: {e}"))?;
     println!("started session {} ({name})", spawned.id);
     println!("  socket: {}", spawned.sock.display());
+    Ok(())
+}
+
+// --- capture ---------------------------------------------------------------
+
+/// Switch a session's PTY capture (or every session's) on or off.
+fn capture(project: Option<&str>, selector: Option<&str>, all: bool, off: bool) -> Result<()> {
+    use shelbi_session::capture;
+    let dir = capture::captures_dir()?;
+    let (marker, what, file) = if all {
+        (
+            capture::global_marker(&dir),
+            "every session".to_string(),
+            dir.join("<id>.cap"),
+        )
+    } else {
+        let sessions = discover()?;
+        let idx = resolve_index(&sessions, project, selector.unwrap_or_default())?;
+        let s = &sessions[idx];
+        if !s.alive {
+            bail!("session {} ({}) is not running", s.short_id, s.meta.name);
+        }
+        let (file, _) = capture::capture_files(&dir, &s.short_id);
+        (
+            capture::session_marker(&s.dir),
+            format!("{} ({})", s.meta.name, s.short_id),
+            file,
+        )
+    };
+    if off {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => println!("stopped capturing {what}"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!("{what} wasn't being captured")
+            }
+            Err(e) => return Err(anyhow!("removing {}: {e}", marker.display())),
+        }
+        if !all && capture::global_marker(&dir).exists() {
+            println!("(every session is still captured: `shelbi session capture --all --off`)");
+        }
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)?;
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&marker, b"").map_err(|e| anyhow!("writing {}: {e}", marker.display()))?;
+    println!("capturing {what} to {}", file.display());
+    println!("note the time when you see a glitch, then:");
+    println!("  shelbi session capture-show <session> --at HH:MM:SS");
+    Ok(())
+}
+
+/// Replay a capture to a moment and print what it shows.
+fn capture_show(
+    project: Option<&str>,
+    target: &str,
+    at: Option<&str>,
+    window_ms: u64,
+    check_replay: bool,
+) -> Result<()> {
+    use shelbi_session::{capture, capture_show};
+    let path = PathBuf::from(target);
+    let files = if path.is_file() {
+        vec![path]
+    } else {
+        let sessions = discover()?;
+        let idx = resolve_index(&sessions, project, target)?;
+        let (current, rotated) =
+            capture::capture_files(&capture::captures_dir()?, &sessions[idx].short_id);
+        if !current.is_file() {
+            bail!("no capture for {target} (start one with `shelbi session capture {target}`)");
+        }
+        // The rotated file holds the earlier part.
+        [rotated, current]
+            .into_iter()
+            .filter(|p| p.is_file())
+            .collect()
+    };
+    let mut records = Vec::new();
+    for f in &files {
+        records.extend(capture::read_file(f)?);
+    }
+    let Some(first) = records.first() else {
+        bail!("the capture is empty");
+    };
+    let at =
+        match at {
+            Some(s) => Some(capture_show::parse_moment(s, first.at).ok_or_else(|| {
+                anyhow!("can't read the time {s:?}: use HH:MM:SS[.fff] or RFC 3339")
+            })?),
+            None => None,
+        };
+    let last = records.last().map(|r| r.at).unwrap_or(first.at);
+    println!(
+        "capture from {} to {} ({} records)",
+        capture_show::clock(first.at),
+        capture_show::clock(last),
+        records.len()
+    );
+    let opts = capture_show::ShowOptions {
+        at,
+        window: window_ms * 1000,
+    };
+    let shown = capture_show::replay(&records, &opts);
+    print!("{}", capture_show::render(&shown, &opts));
+    if check_replay {
+        let outputs = records
+            .iter()
+            .filter(|r| r.kind == capture::kind::OUTPUT)
+            .count();
+        // Every output on a short capture; about 2000 attach points on a long one.
+        let stride = (outputs / 2000).max(1);
+        let found = capture_show::check_replays(&records, stride, 200, 5);
+        println!(
+            "\n== replay check: a client attached before every {}output record, followed 200 records",
+            if stride == 1 { String::new() } else { format!("{stride}th ") }
+        );
+        if found.is_empty() {
+            println!("every such client stayed in step with the session");
+        } else {
+            let shown = capture_show::Shown {
+                screen: None,
+                findings: found,
+                recent: Vec::new(),
+                notes: Vec::new(),
+            };
+            print!(
+                "{}",
+                capture_show::render(&shown, &capture_show::ShowOptions::default())
+            );
+        }
+    }
     Ok(())
 }
 

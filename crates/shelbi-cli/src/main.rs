@@ -506,6 +506,12 @@ enum Cmd {
     #[command(hide = true)]
     #[command(name = "__session")]
     SessionProcess(commands::session::Args),
+    /// (internal) Print the screen of the console process `pid` is attached
+    /// to (a session's pseudoconsole) as JSON: what a session's PTY capture
+    /// checks its emulator against on Windows. Not for direct use.
+    #[command(hide = true)]
+    #[command(name = "__conhost-screen")]
+    ConhostScreen { pid: u32 },
     /// (internal) Bridge one stdio channel to every session on this machine
     /// (remove-tmux remote backend). Started by the hub over `ssh <host> shelbi
     /// relay`; it reads/writes the relay protocol on stdin/stdout and holds no
@@ -601,6 +607,20 @@ fn main() -> Result<()> {
     // state: this process only shows the dialog.
     if let Some(code) = shelbi_ssh::askpass::helper_requested() {
         std::process::exit(code);
+    }
+    // A session's capture reading conhost's screen (Windows): it runs every
+    // few hundred milliseconds while a capture records, so before anything
+    // else starts. (`Cmd::ConhostScreen` keeps the name parsed and hidden.)
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let [cmd, pid] = args.as_slice() {
+            if cmd == shelbi_session::conhost::HELPER_COMMAND {
+                if let Ok(pid) = pid.parse() {
+                    std::process::exit(shelbi_session::conhost::helper_main(pid));
+                }
+            }
+        }
     }
     let cli = parse_cli();
     let init_has_project_root = matches!(cli.cmd.as_ref(), Some(Cmd::Init(_)))
@@ -722,6 +742,12 @@ fn main() -> Result<()> {
         }
         Some(Cmd::ReviewServe { cmd }) => commands::review_serve::run(cmd),
         Some(Cmd::SessionProcess(args)) => commands::session::run(args),
+        #[cfg(windows)]
+        Some(Cmd::ConhostScreen { pid }) => {
+            std::process::exit(shelbi_session::conhost::helper_main(pid))
+        }
+        #[cfg(not(windows))]
+        Some(Cmd::ConhostScreen { .. }) => anyhow::bail!("conhost exists only on Windows"),
         Some(Cmd::SshAskpass { prompt }) => {
             std::process::exit(shelbi_ssh::askpass::run_helper(prompt.as_deref().unwrap_or_default()))
         }

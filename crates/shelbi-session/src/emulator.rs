@@ -296,6 +296,116 @@ impl Emulator {
     }
 }
 
+/// Stands in a [`ScreenGrid`] row for the trailing cell of a wide glyph
+/// (zero-width, so a printed row stays aligned).
+pub const WIDE_TAIL: char = '\u{200B}';
+
+/// The visible screen as a grid of rows (no wrap joining), with the cursor:
+/// what a capture's conhost check compares cell for cell against conhost's
+/// own buffer, and what `capture-show` prints.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScreenGrid {
+    /// One string per screen row, one char per cell (a wide glyph's
+    /// trailing cell is [`WIDE_TAIL`]), trailing blanks trimmed.
+    pub rows: Vec<String>,
+    /// The cursor, 0-based `(col, row)`.
+    pub cursor: (u16, u16),
+    /// Whether the cursor is shown.
+    pub cursor_visible: bool,
+}
+
+impl ScreenGrid {
+    /// Whether two grids agree, compared in a form both sides can hold: glyphs
+    /// the console API can't return whole (outside the BMP, a replacement
+    /// character, a lone surrogate) become `?`, joiners and variation
+    /// selectors are dropped, and a hidden cursor's position doesn't count.
+    pub fn agrees_with(&self, other: &ScreenGrid) -> bool {
+        fn norm(rows: &[String]) -> Vec<String> {
+            let mut out: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    r.chars()
+                        // Joiners and variation selectors: the emulator folds
+                        // them into the glyph before, conhost may not.
+                        .filter(|c| !matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}'))
+                        .map(|c| {
+                            if (c as u32) > 0xFFFF || c == '\u{FFFD}' {
+                                '?'
+                            } else {
+                                c
+                            }
+                        })
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect();
+            while out.last().is_some_and(|r| r.is_empty()) {
+                out.pop();
+            }
+            out
+        }
+        if norm(&self.rows) != norm(&other.rows) {
+            return false;
+        }
+        !(self.cursor_visible && other.cursor_visible) || self.cursor == other.cursor
+    }
+}
+
+impl std::fmt::Display for ScreenGrid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (col, row) = self.cursor;
+        let shown = if self.cursor_visible {
+            "shown"
+        } else {
+            "hidden"
+        };
+        writeln!(f, "cursor col={col} row={row} ({shown})")?;
+        for (i, r) in self.rows.iter().enumerate() {
+            let mark = if i == row as usize { '>' } else { ' ' };
+            writeln!(f, "{mark}{i:3}|{r}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Emulator {
+    /// The visible screen as a [`ScreenGrid`].
+    pub fn screen_grid(&self) -> ScreenGrid {
+        let grid = self.term.grid();
+        let mut rows = Vec::with_capacity(grid.screen_lines());
+        for line in 0..grid.screen_lines() as i32 {
+            let row = &grid[Line(line)];
+            let mut s = String::with_capacity(grid.columns());
+            for col in 0..grid.columns() {
+                let cell = &row[Column(col)];
+                // Every column kept, a wide glyph's trailing half as
+                // `WIDE_TAIL`: a width disagreement then shows as a shift.
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    s.push(WIDE_TAIL);
+                } else if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                    s.push(' ');
+                } else {
+                    s.push(if cell.c == '\0' { ' ' } else { cell.c });
+                }
+            }
+            rows.push(s.trim_end().to_string());
+        }
+        let p = grid.cursor.point;
+        ScreenGrid {
+            rows,
+            cursor: (p.column.0 as u16, p.line.0.max(0) as u16),
+            cursor_visible: self.term.mode().contains(TermMode::SHOW_CURSOR),
+        }
+    }
+
+    /// Whether a glyph written now would first wrap to the next line (the
+    /// cursor sits past a glyph in the last column).
+    pub fn wrap_pending(&self) -> bool {
+        self.term.grid().cursor.input_needs_wrap
+    }
+}
+
 impl CursorSource for Emulator {
     fn cursor_1based(&self) -> (u16, u16) {
         let p = self.term.grid().cursor.point;
@@ -308,6 +418,50 @@ impl CursorSource for Emulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_grid_keeps_every_column_and_the_cursor() {
+        let mut e = Emulator::new(10, 3);
+        e.feed("中x\r\n❯ I".as_bytes());
+        let g = e.screen_grid();
+        assert_eq!(
+            g.rows,
+            vec![format!("中{WIDE_TAIL}x"), "❯ I".into(), String::new()]
+        );
+        assert_eq!(g.cursor, (3, 1));
+        assert!(g.cursor_visible);
+    }
+
+    #[test]
+    fn grids_agree_unless_a_cell_or_a_shown_cursor_moved() {
+        let grid = |rows: &[&str], cursor: (u16, u16)| ScreenGrid {
+            rows: rows.iter().map(|r| r.to_string()).collect(),
+            cursor,
+            cursor_visible: true,
+        };
+        let right = grid(&["❯ I do", ""], (6, 0));
+        assert!(right.agrees_with(&grid(&["❯ I do"], (6, 0))));
+        // The glitch: the I one cell left, its own cell blank.
+        assert!(!right.agrees_with(&grid(&["❯I  do"], (6, 0))));
+        assert!(!right.agrees_with(&grid(&["❯ I do"], (5, 0))));
+        let hidden = ScreenGrid {
+            cursor_visible: false,
+            ..grid(&["❯ I do"], (0, 0))
+        };
+        assert!(right.agrees_with(&hidden));
+        // What the console API returns for an emoji, a ZWJ sequence included.
+        let emoji = grid(
+            &[&format!("👍{WIDE_TAIL}👨\u{200D}{WIDE_TAIL}👩{WIDE_TAIL}")],
+            (0, 0),
+        );
+        let console = grid(
+            &[&format!(
+                "\u{FFFD}{WIDE_TAIL}\u{FFFD}{WIDE_TAIL}\u{200D}\u{FFFD}{WIDE_TAIL}"
+            )],
+            (0, 0),
+        );
+        assert!(emoji.agrees_with(&console));
+    }
 
     #[test]
     fn renders_plain_text_written_to_the_screen() {

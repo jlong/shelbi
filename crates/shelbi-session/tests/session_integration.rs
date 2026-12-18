@@ -612,6 +612,86 @@ fn raw_output_log_is_written_only_when_enabled() {
     }
 }
 
+/// A capture switched on in a running session (its marker file) records the
+/// screen it began on and the output after, and replaying the file rebuilds
+/// the session's screen. Without the marker nothing is written.
+#[test]
+fn capture_switched_on_mid_session_replays_to_the_screen() {
+    use shelbi_session::{capture, capture_show};
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sess = RunningSession::start_with_raw_log(
+        "demo/ws/capture",
+        dir.path(),
+        vec![
+            sh(),
+            "-c".into(),
+            "printf BEFORE; sleep 3; printf AFTER; exec sleep 10".into(),
+        ],
+    );
+    let saw = |marker: &'static [u8]| {
+        let raw = sess.paths.raw_log();
+        move || {
+            std::fs::read(&raw)
+                .ok()
+                .filter(|b| b.windows(marker.len()).any(|w| w == marker))
+                .map(|_| ())
+        }
+    };
+    assert!(
+        wait_for(SETTLE, saw(b"BEFORE")).is_some(),
+        "the child never printed"
+    );
+    let captures = capture::captures_dir().unwrap();
+    let (file, _) = capture::capture_files(&captures, &sess.paths.id);
+    assert!(!file.exists(), "a capture must be off until asked for");
+
+    std::fs::write(capture::session_marker(&sess.paths.dir), b"").unwrap();
+    assert!(
+        wait_for(SETTLE, || file.exists().then_some(())).is_some(),
+        "the capture never began"
+    );
+    assert!(
+        wait_for(SETTLE, saw(b"AFTER")).is_some(),
+        "the child never printed AFTER"
+    );
+    let records = wait_for(SETTLE, || {
+        let recs = capture::read_file(&file).ok()?;
+        let after = recs.iter().any(|r| {
+            r.kind == capture::kind::OUTPUT && r.payload.windows(5).any(|w| w == b"AFTER")
+        });
+        after.then_some(recs)
+    })
+    .expect("the capture never recorded AFTER");
+    sess.kill_and_join().unwrap();
+
+    assert_eq!(records[0].kind, capture::kind::HEADER);
+    let header: serde_json::Value = serde_json::from_slice(&records[0].payload).unwrap();
+    assert_eq!(header["session"], "demo/ws/capture");
+    assert!(header["conpty"].is_string());
+    let state = records.iter().position(|r| r.kind == capture::kind::STATE);
+    let first_output = records.iter().position(|r| r.kind == capture::kind::OUTPUT);
+    assert!(
+        state.is_some() && state < first_output,
+        "the state must come before any output"
+    );
+
+    let shown = capture_show::replay(&records, &capture_show::ShowOptions::default());
+    let screen = shown.screen.expect("the replay reaches the end");
+    assert!(
+        screen.rows.iter().any(|r| r.contains("BEFOREAFTER")),
+        "replayed screen: {screen}"
+    );
+    assert!(
+        !shown
+            .findings
+            .iter()
+            .any(|f| matches!(f, capture_show::Finding::AttachDiffers { .. })),
+        "{:?}",
+        shown.findings
+    );
+}
+
 // --- connection lifecycle: no thread/fd leak on repeated attach, and a slow or
 // dead client never wedges its handler or blocks others
 // (`rt-review-session-wedges-after-repeated-attaches`). ---
