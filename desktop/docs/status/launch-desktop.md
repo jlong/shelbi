@@ -12,6 +12,15 @@ no daemon it opens the **launch window** instead of restoring project
 windows; with one running it starts as before (the saved windows, or the
 first launch's CLI setup and wizard).
 
+*Since `restore-session` (2026-12-18):* windows left open when the app last
+ran come back even with no daemon running (after a reboot, or Quit Shelbi),
+each window's bootstrap starting the daemon
+(`window_state::restores_windows`). The launch window shows at start only
+when no window was left open: a first launch, or every window closed.
+With Settings ▸ General ▸ Restore previous session on launch off
+(`desktop.restore_session: false`) a launch opens one window on the launch
+project instead, daemon or not, and leaves the saved session untouched.
+
 **The launch window** (`views/launch.rs`, Figma "Startup · Projects and
 remote sessions" 2539:10949 and "Startup · No projects yet" 2544:10318):
 900 × 620, not resizable, the traffic lights over its 320pt left panel

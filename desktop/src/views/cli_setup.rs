@@ -558,7 +558,7 @@ mod tests {
     fn a_returning_user_restores_the_launch_windows(cx: &mut TestAppContext) {
         let plan = vec![LaunchWindow {
             slot: 0,
-            project: ProjectKey::local("shelbi"),
+            project: Some(ProjectKey::local("shelbi")),
             state: WindowState::default(),
         }];
         let mut r = rig(cx, plan.clone());

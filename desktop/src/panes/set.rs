@@ -45,6 +45,9 @@ pub struct PaneSet {
     pub(crate) save_due: SaveDebounce,
     /// The restored session panes whose sessions are being looked for.
     pub(crate) restoring: HashSet<PaneId>,
+    /// Where each session pane's program was when last asked (a shell
+    /// tab's, saved with it: `restore-session`).
+    pub(crate) cwds: HashMap<PaneId, PathBuf>,
     pub(crate) layout: Layout,
     /// Each session pane's runtime.
     pub(crate) sessions: HashMap<PaneId, PaneSession>,
@@ -144,6 +147,7 @@ impl PaneSet {
             seen: None,
             save_due: SaveDebounce::default(),
             restoring: HashSet::new(),
+            cwds: HashMap::new(),
             layout,
             sessions: HashMap::new(),
             choosing: HashMap::new(),

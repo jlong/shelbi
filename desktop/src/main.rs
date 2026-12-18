@@ -350,13 +350,23 @@ fn main() {
     // has none). The window slots, else (the first launch after the
     // upgrade) one window on the launch project with its old frame.
     // Where the app starts: with no daemon running, the launch window
-    // (`shelbi_app::launch::route`; the probe never starts one).
-    let (session, plan, route) = match mode {
+    // (`shelbi_app::launch::route`; the probe never starts one). Windows
+    // that were open when the app last ran come back all the same (a
+    // reboot or Quit Shelbi stopped the daemon): each one's bootstrap
+    // starts it (`restore-session`).
+    let (session, plan, route, restore) = match mode {
         Mode::App => {
-            let (session, plan) = read_launch_plan();
-            (session.unwrap_or_default(), plan, launch_route())
+            let restore = restores_session();
+            let (session, plan) = read_launch_plan_as(restore);
+            // Restore off opens its one window, daemon or not.
+            let route = if !plan.is_empty() && (!restore || window_state::restores_windows(session.as_ref(), &plan)) {
+                LaunchRoute::Usual
+            } else {
+                launch_route()
+            };
+            (session.unwrap_or_default(), plan, route, restore)
         }
-        _ => (WindowSession::default(), Vec::new(), LaunchRoute::Usual),
+        _ => (WindowSession::default(), Vec::new(), LaunchRoute::Usual, true),
     };
 
     gpui_platform::application()
@@ -453,11 +463,7 @@ fn main() {
             // this id.
             let control = ControlWatcher::spawn();
             cx.set_global(FeedHub::live(Some(control.clone())));
-            cx.set_global(Shell::new(
-                shelbi_client::fresh_client_id(),
-                Some(control),
-                session,
-            ));
+            cx.set_global(Shell::new(shelbi_client::fresh_client_id(), Some(control), session).restoring(restore));
             // The app's one registry of remote machines: their links, their
             // one watch each, and a probe of every held link on wake.
             machine_registry::install(cx);
@@ -496,7 +502,25 @@ fn main() {
 /// The windows a launch opens now, and the saved window slots they came
 /// from: local reads (the slots, the project list), no daemon.
 pub(crate) fn read_launch_plan() -> (Option<WindowSession>, Vec<window_state::LaunchWindow>) {
+    read_launch_plan_as(restores_session())
+}
+
+/// Whether Settings ▸ General's Restore previous session on launch is on
+/// (`desktop.restore_session`; on unless `config.yaml` says `false`, and on
+/// when the file won't read).
+fn restores_session() -> bool {
+    shelbi_state::load_user_config().map_or(true, |cfg| cfg.desktop.restores_session())
+}
+
+/// [`read_launch_plan`] with Restore previous session on launch `restore`:
+/// off, one fresh window on the launch project, the saved slots read (they
+/// stay in the app's session, written back untouched) but not reopened.
+fn read_launch_plan_as(restore: bool) -> (Option<WindowSession>, Vec<window_state::LaunchWindow>) {
     let session = WindowSession::load();
+    if !restore {
+        let plan = window_state::fresh_plan(projects::named_project().as_deref(), projects::launch_project().as_deref());
+        return (session, plan);
+    }
     let named = projects::named_project();
     let known = projects::project_names();
     let plan = launch_plan(

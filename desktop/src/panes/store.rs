@@ -12,13 +12,16 @@
 //!   thread ([`look_for_session`]). A live session attaches with its replay;
 //!   a shell that exited cleanly while nobody watched closes; anything else
 //!   keeps a card saying how it ended, with Relaunch ([`outcome`]). Nothing
-//!   relaunches by itself.
+//!   relaunches by itself, but for a shell tab's shell (`restore-session`):
+//!   its session gone (a reboot, a full quit), it starts afresh where it
+//!   last was ([`outcome_in`], [`fresh_launch`]), so the tab comes back as
+//!   it was left.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use shelbi_app::panes::store::{self as layouts, Client, SavedLayout};
-use shelbi_app::panes::{self, Layout, PaneLaunch};
+use shelbi_app::panes::{self, LaunchKind, Layout, PaneLaunch, TabKind};
 use shelbi_app::session::pane::EXIT_WAIT;
 use shelbi_app::session::{PaneEnded, PaneProbe};
 
@@ -88,6 +91,9 @@ pub enum Outcome {
     Close,
     /// Keep the pane, with this card (rows 6 and 7).
     Card(Ended),
+    /// Start a fresh session under its name ([`fresh_launch`]): a shell
+    /// tab's shell whose session is gone.
+    Recreate,
 }
 
 /// What pane running `launch` does with what its restore found. Only a
@@ -105,6 +111,37 @@ pub fn outcome(launch: &PaneLaunch, restored: Restored) -> Outcome {
             cant_attach: false,
         }),
         Restored::Failed(why) => Outcome::Card(Ended::cant_attach(why)),
+    }
+}
+
+/// What pane running `launch`, in a tab of kind `tab`, does with what its
+/// restore found: [`outcome`], but a shell tab's Shell pane whose session is
+/// gone, however it ended, starts a fresh shell ([`Outcome::Recreate`]). A
+/// shell tab's shells end only with the machine (a reboot) or a full quit
+/// while the app isn't there to watch, so the tab comes back as it was left
+/// rather than as cards. A session that is there but won't attach still
+/// keeps its card: Shelbi never starts a second one under a live name.
+pub fn outcome_in(tab: TabKind, launch: &PaneLaunch, restored: Restored) -> Outcome {
+    match restored {
+        Restored::Gone(_) if tab == TabKind::Shell && launch.kind == LaunchKind::Shell => Outcome::Recreate,
+        restored => outcome(launch, restored),
+    }
+}
+
+/// The launch a recreated pane starts with: `launch` in `cwd`, the
+/// directory its shell was last in, while that is still a directory; else
+/// in the directory it was opened in; else (both gone) in `home`. A
+/// directory that's gone is no error: the shell just starts in the next one.
+pub fn fresh_launch(launch: &PaneLaunch, cwd: Option<&Path>, home: Option<&Path>) -> PaneLaunch {
+    let dir = cwd
+        .filter(|d| d.is_dir())
+        .or_else(|| Some(launch.dir.as_path()).filter(|d| d.is_dir()))
+        .or(home)
+        .unwrap_or(&launch.dir)
+        .to_path_buf();
+    PaneLaunch {
+        kind: launch.kind.clone(),
+        dir,
     }
 }
 
@@ -186,7 +223,6 @@ impl PaneSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shelbi_app::panes::LaunchKind;
 
     fn shell() -> PaneLaunch {
         PaneLaunch {
@@ -228,6 +264,56 @@ mod tests {
             panic!("a failed look keeps a card");
         };
         assert!(card.cant_attach);
+    }
+
+    #[test]
+    fn a_shell_tabs_gone_shell_is_recreated_and_a_live_one_reattaches() {
+        // Gone, however it ended: a fresh shell.
+        for restored in [gone(Some(0), None), gone(None, Some("quit")), gone(Some(1), None)] {
+            assert_eq!(outcome_in(TabKind::Shell, &shell(), restored), Outcome::Recreate);
+        }
+        assert_eq!(
+            outcome_in(TabKind::Shell, &shell(), Restored::Gone(PaneEnded::default())),
+            Outcome::Recreate,
+            "no session dir left at all (a cleaned sessions folder)"
+        );
+        // Still running: it reattaches, never a second session.
+        assert_eq!(outcome_in(TabKind::Shell, &shell(), Restored::Live), Outcome::Attach);
+        let Outcome::Card(card) = outcome_in(TabKind::Shell, &shell(), Restored::Failed("wedged".into())) else {
+            panic!("a session that won't answer keeps its can't-attach card");
+        };
+        assert!(card.cant_attach);
+        // An editor in a shell tab, and a project tab's shell, keep the old
+        // rules: nothing else relaunches by itself.
+        let editor = PaneLaunch {
+            kind: LaunchKind::Editor,
+            ..shell()
+        };
+        assert!(matches!(outcome_in(TabKind::Shell, &editor, gone(Some(0), None)), Outcome::Card(_)));
+        assert_eq!(outcome_in(TabKind::Project, &shell(), gone(Some(0), None)), Outcome::Close);
+        assert!(matches!(outcome_in(TabKind::Project, &shell(), gone(None, Some("quit"))), Outcome::Card(_)));
+    }
+
+    #[test]
+    fn a_recreated_shell_starts_where_it_was_else_where_it_opened_else_home() {
+        let root = std::env::temp_dir().join(format!("shelbi-fresh-launch-{}", std::process::id()));
+        let (opened, went, home) = (root.join("opened"), root.join("went"), root.join("home"));
+        for d in [&opened, &went, &home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let launch = PaneLaunch {
+            kind: LaunchKind::Shell,
+            dir: opened.clone(),
+        };
+        let fresh = |cwd: Option<&Path>| fresh_launch(&launch, cwd, Some(&home)).dir;
+        assert_eq!(fresh(Some(&went)), went, "where it was last");
+        assert_eq!(fresh(None), opened, "never asked (an older file): where it opened");
+        assert_eq!(fresh(Some(&root.join("removed"))), opened, "a removed directory falls back");
+        std::fs::remove_dir_all(&opened).unwrap();
+        assert_eq!(fresh(Some(&root.join("removed"))), home, "both gone: home");
+        assert_eq!(fresh_launch(&launch, None, None).dir, opened, "no home either: as saved");
+        assert_eq!(fresh_launch(&launch, Some(&went), None).kind, LaunchKind::Shell);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

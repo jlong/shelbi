@@ -507,6 +507,35 @@ fn the_cli_field_is_read_only_and_shows_the_cli_found_at_launch(cx: &mut TestApp
     assert_eq!(saved.desktop.cli_path, None, "discovery stays in effect");
 }
 
+/// General's Startup switch (`restore-session`): on by default, a click
+/// saves `desktop.restore_session: false`, another removes the key, and a
+/// config that says off shows off.
+#[gpui::test]
+fn restore_previous_session_on_launch_is_on_by_default_and_saves_off(cx: &mut TestAppContext) {
+    use crate::views::settings::{RESTORE_SESSION_ID, RESTORE_SESSION_LABEL};
+    let mut s = Settings::open(cx);
+    launched_with(&mut s, None);
+    s.open_settings();
+    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    assert!(s.drawn(RESTORE_SESSION_ID), "{RESTORE_SESSION_LABEL} shows on General");
+    assert!(s.h.cx.update(|_, cx| view.read(cx).restores_session()), "on by default");
+
+    s.click(RESTORE_SESSION_ID);
+    assert!(!s.h.cx.update(|_, cx| view.read(cx).restores_session()));
+    let off = saved(&mut s, &view);
+    assert_eq!(off.desktop.restore_session, Some(false), "off is written");
+    assert!(!off.desktop.restores_session());
+
+    s.click(RESTORE_SESSION_ID);
+    assert_eq!(saved(&mut s, &view).desktop.restore_session, None, "on is the default: the key goes");
+
+    // A config that says off shows off.
+    let mut cfg = shelbi_state::UserConfig::default();
+    cfg.desktop.restore_session = Some(false);
+    let view = general_page(&mut s, cfg);
+    assert!(!s.h.cx.update(|_, cx| view.read(cx).restores_session()));
+}
+
 #[gpui::test]
 fn browse_sets_the_override_and_reset_clears_it(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
