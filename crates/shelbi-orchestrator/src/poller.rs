@@ -9551,6 +9551,11 @@ Auto mode works better when it knows your environment. Takes about a minute.
             repo: Some(shelbi_state::github_board_repo("owner/repo")),
             schema_version: shelbi_state::BOARD_INDEX_SCHEMA_VERSION,
             viewer_login: None,
+            rules_fingerprint: None,
+            matched: Default::default(),
+            held: Default::default(),
+            left: Default::default(),
+            rule_notices: Vec::new(),
         };
         shelbi_state::write_board_index(name, &idx).unwrap();
     }

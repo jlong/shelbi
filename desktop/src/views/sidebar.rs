@@ -1693,7 +1693,13 @@ fn render_zen_pill<H: SidebarHost>(
 /// footer still does. The feed applies this too (`refresh::sidebar_reader`),
 /// so the ticking age never changes the model and repaints an idle window.
 pub fn board_warning(banner: Option<String>) -> Option<String> {
-    banner.filter(|b| b.contains("stale") || b.contains("no daemon"))
+    let banner = banner?;
+    if banner.contains("stale") || banner.contains("no daemon") {
+        return Some(banner);
+    }
+    // A warm board's age is a timer, not a warning; a board-rules notice after
+    // it ("board 12s · Rule `X` is ignored: ...") is one.
+    banner.split_once(" · ").map(|(_, notice)| notice.to_string())
 }
 
 fn footer_status(model: &SidebarModel, theme: &Theme) -> Option<(String, Hsla)> {
@@ -2614,6 +2620,7 @@ mod render_tests {
             remaining: None,
             reset: None,
             read_path: ReadPath::Unknown,
+            rules_notice: None,
         };
         let warning = |f: BoardFreshness| board_warning(f.banner());
         assert_eq!(warning(freshness(BoardSource::Index, false)), None, "warm: a timer");
@@ -2625,6 +2632,20 @@ mod render_tests {
         assert_eq!(
             warning(freshness(BoardSource::CacheFallback, false)).as_deref(),
             Some("board 4m cached · no daemon")
+        );
+        let notice = "Rule `Private` is ignored: it names label `private`, which doesn't exist";
+        let ruled = BoardFreshness {
+            rules_notice: Some(notice.into()),
+            ..freshness(BoardSource::Index, false)
+        };
+        assert_eq!(warning(ruled).as_deref(), Some(notice), "warm: only the rules notice");
+        let ruled_stale = BoardFreshness {
+            rules_notice: Some(notice.into()),
+            ..freshness(BoardSource::Index, true)
+        };
+        assert_eq!(
+            warning(ruled_stale),
+            Some(format!("board 4m stale · {notice}"))
         );
     }
 

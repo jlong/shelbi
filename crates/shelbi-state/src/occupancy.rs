@@ -283,7 +283,7 @@ fn hold_of(
 /// workflow that renamed it. When the workflow won't load and the built-in one
 /// doesn't know the status either, the card could be a running gate, so it counts
 /// as active: refusing a dispatch is recoverable and killing its worker is not.
-fn status_category(
+pub(crate) fn status_category(
     project: &Project,
     task: &Issue,
     workflows: &mut HashMap<String, Option<Workflow>>,

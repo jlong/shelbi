@@ -331,6 +331,11 @@ impl Ctx<'_> {
                     name: n.clone(),
                     problem: BrokenProblem::Ambiguous(ids.clone()),
                 }),
+                Some(Lookup::NeedsScope(scope)) => Some(BrokenRef {
+                    field,
+                    name: n.clone(),
+                    problem: BrokenProblem::NeedsScope(scope.clone()),
+                }),
                 Some(Lookup::Found(_)) => None,
             },
             _ => None,

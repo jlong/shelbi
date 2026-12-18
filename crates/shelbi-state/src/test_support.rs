@@ -238,3 +238,14 @@ mod tests {
         });
     }
 }
+
+/// A minimal open tracker-less [`crate::IssueFile`] with `id` in `column`,
+/// for board fixtures.
+pub fn issue_file(id: &str, column: &str) -> crate::IssueFile {
+    let task: shelbi_core::Issue = yaml_serde::from_str(&format!(
+        "id: {id}\ntitle: {id}\ncolumn: {column}\npriority: 0\n\
+         created_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n"
+    ))
+    .expect("issue fixture parses");
+    crate::IssueFile { task, body: String::new(), tracker_assignees: Vec::new(), home: crate::IssueHome::Local }
+}

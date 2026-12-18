@@ -285,6 +285,9 @@ pub struct GitHubStore {
     /// survive REST exhaustion — the whole reason the board index moved to
     /// GraphQL. See [`GitHubStore::new`].
     graphql: GhRunner,
+    /// The board rules (`issue_tracker.github.rules`): which open issues the
+    /// board read publishes. Empty means every open issue, as before rules.
+    rules: Vec<shelbi_core::matching::BoardRule>,
 }
 
 impl std::fmt::Debug for GitHubStore {
@@ -322,6 +325,7 @@ impl GitHubStore {
                 repo,
                 gh: runner.clone(),
                 graphql: runner,
+                rules: Vec::new(),
             };
         }
         let project_for_write = project.clone();
@@ -400,7 +404,14 @@ impl GitHubStore {
             repo,
             gh,
             graphql,
+            rules: Vec::new(),
         }
+    }
+
+    /// This store with the project's board rules applied to its board reads.
+    pub fn with_rules(mut self, rules: Vec<shelbi_core::matching::BoardRule>) -> Self {
+        self.rules = rules;
+        self
     }
 
     /// Construct a store over an arbitrary `gh` runner. The production seam for
@@ -422,6 +433,7 @@ impl GitHubStore {
             repo: repo.into(),
             graphql: Arc::clone(&gh),
             gh,
+            rules: Vec::new(),
         }
     }
 
@@ -444,6 +456,7 @@ impl GitHubStore {
             repo: repo.into(),
             graphql: Arc::clone(&gh),
             gh,
+            rules: Vec::new(),
         }
     }
 
@@ -481,6 +494,7 @@ impl GitHubStore {
             repo: repo.into(),
             graphql: Arc::clone(&gh),
             gh,
+            rules: Vec::new(),
         }
     }
 
@@ -556,6 +570,7 @@ impl GitHubStore {
             repo: repo.into(),
             gh,
             graphql,
+            rules: Vec::new(),
         }
     }
 
@@ -840,144 +855,39 @@ impl IssueStore for GitHubStore {
         previous: &[IssueFile],
     ) -> Result<BoardRead> {
         // The daemon's board-index read, on the separate GraphQL points budget.
-        // The local assignment overlay is folded onto the *whole* board every
-        // tick, cold or incremental: `assigned_to` is local routing that never
-        // bumps a GitHub issue's `updatedAt`, so it can't ride in an incremental
-        // delta — re-reading it here keeps ownership fresh even on a quiet board.
-        // Run the GraphQL read, but fall back to the REST open list on any
-        // failure that isn't a rate limit — a GHES host without `filterBy.since`,
-        // a token missing GraphQL scope, or a transport blip. A rate limit still
-        // propagates so the daemon leaves the index untouched and the Phase 3
-        // governor sees it. Whichever path we're on is logged once per repo, not
-        // per tick.
-        let graphql = match since {
-            // Cold read: every open issue in one paginated GraphQL query
-            // (`states: [OPEN]`), which excludes pull requests for free.
-            None => self.graphql_open_board(),
-            // Incremental tick: only issues touched since the last refresh
-            // (`filterBy: { since }`, no `states` filter), so a just-closed issue
-            // comes back and is dropped from the open index — done/canceled
-            // transitions reach the board without ever listing history. A quiet
-            // board returns zero nodes and costs a single point.
-            Some(since) => self.graphql_board_delta(since),
-        };
-        let page = match graphql {
-            Ok(page) => {
-                self.note_graphql_recovered();
-                page
-            }
-            // A rate limit is terminal for this tick: propagate it (no REST
-            // fallback — the two budgets are separate, and hammering REST on a
-            // GraphQL limit helps nobody).
-            Err(e) if crate::gh_retry::is_rate_limit_error(&e) => return Err(e),
-            // Any other failure: serve the REST open list as a full board. The
-            // delta path falls back the same way — a full REST open read simply
-            // replaces the previous board.
-            Err(e) => {
-                self.note_graphql_fallback(&e);
-                let board = self.list_with_state("open")?;
-                // The degraded REST list doesn't surface issue numbers, so the
-                // index carries none this tick and a `get` falls back to search
-                // until the GraphQL path recovers.
-                return Ok(BoardRead {
-                    board,
-                    numbers: Vec::new(),
-                    remaining: None,
-                    reset: None,
-                    rest_fallback: true,
-                    // The degraded REST list carries no raw labels or GitHub
-                    // state, so it cannot tell a reopened-with-terminal-label
-                    // issue from a backlog card — it reports no reopened pairs.
-                    reopened: Vec::new(),
-                    // The REST fallback selects no `viewer`; the daemon carries
-                    // the previous index's login forward rather than clearing it.
-                    viewer_login: None,
-                });
-            }
-        };
+        // A cold read fetches every open issue; an incremental tick fetches only
+        // issues touched since `since` (including just-closed ones, so terminal
+        // transitions leave the open board) and folds them onto the scan cache
+        // (`tracker-scan.json`), the open set as the last read saw it. The board
+        // rules then decide which scanned issues are published
+        // (`Plans/tracker-matching-rules.md` §2.2); with no rules, every open
+        // issue is, exactly as before rules. The local assignment overlay is
+        // folded onto the whole board every tick: `assigned_to` is local routing
+        // that never bumps a GitHub issue's `updatedAt`, so it can't ride in a
+        // delta. A non-rate-limit GraphQL failure (a GHES host without
+        // `filterBy.since`, a token missing GraphQL scope, a transport blip)
+        // falls back to the REST open list as a full board; a rate limit
+        // propagates so the daemon leaves the index untouched and the governor
+        // sees it. Which path is active is logged once per repo, not per tick.
+        self.rules_board_read(since, previous)
+    }
 
-        let assignments = crate::task_assignments(&self.project)?;
-        // The authenticated login this read carried, captured before `page.issues`
-        // is consumed below; stamped onto both the cold and delta `BoardRead`.
-        let viewer_login = page.viewer_login.clone();
-        match since {
-            None => {
-                // Cold read: capture every open issue's number alongside its
-                // mapped card, so the daemon can publish the full id→number map.
-                let mut numbers: Vec<(String, i64)> = Vec::with_capacity(page.issues.len());
-                // Reopened-with-terminal-label issues, captured before
-                // `into_issue_file` consumes the raw `GhIssue` and its labels.
-                let mut reopened: Vec<(String, String)> = Vec::new();
-                let mut board: Vec<IssueFile> = page
-                    .issues
-                    .into_iter()
-                    .map(|gh| {
-                        let number = gh.number;
-                        if let Some(pair) = gh.reopened_terminal() {
-                            reopened.push(pair);
-                        }
-                        let tf = fold_assignment(self.to_issue_file(gh), &assignments);
-                        numbers.push((tf.task.id.clone(), number));
-                        tf
-                    })
-                    .collect();
-                sort_board(&mut board);
-                Ok(BoardRead {
-                    board,
-                    numbers,
-                    remaining: page.remaining,
-                    reset: page.reset,
-                    rest_fallback: false,
-                    reopened,
-                    viewer_login,
-                })
-            }
-            Some(_) => {
-                let mut by_id: std::collections::HashMap<String, IssueFile> = previous
-                    .iter()
-                    .map(|tf| (tf.task.id.clone(), tf.clone()))
-                    .collect();
-                // Numbers for the issues this delta actually saw and left open;
-                // the daemon merges them onto the prior index's map, so untouched
-                // issues keep the number an earlier tick recorded.
-                let mut numbers: Vec<(String, i64)> = Vec::new();
-                // Reopened-with-terminal-label issues in the touched set — a
-                // reopen bumps `updatedAt`, so it lands in this delta. Captured
-                // before `into_issue_file` consumes the raw `GhIssue`.
-                let mut reopened: Vec<(String, String)> = Vec::new();
-                for gh in page.issues {
-                    // The index is the GitHub-*open* set. A closed issue (however
-                    // its stale status label reads) leaves the open board; every
-                    // other touched issue is upserted in place.
-                    let closed = gh.is_closed();
-                    let number = gh.number;
-                    if let Some(pair) = gh.reopened_terminal() {
-                        reopened.push(pair);
-                    }
-                    let tf = self.to_issue_file(gh);
-                    if closed {
-                        by_id.remove(&tf.task.id);
-                    } else {
-                        numbers.push((tf.task.id.clone(), number));
-                        by_id.insert(tf.task.id.clone(), tf);
-                    }
-                }
-                let mut board: Vec<IssueFile> = by_id
-                    .into_values()
-                    .map(|tf| fold_assignment(tf, &assignments))
-                    .collect();
-                sort_board(&mut board);
-                Ok(BoardRead {
-                    board,
-                    numbers,
-                    remaining: page.remaining,
-                    reset: page.reset,
-                    rest_fallback: false,
-                    reopened,
-                    viewer_login,
-                })
-            }
-        }
+    fn rules_fingerprint(&self) -> Option<String> {
+        Some(crate::board_rules::rules_fingerprint(&self.rules))
+    }
+
+    fn republish(&self, previous: &[IssueFile]) -> Result<Option<BoardRead>> {
+        // A rules edit: re-evaluate the scan cache, no request. A scan that
+        // can't serve the new rules (none yet, another repo, or project
+        // conditions it didn't read) leaves the answer to the next read.
+        let check = self.rules_check();
+        let Some(scan) = crate::board_rules::read_tracker_scan(&self.project)
+            .filter(|s| s.serves(&self.scan_identity(), self.select_projects(check.as_ref())))
+        else {
+            return Ok(None);
+        };
+        let viewer = self.index_viewer_login();
+        self.evaluate_scan(scan.issues, viewer.as_deref(), check.as_ref(), previous).map(Some)
     }
 
     fn list_in_status(&self, status: &Column) -> Result<Vec<IssueFile>> {
@@ -1004,38 +914,66 @@ impl IssueStore for GitHubStore {
         // failure (a GHES gap, a token scope, a transport blip), matching
         // `refresh_board`; a rate limit propagates so the caller leaves the
         // cached page untouched. Which path is active is logged once per repo.
-        match self.graphql_closed_page(after) {
-            Ok(page) => {
-                self.note_graphql_recovered();
-                let assignments = crate::task_assignments(&self.project)?;
-                let issues = page
-                    .issues
-                    .into_iter()
-                    .map(|gh| fold_assignment(self.to_issue_file(gh), &assignments))
-                    .collect();
-                Ok(crate::issue_store::ClosedPage {
-                    issues,
-                    next_cursor: page.next_cursor,
+        //
+        // With board rules, history is the matched set's history: each page is
+        // filtered by the rules, and a narrow rule keeps paging until it has a
+        // full page of matches or has read [`RULED_CLOSED_PAGES`] pages
+        // (`Plans/tracker-matching-rules.md` §2.2), then offers the cursor as
+        // "load more".
+        let ruled = !self.rules.is_empty();
+        let check = if ruled { self.rules_check() } else { None };
+        let with_projects = ruled && self.select_projects(check.as_ref());
+        let viewer = if ruled { self.index_viewer_login() } else { None };
+        let mut cursor: Option<String> = after.map(str::to_string);
+        let mut kept: Vec<IssueFile> = Vec::new();
+        let mut pages = 0;
+        let assignments = crate::task_assignments(&self.project)?;
+        loop {
+            let page = match self.graphql_closed_page(cursor.as_deref(), with_projects) {
+                Ok(page) => {
+                    self.note_graphql_recovered();
+                    page
+                }
+                Err(e) if crate::gh_retry::is_rate_limit_error(&e) => return Err(e),
+                Err(e) => {
+                    self.note_graphql_fallback(&e);
+                    // REST fallback: the full closed sweep as one page (no
+                    // cursor), ordered newest-closed first so the degraded path
+                    // still reads like the GraphQL one.
+                    let mut rows = self.rest_scan_rows("closed")?;
+                    if ruled {
+                        rows = self.matching_rows(rows, viewer.as_deref(), check.as_ref());
+                    }
+                    let mut issues: Vec<IssueFile> =
+                        rows.into_iter().map(|r| fold_assignment(r.issue, &assignments)).collect();
+                    issues.sort_by_key(|f| std::cmp::Reverse(f.task.updated_at));
+                    return Ok(crate::issue_store::ClosedPage {
+                        issues,
+                        next_cursor: None,
+                        remaining: None,
+                        reset: None,
+                        stale: None,
+                    });
+                }
+            };
+            pages += 1;
+            let rows: Vec<crate::board_rules::ScanRow> =
+                page.issues.into_iter().map(|gh| self.scan_row(gh)).collect();
+            let rows = if ruled { self.matching_rows(rows, viewer.as_deref(), check.as_ref()) } else { rows };
+            kept.extend(rows.into_iter().map(|r| fold_assignment(r.issue, &assignments)));
+            let done = !ruled
+                || page.next_cursor.is_none()
+                || kept.len() >= CLOSED_PAGE_SIZE
+                || pages >= RULED_CLOSED_PAGES;
+            cursor = page.next_cursor;
+            if done {
+                return Ok(crate::issue_store::ClosedPage {
+                    issues: kept,
+                    next_cursor: cursor,
                     remaining: page.remaining,
                     reset: page.reset,
                     stale: None,
-                })
-            }
-            Err(e) if crate::gh_retry::is_rate_limit_error(&e) => Err(e),
-            Err(e) => {
-                self.note_graphql_fallback(&e);
-                // REST fallback: the full closed sweep as one page (no cursor),
-                // ordered newest-closed first so the degraded path still reads
-                // like the GraphQL one.
-                let mut issues = self.list_with_state("closed")?;
-                issues.sort_by_key(|f| std::cmp::Reverse(f.task.updated_at));
-                Ok(crate::issue_store::ClosedPage {
-                    issues,
-                    next_cursor: None,
-                    remaining: None,
-                    reset: None,
-                    stale: None,
-                })
+                });
             }
         }
     }
@@ -2052,14 +1990,14 @@ impl GitHubStore {
     }
 
     /// Cold board read: every open issue via the paginated `BoardIndex` query.
-    fn graphql_open_board(&self) -> Result<GraphQlBoardPage> {
-        self.graphql_paginate(BOARD_INDEX_QUERY, None)
+    fn graphql_open_board(&self, with_projects: bool) -> Result<GraphQlBoardPage> {
+        self.graphql_paginate(&board_index_query(with_projects), None)
     }
 
     /// Incremental board read: issues touched at/after `since` (both open and
     /// just-closed), via the `BoardIndexDelta` query.
-    fn graphql_board_delta(&self, since: DateTime<Utc>) -> Result<GraphQlBoardPage> {
-        self.graphql_paginate(BOARD_INDEX_DELTA_QUERY, Some(since))
+    fn graphql_board_delta(&self, since: DateTime<Utc>, with_projects: bool) -> Result<GraphQlBoardPage> {
+        self.graphql_paginate(&board_delta_query(with_projects), Some(since))
     }
 
     /// Record that this repo just fell back to the REST list, and warn **once**
@@ -2665,8 +2603,8 @@ impl GitHubStore {
     /// the token budget — a single GraphQL request, never the six-page history
     /// sweep. Closed issues always map to a terminal column, so no PR/open filter
     /// is needed.
-    fn graphql_closed_page(&self, after: Option<&str>) -> Result<GraphQlClosedPage> {
-        let page = self.graphql_request(BOARD_CLOSED_QUERY, after, None)?;
+    fn graphql_closed_page(&self, after: Option<&str>, with_projects: bool) -> Result<GraphQlClosedPage> {
+        let page = self.graphql_request(&board_closed_query(with_projects), after, None)?;
         let next_cursor = match (
             page.connection.page_info.has_next_page,
             page.connection.page_info.end_cursor,
@@ -3979,6 +3917,8 @@ fn graphql_caller(args: &[&str]) -> &'static str {
         .unwrap_or("");
     if query.contains("ShelbiDiffPr") {
         "diff-pr"
+    } else if query.contains("BoardRules") {
+        "board-rules"
     } else if query.contains("BoardIndex") {
         "board-refresh"
     } else if query.contains("ClosedPage") || query.contains("states: [CLOSED]") {
@@ -4173,6 +4113,414 @@ fn parse_jsonl<T: for<'de> Deserialize<'de>>(text: &str) -> Result<Vec<T>> {
     Ok(out)
 }
 
+/// The closed-history page size (`BoardClosed` reads `first: 50`).
+const CLOSED_PAGE_SIZE: usize = 50;
+
+/// With board rules, how many closed pages one history request reads at most
+/// while looking for a full page of matches (plan §2.2): bounds the cost on a
+/// repository with a long history and a narrow rule.
+const RULED_CLOSED_PAGES: usize = 4;
+
+// --- board rules on the board read (`Plans/tracker-matching-rules.md` §2.2) ---
+
+impl GitHubStore {
+    /// The identity the scan cache is stamped with: the same
+    /// `github.com/<owner>/<repo>` the board index carries.
+    fn scan_identity(&self) -> String {
+        crate::board_index::github_board_repo(&self.repo)
+    }
+
+    /// The last name check made for this repository, whatever rules it
+    /// covered (a name it found missing is still worth knowing).
+    fn rules_check(&self) -> Option<crate::board_rules::GithubRulesCache> {
+        crate::board_rules::read_github_rules_cache(&self.project).filter(|c| {
+            c.schema_version == crate::board_rules::GITHUB_RULES_SCHEMA_VERSION && c.repo == self.repo
+        })
+    }
+
+    /// Whether board reads select GitHub Projects membership: only when a rule
+    /// has a `project` condition and the token isn't known to lack
+    /// `read:project` (which would fail the whole board query).
+    fn select_projects(&self, check: Option<&crate::board_rules::GithubRulesCache>) -> bool {
+        crate::board_rules::rules_use_projects(&self.rules) && !check.is_some_and(|c| c.projects_scope_missing)
+    }
+
+    /// The login the token is authenticated as, from the published index (the
+    /// board read stamps it there), for `me` on a read that carried none.
+    fn index_viewer_login(&self) -> Option<String> {
+        crate::board_index::read_board_index(&self.project).and_then(|i| i.viewer_login)
+    }
+
+    /// The name check the rules need: the cached one when it covers the
+    /// current rules (and, on a cold read, is younger than the TTL), else a
+    /// fresh one, written back. `None`-free: a board whose rules name nothing
+    /// never pays a request. A failed check is recorded with its error and
+    /// retried after the TTL; it never fails the board read.
+    fn ensure_rules_check(&self, cold: bool) -> Option<crate::board_rules::GithubRulesCache> {
+        use crate::board_rules as br;
+        let cached = self.rules_check();
+        let names = shelbi_core::matching::rule_names(&self.rules);
+        if names.is_empty() {
+            return cached;
+        }
+        let now = Utc::now();
+        if let Some(c) = &cached {
+            if c.covers(&self.repo, &self.rules) && (!cold || c.is_fresh_for(&self.repo, &self.rules, now)) {
+                return cached;
+            }
+        }
+        let check = self.check_rule_names(now);
+        if let Err(e) = br::write_github_rules_cache(&self.project, &check) {
+            tracing::debug!(repo = %self.repo, error = %e, "failed to write github-rules.json");
+        }
+        Some(check)
+    }
+
+    /// Ask GitHub which names the rules use exist (`Plans/tracker-matching-rules.md`
+    /// §3.3): labels by `labels(query:)` (so the repository's thousands of
+    /// `shelbi:id/*` labels are never paged), milestones, assignable users,
+    /// authors by user search and issue types, in one request; projects in a
+    /// second, only when a rule names one, which also tells whether the token
+    /// can read projects at all.
+    fn check_rule_names(&self, now: DateTime<Utc>) -> crate::board_rules::GithubRulesCache {
+        use crate::board_rules as br;
+        use shelbi_core::matching::Field;
+        let mut cache = br::GithubRulesCache {
+            schema_version: br::GITHUB_RULES_SCHEMA_VERSION,
+            repo: self.repo.clone(),
+            names: br::checked_names(&self.rules),
+            checked_at: now.to_rfc3339(),
+            ..br::GithubRulesCache::default()
+        };
+        let names = shelbi_core::matching::rule_names(&self.rules);
+        let checked: Vec<(Field, String)> = names
+            .iter()
+            .filter(|(f, _)| matches!(f, Field::Label | Field::Assignee | Field::Author | Field::Milestone | Field::Type))
+            .cloned()
+            .collect();
+        if !checked.is_empty() {
+            match self.graphql_names_check(&checked) {
+                Ok(missing) => cache.missing = missing,
+                Err(e) => {
+                    tracing::warn!(repo = %self.repo, error = %e, "couldn't check the names board rules use");
+                    cache.error = Some(e.to_string());
+                }
+            }
+        }
+        if br::rules_use_projects(&self.rules) {
+            match self.graphql_projects() {
+                Ok(projects) => {
+                    for (field, name) in names.iter().filter(|(f, _)| *f == Field::Project) {
+                        let key = br::github_id(name);
+                        if !key.contains('/') && !projects.contains_key(&key) {
+                            cache.missing.push(br::MissingName { field: *field, name: key });
+                        }
+                    }
+                    cache.projects = projects;
+                }
+                Err(e) if is_scope_error(&e) => cache.projects_scope_missing = true,
+                Err(e) => {
+                    tracing::warn!(repo = %self.repo, error = %e, "couldn't list the repository's projects");
+                    cache.error.get_or_insert(e.to_string());
+                }
+            }
+        }
+        cache
+    }
+
+    /// One aliased GraphQL request answering whether each name exists. Returns
+    /// the names that don't.
+    fn graphql_names_check(
+        &self,
+        names: &[(shelbi_core::matching::Field, String)],
+    ) -> Result<Vec<crate::board_rules::MissingName>> {
+        use shelbi_core::matching::Field;
+        let lit = |name: &str| serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
+        let mut repo_parts = String::new();
+        let mut root_parts = String::new();
+        let mut wants_types = false;
+        for (i, (field, name)) in names.iter().enumerate() {
+            match field {
+                Field::Label => repo_parts
+                    .push_str(&format!("    n{i}: labels(query: {}, first: 20) {{ nodes {{ name }} }}\n", lit(name))),
+                Field::Milestone => repo_parts.push_str(&format!(
+                    "    n{i}: milestones(query: {}, first: 20, states: [OPEN, CLOSED]) {{ nodes {{ title }} }}\n",
+                    lit(name)
+                )),
+                Field::Assignee => repo_parts.push_str(&format!(
+                    "    n{i}: assignableUsers(query: {}, first: 20) {{ nodes {{ login }} }}\n",
+                    lit(name)
+                )),
+                Field::Author => root_parts.push_str(&format!(
+                    "  n{i}: search(query: {}, type: USER, first: 10) {{ nodes {{ ... on User {{ login }} ... on Organization {{ login }} }} }}\n",
+                    lit(&format!("{name} in:login"))
+                )),
+                Field::Type => wants_types = true,
+                _ => {}
+            }
+        }
+        if wants_types {
+            repo_parts.push_str("    issueTypes(first: 50) { nodes { name } }\n");
+        }
+        let query = format!(
+            "query BoardRulesCheck($owner: String!, $name: String!) {{\n  rateLimit {{ cost remaining resetAt }}\n  repository(owner: $owner, name: $name) {{\n{repo_parts}  }}\n{root_parts}}}\n"
+        );
+        let data = self.graphql_value(&query)?;
+        let repo = &data["repository"];
+        let has = |nodes: &serde_json::Value, key: &str, name: &str| {
+            nodes["nodes"].as_array().is_some_and(|ns| {
+                ns.iter().any(|n| n[key].as_str().is_some_and(|v| v.eq_ignore_ascii_case(name.trim())))
+            })
+        };
+        let mut missing = Vec::new();
+        for (i, (field, name)) in names.iter().enumerate() {
+            let alias = format!("n{i}");
+            let found = match field {
+                Field::Label => has(&repo[&alias], "name", name),
+                Field::Milestone => has(&repo[&alias], "title", name),
+                Field::Assignee => has(&repo[&alias], "login", name),
+                Field::Author => has(&data[&alias], "login", name),
+                Field::Type => has(&repo["issueTypes"], "name", name),
+                _ => true,
+            };
+            if !found {
+                missing.push(crate::board_rules::MissingName { field: *field, name: name.trim().to_lowercase() });
+            }
+        }
+        Ok(missing)
+    }
+
+    /// The repository's projects (v2): lowercased title and `owner/number` to
+    /// the `owner/number` id. Fails with a scope error when the token lacks
+    /// `read:project`.
+    fn graphql_projects(&self) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        const QUERY: &str = "query BoardRulesProjects($owner: String!, $name: String!) {\n  rateLimit { cost remaining resetAt }\n  repository(owner: $owner, name: $name) {\n    projectsV2(first: 100) { nodes { number title owner { ... on Organization { login } ... on User { login } } } }\n  }\n}\n";
+        let data = self.graphql_value(QUERY)?;
+        let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for node in data["repository"]["projectsV2"]["nodes"].as_array().into_iter().flatten() {
+            let project: GhProject = serde_json::from_value(node.clone()).unwrap_or_default();
+            let fact = project.fact(&self.repo);
+            for key in [crate::board_rules::github_id(&project.title), fact.id.clone()] {
+                let ids = out.entry(key).or_default();
+                if !ids.contains(&fact.id) {
+                    ids.push(fact.id.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run a repository-scoped GraphQL query and return its `data`.
+    fn graphql_value(&self, query: &str) -> Result<serde_json::Value> {
+        let (owner, name) = self.owner_and_name()?;
+        let query_arg = format!("query={query}");
+        let owner_arg = format!("owner={owner}");
+        let name_arg = format!("name={name}");
+        let args: Vec<&str> = vec!["api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg];
+        let out = (self.graphql)(&args)?;
+        let value: serde_json::Value = serde_json::from_str(out.trim())
+            .map_err(|e| Error::Other(format!("gh returned unparseable JSON: {e}")))?;
+        if let Some(errors) = value.get("errors").filter(|e| !e.is_null()) {
+            return Err(Error::Other(format!("GitHub GraphQL errors: {errors}")));
+        }
+        Ok(value["data"].clone())
+    }
+
+    /// The scan row for one issue: the card, its number, and its facts (the
+    /// status once the column is mapped).
+    fn scan_row(&self, gh: GhIssue) -> crate::board_rules::ScanRow {
+        let number = gh.number;
+        let mut facts = gh.rule_facts(&self.repo);
+        let issue = self.to_issue_file(gh);
+        let status = issue.task.column.to_string();
+        facts.status = Some(shelbi_core::matching::FactRef::new(crate::board_rules::github_id(&status), status));
+        crate::board_rules::ScanRow { issue, number, facts }
+    }
+
+    /// The REST list in `state` as scan rows (no project membership: REST
+    /// doesn't carry it).
+    fn rest_scan_rows(&self, state: &str) -> Result<Vec<crate::board_rules::ScanRow>> {
+        let path = format!("repos/{}/issues", self.repo);
+        let state_arg = format!("state={state}");
+        let issues = self.api_issues(&path, &["-f", &state_arg, "-f", "per_page=100"])?;
+        Ok(issues.into_iter().filter(|gh| !gh.is_pull_request()).map(|gh| self.scan_row(gh)).collect())
+    }
+
+    /// The rows the rules put on the board (no holding: history and other
+    /// one-off reads).
+    fn matching_rows(
+        &self,
+        rows: Vec<crate::board_rules::ScanRow>,
+        viewer: Option<&str>,
+        check: Option<&crate::board_rules::GithubRulesCache>,
+    ) -> Vec<crate::board_rules::ScanRow> {
+        let res = crate::board_rules::github_resolution(&self.rules, viewer, check, &rows);
+        rows.into_iter()
+            .filter(|r| shelbi_core::matching::evaluate(&self.rules, &r.facts, &res).on_board)
+            .collect()
+    }
+
+    /// Fold the assignment overlay onto scanned rows, apply the rules, and
+    /// return the board read (budget, reopens and viewer left for the caller).
+    fn evaluate_scan(
+        &self,
+        rows: Vec<crate::board_rules::ScanRow>,
+        viewer: Option<&str>,
+        check: Option<&crate::board_rules::GithubRulesCache>,
+        previous: &[IssueFile],
+    ) -> Result<BoardRead> {
+        let assignments = crate::task_assignments(&self.project)?;
+        let res = crate::board_rules::github_resolution(&self.rules, viewer, check, &rows);
+        let rows = rows
+            .into_iter()
+            .map(|mut r| {
+                r.issue = fold_assignment(r.issue, &assignments);
+                r
+            })
+            .collect();
+        let out = crate::board_rules::apply_rules(&self.project, &self.rules, &res, rows, previous);
+        let mut board = out.board;
+        sort_board(&mut board);
+        Ok(BoardRead {
+            board,
+            numbers: out.numbers,
+            remaining: None,
+            reset: None,
+            rest_fallback: false,
+            reopened: Vec::new(),
+            viewer_login: None,
+            rules: Some(out.rules),
+        })
+    }
+
+    /// Persist the scan cache; a failed write only costs the next tick a cold
+    /// read, so it is logged, not propagated.
+    fn save_scan(&self, scan: &crate::board_rules::TrackerScan) {
+        if let Err(e) = crate::board_rules::write_tracker_scan(&self.project, scan) {
+            tracing::warn!(repo = %self.repo, error = %e, "failed to write tracker-scan.json");
+        }
+    }
+
+    /// The GraphQL board read: cold (`since` is `None`) or the delta since it.
+    fn graphql_board(&self, since: Option<DateTime<Utc>>, with_projects: bool) -> Result<GraphQlBoardPage> {
+        match since {
+            None => self.graphql_open_board(with_projects),
+            Some(since) => self.graphql_board_delta(since, with_projects),
+        }
+    }
+
+    /// [`IssueStore::refresh_board`] for GitHub: read (cold, or the delta folded
+    /// onto the scan cache), save the scan, and apply the board rules.
+    fn rules_board_read(&self, since: Option<DateTime<Utc>>, previous: &[IssueFile]) -> Result<BoardRead> {
+        use crate::board_rules as br;
+        let mut check = self.ensure_rules_check(since.is_none());
+        let identity = self.scan_identity();
+        let mut with_projects = self.select_projects(check.as_ref());
+        // A delta folds onto the scan; without one that serves these rules
+        // (the first read after an upgrade, a torn file, project conditions it
+        // didn't read), read cold instead.
+        let mut scan = since
+            .and_then(|_| br::read_tracker_scan(&self.project))
+            .filter(|s| s.serves(&identity, with_projects));
+        let mut since = scan.as_ref().and(since);
+        let mut graphql = self.graphql_board(since, with_projects);
+        if with_projects && graphql.as_ref().is_err_and(is_scope_error) {
+            // The token lost `read:project`: record it so project conditions
+            // are reported as needing the scope, and read without projects.
+            let mut c = check.take().unwrap_or_default();
+            c.projects_scope_missing = true;
+            if let Err(e) = br::write_github_rules_cache(&self.project, &c) {
+                tracing::debug!(repo = %self.repo, error = %e, "failed to write github-rules.json");
+            }
+            check = Some(c);
+            with_projects = false;
+            scan = None;
+            since = None;
+            graphql = self.graphql_board(since, with_projects);
+        }
+        let page = match graphql {
+            Ok(page) => {
+                self.note_graphql_recovered();
+                page
+            }
+            // A rate limit is terminal for this tick: propagate it (no REST
+            // fallback — the two budgets are separate, and hammering REST on a
+            // GraphQL limit helps nobody).
+            Err(e) if crate::gh_retry::is_rate_limit_error(&e) => return Err(e),
+            // Any other failure: serve the REST open list as a full board. The
+            // delta path falls back the same way. The degraded list carries no
+            // raw state the reopen check needs and no `viewer`, so it reports
+            // no reopened pairs and the daemon carries the last login forward.
+            Err(e) => {
+                self.note_graphql_fallback(&e);
+                let rows = self.rest_scan_rows("open")?;
+                let viewer = self.index_viewer_login();
+                let mut read = self.evaluate_scan(rows.clone(), viewer.as_deref(), check.as_ref(), previous)?;
+                self.save_scan(&br::TrackerScan::new(identity, false, rows));
+                read.rest_fallback = true;
+                return Ok(read);
+            }
+        };
+        let viewer_login = page.viewer_login.clone();
+        // Reopened-with-terminal-label issues, captured before the scan rows
+        // consume the raw `GhIssue`s.
+        let mut reopened: Vec<(String, String)> = Vec::new();
+        let (rows, changed) = match scan {
+            None => {
+                let rows: Vec<br::ScanRow> = page
+                    .issues
+                    .into_iter()
+                    .map(|gh| {
+                        if let Some(pair) = gh.reopened_terminal() {
+                            reopened.push(pair);
+                        }
+                        self.scan_row(gh)
+                    })
+                    .collect();
+                (rows, true)
+            }
+            Some(scan) => {
+                let touched = !page.issues.is_empty();
+                let mut by_id: std::collections::HashMap<String, br::ScanRow> =
+                    scan.issues.into_iter().map(|r| (r.issue.task.id.clone(), r)).collect();
+                for gh in page.issues {
+                    // The scan is the GitHub-*open* set: a closed issue (however
+                    // its stale status label reads) leaves it; every other
+                    // touched issue is upserted in place.
+                    let closed = gh.is_closed();
+                    if let Some(pair) = gh.reopened_terminal() {
+                        reopened.push(pair);
+                    }
+                    let row = self.scan_row(gh);
+                    if closed {
+                        by_id.remove(&row.issue.task.id);
+                    } else {
+                        by_id.insert(row.issue.task.id.clone(), row);
+                    }
+                }
+                (by_id.into_values().collect(), touched)
+            }
+        };
+        let viewer = viewer_login.clone().or_else(|| self.index_viewer_login());
+        let mut read = self.evaluate_scan(rows.clone(), viewer.as_deref(), check.as_ref(), previous)?;
+        if changed {
+            self.save_scan(&br::TrackerScan::new(identity, with_projects, rows));
+        }
+        read.remaining = page.remaining;
+        read.reset = page.reset;
+        read.reopened = reopened;
+        read.viewer_login = viewer_login;
+        Ok(read)
+    }
+}
+
+/// Whether a GitHub error is a missing token scope for projects
+/// (`INSUFFICIENT_SCOPES`, naming `read:project`).
+fn is_scope_error(err: &Error) -> bool {
+    let text = err.to_string();
+    text.contains("INSUFFICIENT_SCOPES") || text.contains("read:project")
+}
+
 /// Canonical board order: column order first, then priority, then id — the same
 /// ordering [`crate::list_tasks`] gives the filesystem board.
 fn sort_board(issues: &mut [IssueFile]) {
@@ -4233,69 +4581,104 @@ fn graphql_fallback_repos() -> &'static std::sync::Mutex<std::collections::HashS
     GRAPHQL_FALLBACK_REPOS.get_or_init(Default::default)
 }
 
+/// The fields every board node selects: the card itself (title, state, body,
+/// labels, assignees) plus the facts board rules evaluate (`author`,
+/// `milestone`, `issueType`), which GitHub prices at zero points
+/// (`Plans/tracker-matching-rules.md` §2.1).
+const BOARD_NODE_FIELDS: &str = r#"number title state stateReason createdAt updatedAt body
+        author { login }
+        milestone { title }
+        issueType { name }
+        assignees(first: 10) { nodes { login } }
+        labels(first: 10) { pageInfo { hasNextPage endCursor } nodes { name } }"#;
+
+/// GitHub Projects (v2) membership, selected only when a board rule has a
+/// `project` condition and the token can read projects (`read:project`): one
+/// more nested connection, one more point per page.
+const BOARD_PROJECT_ITEMS: &str = r#"
+        projectItems(first: 10) { nodes { project { number title owner { ... on Organization { login } ... on User { login } } } } }"#;
+
+/// The board node selection, with project membership when `with_projects`.
+fn board_node_fields(with_projects: bool) -> String {
+    if with_projects {
+        format!("{BOARD_NODE_FIELDS}{BOARD_PROJECT_ITEMS}")
+    } else {
+        BOARD_NODE_FIELDS.to_string()
+    }
+}
+
 /// Cold fetch of every open issue, newest-updated first, one page of 100. `body`
 /// and `labels(first: 10)` ride along; `rateLimit` reports the points budget.
-const BOARD_INDEX_QUERY: &str = r#"
-query BoardIndex($owner: String!, $name: String!, $after: String) {
-  rateLimit { cost remaining resetAt }
-  viewer { login }
-  repository(owner: $owner, name: $name) {
+fn board_index_query(with_projects: bool) -> String {
+    format!(
+        r#"
+query BoardIndex($owner: String!, $name: String!, $after: String) {{
+  rateLimit {{ cost remaining resetAt }}
+  viewer {{ login }}
+  repository(owner: $owner, name: $name) {{
     issues(states: [OPEN], first: 100, after: $after,
-           orderBy: { field: UPDATED_AT, direction: DESC }) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number title state stateReason createdAt updatedAt body
-        assignees(first: 10) { nodes { login } }
-        labels(first: 10) { pageInfo { hasNextPage endCursor } nodes { name } }
-      }
-    }
-  }
+           orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
+        {}
+      }}
+    }}
+  }}
+}}
+"#,
+        board_node_fields(with_projects)
+    )
 }
-"#;
 
 /// Incremental fetch: issues touched at/after `$since`, with **no** `states`
 /// filter so a just-closed issue comes back and is dropped from the open index.
 /// A quiet board returns zero nodes (one point). Identical node shape to
-/// [`BOARD_INDEX_QUERY`] so both share [`GhIssueNode`].
-const BOARD_INDEX_DELTA_QUERY: &str = r#"
-query BoardIndexDelta($owner: String!, $name: String!, $after: String, $since: DateTime!) {
-  rateLimit { cost remaining resetAt }
-  viewer { login }
-  repository(owner: $owner, name: $name) {
+/// [`board_index_query`] so both share [`GhIssueNode`].
+fn board_delta_query(with_projects: bool) -> String {
+    format!(
+        r#"
+query BoardIndexDelta($owner: String!, $name: String!, $after: String, $since: DateTime!) {{
+  rateLimit {{ cost remaining resetAt }}
+  viewer {{ login }}
+  repository(owner: $owner, name: $name) {{
     issues(first: 100, after: $after,
-           filterBy: { since: $since },
-           orderBy: { field: UPDATED_AT, direction: DESC }) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number title state stateReason createdAt updatedAt body
-        assignees(first: 10) { nodes { login } }
-        labels(first: 10) { pageInfo { hasNextPage endCursor } nodes { name } }
-      }
-    }
-  }
+           filterBy: {{ since: $since }},
+           orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
+        {}
+      }}
+    }}
+  }}
+}}
+"#,
+        board_node_fields(with_projects)
+    )
 }
-"#;
 
 /// The done/canceled history on demand (plan §4): one page of 50 closed issues,
-/// newest-updated first. Same node shape as [`BOARD_INDEX_QUERY`] (so both share
+/// newest-updated first. Same node shape as [`board_index_query`] (so both share
 /// [`GhIssueNode`]); `states: [CLOSED]` means every node maps to a terminal
 /// column, and `pageInfo` carries the cursor a "load more" pages with.
-const BOARD_CLOSED_QUERY: &str = r#"
-query BoardClosed($owner: String!, $name: String!, $after: String) {
-  rateLimit { cost remaining resetAt }
-  repository(owner: $owner, name: $name) {
+fn board_closed_query(with_projects: bool) -> String {
+    format!(
+        r#"
+query BoardClosed($owner: String!, $name: String!, $after: String) {{
+  rateLimit {{ cost remaining resetAt }}
+  repository(owner: $owner, name: $name) {{
     issues(states: [CLOSED], first: 50, after: $after,
-           orderBy: { field: UPDATED_AT, direction: DESC }) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number title state stateReason createdAt updatedAt body
-        assignees(first: 10) { nodes { login } }
-        labels(first: 10) { pageInfo { hasNextPage endCursor } nodes { name } }
-      }
-    }
-  }
+           orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
+        {}
+      }}
+    }}
+  }}
+}}
+"#,
+        board_node_fields(with_projects)
+    )
 }
-"#;
 
 /// The collected result of a (possibly paginated) GraphQL board read: every
 /// issue node mapped onto [`GhIssue`], plus the token budget the last page
@@ -4798,6 +5181,79 @@ struct GhIssueNode {
     #[serde(default)]
     assignees: GhAssigneeConnection,
     labels: GhLabelConnection,
+    /// Who opened the issue (`author { login }`); `None` for a deleted account.
+    #[serde(default)]
+    author: Option<GhUser>,
+    #[serde(default)]
+    milestone: Option<GhMilestone>,
+    #[serde(rename = "issueType", default)]
+    issue_type: Option<GhIssueType>,
+    /// GitHub Projects (v2) membership, present only when the read selected it.
+    #[serde(rename = "projectItems", default)]
+    project_items: Option<GhProjectItems>,
+}
+
+/// A milestone on an issue: only its title is read (titles are unique per
+/// repository, so the title is the board-rule id).
+#[derive(Debug, Default, Deserialize)]
+struct GhMilestone {
+    #[serde(default)]
+    title: String,
+}
+
+/// An issue's type (organization repositories): only its name is read.
+#[derive(Debug, Default, Deserialize)]
+struct GhIssueType {
+    #[serde(default)]
+    name: String,
+}
+
+/// `projectItems(first: 10) { nodes { project { … } } }` on a board node.
+#[derive(Debug, Default, Deserialize)]
+struct GhProjectItems {
+    #[serde(default)]
+    nodes: Vec<GhProjectItem>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhProjectItem {
+    #[serde(default)]
+    project: Option<GhProject>,
+}
+
+/// A GitHub Project (v2), identified on the board as `owner/number`.
+#[derive(Debug, Default, Deserialize)]
+struct GhProject {
+    #[serde(default)]
+    number: i64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    owner: Option<GhOwner>,
+}
+
+/// A project's owner (an organization or a user); `login` is absent when the
+/// fragment matched neither.
+#[derive(Debug, Default, Deserialize)]
+struct GhOwner {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+impl GhProject {
+    /// The board-rule fact for this project: id `owner/number` (lowercased),
+    /// name its title.
+    fn fact(&self, repo: &str) -> shelbi_core::matching::FactRef {
+        let owner = self
+            .owner
+            .as_ref()
+            .and_then(|o| o.login.clone())
+            .unwrap_or_else(|| repo.split('/').next().unwrap_or_default().to_string());
+        shelbi_core::matching::FactRef::new(
+            crate::board_rules::github_id(&format!("{owner}/{}", self.number)),
+            self.title.clone(),
+        )
+    }
 }
 
 /// The `assignees` connection on a GraphQL issue node — only the logins are
@@ -4838,6 +5294,12 @@ impl GhIssueNode {
             created_at: self.created_at,
             updated_at: self.updated_at,
             pull_request: None,
+            user: self.author,
+            milestone: self.milestone,
+            issue_type: self.issue_type,
+            projects: self.project_items.map(|items| {
+                items.nodes.into_iter().filter_map(|item| item.project).collect()
+            }),
         }
     }
 }
@@ -4928,6 +5390,18 @@ struct GhIssue {
     /// its presence is how we tell a PR apart from an issue.
     #[serde(default)]
     pull_request: Option<serde_json::Value>,
+    /// Who opened the issue: REST's `user`, GraphQL's `author`.
+    #[serde(default)]
+    user: Option<GhUser>,
+    #[serde(default)]
+    milestone: Option<GhMilestone>,
+    /// The issue's type: REST's `type`, GraphQL's `issueType`.
+    #[serde(rename = "type", default)]
+    issue_type: Option<GhIssueType>,
+    /// GitHub Projects (v2) the issue is in, when the read selected them
+    /// (GraphQL only; `None` means "not read", not "in none").
+    #[serde(skip)]
+    projects: Option<Vec<GhProject>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4936,6 +5410,42 @@ struct GhLabel {
 }
 
 impl GhIssue {
+    /// The facts board rules evaluate (`Plans/tracker-matching-rules.md` §1.3),
+    /// everything but the status (which the caller adds once the issue's column
+    /// is mapped). Ids are lowercased names ([`crate::board_rules::github_id`]);
+    /// Shelbi's own `shelbi:*` labels are not facts (rules can't name them).
+    fn rule_facts(&self, repo: &str) -> shelbi_core::matching::IssueFacts {
+        use crate::board_rules::github_id;
+        use shelbi_core::matching::FactRef;
+        let named = |name: &str| FactRef::new(github_id(name), name);
+        shelbi_core::matching::IssueFacts {
+            labels: self
+                .labels
+                .iter()
+                .filter(|l| !l.name.to_ascii_lowercase().starts_with("shelbi:"))
+                .map(|l| named(&l.name))
+                .collect(),
+            assignees: self.assignees.iter().map(|u| named(&u.login)).collect(),
+            author: self.user.as_ref().map(|u| named(&u.login)),
+            projects: self
+                .projects
+                .as_ref()
+                .map(|ps| ps.iter().map(|p| p.fact(repo)).collect())
+                .unwrap_or_default(),
+            milestone: self
+                .milestone
+                .as_ref()
+                .filter(|m| !m.title.trim().is_empty())
+                .map(|m| named(&m.title)),
+            issue_type: self
+                .issue_type
+                .as_ref()
+                .filter(|t| !t.name.trim().is_empty())
+                .map(|t| named(&t.name)),
+            ..Default::default()
+        }
+    }
+
     /// True when this "issue" is really a pull request (the issues endpoint
     /// returns both; a PR carries a `pull_request` object).
     fn is_pull_request(&self) -> bool {
@@ -6796,6 +7306,11 @@ pub(crate) mod tests {
             schema_version: crate::BOARD_INDEX_SCHEMA_VERSION,
             last_cold_read: None,
             viewer_login: Some("octocat".into()),
+            rules_fingerprint: None,
+            matched: Default::default(),
+            held: Default::default(),
+            left: Default::default(),
+            rule_notices: Vec::new(),
         };
         crate::write_board_index("gp", &index).unwrap();
         let token = |id| crate::ownership::event_owner_token("gp", id);
@@ -7544,6 +8059,10 @@ pub(crate) mod tests {
             created_at: "2026-08-01T00:00:00Z".parse().unwrap(),
             updated_at: "2026-08-01T00:00:00Z".parse().unwrap(),
             pull_request: None,
+            user: None,
+            milestone: None,
+            issue_type: None,
+            projects: None,
         };
         // Open + a terminal label reads as backlog for re-triage. The unlabeled
         // fallback is never consulted here (every case is labeled), so a stub
@@ -7571,6 +8090,10 @@ pub(crate) mod tests {
             created_at: "2026-08-01T00:00:00Z".parse().unwrap(),
             updated_at: "2026-08-01T00:00:00Z".parse().unwrap(),
             pull_request: None,
+            user: None,
+            milestone: None,
+            issue_type: None,
+            projects: None,
         };
         assert_eq!(gh.column(Column::todo), Column::canceled());
     }
@@ -7612,6 +8135,10 @@ pub(crate) mod tests {
             created_at: "2026-09-21T00:00:00Z".parse().unwrap(),
             updated_at: "2026-09-21T00:00:00Z".parse().unwrap(),
             pull_request: None,
+            user: None,
+            milestone: None,
+            issue_type: None,
+            projects: None,
         };
 
         let tf = store.to_issue_file(gh);
@@ -8825,6 +9352,78 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Board rules add no request to a quiet board (`tmr-github-board`): after
+    /// the cold read and the one-time name check, each quiet tick logs exactly
+    /// one GraphQL request to `gh-requests.log`, with rules as without.
+    #[test]
+    fn a_ruled_quiet_board_logs_one_request_per_tick_as_before() {
+        use crate::tracker_sim::github::{gh_world_runner, GhWorld};
+        use shelbi_core::matching::{BoardRule, Condition, Field, FieldCondition, Value};
+        let _g = crate::test_lock::LOCK.lock().unwrap();
+        let prev_root = std::env::var("SHELBI_ROOT").ok();
+        let prev_home = std::env::var("SHELBI_HOME").ok();
+        std::env::remove_var("SHELBI_ROOT");
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let log_path = crate::shelbi_home().unwrap().join(crate::gh_requests::REQUESTS_LOG_FILE);
+        let lines = || -> Vec<String> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let quiet_ticks = |rules: Vec<BoardRule>| -> Vec<String> {
+            let _ = std::fs::remove_file(crate::board_rules::tracker_scan_path("test-project").unwrap());
+            let mut world = GhWorld::default();
+            world.issues = vec![serde_json::json!({
+                "number": 1, "title": "a", "body": "", "state": "open",
+                "labels": [{ "name": "shelbi:id/a" }, { "name": "shelbi:status/todo" }, { "name": "bug" }],
+                "assignees": [{ "login": "ada" }],
+                "created_at": "2026-08-01T00:00:00Z", "updated_at": "2026-08-01T00:00:00Z",
+            })];
+            let world = std::sync::Arc::new(std::sync::Mutex::new(world));
+            let store = GitHubStore::with_governed_runner("owner/repo", "tok-rules", gh_world_runner(world))
+                .with_rules(rules);
+            let read = store.refresh_board(None, &[]).unwrap();
+            assert_eq!(read.board.len(), 1);
+            let before = lines().len();
+            for _ in 0..5 {
+                store.refresh_board(Some(Utc::now()), &read.board).unwrap();
+            }
+            lines()[before..].to_vec()
+        };
+        let mine = BoardRule::include(
+            "Mine",
+            Condition::field(FieldCondition::any_of(Field::Assignee, [Value::Me])),
+        );
+        let bugs = BoardRule::exclude(
+            "No bugs",
+            Condition::field(FieldCondition::any_of(Field::Label, [Value::name("wontfix")])),
+        );
+        let with_rules = quiet_ticks(vec![mine, bugs]);
+        let without = quiet_ticks(Vec::new());
+        assert_eq!(with_rules.len(), 5, "{with_rules:?}");
+        assert_eq!(without.len(), 5, "{without:?}");
+        assert!(
+            with_rules.iter().chain(&without).all(|l| l.contains("budget=graphql") && l.contains("caller=board-refresh")),
+            "{with_rules:?} {without:?}"
+        );
+        // The name check ran once, on the cold read, and is logged as its own caller.
+        assert_eq!(lines().iter().filter(|l| l.contains("caller=board-rules")).count(), 1);
+
+        match prev_root {
+            Some(v) => std::env::set_var("SHELBI_ROOT", v),
+            None => std::env::remove_var("SHELBI_ROOT"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("SHELBI_HOME", v),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// AC6: pointing the runner at an unreachable host across a 60s outage logs
     /// fewer than 10 requests — the escalating park short-circuits reads between
     /// window boundaries, so only a handful of live attempts spend a log line.
@@ -9594,6 +10193,26 @@ pub(crate) mod tests {
         })
     }
 
+    /// Seed `test-project`'s scan cache with `board`, as the previous read
+    /// left it: a delta folds onto the scan, so an incremental test needs one
+    /// (without it the store reads cold).
+    fn seed_scan(board: &[IssueFile]) {
+        let rows = board
+            .iter()
+            .enumerate()
+            .map(|(i, f)| crate::board_rules::ScanRow {
+                issue: f.clone(),
+                number: i as i64 + 1,
+                facts: Default::default(),
+            })
+            .collect();
+        crate::board_rules::write_tracker_scan(
+            "test-project",
+            &crate::board_rules::TrackerScan::new("github.com/owner/repo", false, rows),
+        )
+        .unwrap();
+    }
+
     /// A minimal open `IssueFile` for a previous-board fixture.
     fn prev_issue(id: &str, column: &str, priority: u32) -> IssueFile {
         let task: shelbi_core::Issue = yaml_serde::from_str(&format!(
@@ -9685,6 +10304,7 @@ pub(crate) mod tests {
         let _iso = IsolatedHome::new("delta");
         // Previous open board: a (todo), b (review).
         let previous = vec![prev_issue("a", "todo", 0), prev_issue("b", "review", 0)];
+        seed_scan(&previous);
 
         // Delta since the last refresh: `b` was closed as completed (leaves the
         // open index), `a` moved to in-progress (upserted), and a new `c` opened.
@@ -9739,6 +10359,7 @@ pub(crate) mod tests {
         // human reopened issue `r` on github.com — a reopen bumps `updatedAt`, so
         // it lands in the touched set, still open and still terminal-labelled.
         let previous = vec![prev_issue("a", "todo", 0)];
+        seed_scan(&previous);
         let json = r#"{"data":{"rateLimit":{"remaining":4999,"resetAt":"2026-09-08T07:00:00Z"},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":"z"},"nodes":[
 {"number":5,"title":"r","state":"OPEN","stateReason":"REOPENED","createdAt":"2026-08-01T00:00:00Z","updatedAt":"2026-09-08T00:00:00Z","body":"","labels":{"nodes":[{"name":"shelbi:id/r"},{"name":"shelbi:status/done"}]}}
 ]}}}}"#;
@@ -9758,6 +10379,7 @@ pub(crate) mod tests {
     fn refresh_board_incremental_is_a_noop_on_a_quiet_board() {
         let _iso = IsolatedHome::new("quiet");
         let previous = vec![prev_issue("a", "todo", 0)];
+        seed_scan(&previous);
         // Zero touched nodes — a quiet tick. The previous board carries forward
         // unchanged, and the single point still reports the budget.
         let json = r#"{"data":{"rateLimit":{"remaining":4998,"resetAt":"2026-09-08T03:00:00Z"},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}"#;
@@ -9776,6 +10398,7 @@ pub(crate) mod tests {
         // `updatedAt`, so it can't ride in the delta — the tick must re-read it.
         crate::set_task_assignment("test-project", "a", Some("alpha")).unwrap();
         let previous = vec![prev_issue("a", "todo", 0)];
+        seed_scan(&previous);
         // A quiet delta (no GitHub activity on `a`).
         let json = r#"{"data":{"rateLimit":{"remaining":5000,"resetAt":"2026-09-08T04:00:00Z"},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}"#;
         let store = graphql_store(json);
@@ -10049,7 +10672,7 @@ pub(crate) mod tests {
 {"number":40,"title":"shipped","state":"CLOSED","stateReason":"COMPLETED","createdAt":"2026-08-01T00:00:00Z","updatedAt":"2026-09-07T00:00:00Z","body":"","labels":{"nodes":[{"name":"shelbi:id/shipped"},{"name":"shelbi:status/done"}]}}
 ]}}}}"#;
         let store = graphql_store(json);
-        let err = match store.graphql_closed_page(None) {
+        let err = match store.graphql_closed_page(None, false) {
             Ok(_) => panic!("a null cursor must fail the closed-history read"),
             Err(e) => e,
         };
@@ -10156,6 +10779,7 @@ pub(crate) mod tests {
             rec.lock().unwrap().push(args.join(" "));
             Ok(json.to_string())
         });
+        seed_scan(&[]);
         store.refresh_board(Some(since), &[]).unwrap();
         let call = &seen.lock().unwrap()[0];
         assert!(
