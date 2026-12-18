@@ -26,10 +26,12 @@
 //! The files are the desktop app's alone. A missing or unreadable file is the
 //! default state, never an error: a window must always open.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shelbi_app::nav::{DEFAULT_SIDEBAR_WIDTH, LEGACY_DOCS_VIEW};
+use shelbi_app::panes::PaneId;
 use shelbi_app::View;
 use shelbi_app::source::ProjectKey;
 
@@ -143,9 +145,11 @@ pub struct WindowState {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub away: Vec<SavedMachineTabs>,
     /// The window's shell tabs (`sp-desktop-restore`): each one's place
-    /// among the tabs and its panes' layout. Their sessions (`/pane/<id>`)
-    /// outlive ⌘Q, so a relaunch brings each tab back and its panes
-    /// reattach. An older build ignores it (and never saved a shell tab).
+    /// among the tabs, its panes' layout and where each pane's shell was.
+    /// Their sessions (`/pane/<id>`) outlive ⌘Q, so a relaunch brings each
+    /// tab back and its panes reattach; after a reboot or a full quit
+    /// (`restore-session`) each gone shell starts afresh in its directory.
+    /// An older build ignores it (and never saved a shell tab).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shell_tabs: Vec<SavedShellTab>,
 }
@@ -164,6 +168,16 @@ pub struct SavedShellTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<String>,
     pub layout: shelbi_app::panes::SavedLayout,
+    /// Where each of its panes' programs was when last asked (the session's
+    /// live `cwd`: the shell's OSC 7, else its foreground process's), by
+    /// pane: where a pane whose session is gone starts its fresh shell
+    /// (`restore-session`). A pane never asked, or a file from before, has
+    /// none and starts in its layout's directory.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cwds: BTreeMap<PaneId, PathBuf>,
+    /// It was the selected tab: the window comes back showing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected: bool,
 }
 
 /// One machine's tab set, saved for a window that isn't on it.
@@ -355,18 +369,38 @@ impl WindowSession {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchWindow {
     pub slot: usize,
-    pub project: ProjectKey,
+    /// The project it opens on; `None` opens it on no project, for its
+    /// saved shell tab to show (a window left on a shell tab).
+    pub project: Option<ProjectKey>,
     pub state: WindowState,
+}
+
+/// What open slot `slot` reopens on: its project while it still exists;
+/// else (it was left on a shell tab, the New tab, or a project since
+/// removed) its selected shell tab, then its first project tab that exists,
+/// then any shell tab it has. `None`: nothing of it is left to show.
+fn reopens_on(slot: &Slot, exists: &dyn Fn(&ProjectKey) -> bool) -> Option<Option<ProjectKey>> {
+    if let Some(project) = slot.project.as_ref().filter(|p| exists(p)) {
+        return Some(Some(project.clone()));
+    }
+    let shells = &slot.state.shell_tabs;
+    if shells.iter().any(|s| s.selected && s.set == slot.state.machine) {
+        return Some(None);
+    }
+    let tabs = slot.state.tabs.iter().chain(slot.state.away.iter().flat_map(|set| set.tabs.iter()));
+    if let Some(project) = tabs.into_iter().find(|p| exists(p)) {
+        return Some(Some(project.clone()));
+    }
+    (!shells.is_empty()).then_some(None)
 }
 
 /// The windows a launch opens:
 ///
-/// - With a session, every slot that was open on a project that still
-///   exists (`exists`), each on its project and state, on that project's
-///   machine (a window saved mixing machines splits:
-///   [`split_by_machine`]). A project named on
-///   the command line (`named`, on this machine) takes the first window
-///   unless one already shows it.
+/// - With a session, every slot that was open, each on its project and
+///   state ([`reopens_on`]: a window left on a shell tab comes back too), on
+///   that project's machine (a window saved mixing machines splits:
+///   [`split_by_machine`]). A project named on the command line (`named`, on
+///   this machine) takes the first window unless one already shows it.
 /// - Without one (the first launch after the upgrade), one window on `named`
 ///   or else `fallback` (the launch project), with that project's pre-slot
 ///   frame (`legacy`).
@@ -388,7 +422,7 @@ pub fn launch_plan(
             .map(|project| LaunchWindow {
                 slot: 0,
                 state: legacy(&project),
-                project: ProjectKey::local(project),
+                project: Some(ProjectKey::local(project)),
             })
             .into_iter()
             .collect();
@@ -399,32 +433,75 @@ pub fn launch_plan(
         .enumerate()
         .filter(|(_, s)| s.open)
         .filter_map(|(slot, s)| {
-            let project = s.project.as_ref().filter(|p| exists(p))?;
+            let project = reopens_on(s, exists)?;
+            // No project: the window stays on the machine it was on.
+            let machine = match &project {
+                Some(p) => p.host(),
+                None => s.state.machine.as_deref(),
+            };
             Some(LaunchWindow {
                 slot,
-                project: project.clone(),
-                state: split_by_machine(s.state.clone(), project.host()),
+                state: split_by_machine(s.state.clone(), machine),
+                project,
             })
         })
         .collect();
-    let shows_named = named.as_ref().is_some_and(|n| windows.iter().any(|w| w.project == *n));
+    let shows_named = named.as_ref().is_some_and(|n| windows.iter().any(|w| w.project.as_ref() == Some(n)));
     match (windows.first_mut(), named) {
         (Some(first), Some(named)) if !shows_named => {
             first.state = split_by_machine(std::mem::take(&mut first.state), None);
-            first.project = named;
+            first.project = Some(named);
         }
         (Some(_), _) => {}
         (None, named) => {
             if let Some(project) = named.or(fallback.map(ProjectKey::local)) {
+                // Slot 0's frame and tabs; not the shell tabs of a window
+                // that was closed (their sessions ended with it).
+                let state = session.slots.first().map(|s| {
+                    let mut state = s.state.clone();
+                    if !s.open {
+                        state.shell_tabs.clear();
+                    }
+                    state
+                });
                 windows.push(LaunchWindow {
                     slot: 0,
-                    project,
-                    state: session.slots.first().map(|s| s.state.clone()).unwrap_or_default(),
+                    project: Some(project),
+                    state: state.unwrap_or_default(),
                 });
             }
         }
     }
     windows
+}
+
+/// The windows a launch opens with Restore previous session on launch off
+/// (`desktop.restore_session: false`): one window on `named`, else
+/// `fallback` (the launch project), in slot 0 with a default state (no
+/// saved frame, tabs or shell tabs). Nothing saved is read or changed.
+/// Empty only when there is no project at all.
+pub fn fresh_plan(named: Option<&str>, fallback: Option<&str>) -> Vec<LaunchWindow> {
+    named
+        .or(fallback)
+        .map(|project| LaunchWindow {
+            slot: 0,
+            project: Some(ProjectKey::local(project)),
+            state: WindowState::default(),
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Whether a launch's `plan` brings back windows that were open when the
+/// app last ran (`restore-session`): then they open even with no daemon
+/// running (after a reboot, or Quit Shelbi), each window's bootstrap
+/// starting it, rather than the launch window. A first launch, or one with
+/// no window left open, shows the launch window as before.
+pub fn restores_windows(session: Option<&WindowSession>, plan: &[LaunchWindow]) -> bool {
+    let Some(session) = session else {
+        return false;
+    };
+    plan.iter().any(|w| session.slots.get(w.slot).is_some_and(|s| s.open))
 }
 
 /// Where a project was left, so switching back lands there.
@@ -577,6 +654,8 @@ mod tests {
                     },
                 ))
                 .save(),
+                cwds: BTreeMap::new(),
+                selected: false,
             }],
         };
         state.save_to(&path).unwrap();
@@ -723,13 +802,13 @@ mod tests {
             plan,
             [LaunchWindow {
                 slot: 0,
-                project: ProjectKey::local("web"),
+                project: Some(ProjectKey::local("web")),
                 state: state(40.0),
             }]
         );
         // A project named on the command line wins over the launch project.
         let plan = launch_plan(None, Some("api"), Some("web"), &all_exist, &legacy);
-        assert_eq!(plan[0].project, ProjectKey::local("api"));
+        assert_eq!(plan[0].project, Some(ProjectKey::local("api")));
         assert_eq!(plan[0].state, WindowState::default());
         // No project at all: nothing to open.
         assert!(launch_plan(None, None, None, &all_exist, &legacy).is_empty());
@@ -755,22 +834,22 @@ mod tests {
             [
                 LaunchWindow {
                     slot: 0,
-                    project: ProjectKey::local("web"),
+                    project: Some(ProjectKey::local("web")),
                     state: state(10.0),
                 },
                 LaunchWindow {
                     slot: 2,
-                    project: ProjectKey::local("docs"),
+                    project: Some(ProjectKey::local("docs")),
                     state: state(30.0),
                 },
             ]
         );
         // A named project takes the first window unless one shows it.
         let plan = launch_plan(Some(&session), Some("api"), None, &exists, &never);
-        assert_eq!(plan[0].project, ProjectKey::local("api"));
+        assert_eq!(plan[0].project, Some(ProjectKey::local("api")));
         assert_eq!(plan[0].state, state(10.0), "the window keeps its slot's frame");
         let plan = launch_plan(Some(&session), Some("docs"), None, &exists, &never);
-        assert_eq!(plan[0].project, ProjectKey::local("web"));
+        assert_eq!(plan[0].project, Some(ProjectKey::local("web")));
         // Nothing left open: one window, in slot 0's frame.
         let closed = WindowSession {
             slots: vec![slot("web", false, 10.0)],
@@ -780,10 +859,147 @@ mod tests {
             plan,
             [LaunchWindow {
                 slot: 0,
-                project: ProjectKey::local("api"),
+                project: Some(ProjectKey::local("api")),
                 state: state(10.0),
             }]
         );
+    }
+
+    fn shell_tab(index: usize, selected: bool) -> SavedShellTab {
+        let layout = shelbi_app::panes::Layout::shell_tab(shelbi_app::panes::PaneContent::Session(
+            shelbi_app::panes::PaneLaunch {
+                kind: shelbi_app::panes::LaunchKind::Shell,
+                dir: "/Users/me".into(),
+            },
+        ));
+        let pane = layout.focused().clone();
+        SavedShellTab {
+            index,
+            label: "zsh".into(),
+            set: None,
+            layout: layout.save(),
+            cwds: BTreeMap::from([(pane, PathBuf::from("/Users/me/Workspaces/shelbi"))]),
+            selected,
+        }
+    }
+
+    #[test]
+    fn a_shell_tabs_pane_directories_and_selection_round_trip() {
+        let path = temp_dir("shell-cwd").join(SESSION_FILE_NAME);
+        let mut state = state(10.0);
+        state.tabs = vec![ProjectKey::local("web")];
+        state.shell_tabs = vec![shell_tab(1, true), shell_tab(2, false)];
+        let session = WindowSession {
+            slots: vec![Slot {
+                project: None,
+                open: true,
+                state,
+            }],
+        };
+        write_json(&path, &session).unwrap();
+        let loaded: WindowSession = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded, session);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let tabs = &saved["slots"][0]["shell_tabs"];
+        assert_eq!(tabs[0]["selected"], true);
+        assert!(tabs[1].get("selected").is_none(), "only the selected tab says so");
+        let pane = loaded.slots[0].state.shell_tabs[0].layout.focused.to_string();
+        assert_eq!(tabs[0]["cwds"][&pane], "/Users/me/Workspaces/shelbi", "by pane id");
+    }
+
+    #[test]
+    fn a_shell_tab_saved_before_pane_directories_still_loads() {
+        // As `sp-desktop-restore` saved it: no `cwds`, no `selected`.
+        let layout = shell_tab(0, false).layout;
+        let json = serde_json::json!({"slots": [{"project": "web", "open": true, "tabs": ["web"],
+            "shell_tabs": [{"index": 1, "label": "zsh", "layout": layout}]}]});
+        let session: WindowSession = serde_json::from_value(json).unwrap();
+        let tab = &session.slots[0].state.shell_tabs[0];
+        assert!(tab.cwds.is_empty());
+        assert!(!tab.selected);
+        assert_eq!(tab.layout, layout);
+    }
+
+    #[test]
+    fn a_window_left_on_a_shell_tab_or_the_new_tab_comes_back() {
+        let exists = |p: &ProjectKey| p.name != "gone";
+        let never = |_: &str| -> WindowState { panic!("a session never reads the legacy file") };
+        let with = |project: Option<&str>, tabs: &[&str], shells: Vec<SavedShellTab>| Slot {
+            project: project.map(ProjectKey::local),
+            open: true,
+            state: WindowState {
+                tabs: tabs.iter().map(|t| ProjectKey::local(*t)).collect(),
+                shell_tabs: shells,
+                ..state(10.0)
+            },
+        };
+        let session = WindowSession {
+            slots: vec![
+                // Left on its shell tab: opens on no project, to show it.
+                with(None, &["web"], vec![shell_tab(1, true)]),
+                // Left on the New tab: opens on its first project tab.
+                with(None, &["gone", "api"], Vec::new()),
+                // Its project removed since, but a shell tab left: that.
+                with(Some("gone"), &["gone"], vec![shell_tab(1, false)]),
+                // Nothing left of it at all.
+                with(Some("gone"), &["gone"], Vec::new()),
+            ],
+        };
+        let plan = launch_plan(Some(&session), None, Some("web"), &exists, &never);
+        let opened: Vec<(usize, Option<ProjectKey>)> = plan.iter().map(|w| (w.slot, w.project.clone())).collect();
+        assert_eq!(opened, [(0, None), (1, Some(ProjectKey::local("api"))), (2, None)]);
+        assert_eq!(plan[0].state.shell_tabs.len(), 1, "its shell tabs come with it");
+        assert_eq!(plan[0].state.tabs, [ProjectKey::local("web")]);
+        assert!(restores_windows(Some(&session), &plan));
+        // A project named on the command line still takes the first window.
+        let plan = launch_plan(Some(&session), Some("web"), None, &exists, &never);
+        assert_eq!(plan[0].project, Some(ProjectKey::local("web")));
+    }
+
+    #[test]
+    fn with_restore_off_a_launch_opens_one_fresh_window_on_the_launch_project() {
+        let plan = fresh_plan(None, Some("web"));
+        assert_eq!(
+            plan,
+            [LaunchWindow {
+                slot: 0,
+                project: Some(ProjectKey::local("web")),
+                state: WindowState::default(),
+            }]
+        );
+        assert_eq!(fresh_plan(Some("api"), Some("web"))[0].project, Some(ProjectKey::local("api")));
+        assert!(fresh_plan(None, None).is_empty());
+    }
+
+    #[test]
+    fn a_launch_restores_windows_only_when_some_were_left_open() {
+        let exists = |_: &ProjectKey| true;
+        let legacy = |_: &str| WindowState::default();
+        // The first launch after the upgrade: the launch window, as before.
+        let plan = launch_plan(None, None, Some("web"), &exists, &legacy);
+        assert!(!restores_windows(None, &plan));
+        // Every window was closed: the launch window too.
+        let closed = WindowSession {
+            slots: vec![slot("web", false, 10.0)],
+        };
+        let plan = launch_plan(Some(&closed), None, Some("web"), &exists, &legacy);
+        assert!(!restores_windows(Some(&closed), &plan));
+        // A window left open: it comes back, daemon or not.
+        let open = WindowSession {
+            slots: vec![slot("web", true, 10.0)],
+        };
+        let plan = launch_plan(Some(&open), None, None, &exists, &legacy);
+        assert!(restores_windows(Some(&open), &plan));
+        // The fallback window over a closed slot 0 keeps its frame and tabs,
+        // never the shells that ended with it.
+        let mut closed_shells = slot("web", false, 10.0);
+        closed_shells.state.shell_tabs = vec![shell_tab(1, true)];
+        let session = WindowSession {
+            slots: vec![closed_shells],
+        };
+        let plan = launch_plan(Some(&session), None, Some("web"), &exists, &legacy);
+        assert!(plan[0].state.shell_tabs.is_empty());
+        assert_eq!(plan[0].state.frame, state(10.0).frame);
     }
 
     #[test]
@@ -960,7 +1176,7 @@ mod tests {
         // A project named on the command line takes the first window, on
         // this Mac.
         let plan = launch_plan(Some(&session), Some("docs"), None, &all_exist, &|_| WindowState::default());
-        assert_eq!(plan[0].project, local("docs"));
+        assert_eq!(plan[0].project, Some(local("docs")));
         assert_eq!(plan[0].state.machine, None);
         assert_eq!(plan[0].state.tabs, [local("web"), local("docs")]);
         assert_eq!(plan[0].state.away[0].tabs, [far("devbox", "api")]);

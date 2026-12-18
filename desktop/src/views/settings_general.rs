@@ -55,6 +55,12 @@ pub const NOTIFICATIONS_DESCRIPTION: &str = if crate::keys::MAC {
     "Only for what isn't already on screen. Sent to your notification daemon."
 };
 
+/// The Startup switch's label, description and row id (`restore-session`).
+pub const RESTORE_SESSION_LABEL: &str = "Restore previous session on launch";
+pub const RESTORE_SESSION_DESCRIPTION: &str =
+    "Reopens your windows, their project tabs and shells. Off, Shelbi opens one window and keeps what was saved.";
+pub const RESTORE_SESSION_ID: &str = "settings-restore-session";
+
 /// The header ⋯ menu's one item.
 pub const OPEN_CONFIG: &str = "Open config.yaml";
 
@@ -142,6 +148,7 @@ impl SettingsView {
             None => page,
         };
         page.child(self.render_tools(unread, &theme, window, cx))
+            .child(self.render_startup(unread, &theme, window, cx))
             .child(self.render_notifications(unread, &theme, window, cx))
             .children(self.render_tailscale(unread, &theme, window, cx))
             .into_any_element()
@@ -337,6 +344,33 @@ impl SettingsView {
                     .child(self.tool_select(setting))
                     .children(field),
             )
+    }
+
+    /// Startup: Restore previous session on launch, the whole row its hit
+    /// area (`restore-session`).
+    fn render_startup(&self, unread: bool, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = &self.restore_focus;
+        let row = ui::row_inline(SharedString::from(format!("{RESTORE_SESSION_ID}-row")), RESTORE_SESSION_LABEL, theme)
+            .disabled(unread)
+            .description(RESTORE_SESSION_DESCRIPTION)
+            .control(controls::settings_switch(
+                RESTORE_SESSION_ID,
+                self.restore_session,
+                focus.is_focused(window),
+                Some(SharedString::from(RESTORE_SESSION_ID)),
+                theme,
+            ));
+        let weak = cx.entity().downgrade();
+        let card = ui::card("settings-general-startup-card", theme).child(controls::toggle_row(
+            RESTORE_SESSION_ID,
+            focus,
+            unread,
+            row,
+            move |_, cx| {
+                let _ = weak.update(cx, |this, cx| this.toggle_restore_session(cx));
+            },
+        ));
+        ui::section("settings-general-startup", theme).title("Startup").child(card)
     }
 
     /// Notifications: a switch for each, the whole row its hit area.

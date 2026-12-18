@@ -32,6 +32,8 @@ use super::window_tests::{
 };
 use super::*;
 use super::pane_tests::{FakePanes, State as PaneState};
+use crate::panes::store::Found;
+use shelbi_app::panes::LaunchKind;
 use crate::panes::TestPanes;
 use crate::project_tabs::is_shell_tab;
 use crate::views::session_view::SessionPhase;
@@ -500,6 +502,126 @@ fn a_shell_tab_comes_back_after_quit(cx: &mut TestAppContext) {
     click(cx, h, leak(format!("tab-{back}")));
     assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&back)));
     assert!(bounds_in(cx, h, "shell-tab").is_some());
+}
+
+/// A folder of this test's own, made now and removed when it drops.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("shelbi-shell-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// After a reboot (`restore-session`) a shell tab's sessions are gone: the
+/// tab comes back at its place with its layout, each gone pane a fresh
+/// shell in the folder its shell was last in, and a pane whose session
+/// still runs reattaches, never started twice.
+#[gpui::test]
+fn a_shell_tab_comes_back_after_a_reboot(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let first = shells.last_pane();
+    let second = split_shell(cx, h);
+    let before = read(cx, h, |w, _| w.panes[&id].layout().save());
+
+    // The shells `cd` somewhere; the window asks where they are.
+    let went = TempDir::new("went");
+    shells.panes.answers_cwd(Some(went.0.clone()));
+    update(cx, h, |w, _, cx| w.note_pane_cwds_now(cx));
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    let mut state = read(cx, h, |w, _| w.window_state.clone());
+    let saved = &state.shell_tabs[0];
+    assert_eq!(
+        saved.cwds,
+        std::collections::BTreeMap::from([(first.clone(), went.0.clone()), (second.clone(), went.0.clone())]),
+        "each pane's folder, saved with the tab"
+    );
+    assert!(saved.selected, "it was the selected tab");
+    update(cx, h, |_, window, _| window.remove_window());
+
+    // The reboot ended the first pane's session; the second's still runs.
+    shells.panes.finds(&first, Ok(Found::Gone(shelbi_app::session::PaneEnded::default())));
+    shells.panes.answers_cwd(None);
+    state.tabs = vec![ProjectKey::local("alpha"), ProjectKey::local("beta")];
+    let h = cx.update(|cx| {
+        open_window("alpha", 0, state, None, cx);
+        cx.global::<Shell>().windows.last().unwrap().handle
+    });
+    draw(cx, h);
+    draw(cx, h);
+    let back = shell_tab(cx, h);
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", back.as_str()], "at its place");
+    assert_eq!(read(cx, h, |w, _| w.panes[&back].layout().save()), before, "its panes, as they were");
+    assert_eq!(shells.panes.spawned(&first), [true, true], "a fresh shell under its name");
+    let fresh = shells.panes.linked().into_iter().rfind(|(p, _)| *p == first).unwrap().1;
+    assert_eq!((fresh.kind, fresh.dir), (LaunchKind::Shell, went.0.clone()), "where it was last");
+    assert_eq!(shells.panes.spawned(&second), [true, false], "reattached, never started again");
+    let ended = read(cx, h, |w, _| w.panes[&back].sessions.values().filter(|s| s.ended.is_some()).count());
+    assert_eq!(ended, 0, "no card: both panes run");
+    // The folders it knew are kept for the next save.
+    let kept = read(cx, h, |w, _| w.saved_shell_tabs()[0].cwds.clone());
+    assert_eq!(kept.get(&second), Some(&went.0));
+}
+
+/// A window left on a shell tab (`restore-session`) comes back at launch
+/// on no project, showing that tab, its project tabs beside it.
+#[gpui::test]
+fn a_window_left_on_a_shell_tab_comes_back_on_it(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, _) = with_shell(cx, &f);
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    update(cx, h, |w, _, cx| w.record_slot(cx));
+    let slot = cx.update(|cx| cx.global::<Shell>().session.slots[0].clone());
+    assert_eq!(slot.project, None, "a shell tab shows no project");
+    update(cx, h, |_, window, _| window.remove_window());
+
+    let mut session = window_state::WindowSession::default();
+    session.set(0, slot);
+    let plan = window_state::launch_plan(Some(&session), None, None, &|_| true, &|_| WindowState::default());
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].project, None);
+    let mut state = plan[0].state.clone();
+    state.tabs = vec![ProjectKey::local("alpha"), ProjectKey::local("beta")];
+    let h = cx.update(|cx| {
+        open_window_as(Opening::Blank, 0, state, None, cx);
+        cx.global::<Shell>().windows.last().unwrap().handle
+    });
+    draw(cx, h);
+    draw(cx, h);
+    let back = shell_tab(cx, h);
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", back.as_str()]);
+    assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&back)), "the tab it was left on");
+    assert!(bounds_in(cx, h, "shell-tab").is_some());
+    let _ = shells;
+}
+
+/// Quitting keeps a shell tab's panes for the next launch; with Restore
+/// previous session on launch off nothing would bring them back, so they
+/// end (`restore-session`).
+#[gpui::test]
+fn quitting_with_restore_off_ends_the_shell_tabs(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, _) = with_shell(cx, &f);
+    split_shell(cx, h);
+    update(cx, h, |w, _, cx| w.quit_panes(cx));
+    assert_eq!(shells.ended(), 0, "restore on: they keep running");
+    assert!(cx.update(|cx| crate::app::restores_session(cx)));
+
+    cx.update(|cx| cx.global_mut::<Shell>().fresh = true);
+    assert!(!cx.update(|cx| crate::app::restores_session(cx)));
+    assert!(!cx.update(|cx| saves_session(cx)), "the window slots aren't written");
+    update(cx, h, |w, _, cx| w.quit_panes(cx));
+    assert_eq!(shells.ended(), 2, "restore off: both panes end");
 }
 
 #[gpui::test]

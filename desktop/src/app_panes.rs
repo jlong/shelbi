@@ -612,7 +612,7 @@ impl ShelbiWindow {
                     return;
                 }
                 Outcome::Card(ended) => ended,
-                Outcome::Attach => Ended::cant_attach(why),
+                Outcome::Attach | Outcome::Recreate => Ended::cant_attach(why),
             },
             // Running, but it wouldn't take the attach; or the look failed.
             Restored::Live | Restored::Failed(_) => Ended::cant_attach(why),

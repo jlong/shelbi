@@ -223,6 +223,13 @@ pub struct Shell {
     /// Whether the session and view states are saved to disk (the app's
     /// shell; a test's default one saves nothing).
     persist: bool,
+    /// Whether this launch neither restores nor keeps the window session:
+    /// Settings ▸ General ▸ Restore previous session on launch off, read at
+    /// launch (`restore-session`). Then the window slots are never written,
+    /// so what was saved stays as it was, and quitting ends the shell tabs
+    /// nothing will bring back. (Stored as its inverse so a default `Shell`
+    /// restores.)
+    fresh: bool,
     /// What ends each window's shell-tab panes, for a window closed while
     /// others stay open (its slot isn't reopened, so its shell tabs never
     /// come back): `sp-desktop-restore`.
@@ -242,6 +249,12 @@ struct OpenWindow {
 impl Global for Shell {}
 
 impl Shell {
+    /// This launch with Restore previous session on launch `restore`.
+    pub fn restoring(mut self, restore: bool) -> Self {
+        self.fresh = !restore;
+        self
+    }
+
     pub fn new(client_id: String, control: Option<ControlWatcher>, session: WindowSession) -> Self {
         Shell {
             windows: Vec::new(),
@@ -251,6 +264,7 @@ impl Shell {
             session,
             session_generation: 0,
             persist: true,
+            fresh: false,
             shell_ends: HashMap::new(),
             #[cfg(test)]
             inert_windows: false,
@@ -296,9 +310,19 @@ pub fn shared_ready(cx: &App) -> Option<Ready> {
 /// Open the windows a launch restores (`window_state::launch_plan`).
 pub fn open_launch_windows(plan: Vec<LaunchWindow>, cx: &mut App) {
     for w in plan {
-        // A window left on another machine's project opens at once, its
-        // host opening in that tab (`mixed-host-tabs`).
-        open_window_on(&w.project, None, w.slot, w.state, None, cx);
+        match &w.project {
+            // A window left on another machine's project opens at once, its
+            // host opening in that tab (`mixed-host-tabs`).
+            Some(project) => {
+                open_window_on(project, None, w.slot, w.state, None, cx);
+            }
+            // One left on a shell tab opens on no project; its shell tabs
+            // come back and the one it showed is selected again
+            // (`restore-session`).
+            None => {
+                open_window_as(Opening::Blank, w.slot, w.state, None, cx);
+            }
+        }
     }
 }
 
@@ -1114,7 +1138,7 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
 /// Save the window slots off the UI thread. Only the newest of overlapping
 /// saves writes.
 fn save_session(cx: &mut App) {
-    if !persists(cx) {
+    if !saves_session(cx) {
         return;
     }
     let shell = cx.global_mut::<Shell>();
@@ -1139,6 +1163,17 @@ fn save_session(cx: &mut App) {
 /// Whether the app saves its window and view state (see [`Shell::persist`]).
 fn persists(cx: &App) -> bool {
     cx.try_global::<Shell>().is_some_and(|s| s.persist)
+}
+
+/// Whether this launch restores the window session ([`Shell::fresh`]).
+pub(crate) fn restores_session(cx: &App) -> bool {
+    cx.try_global::<Shell>().is_none_or(|s| !s.fresh)
+}
+
+/// Whether the window slots are written: the app saves, and this launch
+/// restores the session ([`Shell::fresh`]).
+fn saves_session(cx: &App) -> bool {
+    persists(cx) && restores_session(cx)
 }
 
 /// Where the window is in reaching Shelbi.
@@ -1761,6 +1796,13 @@ pub struct ShelbiWindow {
     panes_checked: HashSet<String>,
     /// When the window wakes to write a pane layout whose save is pending.
     pane_save_wake: Option<std::time::Instant>,
+    /// The shell tabs' saved state has been read back into tabs (or there
+    /// was none): until then the window saves the state it was opened with,
+    /// so a save before they are rebuilt can't drop them.
+    shells_restored: bool,
+    /// Asks the shell tabs' panes where they are, now and then
+    /// (`restore-session`): running while the window has had a shell tab.
+    cwd_watch: Option<gpui::Task<()>>,
     /// A tab's context menu (a right-click on it).
     tab_menu: tab_bar::TabMenu,
     /// The tab's or project's name being edited in place.
@@ -2110,12 +2152,11 @@ impl ShelbiWindow {
                     tracing::warn!(error = %e, "could not save the project's view state");
                 }
             }
-            // Every pane keeps running (`sp-desktop-restore`): the layouts
-            // are written now, the shell tabs' with the window's slot, so the
-            // next launch brings them back attached.
-            this.flush_pane_saves(cx);
+            // The panes as the app goes (`quit_panes`): kept for the next
+            // launch, or with Restore off, the shell tabs ended.
+            this.quit_panes(cx);
             this.record_slot(cx);
-            let session = cx.try_global::<Shell>().filter(|s| s.persist).map(|s| s.session.clone());
+            let session = saves_session(cx).then(|| cx.global::<Shell>().session.clone());
             cx.background_executor().spawn(async move {
                 if let Some(session) = session {
                     if let Err(e) = session.save() {
@@ -3415,9 +3456,12 @@ impl ShelbiWindow {
         window_state.away = machine_tabs::to_saved(&away);
         // Its shell tabs come back once the window is up, their panes
         // reattaching (`sp-desktop-restore`).
-        let saved_shells = std::mem::take(&mut window_state.shell_tabs);
+        // The state keeps them meanwhile: a slot saved before then still
+        // has them (`restore-session`).
+        let saved_shells = window_state.shell_tabs.clone();
         if !saved_shells.is_empty() {
-            cx.defer_in(window, move |this, window, cx| this.restore_shell_tabs(saved_shells, window, cx));
+            let saved = saved_shells.clone();
+            cx.defer_in(window, move |this, window, cx| this.restore_shell_tabs(saved, window, cx));
         }
         // Land on the orchestrator chat, focused, as the TUI does.
         client.set_view(View::Session("orch".into()));
@@ -3487,6 +3531,8 @@ impl ShelbiWindow {
             surface: Default::default(),
             panes_checked: HashSet::new(),
             pane_save_wake: None,
+            shells_restored: saved_shells.is_empty(),
+            cwd_watch: None,
             tab_menu: tab_bar::TabMenu::default(),
             rename: None,
             name_saves: HashMap::new(),
@@ -4903,6 +4949,10 @@ impl ShelbiWindow {
         } else {
             (!self.chooser).then(|| self.project_handle.key().clone())
         };
+        // The shell tabs as they are now, the selected one marked.
+        if self.shells_restored {
+            self.window_state.shell_tabs = self.saved_shell_tabs();
+        }
         let entry = window_state::Slot {
             project,
             open: true,

@@ -70,6 +70,11 @@ impl State {
         self.links.lock().unwrap().clone()
     }
 
+    /// Every pane's program answers that it is in `dir` from now on.
+    pub(super) fn answers_cwd(&self, dir: Option<PathBuf>) {
+        *self.cwd.lock().unwrap() = dir;
+    }
+
     /// A look under pane `id`'s name finds `found`.
     pub(super) fn finds(&self, id: &PaneId, found: Result<Found, String>) {
         self.found.lock().unwrap().insert(id.clone(), found);

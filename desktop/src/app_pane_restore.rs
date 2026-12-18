@@ -9,7 +9,10 @@
 //!   name is then looked up off the UI thread and the pane attaches, closes
 //!   (a shell that exited cleanly while nobody watched) or keeps a card.
 //! - **Shell tabs**: a layout with no main pane, saved with the window
-//!   (`WindowState::shell_tabs`) and rebuilt when the window is.
+//!   (`WindowState::shell_tabs`) and rebuilt when the window is, with where
+//!   each pane's shell last was (asked every [`CWD_EVERY`], and on quit) and
+//!   whether it was the selected tab. A pane whose session is gone (a
+//!   reboot, a full quit) starts a fresh shell there (`restore-session`).
 //! - **Saving**: 500ms after the last change, as a tab leaves the window or
 //!   is hidden, and on quit.
 //! - **Quitting** (⌘Q, Detach) ends no pane: every session keeps running
@@ -17,12 +20,14 @@
 //!   and so does closing a window while others stay open (its slot isn't
 //!   reopened, so nothing would bring the tab back).
 
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use shelbi_app::launch::shell::ShellSpec;
-use shelbi_app::panes::{Layout, PaneContent, PaneId, TabKind};
+use shelbi_app::panes::{LaunchKind, Layout, PaneContent, PaneId, TabKind};
 
 use super::*;
 use crate::panes::set::{PaneMachine, PaneSet};
@@ -35,6 +40,28 @@ use crate::window_state::SavedShellTab;
 
 /// What ends one shell-tab pane's session (`Shell::shell_ends`).
 pub(crate) type PaneEnder = Arc<dyn Fn() + Send + Sync>;
+
+/// How often a shell tab's panes are asked where they are.
+pub(crate) const CWD_EVERY: Duration = Duration::from_secs(5);
+
+/// How long the panes' answers are waited for, all together: a round on the
+/// background, or the last one as the app quits.
+pub(crate) const CWD_WAIT: Duration = Duration::from_millis(300);
+
+/// One pane asked where it is: its tab, its id, and the answer to come.
+type CwdAsk = (String, PaneId, Receiver<Option<PathBuf>>);
+
+/// The answers that came within `wait`, all asks together: each pane's
+/// tab, id and directory. Blocking.
+fn collect_cwds(asks: Vec<CwdAsk>, wait: Duration) -> Vec<(String, PaneId, PathBuf)> {
+    let deadline = Instant::now() + wait;
+    asks.into_iter()
+        .filter_map(|(tab, id, rx)| {
+            let dir = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok().flatten()?;
+            Some((tab, id, dir))
+        })
+        .collect()
+}
 
 impl PaneSet {
     /// A session pane's insets: tighter in a split (plan 2.3), the main
@@ -146,10 +173,18 @@ impl ShelbiWindow {
         let Some(PaneContent::Session(launch)) = set.layout.pane(id).cloned() else {
             return;
         };
-        match pane_store::outcome(&launch, restored) {
+        let cwd = set.cwds.get(id).cloned();
+        match pane_store::outcome_in(set.layout.tab(), &launch, restored) {
             Outcome::Attach => self.start_pane(tab, id, launch, false, None, window, cx),
             Outcome::Close => self.pane_close(tab, id, window, cx),
             Outcome::Card(ended) => self.start_pane(tab, id, launch, false, Some(ended), window, cx),
+            // A shell tab's shell whose session is gone: a fresh one where
+            // it last was (`restore-session`).
+            Outcome::Recreate => {
+                let home = shelbi_core::home_dir();
+                let fresh = pane_store::fresh_launch(&launch, cwd.as_deref(), home.as_deref());
+                self.start_pane(tab, id, fresh, true, None, window, cx);
+            }
         }
         // The pane that has focus takes the keyboard as it comes up.
         let focused = self.panes.get(tab).is_some_and(|s| s.layout.focused() == id);
@@ -215,6 +250,31 @@ impl ShelbiWindow {
         }
     }
 
+    /// What the app quitting does to this window's panes. Every pane keeps
+    /// running (`sp-desktop-restore`): the layouts are written now, the
+    /// shell tabs' with the window's slot, with where each shell is should
+    /// its session not outlive this (`restore-session`), so the next launch
+    /// brings them back. With Restore previous session on launch off nothing
+    /// will: the shell tabs' sessions end now instead (a project tab's panes
+    /// still keep running, kept in its `panes.json`).
+    pub(crate) fn quit_panes(&mut self, cx: &mut Context<Self>) {
+        if crate::app::restores_session(cx) {
+            self.note_pane_cwds_now(cx);
+            self.flush_pane_saves(cx);
+            return;
+        }
+        for (tab, set) in self.panes.iter_mut() {
+            if is_shell_tab(tab) {
+                // At once: the app is on its way out.
+                for s in set.sessions.values() {
+                    (s.end)();
+                }
+            } else {
+                set.write();
+            }
+        }
+    }
+
     /// Write every layout with a change now (quitting, a tab leaving), the
     /// shell tabs' into the window's state.
     pub(crate) fn flush_pane_saves(&mut self, cx: &mut Context<Self>) {
@@ -227,7 +287,8 @@ impl ShelbiWindow {
     }
 
     /// The window's shell tabs as it saves them: each one's place in its
-    /// tab set, its label and its layout.
+    /// tab set, its label, its layout, where its panes' shells were, and
+    /// whether it is the selected tab.
     pub(crate) fn saved_shell_tabs(&self) -> Vec<SavedShellTab> {
         let sets = std::iter::once((self.machine.host().map(str::to_string), &self.tabs))
             .chain(self.away.values().map(|set| (set.machine().host().map(str::to_string), &set.tabs)));
@@ -242,6 +303,13 @@ impl ShelbiWindow {
                     label: tab.label().to_string(),
                     set: host.clone(),
                     layout: set.layout.save(),
+                    cwds: set
+                        .cwds
+                        .iter()
+                        .filter(|(id, _)| set.layout.pane(id).is_some())
+                        .map(|(id, dir)| (id.clone(), dir.clone()))
+                        .collect(),
+                    selected: self.on_shell_tab() && self.shell.as_deref() == Some(id.as_str()),
                 });
             }
         }
@@ -276,14 +344,20 @@ impl ShelbiWindow {
         self.panes.insert(id.to_string(), set);
         self.start_pane(id, &first, launch, true, None, window, cx);
         self.save_shell_tabs(cx);
+        self.watch_pane_cwds(cx);
     }
 
     /// The shell tabs a saved window had: each back in its set at its place,
-    /// its panes reattaching (`a_shell_tab_comes_back_after_quit`). A layout
-    /// that doesn't read is dropped (logged).
+    /// its panes reattaching (`a_shell_tab_comes_back_after_quit`), or, their
+    /// sessions gone, starting fresh shells where they were
+    /// (`a_shell_tab_comes_back_after_a_reboot`). A window opened on no
+    /// project (it was left on a shell tab) shows the one it showed. A
+    /// layout that doesn't read is dropped (logged).
     pub(crate) fn restore_shell_tabs(&mut self, saved: Vec<SavedShellTab>, window: &mut Window, cx: &mut Context<Self>) {
         let mut saved = saved;
         saved.sort_by_key(|s| s.index);
+        let mut first = None;
+        let mut selected = None;
         for tab in saved {
             let layout = match tab.layout.restore(TabKind::Shell) {
                 Ok(layout) => layout,
@@ -304,11 +378,103 @@ impl ShelbiWindow {
             }
             let mut set = PaneSet::with_layout("", PaneMachine::Local, layout);
             set.keep_in(None);
+            set.cwds = tab.cwds.into_iter().collect();
+            if machine == self.machine {
+                first.get_or_insert_with(|| id.clone());
+                if tab.selected {
+                    selected = Some(id.clone());
+                }
+            }
             self.shells.insert(id.clone(), ShellTab::labelled(tab.label));
             self.adopt_panes(&id, set, window, cx);
         }
+        self.shells_restored = true;
         self.save_shell_tabs(cx);
         self.sync_shell_ends(window, cx);
+        if !self.shells.is_empty() {
+            self.watch_pane_cwds(cx);
+        }
+        // A window on no project, with nothing else showing: the shell tab
+        // it was left on (else its first).
+        let blank = self.chooser
+            && self.shell.is_none()
+            && self.new_tab.is_none()
+            && self.pending.is_none()
+            && !self.awaiting_machine();
+        if let Some(id) = selected.or(first).filter(|_| blank) {
+            self.show_shell(&id, window, cx);
+        }
+    }
+
+    // ----- where each shell is -------------------------------------------------
+
+    /// Ask, now and then, where each of the shell tabs' shells is
+    /// ([`CWD_EVERY`]), so the place a tab saves for each pane follows its
+    /// `cd`s. Once per window; it stops with the window.
+    pub(crate) fn watch_pane_cwds(&mut self, cx: &mut Context<Self>) {
+        if self.cwd_watch.is_some() {
+            return;
+        }
+        self.cwd_watch = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(CWD_EVERY).await;
+            let Ok(asks) = this.update(cx, |this, cx| this.ask_pane_cwds(cx)) else {
+                return;
+            };
+            if asks.is_empty() {
+                continue;
+            }
+            let answers = cx.background_executor().spawn(async move { collect_cwds(asks, CWD_WAIT) }).await;
+            if this.update(cx, |this, cx| this.note_pane_cwds(answers, cx)).is_err() {
+                return;
+            }
+        }));
+    }
+
+    /// Ask each running shell of the shell tabs where it is; the answers
+    /// come on the receivers.
+    fn ask_pane_cwds(&self, cx: &App) -> Vec<CwdAsk> {
+        let mut asks = Vec::new();
+        for (tab, set) in self.panes.iter().filter(|(tab, _)| is_shell_tab(tab)) {
+            for (id, s) in &set.sessions {
+                if s.ended.is_some() || s.launch.kind != LaunchKind::Shell {
+                    continue;
+                }
+                if let Some(rx) = s.view.read(cx).ask_cwd(cx) {
+                    asks.push((tab.clone(), id.clone(), rx));
+                }
+            }
+        }
+        asks
+    }
+
+    /// Where the shell tabs' shells said they are: kept, and saved with the
+    /// window when any moved.
+    pub(crate) fn note_pane_cwds(&mut self, answers: Vec<(String, PaneId, PathBuf)>, cx: &mut Context<Self>) {
+        let mut moved = false;
+        for (tab, id, dir) in answers {
+            let Some(set) = self.panes.get_mut(&tab) else {
+                continue;
+            };
+            if set.layout.pane(&id).is_some() && set.cwds.get(&id) != Some(&dir) {
+                set.cwds.insert(id, dir);
+                moved = true;
+            }
+        }
+        if moved {
+            self.save_shell_tabs(cx);
+        }
+    }
+
+    /// Ask every shell where it is and wait (briefly, [`CWD_WAIT`] in all)
+    /// for the answers: the app is quitting, and a `cd` since the last round
+    /// should still be what the next launch starts in. Blocking.
+    pub(crate) fn note_pane_cwds_now(&mut self, cx: &mut Context<Self>) {
+        let asks = self.ask_pane_cwds(cx);
+        if asks.is_empty() {
+            return;
+        }
+        let answers = collect_cwds(asks, CWD_WAIT);
+        self.note_pane_cwds(answers, cx);
     }
 
     /// End every pane of shell tab `id` (its tab is closing) and let its set

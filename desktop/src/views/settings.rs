@@ -42,6 +42,9 @@
 //!   Theme. A pick shows in the Dock at once ([`crate::app_icon`]), and in About, and is saved;
 //!   unset stays unset until one is picked.
 //! - `desktop.notifications`: which system notifications the app posts.
+//! - `desktop.restore_session`: whether a launch brings back the previous
+//!   session (`restore-session`): General's Startup switch, on unless the
+//!   file says `false`. It takes effect at the next launch.
 //! - `editor:` / `diff_tool:`, shared with the TUI: what Edit in … and
 //!   View Diff open, each picked from a Select ([`ToolSelect`]) over the
 //!   shared model ([`GeneralForm`]): the default, the installed CLI tools and
@@ -159,6 +162,8 @@ pub use appearance::blur_help;
 #[cfg(test)]
 pub use general::cli_path_warning;
 #[cfg(test)]
+pub use general::{RESTORE_SESSION_ID, RESTORE_SESSION_LABEL};
+#[cfg(test)]
 pub use terminal::PREVIEW_H as TERMINAL_PREVIEW_H;
 
 /// The terminal font size a fresh install uses, in whole points.
@@ -219,6 +224,8 @@ pub struct SettingsValues {
     pub contrast: u8,
     /// The app icon picked (`None` until one is: Command Grille, unwritten).
     pub app_icon: Option<AppIcon>,
+    /// Whether a launch restores the previous session.
+    pub restore_session: bool,
 }
 
 /// The notification switches, as the form shows them.
@@ -286,6 +293,7 @@ impl Default for SettingsValues {
             translucency: Translucency::default(),
             contrast: 0,
             app_icon: None,
+            restore_session: true,
         }
     }
 }
@@ -327,6 +335,7 @@ impl SettingsValues {
             translucency: Translucency::from_config(&cfg.desktop),
             contrast: contrast::from_config(&cfg.desktop),
             app_icon: cfg.desktop.app_icon,
+            restore_session: cfg.desktop.restores_session(),
         }
     }
 
@@ -364,6 +373,8 @@ impl SettingsValues {
             // Written once picked, whichever it is, so the choice outlives
             // a change of default.
             app_icon: self.app_icon,
+            // On is the default, so only off is written.
+            restore_session: (!self.restore_session).then_some(false),
         };
         self.translucency.apply(&mut cfg.desktop);
         contrast::apply(self.contrast, &mut cfg.desktop);
@@ -539,6 +550,9 @@ pub struct SettingsView {
     last_tool: Option<Change>,
     /// The notification switches' rows' keys, in [`Switch::index`] order.
     notify_focus: [FocusHandle; 3],
+    /// Whether a launch restores the previous session, and its switch's key.
+    restore_session: bool,
+    restore_focus: FocusHandle,
     /// Whether General's header ⋯ menu is open, and where its button is.
     general_menu: bool,
     general_menu_anchor: crate::theme::style::Anchor,
@@ -728,6 +742,8 @@ impl SettingsView {
             refused: None,
             last_tool: None,
             notify_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            restore_session: true,
+            restore_focus: cx.focus_handle(),
             general_menu: false,
             general_menu_anchor: Default::default(),
             _subscriptions: subscriptions,
@@ -1245,6 +1261,20 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Flip Restore previous session on launch and save: the next launch
+    /// follows it.
+    pub(crate) fn toggle_restore_session(&mut self, cx: &mut Context<Self>) {
+        self.restore_session = !self.restore_session;
+        self.save(cx);
+        cx.notify();
+    }
+
+    /// Whether the Startup switch is on.
+    #[cfg(test)]
+    pub(crate) fn restores_session(&self) -> bool {
+        self.restore_session
+    }
+
     /// Read the config off the UI thread and fill the form, and find the
     /// installed editors and diff tools for the pickers.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1293,6 +1323,7 @@ impl SettingsView {
         self.option_as_meta = values.option_as_meta;
         self.scrollbar = values.scrollbar;
         self.notifications = values.notifications;
+        self.restore_session = values.restore_session;
         self.ansi = values.ansi;
         self.ansi_invalid = [false; 16];
         self.show_colors(window, cx);
@@ -1315,6 +1346,7 @@ impl SettingsView {
             translucency: self.translucency,
             contrast: self.contrast,
             app_icon: self.app_icon,
+            restore_session: self.restore_session,
         }
     }
 
@@ -2447,6 +2479,7 @@ mod tests {
             translucency: Translucency { opacity: 85, blur: 20 },
             contrast: 40,
             app_icon: Some(AppIcon::Retro),
+            restore_session: false,
         };
         let mut cfg = UserConfig {
             editor: Some("hx".into()),
@@ -2466,6 +2499,7 @@ mod tests {
         assert_eq!(cfg.tui, Default::default(), "the TUI's theme is its own");
         assert_eq!(cfg.desktop.option_as_meta, Some(OptionAsMeta::Left));
         assert_eq!(cfg.desktop.terminal_scrollbar, Some(TerminalScrollbar::Scrolling));
+        assert_eq!(cfg.desktop.restore_session, Some(false), "off is written");
         let ansi = &cfg.desktop.terminal_colors;
         assert_eq!((ansi.black.regular.as_deref(), ansi.red.bold.as_deref()), (Some("#000000"), Some("#E69589")));
         assert_eq!((ansi.black.bold.as_ref(), ansi.green.regular.as_ref()), (None, None), "only what was changed");

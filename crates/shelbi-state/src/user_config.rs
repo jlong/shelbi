@@ -566,6 +566,15 @@ pub struct DesktopConfig {
         deserialize_with = "lenient_app_icon"
     )]
     pub app_icon: Option<AppIcon>,
+
+    /// Whether the desktop app brings back the previous session when it
+    /// launches (`restore-session`): every window that was open, its
+    /// project tabs and its shell tabs. Off, a launch opens one window on
+    /// the launch project and neither restores nor saves the window session,
+    /// so what was saved stays as it was. Unset means on; only `false` is
+    /// written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_session: Option<bool>,
 }
 
 /// Which Option keys act as Meta in the desktop app's terminals
@@ -745,6 +754,13 @@ impl DesktopConfig {
             && self.window_blur.is_none()
             && self.contrast.is_none()
             && self.app_icon.is_none()
+            && self.restore_session.is_none()
+    }
+
+    /// Whether the desktop app restores the previous session at launch
+    /// ([`Self::restore_session`]; unset is on).
+    pub fn restores_session(&self) -> bool {
+        self.restore_session.unwrap_or(true)
     }
 }
 
@@ -1938,6 +1954,28 @@ mod tests {
         assert_eq!(read("3"), None);
         assert_eq!(read("~"), None);
         assert!(DesktopConfig::default().terminal_scrollbar.is_none());
+    }
+
+    #[test]
+    fn restore_session_defaults_on_and_writes_only_off() {
+        assert!(DesktopConfig::default().restores_session(), "unset is on");
+        assert!(DesktopConfig::default().is_empty());
+        let off = DesktopConfig {
+            restore_session: Some(false),
+            ..DesktopConfig::default()
+        };
+        assert!(!off.restores_session() && !off.is_empty());
+        let text = yaml_serde::to_string(&UserConfig {
+            desktop: off.clone(),
+            ..UserConfig::default()
+        })
+        .unwrap();
+        assert!(text.contains("restore_session: false"), "{text}");
+        let back: UserConfig = yaml_serde::from_str(&text).unwrap();
+        assert_eq!(back.desktop, off);
+        // A file from before the setting: on.
+        let old: UserConfig = yaml_serde::from_str("desktop:\n  app_icon: retro\n").unwrap();
+        assert!(old.desktop.restores_session());
     }
 
     #[test]

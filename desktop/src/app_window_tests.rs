@@ -526,12 +526,12 @@ fn a_launch_reopens_the_open_windows_and_a_close_forgets_one(cx: &mut TestAppCon
     let plan = vec![
         LaunchWindow {
             slot: 0,
-            project: ProjectKey::local("alpha"),
+            project: Some(ProjectKey::local("alpha")),
             state: WindowState::default(),
         },
         LaunchWindow {
             slot: 2,
-            project: ProjectKey::local("beta"),
+            project: Some(ProjectKey::local("beta")),
             state: WindowState {
                 sidebar_width: 33,
                 task_pane_width: 820.0,
@@ -758,7 +758,7 @@ fn frame_of(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) -> Fram
 fn launch_with_frame(frame: Frame) -> Vec<LaunchWindow> {
     vec![LaunchWindow {
         slot: 0,
-        project: ProjectKey::local("alpha"),
+        project: Some(ProjectKey::local("alpha")),
         state: WindowState {
             frame: Some(frame),
             ..WindowState::default()
@@ -1110,7 +1110,7 @@ fn a_relaunch_restores_the_torn_off_arrangement(cx: &mut TestAppContext) {
     let plan = window_state::launch_plan(Some(&session), None, None, &|_| true, &|_| WindowState::default());
     let reopened: Vec<(String, Vec<String>)> = plan
         .iter()
-        .map(|w| (w.project.name.clone(), w.state.tabs.iter().map(ToString::to_string).collect()))
+        .map(|w| (w.project.as_ref().unwrap().name.clone(), w.state.tabs.iter().map(ToString::to_string).collect()))
         .collect();
     assert_eq!(
         reopened,
