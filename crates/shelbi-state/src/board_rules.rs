@@ -84,15 +84,137 @@ pub struct TrackerScan {
     /// can't answer project conditions, so such rules force a cold read.
     #[serde(default)]
     pub with_projects: bool,
-    /// The open issues, in no particular order.
+    /// The open issues, in no particular order: every open issue under the
+    /// repo scan; under search, what the search returned (plus whatever
+    /// deltas folded on since).
     #[serde(default)]
     pub issues: Vec<ScanRow>,
+    /// How the last cold read read the board, with what it counted.
+    #[serde(default)]
+    pub strategy: StrategyRead,
+    /// Under search: the queries the cold read ran
+    /// ([`crate::github_search::SearchPlan::queries`]). The scan holds only
+    /// their results, so it serves rules that compile to exactly these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<String>,
+}
+
+/// How a GitHub board is read cold (`Plans/tracker-matching-rules.md` §2.2):
+/// page through every open issue, or search for the rules' issues.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    /// The repo scan (D11): every open issue, rules applied here.
+    #[default]
+    Scan,
+    /// Search pushdown (D12): the rules compiled to `ISSUE_ADVANCED` search,
+    /// for a repository past [`crate::github_search::SEARCH_THRESHOLD`] open
+    /// issues.
+    Search,
+}
+
+impl Strategy {
+    /// The word on the `board-strategy` event and in `shelbi doctor`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Strategy::Scan => "scan",
+            Strategy::Search => "search",
+        }
+    }
+}
+
+/// A search that matched more than GitHub returns
+/// ([`crate::github_search::SEARCH_CAP`]): the board shows the most recently
+/// updated of its matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CappedSearch {
+    /// The include rule the search served, when the rule list was split into
+    /// one search per rule; `None` for the one combined search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// How many issues it matched (`issueCount`).
+    pub matches: u64,
+}
+
+/// The read strategy a board was read with, carried from the scan cache onto
+/// every publish ([`crate::BoardIndex::read_strategy`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyRead {
+    #[serde(default)]
+    pub strategy: Strategy,
+    /// Open issues in the repository at the last cold read (`totalCount`),
+    /// when it counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_count: Option<u64>,
+    /// Under search: how many searches the cold read ran (more than one when
+    /// the rules were split per rule).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub searches: usize,
+    /// Searches that hit the result cap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capped: Vec<CappedSearch>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+impl StrategyRead {
+    /// The board banner when a search hit the cap: "Your rules match 1,340
+    /// issues; Shelbi shows the 1,000 most recently updated. Narrow the
+    /// rules." `None` when nothing was cut.
+    pub fn cap_notice(&self) -> Option<String> {
+        use crate::github_search::{thousands, SEARCH_CAP};
+        let first = self.capped.first()?;
+        let shown = thousands(SEARCH_CAP);
+        let mut text = match &first.rule {
+            None => format!(
+                "Your rules match {} issues; Shelbi shows the {shown} most recently updated. Narrow the rules.",
+                thousands(first.matches)
+            ),
+            Some(rule) => format!(
+                "Rule `{rule}` matches {} issues; Shelbi shows its {shown} most recently updated. Narrow the rule.",
+                thousands(first.matches)
+            ),
+        };
+        if self.capped.len() > 1 {
+            let more = self.capped.len() - 1;
+            let rules = if more == 1 { "rule is" } else { "rules are" };
+            text.push_str(&format!(" ({more} more {rules} cut the same way.)"));
+        }
+        Some(text)
+    }
 }
 
 impl TrackerScan {
     /// A scan of `repo` in the current shape.
     pub fn new(repo: impl Into<String>, with_projects: bool, issues: Vec<ScanRow>) -> Self {
-        TrackerScan { schema_version: TRACKER_SCAN_SCHEMA_VERSION, repo: repo.into(), with_projects, issues }
+        TrackerScan {
+            schema_version: TRACKER_SCAN_SCHEMA_VERSION,
+            repo: repo.into(),
+            with_projects,
+            issues,
+            strategy: StrategyRead::default(),
+            queries: Vec::new(),
+        }
+    }
+
+    /// This scan, recording the strategy that read it and (under search) the
+    /// queries it holds the results of.
+    pub fn read_with(mut self, strategy: StrategyRead, queries: Vec<String>) -> Self {
+        self.strategy = strategy;
+        self.queries = queries;
+        self
+    }
+
+    /// Whether this scan holds every issue rules compiling to `queries` could
+    /// match: always under the repo scan; under search, only when the queries
+    /// are the ones it ran (`None`: the rules can't be searched).
+    pub fn holds_results_of(&self, queries: Option<&[String]>) -> bool {
+        match self.strategy.strategy {
+            Strategy::Scan => true,
+            Strategy::Search => queries.is_some_and(|q| q == self.queries.as_slice()),
+        }
     }
 
     /// Whether this scan can serve a board read for `repo` (and, when
@@ -209,6 +331,9 @@ pub struct RulesRead {
     pub resolution: Resolution,
     /// The facts of every issue on the board (matched or held).
     pub facts: BTreeMap<String, IssueFacts>,
+    /// How the board was read (repo scan or search), for the index; `None`
+    /// from a backend with one way to read.
+    pub strategy: Option<StrategyRead>,
 }
 
 /// What the board rules made of a published board
@@ -325,6 +450,14 @@ pub fn apply_rules(
     }
     out.rules.ignored = rule_notices(rules, res);
     out
+}
+
+/// The ids in `issues` that work has started on (a workspace is assigned, or
+/// the status is active or later): the issues a board holds when they stop
+/// matching (U4).
+pub fn work_started_ids(project: &str, issues: &[IssueFile]) -> BTreeSet<String> {
+    let mut started = WorkStarted::new(project);
+    issues.iter().filter(|tf| started.has_started(tf)).map(|tf| tf.task.id.clone()).collect()
 }
 
 /// "Has work started on this issue?", resolving each status's category

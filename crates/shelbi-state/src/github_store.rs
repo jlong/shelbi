@@ -915,14 +915,25 @@ impl IssueStore for GitHubStore {
         // A rules edit: re-evaluate the scan cache, no request. A scan that
         // can't serve the new rules (none yet, another repo, or project
         // conditions it didn't read) leaves the answer to the next read.
+        // Under search the scan holds only what the last search returned, so
+        // it serves only rules that compile to the same searches (a rename, a
+        // workflow or agent-rule change); any other edit reads cold.
         let check = self.rules_check();
-        let Some(scan) = crate::board_rules::read_tracker_scan(&self.project)
-            .filter(|s| s.serves(&self.scan_identity(), self.select_projects(check.as_ref())))
-        else {
+        let prior = crate::board_rules::read_tracker_scan(&self.project);
+        let queries = self.search_plan(check.as_ref(), prior.as_ref()).ok().map(|p| p.queries());
+        let Some(scan) = prior.filter(|s| {
+            s.serves(&self.scan_identity(), self.select_projects(check.as_ref()))
+                && s.holds_results_of(queries.as_deref())
+        }) else {
             return Ok(None);
         };
         let viewer = self.index_viewer_login();
-        self.evaluate_scan(scan.issues, viewer.as_deref(), check.as_ref(), previous).map(Some)
+        let strategy = scan.strategy.clone();
+        let mut read = self.evaluate_scan(scan.issues, viewer.as_deref(), check.as_ref(), previous)?;
+        if let Some(rules) = read.rules.as_mut() {
+            rules.strategy = Some(strategy);
+        }
+        Ok(Some(read))
     }
 
     fn list_in_status(&self, status: &Column) -> Result<Vec<IssueFile>> {
@@ -2068,13 +2079,13 @@ impl GitHubStore {
 
     /// Cold board read: every open issue via the paginated `BoardIndex` query.
     fn graphql_open_board(&self, with_projects: bool) -> Result<GraphQlBoardPage> {
-        self.graphql_paginate(&board_index_query(with_projects), None)
+        self.graphql_paginate(&board_index_query(with_projects), None, None)
     }
 
     /// Incremental board read: issues touched at/after `since` (both open and
     /// just-closed), via the `BoardIndexDelta` query.
     fn graphql_board_delta(&self, since: DateTime<Utc>, with_projects: bool) -> Result<GraphQlBoardPage> {
-        self.graphql_paginate(&board_delta_query(with_projects), Some(since))
+        self.graphql_paginate(&board_delta_query(with_projects), Some(since), None)
     }
 
     /// Record that this repo just fell back to the REST list, and warn **once**
@@ -2207,10 +2218,15 @@ impl GitHubStore {
     /// collect the issue nodes (mapped onto the REST [`GhIssue`] shape so the one
     /// existing label/metadata mapping serves both backends). The token budget
     /// from the last page's `rateLimit` rides back on the result.
+    ///
+    /// `stop_above`: when the first page's `totalCount` is past it, stop there
+    /// and return that page with [`GraphQlBoardPage::stopped`] set (a cold read
+    /// that will search instead of paging through every open issue).
     fn graphql_paginate(
         &self,
         query: &str,
         since: Option<DateTime<Utc>>,
+        stop_above: Option<u64>,
     ) -> Result<GraphQlBoardPage> {
         let since_str = since.map(|s| s.to_rfc3339());
         let mut after: Option<String> = None;
@@ -2222,12 +2238,21 @@ impl GitHubStore {
         // The authenticated login repeats identically on every page, so the first
         // page that carries one wins and later pages don't clobber it with `None`.
         let mut viewer_login: Option<String> = None;
+        let mut total_count: Option<u64> = None;
+        let mut stopped = false;
 
         loop {
             let page = self.graphql_request(query, after.as_deref(), since_str.as_deref())?;
             budget = page.rate_limit;
             if viewer_login.is_none() {
                 viewer_login = page.viewer_login;
+            }
+            if total_count.is_none() {
+                total_count = page.connection.total_count;
+                if stop_above.is_some_and(|limit| total_count.is_some_and(|n| n > limit)) {
+                    stopped = true;
+                    break;
+                }
             }
             for node in page.connection.nodes {
                 issues.push(self.gh_issue_hydrating_labels(node)?);
@@ -2259,6 +2284,10 @@ impl GitHubStore {
             remaining: budget.as_ref().and_then(|r| r.remaining),
             reset: budget.and_then(|r| r.reset_at).map(|dt| dt.timestamp()),
             viewer_login,
+            total_count,
+            stopped,
+            strategy: crate::board_rules::StrategyRead::default(),
+            queries: Vec::new(),
         })
     }
 
@@ -4445,9 +4474,13 @@ impl GitHubStore {
         let check = self.rules_check();
         let mut with_projects = self.select_projects(check.as_ref());
         if !fresh {
-            if let Some(scan) =
-                br::read_tracker_scan(&self.project).filter(|s| s.serves(&self.scan_identity(), with_projects))
-            {
+            // A scan read through search holds only what the last search
+            // returned: it previews only rules compiling to the same searches.
+            let prior = br::read_tracker_scan(&self.project);
+            let queries = self.search_plan(check.as_ref(), prior.as_ref()).ok().map(|p| p.queries());
+            if let Some(scan) = prior.filter(|s| {
+                s.serves(&self.scan_identity(), with_projects) && s.holds_results_of(queries.as_deref())
+            }) {
                 return Ok(br::PreviewRows { rows: scan.issues, viewer: self.index_viewer_login(), from_cache: true });
             }
         }
@@ -4687,12 +4720,210 @@ impl GitHubStore {
         }
     }
 
-    /// The GraphQL board read: cold (`since` is `None`) or the delta since it.
-    fn graphql_board(&self, since: Option<DateTime<Utc>>, with_projects: bool) -> Result<GraphQlBoardPage> {
-        match since {
-            None => self.graphql_open_board(with_projects),
-            Some(since) => self.graphql_board_delta(since, with_projects),
+    /// The search plan the board rules compile to on this repository
+    /// ([`crate::github_search::plan`]), or why they can't be searched.
+    /// Projects resolve as the board resolves them (the name check, and the
+    /// titles `prior`, the last scan, has seen). `@me` in a search is the
+    /// token's account, the login the board read reports as `viewer`, so `me`
+    /// compiles whatever login the index last recorded.
+    fn search_plan(
+        &self,
+        check: Option<&crate::board_rules::GithubRulesCache>,
+        prior: Option<&crate::board_rules::TrackerScan>,
+    ) -> std::result::Result<crate::github_search::SearchPlan, crate::github_search::NoPushdown> {
+        let rows = prior.map(|s| s.issues.as_slice()).unwrap_or(&[]);
+        let res = crate::board_rules::github_resolution(&self.rules, Some("@me"), check, rows);
+        crate::github_search::plan(&self.repo, &self.rules, &res)
+    }
+
+    /// The GraphQL board read: the delta since `since`, or a cold read
+    /// (`Plans/tracker-matching-rules.md` §2.2). A cold read scans every open
+    /// issue unless the repository has more than
+    /// [`SEARCH_THRESHOLD`](crate::github_search::SEARCH_THRESHOLD) open issues
+    /// and the rules compile to a search (`plan`), in which case it searches
+    /// for the rules' issues instead. The first page of a scan counts the open
+    /// issues, so a repository that has grown past the threshold switches after
+    /// one page; one the last read searched (`prefer_search`) searches straight
+    /// away, and the search counts the open issues too, so one that has shrunk
+    /// back under the threshold switches back to the scan.
+    fn board_page(
+        &self,
+        since: Option<DateTime<Utc>>,
+        with_projects: bool,
+        plan: Option<&crate::github_search::SearchPlan>,
+        prefer_search: bool,
+    ) -> Result<GraphQlBoardPage> {
+        use crate::board_rules::StrategyRead;
+        use crate::github_search::SEARCH_THRESHOLD;
+        if let Some(since) = since {
+            return self.graphql_board_delta(since, with_projects);
         }
+        let Some(plan) = plan else {
+            let mut page = self.graphql_open_board(with_projects)?;
+            page.strategy = StrategyRead { open_count: page.total_count, ..StrategyRead::default() };
+            return Ok(page);
+        };
+        if prefer_search {
+            let page = self.graphql_search_board(plan, with_projects)?;
+            if page.total_count.is_none_or(|n| n > SEARCH_THRESHOLD) {
+                return Ok(page);
+            }
+        }
+        let mut page = self.graphql_paginate(&board_index_query(with_projects), None, Some(SEARCH_THRESHOLD))?;
+        if page.stopped {
+            return self.graphql_search_board(plan, with_projects);
+        }
+        page.strategy = StrategyRead { open_count: page.total_count, ..StrategyRead::default() };
+        Ok(page)
+    }
+
+    /// One `BoardSearch` page: search `q` from `after`.
+    fn search_request(&self, q: &str, after: Option<&str>, with_projects: bool) -> Result<SearchResponsePage> {
+        let (owner, name) = self.owner_and_name()?;
+        let query_arg = format!("query={}", board_search_query(with_projects));
+        let owner_arg = format!("owner={owner}");
+        let name_arg = format!("name={name}");
+        let q_arg = format!("q={q}");
+        let mut args: Vec<&str> =
+            vec!["api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-f", &q_arg];
+        let after_arg = after.map(|c| format!("after={c}"));
+        if let Some(arg) = after_arg.as_deref() {
+            args.push("-f");
+            args.push(arg);
+        }
+        let out = (self.graphql)(&args)?;
+        parse_search_response(&out)
+    }
+
+    /// The search read (plan D12): run every search in `plan`, page each to
+    /// GitHub's result cap, and union the results, dropping an issue a second
+    /// search returns again (a split plan's rules overlap). The issue number
+    /// is the de-duplication key: unique in the repository, as the node id
+    /// is, and already on every node. A search that matched more than the cap
+    /// is recorded so the board shows the banner.
+    fn graphql_search_board(
+        &self,
+        plan: &crate::github_search::SearchPlan,
+        with_projects: bool,
+    ) -> Result<GraphQlBoardPage> {
+        use crate::board_rules::{CappedSearch, Strategy, StrategyRead};
+        use crate::github_search::SEARCH_CAP;
+        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut issues: Vec<GhIssue> = Vec::new();
+        let mut budget: Option<GhRateLimit> = None;
+        let mut viewer_login: Option<String> = None;
+        let mut open_count: Option<u64> = None;
+        let mut capped: Vec<CappedSearch> = Vec::new();
+        for search in plan.searches() {
+            let mut after: Option<String> = None;
+            let mut fetched: u64 = 0;
+            loop {
+                let page = self.search_request(&search.query, after.as_deref(), with_projects)?;
+                if page.rate_limit.is_some() {
+                    budget = page.rate_limit;
+                }
+                if viewer_login.is_none() {
+                    viewer_login = page.viewer_login;
+                }
+                if open_count.is_none() {
+                    open_count = page.open_count;
+                }
+                if after.is_none() && page.issue_count > SEARCH_CAP {
+                    capped.push(CappedSearch { rule: search.rule.clone(), matches: page.issue_count });
+                }
+                for node in page.nodes {
+                    fetched += 1;
+                    if seen.insert(node.number) {
+                        issues.push(self.gh_issue_hydrating_labels(node)?);
+                    }
+                }
+                match (page.page_info.has_next_page, page.page_info.end_cursor) {
+                    (true, Some(cursor)) if fetched < SEARCH_CAP => after = Some(cursor),
+                    (true, None) => {
+                        return Err(Error::Other(format!(
+                            "GitHub search for {} reported another page (hasNextPage) but no endCursor \
+                             to advance on; refusing to publish a partial board",
+                            self.repo
+                        )));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(GraphQlBoardPage {
+            issues,
+            remaining: budget.as_ref().and_then(|r| r.remaining),
+            reset: budget.and_then(|r| r.reset_at).map(|dt| dt.timestamp()),
+            viewer_login,
+            total_count: open_count,
+            stopped: false,
+            strategy: StrategyRead {
+                strategy: Strategy::Search,
+                open_count,
+                searches: plan.searches().len(),
+                capped,
+            },
+            queries: plan.queries(),
+        })
+    }
+
+    /// Issues read by number with the board node's fields, in one aliased
+    /// request per 50 (`BoardIssues`). A number that names nothing (deleted,
+    /// transferred) is skipped.
+    fn graphql_board_issues(&self, numbers: &[i64], with_projects: bool) -> Result<Vec<GhIssue>> {
+        let (owner, name) = self.owner_and_name()?;
+        let mut out = Vec::new();
+        for chunk in numbers.chunks(50) {
+            let query_arg = format!("query={}", board_issues_query(chunk, with_projects));
+            let owner_arg = format!("owner={owner}");
+            let name_arg = format!("name={name}");
+            let args: Vec<&str> = vec!["api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg];
+            let text = (self.graphql)(&args)?;
+            let value: serde_json::Value = serde_json::from_str(text.trim())
+                .map_err(|e| Error::Other(format!("gh graphql returned unparseable JSON: {e}")))?;
+            let errors: Vec<serde_json::Value> = value["errors"].as_array().cloned().unwrap_or_default();
+            if errors.iter().any(|e| e["type"].as_str() != Some("NOT_FOUND")) {
+                return Err(Error::Other(format!(
+                    "GitHub GraphQL returned errors on the board issue read: {}",
+                    summarize_graphql_errors(&errors)
+                )));
+            }
+            for k in 0..chunk.len() {
+                let node = &value["data"]["repository"][format!("i{k}")];
+                if node.is_null() {
+                    continue;
+                }
+                let node: GhIssueNode = serde_json::from_value(node.clone())
+                    .map_err(|e| Error::Other(format!("gh graphql returned an issue Shelbi can't read: {e}")))?;
+                out.push(self.gh_issue_hydrating_labels(node)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A search cold read returns only what the rules match now, so an issue
+    /// that stopped matching while work is under way would silently leave the
+    /// board instead of being held (U4). Read those back by number: every
+    /// issue on the previous board that work has started on and the search
+    /// didn't return. Usually none, so usually no request.
+    fn add_held_candidates(&self, page: &mut GraphQlBoardPage, previous: &[IssueFile], with_projects: bool) -> Result<()> {
+        let have: std::collections::HashSet<i64> = page.issues.iter().map(|g| g.number).collect();
+        let started = crate::board_rules::work_started_ids(&self.project, previous);
+        let numbers: Vec<i64> = previous
+            .iter()
+            .filter(|tf| started.contains(&tf.task.id))
+            .filter_map(|tf| tf.home.identifier()?.strip_prefix('#')?.parse::<i64>().ok())
+            .filter(|n| !have.contains(n))
+            .collect();
+        if numbers.is_empty() {
+            return Ok(());
+        }
+        for gh in self.graphql_board_issues(&numbers, with_projects)? {
+            if !gh.is_closed() {
+                page.issues.push(gh);
+            }
+        }
+        Ok(())
     }
 
     /// [`IssueStore::refresh_board`] for GitHub: read (cold, or the delta folded
@@ -4702,14 +4933,22 @@ impl GitHubStore {
         let mut check = self.ensure_rules_check(since.is_none());
         let identity = self.scan_identity();
         let mut with_projects = self.select_projects(check.as_ref());
+        // The last scan of this repository, whatever rules it was read for:
+        // its strategy decides how a cold read starts, and its titles help
+        // resolve projects for the search.
+        let prior = br::read_tracker_scan(&self.project).filter(|s| s.serves(&identity, false));
+        let plan = self.search_plan(check.as_ref(), prior.as_ref());
+        let queries = plan.as_ref().ok().map(|p| p.queries());
+        let prefer_search = prior.as_ref().is_some_and(|s| s.strategy.strategy == br::Strategy::Search);
         // A delta folds onto the scan; without one that serves these rules
         // (the first read after an upgrade, a torn file, project conditions it
-        // didn't read), read cold instead.
+        // didn't read, a search made for other rules), read cold instead.
         let mut scan = since
-            .and_then(|_| br::read_tracker_scan(&self.project))
-            .filter(|s| s.serves(&identity, with_projects));
+            .and(prior)
+            .filter(|s| s.serves(&identity, with_projects) && s.holds_results_of(queries.as_deref()));
         let mut since = scan.as_ref().and(since);
-        let mut graphql = self.graphql_board(since, with_projects);
+        let search = plan.as_ref().ok();
+        let mut graphql = self.board_page(since, with_projects, search, prefer_search);
         if with_projects && graphql.as_ref().is_err_and(is_scope_error) {
             // The token lost `read:project`: record it so project conditions
             // are reported as needing the scope, and read without projects.
@@ -4722,9 +4961,9 @@ impl GitHubStore {
             with_projects = false;
             scan = None;
             since = None;
-            graphql = self.graphql_board(since, with_projects);
+            graphql = self.board_page(since, with_projects, search, prefer_search);
         }
-        let page = match graphql {
+        let mut page = match graphql {
             Ok(page) => {
                 self.note_graphql_recovered();
                 page
@@ -4742,16 +4981,29 @@ impl GitHubStore {
                 let rows = self.rest_scan_rows("open")?;
                 let viewer = self.index_viewer_login();
                 let mut read = self.evaluate_scan(rows.clone(), viewer.as_deref(), check.as_ref(), previous)?;
-                self.save_scan(&br::TrackerScan::new(identity, false, rows));
+                let strategy = br::StrategyRead { open_count: Some(rows.len() as u64), ..br::StrategyRead::default() };
+                if let Some(rules) = read.rules.as_mut() {
+                    rules.strategy = Some(strategy.clone());
+                }
+                self.save_scan(&br::TrackerScan::new(identity, false, rows).read_with(strategy, Vec::new()));
                 read.rest_fallback = true;
                 return Ok(read);
             }
         };
+        if scan.is_none() && page.strategy.strategy == br::Strategy::Search {
+            match self.add_held_candidates(&mut page, previous, with_projects) {
+                Ok(()) => {}
+                Err(e) if crate::gh_retry::is_rate_limit_error(&e) => return Err(e),
+                // Not worth failing the board for: the issues leave it until
+                // the next read brings them back.
+                Err(e) => tracing::warn!(repo = %self.repo, error = %e, "failed to read held issues back"),
+            }
+        }
         let viewer_login = page.viewer_login.clone();
         // Reopened-with-terminal-label issues, captured before the scan rows
         // consume the raw `GhIssue`s.
         let mut reopened: Vec<(String, String)> = Vec::new();
-        let (rows, changed) = match scan {
+        let (rows, changed, strategy, queries) = match scan {
             None => {
                 let rows: Vec<br::ScanRow> = page
                     .issues
@@ -4763,7 +5015,7 @@ impl GitHubStore {
                         self.scan_row(gh)
                     })
                     .collect();
-                (rows, true)
+                (rows, true, page.strategy, page.queries)
             }
             Some(scan) => {
                 let touched = !page.issues.is_empty();
@@ -4784,13 +5036,16 @@ impl GitHubStore {
                         by_id.insert(row.issue.task.id.clone(), row);
                     }
                 }
-                (by_id.into_values().collect(), touched)
+                (by_id.into_values().collect(), touched, scan.strategy, scan.queries)
             }
         };
         let viewer = viewer_login.clone().or_else(|| self.index_viewer_login());
         let mut read = self.evaluate_scan(rows.clone(), viewer.as_deref(), check.as_ref(), previous)?;
+        if let Some(rules) = read.rules.as_mut() {
+            rules.strategy = Some(strategy.clone());
+        }
         if changed {
-            self.save_scan(&br::TrackerScan::new(identity, with_projects, rows));
+            self.save_scan(&br::TrackerScan::new(identity, with_projects, rows).read_with(strategy, queries));
         }
         read.remaining = page.remaining;
         read.reset = page.reset;
@@ -4904,6 +5159,7 @@ query BoardIndex($owner: String!, $name: String!, $after: String) {{
   repository(owner: $owner, name: $name) {{
     issues(states: [OPEN], first: 100, after: $after,
            orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{
+      totalCount
       pageInfo {{ hasNextPage endCursor }}
       nodes {{
         {}
@@ -4966,6 +5222,103 @@ query BoardClosed($owner: String!, $name: String!, $after: String) {{
     )
 }
 
+/// The search read (plan D12): one page of the rules' compiled search `$q`
+/// (`type: ISSUE_ADVANCED`, which takes `OR`, parentheses and `-qualifier:`),
+/// with the repository's open-issue count beside it so every search read
+/// re-checks the strategy at no extra request. Same node fields as
+/// [`board_index_query`], on the `Issue` fragment (`is:issue` keeps pull
+/// requests out).
+fn board_search_query(with_projects: bool) -> String {
+    format!(
+        r#"
+query BoardSearch($owner: String!, $name: String!, $q: String!, $after: String) {{
+  rateLimit {{ cost remaining resetAt }}
+  viewer {{ login }}
+  repository(owner: $owner, name: $name) {{
+    issues(states: [OPEN]) {{ totalCount }}
+  }}
+  search(query: $q, type: ISSUE_ADVANCED, first: 100, after: $after) {{
+    issueCount
+    pageInfo {{ hasNextPage endCursor }}
+    nodes {{
+      ... on Issue {{
+        {}
+      }}
+    }}
+  }}
+}}
+"#,
+        board_node_fields(with_projects)
+    )
+}
+
+/// Several issues by number with the board node's fields, each its own
+/// `i<k>: issue(number: <n>)` alias (numbers are integers, never user input):
+/// how a search cold read reads back issues it must hold.
+fn board_issues_query(numbers: &[i64], with_projects: bool) -> String {
+    let fields = board_node_fields(with_projects);
+    let mut aliases = String::new();
+    for (k, n) in numbers.iter().enumerate() {
+        aliases.push_str(&format!("    i{k}: issue(number: {n}) {{\n      {fields}\n    }}\n"));
+    }
+    format!(
+        "query BoardIssues($owner: String!, $name: String!) {{\n  \
+         rateLimit {{ cost remaining resetAt }}\n  \
+         repository(owner: $owner, name: $name) {{\n{aliases}  }}\n}}\n"
+    )
+}
+
+/// One parsed [`board_search_query`] page.
+struct SearchResponsePage {
+    nodes: Vec<GhIssueNode>,
+    page_info: GhPageInfo,
+    /// How many issues the search matched (GitHub returns at most
+    /// [`crate::github_search::SEARCH_CAP`] of them).
+    issue_count: u64,
+    /// The repository's open issues (`totalCount`).
+    open_count: Option<u64>,
+    rate_limit: Option<GhRateLimit>,
+    viewer_login: Option<String>,
+}
+
+/// Parse a [`board_search_query`] response. An `errors` array fails the read,
+/// as on the scan; a node that isn't an issue (an empty object from the
+/// `Issue` fragment) is skipped.
+fn parse_search_response(text: &str) -> Result<SearchResponsePage> {
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|e| Error::Other(format!("gh graphql returned unparseable JSON: {e}")))?;
+    if let Some(errors) = value["errors"].as_array().filter(|e| !e.is_empty()) {
+        return Err(Error::Other(format!(
+            "GitHub GraphQL returned errors on the board search: {}",
+            summarize_graphql_errors(errors)
+        )));
+    }
+    let data = &value["data"];
+    let search = &data["search"];
+    if search.is_null() {
+        return Err(Error::Other("gh graphql board search response carried no search".into()));
+    }
+    let nodes = search["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n.get("number").is_some())
+        .map(|n| {
+            serde_json::from_value::<GhIssueNode>(n.clone())
+                .map_err(|e| Error::Other(format!("gh graphql returned an issue Shelbi can't read: {e}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let page_info: GhPageInfo = serde_json::from_value(search["pageInfo"].clone()).unwrap_or_default();
+    Ok(SearchResponsePage {
+        nodes,
+        page_info,
+        issue_count: search["issueCount"].as_u64().unwrap_or(0),
+        open_count: data["repository"]["issues"]["totalCount"].as_u64(),
+        rate_limit: serde_json::from_value(data["rateLimit"].clone()).ok(),
+        viewer_login: data["viewer"]["login"].as_str().map(str::to_string),
+    })
+}
+
 /// The collected result of a (possibly paginated) GraphQL board read: every
 /// issue node mapped onto [`GhIssue`], plus the token budget the last page
 /// reported.
@@ -4976,6 +5329,17 @@ struct GraphQlBoardPage {
     /// The authenticated account login this read carried (`viewer { login }`),
     /// stamped by the daemon onto the board index for the Zen ownership gate.
     viewer_login: Option<String>,
+    /// The connection's `totalCount` on the first page, when the query selects
+    /// it (the cold read does: it decides the read strategy).
+    total_count: Option<u64>,
+    /// The read stopped after its first page because `totalCount` was past
+    /// the caller's limit: `issues` is incomplete and must not be published.
+    stopped: bool,
+    /// How a cold read read the board (filled by the cold read; a delta
+    /// leaves the default and the caller keeps the scan's).
+    strategy: crate::board_rules::StrategyRead,
+    /// Under search: the queries it ran.
+    queries: Vec<String>,
 }
 
 // --- single-issue + aliased multi-fetch + id search (plan §3) -----------------
@@ -5495,6 +5859,10 @@ struct GhIssuesConnection {
     #[serde(rename = "pageInfo")]
     page_info: GhPageInfo,
     nodes: Vec<GhIssueNode>,
+    /// Every issue the connection holds (the cold read selects it: the open
+    /// count decides between the repo scan and search).
+    #[serde(rename = "totalCount", default)]
+    total_count: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -7665,6 +8033,7 @@ pub(crate) mod tests {
             rules: Vec::new(),
             rules_resolution: None,
             facts: Default::default(),
+            read_strategy: None,
         };
         crate::write_board_index("gp", &index).unwrap();
         let token = |id| crate::ownership::event_owner_token("gp", id);

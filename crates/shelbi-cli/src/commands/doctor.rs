@@ -111,16 +111,13 @@ pub fn run(project: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// More open issues than this and a search would read fewer than the repo
-/// scan does (`Plans/tracker-matching-rules.md` §2.2).
-const SCAN_SEARCH_THRESHOLD: usize = 1_000;
-
 /// The board-rules lines for a GitHub project (`Plans/tracker-matching-rules.md`
 /// §4.5): how the board reads the repository and why, what the rules make of
 /// it, rules the board couldn't apply (an exclude rule naming something gone is
 /// ignored, U10), and the age of the name check. Nothing with no rules.
 fn board_rules_lines(project: &str, cfg: &shelbi_core::IssueTrackerConfig, now: DateTime<Utc>) -> Vec<String> {
     use shelbi_state::board_rules as br;
+    use shelbi_state::github_search as gs;
     let rules = shelbi_state::tracker_config::board_rules(cfg);
     let Some(gh) = cfg.github.as_ref().filter(|_| cfg.backend == shelbi_core::IssueTrackerBackend::Github) else {
         return Vec::new();
@@ -138,15 +135,42 @@ fn board_rules_lines(project: &str, cfg: &shelbi_core::IssueTrackerConfig, now: 
     ));
     let identity = shelbi_state::board_index::github_board_repo(&gh.repo);
     match br::read_tracker_scan(project).filter(|s| s.serves(&identity, false)) {
-        Some(scan) => {
-            let n = scan.issues.len();
+        Some(scan) if scan.strategy.strategy == br::Strategy::Search => {
+            let threshold = gs::thousands(gs::SEARCH_THRESHOLD);
+            let open = match scan.strategy.open_count {
+                Some(n) => format!("{} open issues (over {threshold})", gs::thousands(n)),
+                None => format!("over {threshold} open issues"),
+            };
+            let searches = match scan.strategy.searches {
+                0 | 1 => "one search".to_string(),
+                n => format!("{n} searches, one per include rule (the rules nest too deep for one)"),
+            };
             out.push(format!(
-                "  read strategy: repo scan: every open issue ({n}) is read and the rules are applied \
-                 here, so a rules edit needs no request"
+                "  read strategy: search: the repository has {open}, so a cold read runs {searches} \
+                 for the rules' issues instead of reading every one"
             ));
-            if n > SCAN_SEARCH_THRESHOLD {
+            if let Some(notice) = scan.strategy.cap_notice() {
+                out.push(format!("  ⚠ {notice}"));
+            }
+        }
+        Some(scan) => {
+            let n = scan.strategy.open_count.unwrap_or(scan.issues.len() as u64);
+            out.push(format!(
+                "  read strategy: repo scan: every open issue ({}) is read and the rules are applied \
+                 here, so a rules edit needs no request",
+                gs::thousands(n)
+            ));
+            if n > gs::SEARCH_THRESHOLD {
+                let check = br::read_github_rules_cache(project).filter(|c| c.repo == gh.repo);
+                let res = br::github_resolution(&rules, Some("@me"), check.as_ref(), &scan.issues);
+                let why = match gs::plan(&gh.repo, &rules, &res) {
+                    Err(why) => format!(", because {}", why.describe()),
+                    Ok(_) => "; the next cold read switches to search".into(),
+                };
                 out.push(format!(
-                    "  ⚠ over {SCAN_SEARCH_THRESHOLD} open issues: each cold read pages through all {n}"
+                    "  ⚠ over {} open issues: each cold read pages through all {}{why}",
+                    gs::thousands(gs::SEARCH_THRESHOLD),
+                    gs::thousands(n)
                 ));
             }
         }
@@ -655,6 +679,37 @@ mod tests {
         assert!(lines.contains("repo scan: every open issue (3)"), "{lines}");
         assert!(lines.contains("name check: 5m old"), "{lines}");
         assert!(lines.contains("lacks `read:project`"), "{lines}");
+
+        // Past the threshold on the scan: say why it isn't searching. The
+        // `Roadmap` project can't be pinned down without the scope.
+        let big: Vec<br::ScanRow> = (1..=1_200)
+            .map(|n| br::ScanRow {
+                issue: shelbi_state::test_support::issue_file(&format!("i{n}"), "todo"),
+                number: n,
+                facts: Default::default(),
+            })
+            .collect();
+        br::write_tracker_scan("proj", &br::TrackerScan::new("github.com/owner/repo", false, big)).unwrap();
+        let lines = board_rules_lines("proj", &cfg, now).join("\n");
+        assert!(lines.contains("over 1,000 open issues: each cold read pages through all 1,200, because rule `Roadmap`"), "{lines}");
+
+        // On search, with a capped search.
+        let searched = br::TrackerScan::new("github.com/owner/repo", false, Vec::new()).read_with(
+            br::StrategyRead {
+                strategy: br::Strategy::Search,
+                open_count: Some(1_500),
+                searches: 1,
+                capped: vec![br::CappedSearch { rule: None, matches: 1_340 }],
+            },
+            vec!["repo:owner/repo is:issue is:open assignee:@me".into()],
+        );
+        br::write_tracker_scan("proj", &searched).unwrap();
+        let lines = board_rules_lines("proj", &cfg, now).join("\n");
+        assert!(
+            lines.contains("read strategy: search: the repository has 1,500 open issues (over 1,000), so a cold read runs one search"),
+            "{lines}"
+        );
+        assert!(lines.contains("⚠ Your rules match 1,340 issues; Shelbi shows the 1,000 most recently updated."), "{lines}");
 
         let none: shelbi_core::IssueTrackerConfig =
             yaml_serde::from_str("backend: github\ngithub:\n  repo: owner/repo\n").unwrap();

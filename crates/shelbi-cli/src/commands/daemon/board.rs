@@ -691,6 +691,9 @@ struct Membership {
     joined: Vec<(String, Option<String>)>,
     /// Issues that left because they stopped matching (still open).
     left: Vec<String>,
+    /// The read strategy, when this publish changed it (repo scan to search
+    /// or back): one `board-strategy` line.
+    strategy_change: Option<shelbi_state::board_rules::StrategyRead>,
 }
 
 /// Stamp the rules' outcome on the index being published, and work out who
@@ -749,13 +752,25 @@ fn stamp_rules(
         kept.insert(id.clone(), now.to_rfc3339());
     }
     index.left = kept;
-    Membership { active: rules.active, joined, left }
+    // How the board was read. A change of strategy (the repository crossed
+    // the search threshold) is worth one line; an index from before search
+    // pushdown read by the scan.
+    let before = fresh.and_then(|f| f.read_strategy.as_ref()).map(|s| s.strategy).unwrap_or_default();
+    let strategy_change = rules.strategy.clone().filter(|s| s.strategy != before);
+    index.read_strategy = rules.strategy.clone();
+    Membership { active: rules.active, joined, left, strategy_change }
 }
 
 /// Write the join/leave lines for one publish: per issue between publishes
 /// under the same rules, one summary after a rules edit, none on the first
 /// publish under rules or with no rules. Best-effort, like every events line.
 fn emit_membership(project: &str, events: MembershipEvents, membership: &Membership) {
+    if let Some(strategy) = &membership.strategy_change {
+        let line = board_strategy_line(project, strategy);
+        if let Err(e) = shelbi_state::append_external_event(&line) {
+            tracing::debug!(project, error = %e, "shelbi daemon: failed to append a board-strategy event");
+        }
+    }
     if !membership.active {
         return;
     }
@@ -789,6 +804,24 @@ fn emit_membership(project: &str, events: MembershipEvents, membership: &Members
             tracing::debug!(project, error = %e, "shelbi daemon: failed to append a board membership event");
         }
     }
+}
+
+/// The `board-strategy` line for a change of read strategy
+/// (`Plans/tracker-matching-rules.md` §2.2): `strategy=search
+/// open_issues=1500 searches=1 [capped=1340]`, or `strategy=scan
+/// open_issues=800`.
+fn board_strategy_line(project: &str, s: &shelbi_state::board_rules::StrategyRead) -> String {
+    let mut line = format!("project={project} board-strategy strategy={}", s.strategy.as_str());
+    if let Some(n) = s.open_count {
+        line.push_str(&format!(" open_issues={n}"));
+    }
+    if s.strategy == shelbi_state::board_rules::Strategy::Search {
+        line.push_str(&format!(" searches={}", s.searches));
+        if let Some(cap) = s.capped.iter().map(|c| c.matches).max() {
+            line.push_str(&format!(" capped={cap}"));
+        }
+    }
+    line
 }
 
 fn emit_board_refreshed(
