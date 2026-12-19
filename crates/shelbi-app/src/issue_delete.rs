@@ -203,6 +203,7 @@ mod tests {
                 base_tasks: tasks,
             },
             estimates: None,
+            membership: None,
         });
         input
     }

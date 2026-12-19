@@ -877,6 +877,40 @@ impl IssueStore for GitHubStore {
         Some(crate::board_rules::rules_fingerprint(&self.rules))
     }
 
+    fn why_subject(&self, target: crate::issue_store::WhyTarget<'_>) -> Result<Option<crate::issue_store::WhySubject>> {
+        use crate::issue_store::{WhySubject, WhyTarget};
+        // One GraphQL point: `issueOrPullRequest` tells a pull request apart
+        // (the issue reads answer null for one), with the same node fields a
+        // board read selects, so the facts are the ones the board evaluates.
+        let number = match target {
+            WhyTarget::Number(n) => n,
+            WhyTarget::Id(id) => match self.resolve_number(id)? {
+                Some(n) => n,
+                None => return Ok(Some(WhySubject::Missing)),
+            },
+        };
+        let with_projects = self.select_projects(self.rules_check().as_ref());
+        let (owner, name) = self.owner_and_name()?;
+        let query_arg = format!("query={}", issue_why_query(with_projects));
+        let owner_arg = format!("owner={owner}");
+        let name_arg = format!("name={name}");
+        let number_arg = format!("number={number}");
+        let args: Vec<&str> =
+            vec!["api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &number_arg];
+        let out = (self.graphql)(&args)?;
+        Ok(Some(match parse_issue_why_response(&out)? {
+            IssueOrPr::Missing => WhySubject::Missing,
+            IssueOrPr::PullRequest => WhySubject::PullRequest,
+            IssueOrPr::Issue(node) => {
+                let gh = node.into_gh_issue();
+                let closed = gh.is_closed();
+                let mut row = self.scan_row(gh);
+                row.issue.task.assigned_to = crate::get_task_assignment(&self.project, &row.issue.task.id)?;
+                WhySubject::Issue { row: Box::new(row), closed }
+            }
+        }))
+    }
+
     fn republish(&self, previous: &[IssueFile]) -> Result<Option<BoardRead>> {
         // A rules edit: re-evaluate the scan cache, no request. A scan that
         // can't serve the new rules (none yet, another repo, or project
@@ -4973,6 +5007,65 @@ query IssueLabels($owner: String!, $name: String!, $number: Int!, $after: String
 }
 "#;
 
+/// `shelbi issue why`'s fresh read of one number: an issue (with the board
+/// node's fields) or a pull request.
+fn issue_why_query(with_projects: bool) -> String {
+    format!(
+        r#"
+query IssueWhy($owner: String!, $name: String!, $number: Int!) {{
+  rateLimit {{ cost remaining resetAt }}
+  repository(owner: $owner, name: $name) {{
+    issueOrPullRequest(number: $number) {{
+      __typename
+      ... on Issue {{
+        {}
+      }}
+    }}
+  }}
+}}
+"#,
+        board_node_fields(with_projects)
+    )
+}
+
+/// What [`issue_why_query`] answered.
+enum IssueOrPr {
+    Issue(Box<GhIssueNode>),
+    PullRequest,
+    Missing,
+}
+
+/// Parse an [`issue_why_query`] response. A number that names nothing comes
+/// back as a null node with a `NOT_FOUND` error: that is [`IssueOrPr::Missing`],
+/// not a failure. Any other error is.
+fn parse_issue_why_response(text: &str) -> Result<IssueOrPr> {
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|e| Error::Other(format!("gh graphql returned unparseable JSON: {e}")))?;
+    let node = &value["data"]["repository"]["issueOrPullRequest"];
+    let errors: Vec<serde_json::Value> = value["errors"].as_array().cloned().unwrap_or_default();
+    let not_found = |e: &serde_json::Value| e["type"].as_str() == Some("NOT_FOUND");
+    if !errors.is_empty() && !(node.is_null() && errors.iter().all(not_found)) {
+        return Err(Error::Other(format!(
+            "GitHub GraphQL returned errors on the issue read: {}",
+            summarize_graphql_errors(&errors)
+        )));
+    }
+    if value["data"]["repository"].is_null() && errors.is_empty() {
+        return Err(Error::Other(
+            "gh graphql issue response has no repository (wrong name, or the token can't see it)".into(),
+        ));
+    }
+    if node.is_null() {
+        return Ok(IssueOrPr::Missing);
+    }
+    if node["__typename"].as_str() == Some("PullRequest") {
+        return Ok(IssueOrPr::PullRequest);
+    }
+    serde_json::from_value(node.clone())
+        .map(|node| IssueOrPr::Issue(Box::new(node)))
+        .map_err(|e| Error::Other(format!("gh graphql returned an issue Shelbi can't read: {e}")))
+}
+
 /// `{ "data": { "rateLimit": …, "repository": { "issue": <node>|null } } }`.
 #[derive(Debug, Deserialize)]
 struct SingleIssueResponse {
@@ -7527,6 +7620,9 @@ pub(crate) mod tests {
             held: Default::default(),
             left: Default::default(),
             rule_notices: Vec::new(),
+            rules: Vec::new(),
+            rules_resolution: None,
+            facts: Default::default(),
         };
         crate::write_board_index("gp", &index).unwrap();
         let token = |id| crate::ownership::event_owner_token("gp", id);

@@ -70,6 +70,7 @@ pub mod issue_auth;
 pub mod issue_migrate;
 pub mod issue_move;
 pub mod issue_store;
+pub mod issue_why;
 pub mod split_store;
 pub mod migrated_leftovers;
 pub mod keymap;

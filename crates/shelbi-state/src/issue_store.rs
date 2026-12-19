@@ -532,6 +532,29 @@ pub struct BoardRead {
     pub rules: Option<crate::board_rules::RulesRead>,
 }
 
+/// Which tracker issue [`IssueStore::why_subject`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyTarget<'a> {
+    /// The tracker's number (`#123` on GitHub).
+    Number(i64),
+    /// A Shelbi id.
+    Id(&'a str),
+}
+
+/// What [`IssueStore::why_subject`] found.
+#[derive(Debug, Clone)]
+pub enum WhySubject {
+    /// An issue: the card, its number and its facts, and whether it is closed.
+    Issue {
+        row: Box<crate::board_rules::ScanRow>,
+        closed: bool,
+    },
+    /// The number names a pull request.
+    PullRequest,
+    /// No such issue.
+    Missing,
+}
+
 /// One lazily-fetched page of the terminal `done`/`canceled` history
 /// ([`IssueStore::closed_page`]): the newest-closed slice of issues, a cursor to
 /// fetch the next page with (`None` when this is the last page), and the token
@@ -749,6 +772,16 @@ pub trait IssueStore {
     /// when the store holds nothing to rebuild from; the daemon then reads.
     fn republish(&self, previous: &[IssueFile]) -> Result<Option<BoardRead>> {
         let _ = previous;
+        Ok(None)
+    }
+
+    /// One tracker issue, read fresh, as board rules see it: what
+    /// `shelbi issue why` falls back to for an issue that is neither on the
+    /// published board nor in the scan cache (a closed one, one that joined
+    /// since the last read). One request. `None` when this backend can't
+    /// answer it (no rule facts yet: the filesystem board, Linear for now).
+    fn why_subject(&self, target: WhyTarget<'_>) -> Result<Option<WhySubject>> {
+        let _ = target;
         Ok(None)
     }
 

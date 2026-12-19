@@ -1247,6 +1247,43 @@ pub struct TaskDetailModel {
     pub updated: String,
     /// The markdown body.
     pub body: String,
+    /// Why the issue is on the board ([`BoardInput::board_reason`]): the line
+    /// under the tracker identifier and the trace it expands to. `None` with
+    /// no board rules.
+    pub board_reason: Option<BoardReason>,
+}
+
+/// Why an issue is on the board (`Plans/tracker-matching-rules.md` §5): the
+/// issue pane's line, and the per-rule trace it expands to. Built from the
+/// board index with no API call ([`BoardInput::board_reason`]); the same
+/// words `shelbi issue why` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardReason {
+    /// "On the board through My work, Triage"; "Held: no longer matches,
+    /// kept while alpha is working on it"; "A local issue: board rules don't
+    /// apply".
+    pub line: String,
+    /// The issue no longer matches the rules and is kept while work is under
+    /// way (shown as a warning).
+    pub held: bool,
+    /// Each rule's conditions checked against the issue
+    /// ([`shelbi_core::matching::trace_rows`]); empty for a local issue.
+    pub rows: Vec<shelbi_core::matching::TraceRow>,
+    /// What the rules give the issue ("Workflow: bugfix (from Bugs from
+    /// support)"), when a rule sets something.
+    pub attrs: Option<String>,
+}
+
+impl BoardReason {
+    /// The pane's reason for `why`.
+    pub fn from_why(why: &shelbi_core::matching::IssueWhy) -> Self {
+        BoardReason {
+            line: why.outcome.pane_line(),
+            held: matches!(why.outcome, shelbi_core::matching::WhyOutcome::Held { .. }),
+            rows: why.trace.as_ref().map(shelbi_core::matching::trace_rows).unwrap_or_default(),
+            attrs: why.trace.as_ref().and_then(shelbi_core::matching::attrs_line),
+        }
+    }
 }
 
 /// Why a board won't start issue `id` with this tracker owner: it is someone
@@ -1312,6 +1349,7 @@ impl TaskDetailModel {
             created: task.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             updated: task.updated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             body: tf.body.clone(),
+            board_reason: input.board_reason(&task.id),
         })
     }
 }
@@ -3047,6 +3085,88 @@ mod tests {
         assert!(TaskDetailModel::build(&input, "gone").is_none());
     }
 
+    /// A GitHub issue (`#n`) on a board read under board rules.
+    fn gh_issue(id: &str, column: &str, n: u32, assigned: Option<&str>) -> IssueFile {
+        let mut tf = issue_full(id, column, &[], assigned);
+        tf.home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some(format!("#{n}")),
+            url: None,
+            rank: None,
+        };
+        tf
+    }
+
+    #[test]
+    fn task_detail_says_why_the_issue_is_on_the_board() {
+        use shelbi_core::matching::{FactRef, IssueFacts, Resolution};
+        use shelbi_core::matching::{BoardRule, Condition, Field, FieldCondition, Value};
+        let cond = |field, value| Condition::field(FieldCondition::any_of(field, [value]));
+        let mut bugs = BoardRule::include("Bugs", cond(Field::Label, Value::name("bug")));
+        bugs.workflow = Some("bugfix".into());
+        let rules = vec![
+            BoardRule::include("My work", cond(Field::Assignee, Value::Me)),
+            bugs,
+            BoardRule::exclude("Private", cond(Field::Label, Value::name("private"))),
+        ];
+        let mut res = Resolution { me: Some("ada".into()), ..Resolution::default() };
+        res.insert(shelbi_core::matching::Field::Label, "bug", ["bug"]);
+        res.insert(shelbi_core::matching::Field::Label, "private", ["private"]);
+        let facts = |assignees: &[&str], labels: &[&str]| IssueFacts {
+            assignees: assignees.iter().map(|a| FactRef::new(*a, *a)).collect(),
+            labels: labels.iter().map(|l| FactRef::new(*l, *l)).collect(),
+            ..IssueFacts::default()
+        };
+        let membership = shelbi_state::board_rules::BoardMembership {
+            rules,
+            resolution: res,
+            matched: Default::default(),
+            held: ["held-c".to_string()].into_iter().collect(),
+            facts: [
+                ("mine-a".to_string(), facts(&["ada"], &["bug"])),
+                ("held-c".to_string(), facts(&["bob"], &[])),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut input = board_input(vec![
+            gh_issue("mine-a", "todo", 1, None),
+            gh_issue("held-c", "in-progress", 3, Some("alpha")),
+            gh_issue("late-d", "todo", 4, None),
+            issue("local-e", "backlog"),
+        ]);
+        input.membership = Some(membership);
+
+        let mine = TaskDetailModel::build(&input, "mine-a").unwrap().board_reason.unwrap();
+        assert_eq!(mine.line, "On the board through My work, Bugs");
+        assert!(!mine.held);
+        assert_eq!(mine.attrs.as_deref(), Some("Workflow: bugfix (from Bugs)"));
+        let heads: Vec<(String, &str)> = mine
+            .rows
+            .iter()
+            .filter_map(|r| r.rule.as_ref().map(|h| (h.label(), h.mark.glyph())))
+            .collect();
+        assert_eq!(
+            heads,
+            [("My work".to_string(), "✓"), ("Bugs".to_string(), "✓"), ("Private  exclude".to_string(), "·")]
+        );
+        assert_eq!(mine.rows[0].verdict(), "✓ (ada)");
+
+        let held = TaskDetailModel::build(&input, "held-c").unwrap().board_reason.unwrap();
+        assert_eq!(held.line, "Held: no longer matches, kept while alpha is working on it");
+        assert!(held.held);
+
+        // Joined since the publish: no facts, no line yet.
+        assert_eq!(TaskDetailModel::build(&input, "late-d").unwrap().board_reason, None);
+        let local = TaskDetailModel::build(&input, "local-e").unwrap().board_reason.unwrap();
+        assert_eq!(local.line, "A local issue: board rules don't apply");
+        assert!(local.rows.is_empty());
+
+        // No rules: no line.
+        input.membership = None;
+        assert_eq!(TaskDetailModel::build(&input, "mine-a").unwrap().board_reason, None);
+    }
+
     fn awareness_estimate(task_id: &str, mins: u64) -> shelbi_state::awareness::Estimate {
         let started_at: chrono::DateTime<chrono::Utc> = "2026-11-15T10:00:00Z".parse().unwrap();
         shelbi_state::awareness::Estimate {
@@ -3071,6 +3191,7 @@ mod tests {
                 base_tasks: input.open.clone(),
             },
             estimates: Some(vec![awareness_estimate("T-1", 120)]),
+            membership: None,
         };
         input.apply_open(read.clone());
         let est = TaskDetailModel::build(&input, "T-1").unwrap().estimate.unwrap();

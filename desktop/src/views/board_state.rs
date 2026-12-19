@@ -452,6 +452,9 @@ pub struct BoardState {
     /// the focus ring; Enter opens its picker, and closing the picker comes
     /// back to it.
     pane_focus: Option<Property>,
+    /// The pane's Board property shows its per-rule trace (Why), until the
+    /// pane shows another task.
+    why_open: bool,
     pending: BTreeMap<String, Pending>,
     /// A daemon refusal or failure, shown on the card until dismissed or the
     /// card's next action.
@@ -505,6 +508,7 @@ impl BoardState {
             pane: None,
             closed: None,
             pane_focus: None,
+            why_open: false,
             pending: BTreeMap::new(),
             notices: BTreeMap::new(),
             edits,
@@ -826,6 +830,7 @@ impl BoardState {
         }
         if self.pane.as_deref() != Some(id) {
             self.pane_focus = None;
+            self.why_open = false;
         }
         self.pane = Some(id.to_string());
         self.closed = None;
@@ -852,6 +857,16 @@ impl BoardState {
         }
         self.pane_focus = None;
         self.mode = Mode::Board;
+    }
+
+    /// Whether the pane's Board property shows its per-rule trace.
+    pub fn why_open(&self) -> bool {
+        self.why_open
+    }
+
+    /// Show or hide the pane's per-rule trace (the Board property's Why).
+    pub fn toggle_why(&mut self) {
+        self.why_open = !self.why_open;
     }
 
     /// The task whose pane closed since the last call, by any path (Close,
@@ -2703,6 +2718,7 @@ pub(crate) mod tests {
                 base_tasks: tasks,
             },
             estimates: None,
+            membership: None,
         }
     }
 

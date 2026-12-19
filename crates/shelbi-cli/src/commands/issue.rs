@@ -47,6 +47,22 @@ pub enum IssueCmd {
     /// Print an issue's frontmatter + body, plus the resolved status of each
     /// `depends_on` entry.
     Show { id: String },
+    /// Explain why an issue is, or isn't, on the board: which board rule put
+    /// it there, which exclude rule hides it, or that it is held, out of
+    /// scope, local or a pull request, with each rule's conditions checked
+    /// against the issue's values. An issue on the board, or kept off it by
+    /// the rules, is explained with no tracker request; anything else costs
+    /// one.
+    Why {
+        /// A Shelbi id, `#123` or `123`, `owner/repo#123`, `ENG-123`, or an
+        /// issue or pull request URL.
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// How to print: `text`, or `json` (the outcome, its reason and the
+        /// per-rule trace).
+        #[arg(long, value_enum, default_value_t = WhyFormat::Text)]
+        format: WhyFormat,
+    },
     /// Edit an issue's dependency list.
     Depends(DependsArgs),
     /// Move an issue to another status. An issue's position is a status id, so
@@ -441,7 +457,9 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
     // kept running across an upgrade) produce undiagnosable io errors —
     // refuse up front. Read-only views still work, with a warning.
     match &cmd {
-        IssueCmd::List { .. } | IssueCmd::Show { .. } => super::hub_version::warn_on_mismatch(),
+        IssueCmd::List { .. } | IssueCmd::Show { .. } | IssueCmd::Why { .. } => {
+            super::hub_version::warn_on_mismatch()
+        }
         _ => super::hub_version::ensure_daemon_matches_for_mutation()?,
     }
     match cmd {
@@ -453,6 +471,7 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
             format,
         } => list(&project, status.as_deref(), ready, workflow.as_deref(), format),
         IssueCmd::Show { id } => show(&project, &id),
+        IssueCmd::Why { reference, format } => why(&project, &reference, format),
         IssueCmd::Depends(args) => depends(&project, args),
         IssueCmd::Move {
             id,
@@ -742,6 +761,29 @@ fn read_piped_stdin() -> Result<Option<String>> {
 /// snapshot doesn't fork a second copy of the render code.
 pub(crate) fn print_board(project: &str) -> Result<()> {
     list(project, None, false, None, ListFormat::Text)
+}
+
+/// How `issue why` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WhyFormat {
+    /// The outcome, its reason and each rule's conditions.
+    Text,
+    /// The same as one JSON object.
+    Json,
+}
+
+/// `shelbi issue why`: the answer in `format`.
+fn why(project: &str, reference: &str, format: WhyFormat) -> Result<()> {
+    let answer = shelbi_state::issue_why::issue_why(project, reference).map_err(|e| anyhow!(e))?;
+    print!("{}", render_why(&answer, format)?);
+    Ok(())
+}
+
+pub(crate) fn render_why(answer: &shelbi_core::matching::IssueWhy, format: WhyFormat) -> Result<String> {
+    Ok(match format {
+        WhyFormat::Text => answer.text(),
+        WhyFormat::Json => format!("{}\n", serde_json::to_string_pretty(answer)?),
+    })
 }
 
 /// How `issue list` prints.
