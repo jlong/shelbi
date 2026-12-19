@@ -197,6 +197,9 @@ pub struct GhWorld {
     /// Labels a create drops, as GitHub does for an account without push
     /// access (a test of the warning when a new issue misses its rule).
     pub drop_labels: Vec<String>,
+    /// The query of every search a `BoardSearch` started (its first page), in
+    /// order: what a test counts to assert one search per cold read.
+    pub searches: Vec<String>,
 }
 
 impl GhWorld {
@@ -247,16 +250,51 @@ impl GhWorld {
         out
     }
 
-    /// A board-read response: `issues` as GraphQL nodes on one page.
+    /// A board-read response: `issues` as GraphQL nodes on one page, with
+    /// their count as the connection's `totalCount`.
     fn board_response(&self, issues: Vec<&serde_json::Value>, with_projects: bool) -> String {
         let nodes: Vec<serde_json::Value> = issues.into_iter().map(|i| board_node(i, with_projects)).collect();
         json!({ "data": {
             "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-08-01T01:00:00Z" },
             "viewer": { "login": "ada" },
             "repository": { "issues": {
+                "totalCount": nodes.len(),
                 "pageInfo": { "hasNextPage": false, "endCursor": null },
                 "nodes": nodes,
             }},
+        }})
+        .to_string()
+    }
+
+    /// One page of a `BoardSearch`: the open issues `q` matches, most
+    /// recently updated first, 100 a page from the `after` offset, and no more
+    /// than GitHub's 1,000 in all; `issueCount` is every match.
+    fn search_response(&self, q: &str, after: Option<usize>, with_projects: bool) -> String {
+        let expr = search::parse(q);
+        let mut hits: Vec<&serde_json::Value> = self
+            .issues
+            .iter()
+            .filter(|i| i["pull_request"].is_null() && search::matches(&expr, i))
+            .collect();
+        hits.sort_by(|a, b| {
+            b["updated_at"].as_str().cmp(&a["updated_at"].as_str()).then(b["number"].as_i64().cmp(&a["number"].as_i64()))
+        });
+        let total = hits.len();
+        let start = after.unwrap_or(0);
+        let end = (start + 100).min(total).min(1_000);
+        let nodes: Vec<serde_json::Value> =
+            hits.get(start..end).unwrap_or(&[]).iter().map(|i| board_node(i, with_projects)).collect();
+        let more = end < total.min(1_000);
+        let open = self.issues.iter().filter(|i| i["state"] == "open").count();
+        json!({ "data": {
+            "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-08-01T01:00:00Z" },
+            "viewer": { "login": "ada" },
+            "repository": { "issues": { "totalCount": open } },
+            "search": {
+                "issueCount": total,
+                "pageInfo": { "hasNextPage": more, "endCursor": more.then(|| end.to_string()) },
+                "nodes": nodes,
+            },
         }})
         .to_string()
     }
@@ -344,6 +382,36 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
                     return Ok(w.board_response(closed, with_projects));
                 }
                 "BoardRulesCheck" => return Ok(rules_check_response(&w, query)),
+                "BoardSearch" => {
+                    let f = fields(args);
+                    let get = |k: &str| f.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+                    let q = get("q").unwrap_or_default();
+                    let after = get("after").and_then(|a| a.parse::<usize>().ok());
+                    if after.is_none() {
+                        w.searches.push(q.clone());
+                        w.touched.clear();
+                    }
+                    return Ok(w.search_response(&q, after, with_projects));
+                }
+                "BoardIssues" => {
+                    let mut repo = serde_json::Map::new();
+                    for line in query.lines().map(str::trim) {
+                        let Some((alias, rest)) = line.split_once(": issue(number: ") else { continue };
+                        let n = rest.split(')').next().and_then(|n| n.parse::<i64>().ok());
+                        let node = w
+                            .issues
+                            .iter()
+                            .find(|i| n.is_some_and(|n| i["number"] == n))
+                            .map(|i| board_node(i, with_projects))
+                            .unwrap_or(serde_json::Value::Null);
+                        repo.insert(alias.to_string(), node);
+                    }
+                    return Ok(json!({ "data": {
+                        "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-08-01T01:00:00Z" },
+                        "repository": repo,
+                    }})
+                    .to_string());
+                }
                 "IssueWhy" => {
                     let f = fields(args);
                     let number = f.iter().find(|(k, _)| k == "number").and_then(|(_, v)| v.parse::<i64>().ok());
@@ -530,6 +598,136 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
                 w.unknown.push(joined);
                 Ok(String::new())
             }
+        }
+    }
+}
+
+/// The stub's GitHub search: just enough `ISSUE_ADVANCED` syntax for the
+/// queries board rules compile to (`AND` by juxtaposition, `OR`, parentheses,
+/// `-` negation, quoted values, and the qualifiers in
+/// [`crate::github_search`]).
+mod search {
+    /// A parsed query.
+    pub enum Expr {
+        Term { negated: bool, qualifier: String, value: String },
+        And(Vec<Expr>),
+        Or(Vec<Expr>),
+    }
+
+    fn tokens(q: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut quoted = false;
+        for c in q.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                '(' | ')' if !quoted => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                    out.push(c.to_string());
+                }
+                c if c.is_whitespace() && !quoted => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    /// Parse `q` (panics on syntax the stub doesn't know: a test bug).
+    pub fn parse(q: &str) -> Expr {
+        let toks = tokens(q);
+        let mut pos = 0;
+        let e = or(&toks, &mut pos);
+        assert_eq!(pos, toks.len(), "unparsed search syntax in {q:?}");
+        e
+    }
+
+    fn or(t: &[String], pos: &mut usize) -> Expr {
+        let mut items = vec![and(t, pos)];
+        while t.get(*pos).is_some_and(|s| s == "OR") {
+            *pos += 1;
+            items.push(and(t, pos));
+        }
+        Expr::Or(items)
+    }
+
+    fn and(t: &[String], pos: &mut usize) -> Expr {
+        let mut items = Vec::new();
+        while let Some(tok) = t.get(*pos) {
+            match tok.as_str() {
+                "OR" | ")" => break,
+                "(" => {
+                    *pos += 1;
+                    items.push(or(t, pos));
+                    assert_eq!(t.get(*pos).map(String::as_str), Some(")"), "unbalanced parentheses");
+                    *pos += 1;
+                }
+                term => {
+                    *pos += 1;
+                    let (negated, term) = match term.strip_prefix('-') {
+                        Some(rest) => (true, rest),
+                        None => (false, term),
+                    };
+                    let (qualifier, value) = term.split_once(':').expect("qualifier:value");
+                    items.push(Expr::Term { negated, qualifier: qualifier.into(), value: value.into() });
+                }
+            }
+        }
+        Expr::And(items)
+    }
+
+    fn names(v: &serde_json::Value, key: &str) -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x[key].as_str().map(str::to_lowercase))
+            .collect()
+    }
+
+    fn term(qualifier: &str, value: &str, issue: &serde_json::Value) -> bool {
+        let value = value.to_lowercase();
+        let value = if value == "@me" { "ada".to_string() } else { value };
+        let one = |v: &serde_json::Value| v.as_str().map(str::to_lowercase);
+        match qualifier {
+            "repo" | "sort" => true,
+            "is" => match value.as_str() {
+                "issue" => issue["pull_request"].is_null(),
+                "open" => issue["state"] == "open",
+                other => panic!("stub search: is:{other}"),
+            },
+            "label" => names(&issue["labels"], "name").contains(&value),
+            "assignee" => names(&issue["assignees"], "login").contains(&value),
+            "author" => one(&issue["user"]["login"]).as_deref() == Some(value.as_str()),
+            "milestone" => one(&issue["milestone"]["title"]).as_deref() == Some(value.as_str()),
+            "type" => one(&issue["type"]["name"]).as_deref() == Some(value.as_str()),
+            "project" => issue["projects"].as_array().into_iter().flatten().any(|p| {
+                format!("{}/{}", p["owner"]["login"].as_str().unwrap_or("owner"), p["number"]).to_lowercase() == value
+            }),
+            "no" => match value.as_str() {
+                "label" => names(&issue["labels"], "name").is_empty(),
+                "assignee" => names(&issue["assignees"], "login").is_empty(),
+                "milestone" => issue["milestone"].is_null(),
+                "project" => issue["projects"].as_array().is_none_or(Vec::is_empty),
+                other => panic!("stub search: no:{other}"),
+            },
+            other => panic!("stub search: unknown qualifier {other}:"),
+        }
+    }
+
+    /// Whether `issue` (the stub's REST shape) matches `e`.
+    pub fn matches(e: &Expr, issue: &serde_json::Value) -> bool {
+        match e {
+            Expr::Term { negated, qualifier, value } => term(qualifier, value, issue) != *negated,
+            Expr::And(items) => items.iter().all(|i| matches(i, issue)),
+            Expr::Or(items) => items.iter().any(|i| matches(i, issue)),
         }
     }
 }

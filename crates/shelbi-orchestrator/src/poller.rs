@@ -9559,6 +9559,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             rules: Vec::new(),
             rules_resolution: None,
             facts: Default::default(),
+            read_strategy: None,
         };
         shelbi_state::write_board_index(name, &idx).unwrap();
     }

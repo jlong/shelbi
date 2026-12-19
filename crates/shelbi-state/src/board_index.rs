@@ -256,6 +256,13 @@ pub struct BoardIndex {
     /// id. Empty with no rules.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub facts: std::collections::BTreeMap<String, shelbi_core::matching::IssueFacts>,
+    /// How the board was read cold: the repo scan, or (past
+    /// [`crate::github_search::SEARCH_THRESHOLD`] open issues) a search for
+    /// the rules' issues, with whether the search hit its result cap. `None`
+    /// on a backend with one way to read and on an index written before
+    /// search pushdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_strategy: Option<crate::board_rules::StrategyRead>,
 }
 
 /// How long an issue that stopped matching stays in [`BoardIndex::left`]: one
@@ -319,6 +326,7 @@ impl BoardIndex {
             rules: Vec::new(),
             rules_resolution: None,
             facts: Default::default(),
+            read_strategy: None,
         }
     }
 
@@ -341,7 +349,10 @@ impl BoardIndex {
     /// The board notice for rules the board couldn't apply (non-blocking), or
     /// `None` when every rule applies.
     pub fn rules_notice(&self) -> Option<String> {
-        match self.rule_notices.as_slice() {
+        // A search that hit its result cap comes first: the board is missing
+        // issues the rules match (`Plans/tracker-matching-rules.md` §2.2).
+        let cap = self.read_strategy.as_ref().and_then(|s| s.cap_notice());
+        let rules = match self.rule_notices.as_slice() {
             [] => None,
             [one] => Some(one.describe()),
             many => {
@@ -353,6 +364,10 @@ impl BoardIndex {
                 }
                 Some(format!("{} board rules can't be applied ({})", rules.len(), rules.join(", ")))
             }
+        };
+        match (cap, rules) {
+            (Some(cap), Some(rules)) => Some(format!("{cap} · {rules}")),
+            (cap, rules) => cap.or(rules),
         }
     }
 
@@ -1610,6 +1625,7 @@ mod tests {
             rules: Vec::new(),
             rules_resolution: None,
             facts: Default::default(),
+            read_strategy: None,
         }
     }
 

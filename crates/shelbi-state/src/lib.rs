@@ -43,6 +43,7 @@ pub use gh_retry::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gh_retry::notify_retry_for_test;
+pub mod github_search;
 pub mod github_store;
 pub mod linear_store;
 mod hub_config;

@@ -593,3 +593,215 @@ fn issue_why_prints_text_and_json() {
     println!("{text}");
     println!("{}", why("#1").text());
 }
+
+// --- search pushdown for large repositories (task `tmr-github-search`) --------
+
+/// The default world plus `extra` filler issues no rule matches, numbered on
+/// from 8: past the search threshold at 1,493 (1,500 open issues).
+fn grow(rig: &Rig, extra: i64) {
+    let mut w = rig.world.lock().unwrap();
+    for n in 8..8 + extra {
+        w.issues.push(gh_issue(n, &format!("filler-{n}"), "backlog", &["chore"], &["bob"]));
+    }
+}
+
+impl Rig {
+    /// Make the next tick a cold read (the ten-minute reconcile is due).
+    fn age_cold_read(&self) {
+        let mut idx = self.index();
+        idx.last_cold_read = Some((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+        shelbi_state::write_board_index("proj", &idx).unwrap();
+    }
+
+    fn searches(&self) -> Vec<String> {
+        self.world.lock().unwrap().searches.clone()
+    }
+
+    fn strategy(&self) -> shelbi_state::board_rules::StrategyRead {
+        self.index().read_strategy.expect("the index records its read strategy")
+    }
+}
+
+#[test]
+fn a_repo_with_1500_open_issues_uses_one_search_per_cold_read() {
+    use shelbi_state::board_rules::Strategy;
+    let rig = Rig::new("search-large", RULES);
+    grow(&rig, 1_493);
+
+    // The first cold read: one page of the scan counts 1,500 open issues,
+    // and the read switches to one search for the rules' issues.
+    rig.tick();
+    assert_eq!(rig.ids(), ["active-g", "mine-a", "support-c", "triage-b"]);
+    assert_eq!(rig.searches().len(), 1, "{:?}", rig.searches());
+    assert_eq!(
+        rig.searches()[0],
+        "repo:owner/repo is:issue is:open \
+         ((assignee:@me -label:wontfix) OR (no:assignee label:needs-triage) OR (label:bug label:from-support)) \
+         -label:private sort:updated-desc"
+    );
+    let strategy = rig.strategy();
+    assert_eq!(strategy.strategy, Strategy::Search);
+    assert_eq!(strategy.open_count, Some(1_500));
+    assert!(strategy.capped.is_empty());
+    assert!(rig.index().rules_notice().is_none(), "nothing cut: no banner");
+    // The scan cache holds only what search returned.
+    let scan = shelbi_state::board_rules::read_tracker_scan("proj").unwrap();
+    assert_eq!(scan.issues.len(), 4, "the four open issues the search matched");
+    let events = rig.events();
+    assert!(
+        events.contains("project=proj board-strategy strategy=search open_issues=1500 searches=1"),
+        "{events}"
+    );
+
+    // The ten-minute reconcile: straight to search, no scan page first.
+    rig.age_cold_read();
+    let before = rig.calls().len();
+    rig.tick();
+    let calls = rig.calls()[before..].to_vec();
+    assert_eq!(calls, ["BoardSearch"], "one search, no scan");
+    assert_eq!(rig.searches().len(), 2, "one search per cold read");
+    assert_eq!(rig.events().matches("board-strategy").count(), 1, "the strategy didn't change again");
+
+    // Between cold reads, deltas stay repo-wide and evaluated here: an issue
+    // the search never returned joins the moment it matches.
+    rig.edit(900, |i| {
+        let labels = i["labels"].as_array_mut().unwrap();
+        labels.push(json!({ "name": "bug" }));
+        labels.push(json!({ "name": "from-support" }));
+    });
+    rig.tick();
+    assert_eq!(rig.calls().last().map(String::as_str), Some("BoardIndexDelta"));
+    assert!(rig.ids().contains(&"filler-900".to_string()));
+    assert_eq!(rig.searches().len(), 2, "a delta never searches");
+}
+
+#[test]
+fn a_rule_list_past_five_nesting_levels_splits_into_per_rule_searches_and_deduplicates() {
+    // Combined, these nest seven parentheses deep: one search per include
+    // rule. `both-x` matches both rules, and is on the board once.
+    let rules = "\
+\x20   rules:
+\x20     - name: Deep
+\x20       match:
+\x20         all:
+\x20           - label: deep
+\x20           - any:
+\x20               - label: d
+\x20               - all:
+\x20                   - label: [e, f]
+\x20                   - any:
+\x20                       - label: g
+\x20                       - { label: [h, i], assignee: me }
+\x20     - name: Mine
+\x20       match: { assignee: me }
+";
+    let rig = Rig::new("search-split", rules);
+    grow(&rig, 1_493);
+    {
+        let mut w = rig.world.lock().unwrap();
+        w.issues.push(gh_issue(2_001, "both-x", "todo", &["deep", "e", "h"], &["ada"]));
+        w.issues.push(gh_issue(2_002, "deep-y", "todo", &["deep", "d"], &[]));
+    }
+    rig.tick();
+    let searches = rig.searches();
+    assert_eq!(searches.len(), 2, "{searches:?}");
+    assert!(searches[0].contains("label:deep"), "{searches:?}");
+    assert_eq!(searches[1], "repo:owner/repo is:issue is:open assignee:@me sort:updated-desc");
+    let ids = rig.ids();
+    assert_eq!(ids, ["active-g", "both-x", "deep-y", "mine-a", "private-d", "wontfix-f"]);
+    let idx = rig.index();
+    assert_eq!(idx.board.len(), ids.len(), "no issue twice");
+    assert_eq!(idx.matched.get("both-x"), Some(&vec!["Deep".to_string(), "Mine".to_string()]));
+    assert_eq!(rig.strategy().searches, 2);
+    assert!(rig.events().contains("board-strategy strategy=search open_issues=1502 searches=2"));
+}
+
+#[test]
+fn a_search_past_the_1000_cap_shows_the_banner() {
+    let rig = Rig::new("search-cap", "    rules:\n      - name: Chores\n        match: { label: chore }\n");
+    grow(&rig, 1_340);
+    rig.tick();
+    assert_eq!(rig.ids().len(), 1_000, "GitHub returns the 1,000 most recently updated");
+    let notice = "Your rules match 1,340 issues; Shelbi shows the 1,000 most recently updated. Narrow the rules.";
+    assert_eq!(rig.index().rules_notice().as_deref(), Some(notice));
+    let report = shelbi_state::read_board_report("proj").unwrap();
+    let banner = report.freshness.banner().expect("a banner");
+    assert!(banner.ends_with(notice), "{banner}");
+    assert!(rig.events().contains("board-strategy strategy=search open_issues=1347 searches=1 capped=1340"));
+}
+
+#[test]
+fn a_search_cold_read_holds_a_started_issue_that_stopped_matching() {
+    let rig = Rig::new("search-held", RULES);
+    grow(&rig, 1_493);
+    rig.tick();
+    assert!(rig.ids().contains(&"active-g".to_string()));
+    // Relabelled out of every rule without the delta seeing it (a change the
+    // reconcile is there to catch): the search no longer returns it, so the
+    // cold read reads it back by number and holds it.
+    {
+        let mut w = rig.world.lock().unwrap();
+        let issue = w.issues.iter_mut().find(|i| i["number"] == 7).unwrap();
+        issue["labels"].as_array_mut().unwrap().push(json!({ "name": "wontfix" }));
+    }
+    rig.age_cold_read();
+    rig.tick();
+    assert!(rig.calls().contains(&"BoardIssues".to_string()), "{:?}", rig.calls());
+    let idx = rig.index();
+    assert!(idx.held.contains("active-g"), "work started: held, {:?}", rig.ids());
+    // `mine-a` (todo) left nothing behind to hold, and no other issue was read back.
+    assert_eq!(rig.ids(), ["active-g", "mine-a", "support-c", "triage-b"]);
+}
+
+#[test]
+fn a_rules_edit_under_search_reads_cold_unless_the_search_is_unchanged() {
+    let rig = Rig::new("search-edit", RULES);
+    grow(&rig, 1_493);
+    rig.tick();
+    assert_eq!(rig.searches().len(), 1);
+    // A rename compiles to the same search: republished from the scan, no call.
+    let before = rig.calls().len();
+    rig.write_rules(&RULES.replace("name: Triage", "name: Needs triage"));
+    rig.tick();
+    assert_eq!(rig.calls().len(), before, "{:?}", &rig.calls()[before..]);
+    assert_eq!(rig.index().matched.get("triage-b"), Some(&vec!["Needs triage".to_string()]));
+    // Dropping the exclusion changes the search: the scan holds only the old
+    // search's results, so the board reads cold through the new one.
+    let edited = RULES.replace("        exclude: true\n", "        exclude: true\n        enabled: false\n");
+    rig.write_rules(&edited.replace("name: Triage", "name: Needs triage"));
+    rig.tick();
+    assert_eq!(rig.searches().len(), 2, "{:?}", rig.searches());
+    assert!(!rig.searches()[1].contains("-label:private"));
+    assert!(rig.ids().contains(&"private-d".to_string()));
+}
+
+#[test]
+fn a_repo_that_shrinks_under_the_threshold_switches_back_to_the_scan() {
+    use shelbi_state::board_rules::Strategy;
+    let rig = Rig::new("search-shrink", RULES);
+    grow(&rig, 1_493);
+    rig.tick();
+    assert_eq!(rig.strategy().strategy, Strategy::Search);
+    rig.world.lock().unwrap().issues.retain(|i| i["number"].as_i64().unwrap() < 900);
+    rig.age_cold_read();
+    let before = rig.calls().len();
+    rig.tick();
+    assert_eq!(rig.calls()[before..].to_vec(), ["BoardSearch", "BoardIndex"]);
+    assert_eq!(rig.strategy().strategy, Strategy::Scan);
+    assert_eq!(rig.strategy().open_count, Some(899));
+    assert_eq!(rig.ids(), ["active-g", "mine-a", "support-c", "triage-b"]);
+    assert!(rig.events().contains("project=proj board-strategy strategy=scan open_issues=899"));
+    // Back on the scan, the scan cache holds every open issue again.
+    assert_eq!(shelbi_state::board_rules::read_tracker_scan("proj").unwrap().issues.len(), 899);
+}
+
+#[test]
+fn a_small_repo_never_searches() {
+    let rig = Rig::new("search-small", RULES);
+    rig.tick();
+    rig.age_cold_read();
+    rig.tick();
+    assert!(rig.searches().is_empty());
+    assert_eq!(rig.strategy().open_count, Some(7));
+    assert!(!rig.events().contains("board-strategy"), "scan to scan is no change");
+}
