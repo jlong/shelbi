@@ -2,7 +2,8 @@
 //! issue tracker, independent of the board itself (`shelbi issue`).
 //!
 //! Today: `shelbi tracker linear login|connect|status|sync|teams|projects|labels|users`
-//! and `shelbi tracker disconnect`. The listing commands are how a user finds
+//! and `shelbi tracker disconnect`; `shelbi tracker rules ...` (board rules) lives in
+//! [`super::tracker_rules`]. The listing commands are how a user finds
 //! the values for a project's `issue_tracker.linear` filters (team, project,
 //! label, assignee); `connect` checks a connection and writes it (switching
 //! from another tracker only when the old board is empty, or with `--force`);
@@ -46,6 +47,13 @@ pub enum TrackerCmd {
         /// Disconnect even though the tracker's board has issues.
         #[arg(long)]
         force: bool,
+    },
+    /// Board rules: which of the tracker's issues are on the board
+    /// (`list`, `show`, `add`, `edit`, `on`, `off`, `mv`, `rename`, `cp`, `rm`,
+    /// `test`).
+    Rules {
+        #[command(subcommand)]
+        cmd: super::tracker_rules::RulesCmd,
     },
 }
 
@@ -194,6 +202,7 @@ pub fn run(project_opt: Option<String>, cmd: TrackerCmd, assume_yes: bool) -> Re
             run_linear(project_opt, cmd, interactive, &mut input, &mut out)
         }
         TrackerCmd::Disconnect { force } => disconnect(project_opt, force, interactive, &mut out),
+        TrackerCmd::Rules { cmd } => super::tracker_rules::run(project_opt, cmd),
     }
 }
 

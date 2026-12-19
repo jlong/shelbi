@@ -104,6 +104,15 @@ impl TrackerScan {
     }
 }
 
+/// The open issues a rules preview evaluates, and the login `me` is.
+#[derive(Debug, Clone, Default)]
+pub struct PreviewRows {
+    pub rows: Vec<ScanRow>,
+    pub viewer: Option<String>,
+    /// Read from the scan cache (the last board read), not from the tracker.
+    pub from_cache: bool,
+}
+
 /// The scan cache path for `project`.
 pub fn tracker_scan_path(project: &str) -> Result<PathBuf> {
     Ok(crate::project_dir(project)?.join(TRACKER_SCAN_FILE))

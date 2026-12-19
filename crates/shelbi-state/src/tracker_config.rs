@@ -12,7 +12,8 @@
 
 use std::path::PathBuf;
 
-use shelbi_core::{Error, IssueTrackerConfig, Result};
+use shelbi_core::matching::BoardRule;
+use shelbi_core::{Error, IssueTrackerBackend, IssueTrackerConfig, Result};
 
 use crate::yaml_edit;
 
@@ -58,10 +59,124 @@ pub fn write_issue_tracker(project: &str, tracker: &IssueTrackerConfig) -> Resul
     Ok(path)
 }
 
+/// The connection block a project's board rules are written to: the live
+/// backend's (`issue_tracker.github` or `issue_tracker.linear`, decision U1).
+/// Any other backend has no rules.
+pub fn rules_block(cfg: &IssueTrackerConfig) -> Result<&'static str> {
+    match cfg.backend {
+        IssueTrackerBackend::Github if cfg.github.is_some() => Ok("github"),
+        IssueTrackerBackend::Linear if cfg.linear.is_some() => Ok("linear"),
+        IssueTrackerBackend::Github | IssueTrackerBackend::Linear => Err(Error::Other(format!(
+            "issue_tracker.{} is missing; connect the tracker first",
+            cfg.backend
+        ))),
+        other => Err(Error::Other(format!(
+            "board rules choose which GitHub or Linear issues are on the board; this project's \
+             board is {other}, so it has none (connect a tracker with `shelbi tracker`)"
+        ))),
+    }
+}
+
+/// The rule list in effect as written: the live backend's block's `rules`
+/// (empty when there is none, or the backend has no rules).
+pub fn board_rules(cfg: &IssueTrackerConfig) -> Vec<BoardRule> {
+    match cfg.backend {
+        IssueTrackerBackend::Github => cfg.github.as_ref().map(|g| g.rules.clone()).unwrap_or_default(),
+        IssueTrackerBackend::Linear => cfg.linear.as_ref().map(|l| l.rules.clone()).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Replace `project`'s board rules (in the live backend's block, see
+/// [`rules_block`]) with `rules`, keeping every comment and key the edit
+/// doesn't touch (plan §4.5). A rule that is still there keeps its text as the
+/// user wrote it, comments above it included, except for what changed: each
+/// new rule continues the old one with the same name (case-insensitive), or,
+/// failing that, the old one at its index that nothing else continued (a
+/// rename). An empty list removes the `rules` key. The project must still
+/// load afterwards, else the old text is put back and the load error returned.
+/// Returns the file written.
+pub fn write_board_rules(project: &str, rules: &[BoardRule]) -> Result<PathBuf> {
+    let project_cfg = crate::load_project(project)?;
+    let block = rules_block(&project_cfg.issue_tracker)?;
+    let path = issue_tracker_file(project)?;
+    let old = std::fs::read_to_string(&path)
+        .map_err(|e| Error::Other(format!("reading {}: {e}", path.display())))?;
+    let mut tree =
+        yaml_edit::parse(&old).map_err(|e| Error::Other(format!("{}: {e}", path.display())))?;
+    let conn = tree
+        .get_mut("issue_tracker")
+        .and_then(|t| t.get_mut(block))
+        .and_then(yaml_serde::Value::as_mapping_mut)
+        .ok_or_else(|| {
+            Error::Other(format!("{} has no issue_tracker.{block} block", path.display()))
+        })?;
+    let key = yaml_serde::Value::String("rules".into());
+    let raw: Vec<yaml_serde::Value> = conn
+        .get(&key)
+        .and_then(yaml_serde::Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    let old_rules: Vec<BoardRule> = yaml_serde::from_value(yaml_serde::Value::Sequence(raw.clone()))
+        .map_err(|e| Error::Other(format!("{}: issue_tracker.{block}.rules: {e}", path.display())))?;
+    if rules.is_empty() {
+        conn.shift_remove(&key);
+    } else {
+        let pairs = continue_rules(&old_rules, rules);
+        let mut items = Vec::with_capacity(rules.len());
+        for (rule, from) in rules.iter().zip(pairs) {
+            let new = yaml_serde::to_value(rule)?;
+            items.push(match from {
+                Some(j) if j < raw.len() => {
+                    let base = yaml_serde::to_value(&old_rules[j])?;
+                    yaml_edit::merge(&raw[j], &base, &new, &[])
+                }
+                _ => new,
+            });
+        }
+        conn.insert(key, yaml_serde::Value::Sequence(items));
+    }
+    let patched =
+        yaml_edit::patch(&old, &tree).map_err(|e| Error::Other(format!("{}: {e}", path.display())))?;
+    if patched.text == old {
+        return Ok(path);
+    }
+    crate::atomic_write(&path, patched.text.as_bytes())?;
+    if let Err(e) = crate::load_project(project) {
+        let _ = crate::atomic_write(&path, old.as_bytes());
+        return Err(Error::Other(format!(
+            "the new board rules left the project unloadable, so they were not kept: {e}"
+        )));
+    }
+    Ok(path)
+}
+
+/// For each rule of `new`, the rule of `old` it continues: the unused one
+/// with the same name (case-insensitive), else the unused one at its index.
+fn continue_rules(old: &[BoardRule], new: &[BoardRule]) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    let mut pairs: Vec<Option<usize>> = new
+        .iter()
+        .map(|n| {
+            let j = (0..old.len())
+                .find(|&j| !used[j] && old[j].name.trim().eq_ignore_ascii_case(n.name.trim()))?;
+            used[j] = true;
+            Some(j)
+        })
+        .collect();
+    for (i, pair) in pairs.iter_mut().enumerate() {
+        if pair.is_none() && i < old.len() && !used[i] {
+            used[i] = true;
+            *pair = Some(i);
+        }
+    }
+    pairs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shelbi_core::{GithubConnection, IssueTrackerBackend, LinearConnection};
+    use shelbi_core::{GithubConnection, LinearConnection};
 
     struct Home {
         path: PathBuf,
@@ -172,5 +287,137 @@ issue_tracker:
         let err = write_issue_tracker("app", &bad).unwrap_err().to_string();
         assert!(err.contains("issue_tracker.linear.team is required"), "{err}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), PROJECT);
+    }
+
+    /// A hand-written project file with comments everywhere the rules edits
+    /// could disturb them.
+    const RULED: &str = "\
+# The app's project.
+name: app
+repo: /tmp/app
+default_branch: main
+orchestrator:
+  runner: claude # the house runner
+agent_runners:
+  claude:
+    command: claude
+    flags: []
+machines:
+  - name: local
+    kind: local
+    work_dir: /tmp/app
+workspaces: []
+issue_tracker:
+  backend: github
+  # where the cards live
+  github:
+    repo: acme/app
+    # Board rules: what's on the board.
+    rules:
+      # Everything assigned to me, except wontfix.
+      - name: My work
+        match:
+          assignee: me # the token's login
+          label: { none: [wontfix] }
+      # Triage queue.
+      - name: Triage
+        match: { assignee: unassigned, label: [needs-triage] }
+        agent_rules: { require_review: true } # never auto-start
+      # Hide private issues.
+      - name: Private
+        exclude: true
+        match:
+          label: private
+  refresh_secs: 60 # poll every minute
+";
+
+    fn rules_now() -> Vec<String> {
+        board_rules(&crate::load_project("app").unwrap().issue_tracker)
+            .into_iter()
+            .map(|r| r.name)
+            .collect()
+    }
+
+    /// Every comment of [`RULED`] except those in `gone`.
+    fn assert_comments_kept(text: &str, gone: &[&str]) {
+        for line in RULED.lines() {
+            let Some(at) = line.find('#') else { continue };
+            let comment = &line[at..];
+            if gone.iter().any(|g| comment.contains(g)) {
+                assert!(!text.contains(comment), "`{comment}` should have gone:\n{text}");
+            } else {
+                assert!(text.contains(comment), "lost `{comment}`:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn rules_edits_round_trip_a_hand_commented_file() {
+        use shelbi_core::matching::{
+            add_rule, copy_rule, move_rule, remove_rule, rename_rule, set_rule_enabled, Condition, Field,
+            FieldCondition, RulePosition, Value,
+        };
+        let home = home();
+        let file = home.path.join("projects/app.yaml");
+        std::fs::write(&file, RULED).unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let rules = || board_rules(&crate::load_project("app").unwrap().issue_tracker);
+
+        // add
+        let bugs =
+            BoardRule::include("Bugs", Condition::field(FieldCondition::any_of(Field::Label, [Value::name("bug")])));
+        write_board_rules("app", &add_rule(&rules(), bugs, &RulePosition::After("Triage".into())).unwrap()).unwrap();
+        assert_eq!(rules_now(), ["My work", "Triage", "Bugs", "Private"]);
+        assert_comments_kept(&read(), &[]);
+        // Untouched rules keep their hand-written form.
+        assert!(read().contains("match: { assignee: unassigned, label: [needs-triage] }"), "{}", read());
+
+        // mv
+        write_board_rules("app", &move_rule(&rules(), "Private", &RulePosition::First).unwrap()).unwrap();
+        assert_eq!(rules_now(), ["Private", "My work", "Triage", "Bugs"]);
+        assert_comments_kept(&read(), &[]);
+        let text = read();
+        assert!(
+            text.find("# Hide private issues.").unwrap() < text.find("# Everything assigned to me").unwrap(),
+            "a moved rule takes its comment along:\n{text}"
+        );
+
+        // off
+        write_board_rules("app", &set_rule_enabled(&rules(), "Triage", false).unwrap()).unwrap();
+        assert!(!rules()[2].enabled);
+        assert_comments_kept(&read(), &[]);
+        assert!(read().contains("match: { assignee: unassigned, label: [needs-triage] }"), "{}", read());
+
+        // cp
+        write_board_rules("app", &copy_rule(&rules(), "My work", "My work (copy)").unwrap()).unwrap();
+        assert_eq!(rules_now(), ["Private", "My work", "My work (copy)", "Triage", "Bugs"]);
+        assert_comments_kept(&read(), &[]);
+
+        // rename
+        write_board_rules("app", &rename_rule(&rules(), "Triage", "Needs triage").unwrap()).unwrap();
+        assert_eq!(rules_now(), ["Private", "My work", "My work (copy)", "Needs triage", "Bugs"]);
+        assert_comments_kept(&read(), &[]);
+        assert!(read().contains("agent_rules: { require_review: true } # never auto-start"), "{}", read());
+
+        // rm: only the removed rule's own comment goes.
+        write_board_rules("app", &remove_rule(&rules(), "Private").unwrap()).unwrap();
+        assert_eq!(rules_now(), ["My work", "My work (copy)", "Needs triage", "Bugs"]);
+        assert_comments_kept(&read(), &["# Hide private issues."]);
+
+        // Removing every rule drops the key and keeps the rest.
+        write_board_rules("app", &[]).unwrap();
+        let text = read();
+        assert!(!text.contains("rules:"), "{text}");
+        assert!(text.contains("refresh_secs: 60 # poll every minute"), "{text}");
+        assert!(text.contains("# where the cards live"), "{text}");
+    }
+
+    #[test]
+    fn rules_need_a_tracker_with_rules() {
+        let home = home();
+        let file = home.path.join("projects/app.yaml");
+        std::fs::write(&file, PROJECT.replace("  backend: github\n", "  backend: file_system\n")).unwrap();
+        let err = write_board_rules("app", &[]).unwrap_err().to_string();
+        assert!(err.contains("connect a tracker"), "{err}");
     }
 }
