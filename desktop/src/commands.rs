@@ -600,6 +600,7 @@ mod tests {
                     workflow: None,
                     status: None,
                     top: false,
+                    rule_ask: Default::default(),
                 },
                 "issue:add",
             ),

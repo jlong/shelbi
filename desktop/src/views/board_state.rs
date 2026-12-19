@@ -1925,6 +1925,12 @@ impl BoardState {
         (self.input.workflows.clone(), self.input.default_workflow_name.clone())
     }
 
+    /// The board rules a new tracker issue meets, as the last board read
+    /// gave them ([`shelbi_app::board::BoardProject::new_issue`]).
+    pub fn new_task_rules(&self) -> Option<shelbi_core::matching::NewIssueOptions> {
+        self.input.new_issue.clone()
+    }
+
     /// Edit `id`'s body (`e`, More > Edit description, the palette's Edit):
     /// the pane shows it and its body editor takes the keys. There is no
     /// Save: the draft saves itself (`issue_edit`), and the editor shows the
@@ -2687,6 +2693,7 @@ pub(crate) mod tests {
                 remote_search: false,
                 tracker: Default::default(),
                 connection: None,
+                new_issue: None,
             }),
             state_snapshot: None,
             workflows: Ok(vec![shelbi_core::default_workflow()]),
@@ -3576,6 +3583,7 @@ pub(crate) mod tests {
                 workflow: None,
                 status: None,
                 top: false,
+                rule_ask: Default::default(),
             })
             .unwrap();
         assert_eq!(job.expected, None, "an add has no prior state");

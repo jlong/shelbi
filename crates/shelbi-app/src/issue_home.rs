@@ -160,6 +160,7 @@ mod tests {
                 remote_search: false,
                 tracker,
                 connection: None,
+                new_issue: None,
             }),
             state_snapshot: None,
             workflows: Ok(vec![default_workflow()]),

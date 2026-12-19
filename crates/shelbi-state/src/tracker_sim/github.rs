@@ -192,6 +192,11 @@ pub struct GhWorld {
     /// The token lacks `read:project`: project reads fail with
     /// `INSUFFICIENT_SCOPES`.
     pub no_project_scope: bool,
+    /// The repository's milestones: `{number, title}`.
+    pub milestones: Vec<serde_json::Value>,
+    /// Labels a create drops, as GitHub does for an account without push
+    /// access (a test of the warning when a new issue misses its rule).
+    pub drop_labels: Vec<String>,
 }
 
 impl GhWorld {
@@ -309,6 +314,7 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
             let name = query
                 .trim_start()
                 .strip_prefix("query ")
+                .or_else(|| query.trim_start().strip_prefix("mutation "))
                 .and_then(|q| q.split(['(', ' ', '{']).next())
                 .unwrap_or("")
                 .to_string();
@@ -338,6 +344,35 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
                     return Ok(w.board_response(closed, with_projects));
                 }
                 "BoardRulesCheck" => return Ok(rules_check_response(&w, query)),
+                "NewIssueProjects" => {
+                    let nodes: Vec<serde_json::Value> = w
+                        .projects
+                        .iter()
+                        .map(|p| {
+                            let mut p = p.clone();
+                            p["id"] = json!(format!("PVT_{}", p["number"]));
+                            p
+                        })
+                        .collect();
+                    return Ok(json!({ "data": { "repository": { "projectsV2": { "nodes": nodes } } } }).to_string());
+                }
+                "AddToProject" => {
+                    let f = fields(args);
+                    let get = |k: &str| f.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                    let (project, content) = (get("project"), get("content"));
+                    let Some(p) = w.projects.iter().find(|p| format!("PVT_{}", p["number"]) == project).cloned() else {
+                        return Ok(json!({ "errors": [{ "message": format!("no project {project}") }] }).to_string());
+                    };
+                    let Some(issue) = w.issues.iter_mut().find(|i| i["node_id"] == content.as_str()) else {
+                        return Ok(json!({ "errors": [{ "message": format!("no issue {content}") }] }).to_string());
+                    };
+                    let mut list = issue["projects"].as_array().cloned().unwrap_or_default();
+                    list.push(p);
+                    issue["projects"] = json!(list);
+                    let n = issue["number"].as_i64().unwrap_or_default();
+                    w.touched.insert(n);
+                    return Ok(json!({ "data": { "addProjectV2ItemById": { "item": { "id": "PVTI_1" } } } }).to_string());
+                }
                 "BoardRulesProjects" => {
                     return Ok(json!({ "data": {
                         "rateLimit": { "cost": 1, "remaining": 4999 },
@@ -374,21 +409,38 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
         match (method, segs.get(3).copied(), number, segs.get(5).copied()) {
             ("POST", Some("labels"), _, _) => Ok("{}".into()),
             ("GET", Some("labels"), _, _) => Ok(String::new()),
+            ("GET", Some("milestones"), _, _) => {
+                Ok(w.milestones.iter().map(|m| m.to_string()).collect::<Vec<_>>().join("\n"))
+            }
             ("POST", Some("issues"), None, _) => {
                 let n = w.issues.len() as i64 + 1;
                 let mut labels = Vec::new();
+                let mut assignees = Vec::new();
                 let (mut title, mut body) = (String::new(), String::new());
+                let (mut milestone, mut kind) = (serde_json::Value::Null, serde_json::Value::Null);
                 for (k, v) in &f {
                     match k.as_str() {
                         "title" => title = v.clone(),
                         "body" => body = v.clone(),
-                        "labels[]" => labels.push(json!({ "name": v })),
+                        "labels[]" if !w.drop_labels.contains(v) => labels.push(json!({ "name": v })),
+                        "assignees[]" => assignees.push(json!({ "login": v })),
+                        "milestone" => {
+                            milestone = w
+                                .milestones
+                                .iter()
+                                .find(|m| m["number"].as_i64().is_some_and(|n| v.parse() == Ok(n)))
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null)
+                        }
+                        "type" => kind = json!({ "name": v }),
                         _ => {}
                     }
                 }
                 let issue = json!({
-                    "number": n, "title": title, "body": body, "state": "open", "labels": labels,
-                    "assignees": [{ "login": "ada" }], "html_url": format!("https://github.com/owner/repo/issues/{n}"),
+                    "number": n, "node_id": format!("I_{n}"), "title": title, "body": body, "state": "open",
+                    "labels": labels, "assignees": assignees, "user": { "login": "ada" },
+                    "milestone": milestone, "type": kind,
+                    "html_url": format!("https://github.com/owner/repo/issues/{n}"),
                     "created_at": at, "updated_at": at,
                 });
                 w.issues.push(issue.clone());

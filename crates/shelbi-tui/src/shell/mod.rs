@@ -5232,7 +5232,12 @@ impl ShellState {
     /// Open New task for `project` over the current view, its pickers from
     /// the board's loaded workflows.
     fn open_new_task(&mut self, project: &str) {
-        let dialog = ActiveOverlay::new_task(project, &self.kanban.input.workflows, &self.kanban.input.default_workflow_name);
+        let dialog = ActiveOverlay::new_task(
+            project,
+            &self.kanban.input.workflows,
+            &self.kanban.input.default_workflow_name,
+            self.kanban.input.new_issue.clone(),
+        );
         self.overlay = Some(dialog);
         self.dirty = true;
     }

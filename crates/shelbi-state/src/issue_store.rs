@@ -195,6 +195,52 @@ pub struct NewIssue {
     /// setting). Only a [`crate::SplitStore`] reads it: a single store has
     /// one place to put the issue.
     pub tracked: Option<bool>,
+    /// A tracker issue planned under the board rules
+    /// (`Plans/tracker-matching-rules.md` §3.2, U7): the rule and field values
+    /// asked for. The store refuses a create no rule would show. `None` creates
+    /// as before rules (a migration, an import): the tracker's defaults.
+    pub rule_ask: Option<RuleAsk>,
+}
+
+/// What a new tracker issue asks of the board rules. See
+/// [`shelbi_core::matching::plan_new_issue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleAsk {
+    /// The rule to create under; `None` for the default one.
+    pub rule: Option<String>,
+    /// Field values asked for (`--label bug`).
+    pub picks: Vec<shelbi_core::matching::Pick>,
+    /// How a refusal says how to fix it (flags, or the dialog's words).
+    pub style: shelbi_core::matching::HintStyle,
+}
+
+impl RuleAsk {
+    /// The default rule, nothing asked for, refusals naming CLI flags.
+    pub fn cli() -> Self {
+        RuleAsk { rule: None, picks: Vec::new(), style: shelbi_core::matching::HintStyle::Cli }
+    }
+}
+
+/// A created issue, as [`IssueStore::add_with_assignees`] reports it.
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub issue: Issue,
+    /// The tracker assignees the backend recorded on the new issue (empty for
+    /// a backend with no assignee concept).
+    pub tracker_assignees: Vec<String>,
+    /// Lines to show beside the result: the board rule it was created under
+    /// and what that rule added.
+    pub notes: Vec<String>,
+    /// Lines to warn with: the create stands, but something didn't take (the
+    /// tracker dropped a label the rule needs, so it isn't on the board).
+    pub warnings: Vec<String>,
+}
+
+impl Added {
+    /// A plain create: no assignees, nothing to say.
+    pub fn plain(issue: Issue) -> Self {
+        Added { issue, tracker_assignees: Vec::new(), notes: Vec::new(), warnings: Vec::new() }
+    }
 }
 
 impl NewIssue {
@@ -221,6 +267,7 @@ impl NewIssue {
             params: BTreeMap::new(),
             priority: None,
             tracked: None,
+            rule_ask: None,
         }
     }
 }
@@ -770,10 +817,12 @@ pub trait IssueStore {
 
     /// [`IssueStore::add`], also returning the tracker assignees the backend
     /// recorded on the new issue, so a create can warn when it didn't end up
-    /// assigned to the user (see [`crate::ownership::creation_warning`]). The
-    /// default is an empty list, right for a backend with no assignee concept.
-    fn add_with_assignees(&self, spec: NewIssue) -> Result<(Issue, Vec<String>)> {
-        Ok((self.add(spec)?, Vec::new()))
+    /// assigned to the user (see [`crate::ownership::creation_warning`]), and
+    /// what a create under the board rules has to say ([`Added`]). The
+    /// default reports nothing beyond the issue, right for a backend with no
+    /// assignee concept.
+    fn add_with_assignees(&self, spec: NewIssue) -> Result<Added> {
+        Ok(Added::plain(self.add(spec)?))
     }
 
     /// The authenticated tracker login, for the ownership gate

@@ -2142,6 +2142,20 @@ pub struct NewTaskModel {
     /// The Priority picker's value (`End of queue`) and its rows.
     pub priority: String,
     pub priorities: Vec<NewTaskOption>,
+    /// The Board rule picker's value, shown when the new issue goes to the
+    /// issue tracker and the project has board rules: the rule and the
+    /// either/or option picked ("My work · project Desktop"), or a prompt to
+    /// choose while one is needed. `None` hides the picker.
+    pub rule: Option<String>,
+    /// The Board rule picker's rows: each rule that can hold a new issue, once
+    /// per way to settle its either/or choices.
+    pub rules: Vec<NewTaskOption>,
+    /// The line under the Board rule picker: what the new issue gets, what
+    /// still needs picking, or why no rule can hold it.
+    pub rule_note: Option<String>,
+    /// The picker still needs a choice before Create Task (drawn as
+    /// required).
+    pub rule_needed: bool,
     /// The Markdown body.
     pub description: String,
     /// "Let Orchestrator write this up" is on.
@@ -2173,6 +2187,8 @@ pub enum NewTaskField {
     Workflow,
     Status,
     Priority,
+    /// The Board rule picker (only while it shows).
+    Rule,
     Description,
     WriteUp,
     Cancel,
@@ -2180,12 +2196,13 @@ pub enum NewTaskField {
 }
 
 impl NewTaskField {
-    /// Tab order.
-    pub const ALL: [NewTaskField; 8] = [
+    /// Tab order (the Board rule picker is skipped while it's hidden).
+    pub const ALL: [NewTaskField; 9] = [
         NewTaskField::Title,
         NewTaskField::Workflow,
         NewTaskField::Status,
         NewTaskField::Priority,
+        NewTaskField::Rule,
         NewTaskField::Description,
         NewTaskField::WriteUp,
         NewTaskField::Cancel,
@@ -2205,6 +2222,7 @@ pub enum NewTaskMenu {
     Workflow,
     Status,
     Priority,
+    Rule,
 }
 
 impl NewTaskMenu {
@@ -2214,6 +2232,7 @@ impl NewTaskMenu {
             NewTaskMenu::Workflow => NewTaskField::Workflow,
             NewTaskMenu::Status => NewTaskField::Status,
             NewTaskMenu::Priority => NewTaskField::Priority,
+            NewTaskMenu::Rule => NewTaskField::Rule,
         }
     }
 
@@ -2223,6 +2242,7 @@ impl NewTaskMenu {
             NewTaskField::Workflow => Some(NewTaskMenu::Workflow),
             NewTaskField::Status => Some(NewTaskMenu::Status),
             NewTaskField::Priority => Some(NewTaskMenu::Priority),
+            NewTaskField::Rule => Some(NewTaskMenu::Rule),
             _ => None,
         }
     }

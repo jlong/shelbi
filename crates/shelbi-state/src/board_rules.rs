@@ -476,6 +476,35 @@ pub fn needs_scope(broken: &BrokenRef) -> bool {
     matches!(broken.problem, BrokenProblem::NeedsScope(_))
 }
 
+/// What the New task dialog offers for a new tracker issue in `project`
+/// under its board rules ([`shelbi_core::matching::new_issue_options`]), read
+/// without an API call: the viewer from the board index, names from the last
+/// name check and projects from the last scan. `None` when there are no rules
+/// to meet (no tracker, a tracker other than GitHub, or no rules).
+pub fn new_issue_options(
+    project: &str,
+    tracker: &shelbi_core::IssueTrackerConfig,
+) -> Option<shelbi_core::matching::NewIssueOptions> {
+    if tracker.backend != shelbi_core::IssueTrackerBackend::Github {
+        return None;
+    }
+    let gh = tracker.github.as_ref()?;
+    if gh.rules.is_empty() {
+        return None;
+    }
+    let identity = crate::board_index::github_board_repo(&gh.repo);
+    let viewer = crate::board_index::read_board_index(project).and_then(|i| i.viewer_login);
+    let check = read_github_rules_cache(project)
+        .filter(|c| c.schema_version == GITHUB_RULES_SCHEMA_VERSION && c.repo == gh.repo);
+    let scan = read_tracker_scan(project).filter(|s| s.serves(&identity, false)).map(|s| s.issues).unwrap_or_default();
+    let res = github_resolution(&gh.rules, viewer.as_deref(), check.as_ref(), &scan);
+    Some(shelbi_core::matching::new_issue_options(
+        &gh.rules,
+        &res,
+        shelbi_core::IssueTrackerBackend::Github,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

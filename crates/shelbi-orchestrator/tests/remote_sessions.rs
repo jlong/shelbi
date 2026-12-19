@@ -1046,8 +1046,10 @@ fn new_task_hands_the_write_up_to_the_far_orchestrator() {
             workflow: None,
             status: None,
             top: false,
+            rule_ask: Default::default(),
         },
         write_up: true,
+        handoff: None,
     };
     let created = create_linked(&project, &request).expect("created on the far daemon");
     assert!(matches!(served.join().unwrap(), ClientMsg::Mutate(_)), "the add went to the far daemon");
