@@ -105,7 +105,94 @@ pub fn run(project: Option<String>) -> Result<()> {
             err.error, err.at
         );
     }
+    for line in board_rules_lines(&project, &cfg, now) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+/// More open issues than this and a search would read fewer than the repo
+/// scan does (`Plans/tracker-matching-rules.md` §2.2).
+const SCAN_SEARCH_THRESHOLD: usize = 1_000;
+
+/// The board-rules lines for a GitHub project (`Plans/tracker-matching-rules.md`
+/// §4.5): how the board reads the repository and why, what the rules make of
+/// it, rules the board couldn't apply (an exclude rule naming something gone is
+/// ignored, U10), and the age of the name check. Nothing with no rules.
+fn board_rules_lines(project: &str, cfg: &shelbi_core::IssueTrackerConfig, now: DateTime<Utc>) -> Vec<String> {
+    use shelbi_state::board_rules as br;
+    let rules = shelbi_state::tracker_config::board_rules(cfg);
+    let Some(gh) = cfg.github.as_ref().filter(|_| cfg.backend == shelbi_core::IssueTrackerBackend::Github) else {
+        return Vec::new();
+    };
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!("Board rules for `{project}`:")];
+    let on = rules.iter().filter(|r| r.enabled).count();
+    let excludes = rules.iter().filter(|r| r.is_active_exclude()).count();
+    out.push(format!(
+        "  rules: {} ({on} on, {} off; {excludes} exclude)",
+        rules.len(),
+        rules.len() - on
+    ));
+    let identity = shelbi_state::board_index::github_board_repo(&gh.repo);
+    match br::read_tracker_scan(project).filter(|s| s.serves(&identity, false)) {
+        Some(scan) => {
+            let n = scan.issues.len();
+            out.push(format!(
+                "  read strategy: repo scan: every open issue ({n}) is read and the rules are applied \
+                 here, so a rules edit needs no request"
+            ));
+            if n > SCAN_SEARCH_THRESHOLD {
+                out.push(format!(
+                    "  ⚠ over {SCAN_SEARCH_THRESHOLD} open issues: each cold read pages through all {n}"
+                ));
+            }
+        }
+        None => out.push("  read strategy: repo scan (no board read yet)".into()),
+    }
+    if let Some(index) = shelbi_state::read_valid_board_index(project, Some(&identity)) {
+        let fresh = index.rules_fingerprint.as_deref() == Some(br::rules_fingerprint(&rules).as_str());
+        out.push(format!(
+            "  board: {} issues ({} held: no longer match, kept while work is under way){}",
+            index.board.len(),
+            index.held.len(),
+            if fresh { "" } else { " · published under older rules; the next refresh applies the current ones" }
+        ));
+        for notice in &index.rule_notices {
+            out.push(format!("  ⚠ {}", notice.describe()));
+        }
+    }
+    let names = shelbi_core::matching::rule_names(&rules);
+    if !names.is_empty() {
+        match br::read_github_rules_cache(project).filter(|c| c.repo == gh.repo) {
+            Some(check) => {
+                let age = chrono::DateTime::parse_from_rfc3339(&check.checked_at)
+                    .map(|at| format_duration(now.signed_duration_since(at).num_seconds().max(0) as f64))
+                    .unwrap_or_else(|_| "an unknown time".into());
+                let covers = if check.covers(&gh.repo, &rules) {
+                    ""
+                } else {
+                    " (made for other rules; the next cold read re-checks)"
+                };
+                out.push(format!("  name check: {age} old{covers}"));
+                if let Some(err) = &check.error {
+                    out.push(format!("  ⚠ the last name check failed: {err}"));
+                }
+                if check.projects_scope_missing {
+                    out.push(format!(
+                        "  ⚠ the GitHub token lacks `{}`, so project conditions can't match \
+                         (grant it with `gh auth refresh -s {}`)",
+                        br::PROJECT_SCOPE,
+                        br::PROJECT_SCOPE
+                    ));
+                }
+            }
+            None => out.push("  name check: none yet (the next board read makes one)".into()),
+        }
+    }
+    out
 }
 
 /// Name every id that both Shelbi's board and the tracker hold
@@ -520,6 +607,65 @@ fn format_duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_rules_lines_name_the_strategy_the_rules_and_the_name_check() {
+        use shelbi_state::board_rules as br;
+        let _lock = crate::commands::test_support::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = std::env::temp_dir().join(format!("shelbi-doctor-rules-{}", std::process::id()));
+        let prev = std::env::var("SHELBI_HOME").ok();
+        std::env::set_var("SHELBI_HOME", &home);
+        let projects = shelbi_state::projects_dir_in(&home);
+        std::fs::create_dir_all(projects.join("proj")).unwrap();
+        let cfg: shelbi_core::IssueTrackerConfig = yaml_serde::from_str(
+            concat!(
+                "backend: github\ngithub:\n  repo: owner/repo\n  rules:\n",
+                "    - name: Mine\n      match: { assignee: me }\n",
+                "    - name: Roadmap\n      match: { project: Roadmap }\n",
+                "    - name: Private\n      exclude: true\n      match: { label: private }\n",
+                "    - name: Old\n      enabled: false\n",
+            ),
+        )
+        .unwrap();
+        let now = Utc::now();
+
+        let lines = board_rules_lines("proj", &cfg, now).join("\n");
+        assert!(lines.contains("rules: 4 (3 on, 1 off; 1 exclude)"), "{lines}");
+        assert!(lines.contains("repo scan (no board read yet)"), "{lines}");
+        assert!(lines.contains("name check: none yet"), "{lines}");
+
+        let rows = (1..=3)
+            .map(|n| br::ScanRow {
+                issue: shelbi_state::test_support::issue_file(&format!("i{n}"), "todo"),
+                number: n,
+                facts: Default::default(),
+            })
+            .collect();
+        br::write_tracker_scan("proj", &br::TrackerScan::new("github.com/owner/repo", false, rows)).unwrap();
+        let check = br::GithubRulesCache {
+            schema_version: br::GITHUB_RULES_SCHEMA_VERSION,
+            repo: "owner/repo".into(),
+            names: br::checked_names(&cfg.github.as_ref().unwrap().rules),
+            checked_at: (now - chrono::Duration::minutes(5)).to_rfc3339(),
+            projects_scope_missing: true,
+            ..Default::default()
+        };
+        br::write_github_rules_cache("proj", &check).unwrap();
+        let lines = board_rules_lines("proj", &cfg, now).join("\n");
+        assert!(lines.contains("repo scan: every open issue (3)"), "{lines}");
+        assert!(lines.contains("name check: 5m old"), "{lines}");
+        assert!(lines.contains("lacks `read:project`"), "{lines}");
+
+        let none: shelbi_core::IssueTrackerConfig =
+            yaml_serde::from_str("backend: github\ngithub:\n  repo: owner/repo\n").unwrap();
+        assert!(board_rules_lines("proj", &none, now).is_empty());
+
+        match prev {
+            Some(v) => std::env::set_var("SHELBI_HOME", v),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn linear_report_projects_the_requests_bucket_and_names_callers() {

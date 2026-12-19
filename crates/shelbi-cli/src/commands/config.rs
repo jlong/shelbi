@@ -48,6 +48,11 @@ pub enum ConfigCmd {
         /// Validate an inventory candidate directory instead of live files.
         #[arg(long, value_name = "DIR")]
         staged: Option<PathBuf>,
+        /// Don't ask the tracker: check the names board rules use only
+        /// against the last check the board made (reported as warnings when
+        /// it can't vouch for them).
+        #[arg(long)]
+        offline: bool,
         /// Diagnostic output format.
         #[arg(long, value_enum, default_value_t = LintFormat::Human)]
         format: LintFormat,
@@ -128,8 +133,9 @@ pub fn run(project: Option<String>, explicit_project: bool, cmd: ConfigCmd) -> R
         ConfigCmd::Lint {
             all,
             staged,
+            offline,
             format,
-        } => lint(project, explicit_project, all, staged, format),
+        } => lint(project, explicit_project, all, staged, offline, format),
         ConfigCmd::Upgrade {
             all,
             apply,
@@ -184,18 +190,24 @@ fn lint(
     explicit_project: bool,
     all: bool,
     staged: Option<PathBuf>,
+    offline: bool,
     format: LintFormat,
 ) -> Result<()> {
     let projects = selected_projects(project, explicit_project, all)?;
+    let tracker = if offline {
+        super::config_surfaces::TrackerLint::Offline
+    } else {
+        super::config_surfaces::TrackerLint::Live
+    };
     let report = match staged {
         Some(path) => {
             // A staged inventory is self-contained. `--all` means every
             // project represented by that inventory, regardless of what is
             // registered on the machine doing the lint.
             let selected = (!all && !projects.is_empty()).then_some(projects.as_slice());
-            super::config_surfaces::lint_staged(&path, selected)?
+            super::config_surfaces::lint_staged(&path, selected, tracker)?
         }
-        None => super::config_surfaces::lint_live(&projects)?,
+        None => super::config_surfaces::lint_live(&projects, tracker)?,
     };
     match format {
         LintFormat::Human => print!("{}", super::config_surfaces::render_human(&report)),

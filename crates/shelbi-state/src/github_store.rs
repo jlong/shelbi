@@ -4420,6 +4420,48 @@ impl GitHubStore {
         Some(check)
     }
 
+    /// The name check for this store's rules, for `shelbi tracker rules` and
+    /// `shelbi config lint`: the cached one when it covers the rules and is
+    /// younger than [`crate::board_rules::NAME_CHECK_TTL`], else a fresh one
+    /// (one request, two when a rule names a project), written back for the
+    /// daemon. `None` when the rules name nothing. A failed check comes back
+    /// with its [`error`](crate::board_rules::GithubRulesCache::error) set.
+    pub fn board_rules_check(&self) -> Option<crate::board_rules::GithubRulesCache> {
+        self.ensure_rules_check(true)
+    }
+
+    /// The last name check for this repository, without asking GitHub, when
+    /// it covers this store's rules (whatever its age).
+    pub fn cached_board_rules_check(&self) -> Option<crate::board_rules::GithubRulesCache> {
+        self.rules_check().filter(|c| c.covers(&self.repo, &self.rules))
+    }
+
+    /// Every open issue, for a rules preview (`shelbi tracker rules test`):
+    /// the scan cache when it serves this store's rules and `fresh` is false
+    /// (no request), else one cold board read (not saved: the rules may be a
+    /// draft). With the viewer login `me` resolves to.
+    pub fn rules_preview_rows(&self, fresh: bool) -> Result<crate::board_rules::PreviewRows> {
+        use crate::board_rules as br;
+        let check = self.rules_check();
+        let mut with_projects = self.select_projects(check.as_ref());
+        if !fresh {
+            if let Some(scan) =
+                br::read_tracker_scan(&self.project).filter(|s| s.serves(&self.scan_identity(), with_projects))
+            {
+                return Ok(br::PreviewRows { rows: scan.issues, viewer: self.index_viewer_login(), from_cache: true });
+            }
+        }
+        let mut page = self.graphql_open_board(with_projects);
+        if with_projects && page.as_ref().is_err_and(is_scope_error) {
+            with_projects = false;
+            page = self.graphql_open_board(with_projects);
+        }
+        let page = page?;
+        let viewer = page.viewer_login.clone().or_else(|| self.index_viewer_login());
+        let rows = page.issues.into_iter().filter(|gh| !gh.is_closed()).map(|gh| self.scan_row(gh)).collect();
+        Ok(br::PreviewRows { rows, viewer, from_cache: false })
+    }
+
     /// Ask GitHub which names the rules use exist (`Plans/tracker-matching-rules.md`
     /// §3.3): labels by `labels(query:)` (so the repository's thousands of
     /// `shelbi:id/*` labels are never paged), milestones, assignable users,

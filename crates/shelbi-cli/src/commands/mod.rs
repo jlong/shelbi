@@ -47,6 +47,7 @@ pub mod tailnet_lease;
 pub mod tailscale;
 mod temp_dir;
 pub mod tracker;
+pub mod tracker_rules;
 pub mod docs;
 pub mod wizard;
 pub mod workflow;

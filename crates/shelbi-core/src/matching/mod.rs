@@ -42,14 +42,20 @@
 //!   matches a rule, or refusing with what it is missing (`plan`);
 //! - [`IssueWhy`] / [`trace_rows`]: `shelbi issue why` and the issue pane's
 //!   reason, worded (`why`);
+//! - [`add_rule`], [`move_rule`] and the other list edits, [`RuleFlags`]
+//!   and [`describe_condition`]: `shelbi tracker rules` (`edit`);
+//! - [`preview_rules`] / [`preview_rule`]: `rules test` and Settings' live
+//!   preview (`preview`);
 //! - [`legacy_linear_rule`]: today's `linear.project/label/assignee` filters as
 //!   one rule (`legacy`).
 
 mod creation;
+mod edit;
 mod eval;
 mod legacy;
 mod lint;
 mod plan;
+mod preview;
 mod serde_impl;
 mod why;
 #[cfg(test)]
@@ -57,6 +63,8 @@ mod why_tests;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod edit_tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -66,6 +74,11 @@ use serde::{Deserialize, Serialize};
 pub use creation::{
     creation_rule, derive_creation, Blocker, Choice, Creation, CreationRule, Need,
 };
+pub use edit::{
+    add_rule, closest, copy_rule, describe_attrs, describe_condition, describe_field, find_rule,
+    move_rule, remove_rule, rename_rule, replace_rule, rule_kind, set_rule_enabled, FlagKind,
+    RuleFlags, RulePosition,
+};
 pub use eval::{
     evaluate, explain, CheckKind, CheckTrace, ConditionTrace, FieldTrace, IgnoredRule,
     MatchResult, MatchTrace, ResolvedAttrs, RuleOutcome, RuleTrace, Sourced,
@@ -74,6 +87,9 @@ pub use legacy::{legacy_linear_rule, LEGACY_LINEAR_RULE_NAME};
 pub use plan::{
     field_flag, new_issue_options, plan_new_issue, CreateRefusal, HintStyle, NewIssueAsk,
     NewIssueOptions, NewIssuePlan, Pick, PickText, Problem, RuleOption, RuleOptions,
+};
+pub use preview::{
+    preview_rule, preview_rules, PreviewIssue, RuleCount, RulePreview, RulesPreview, SampleIssue,
 };
 pub use why::{
     attrs_line, render_rows, trace_rows, HeldBy, IssueWhy, RuleHead, RuleMark, TraceRow, WhyOutcome,
