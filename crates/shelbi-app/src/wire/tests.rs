@@ -185,6 +185,7 @@ fn board_read_round_trips() {
             remote_search: true,
             tracker: shelbi_core::IssueTrackerBackend::Github,
             connection: None,
+            new_issue: None,
         }),
         state_snapshot: Some(shelbi_state::State {
             workspace_filter: Some("alpha".into()),

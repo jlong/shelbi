@@ -362,8 +362,8 @@ pub fn apply(
             let store = issue_store(project)?;
             Ok(change_note(store.as_ref(), project, id, kind.verb()))
         }
-        MutationKind::MoveHome { to } => {
-            apply_move_home(project, id, *to, sink, recheck)?;
+        MutationKind::MoveHome { to, rule_ask } => {
+            apply_move_home(project, id, *to, rule_ask, sink, recheck)?;
             let store = issue_store(project)?;
             Ok(change_note(store.as_ref(), project, id, kind.verb()))
         }
@@ -483,10 +483,12 @@ fn apply_move_home(
     project: &str,
     id: &str,
     to: shelbi_proto::control::IssueHomeTarget,
+    rule_ask: &shelbi_proto::control::RuleAsk,
     sink: &mut dyn OutputSink,
     recheck: Recheck<'_>,
 ) -> Result<(), MutateError> {
     use shelbi_proto::control::IssueHomeTarget;
+    let ask = add_edit::rule_ask(rule_ask, None)?;
     let store = issue_store(project)?;
     let tf = load_issue(store.as_ref(), id)?;
     let target = match to {
@@ -500,7 +502,7 @@ fn apply_move_home(
     }
     // Irreversible on a tracker (an issue created there, or canceled).
     recheck()?;
-    let done = shelbi_state::move_issue_home(project, id, target).map_err(MutateError::backend)?;
+    let done = shelbi_state::move_issue_home(project, id, target, Some(ask)).map_err(MutateError::backend)?;
     for w in &done.warnings {
         sink.warn(&format!("warning: {w}"));
     }
@@ -517,6 +519,9 @@ fn apply_move_home(
             let named = done.identifier.as_deref().map(|i| format!(" as {i}")).unwrap_or_default();
             let how = if done.reopened { "reopened in" } else { "moved to" };
             sink.out(&format!("✓ {id} {how} {tracker}{named}{comments}"));
+            for note in &done.notes {
+                sink.out(&format!("  {note}"));
+            }
         }
         shelbi_state::HomeTarget::Local => {
             let from = done.identifier.as_deref().map(|i| format!("; {i} canceled there")).unwrap_or_default();

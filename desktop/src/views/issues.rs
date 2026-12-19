@@ -880,6 +880,12 @@ impl IssuesView {
         self.state.new_task_workflows()
     }
 
+    /// The board rules the New task dialog offers (see
+    /// [`super::board_state::BoardState::new_task_rules`]).
+    pub fn new_task_rules(&self) -> Option<shelbi_core::matching::NewIssueOptions> {
+        self.state.new_task_rules()
+    }
+
     /// Watch for a tracker connection's import: the next read of the new
     /// tracker's board is it. The watch says so (the connection flow's
     /// Importing step follows it) and the board shows its toast.

@@ -80,6 +80,10 @@ pub(crate) fn add(
         }
     }
 
+    let rule_ask = rule_ask(&spec.rule_ask, spec.reason.as_deref())?;
+    if tracked == Some(false) && !spec.rule_ask.is_empty() {
+        sink.warn("warning: --rule and the tracker fields (--label, --assignee, ...) only apply to an issue created in the issue tracker; ignored for this local issue");
+    }
     let new = shelbi_state::NewIssue {
         id: id.clone(),
         title: spec.title.clone(),
@@ -95,9 +99,13 @@ pub(crate) fn add(
         params,
         priority: None,
         tracked,
+        rule_ask: Some(rule_ask),
     };
-    let (created, tracker_assignees) =
-        store.add_with_assignees(new).map_err(MutateError::backend)?;
+    let added = store.add_with_assignees(new).map_err(MutateError::backend)?;
+    let (created, tracker_assignees) = (added.issue, added.tracker_assignees);
+    for w in &added.warnings {
+        sink.warn(&format!("warning: {w}"));
+    }
     // On a remote tracker the create assigns the issue to the user; when that
     // didn't take (an unresolved login, or the tracker dropped the assignee) the
     // issue still exists, but say so: the orchestrator won't start it. An
@@ -149,7 +157,28 @@ pub(crate) fn add(
             created.id, created.priority
         ));
     }
+    for note in &added.notes {
+        sink.out(&format!("  {note}"));
+    }
     Ok(created.id)
+}
+
+/// The board-rule ask a create carries: its rule and field values, parsed,
+/// and how a refusal names the fix (the CLI's flags, or the app's words for a
+/// request from the New task dialog, whose `reason` is `user:app:add`).
+pub(crate) fn rule_ask(
+    ask: &shelbi_proto::control::RuleAsk,
+    reason: Option<&str>,
+) -> Result<shelbi_state::RuleAsk, MutateError> {
+    use shelbi_core::matching::{HintStyle, Pick};
+    let picks = ask
+        .picks
+        .iter()
+        .map(|p| Pick::parse_keyed(&p.field, &p.value))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(MutateError::Backend)?;
+    let style = if reason.is_some_and(|r| r.starts_with("user:app")) { HintStyle::App } else { HintStyle::Cli };
+    Ok(shelbi_state::RuleAsk { rule: ask.rule.clone(), picks, style })
 }
 
 /// Revise an issue's content (non-interactive). The `$EDITOR` path stays on the

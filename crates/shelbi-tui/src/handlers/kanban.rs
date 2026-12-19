@@ -574,6 +574,7 @@ mod tests {
                 remote_search: false,
                 tracker: shelbi_core::IssueTrackerBackend::Linear,
                 connection: None,
+                new_issue: None,
             }),
             state_snapshot: None,
             workflows: Ok(vec![shelbi_core::default_workflow()]),

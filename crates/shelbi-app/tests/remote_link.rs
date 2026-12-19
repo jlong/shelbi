@@ -348,6 +348,7 @@ fn a_new_task_add_goes_to_the_far_daemon_and_answers_its_id() {
         workflow: None,
         status: Some("todo".into()),
         top: true,
+        rule_ask: Default::default(),
     };
     let adder = {
         let link = link.clone();

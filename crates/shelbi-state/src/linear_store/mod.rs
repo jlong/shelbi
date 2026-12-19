@@ -851,10 +851,10 @@ impl IssueStore for LinearStore {
     }
 
     fn add(&self, spec: NewIssue) -> Result<Issue> {
-        Ok(self.add_with_assignees(spec)?.0)
+        Ok(self.add_with_assignees(spec)?.issue)
     }
 
-    fn add_with_assignees(&self, spec: NewIssue) -> Result<(Issue, Vec<String>)> {
+    fn add_with_assignees(&self, spec: NewIssue) -> Result<crate::Added> {
         shelbi_core::validate_task_id(&spec.id)?;
         let ctx = self.ctx()?;
         let f = &ctx.filters;
@@ -962,7 +962,7 @@ impl IssueStore for LinearStore {
         let assignees = tf.tracker_assignees.clone();
         let mut issue = tf.task;
         issue.assigned_to = None;
-        Ok((issue, assignees))
+        Ok(crate::Added { issue, tracker_assignees: assignees, notes: Vec::new(), warnings: Vec::new() })
     }
 
     fn viewer_login(&self) -> Option<String> {

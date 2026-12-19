@@ -4048,6 +4048,7 @@ mod tests {
             remote_search: true,
             tracker: Default::default(),
             connection: None,
+            new_issue: None,
         });
         app.apply_board_data(data);
         app.apply_closed_page(Ok(closed(

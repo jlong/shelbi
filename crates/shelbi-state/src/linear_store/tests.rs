@@ -339,7 +339,8 @@ fn add_applies_every_filter_and_shelbi_fields_survive_a_reread() {
     s.depends_on = vec!["eng-9".into()];
     s.pr = Some(IssuePr::new(42, Some("https://github.com/o/r/pull/42".into())));
     s.params.insert("estimate".into(), yaml_serde::Value::from("2h"));
-    let (issue, assignees) = store.add_with_assignees(s).unwrap();
+    let added = store.add_with_assignees(s).unwrap();
+    let (issue, assignees) = (added.issue, added.tracker_assignees);
     assert_eq!(issue.id, "linear-store");
     assert_eq!(issue.column, Column::todo());
     assert_eq!(assignees, ["grace"]);
@@ -374,7 +375,7 @@ fn add_applies_every_filter_and_shelbi_fields_survive_a_reread() {
 fn add_assigns_the_viewer_without_an_assignee_filter_and_refuses_duplicates() {
     let env = env();
     let store = env.eng();
-    let (_, assignees) = store.add_with_assignees(spec("x", Column::backlog())).unwrap();
+    let assignees = store.add_with_assignees(spec("x", Column::backlog())).unwrap().tracker_assignees;
     assert_eq!(assignees, ["ada"]);
     let input = env.sim.calls("IssueCreate")[0].var("input").clone();
     assert_eq!(input["assigneeId"], "user-ada");

@@ -753,6 +753,11 @@ pub struct BoardProject {
     /// `None` on the local board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The board rules as the New task dialog offers them (which rule a new
+    /// tracker issue goes under, what it gets, the choices it needs). `None`
+    /// with no rules to meet, and from a far machine too old to send them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_issue: Option<shelbi_core::matching::NewIssueOptions>,
 }
 
 /// How the open-board read went.
@@ -828,6 +833,7 @@ pub fn read_open_board(project: &str) -> BoardRead {
             ),
             tracker: p.issue_tracker.backend,
             connection: crate::tracker_connect::source_name(&p.issue_tracker),
+            new_issue: shelbi_state::board_rules::new_issue_options(project, &p.issue_tracker),
             workspaces: p.workspaces.into_iter().map(|w| w.name).collect(),
         });
     let state_snapshot = shelbi_state::read_state(project).ok();
@@ -1189,6 +1195,8 @@ pub struct BoardInput {
     pub search_hits: Vec<IssueFile>,
     /// The active issues' estimates, as last read ([`BoardRead::estimates`]).
     pub estimates: Vec<shelbi_state::awareness::Estimate>,
+    /// See [`BoardProject::new_issue`].
+    pub new_issue: Option<shelbi_core::matching::NewIssueOptions>,
 }
 
 impl Default for BoardInput {
@@ -1212,6 +1220,7 @@ impl Default for BoardInput {
             connection: None,
             search_hits: Vec::new(),
             estimates: Vec::new(),
+            new_issue: None,
         }
     }
 }
@@ -1239,6 +1248,7 @@ impl BoardInput {
                 self.remote_search = p.remote_search;
                 self.tracker = p.tracker;
                 self.connection = p.connection;
+                self.new_issue = p.new_issue;
             }
             None => {
                 self.default_workflow_name = DEFAULT_WORKFLOW_NAME.to_string();
@@ -1248,6 +1258,7 @@ impl BoardInput {
                 self.remote_search = false;
                 self.tracker = shelbi_core::IssueTrackerBackend::FileSystem;
                 self.connection = None;
+                self.new_issue = None;
             }
         }
         self.workspace_filter = read

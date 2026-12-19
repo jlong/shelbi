@@ -1247,6 +1247,43 @@ mod cli_tests {
         }
     }
 
+    /// The board-rule flags on `issue add` and `issue track` parse into the
+    /// rule and picks the daemon's add takes; `--tracker-project` is the
+    /// tracker's project, never the global `--project`.
+    #[test]
+    fn issue_add_and_track_parse_the_board_rule_flags() {
+        use commands::issue::IssueCmd;
+        use shelbi_proto::control::{FieldPick, RuleAsk};
+        let pick = |f: &str, v: &str| FieldPick { field: f.into(), value: v.into() };
+
+        let cli = Cli::parse_from([
+            "shelbi", "-p", "alpha", "issue", "add", "Title", "--rule", "My work", "--label", "bug", "--label",
+            "from-support", "--assignee", "me", "--tracker-project", "Desktop", "--milestone", "v1", "--type",
+            "Feature",
+        ]);
+        assert_eq!(cli.project.as_deref(), Some("alpha"));
+        let Some(Cmd::Issue { cmd: IssueCmd::Add(args) }) = cli.cmd else { panic!("expected Issue::Add") };
+        assert_eq!(
+            args.rule.ask(),
+            RuleAsk {
+                rule: Some("My work".into()),
+                picks: vec![
+                    pick("label", "bug"),
+                    pick("label", "from-support"),
+                    pick("assignee", "me"),
+                    pick("project", "Desktop"),
+                    pick("milestone", "v1"),
+                    pick("type", "Feature"),
+                ],
+            }
+        );
+
+        let cli = Cli::parse_from(["shelbi", "issue", "track", "t1", "--rule", "Triage"]);
+        let Some(Cmd::Issue { cmd: IssueCmd::Track { id, rule } }) = cli.cmd else { panic!("expected Issue::Track") };
+        assert_eq!(id, "t1");
+        assert_eq!(rule.ask(), RuleAsk { rule: Some("Triage".into()), picks: Vec::new() });
+    }
+
     /// `shelbi issue edit <id>` with no field flags parses into an `EditArgs`
     /// whose optional fields are all unset — the signal `edit` uses to fall
     /// back to `$EDITOR`. With field flags, the two-value `--sub`/`--sub-regex`

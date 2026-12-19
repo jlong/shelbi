@@ -106,6 +106,7 @@ use shelbi_core::{
 };
 
 use crate::issue_store::{BoardRead, Cursor, IssueChange, IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, StatusMove};
+use shelbi_core::matching::Field;
 use crate::{resolve_github_token_by_name, IssueFile, SecretToken};
 use shelbi_core::Issue;
 
@@ -1090,11 +1091,23 @@ impl IssueStore for GitHubStore {
     }
 
     fn add(&self, spec: NewIssue) -> Result<Issue> {
-        Ok(self.add_with_assignees(spec)?.0)
+        Ok(self.add_with_assignees(spec)?.issue)
     }
 
-    fn add_with_assignees(&self, spec: NewIssue) -> Result<(Issue, Vec<String>)> {
+    fn add_with_assignees(&self, mut spec: NewIssue) -> Result<crate::Added> {
         shelbi_core::validate_task_id(&spec.id)?;
+        // Under board rules, plan the issue before anything is written: a
+        // create no rule would show is refused here, with what's missing
+        // (`Plans/tracker-matching-rules.md` §3.2, U7).
+        let viewer = self.resolve_viewer_login();
+        let planned = match spec.rule_ask.take() {
+            Some(ask) => Some(self.plan_create(&ask, &spec.column, viewer.as_deref())?),
+            None => None,
+        };
+        let milestone = match planned.as_ref().and_then(|(p, _)| p.names(Field::Milestone).into_iter().next()) {
+            Some(title) => Some(self.milestone_number(&title)?),
+            None => None,
+        };
         // A card that already exists (same shelbi id) must not be silently
         // duplicated into a second issue — `add` is create-exclusive, matching
         // the filesystem backend's no-overwrite guarantee.
@@ -1134,8 +1147,11 @@ impl IssueStore for GitHubStore {
         // written into the fenced metadata block. If the login can't be resolved
         // (an unauthenticated token, offline), create it unassigned with a warning
         // rather than failing the create; it simply won't be Zen-eligible.
-        let assignee = self.resolve_viewer_login();
-        if assignee.is_none() {
+        let assignee = match &planned {
+            Some((plan, _)) if !plan.assigns_me() => None,
+            _ => viewer,
+        };
+        if assignee.is_none() && planned.as_ref().is_none_or(|(p, _)| p.assigns_me()) {
             tracing::warn!(
                 repo = %self.repo,
                 id = %spec.id,
@@ -1152,6 +1168,22 @@ impl IssueStore for GitHubStore {
         ];
         if let Some(login) = &assignee {
             fields.push(("assignees[]", login.clone()));
+        }
+        if let Some((plan, _)) = &planned {
+            for label in plan.names(Field::Label) {
+                fields.push(("labels[]", label));
+            }
+            for login in plan.names(Field::Assignee) {
+                if assignee.as_ref().is_none_or(|me| !me.eq_ignore_ascii_case(&login)) {
+                    fields.push(("assignees[]", login));
+                }
+            }
+            if let Some(kind) = plan.names(Field::Type).into_iter().next() {
+                fields.push(("type", kind));
+            }
+        }
+        if let Some(number) = milestone {
+            fields.push(("milestone", number.to_string()));
         }
         let created: GhIssue = match self.api_send(
             "POST",
@@ -1193,6 +1225,8 @@ impl IssueStore for GitHubStore {
         // seeds the published index's id→number map for other processes before
         // the next daemon tick; a terminal card stays off the open index.
         self.remember_number(&spec.id, created.number);
+        let column_name = spec.column.to_string();
+        let created_facts = created.rule_facts(&self.repo);
         if !is_terminal(&spec.column) {
             let _ = crate::board_index::record_board_index_number(
                 &self.project,
@@ -1258,7 +1292,16 @@ impl IssueStore for GitHubStore {
         tf.task.assigned_to = crate::get_task_assignment(&self.project, &tf.task.id)?;
         self.publish_write(&tf, created.number);
 
-        Ok((issue, tf.tracker_assignees))
+        let mut added = crate::Added {
+            issue,
+            tracker_assignees: tf.tracker_assignees,
+            notes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if let Some((plan, res)) = planned {
+            self.check_created(&plan, &res, created_facts, &column_name, created.number, created.node_id.as_deref(), &mut added);
+        }
+        Ok(added)
     }
 
     fn viewer_login(&self) -> Option<String> {
@@ -4121,6 +4164,173 @@ const CLOSED_PAGE_SIZE: usize = 50;
 /// repository with a long history and a narrow rule.
 const RULED_CLOSED_PAGES: usize = 4;
 
+// --- new issues under the board rules (`Plans/tracker-matching-rules.md` §3.2) ---
+
+impl GitHubStore {
+    /// The resolution a create plans with: the board read's, built without an
+    /// API call from the last name check, the last scan (projects by title) and
+    /// `viewer` for `me`.
+    pub(crate) fn creation_resolution(&self, viewer: Option<&str>) -> shelbi_core::matching::Resolution {
+        if self.rules.is_empty() {
+            // No rules: nothing to resolve but the creator, and no cache to read.
+            return crate::board_rules::github_resolution(&[], viewer, None, &[]);
+        }
+        let scan = crate::board_rules::read_tracker_scan(&self.project)
+            .filter(|s| s.serves(&self.scan_identity(), false))
+            .map(|s| s.issues)
+            .unwrap_or_default();
+        crate::board_rules::github_resolution(&self.rules, viewer, self.rules_check().as_ref(), &scan)
+    }
+
+    /// Plan a new issue in `column` under the rules, or refuse it with what is
+    /// missing and how to fix it.
+    fn plan_create(
+        &self,
+        ask: &crate::RuleAsk,
+        column: &Column,
+        viewer: Option<&str>,
+    ) -> Result<(shelbi_core::matching::NewIssuePlan, shelbi_core::matching::Resolution)> {
+        use shelbi_core::matching::{plan_new_issue, NewIssueAsk};
+        let res = self.creation_resolution(viewer);
+        let ask_ = NewIssueAsk { rule: ask.rule.as_deref(), picks: &ask.picks, status: column.as_str() };
+        let plan = plan_new_issue(&self.rules, &res, shelbi_core::IssueTrackerBackend::Github, ask_)
+            .map_err(|refusal| Error::Other(refusal.message(ask.style)))?;
+        Ok((plan, res))
+    }
+
+    /// The number of the repository's milestone titled `title`
+    /// (case-insensitive), open or closed.
+    fn milestone_number(&self, title: &str) -> Result<i64> {
+        #[derive(Deserialize)]
+        struct Milestone {
+            number: i64,
+            #[serde(default)]
+            title: String,
+        }
+        let path = format!("repos/{}/milestones", self.repo);
+        let args: Vec<&str> = vec![
+            "api", "--include", "-H", GH_REST_API_VERSION_HEADER, "-X", "GET", &path, "--paginate", "-f",
+            "state=all", "-f", "per_page=100", "--jq", ".[]",
+        ];
+        let out = (self.gh)(&args)?;
+        let milestones: Vec<Milestone> = parse_jsonl(&out)?;
+        milestones
+            .iter()
+            .find(|m| m.title.trim().eq_ignore_ascii_case(title.trim()))
+            .map(|m| m.number)
+            .ok_or_else(|| {
+                let known: Vec<&str> = milestones.iter().map(|m| m.title.as_str()).collect();
+                Error::Other(if known.is_empty() {
+                    format!("{} has no milestone named `{title}` (it has no milestones)", self.repo)
+                } else {
+                    format!("{} has no milestone named `{title}`; it has {}", self.repo, known.join(", "))
+                })
+            })
+    }
+
+    /// Add issue node `content` to the GitHub Project (v2) `name` names (its
+    /// title or `owner/number`), answering the project as a fact.
+    fn add_to_project(
+        &self,
+        name: &str,
+        res: &shelbi_core::matching::Resolution,
+        content: Option<&str>,
+    ) -> Result<shelbi_core::matching::FactRef> {
+        use crate::board_rules::github_id;
+        let content = content.ok_or_else(|| Error::Other("GitHub didn't answer the new issue's node id".into()))?;
+        let wanted = res
+            .ids(Field::Project, name)
+            .and_then(|ids| ids.first().cloned())
+            .unwrap_or_else(|| github_id(name));
+        const QUERY: &str = "query NewIssueProjects($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n    projectsV2(first: 100) { nodes { id number title owner { ... on Organization { login } ... on User { login } } } }\n  }\n}\n";
+        let data = self.graphql_value(QUERY)?;
+        let mut found: Option<(String, shelbi_core::matching::FactRef)> = None;
+        for node in data["repository"]["projectsV2"]["nodes"].as_array().into_iter().flatten() {
+            let project: GhProject = serde_json::from_value(node.clone()).unwrap_or_default();
+            let fact = project.fact(&self.repo);
+            if fact.id == wanted || github_id(&project.title) == wanted {
+                if let Some(id) = node["id"].as_str() {
+                    found = Some((id.to_string(), fact));
+                    break;
+                }
+            }
+        }
+        let (project_id, fact) =
+            found.ok_or_else(|| Error::Other(format!("{} can't see a project named `{name}`", self.repo)))?;
+        const MUTATION: &str = "mutation AddToProject($project: ID!, $content: ID!) {\n  addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } }\n}\n";
+        let query_arg = format!("query={MUTATION}");
+        let project_arg = format!("project={project_id}");
+        let content_arg = format!("content={content}");
+        let out = (self.gh)(&["api", "graphql", "-f", &query_arg, "-f", &project_arg, "-f", &content_arg])?;
+        let value: serde_json::Value = serde_json::from_str(out.trim())
+            .map_err(|e| Error::Other(format!("gh returned unparseable JSON: {e}")))?;
+        if let Some(errors) = value.get("errors").filter(|e| !e.is_null()) {
+            return Err(Error::Other(format!("GitHub GraphQL errors: {errors}")));
+        }
+        Ok(fact)
+    }
+
+    /// After a create under a rule: add it to the plan's projects, then
+    /// evaluate the issue GitHub answered against the rules. On the board,
+    /// say which rule holds it; not (GitHub dropped a label or an assignee the
+    /// account may not set), the create stands and a warning says what didn't
+    /// take and what to fix.
+    #[allow(clippy::too_many_arguments)]
+    fn check_created(
+        &self,
+        plan: &shelbi_core::matching::NewIssuePlan,
+        res: &shelbi_core::matching::Resolution,
+        mut facts: shelbi_core::matching::IssueFacts,
+        column: &str,
+        number: i64,
+        node_id: Option<&str>,
+        added: &mut crate::Added,
+    ) {
+        use crate::board_rules::github_id;
+        use shelbi_core::matching::{evaluate, FactRef, Value};
+        for name in plan.names(Field::Project) {
+            match self.add_to_project(&name, res, node_id) {
+                Ok(fact) => facts.projects.push(fact),
+                Err(e) => added.warnings.push(format!("couldn't add #{number} to project {name}: {e}")),
+            }
+        }
+        facts.status = Some(FactRef::new(github_id(column), column));
+        let m = evaluate(&self.rules, &facts, res);
+        if m.on_board {
+            added.notes.extend(plan.note());
+            return;
+        }
+        let has = |refs: &[FactRef], name: &str| refs.iter().any(|r| r.id == github_id(name) || r.name.eq_ignore_ascii_case(name));
+        let missing: Vec<String> = plan
+            .set
+            .iter()
+            .filter(|n| match (&n.field, &n.value) {
+                (Field::Label, Value::Name(l)) => !has(&facts.labels, l),
+                (Field::Assignee, Value::Name(u)) => !has(&facts.assignees, u),
+                (Field::Assignee, Value::Me) => res.me.as_ref().is_some_and(|me| !has(&facts.assignees, me)),
+                (Field::Milestone, Value::Name(t)) => !facts.milestone.as_ref().is_some_and(|m| has(std::slice::from_ref(m), t)),
+                (Field::Type, Value::Name(t)) => !facts.issue_type.as_ref().is_some_and(|m| has(std::slice::from_ref(m), t)),
+                (Field::Project, Value::Name(p)) => !has(&facts.projects, p),
+                _ => false,
+            })
+            .map(shelbi_core::matching::Need::describe)
+            .collect();
+        let rule = plan.rule.as_deref().map(|r| format!("board rule \u{201c}{r}\u{201d}")).unwrap_or_else(|| "the board rules".into());
+        added.warnings.push(if missing.is_empty() {
+            format!("#{number} was created, but it doesn't match {rule}, so it won't show on the board.")
+        } else {
+            format!(
+                "#{number} was created, but GitHub didn't keep {}, so it doesn't match {rule} and won't show on \
+                 the board. Set {} on the issue in GitHub (an account without push access to {} can't set labels, \
+                 assignees or milestones on a new issue).",
+                missing.join(", "),
+                if missing.len() == 1 { "it" } else { "them" },
+                self.repo
+            )
+        });
+    }
+}
+
 // --- board rules on the board read (`Plans/tracker-matching-rules.md` §2.2) ---
 
 impl GitHubStore {
@@ -5285,6 +5495,7 @@ impl GhIssueNode {
     fn into_gh_issue(self) -> GhIssue {
         GhIssue {
             number: self.number,
+            node_id: None,
             title: self.title,
             body: self.body,
             state: self.state.to_ascii_lowercase(),
@@ -5368,6 +5579,10 @@ fn summarize_graphql_errors(errors: &[serde_json::Value]) -> String {
 #[derive(Debug, Deserialize)]
 struct GhIssue {
     number: i64,
+    /// The issue's GraphQL node id (REST's `node_id`), for adding a new issue
+    /// to a GitHub Project. Defaulted: the GraphQL board read doesn't select it.
+    #[serde(default)]
+    node_id: Option<String>,
     title: String,
     #[serde(default)]
     body: Option<String>,
@@ -7254,9 +7469,10 @@ pub(crate) mod tests {
             }
             Ok(String::new())
         });
-        let (issue, assignees) = store
+        let added = store
             .add_with_assignees(NewIssue::new("do-thing", "T", Column::todo(), "b"))
             .expect("the create still succeeds");
+        let (issue, assignees) = (added.issue, added.tracker_assignees);
         assert!(assignees.is_empty());
         let warning =
             crate::ownership::creation_warning(&ownership_cfg(), &store, &issue.id, &assignees)
@@ -8048,6 +8264,7 @@ pub(crate) mod tests {
     fn column_maps_open_issue_with_terminal_label_to_backlog() {
         let mk = |label: &str| GhIssue {
             number: 1,
+            node_id: None,
             title: "T".into(),
             body: None,
             state: "open".into(),
@@ -8079,6 +8296,7 @@ pub(crate) mod tests {
         // `state_reason: completed` never flips a `canceled` card back to `done`.
         let gh = GhIssue {
             number: 1,
+            node_id: None,
             title: "T".into(),
             body: None,
             state: "closed".into(),
@@ -8126,6 +8344,7 @@ pub(crate) mod tests {
         let (store, _calls) = recording_store("", "", "", "");
         let gh = GhIssue {
             number: 1332,
+            node_id: None,
             title: "Filed straight on github.com".into(),
             body: None,
             state: "open".into(),
@@ -12630,3 +12849,7 @@ pub(crate) mod tests {
         assert!(matches!(err, Error::Command { .. }), "a 500 surfaces as a command error: {err:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "github_store_create_tests.rs"]
+mod create_tests;

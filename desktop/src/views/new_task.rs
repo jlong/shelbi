@@ -178,6 +178,13 @@ impl NewTaskDialog {
         dialog
     }
 
+    /// The board rules a new tracker issue meets (the board read's
+    /// [`shelbi_app::board::BoardProject::new_issue`]): the Board rule picker
+    /// offers them.
+    pub fn set_rules(&mut self, rules: Option<shelbi_core::matching::NewIssueOptions>) {
+        self.form.set_rules(rules);
+    }
+
     #[cfg(test)]
     pub fn form(&self) -> &NewTaskForm {
         &self.form
@@ -390,6 +397,7 @@ impl NewTaskDialog {
                 Menu::Workflow => model::WORKFLOW_LABEL,
                 Menu::Status => model::STATUS_LABEL,
                 Menu::Priority => model::PRIORITY_LABEL,
+                Menu::Rule => model::RULE_LABEL,
             };
             // Status's glyph sits in the Left Icon slot, ahead of the label;
             // the chevron in the Right Icon slot at the far side.
@@ -423,6 +431,7 @@ impl NewTaskDialog {
                     Menu::Workflow => "new-task-workflow-menu",
                     Menu::Status => "new-task-status-menu",
                     Menu::Priority => "new-task-priority-menu",
+                    Menu::Rule => "new-task-rule-menu",
                 },
                 button,
                 move |cx| {
@@ -445,14 +454,48 @@ impl NewTaskDialog {
         let workflow = picker(Menu::Workflow, "new-task-workflow", &m.workflow, &m.workflows, self, cx);
         let status = picker(Menu::Status, "new-task-status", &m.status, &m.statuses, self, cx);
         let priority = picker(Menu::Priority, "new-task-priority", &m.priority, &m.priorities, self, cx);
-        div()
+        let row = div()
             .flex()
             .flex_row()
             .gap(px(12.0))
             .w_full()
             .child(div().flex_1().min_w_0().child(field(model::WORKFLOW_LABEL, workflow, theme)))
             .child(div().flex_1().min_w_0().child(field(model::STATUS_LABEL, status, theme)))
-            .child(div().flex_1().min_w_0().child(field(model::PRIORITY_LABEL, priority, theme)))
+            .child(div().flex_1().min_w_0().child(field(model::PRIORITY_LABEL, priority, theme)));
+        // The Board rule, across the row under them, with what the new issue
+        // gets (or still needs) under it.
+        let Some(rule) = m.rule.as_deref() else {
+            return div().flex().flex_col().gap(px(20.0)).w_full().child(row);
+        };
+        let rule_picker = picker(Menu::Rule, "new-task-rule", rule, &m.rules, self, cx);
+        let note_color = if m.rule_needed || (!m.can_create && m.rules.is_empty()) {
+            theme.warning
+        } else {
+            theme.muted
+        };
+        let rule_field = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(label(model::RULE_LABEL, theme))
+                    .when(m.rule_needed, |d| d.child(div().type_style(Type::BaseMedium).text_color(theme.warning).child("*"))),
+            )
+            .child(rule_picker)
+            .children(m.rule_note.clone().map(|note| {
+                div()
+                    .debug_selector(|| "new-task-rule-note".into())
+                    .type_style(Type::Small)
+                    .text_color(note_color)
+                    .child(note)
+            }));
+        div().flex().flex_col().gap(px(20.0)).w_full().child(row).child(rule_field)
     }
 
     /// The Description: the multi-line box, the divider's edge at rest and
@@ -627,6 +670,7 @@ fn menu_row(menu: Menu, i: usize, option: &NewTaskOption, lit: bool, theme: &The
             Menu::Workflow => "workflow",
             Menu::Status => "status",
             Menu::Priority => "priority",
+            Menu::Rule => "rule",
         }
     );
     style::menu_row(id, lit, theme)

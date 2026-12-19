@@ -153,10 +153,10 @@ pub use error_log::{
 pub use issue_store::{
     cached_tracker_store, is_terminal_column, issue_store_for, issue_store_for_project, raw_issue_store_for,
     raw_issue_store, resolve_issue_store, BoardRead, BoardState, ClosedPage, Cursor, FileSystemStore, IssueChange,
-    IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, StatusMove,
+    Added, IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, RuleAsk, StatusMove,
 };
 pub use issue_move::{
-    issue_workflow_tracked, local_issues_staying, move_issue_home, move_refusal, workflow_move_candidates, HomeTarget,
+    issue_workflow_tracked, local_issues_staying, move_issue_home, move_issue_home_with, move_refusal, workflow_move_candidates, HomeTarget,
     MovedHome,
 };
 pub use migrated_leftovers::{archive_local_issues, heal_migrated_leftovers, leftover_ids, ArchivedLeftovers};

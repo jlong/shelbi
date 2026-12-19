@@ -44,6 +44,7 @@ fn recorder(seen: Arc<Mutex<Vec<(String, CreateRequest)>>>, write_up: WriteUp) -
             id: Some("write-docs".into()),
             title: request.title().to_string(),
             write_up: if request.write_up { write_up.clone() } else { WriteUp::NotAsked },
+            handed_off: false,
         })
     })
 }

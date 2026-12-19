@@ -29,11 +29,13 @@ impl Need {
         Need { field, value }
     }
 
-    fn same(&self, other: &Need) -> bool {
+    /// The same field and value (names compared case-insensitively).
+    pub fn same(&self, other: &Need) -> bool {
         self.field == other.field && same_value(&self.value, &other.value)
     }
 
-    fn is_empty_value(&self) -> bool {
+    /// The field is to be left empty (`unassigned`, `none`).
+    pub fn is_empty_value(&self) -> bool {
         matches!(self.value, Value::NoneSet | Value::Unassigned)
     }
 
@@ -152,6 +154,15 @@ impl Creation {
         }));
         parts.extend(self.avoid.iter().map(|n| format!("not {}", n.describe())));
         parts.join(" · ")
+    }
+
+    /// Every way to settle this creation's either/or choices: one creation
+    /// per combination of options, each with no choices left and the options
+    /// that clash with the rest pruned. A creation with no choices is its own
+    /// only alternative; one with blockers has none.
+    pub fn alternatives(&self, backend: IssueTrackerBackend) -> Vec<Creation> {
+        let res = Resolution::default();
+        Ctx { res: &res, backend }.alternatives(self.clone())
     }
 
     fn blocked(blocker: Blocker) -> Self {
@@ -340,6 +351,33 @@ impl Ctx<'_> {
             },
             _ => None,
         }
+    }
+
+    fn alternatives(&self, c: Creation) -> Vec<Creation> {
+        if !c.is_creatable() {
+            return Vec::new();
+        }
+        if c.choices.is_empty() {
+            return vec![c];
+        }
+        let mut rest = c;
+        let first = rest.choices.remove(0);
+        let mut out: Vec<Creation> = Vec::new();
+        for option in first.options {
+            let joined = Creation {
+                set: rest.set.iter().chain(&option.set).cloned().collect(),
+                open: rest.open.iter().chain(&option.open).cloned().collect(),
+                avoid: rest.avoid.iter().chain(&option.avoid).cloned().collect(),
+                choices: rest.choices.iter().chain(&option.choices).cloned().collect(),
+                blockers: option.blockers,
+            };
+            for alt in self.alternatives(self.normalize(joined)) {
+                if !out.contains(&alt) {
+                    out.push(alt);
+                }
+            }
+        }
+        out
     }
 
     /// Every part at once.

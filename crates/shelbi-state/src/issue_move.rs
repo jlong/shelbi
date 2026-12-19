@@ -83,6 +83,8 @@ pub struct MovedHome {
     pub comments: usize,
     /// Steps that didn't finish but don't undo the move, one line each.
     pub warnings: Vec<String>,
+    /// What the tracker create has to say: the board rule it went under.
+    pub notes: Vec<String>,
 }
 
 /// The tracker's display name: `Linear`, `GitHub`.
@@ -173,19 +175,34 @@ fn split_store(project: &str) -> Result<(SplitStore, IssueTrackerBackend)> {
     Ok((SplitStore::new(project, tracker), cfg.backend))
 }
 
-/// Move issue `id` of `project` to `to`. See the module docs.
-pub fn move_issue_home(project: &str, id: &str, to: HomeTarget) -> Result<MovedHome> {
+/// Move issue `id` of `project` to `to`. See the module docs. Into the
+/// tracker, a new tracker issue is created under the board rules with
+/// `rule_ask` (the default rule when `None`), and refused when no rule would
+/// show it (`Plans/tracker-matching-rules.md` §3.7).
+pub fn move_issue_home(project: &str, id: &str, to: HomeTarget, rule_ask: Option<crate::RuleAsk>) -> Result<MovedHome> {
     let (split, backend) = split_store(project)?;
-    move_issue_home_in(project, &split, backend, id, to)
+    move_issue_home_with(project, &split, backend, id, to, rule_ask.unwrap_or_else(crate::RuleAsk::cli))
 }
 
-/// [`move_issue_home`] over an explicit store (tests).
+/// [`move_issue_home`] over an explicit store (tests), with the default rule.
 pub fn move_issue_home_in(
     project: &str,
     split: &SplitStore,
     backend: IssueTrackerBackend,
     id: &str,
     to: HomeTarget,
+) -> Result<MovedHome> {
+    move_issue_home_with(project, split, backend, id, to, crate::RuleAsk::cli())
+}
+
+/// [`move_issue_home`] over an explicit store and rule ask.
+pub fn move_issue_home_with(
+    project: &str,
+    split: &SplitStore,
+    backend: IssueTrackerBackend,
+    id: &str,
+    to: HomeTarget,
+    rule_ask: crate::RuleAsk,
 ) -> Result<MovedHome> {
     shelbi_core::validate_task_id(id)?;
     let tf = split
@@ -210,7 +227,7 @@ pub fn move_issue_home_in(
         )));
     }
     match to {
-        HomeTarget::Tracker => to_tracker(project, split, tf),
+        HomeTarget::Tracker => to_tracker(project, split, tf, rule_ask),
         HomeTarget::Local => to_local(project, split, tf),
     }
 }
@@ -235,13 +252,14 @@ fn tracker_params(tf: &IssueFile) -> BTreeMap<String, yaml_serde::Value> {
         .collect()
 }
 
-fn to_tracker(project: &str, split: &SplitStore, tf: IssueFile) -> Result<MovedHome> {
+fn to_tracker(project: &str, split: &SplitStore, tf: IssueFile, rule_ask: crate::RuleAsk) -> Result<MovedHome> {
     let id = tf.task.id.clone();
     let tracker = split.tracker();
     let local = split.local();
     let comments = local.list_comments(&id)?;
     let position = merged_position(split, &tf);
     let mut warnings = Vec::new();
+    let mut notes = Vec::new();
 
     // A copy left behind when the issue was made local is reopened, so the
     // tracker keeps one issue (and its identifier) per id.
@@ -300,7 +318,10 @@ fn to_tracker(project: &str, split: &SplitStore, tf: IssueFile) -> Result<MovedH
         // Created at the end of the tracker's column, then put back in its
         // place in the merged column below.
         spec.priority = None;
-        tracker.add_with_assignees(spec)?;
+        spec.rule_ask = Some(rule_ask);
+        let added = tracker.add_with_assignees(spec)?;
+        warnings.extend(added.warnings);
+        notes.extend(added.notes);
         for c in &comments {
             if let Err(e) = tracker.add_comment(&id, &crate::issue_migrate::migrated_comment_body(c)) {
                 return Err(Error::Other(format!(
@@ -346,6 +367,7 @@ fn to_tracker(project: &str, split: &SplitStore, tf: IssueFile) -> Result<MovedH
         reopened,
         comments: copied,
         warnings,
+        notes,
     })
 }
 
@@ -415,6 +437,7 @@ fn to_local(project: &str, split: &SplitStore, tf: IssueFile) -> Result<MovedHom
         reopened: false,
         comments: copied,
         warnings,
+        notes: Vec::new(),
     })
 }
 

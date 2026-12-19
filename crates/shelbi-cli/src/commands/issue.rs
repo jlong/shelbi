@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use shelbi_state::IssueStore;
 use shelbi_core::{Column, Issue, IssueTrackerBackend};
-use shelbi_proto::control::{AddSpec, EditSpec, IssueHomeTarget, MutationKind, SubOp};
+use shelbi_proto::control::{AddSpec, EditSpec, FieldPick, IssueHomeTarget, MutationKind, RuleAsk, SubOp};
 
 use super::{mutate_client, require_project};
 use shelbi_state::awareness;
@@ -180,7 +180,11 @@ pub enum IssueCmd {
     /// Move a local issue into the project's tracker (GitHub, Linear),
     /// keeping its id, branch, status and comments. Refused while a
     /// workspace is working on it.
-    Track { id: String },
+    Track {
+        id: String,
+        #[command(flatten)]
+        rule: RuleArgs,
+    },
     /// Move a tracker issue onto Shelbi's own board, keeping its id, branch,
     /// status and comments. The tracker copy is canceled (closed as not
     /// planned on GitHub) with a comment saying so, and hidden from the
@@ -263,6 +267,49 @@ pub struct AddArgs {
     /// server's URL; a URL with a scheme or host is refused.
     #[arg(long = "review-path", value_name = "PATH")]
     pub review_path: Option<String>,
+    #[command(flatten)]
+    pub rule: RuleArgs,
+}
+
+/// How a new tracker issue meets the project's board rules
+/// (`issue_tracker.<tracker>.rules`). A tracker issue no enabled rule would
+/// show on the board is refused, with what's missing and how to fix it.
+#[derive(Debug, Default, ClapArgs)]
+pub struct RuleArgs {
+    /// Create it under this board rule, applying what the rule needs
+    /// (labels, assignee, project, ...). Without it, the first rule the
+    /// issue can meet is used.
+    #[arg(long = "rule", value_name = "NAME")]
+    pub rule: Option<String>,
+    /// A tracker label to set. Repeat for several.
+    #[arg(long = "label", value_name = "NAME")]
+    pub labels: Vec<String>,
+    /// Who to assign it to in the tracker: a login, `me`, or `unassigned`.
+    #[arg(long = "assignee", value_name = "WHO")]
+    pub assignee: Option<String>,
+    /// The tracker project to add it to (a GitHub Project's title). Repeat
+    /// for several. Not the Shelbi project, which is `--project`.
+    #[arg(long = "tracker-project", value_name = "NAME")]
+    pub tracker_projects: Vec<String>,
+    /// The tracker milestone to set.
+    #[arg(long = "milestone", value_name = "NAME")]
+    pub milestone: Option<String>,
+    /// The tracker issue type to set (GitHub issue types).
+    #[arg(long = "type", value_name = "NAME")]
+    pub issue_type: Option<String>,
+}
+
+impl RuleArgs {
+    /// The rule and picks as the daemon's add takes them.
+    pub fn ask(self) -> RuleAsk {
+        let pick = |field: &str, value: String| FieldPick { field: field.to_string(), value };
+        let mut picks: Vec<FieldPick> = self.labels.into_iter().map(|v| pick("label", v)).collect();
+        picks.extend(self.assignee.map(|v| pick("assignee", v)));
+        picks.extend(self.tracker_projects.into_iter().map(|v| pick("project", v)));
+        picks.extend(self.milestone.map(|v| pick("milestone", v)));
+        picks.extend(self.issue_type.map(|v| pick("type", v)));
+        RuleAsk { rule: self.rule, picks }
+    }
 }
 
 #[derive(Debug, ClapArgs)]
@@ -467,8 +514,8 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
         IssueCmd::Prio(args) => prio(&project, args),
         IssueCmd::Edit(args) => edit(&project, args),
         IssueCmd::Rm { id } => rm(&project, &id),
-        IssueCmd::Track { id } => move_home(&project, &id, IssueHomeTarget::Tracker),
-        IssueCmd::Untrack { id } => move_home(&project, &id, IssueHomeTarget::Local),
+        IssueCmd::Track { id, rule } => move_home(&project, &id, IssueHomeTarget::Tracker, rule.ask()),
+        IssueCmd::Untrack { id } => move_home(&project, &id, IssueHomeTarget::Local, RuleAsk::default()),
         IssueCmd::Comment { id, text } => comment(&project, &id, &text),
     }
 }
@@ -647,6 +694,7 @@ fn add(project: &str, args: AddArgs) -> Result<()> {
         },
         reason: None,
         review_path: args.review_path,
+        rule_ask: args.rule.ask(),
     };
     mutate_client::run_mutation(project, "", MutationKind::Add(Box::new(spec)))
 }
@@ -1505,8 +1553,8 @@ fn rm(project: &str, id: &str) -> Result<()> {
 /// `shelbi issue track` / `untrack`: through the daemon, the same move the
 /// board's Move to Linear / Make local sends ([`shelbi_orchestrator::mutate`]'s
 /// `move-home`).
-fn move_home(project: &str, id: &str, to: IssueHomeTarget) -> Result<()> {
-    mutate_client::run_mutation(project, id, MutationKind::MoveHome { to })
+fn move_home(project: &str, id: &str, to: IssueHomeTarget, rule_ask: RuleAsk) -> Result<()> {
+    mutate_client::run_mutation(project, id, MutationKind::MoveHome { to, rule_ask })
 }
 
 #[cfg(test)]
@@ -1570,6 +1618,7 @@ mod tests {
             local: false,
             tracked: false,
             review_path: None,
+            rule: RuleArgs::default(),
         }
     }
 
