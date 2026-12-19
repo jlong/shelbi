@@ -1630,6 +1630,68 @@ mod tests {
         assert_eq!(km.global.dispatch(KeyChord::parse("f7").unwrap()), Some(GlobalAction::FocusBelow));
     }
 
+    /// The desktop's tab steps: ⇧⌘] and ⇧⌘[ on macOS; Ctrl+PageDown /
+    /// Ctrl+PageUp and Ctrl+Tab / Ctrl+Shift+Tab elsewhere, clear of the
+    /// pane focus keys (Ctrl+Shift+] and [).
+    #[test]
+    fn the_tab_steps_are_each_platforms_standard_keys() {
+        let (km, diags) = validate_keymaps_yaml("", None);
+        assert!(diags.is_empty(), "{diags:?}");
+        let at = |s: &str| km.global.dispatch(chord(s));
+        if cfg!(target_os = "macos") {
+            assert_eq!(at("super-shift-]"), Some(GlobalAction::NextTab));
+            assert_eq!(at("super-shift-["), Some(GlobalAction::PreviousTab));
+        } else {
+            assert_eq!(at("ctrl-page-down"), Some(GlobalAction::NextTab));
+            assert_eq!(at("ctrl-tab"), Some(GlobalAction::NextTab));
+            assert_eq!(at("ctrl-page-up"), Some(GlobalAction::PreviousTab));
+            assert_eq!(at("ctrl-shift-tab"), Some(GlobalAction::PreviousTab));
+            assert_eq!(at("ctrl-shift-]"), None);
+            assert_eq!(at("ctrl-shift-["), None);
+        }
+    }
+
+    /// The tab steps joined the global keys after people had a `keys.yaml`
+    /// (`next-prev-tab-keys`): one that already binds a chord of theirs to
+    /// something else loads with no new diagnostic and keeps its meaning.
+    #[test]
+    fn the_tab_steps_give_way_to_a_users_own_binding() {
+        let next = Action::Global(GlobalAction::NextTab);
+        let [first, second] = [next.default_chords()[0], *next.default_chords().last().unwrap()];
+
+        // The same mode: the Zen toggle on the first of them.
+        let yaml = format!("defaults:\n  global:\n    zen_toggle: '{first}'\n");
+        let (km, diags) = validate_keymaps_yaml(&yaml, None);
+        assert!(diags.is_empty(), "no collision: {diags:?}");
+        assert_eq!(km.global.dispatch(chord(first)), Some(GlobalAction::ZenToggle));
+        assert!(!km.chords(next).contains(&chord(first)));
+        assert_eq!(km.global.dispatch(chord(second)) == Some(GlobalAction::NextTab), first != second);
+
+        // A mode the global keys come before: no shadow warning, and the
+        // board keeps it.
+        let yaml = format!("defaults:\n  kanban:\n    refresh: [r, '{first}']\n");
+        let (km, diags) = validate_keymaps_yaml(&yaml, None);
+        assert!(diags.is_empty(), "no shadow: {diags:?}");
+        assert_eq!(km.global.dispatch(chord(first)), None);
+        assert_eq!(km.kanban.dispatch(chord(first)), Some(KanbanAction::Refresh));
+
+        // Binding the action itself is the user's say: it keeps its chord
+        // and collides as any other would.
+        let yaml = format!("defaults:\n  global:\n    next_tab: '{first}'\n    zen_toggle: '{first}'\n");
+        let (_, diags) = validate_keymaps_yaml(&yaml, None);
+        assert!(
+            diags.iter().any(|d| matches!(d, KeymapDiagnostic::Error { kind: ErrorKind::Collision, .. })),
+            "{diags:?}"
+        );
+        // Rebound elsewhere, the old chords are free.
+        let yaml = "defaults:\n  global:\n    next_tab: f7\n    previous_tab: [shift-f7]\n";
+        let (km, diags) = validate_keymaps_yaml(yaml, None);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(km.global.dispatch(chord(first)), None);
+        assert_eq!(km.global.dispatch(chord("f7")), Some(GlobalAction::NextTab));
+        assert_eq!(km.global.dispatch(chord("shift-f7")), Some(GlobalAction::PreviousTab));
+    }
+
     #[test]
     fn the_pane_defaults_are_the_plans_alt_chords() {
         let (km, _) = validate_keymaps_yaml("", None);

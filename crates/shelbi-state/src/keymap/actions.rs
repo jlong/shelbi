@@ -56,6 +56,12 @@ pub enum GlobalAction {
     /// (the Orchestrator, a workspace's agent, a review's Review agent): the
     /// provider chip's click, from the keyboard.
     SwitchProvider,
+    /// Select the next tab in the window, wrapping from the last to the
+    /// first. The desktop app's: the TUI has no tabs.
+    NextTab,
+    /// Select the previous tab in the window, wrapping from the first to
+    /// the last. The desktop app's, like [`GlobalAction::NextTab`].
+    PreviousTab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -239,6 +245,8 @@ impl Action {
                 GlobalAction::FocusBelow => "Focus the pane below (only between stacked panes)",
                 GlobalAction::FocusAbove => "Focus the pane above (only between stacked panes)",
                 GlobalAction::SwitchProvider => "Switch the shown session's provider (harness and model)",
+                GlobalAction::NextTab => "Select the next tab in the window (desktop app)",
+                GlobalAction::PreviousTab => "Select the previous tab in the window (desktop app)",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "Quit sidebar",
@@ -399,6 +407,8 @@ impl Action {
                 GlobalAction::FocusBelow => "Focus pane below",
                 GlobalAction::FocusAbove => "Focus pane above",
                 GlobalAction::SwitchProvider => "Switch provider",
+                GlobalAction::NextTab => "Next tab",
+                GlobalAction::PreviousTab => "Previous tab",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "Quit",
@@ -545,6 +555,13 @@ impl Action {
     ///
     /// [`KeyChord::parse`]: crate::keymap::KeyChord::parse
     pub fn default_chords(&self) -> &'static [&'static str] {
+        self.default_chords_for(cfg!(target_os = "macos"))
+    }
+
+    /// [`Action::default_chords`] on macOS (`macos`) or on Linux and
+    /// Windows, whatever the host: a test can check the other platforms'
+    /// defaults from a Mac.
+    pub fn default_chords_for(&self, macos: bool) -> &'static [&'static str] {
         match self {
             Action::Global(a) => match a {
                 GlobalAction::Quit => &["ctrl-c"],
@@ -561,6 +578,26 @@ impl Action {
                 // Ctrl chords are its programs', and Claude Code keeps Alt+P
                 // (its own model picker) and Alt+T.
                 GlobalAction::SwitchProvider => &["alt-s"],
+                // The desktop's tab steps, each platform's standard keys.
+                // macOS: ⇧⌘] and ⇧⌘[. Elsewhere Ctrl+Shift+] and [ (⇧⌘]
+                // by the desktop's ⌘ to Ctrl+Shift rule) are the pane focus
+                // keys, so Ctrl+PageDown / Ctrl+PageUp and Ctrl+Tab /
+                // Ctrl+Shift+Tab, as browsers and terminal emulators bind
+                // them. These defaults yield ([`Action::default_yields`]).
+                GlobalAction::NextTab => {
+                    if macos {
+                        &["super-shift-]"]
+                    } else {
+                        &["ctrl-page-down", "ctrl-tab"]
+                    }
+                }
+                GlobalAction::PreviousTab => {
+                    if macos {
+                        &["super-shift-["]
+                    } else {
+                        &["ctrl-page-up", "ctrl-shift-tab"]
+                    }
+                }
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => &["q", "ctrl-c"],
@@ -718,16 +755,25 @@ impl Action {
         }
     }
 
-    /// The mode this action belongs to — one of [`MODE_NAMES`].
     /// Whether this action's built-in chords give way to a user's: a default
     /// chord that `keys.yaml` binds to another action is dropped from this
     /// one (instead of the two colliding), unless `keys.yaml` sets this
     /// action itself. For defaults added after people already had a
-    /// `keys.yaml`: Ctrl+J and Ctrl+K, which some bound to their own use.
+    /// `keys.yaml`: Ctrl+J and Ctrl+K, and the tab steps' chords, which some
+    /// bound to their own use.
     pub const fn default_yields(&self) -> bool {
-        matches!(self, Action::Global(GlobalAction::FocusBelow | GlobalAction::FocusAbove))
+        matches!(
+            self,
+            Action::Global(
+                GlobalAction::FocusBelow
+                    | GlobalAction::FocusAbove
+                    | GlobalAction::NextTab
+                    | GlobalAction::PreviousTab
+            )
+        )
     }
 
+    /// The mode this action belongs to — one of [`MODE_NAMES`].
     pub const fn mode(&self) -> &'static str {
         match self {
             Action::Global(_) => "global",
@@ -762,6 +808,8 @@ impl Action {
                 GlobalAction::FocusBelow => "focus_below",
                 GlobalAction::FocusAbove => "focus_above",
                 GlobalAction::SwitchProvider => "switch_provider",
+                GlobalAction::NextTab => "next_tab",
+                GlobalAction::PreviousTab => "previous_tab",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "quit",
@@ -916,6 +964,8 @@ impl Action {
             GlobalAction::FocusBelow,
             GlobalAction::FocusAbove,
             GlobalAction::SwitchProvider,
+            GlobalAction::NextTab,
+            GlobalAction::PreviousTab,
         ];
         const SIDEBAR: &[SidebarAction] = &[
             SidebarAction::Quit,

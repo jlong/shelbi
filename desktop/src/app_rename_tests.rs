@@ -193,3 +193,21 @@ fn a_project_on_another_machine_is_renamed_there(cx: &mut TestAppContext) {
     assert_eq!(label(cx, h, FAR), "zed");
     assert_eq!(on_disk(PROJECT).display_label(), "zed", "written on its machine");
 }
+
+#[gpui::test]
+fn a_name_being_typed_keeps_the_tab_steps(cx: &mut TestAppContext) {
+    let (_home, _f, h) = setup(cx, "rn-steps", "alpha");
+    double_click(cx, h, "tab-alpha");
+    assert_eq!(editing(cx, h), Some("Alpha".into()));
+    taken(cx, h);
+    let (next, previous) = if crate::keys::MAC {
+        ("cmd-shift-]", "cmd-shift-[")
+    } else {
+        ("ctrl-pagedown", "ctrl-pageup")
+    };
+    keys(cx, h, next);
+    keys(cx, h, previous);
+    let calls = taken(cx, h);
+    assert!(calls.is_empty(), "the tab stays: {calls:?}");
+    assert_eq!(editing(cx, h), Some("Alpha".into()), "and its name is still being typed");
+}

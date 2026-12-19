@@ -298,6 +298,14 @@ paths on every `cargo test`.
   and switches through the palette's Projects column. No registry command or
   view model field is added: the tabs are the window's own chrome, like the
   sidebar width.
+  The tab steps (`next-prev-tab-keys`, desktop only) select the next and
+  previous tab, project and shell tabs alike, wrapping at the ends: Window ▸
+  Show Next Tab / Show Previous Tab, ⇧⌘] and ⇧⌘[ on macOS, Ctrl+PageDown /
+  Ctrl+PageUp and Ctrl+Tab / Ctrl+Shift+Tab on Linux and Windows (Ctrl+Shift+]
+  and [ are the pane focus keys there). Unlike ⌘1 to ⌘9 they are `keys.yaml`
+  bindings (`global.next_tab` / `previous_tab`), so both clients' Settings ▸
+  Keybindings list them; the TUI, with no tabs, ignores them (its board
+  swallows the chord, a session pane gets it).
 - **The sidebar** (`dt-figma-sidebar`): the desktop draws Figma's
   Navigation component over the same rows (`SidebarModel::rows`, laid out by
   `views/sidebar.rs` `layout` in the shared order: Workspaces, then the review

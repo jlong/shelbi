@@ -474,6 +474,12 @@ impl KeybindingsState {
     /// Mac and spelled-out forms (`⌃P`, `Ctrl+P`), `keys.yaml`'s (`ctrl-p`),
     /// and a few key names (`Return`, `Escape`), lowercased.
     pub fn search_text(&self, chord: &KeyChord) -> String {
+        self.spellings(chord).join(" ").to_lowercase()
+    }
+
+    /// [`Self::search_text`]'s spellings, in their own case (a key name's
+    /// capitals mark where its words start: `PageDown`).
+    fn spellings(&self, chord: &KeyChord) -> Vec<String> {
         let alias = match chord.code {
             Key::Enter => "return",
             Key::Esc => "escape",
@@ -489,17 +495,51 @@ impl KeybindingsState {
             chord.canonical(),
             alias.to_string(),
         ]
-        .join(" ")
-        .to_lowercase()
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect()
     }
 
     /// Whether `row` matches the lowercased `query`: its label, or any of
-    /// its chords' spellings.
+    /// its chords' spellings ([`chord_matches`]).
     fn matches(&self, row: &Row, query: &str) -> bool {
         query.is_empty()
             || row.label.to_lowercase().contains(query)
-            || row.chords.iter().any(|c| self.search_text(c).contains(query))
+            || row
+                .chords
+                .iter()
+                .any(|c| self.spellings(c).iter().any(|s| chord_matches(s, query)))
     }
+}
+
+/// Whether the lowercased `query` finds the chord `spelling`.
+///
+/// Anywhere in it, as text, except that a query naming a modifier and then
+/// a key (`ctrl+p`, `⌃P`, `ctrl-p`) must end where a key name does:
+/// `ctrl+p` finds Ctrl+P, not Ctrl+PageDown, while `ctrl+page` still finds
+/// Ctrl+PageDown (its capital starts a word) and `ctrl-page-down`. A
+/// query without a modifier (`p`, `page`) matches as plain text, so the
+/// list narrows as a key name is typed.
+fn chord_matches(spelling: &str, query: &str) -> bool {
+    let orig: Vec<char> = spelling.chars().collect();
+    let lower: Vec<char> = orig.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let query: Vec<char> = query.chars().collect();
+    let Some(&last) = query.last() else {
+        return true;
+    };
+    let names_modifier = query[..query.len() - 1]
+        .iter()
+        .any(|c| matches!(c, '+' | '-' | '⌃' | '⌥' | '⇧' | '⌘'));
+    let bounded = names_modifier && last.is_alphanumeric();
+    (0..lower.len())
+        .filter(|&at| lower[at..].starts_with(&query))
+        .any(|at| {
+            let end = at + query.len();
+            !bounded
+                || end == orig.len()
+                || !orig[end].is_alphanumeric()
+                || (orig[end].is_uppercase() && orig[end - 1].is_lowercase())
+        })
 }
 
 /// `chord` in the form `keys.yaml` parses to: a terminal's `K` or `⇧K`
@@ -963,5 +1003,60 @@ mod tests {
             assert!(text.contains(needle), "{needle} in {text}");
         }
         assert!(s.search_text(&chord("enter")).contains("return"));
+    }
+
+    /// Whether searching `query` finds `chord`, as [`KeybindingsState::groups`]
+    /// would on a row holding it.
+    fn finds(s: &KeybindingsState, query: &str, chord: &KeyChord) -> bool {
+        let query = query.trim().to_lowercase();
+        s.spellings(chord).iter().any(|sp| chord_matches(sp, &query))
+    }
+
+    #[test]
+    fn a_chord_search_ends_where_a_key_name_does() {
+        let s = state("");
+        let page_down = chord("ctrl-page-down");
+        for query in ["ctrl+p", "⌃P", "ctrl-p", "Ctrl+P"] {
+            assert!(finds(&s, query, &chord("ctrl-p")), "{query}");
+            assert!(!finds(&s, query, &page_down), "{query}");
+        }
+        // A key name's own words, or all of it, still find it.
+        for query in ["ctrl+page", "ctrl+pagedown", "ctrl-page", "ctrl-page-down", "page", "page down", "⌃⇟"] {
+            assert!(finds(&s, query, &page_down), "{query}");
+        }
+        assert!(!finds(&s, "ctrl+f1", &chord("ctrl-f12")));
+        assert!(finds(&s, "ctrl+f12", &chord("ctrl-f12")));
+        // A modifier alone, or half typed, still finds every chord with it.
+        for query in ["ctrl", "ctrl+", "ct", "⌃", "shift+tab"] {
+            assert!(finds(&s, query, &chord("ctrl-shift-tab")), "{query}");
+        }
+    }
+
+    /// Every platform's built-in chords, whatever the host: the Linux and
+    /// Windows defaults (Ctrl+PageDown, Ctrl+Tab, ...) differ from the
+    /// Mac's, and a search that only runs the host's misses them.
+    #[test]
+    fn a_chord_search_finds_only_its_chord_in_every_platforms_defaults() {
+        let s = state("");
+        for macos in [true, false] {
+            let defaults: Vec<KeyChord> = Action::all()
+                .flat_map(|a| a.default_chords_for(macos).iter().map(|c| chord(c)))
+                .collect();
+            for query in ["⌃P", "ctrl+p", "ctrl-p"] {
+                let found: Vec<String> = defaults
+                    .iter()
+                    .filter(|c| finds(&s, query, c))
+                    .map(|c| c.canonical())
+                    .collect();
+                assert!(!found.is_empty(), "macos={macos} {query}");
+                assert!(found.iter().all(|c| c == "ctrl-p"), "macos={macos} {query}: {found:?}");
+            }
+            // Each default is found by each of its own spellings.
+            for c in &defaults {
+                for spelling in s.spellings(c) {
+                    assert!(finds(&s, &spelling, c), "macos={macos} {spelling}");
+                }
+            }
+        }
     }
 }

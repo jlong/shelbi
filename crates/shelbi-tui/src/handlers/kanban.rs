@@ -72,6 +72,8 @@ pub fn handle_kanban_key(app: &mut KanbanApp, key: KeyEvent, km: &Keymaps) -> Ou
             | GlobalAction::FocusAbove => Outcome::Continue,
             // The provider switch is the shell's, over the session it shows.
             GlobalAction::SwitchProvider => Outcome::Continue,
+            // The tab steps are the desktop app's: the TUI has no tabs.
+            GlobalAction::NextTab | GlobalAction::PreviousTab => Outcome::Continue,
         };
     }
 

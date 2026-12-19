@@ -569,11 +569,13 @@ impl DocEditor {
                 self.vertical(1, shift, cx);
                 true
             }
-            "pageup" => {
+            // Not with Ctrl: Ctrl+PageUp / Ctrl+PageDown step the window's
+            // tabs (`keys.yaml`'s `previous_tab` / `next_tab` off macOS).
+            "pageup" if !k.modifiers.control => {
                 self.vertical(-15, shift, cx);
                 true
             }
-            "pagedown" => {
+            "pagedown" if !k.modifiers.control => {
                 self.vertical(15, shift, cx);
                 true
             }

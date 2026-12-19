@@ -186,6 +186,20 @@ impl ProjectTabs {
         n.checked_sub(1).and_then(|i| self.order.get(i)).map(String::as_str)
     }
 
+    /// The tab after `from` (`forward`) or before it, in the order the bar
+    /// shows them, wrapping at the ends: what Show Next Tab and Show
+    /// Previous Tab select. `None` with one tab, or with `from` not in the
+    /// set.
+    pub fn step(&self, from: &str, forward: bool) -> Option<&str> {
+        let at = self.order.iter().position(|p| p == from)?;
+        let len = self.order.len();
+        if len < 2 {
+            return None;
+        }
+        let to = if forward { (at + 1) % len } else { (at + len - 1) % len };
+        self.order.get(to).map(String::as_str)
+    }
+
     /// The tabs' projects, in order, without the New tab or a shell's: what
     /// closing other projects counts.
     pub fn projects(&self) -> Vec<String> {
@@ -385,6 +399,35 @@ mod tests {
         assert_eq!(t.nth(3), Some("docs"));
         assert_eq!(t.nth(4), None);
         assert_eq!(t.nth(0), None);
+    }
+
+    #[test]
+    fn a_step_walks_the_tabs_in_order_and_wraps_at_the_ends() {
+        let shell = shell_tab_id(1);
+        let mut t = tabs(&["web", "api"]);
+        assert!(t.insert(&shell));
+        assert!(t.insert("docs"));
+        assert_eq!(t.order(), ["web", "api", shell.as_str(), "docs"]);
+        // Next: project to project, into a shell's tab and out again.
+        assert_eq!(t.step("web", true), Some("api"));
+        assert_eq!(t.step("api", true), Some(shell.as_str()));
+        assert_eq!(t.step(&shell, true), Some("docs"));
+        // Previous, the other way.
+        assert_eq!(t.step("docs", false), Some(shell.as_str()));
+        assert_eq!(t.step("api", false), Some("web"));
+        // The ends wrap.
+        assert_eq!(t.step("docs", true), Some("web"));
+        assert_eq!(t.step("web", false), Some("docs"));
+        // A tab not in the set steps nowhere.
+        assert_eq!(t.step("gone", true), None);
+    }
+
+    #[test]
+    fn a_single_tab_steps_nowhere() {
+        let t = tabs(&["web"]);
+        assert_eq!(t.step("web", true), None);
+        assert_eq!(t.step("web", false), None);
+        assert_eq!(tabs(&[]).step("web", true), None);
     }
 
     #[test]

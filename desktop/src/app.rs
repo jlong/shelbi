@@ -7274,6 +7274,25 @@ impl ShelbiWindow {
         }
     }
 
+    /// Window ▸ Show Next Tab and Show Previous Tab (⇧⌘] and ⇧⌘[, or
+    /// `keys.yaml`'s `next_tab` / `previous_tab`): the tab after or before
+    /// the selected one in the bar's order, project and shell tabs alike,
+    /// wrapping at the ends, as ⌘1 to ⌘9 would pick it. Nothing with one
+    /// tab, or with none selected.
+    fn step_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // An open dialog, the palette or a name being typed keeps the
+        // window where it is (a menu's key equivalent lands here too).
+        if self.overlay.is_some() || self.modal_open() || self.ssh_dialog(cx).is_some() || self.renaming() {
+            return;
+        }
+        let Some(current) = self.tabs.order().iter().find(|id| self.shows(id)) else {
+            return;
+        };
+        if let Some(next) = self.tabs.step(current, forward).map(str::to_string) {
+            self.select_tab_named(next, window, cx);
+        }
+    }
+
     /// A tab picked (a click, ⌘1 to ⌘9): a project's switches through the
     /// registry; the New tab and a shell's are the window's own.
     fn select_tab_named(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -9357,6 +9376,8 @@ impl ShelbiWindow {
                 }
                 AppCommand::FocusSidebar => self.focus_sidebar(window, cx),
                 AppCommand::FocusMain => self.focus_main(window, cx),
+                AppCommand::NextTab => self.step_tab(true, window, cx),
+                AppCommand::PreviousTab => self.step_tab(false, window, cx),
                 other => {
                     menus::run_app_command(*other, cx);
                 }
@@ -9413,6 +9434,13 @@ impl ShelbiWindow {
         if self.modal_open() || self.ssh_dialog(cx).is_some() {
             return;
         }
+        // A name's field keeps the keyboard from the tab steps: the name
+        // being typed stays on its tab. Taken here, so a menu's key
+        // equivalent doesn't step either.
+        if self.renaming() && chord.is_some_and(|c| crate::keys::tab_step(&self.keymaps, &c).is_some()) {
+            cx.stop_propagation();
+            return;
+        }
         // A name's field takes what's typed in it; only the app's own chords
         // (⌘ ones) go on.
         if self.renaming() && !crate::keys::is_app(&event.keystroke.modifiers) {
@@ -9460,6 +9488,13 @@ impl ShelbiWindow {
         // The window's own chords, from anywhere in it.
         if let Some(nav) = window_chord(&self.keymaps, &chord) {
             self.nav_chord(nav, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // The tab steps (⇧⌘] and ⇧⌘[ by default), like ⌘1 to ⌘9.
+        if let Some(forward) = crate::keys::tab_step(&self.keymaps, &chord) {
+            self.step_tab(forward, window, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -9537,8 +9572,12 @@ impl ShelbiWindow {
                     return;
                 }
             }
-            // Ctrl+C quits the TUI; here it's the terminal's (⌘Q quits).
-            Some(GlobalAction::Quit | GlobalAction::OpenPalette) | None => {}
+            // Ctrl+C quits the TUI; here it's the terminal's (⌘Q quits). The
+            // tab steps were taken above (`keys::tab_step`).
+            Some(
+                GlobalAction::Quit | GlobalAction::OpenPalette | GlobalAction::NextTab | GlobalAction::PreviousTab,
+            )
+            | None => {}
         }
         if matches!(self.route, Route::Settings(_)) {
             // The settings sidebar's keys, while no field on the page has
@@ -9812,6 +9851,13 @@ fn row_key(target: &SidebarTarget) -> String {
 /// Ctrl+J and Ctrl+K aren't here: they are taken only between stacked panes
 /// ([`ShelbiWindow::takes_vertical_focus`]).
 fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord) -> bool {
+    // The tab steps. Linux's Ctrl+PageDown and Ctrl+Tab are no program's
+    // Ctrl key but terminal emulators' own tab keys, so a terminal gives
+    // them up too; a Ctrl+letter bound to a step stays the terminal's.
+    let tab_step = crate::keys::tab_step(keymaps, &chord).is_some();
+    if tab_step && !matches!(chord.code, shelbi_state::keymap::Key::Char(_)) {
+        return true;
+    }
     if !crate::keys::MAC && chord.mods == shelbi_state::keymap::Mods::CONTROL {
         return false;
     }
@@ -9828,6 +9874,7 @@ fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord)
         || is_new_tab(&chord)
         || font_zoom(&chord).is_some()
         || window_chord(keymaps, &chord).is_some()
+        || tab_step
         || crate::keys::pane_chord(&chord).is_some()
 }
 
@@ -11262,6 +11309,24 @@ mod tests {
         for spec in ["h", "backspace", "shift-enter", "enter", "ctrl-c", "ctrl-a", "alt-b", "ctrl-w", "ctrl-v"] {
             assert!(!takes_from_terminal(&keymaps, chord(spec)), "{spec}");
         }
+        // The tab steps, every way the platform reports them: ⇧⌘] and ⇧⌘[
+        // on macOS; Ctrl+PageDown / PageUp and Ctrl+Tab / Ctrl+Shift+Tab
+        // elsewhere, plain Ctrl or not (terminal emulators' own tab keys).
+        let steps: &[&str] = if crate::keys::MAC {
+            &["cmd-shift-]", "cmd-}", "cmd-shift-}", "cmd-shift-[", "cmd-{"]
+        } else {
+            &["ctrl-pagedown", "ctrl-pageup", "ctrl-tab", "ctrl-shift-tab"]
+        };
+        for spec in steps {
+            let ks = gpui::Keystroke::parse(spec).unwrap();
+            assert!(takes_from_terminal(&keymaps, chord_from_keystroke(&ks).unwrap()), "{spec}");
+        }
+        // A plain Ctrl+letter a user binds to a step stays the terminal's on
+        // Linux, as every Ctrl key there does.
+        let yaml = "defaults:\n  global:\n    next_tab: ctrl-y\n";
+        let custom = shelbi_state::keymap::validate_keymaps_yaml(yaml, None).0;
+        let ctrl_y = chord_from_keystroke(&gpui::Keystroke::parse("ctrl-y").unwrap()).unwrap();
+        assert_eq!(takes_from_terminal(&custom, ctrl_y), crate::keys::MAC);
     }
 
     #[test]
