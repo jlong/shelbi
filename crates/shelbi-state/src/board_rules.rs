@@ -550,13 +550,27 @@ pub fn needs_scope(broken: &BrokenRef) -> bool {
 
 /// What the New task dialog offers for a new tracker issue in `project`
 /// under its board rules ([`shelbi_core::matching::new_issue_options`]), read
-/// without an API call: the viewer from the board index, names from the last
-/// name check and projects from the last scan. `None` when there are no rules
-/// to meet (no tracker, a tracker other than GitHub, or no rules).
+/// without an API call: on GitHub the viewer from the board index, names from
+/// the last name check and projects from the last scan; on Linear the rules'
+/// last resolution (`linear.json`). `None` when there are no rules to meet
+/// (no tracker, a tracker without rules, no rules, or a Linear board not yet
+/// resolved).
 pub fn new_issue_options(
     project: &str,
     tracker: &shelbi_core::IssueTrackerConfig,
 ) -> Option<shelbi_core::matching::NewIssueOptions> {
+    if tracker.backend == shelbi_core::IssueTrackerBackend::Linear {
+        let conn = tracker.linear.as_ref()?;
+        let board = crate::linear_client::cached_board_rules(project, conn)?;
+        if board.rules.is_empty() {
+            return None;
+        }
+        return Some(shelbi_core::matching::new_issue_options(
+            &board.rules,
+            &board.resolution,
+            shelbi_core::IssueTrackerBackend::Linear,
+        ));
+    }
     if tracker.backend != shelbi_core::IssueTrackerBackend::Github {
         return None;
     }

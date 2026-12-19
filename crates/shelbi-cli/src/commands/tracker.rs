@@ -1024,15 +1024,20 @@ project: Shelbi\n    label: bug\n    assignee: me\n";
         assert!(out.contains("statuses: 7 statuses from the Linear team"), "{out}");
         let p = shelbi_state::load_project("app").unwrap();
         assert_eq!(p.issue_tracker.connection_blocks(), vec!["linear"]);
+        // The filters are written as the board rule they mean.
         let l = p.issue_tracker.linear.unwrap();
-        assert_eq!((l.team.as_str(), l.label.as_deref(), l.assignee.as_deref()), ("eng", Some("bug"), Some("me")));
+        assert_eq!(l.team, "eng");
+        assert!(!l.has_legacy_filters(), "{l:?}");
+        let legacy = LinearConnection { label: Some("bug".into()), assignee: Some("me".into()), ..LinearConnection::for_team("eng") };
+        assert_eq!(l.rules, legacy.effective_rules());
+        assert!(tracker_yaml(&home, "app").contains("rules:"));
         assert!(home.path.join("projects/app/linear.json").exists(), "filters cached");
 
         // An unknown filter is refused with the fix, nothing written.
         let args = ConnectArgs { label: Some("nope".into()), ..connect_args("eng") };
         let err = run(Some("app"), LinearCmd::Connect(args), "").unwrap_err().to_string();
         assert!(err.contains("No Linear label `nope`; available:") && err.contains("shelbi tracker linear labels"), "{err}");
-        assert_eq!(shelbi_state::load_project("app").unwrap().issue_tracker.linear.unwrap().label.as_deref(), Some("bug"));
+        assert_eq!(shelbi_state::load_project("app").unwrap().issue_tracker.linear.unwrap().rules, legacy.effective_rules());
 
         // With --yes (not interactive) a team is required.
         let args = ConnectArgs { team: None, ..connect_args("") };
@@ -1069,9 +1074,10 @@ project: Shelbi\n    label: bug\n    assignee: me\n";
         assert!(err.contains("--linear-team ENG --apply"), "{err}");
         // The guard reads the team's issues (is anything moved already?) but
         // writes nothing. `t-1` has no title, so the migration can't read it:
-        // it still counts as left behind (the guard fails closed).
+        // it still counts as left behind (the guard fails closed). Resolving
+        // the board's rules reads the viewer too (a rule can name `me`).
         let ops: Vec<String> = fake.calls().into_iter().map(|c| c.operation).collect();
-        assert_eq!(ops, ["Teams", "Issues"], "refused after reading Linear, nothing written");
+        assert_eq!(ops, ["Teams", "Viewer", "Issues"], "refused after reading Linear, nothing written");
 
         let out = run(Some("local"), LinearCmd::Connect(ConnectArgs { force: true, ..connect_args("ENG") }), "").unwrap();
         assert!(out.contains("Connected local to Linear ENG (Engineering) (was file_system)."), "{out}");

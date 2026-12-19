@@ -81,7 +81,7 @@ pub fn resolve_team(client: &LinearClient, team_ref: &str) -> LinearResult<Linea
     pick_team(&teams, team_ref).cloned()
 }
 
-fn pick_team<'a>(teams: &'a [LinearTeam], team_ref: &str) -> LinearResult<&'a LinearTeam> {
+pub(crate) fn pick_team<'a>(teams: &'a [LinearTeam], team_ref: &str) -> LinearResult<&'a LinearTeam> {
     pick(
         "team",
         team_ref.trim(),
@@ -207,7 +207,7 @@ pub fn resolve_filters_cached(
 
 /// The keys the filter cache owns in `linear.json`; anything else in the
 /// file belongs to another reader (`crate::linear_statuses`).
-const FILTER_CACHE_KEYS: &[&str] = &["filters", "resolved", "resolved_at"];
+const FILTER_CACHE_KEYS: &[&str] = &["filters", "resolved", "resolved_at", super::rules::RULES_CACHE_KEY];
 
 /// `linear.json` as a JSON object; empty when it's missing or unreadable.
 pub(crate) fn read_cache_doc(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
@@ -265,8 +265,9 @@ pub fn store_filter_cache(
     write_cache_doc(&path, &doc)
 }
 
-/// Drop a project's filter cache so the next resolve asks Linear again (e.g.
-/// after a project or label was deleted and recreated).
+/// Drop a project's filter cache (and its board rules' resolution) so the
+/// next resolve asks Linear again (e.g. after a project or label was deleted
+/// and recreated).
 pub fn invalidate_filter_cache(project: &str) -> shelbi_core::Result<()> {
     let path = filter_cache_path(project)?;
     let mut doc = read_cache_doc(&path);

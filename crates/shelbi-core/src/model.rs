@@ -1068,6 +1068,24 @@ impl LinearConnection {
         }
         rules
     }
+
+    /// This connection with the legacy `project` / `label` / `assignee`
+    /// filters written as board rules (the user's decision U8): `rules`
+    /// becomes [`effective_rules`](Self::effective_rules) and the legacy
+    /// fields are cleared, so the board is exactly the same. `None` when no
+    /// legacy filter is set (nothing to migrate).
+    pub fn with_legacy_as_rules(&self) -> Option<LinearConnection> {
+        if !self.has_legacy_filters() {
+            return None;
+        }
+        Some(LinearConnection {
+            team: self.team.clone(),
+            project: None,
+            label: None,
+            assignee: None,
+            rules: self.effective_rules(),
+        })
+    }
 }
 
 fn non_blank(value: Option<&String>) -> Option<&str> {

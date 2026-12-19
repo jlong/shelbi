@@ -73,6 +73,7 @@ mod error;
 mod filters;
 mod issues;
 mod queries;
+mod rules;
 mod transport;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -94,12 +95,16 @@ pub use filters::{
     resolve_team, store_filter_cache, ResolvedLinearFilters, FILTER_CACHE_FILE,
 };
 pub(crate) use filters::{read_cache_doc, write_cache_doc};
+pub use rules::{
+    cached_board_rules, resolve_board_rules, resolve_board_rules_cached, store_board_rules,
+    uses_relative_cycle, LinearBoardRules,
+};
 pub use issues::{
     merge_attachment, IssueOrder, IssueQuery, LinearAttachment, LinearComment, LinearIssue,
-    LinearRef, SearchPage, SHELBI_ATTACHMENT_PREFIX,
+    LinearCycleRef, LinearRef, LinearTeamRef, SearchPage, SHELBI_ATTACHMENT_PREFIX,
 };
 pub use queries::{
-    Connection, LinearLabel, LinearProject, LinearProjectStatus, LinearState, LinearStateType,
+    Connection, LinearCycle, LinearLabel, LinearMilestone, LinearProject, LinearProjectStatus, LinearState, LinearStateType,
     LinearTeam, LinearUser, LinearViewerAccess, PageInfo, PAGE_SIZE, VIEWER_TEAMS_PAGE,
 };
 pub use transport::{http_runner, LinearRequest, LinearResponse, LinearRunner, LINEAR_API_URL};

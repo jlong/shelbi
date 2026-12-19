@@ -173,6 +173,59 @@ fn continue_rules(old: &[BoardRule], new: &[BoardRule]) -> Vec<Option<usize>> {
     pairs
 }
 
+/// What a project YAML's Linear block says about the legacy filters
+/// (`project`, `label`, `assignee`) the board rules replace (the user's
+/// decision U8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyLinearFilters {
+    /// None set (or no Linear block): nothing to migrate.
+    None,
+    /// Set, with no `rules`: [`migrate_legacy_linear_filters`] writes them as
+    /// one rule with the same board.
+    Migratable,
+    /// Set beside `rules`: they narrow every include rule, and folding them
+    /// in rewrites the user's rules, so it is left to judgment.
+    WithRules,
+}
+
+/// The Linear connection in a project YAML's `issue_tracker.linear` block.
+fn linear_block(text: &str) -> Option<shelbi_core::LinearConnection> {
+    let value: yaml_serde::Value = yaml_serde::from_str(text).ok()?;
+    let block = value.get("issue_tracker")?.get("linear")?;
+    yaml_serde::from_value(block.clone()).ok()
+}
+
+/// Whether `text` (a project YAML) still has the legacy Linear filters.
+pub fn legacy_linear_filters(text: &str) -> LegacyLinearFilters {
+    match linear_block(text) {
+        Some(conn) if conn.has_legacy_filters() && conn.rules.is_empty() => LegacyLinearFilters::Migratable,
+        Some(conn) if conn.has_legacy_filters() => LegacyLinearFilters::WithRules,
+        _ => LegacyLinearFilters::None,
+    }
+}
+
+/// `text` (a project YAML) with its Linear block's legacy filters written as
+/// the one board rule they always meant ([`LinearConnection::with_legacy_as_rules`]):
+/// the same issues on the board, the same new-issue fields. Comment-preserving;
+/// `None` when there is nothing to migrate ([`LegacyLinearFilters::Migratable`]
+/// only) or the file can't be edited.
+///
+/// [`LinearConnection::with_legacy_as_rules`]: shelbi_core::LinearConnection::with_legacy_as_rules
+pub fn migrate_legacy_linear_filters(text: &str) -> Option<String> {
+    if legacy_linear_filters(text) != LegacyLinearFilters::Migratable {
+        return None;
+    }
+    let migrated = linear_block(text)?.with_legacy_as_rules()?;
+    let mut tree = yaml_edit::parse(text).ok()?;
+    let block = tree.get_mut("issue_tracker")?.get_mut("linear")?.as_mapping_mut()?;
+    for key in ["project", "label", "assignee"] {
+        block.shift_remove(yaml_serde::Value::String(key.into()));
+    }
+    block.insert(yaml_serde::Value::String("rules".into()), yaml_serde::to_value(&migrated.rules).ok()?);
+    let patched = yaml_edit::patch(text, &tree).ok()?;
+    (patched.text != text).then_some(patched.text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +472,35 @@ issue_tracker:
         std::fs::write(&file, PROJECT.replace("  backend: github\n", "  backend: file_system\n")).unwrap();
         let err = write_board_rules("app", &[]).unwrap_err().to_string();
         assert!(err.contains("connect a tracker"), "{err}");
+    }
+
+    const LEGACY: &str = "name: p\n# The tracker.\nissue_tracker:\n  backend: linear\n  linear:\n    team: ENG  # engineering\n    project: Shelbi\n    label: shelbi\n    assignee: me\nworkspaces: 2\n";
+
+    #[test]
+    fn legacy_linear_filters_migrate_to_one_rule_with_the_same_board() {
+        assert_eq!(legacy_linear_filters(LEGACY), LegacyLinearFilters::Migratable);
+        let out = migrate_legacy_linear_filters(LEGACY).unwrap();
+        // Comments and the keys around the block survive.
+        assert!(out.contains("# The tracker."), "{out}");
+        assert!(out.contains("team: ENG  # engineering"), "{out}");
+        assert!(out.contains("workspaces: 2"), "{out}");
+        assert!(!out.contains("\n    project: Shelbi"), "{out}");
+        let before = linear_block(LEGACY).unwrap();
+        let after = linear_block(&out).unwrap();
+        assert!(!after.has_legacy_filters());
+        assert_eq!(after.effective_rules(), before.effective_rules(), "{out}");
+        // Already migrated: nothing to do.
+        assert_eq!(legacy_linear_filters(&out), LegacyLinearFilters::None);
+        assert_eq!(migrate_legacy_linear_filters(&out), None);
+    }
+
+    #[test]
+    fn legacy_filters_beside_rules_or_none_at_all_are_left_alone() {
+        let both = "issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n    label: shelbi\n    rules:\n      - name: Bugs\n        match:\n          label: bug\n";
+        assert_eq!(legacy_linear_filters(both), LegacyLinearFilters::WithRules);
+        assert_eq!(migrate_legacy_linear_filters(both), None);
+        let none = "issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n";
+        assert_eq!(legacy_linear_filters(none), LegacyLinearFilters::None);
+        assert_eq!(legacy_linear_filters("name: p\n"), LegacyLinearFilters::None);
     }
 }

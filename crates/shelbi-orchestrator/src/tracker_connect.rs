@@ -267,9 +267,9 @@ pub fn import_preview(project: &str, choice: &TrackerChoice) -> Result<ImportPre
 fn linear_import_preview(project: &str, conn: &LinearConnection) -> Result<ImportPreview, String> {
     let fail = |e: linear_client::LinearError| format!("Couldn't read the Linear issues: {e}");
     let client = linear_client::LinearClient::for_project(Some(project)).map_err(fail)?.caller("import-preview");
-    let filters = linear_client::resolve_filters(&client, conn).map_err(fail)?;
-    let viewer = client.viewer().map_err(fail)?;
-    let counts = shelbi_state::linear_store::preview::import_counts(&client, &filters, &viewer.id).map_err(fail)?;
+    let board = linear_client::resolve_board_rules(&client, conn).map_err(fail)?;
+    let viewer = board.resolution.me.clone().unwrap_or_default();
+    let counts = shelbi_state::linear_store::preview::import_counts(&client, &board, &viewer).map_err(fail)?;
     Ok(ImportPreview {
         open: counts.open,
         mine: counts.mine,
@@ -453,6 +453,24 @@ pub fn apply_tracker_connection_with(
             (format!("Linear {}", linear::summary(&resolved)), Some(resolved))
         }
     };
+
+    // Linear's project / label / assignee filters are written as the one
+    // board rule they mean (the user's decision U8): the same board, in the
+    // form the rest of Shelbi reads. The preflight above checked them as given.
+    let mut new = new;
+    let mut resolved = resolved;
+    if let Some(migrated) = new.linear.as_ref().and_then(LinearConnection::with_legacy_as_rules) {
+        new.linear = Some(migrated);
+        if let Some(r) = resolved.as_mut() {
+            // The rules hold those names now; the cache is the team's.
+            r.project_id = None;
+            r.project_name = None;
+            r.label_id = None;
+            r.label_name = None;
+            r.assignee_id = None;
+            r.assignee_name = None;
+        }
+    }
 
     let file = shelbi_state::tracker_config::write_issue_tracker(project, &new)
         .map_err(|e| ConnectError::Failed(e.to_string()))?;

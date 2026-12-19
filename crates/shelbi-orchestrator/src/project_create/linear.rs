@@ -454,8 +454,8 @@ mod tests {
     #[test]
     fn rows_drop_group_labels_and_inactive_users() {
         let labels = vec![
-            LinearLabel { id: "l1".into(), name: "Bug".into(), color: String::new(), is_group: false },
-            LinearLabel { id: "l2".into(), name: "Feature".into(), color: String::new(), is_group: true },
+            LinearLabel { id: "l1".into(), name: "Bug".into(), color: String::new(), is_group: false, parent: None },
+            LinearLabel { id: "l2".into(), name: "Feature".into(), color: String::new(), is_group: true, parent: None },
         ];
         assert_eq!(label_options(&labels).iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["Bug"]);
         let users = vec![

@@ -842,6 +842,16 @@ pub(crate) const PROJECT_WIKI_KEY_CODE: &str = "PROJECT_WIKI_KEY_DEPRECATED";
 /// judgment: which one is meant).
 pub(crate) const PROJECT_WIKI_KEY_BOTH_CODE: &str = "PROJECT_WIKI_KEY_CONFLICT";
 
+/// A Linear block with the legacy `project` / `label` / `assignee` filters and
+/// no `rules` (auto-healed: written as the one board rule they always meant,
+/// the user's decision U8, so the board is the same).
+pub(crate) const LINEAR_LEGACY_FILTERS_CODE: &str = "LINEAR_LEGACY_FILTERS";
+
+/// A Linear block with legacy filters beside `rules` (needs judgment: the
+/// filters narrow every include rule, and folding them in rewrites the
+/// user's rules).
+pub(crate) const LINEAR_LEGACY_FILTERS_WITH_RULES_CODE: &str = "LINEAR_LEGACY_FILTERS_WITH_RULES";
+
 pub(crate) const TMUX_INSTRUCTION_AUTOHEAL_CODE: &str = "INSTRUCTIONS_TMUX_COMMAND";
 /// Same deprecation, but the surrounding passage has been edited so no exact
 /// known legacy form matches — the rewrite can't be applied mechanically without
@@ -1828,6 +1838,33 @@ pub(crate) fn pre_local_issues_template() -> String {
 /// still holds user data routes to needs_judgment so nothing is silently lost.
 pub(crate) const REMOVED_PROJECT_KEYS: &[&str] = &["contextstore_sync", "assistant_name", "review"];
 
+/// The legacy Linear filters (`issue_tracker.linear.project` / `label` /
+/// `assignee`), which board rules replace.
+fn sniff_linear_legacy_filters(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    use shelbi_state::tracker_config::{legacy_linear_filters, LegacyLinearFilters};
+    let at = locate_key(text, "linear");
+    match legacy_linear_filters(text) {
+        LegacyLinearFilters::None => {}
+        LegacyLinearFilters::Migratable => out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            LINEAR_LEGACY_FILTERS_CODE,
+            "`issue_tracker.linear` uses the legacy `project` / `label` / `assignee` filters",
+            "Write them as one board rule under `issue_tracker.linear.rules` (same issues on the board).",
+            at,
+        )),
+        LegacyLinearFilters::WithRules => out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            LINEAR_LEGACY_FILTERS_WITH_RULES_CODE,
+            "`issue_tracker.linear` has legacy `project` / `label` / `assignee` filters beside `rules`",
+            "Add the filters' conditions to each include rule that should keep them (they narrow every \
+             include rule today), then remove the legacy keys.",
+            at,
+        )),
+    }
+}
+
 fn sniff_project_registration(
     project: &str,
     entry: &InventoryEntry,
@@ -1897,6 +1934,8 @@ fn sniff_project_registration(
             _ => {}
         }
     }
+
+    sniff_linear_legacy_filters(entry, text, out);
 
     // `name:` that looks like a slug id rather than a free-form label — under
     // the new model the id is filename-derived, so a slug `name:` that differs

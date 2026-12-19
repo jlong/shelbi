@@ -1,6 +1,6 @@
 //! The pure rules that map a Linear issue onto a Shelbi [`IssueFile`] and
-//! back: status mapping, Shelbi ids, the attachment metadata, the filters,
-//! and board order. No I/O here, so every rule is unit-testable on its own.
+//! back: status mapping, Shelbi ids, the attachment metadata, the filter
+//! helpers, and board order. (Board rules compile in [`super::compile`].) No I/O here, so every rule is unit-testable on its own.
 
 use std::collections::BTreeMap;
 
@@ -8,10 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use shelbi_core::{Column, IssueLaunchConfig, IssuePr, IssueZenConfig, ProjectStatuses};
 
-use crate::linear_client::{
-    LinearIssue, LinearState, LinearStateType, LinearUser, ResolvedLinearFilters,
-    SHELBI_ATTACHMENT_PREFIX,
-};
+use crate::linear_client::{LinearIssue, LinearState, LinearStateType, LinearUser, SHELBI_ATTACHMENT_PREFIX};
 
 /// The title of Shelbi's attachment on an issue.
 pub(crate) const ATTACHMENT_TITLE: &str = "Shelbi";
@@ -225,36 +222,44 @@ pub(crate) fn attachment_input(
 
 // --- filters ------------------------------------------------------------------
 
-/// The `IssueFilter` for the project's visible set: team, plus the project,
-/// label and assignee filters that are set.
-pub(crate) fn visible_filter(f: &ResolvedLinearFilters) -> Map<String, Value> {
+/// The team-only filter (a delta reads every touched team issue, then the
+/// board rules decide which are on the board, so an issue that stops
+/// matching leaves it).
+pub(crate) fn team_filter(team_id: &str) -> Map<String, Value> {
     let mut m = Map::new();
-    m.insert("team".into(), json!({ "id": { "eq": f.team_id } }));
-    if let Some(p) = &f.project_id {
-        m.insert("project".into(), json!({ "id": { "eq": p } }));
-    }
-    if let Some(l) = &f.label_id {
-        m.insert("labels".into(), json!({ "some": { "id": { "eq": l } } }));
-    }
-    if let Some(a) = &f.assignee_id {
-        m.insert("assignee".into(), json!({ "id": { "eq": a } }));
-    }
+    m.insert("team".into(), json!({ "id": { "eq": team_id } }));
     m
 }
 
-/// The team-only filter (a delta reads every touched team issue, then
-/// [`matches_filters`] decides which are on the board, so an issue that
-/// leaves the filters leaves the board).
-pub(crate) fn team_filter(f: &ResolvedLinearFilters) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("team".into(), json!({ "id": { "eq": f.team_id } }));
-    m
-}
-
-/// `base` plus `extra`'s keys.
+/// `base` and `extra` together: `extra`'s keys added, and one `base`
+/// already has ANDed in (`and`) rather than replaced.
 pub(crate) fn with(mut base: Map<String, Value>, extra: Value) -> Value {
     if let Value::Object(extra) = extra {
-        base.extend(extra);
+        for (key, value) in extra {
+            match base.remove(&key) {
+                None => {
+                    base.insert(key, value);
+                }
+                Some(Value::Array(mut items)) if key == "and" => {
+                    match value {
+                        Value::Array(more) => items.extend(more),
+                        other => items.push(other),
+                    }
+                    base.insert(key, Value::Array(items));
+                }
+                Some(old) => {
+                    let mut both = Map::new();
+                    both.insert(key.clone(), old);
+                    let mut other = Map::new();
+                    other.insert(key, value);
+                    let and = base.entry("and").or_insert_with(|| Value::Array(Vec::new()));
+                    if let Value::Array(items) = and {
+                        items.push(Value::Object(both));
+                        items.push(Value::Object(other));
+                    }
+                }
+            }
+        }
     }
     Value::Object(base)
 }
@@ -275,22 +280,6 @@ pub(crate) fn attachment_filter(id: &str) -> Value {
         { "url": { "startsWith": SHELBI_ATTACHMENT_PREFIX } },
         { "url": { "endsWith": format!("/{id}") } },
     ] } } })
-}
-
-/// Whether `issue` passes the project's optional filters (the team is
-/// assumed: every read is team-scoped). Mirrors [`visible_filter`].
-pub(crate) fn matches_filters(issue: &LinearIssue, f: &ResolvedLinearFilters) -> bool {
-    let project_ok = f.project_id.as_ref().is_none_or(|p| {
-        issue.project.as_ref().is_some_and(|ip| ip.id == *p)
-    });
-    let label_ok = f
-        .label_id
-        .as_ref()
-        .is_none_or(|l| issue.label_ids().any(|id| id == l));
-    let assignee_ok = f.assignee_id.as_ref().is_none_or(|a| {
-        issue.assignee.as_ref().is_some_and(|u| u.id == *a)
-    });
-    project_ok && label_ok && assignee_ok
 }
 
 // --- board order --------------------------------------------------------------
