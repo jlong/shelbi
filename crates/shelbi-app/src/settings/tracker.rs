@@ -141,6 +141,9 @@ pub struct TrackerService {
     /// Move the local board's issues into a connection before switching to
     /// it (`shelbi issue-store migrate --apply`, with comments).
     pub move_issues: Arc<dyn Fn(crate::tracker_connect::TrackerChoice) -> Result<crate::tracker_connect::Moved, crate::tracker_connect::MoveFailed> + Send + Sync>,
+    /// The Board rules' saves, counts and pickers' values
+    /// ([`super::board_rules`]).
+    pub rules: Arc<dyn Fn(super::board_rules::RulesRequest) -> super::board_rules::RulesReply + Send + Sync>,
 }
 
 impl std::fmt::Debug for TrackerService {
@@ -153,7 +156,7 @@ impl TrackerService {
     /// The far daemon's, over `link`.
     pub fn far(link: &ProjectLink) -> Self {
         let (a, b, c, d, e) = (link.clone(), link.clone(), link.clone(), link.clone(), link.clone());
-        let (f, g) = (link.clone(), link.clone());
+        let (f, g, h) = (link.clone(), link.clone(), link.clone());
         TrackerService {
             connect: Arc::new(move |req| crate::far::connect_tracker(&a, req)),
             linear: Arc::new(move |req| crate::far::linear(&b, req)),
@@ -162,6 +165,7 @@ impl TrackerService {
             preview: Arc::new(move |choice| crate::far::import_preview(&e, choice)),
             local_issues: Arc::new(move || crate::far::local_issues(&f)),
             move_issues: Arc::new(move |choice| crate::far::move_issues(&g, choice)),
+            rules: Arc::new(move |req| crate::far::board_rules(&h, req)),
         }
     }
 }
@@ -215,6 +219,16 @@ impl TrackerForm {
         self.current = Some(cfg.clone());
         if changed && !self.edited {
             self.seed();
+        } else if changed && self.tracker() == Tracker::Linear {
+            // A draft kept over a reload keeps the board rules as written
+            // now (they save on their own, from the Board rules card).
+            let same_team = cfg.linear.as_ref().filter(|l| {
+                cfg.backend == IssueTrackerBackend::Linear
+                    && l.team.trim().eq_ignore_ascii_case(self.choice.linear().connection().team.trim())
+            });
+            if let Some(l) = same_team {
+                self.choice.linear_mut().keep_rules(&l.rules);
+            }
         }
     }
 
@@ -714,6 +728,29 @@ mod tests {
             form.linear_answer(answer);
         }
         asked
+    }
+
+    #[test]
+    fn an_edited_linear_draft_keeps_board_rules_saved_meanwhile() {
+        use shelbi_core::matching::{BoardRule, Condition};
+        let cfg = |rules: Vec<BoardRule>| IssueTrackerConfig {
+            backend: IssueTrackerBackend::Linear,
+            linear: Some(shelbi_core::LinearConnection { rules, ..shelbi_core::LinearConnection::for_team("ENG") }),
+            ..IssueTrackerConfig::default()
+        };
+        let mut form = TrackerForm::default();
+        form.load(&cfg(Vec::new()));
+        answer_reads(&mut form);
+        form.toggle_require_review();
+        assert!(form.dirty());
+        // The Board rules card saved a rule while the agent-rule edit waits.
+        let rules = vec![BoardRule::include("Mine", Condition::default())];
+        form.load(&cfg(rules.clone()));
+        assert!(form.dirty(), "the draft survives");
+        answer_reads(&mut form);
+        let req = form.submit(false).unwrap();
+        let TrackerChoice::Linear(conn) = req.choice else { panic!("{req:?}") };
+        assert_eq!(conn.rules, rules, "saving the draft keeps the new rules");
     }
 
     #[test]

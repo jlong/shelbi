@@ -24,6 +24,7 @@ pub mod awareness;
 pub mod job_exec;
 pub mod job_remote;
 pub mod job_route;
+pub mod board_rules_settings;
 pub mod branch;
 pub mod cancel;
 mod ci_poll;

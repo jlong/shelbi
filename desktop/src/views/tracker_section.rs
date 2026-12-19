@@ -62,6 +62,8 @@ use shelbi_app::source::ProjectHandle;
 use shelbi_app::tracker_connect::rules_copy;
 use shelbi_core::IssueTrackerConfig;
 
+mod board_rules;
+
 use super::linear_fields::{self, LinearSelects, LinearUi, Pick};
 use super::settings_ui::{self as ui, CalloutTone};
 use crate::assets::{icons, Icon};
@@ -80,11 +82,18 @@ const MENU_GAP: f32 = 4.0;
 /// The tracker service for `handle`'s project: this machine's, or its far
 /// daemon's.
 pub fn tracker_service(handle: &ProjectHandle) -> TrackerService {
-    if handle.link.is_remote() {
+    let service = if handle.link.is_remote() {
         TrackerService::far(&handle.link)
     } else {
         shelbi_orchestrator::tracker_connect::local_service(handle.name())
-    }
+    };
+    // A test's page counts its board rules over canned issues, never `gh`.
+    #[cfg(test)]
+    let service = TrackerService {
+        rules: std::sync::Arc::new(shelbi_app::settings::board_rules::fixture::answer),
+        ..service
+    };
+    service
 }
 
 /// What the section asks of the page.
@@ -154,6 +163,12 @@ pub struct TrackerSection {
     menu_open: bool,
     menu_anchor: style::Anchor,
     scroll: ScrollHandle,
+    /// The Board rules card ([`board_rules`]).
+    board: board_rules::BoardRulesUi,
+    /// The machine a far project lives on (Grant access runs there).
+    host: Option<String>,
+    /// A confirm dialog's keyboard focus.
+    dialog_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -206,6 +221,9 @@ impl TrackerSection {
             menu_open: false,
             menu_anchor: Default::default(),
             scroll: ScrollHandle::new(),
+            board: Default::default(),
+            host: None,
+            dialog_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -228,6 +246,15 @@ impl TrackerSection {
         let text = text.to_string();
         self.repo_input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
         self.form.set_repo(&text);
+        cx.notify();
+    }
+
+    /// Show the page scrolled so the Board rules card leads (the visual
+    /// check's frames): past the tracker cards and the connection.
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_scroll_to_board(&mut self, cx: &mut Context<Self>) {
+        let max = self.scroll.max_offset();
+        self.scroll.set_offset(gpui::point(px(0.0), -max.y.min(px(330.0))));
         cx.notify();
     }
 
@@ -256,9 +283,16 @@ impl TrackerSection {
         cx.notify();
     }
 
+    /// The machine a far project lives on.
+    pub fn set_host(&mut self, host: Option<String>) {
+        self.host = host;
+    }
+
     /// The project's connection was read (or read again).
     pub fn load(&mut self, cfg: &IssueTrackerConfig, window: &mut Window, cx: &mut Context<Self>) {
         self.form.load(cfg);
+        self.board.list.load(cfg);
+        self.run_board(window, cx);
         self.after_change(window, cx);
     }
 
@@ -656,14 +690,18 @@ impl Render for TrackerSection {
         let page = page
             .child(self.trackers(&theme, cx))
             .children(self.connection(&theme, window, cx))
+            .children(self.board_section(&theme, window, cx))
             .children(self.rules(&theme, window, cx));
         let bar = self.form_bar(&theme, cx);
+        let overlay = self.board_overlay(&theme, cx);
         div()
             .id("tracker-section")
             .debug_selector(|| "tracker-section".into())
             .role(Role::Group)
             .aria_label(SettingsPage::Issues.label())
+            .relative()
             .size_full()
             .child(ui::with_form_bar(page, bar))
+            .children(overlay)
     }
 }

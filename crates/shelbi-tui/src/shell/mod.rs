@@ -1956,6 +1956,7 @@ impl ShellState {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         });
         #[cfg(not(test))]
         let docs_ports: DocsPortsFor = Arc::new(|project: &str| {
@@ -15185,6 +15186,7 @@ mod tests {
                 preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
                 local_issues: Arc::new(|| Ok(Default::default())),
                 move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+                rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
             }
         })
     }
@@ -15564,6 +15566,7 @@ mod tests {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         });
         st.dispatch_effect(Effect::OpenSettings);
         type_key(&mut st, '9');
@@ -15590,6 +15593,7 @@ mod tests {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         });
         press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the key is stored and the teams load", |st| {

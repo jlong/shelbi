@@ -122,6 +122,9 @@ pub enum Request {
     /// client still sends.
     #[serde(alias = "wiki")]
     Docs(crate::docs::DocsRequest),
+    /// Settings ▸ Issues' Board rules: a save, a preview or the pickers'
+    /// values ([`crate::settings::board_rules`]), where the project lives.
+    BoardRules(crate::settings::board_rules::RulesRequest),
     /// Where the project's changelog is stored, and changing it
     /// ([`crate::changelog_storage`]): the hub where the project lives
     /// writes the block, sets the place up and moves the entries.
@@ -150,6 +153,7 @@ pub enum Reply {
     /// Read as `wiki` too, from an older far hub.
     #[serde(alias = "wiki")]
     Docs(crate::docs::DocsReply),
+    BoardRules(crate::settings::board_rules::RulesReply),
     Changelog(crate::changelog_storage::StorageReply),
 }
 
@@ -323,6 +327,25 @@ pub fn import_preview(
         Ok(Reply::ImportPreview(result)) => result,
         Ok(other) => Err(unexpected(&other)),
         Err(e) => Err(e),
+    }
+}
+
+/// Run a Board rules request for `link`'s project through its daemon
+/// (blocking). A failure to reach the daemon answers as a failed request.
+pub fn board_rules(
+    link: &ProjectLink,
+    req: crate::settings::board_rules::RulesRequest,
+) -> crate::settings::board_rules::RulesReply {
+    use crate::settings::board_rules::{RulesReply, RulesRequest};
+    let failed = |req: &RulesRequest, why: String| match req {
+        RulesRequest::Save { .. } => RulesReply::Saved(Err(why)),
+        RulesRequest::Preview { .. } => RulesReply::Preview(Err(why)),
+        RulesRequest::Choices => RulesReply::Choices(Err(why)),
+    };
+    match link.far_request(&Request::BoardRules(req.clone())) {
+        Ok(Reply::BoardRules(reply)) => reply,
+        Ok(other) => failed(&req, unexpected(&other)),
+        Err(e) => failed(&req, e),
     }
 }
 

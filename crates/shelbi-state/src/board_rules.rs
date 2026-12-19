@@ -488,6 +488,24 @@ impl<'a> WorkStarted<'a> {
     }
 }
 
+/// The values Settings' rule builder lists for a GitHub board
+/// ([`crate::GitHubStore::rule_choices`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GithubChoices {
+    /// Label names and colors (`rrggbb`), Shelbi's own `shelbi:*` left out.
+    pub labels: Vec<(String, String)>,
+    /// Assignable users' logins and names.
+    pub users: Vec<(String, String)>,
+    /// Open milestones' titles.
+    pub milestones: Vec<String>,
+    /// Issue types' names (organization repositories).
+    pub types: Vec<String>,
+    /// Projects (v2) titles, when asked for and readable.
+    pub projects: Vec<String>,
+    /// The token lacks `read:project` (the projects read failed for it).
+    pub projects_scope_missing: bool,
+}
+
 /// What a name check found missing, recorded in [`GithubRulesCache`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingName {

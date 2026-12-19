@@ -883,6 +883,7 @@ mod tests {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         }
     }
 

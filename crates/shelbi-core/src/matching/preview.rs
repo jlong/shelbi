@@ -19,18 +19,18 @@ pub struct PreviewIssue<'a> {
 }
 
 /// An issue in a preview's sample.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct SampleIssue {
     pub id: String,
     pub reference: String,
     pub title: String,
     /// The include rules that bring it on (empty with no include rules).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<String>,
 }
 
 /// What one rule does in a preview.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RuleCount {
     pub name: String,
     pub exclude: bool,
@@ -46,12 +46,12 @@ pub struct RuleCount {
     pub only_this: usize,
     /// The rule names something the tracker doesn't have (an exclude rule is
     /// then ignored, U10).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken: Vec<String>,
 }
 
 /// A preview of a rule list over the open issues in scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RulesPreview {
     /// Open issues in scope (what the board would be with no rules).
     pub scope: usize,
@@ -134,7 +134,7 @@ pub fn preview_rules(rules: &[BoardRule], issues: &[PreviewIssue<'_>], res: &Res
 
 /// What one rule matches on its own: its count and a sample (`shelbi tracker
 /// rules test <name>`), and how many of those the list's exclude rules hide.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RulePreview {
     pub name: String,
     pub exclude: bool,
@@ -146,7 +146,7 @@ pub struct RulePreview {
     /// Include rule: of its matches, the ones the list's (other) exclude
     /// rules hide.
     pub hidden_by_excludes: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken: Vec<String>,
     pub sample: Vec<SampleIssue>,
 }

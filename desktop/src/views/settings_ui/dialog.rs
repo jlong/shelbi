@@ -174,6 +174,7 @@ pub fn form_dialog(
         error: None,
         scroll: None,
         footer: None,
+        width: FORM_W,
         theme: theme.opaque(),
     }
 }
@@ -190,6 +191,7 @@ pub struct FormDialog {
     scroll: Option<ScrollHandle>,
     footer: Option<AnyElement>,
     actions: Actions,
+    width: f32,
     theme: Theme,
 }
 
@@ -269,6 +271,12 @@ impl FormDialog {
     /// Follows the fields' scroll, each field an item of it.
     pub fn scroll(mut self, scroll: &ScrollHandle) -> Self {
         self.scroll = Some(scroll.clone());
+        self
+    }
+
+    /// A wider dialog than [`FORM_W`] (the rule builder's rows).
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
         self
     }
 
@@ -456,7 +464,7 @@ impl RenderOnce for FormDialog {
             Some(footer) => div().child(footer),
             None => self.actions.render(&theme),
         };
-        panel(&id, FORM_W, FORM_PAD, &theme)
+        panel(&id, self.width, FORM_PAD, &theme)
             .child(header)
             .child(fields)
             .children(
