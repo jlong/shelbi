@@ -810,6 +810,11 @@ pub struct BoardRead {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimates: Option<Vec<shelbi_state::awareness::Estimate>>,
+    /// What the board rules made of the board, from the index: why each
+    /// issue is on it, for the issue pane ([`BoardInput::board_reason`]).
+    /// `None` with no rules, and from a far machine that doesn't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<shelbi_state::board_rules::BoardMembership>,
 }
 
 /// Read the open board for `project`: the project YAML, its state, workflows,
@@ -841,12 +846,14 @@ pub fn read_open_board(project: &str) -> BoardRead {
         shelbi_state::list_workflows(project).map_err(|e| format!("workflow load failed: {e}"));
     let project_statuses = shelbi_state::load_project_statuses(project)
         .map_err(|e| format!("statuses.yaml load failed: {e}"));
+    let mut membership = None;
     let board = match shelbi_state::issue_store_for(project) {
         Err(e) => BoardOutcome::Failed(format!("refresh failed: {e}")),
         Ok(_store) => match shelbi_state::read_board_report(project) {
             Err(e) => BoardOutcome::Failed(format!("refresh failed: {e}")),
             Ok(report) => {
                 let banner = report.freshness.banner();
+                membership = report.membership;
                 match report.state {
                     shelbi_state::BoardState::Cold => BoardOutcome::Cold { banner },
                     state => {
@@ -868,6 +875,7 @@ pub fn read_open_board(project: &str) -> BoardRead {
         project_statuses,
         board,
         estimates,
+        membership,
     }
 }
 
@@ -1197,6 +1205,8 @@ pub struct BoardInput {
     pub estimates: Vec<shelbi_state::awareness::Estimate>,
     /// See [`BoardProject::new_issue`].
     pub new_issue: Option<shelbi_core::matching::NewIssueOptions>,
+    /// What the board rules made of the open board ([`BoardRead::membership`]).
+    pub membership: Option<shelbi_state::board_rules::BoardMembership>,
 }
 
 impl Default for BoardInput {
@@ -1221,6 +1231,7 @@ impl Default for BoardInput {
             search_hits: Vec::new(),
             estimates: Vec::new(),
             new_issue: None,
+            membership: None,
         }
     }
 }
@@ -1292,17 +1303,41 @@ impl BoardInput {
             BoardOutcome::Cold { banner } => {
                 self.banner = banner;
                 self.loading = true;
+                self.membership = None;
             }
             BoardOutcome::Warm { banner, base_tasks } => {
                 self.banner = banner;
                 self.loading = false;
                 self.open = base_tasks;
+                self.membership = read.membership;
             }
         }
         if let Some(estimates) = read.estimates {
             self.estimates = estimates;
         }
         self.error = (!errors.is_empty()).then(|| errors.join("; "));
+    }
+
+    /// Why issue `id` is on the board (`Plans/tracker-matching-rules.md`
+    /// §5): the issue pane's line and the trace it expands to, from the board
+    /// index with no API call. `None` with no board rules, for an issue not on
+    /// the open board, and for one that joined after the last publish.
+    pub fn board_reason(&self, id: &str) -> Option<crate::view::BoardReason> {
+        let membership = self.membership.as_ref()?;
+        let tf = self.open.iter().find(|f| f.task.id == id)?;
+        let status = self.status_name(&tf.task);
+        membership.why(tf, &status).map(|why| crate::view::BoardReason::from_why(&why))
+    }
+
+    /// The status `task` is in, as its workflow names it ("In Progress").
+    fn status_name(&self, task: &shelbi_core::Issue) -> String {
+        let status_id = self.rules().resolved_status_id(task);
+        self.project_statuses
+            .statuses
+            .iter()
+            .find(|st| st.id == status_id)
+            .map(|st| st.name.clone())
+            .unwrap_or_else(|| task.column.default_status_name().to_string())
     }
 
     /// Issue `id`'s estimate, when it has one ([`crate::estimate`]).

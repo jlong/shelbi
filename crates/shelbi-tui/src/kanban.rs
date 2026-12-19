@@ -68,6 +68,9 @@ pub struct KanbanApp {
     /// Selection underneath stays put so closing the popover returns the
     /// cursor to the same card.
     pub popover: Option<TaskPopover>,
+    /// The popover shows the per-rule trace under its board line (`w`).
+    /// Closed again whenever a popover opens.
+    pub popover_why: bool,
     /// A page the board asked to open (the popover's pull request). The host
     /// drains it ([`Self::take_open_url`]): the shell owns the opener.
     open_url: Option<String>,
@@ -435,6 +438,7 @@ impl KanbanApp {
             last_refresh: Instant::now() - Duration::from_secs(60),
             status_line: String::new(),
             popover: None,
+            popover_why: false,
             open_url: None,
             command: None,
             card_hits: Vec::new(),
@@ -650,10 +654,25 @@ impl KanbanApp {
             scroll: 0,
             pr_row: None,
         });
+        self.popover_why = false;
     }
 
     pub fn close_popover(&mut self) {
         self.popover = None;
+    }
+
+    /// The popover's `w`: show or hide why the card is on the board, rule by
+    /// rule (`Plans/tracker-matching-rules.md` §5). A card the board rules
+    /// say nothing about says so on the status line.
+    pub fn toggle_popover_why(&mut self) {
+        let Some(id) = self.popover.as_ref().map(|p| p.task_id.clone()) else {
+            return;
+        };
+        match self.input.board_reason(&id) {
+            Some(reason) if !reason.rows.is_empty() => self.popover_why = !self.popover_why,
+            Some(reason) => self.status_line = format!("{id}: {}", reason.line),
+            None => self.status_line = format!("{id}: this board has no board rules to explain"),
+        }
     }
 
     /// Ask to open the popover task's pull request in the browser.
@@ -3452,6 +3471,8 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
     let owner = tf.as_ref().and_then(|tf| app.input.tracker_owner(tf));
     let estimate = tf.as_ref().and_then(|tf| app.input.estimate(&tf.task.id));
     let move_label = tf.as_ref().and_then(|tf| app.popover_move_label(tf));
+    let reason = tf.as_ref().and_then(|tf| app.input.board_reason(&tf.task.id));
+    let why_open = app.popover_why;
     let Some(pop) = app.popover.as_mut() else {
         return;
     };
@@ -3461,6 +3482,7 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
         tf.as_ref(),
         owner.as_ref(),
         estimate.as_ref(),
+        reason.as_ref().map(|r| PopoverReason { reason: r, open: why_open }),
         &columns,
         &mut pop.scroll,
         &app.keymaps,
@@ -3488,6 +3510,7 @@ pub(crate) fn render_task_popover_into(
     tf: Option<&IssueFile>,
     owner: Option<&TrackerOwner>,
     estimate: Option<&IssueEstimate>,
+    reason: Option<PopoverReason<'_>>,
     columns: &HashMap<String, Column>,
     scroll: &mut u16,
     keymaps: &Keymaps,
@@ -3496,7 +3519,7 @@ pub(crate) fn render_task_popover_into(
 ) -> Option<Rect> {
     let (header_lines, body_text, title) = match tf {
         Some(tf) => (
-            popover_header(tf, owner, estimate, columns),
+            popover_header(tf, owner, estimate, reason, columns),
             // The title is in the frame: a first heading repeating it is left out.
             shelbi_app::board::body_without_title(&tf.task.title, &tf.body).to_string(),
             tf.task.title.clone(),
@@ -3599,6 +3622,10 @@ pub(crate) fn render_task_popover_into(
     if let Some(label) = move_label {
         hint_text.push_str(&format!("      t  {}", label.to_lowercase()));
     }
+    // `w`, a fixed key like `t`: the per-rule trace under the board line.
+    if let Some(r) = reason.filter(|r| !r.reason.rows.is_empty()) {
+        hint_text.push_str(if r.open { "      w  hide why" } else { "      w  why" });
+    }
     let hint = Line::from(Span::styled(
         hint_text,
         Style::default().fg(palette().ansi_dark_gray),
@@ -3607,16 +3634,48 @@ pub(crate) fn render_task_popover_into(
     pr_row
 }
 
+/// Why the popover's card is on the board, and whether its per-rule trace
+/// is showing (`w`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PopoverReason<'a> {
+    pub reason: &'a shelbi_app::view::BoardReason,
+    pub open: bool,
+}
+
+/// The popover's board line (`board: On the board through My work`), held in
+/// yellow, and when `open` each rule's conditions under it, aligned as
+/// `shelbi issue why` prints them.
+fn board_reason_lines(r: PopoverReason<'_>) -> Vec<Line<'static>> {
+    let reason = r.reason;
+    let style = if reason.held { Style::default().fg(palette().ansi_yellow) } else { Style::default() };
+    let mut lines = vec![Line::from(vec![meta_label("board"), Span::styled(reason.line.clone(), style)])];
+    if r.open {
+        let dim = Style::default().fg(palette().ansi_dark_gray);
+        for row in shelbi_core::matching::render_rows(&reason.rows).lines() {
+            lines.push(Line::from(Span::raw(row.to_string())));
+        }
+        if let Some(attrs) = &reason.attrs {
+            lines.push(Line::from(Span::styled(format!("  {attrs}"), dim)));
+        }
+    }
+    lines
+}
+
 pub(crate) fn popover_header(
     tf: &IssueFile,
     owner: Option<&TrackerOwner>,
     estimate: Option<&IssueEstimate>,
+    reason: Option<PopoverReason<'_>>,
     columns: &HashMap<String, Column>,
 ) -> Vec<Line<'static>> {
     let task = &tf.task;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     lines.push(meta_row("id", &task.id));
+    // Why it's on the board, under its identity (`Plans/tracker-matching-rules.md` §5).
+    if let Some(r) = reason {
+        lines.extend(board_reason_lines(r));
+    }
     let col_label = column_label(task.column.default_status_name());
     let col_span = Span::styled(col_label, Style::default().fg(column_color(&task.column)));
     let mut col_line = vec![meta_label("column"), col_span];
@@ -4011,6 +4070,7 @@ mod tests {
                 base_tasks,
             },
             estimates: None,
+            membership: None,
         }
     }
 
@@ -4539,19 +4599,54 @@ mod tests {
     fn the_task_sheet_shows_the_estimate_while_the_issue_has_one() {
         let tf = task_file("a", Column::from_status_id("in-progress"), 0, "2026-06-20T10:00:00Z");
         let est = shelbi_app::estimate::IssueEstimate::from(&estimate_from("a", 120, 72));
-        let header = popover_header(&tf, None, Some(&est), &HashMap::new());
+        let header = popover_header(&tf, None, Some(&est), None, &HashMap::new());
         let row = header.iter().map(line_text).find(|l| l.starts_with("estimate: ")).expect("estimate row");
         assert!(row.starts_with("estimate: 2h · 1h 1"), "{row}");
         assert!(row.ends_with("%)"), "{row}");
 
         let late = shelbi_app::estimate::IssueEstimate::from(&estimate_from("a", 120, 150));
-        let header = popover_header(&tf, None, Some(&late), &HashMap::new());
+        let header = popover_header(&tf, None, Some(&late), None, &HashMap::new());
         let line = header.iter().find(|l| line_text(l).starts_with("estimate: ")).unwrap();
         assert!(line_text(line).ends_with("elapsed (overdue)"), "{}", line_text(line));
         assert_eq!(line.spans[1].style.fg, Some(palette().ansi_yellow));
 
-        let header = popover_header(&tf, None, None, &HashMap::new());
+        let header = popover_header(&tf, None, None, None, &HashMap::new());
         assert!(!header.iter().any(|l| line_text(l).starts_with("estimate: ")));
+    }
+
+    #[test]
+    fn the_task_sheet_says_why_the_card_is_on_the_board_and_w_shows_the_rules() {
+        use shelbi_core::matching::{HeldBy, IssueWhy, WhyOutcome};
+        let tf = task_file("a", Column::from_status_id("in-progress"), 0, "2026-06-20T10:00:00Z");
+        let rules = vec![shelbi_core::matching::BoardRule::include(
+            "My work",
+            shelbi_core::matching::Condition::field(shelbi_core::matching::FieldCondition::any_of(
+                shelbi_core::matching::Field::Assignee,
+                [shelbi_core::matching::Value::Me],
+            )),
+        )];
+        let res = shelbi_core::matching::Resolution { me: Some("ada".into()), ..Default::default() };
+        let facts = shelbi_core::matching::IssueFacts {
+            assignees: vec![shelbi_core::matching::FactRef::new("bob", "bob")],
+            ..Default::default()
+        };
+        let trace = shelbi_core::matching::explain(&rules, &facts, &res);
+        let why = IssueWhy::evaluated("a", trace, Some(HeldBy::Workspace("alpha".into())));
+        assert!(matches!(why.outcome, WhyOutcome::Held { .. }));
+        let reason = shelbi_app::view::BoardReason::from_why(&why);
+
+        let closed = popover_header(&tf, None, None, Some(PopoverReason { reason: &reason, open: false }), &HashMap::new());
+        let texts: Vec<String> = closed.iter().map(line_text).collect();
+        assert_eq!(texts[1], "board: Held: no longer matches, kept while alpha is working on it");
+        assert_eq!(closed[1].spans[1].style.fg, Some(palette().ansi_yellow), "held reads as a warning");
+        assert!(!texts.iter().any(|t| t.contains("assignee is me")));
+
+        let open = popover_header(&tf, None, None, Some(PopoverReason { reason: &reason, open: true }), &HashMap::new());
+        let texts: Vec<String> = open.iter().map(line_text).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("✗ My work") && t.contains("assignee is me") && t.ends_with("✗ (bob)")),
+            "{texts:#?}"
+        );
     }
 
     fn sheet_text(tf: &IssueFile) -> (String, Option<Rect>) {
@@ -4565,6 +4660,7 @@ mod tests {
                     f,
                     f.area(),
                     Some(tf),
+                    None,
                     None,
                     None,
                     &HashMap::new(),

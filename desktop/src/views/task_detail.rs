@@ -780,6 +780,9 @@ fn properties(
         let value = text_value(layout, theme).debug_selector(|| "pane-deps".into()).child(deps);
         rows = rows.child(property_at(layout, theme, "deps", label, value));
     }
+    if let Some(reason) = &d.board_reason {
+        rows = rows.child(board_reason(view, reason, layout, theme, cx));
+    }
     if let Some(pr) = &d.pr {
         let mut link = task_panel::pr_link("pr-link", pr, false, theme);
         if let Some(url) = pr.url.clone() {
@@ -799,6 +802,54 @@ fn properties(
         ));
     }
     rows
+}
+
+/// The Board property (`Plans/tracker-matching-rules.md` §5): why the issue
+/// is on the board, in the warning color while it's held, and a Why toggle
+/// that opens each rule's conditions under it, aligned in the mono face as
+/// `shelbi issue why` prints them.
+fn board_reason(
+    view: &IssuesView,
+    reason: &shelbi_app::view::BoardReason,
+    layout: PaneLayout,
+    theme: &Theme,
+    cx: &mut Context<IssuesView>,
+) -> Div {
+    let open = view.state.why_open();
+    let color = if reason.held { theme.warning } else { theme.foreground };
+    let line = text_value(layout, theme)
+        .debug_selector(|| "pane-board-reason".into())
+        .text_color(color)
+        .child(reason.line.clone());
+    let mut value = div().flex().flex_col().min_w_0().gap(px(4.0)).child(line);
+    if !reason.rows.is_empty() {
+        let toggle = style::button_base("pane-board-why", ButtonKind::Ghost, ButtonSize::Small, false, theme)
+            .debug_selector(|| "pane-board-why".into())
+            .child(if open { "Hide why" } else { "Why" })
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.state.toggle_why();
+                cx.notify();
+            }));
+        value = value.child(div().flex().flex_row().child(toggle));
+    }
+    if open && !reason.rows.is_empty() {
+        let mut text = shelbi_core::matching::render_rows(&reason.rows);
+        if let Some(attrs) = &reason.attrs {
+            text.push_str(&format!("  {attrs}\n"));
+        }
+        value = value.child(
+            div()
+                .debug_selector(|| "pane-board-trace".into())
+                .px(px(8.0))
+                .font_family(PRIMARY_FAMILY)
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(theme.muted)
+                .overflow_x_hidden()
+                .children(text.lines().map(|l| div().whitespace_nowrap().child(l.to_string())).collect::<Vec<_>>()),
+        );
+    }
+    property_at(layout, theme, "board", "Board", value)
 }
 
 /// A property as the pane's `layout` draws it: its label in the muted

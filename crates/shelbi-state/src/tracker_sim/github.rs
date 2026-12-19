@@ -344,6 +344,31 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
                     return Ok(w.board_response(closed, with_projects));
                 }
                 "BoardRulesCheck" => return Ok(rules_check_response(&w, query)),
+                "IssueWhy" => {
+                    let f = fields(args);
+                    let number = f.iter().find(|(k, _)| k == "number").and_then(|(_, v)| v.parse::<i64>().ok());
+                    let hit = w.issues.iter().find(|i| number.is_some_and(|n| i["number"] == n));
+                    let node = match hit {
+                        None => {
+                            return Ok(json!({
+                                "data": { "repository": { "issueOrPullRequest": null } },
+                                "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to an issue or pull request" }],
+                            })
+                            .to_string())
+                        }
+                        Some(i) if !i["pull_request"].is_null() => json!({ "__typename": "PullRequest" }),
+                        Some(i) => {
+                            let mut node = board_node(i, with_projects);
+                            node["__typename"] = json!("Issue");
+                            node
+                        }
+                    };
+                    return Ok(json!({ "data": {
+                        "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-08-01T01:00:00Z" },
+                        "repository": { "issueOrPullRequest": node },
+                    }})
+                    .to_string());
+                }
                 "NewIssueProjects" => {
                     let nodes: Vec<serde_json::Value> = w
                         .projects

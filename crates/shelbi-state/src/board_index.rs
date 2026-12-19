@@ -243,6 +243,19 @@ pub struct BoardIndex {
     /// read these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_notices: Vec<crate::board_rules::RuleNotice>,
+    /// The board rules this board was published under, as written (empty with
+    /// none). With [`rules_resolution`](Self::rules_resolution) and
+    /// [`facts`](Self::facts), what explains any board issue without an API
+    /// call (`Plans/tracker-matching-rules.md` §5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<shelbi_core::matching::BoardRule>,
+    /// The resolution the rules were evaluated with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_resolution: Option<shelbi_core::matching::Resolution>,
+    /// What the rules evaluated for each issue on the board, keyed by shelbi
+    /// id. Empty with no rules.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub facts: std::collections::BTreeMap<String, shelbi_core::matching::IssueFacts>,
 }
 
 /// How long an issue that stopped matching stays in [`BoardIndex::left`]: one
@@ -303,7 +316,26 @@ impl BoardIndex {
             held: Default::default(),
             left: Default::default(),
             rule_notices: Vec::new(),
+            rules: Vec::new(),
+            rules_resolution: None,
+            facts: Default::default(),
         }
+    }
+
+    /// What the board rules made of this board, for explaining an issue on it
+    /// ([`crate::board_rules::BoardMembership`]). `None` when the board was
+    /// published under no rules.
+    pub fn membership(&self) -> Option<crate::board_rules::BoardMembership> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        Some(crate::board_rules::BoardMembership {
+            rules: self.rules.clone(),
+            resolution: self.rules_resolution.clone().unwrap_or_default(),
+            matched: self.matched.clone(),
+            held: self.held.clone(),
+            facts: self.facts.clone(),
+        })
     }
 
     /// The board notice for rules the board couldn't apply (non-blocking), or
@@ -888,6 +920,11 @@ pub struct BoardReport {
     pub state: BoardState,
     /// The freshness envelope for the banner and diagnostics.
     pub freshness: BoardFreshness,
+    /// What the board rules made of the board, from the index
+    /// ([`BoardIndex::membership`]): the issue pane's reason and trace. `None`
+    /// with no rules, and off the index (a local board, a cache fallback).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership: Option<crate::board_rules::BoardMembership>,
 }
 
 /// [`read_board`] with the freshness envelope attached — the read the sidebar,
@@ -915,12 +952,14 @@ pub fn read_board_report_with_cfg(project: &str, cfg: &IssueTrackerConfig) -> Re
         return Ok(BoardReport {
             state: BoardState::Warm(store.list_open()?),
             freshness: BoardFreshness::local(),
+            membership: None,
         });
     }
     let report = remote_board_report(project, cfg);
     Ok(BoardReport {
         state: with_local_half(project, report.state)?,
         freshness: report.freshness,
+        membership: report.membership,
     })
 }
 
@@ -950,12 +989,13 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
             read_path,
             rules_notice: idx.rules_notice(),
         };
+        let membership = idx.membership();
         let state = if stale {
             BoardState::Stale(idx.board)
         } else {
             BoardState::Warm(idx.board)
         };
-        return BoardReport { state, freshness };
+        return BoardReport { state, freshness, membership };
     }
     // No index file. Tell "daemon up, not published yet" (Cold) apart from
     // "no daemon" (per-process cache fallback).
@@ -963,6 +1003,7 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
         return BoardReport {
             state: BoardState::Cold,
             freshness: BoardFreshness::none(),
+            membership: None,
         };
     }
     // No daemon: serve this process's snapshot cache (§5). A warm cache is
@@ -983,6 +1024,7 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
                 read_path: ReadPath::Unknown,
                 rules_notice: None,
             },
+            membership: None,
         },
         _ => BoardReport {
             state: BoardState::Cold,
@@ -995,6 +1037,7 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
                 read_path: ReadPath::Unknown,
                 rules_notice: None,
             },
+            membership: None,
         },
     }
 }
@@ -1305,6 +1348,7 @@ mod tests {
                 read_path: ReadPath::RestFallback,
                 rules_notice: None,
             },
+            membership: None,
         };
         let expected = serde_json::json!({
             "state": { "stale": [{
@@ -1563,6 +1607,9 @@ mod tests {
             held: Default::default(),
             left: Default::default(),
             rule_notices: Vec::new(),
+            rules: Vec::new(),
+            rules_resolution: None,
+            facts: Default::default(),
         }
     }
 

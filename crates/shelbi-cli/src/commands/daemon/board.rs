@@ -728,6 +728,17 @@ fn stamp_rules(
         .collect();
     index.held = rules.held.iter().filter(|id| on.contains(id.as_str())).cloned().collect();
     index.rule_notices = rules.ignored.clone();
+    // What explains a board issue with no API call (`shelbi issue why`, the
+    // issue pane's trace): the rules as applied, their resolution, and the
+    // facts of each issue on the board. Nothing with no rules.
+    index.rules = rules.rules.clone();
+    index.rules_resolution = (!rules.rules.is_empty()).then(|| rules.resolution.clone());
+    index.facts = rules
+        .facts
+        .iter()
+        .filter(|(id, _)| !rules.rules.is_empty() && on.contains(id.as_str()))
+        .map(|(id, f)| (id.clone(), f.clone()))
+        .collect();
     let retention = chrono::Duration::from_std(board_index::LEFT_RETENTION).unwrap_or_default();
     let mut kept = fresh.map(|f| f.left.clone()).unwrap_or_default();
     kept.retain(|id, at| {

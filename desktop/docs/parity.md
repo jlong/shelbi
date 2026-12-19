@@ -906,6 +906,15 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `created` | "created:" row (`kanban.rs` `popover_header`) | "Created Oct 26" under the body (`views/task_detail.rs` `short_date`) | ✓ |
 | `updated` | "updated:" on created row (`kanban.rs` `popover_header`) | "Updated Oct 28" beside it (`views/task_detail.rs` `short_date`) | ✓ |
 | `body` | markdown body, scrollable (`kanban.rs` `render_task_popover_into` via `markdown::render_note`) | the formatted body in the pane's scroll, edited in place WYSIWYG (`shelbi_app::markdown_edit` over the source; checkboxes click; "Write a description…" placeholder when empty); More / `e` put the keys in it (`views/task_detail.rs` `details`, `views/doc_editor`) | ✓ |
+| `board_reason` | equivalent `BoardInput::board_reason(id)`: "board:" row under the id, yellow while held; `w` (a fixed key, like `t`) opens each rule's conditions under it, aligned as `shelbi issue why` prints them; the footer offers it while there's a trace; only under board rules (`kanban.rs` `board_reason_lines`, `handlers/kanban.rs`) | Board property, in the warning color while held; its Why button opens the same aligned trace in the mono face; only under board rules (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+
+### `BoardReason`
+| Field | TUI | Desktop | Omarchy |
+|---|---|---|---|
+| `line` | the popover's "board:" row (`kanban.rs` `board_reason_lines`) | the Board property's text (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+| `held` | the row in yellow (`kanban.rs` `board_reason_lines`) | the text in the warning color (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+| `rows` | under the row while `w` has it open, via `shelbi_core::matching::render_rows`; `w` and its hint only when there are rows (`kanban.rs` `board_reason_lines`, `KanbanApp::toggle_popover_why`) | under the property while Why has it open, via `render_rows`; Why only when there are rows (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+| `attrs` | a dim line under the open trace (`kanban.rs` `board_reason_lines`) | the open trace's last line (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
 
 ### `MachinesModel`
 | Field | TUI | Desktop | Omarchy |

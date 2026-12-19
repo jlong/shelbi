@@ -40,6 +40,8 @@
 //!   (`lint`);
 //! - [`plan_new_issue`] / [`new_issue_options`]: creating an issue that
 //!   matches a rule, or refusing with what it is missing (`plan`);
+//! - [`IssueWhy`] / [`trace_rows`]: `shelbi issue why` and the issue pane's
+//!   reason, worded (`why`);
 //! - [`legacy_linear_rule`]: today's `linear.project/label/assignee` filters as
 //!   one rule (`legacy`).
 
@@ -49,6 +51,9 @@ mod legacy;
 mod lint;
 mod plan;
 mod serde_impl;
+mod why;
+#[cfg(test)]
+mod why_tests;
 
 #[cfg(test)]
 mod tests;
@@ -69,6 +74,9 @@ pub use legacy::{legacy_linear_rule, LEGACY_LINEAR_RULE_NAME};
 pub use plan::{
     field_flag, new_issue_options, plan_new_issue, CreateRefusal, HintStyle, NewIssueAsk,
     NewIssueOptions, NewIssuePlan, Pick, PickText, Problem, RuleOption, RuleOptions,
+};
+pub use why::{
+    attrs_line, render_rows, trace_rows, HeldBy, IssueWhy, RuleHead, RuleMark, TraceRow, WhyOutcome,
 };
 pub use lint::{
     check_references, validate_rules, validate_tracker_rules, DiagnosticLevel, RuleDiagnostic,

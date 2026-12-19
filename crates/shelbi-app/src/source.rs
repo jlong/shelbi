@@ -765,6 +765,7 @@ pub mod null {
                 project_statuses: Err(NOTHING.into()),
                 board: BoardOutcome::Cold { banner: None },
                 estimates: None,
+                membership: None,
             }
         }
         fn closed_page(&self) -> Result<ClosedPage, String> {

@@ -4247,6 +4247,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_pane_says_why_the_issue_is_on_the_board_and_why_opens_the_rules(cx: &mut gpui::TestAppContext) {
+        use crate::views::board_state::tests::{issue, read};
+        use shelbi_core::matching::{BoardRule, Condition, FactRef, Field, FieldCondition, IssueFacts, Resolution, Value};
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut a = issue("A", "todo");
+        a.home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some("#1".into()),
+            url: None,
+            rank: None,
+        };
+        let tasks = vec![a, issue("B", "todo")];
+        let (view, mut cx) = open_board_sized(cx, tasks.clone(), Some(gpui::size(px(1160.0), px(1024.0))));
+        let mut ruled = read(tasks);
+        ruled.membership = Some(shelbi_state::board_rules::BoardMembership {
+            rules: vec![BoardRule::include("My work", Condition::field(FieldCondition::any_of(Field::Assignee, [Value::Me])))],
+            resolution: Resolution { me: Some("ada".into()), ..Resolution::default() },
+            facts: [("A".to_string(), IssueFacts { assignees: vec![FactRef::new("ada", "ada")], ..IssueFacts::default() })]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        view.update(&mut cx, |v, cx| {
+            v.state.apply_reads(Some(ruled), None);
+            v.open_task("A", cx);
+        });
+
+        assert!(drawn(&mut cx, "pane-board-reason"));
+        let line = view.update(&mut cx, |v, _| v.detail_model().and_then(|d| d.board_reason).unwrap().line);
+        assert_eq!(line, "On the board through My work");
+        assert!(!drawn(&mut cx, "pane-board-trace"), "the trace starts closed");
+        click(&mut cx, "pane-board-why");
+        assert!(drawn(&mut cx, "pane-board-trace"));
+        click(&mut cx, "pane-board-why");
+        assert!(!drawn(&mut cx, "pane-board-trace"));
+
+        // A local issue says so, with nothing to open.
+        click(&mut cx, "pane-board-why");
+        view.update(&mut cx, |v, cx| v.open_task("B", cx));
+        assert!(drawn(&mut cx, "pane-board-reason"));
+        assert!(!drawn(&mut cx, "pane-board-why"));
+        assert!(!view.read_with(&cx, |v, _| v.state.why_open()), "another task starts closed");
+    }
+
+    #[gpui::test]
     fn an_issue_with_an_estimate_shows_its_bar_and_its_estimate_row(cx: &mut gpui::TestAppContext) {
         use crate::views::board_state::tests::{issue, read};
         cx.update(|cx| cx.set_reduce_motion(true));

@@ -615,6 +615,7 @@ impl ActiveOverlay {
                     Some(task.as_ref()),
                     None,
                     None,
+                    None,
                     &columns,
                     scroll,
                     keymaps.as_ref(),

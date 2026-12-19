@@ -388,3 +388,208 @@ fn done_history_is_the_matched_sets_history() {
     assert_eq!(ids, ["done-bug"]);
     assert!(page.next_cursor.is_none());
 }
+
+// --- `shelbi issue why` (`Plans/tracker-matching-rules.md` §5, task `tmr-why`) ---
+
+use shelbi_core::matching::{HeldBy, IssueWhy, WhyOutcome};
+
+fn why(reference: &str) -> IssueWhy {
+    shelbi_state::issue_why::issue_why("proj", reference).unwrap()
+}
+
+fn why_json(reference: &str) -> serde_json::Value {
+    serde_json::to_value(why(reference)).unwrap()
+}
+
+#[test]
+fn issue_why_explains_matched_excluded_and_unmatched_issues_without_a_gh_call() {
+    let rig = Rig::new("why", RULES);
+    rig.tick();
+    let calls = rig.calls().len();
+
+    // Matched, by number, by id and by URL.
+    let mine = why("#1");
+    assert_eq!(mine.outcome, WhyOutcome::Matched { rules: vec!["My work".into()] });
+    assert_eq!(why("mine-a").outcome, mine.outcome);
+    assert_eq!(why("https://github.com/owner/repo/issues/1").outcome, mine.outcome);
+    let text = mine.text();
+    assert!(text.starts_with("#1  mine-a"), "{text}");
+    assert!(text.lines().next().unwrap().ends_with("on the board"), "{text}");
+    assert!(text.contains("  on the board through My work\n"), "{text}");
+    assert!(text.contains("✓ My work") && text.contains("assignee is me") && text.contains("✓ (ada)"), "{text}");
+    let j = why_json("#1");
+    assert_eq!(j["outcome"], json!({ "kind": "matched", "rules": ["My work"] }));
+    assert_eq!(j["reason"], "on the board through My work");
+    assert_eq!(j["id"], "mine-a");
+    assert_eq!(j["tracker_ref"], "#1");
+    assert_eq!(j["trace"]["rules"][0]["condition"]["fields"][0]["actual"], json!(["ada"]));
+
+    // Excluded.
+    let private = why("#4");
+    assert_eq!(private.outcome, WhyOutcome::Excluded { rules: vec!["Private".into()] });
+    assert!(private.text().contains("  not on the board: hidden by Private\n"), "{}", private.text());
+    assert!(private.text().contains("→ hides it"), "{}", private.text());
+    let j = why_json("#4");
+    assert_eq!(j["outcome"], json!({ "kind": "excluded", "rules": ["Private"] }));
+    assert_eq!(j["reason"], "not on the board: hidden by Private");
+    assert_eq!(j["on_board"], false);
+
+    // No rule matches.
+    let other = why("other-e");
+    assert_eq!(other.outcome, WhyOutcome::NotMatched);
+    assert!(other.text().contains("  not on the board: no board rule matches it\n"));
+    assert_eq!(why_json("other-e")["outcome"], json!({ "kind": "not_matched" }));
+
+    // All of it from the scan cache: no request.
+    assert_eq!(rig.calls().len(), calls, "{:?}", rig.calls());
+}
+
+#[test]
+fn issue_why_says_a_held_issue_is_kept_while_work_is_under_way() {
+    let rig = Rig::new("why-held", RULES);
+    rig.tick();
+    rig.edit(7, |i| i["labels"].as_array_mut().unwrap().push(json!({ "name": "wontfix" })));
+    rig.tick();
+    assert!(rig.index().held.contains("active-g"));
+
+    let held = why("#7");
+    assert_eq!(held.outcome, WhyOutcome::Held { by: HeldBy::Status("In Progress".into()) });
+    assert!(held.on_board);
+    let text = held.text();
+    assert!(text.lines().next().unwrap().ends_with("held on the board"), "{text}");
+    assert!(text.contains("  held: no longer matches, kept while it is In Progress\n"), "{text}");
+    assert!(text.contains("label has none of wontfix") && text.contains("✗ (has wontfix)"), "{text}");
+    let j = why_json("#7");
+    assert_eq!(j["outcome"], json!({ "kind": "held", "by": { "kind": "status", "name": "In Progress" } }));
+    assert_eq!(j["reason"], "held: no longer matches, kept while it is In Progress");
+
+    // A workspace on it is named instead.
+    shelbi_state::set_task_assignment("proj", "active-g", Some("alpha")).unwrap();
+    assert_eq!(why("active-g").reason, "held: no longer matches, kept while alpha is working on it");
+    assert_eq!(why_json("active-g")["outcome"]["by"], json!({ "kind": "workspace", "name": "alpha" }));
+
+    // The index carries what the pane needs to say the same with no read.
+    let idx = rig.index();
+    let tf = idx.board.iter().find(|f| f.task.id == "active-g").unwrap();
+    let pane = idx.membership().expect("rules").why(tf, "In Progress").expect("facts stamped");
+    assert_eq!(pane.outcome, WhyOutcome::Held { by: HeldBy::Status("In Progress".into()) });
+}
+
+#[test]
+fn issue_why_reads_a_closed_issue_a_pull_request_and_a_missing_number_fresh() {
+    let rig = Rig::new("why-fresh", RULES);
+    {
+        let mut w = rig.world.lock().unwrap();
+        let mut done = gh_issue(20, "done-bug", "done", &["bug", "from-support"], &[]);
+        done["state"] = json!("closed");
+        done["state_reason"] = json!("completed");
+        w.issues.push(done);
+        // A pull request: never in a board read (neither open nor closed).
+        let mut pr = gh_issue(21, "a-pr", "todo", &[], &["ada"]);
+        pr["state"] = json!("merged");
+        pr["pull_request"] = json!({ "url": "https://api.github.com/repos/owner/repo/pulls/21" });
+        w.issues.push(pr);
+    }
+    rig.tick();
+
+    let done = why("#20");
+    assert!(done.closed);
+    assert_eq!(done.outcome, WhyOutcome::Matched { rules: vec!["Bugs from support".into()] });
+    assert!(done.text().lines().next().unwrap().ends_with("closed · on the board"), "{}", done.text());
+    assert_eq!(why_json("#20")["closed"], true);
+    assert_eq!(rig.calls().last().map(String::as_str), Some("IssueWhy"));
+
+    let pr = why("#21");
+    assert_eq!(pr.outcome, WhyOutcome::PullRequest);
+    assert!(pr.text().contains("  a pull request: the board shows issues only\n"), "{}", pr.text());
+    assert_eq!(why_json("#21")["outcome"], json!({ "kind": "pull_request" }));
+    // A pull request URL needs no read at all.
+    let before = rig.calls().len();
+    assert_eq!(why("https://github.com/owner/repo/pull/21").outcome, WhyOutcome::PullRequest);
+    assert_eq!(rig.calls().len(), before);
+
+    let missing = why("#999");
+    assert_eq!(missing.outcome, WhyOutcome::Unresolved { problem: "no issue #999 in owner/repo".into() });
+    assert!(missing.text().contains("  unresolved reference: no issue #999 in owner/repo\n"), "{}", missing.text());
+    let j = why_json("#999");
+    assert_eq!(j["outcome"], json!({ "kind": "unresolved", "problem": "no issue #999 in owner/repo" }));
+    assert_eq!(j["reason"], "unresolved reference: no issue #999 in owner/repo");
+}
+
+#[test]
+fn issue_why_names_out_of_scope_and_local_issues() {
+    let rig = Rig::new("why-scope", RULES);
+    rig.tick();
+
+    let other = why("octo/elsewhere#3");
+    assert_eq!(other.outcome, WhyOutcome::OutOfScope { place: "octo/elsewhere".into() });
+    assert!(other.text().contains("  out of scope: in octo/elsewhere, which this project doesn't read\n"));
+    assert_eq!(why_json("octo/elsewhere#3")["outcome"], json!({ "kind": "out_of_scope", "place": "octo/elsewhere" }));
+    assert_eq!(why("https://linear.app/acme/issue/ENG-4/x").outcome, WhyOutcome::OutOfScope { place: "Linear".into() });
+
+    let now = chrono::Utc::now();
+    let local = shelbi_core::Issue {
+        id: "notes".into(),
+        title: "Release notes".into(),
+        column: shelbi_core::Column::backlog(),
+        priority: 0,
+        assigned_to: None,
+        workflow: None,
+        branch: None,
+        pr: None,
+        depends_on: Vec::new(),
+        prefers_machine: None,
+        zen: None,
+        launch: None,
+        created_at: now,
+        updated_at: now,
+        params: Default::default(),
+    };
+    shelbi_state::save_task("proj", &local, "").unwrap();
+    let notes = why("notes");
+    assert_eq!(notes.outcome, WhyOutcome::Local);
+    assert!(notes.text().starts_with("notes  Release notes"), "{}", notes.text());
+    assert!(notes.text().contains("  a local issue: board rules don't apply\n"));
+    let j = why_json("notes");
+    assert_eq!(j["outcome"], json!({ "kind": "local" }));
+    assert_eq!(j["reason"], "a local issue: board rules don't apply");
+}
+
+#[test]
+fn issue_why_shows_an_exclude_rule_naming_a_missing_label_as_ignored() {
+    let rules = "\
+\x20   rules:
+\x20     - name: Mine
+\x20       match:
+\x20         assignee: me
+\x20     - name: Secret
+\x20       exclude: true
+\x20       match:
+\x20         label: nope
+";
+    let rig = Rig::new("why-broken", rules);
+    rig.tick();
+    let mine = why("#1");
+    assert_eq!(mine.outcome, WhyOutcome::Matched { rules: vec!["Mine".into()] });
+    let text = mine.text();
+    assert!(text.contains("! Secret  exclude") && text.contains("ignored: it names label `nope`, which doesn't exist"), "{text}");
+    let j = why_json("#1");
+    assert_eq!(j["trace"]["rules"][1]["outcome"], "ignored");
+    assert_eq!(j["trace"]["rules"][1]["broken"][0], json!({ "field": "label", "name": "nope", "problem": { "kind": "unknown" } }));
+}
+
+#[test]
+fn issue_why_prints_text_and_json() {
+    use crate::commands::issue::{render_why, WhyFormat};
+    let rig = Rig::new("why-cli", RULES);
+    rig.tick();
+    let answer = why("#4");
+    let text = render_why(&answer, WhyFormat::Text).unwrap();
+    assert!(text.contains("  not on the board: hidden by Private\n"), "{text}");
+    let printed: serde_json::Value = serde_json::from_str(&render_why(&answer, WhyFormat::Json).unwrap()).unwrap();
+    assert_eq!(printed["outcome"], json!({ "kind": "excluded", "rules": ["Private"] }));
+    assert_eq!(printed["reason"], "not on the board: hidden by Private");
+    // Show the whole answer when run with --nocapture.
+    println!("{text}");
+    println!("{}", why("#1").text());
+}

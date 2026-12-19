@@ -29,7 +29,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use shelbi_core::matching::{
-    evaluate, rule_names, BoardRule, BrokenProblem, BrokenRef, Field, IssueFacts, Resolution,
+    evaluate, explain, rule_names, BoardRule, BrokenProblem, BrokenRef, Field, HeldBy, IssueFacts,
+    IssueWhy, Resolution, WhyOutcome,
 };
 use shelbi_core::{Result, StatusCategory};
 
@@ -192,6 +193,63 @@ pub struct RulesRead {
     /// skipped as a whole (U10), include rules whose broken condition matches
     /// nothing.
     pub ignored: Vec<RuleNotice>,
+    /// The rules this read applied, and the resolution it evaluated them
+    /// with: with [`facts`](Self::facts), what explains a board issue with no
+    /// API call (`shelbi issue why`, the issue pane's trace).
+    pub rules: Vec<BoardRule>,
+    pub resolution: Resolution,
+    /// The facts of every issue on the board (matched or held).
+    pub facts: BTreeMap<String, IssueFacts>,
+}
+
+/// What the board rules made of a published board
+/// ([`crate::BoardIndex::membership`]): the rules and resolution it was
+/// evaluated with, who matched what, who is held, and each board issue's
+/// facts. Enough to explain any issue on the board with no API call: the
+/// issue pane's line and trace in both clients, and `shelbi issue why` for a
+/// board issue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardMembership {
+    pub rules: Vec<BoardRule>,
+    #[serde(default)]
+    pub resolution: Resolution,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub matched: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: BTreeMap<String, IssueFacts>,
+}
+
+impl BoardMembership {
+    /// Why `tf`, an issue on this board, is on it, with every rule's trace.
+    /// `status_name` names its status, for a held issue with no workspace.
+    /// A local issue is on the board without rules. `None` for a tracker
+    /// issue the board has no facts for (it joined after this publish).
+    pub fn why(&self, tf: &IssueFile, status_name: &str) -> Option<IssueWhy> {
+        let id = &tf.task.id;
+        let mut why = if tf.home.is_local() {
+            IssueWhy::new(id.clone(), WhyOutcome::Local)
+        } else {
+            let facts = self.facts.get(id)?;
+            let trace = explain(&self.rules, facts, &self.resolution);
+            let held = self.held.contains(id).then(|| held_by(tf, status_name));
+            IssueWhy::evaluated(id.clone(), trace, held)
+        };
+        why.id = Some(id.clone());
+        why.tracker_ref = tf.home.identifier().map(str::to_string);
+        why.title = Some(tf.task.title.clone());
+        Some(why)
+    }
+}
+
+/// What keeps a held issue on the board: the workspace working on it, else
+/// its status (`status_name`, as the workflow names it).
+pub fn held_by(tf: &IssueFile, status_name: &str) -> HeldBy {
+    match tf.task.assigned_to.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+        Some(ws) => HeldBy::Workspace(ws.to_string()),
+        None => HeldBy::Status(status_name.to_string()),
+    }
 }
 
 /// The published board a rule pass produced.
@@ -227,6 +285,8 @@ pub fn apply_rules(
         rules: RulesRead {
             fingerprint: rules_fingerprint(rules),
             active: !rules.is_empty(),
+            rules: rules.to_vec(),
+            resolution: res.clone(),
             ..RulesRead::default()
         },
         ..RulesBoard::default()
@@ -247,6 +307,9 @@ pub fn apply_rules(
             false
         };
         if keep {
+            if out.rules.active {
+                out.rules.facts.insert(id.clone(), row.facts);
+            }
             out.numbers.push((id, row.number));
             out.board.push(row.issue);
         }
