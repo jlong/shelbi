@@ -145,6 +145,10 @@ pub fn local_service(project: &str) -> shelbi_app::settings::tracker::TrackerSer
             let project = project.to_string();
             move |choice| move_issues(&project, &choice)
         }),
+        rules: std::sync::Arc::new({
+            let project = project.to_string();
+            move |req| crate::board_rules_settings::answer(&project, req)
+        }),
     }
 }
 

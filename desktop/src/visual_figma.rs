@@ -4065,6 +4065,7 @@ impl Run {
                                 preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
                                 local_issues: Arc::new(|| Ok(Default::default())),
                                 move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+                                rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
                             });
                             s.select(Tracker::Github, window, cx);
                             s.offscreen_type_repo("jlong/shelbi", window, cx);
@@ -4078,6 +4079,91 @@ impl Run {
                 _ => s.form().loaded() && s.form().tracker() == Tracker::FileSystem,
             });
             self.expect(&format!("{screen}: the section's state"), ok);
+            self.save(handle, screen);
+        }
+        self.settings_board_rules();
+    }
+
+    /// Settings ▸ Issues' Board rules (`tmr-settings-desktop`) over a GitHub
+    /// board holding the fixture's rules: the list (an exclude rule, one
+    /// that is off, a broken one), the builder on an include rule and on an
+    /// exclude rule, and a new rule's builder whose login can't read GitHub
+    /// Projects (Grant access).
+    fn settings_board_rules(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::settings::board_rules::{fixture, Saved};
+        /// A frame: its name, the builder it opens (the rule, exclude for a
+        /// new one) and whether the login can read Projects.
+        type Screen = (&'static str, Option<(Option<usize>, bool)>, bool);
+        let screens: [Screen; 4] = [
+            ("settings-issues-rules", None, true),
+            ("settings-issues-rule-builder", Some((Some(0), false)), true),
+            ("settings-issues-rule-exclude", Some((Some(3), false)), true),
+            ("settings-issues-rule-grant", Some((None, false)), false),
+        ];
+        for (screen, open, granted) in screens {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Issues, window, cx))
+                .unwrap();
+            self.settle(handle);
+            let page = handle
+                .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).issues()))
+                .unwrap()
+                .expect("Settings is open");
+            let section = page.read_with(&self.cx, |p, _| p.tracker());
+            let cfg = shelbi_core::IssueTrackerConfig {
+                backend: shelbi_core::IssueTrackerBackend::Github,
+                github: Some(shelbi_core::GithubConnection {
+                    rules: fixture::rules(),
+                    ..shelbi_core::GithubConnection::for_repo("jlong/shelbi")
+                }),
+                ..shelbi_core::IssueTrackerConfig::default()
+            };
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    section.update(cx, |s, cx| {
+                        s.set_service(shelbi_app::settings::tracker::TrackerService {
+                            connect: Arc::new(|_| Err(shelbi_app::tracker_connect::ConnectError::Failed("offscreen".into()))),
+                            linear: Arc::new(shelbi_app::linear_setup::fixture::answer),
+                            github: Arc::new(shelbi_app::github_setup::fixture::answer),
+                            sync_statuses: Arc::new(|| shelbi_app::tracker_connect::StatusSync::NotNeeded),
+                            preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
+                            local_issues: Arc::new(|| Ok(Default::default())),
+                            move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+                            rules: Arc::new(move |req| {
+                                fixture::answer_with(req, granted, &|_| {
+                                    Ok(Saved { file: "my-project.yaml".into(), warnings: Vec::new() })
+                                })
+                            }),
+                        });
+                        s.load(&cfg, window, cx);
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            if let Some((index, exclude)) = open {
+                handle
+                    .update(&mut self.cx, |_, window, cx| section.update(cx, |s, cx| s.board_open(index, exclude, window, cx)))
+                    .unwrap();
+                self.settle(handle);
+                self.settle(handle);
+            } else {
+                handle.update(&mut self.cx, |_, _, cx| section.update(cx, |s, cx| s.offscreen_scroll_to_board(cx))).unwrap();
+                self.settle(handle);
+            }
+            let ok = section.read_with(&self.cx, |s, cx| {
+                let counted = matches!(s.board_rules().counts(), shelbi_app::settings::board_rules::Counts::Loaded(_));
+                match (open, s.rule_sheet()) {
+                    (None, None) => counted && s.board_rules().rows().iter().any(|r| r.broken.is_some()),
+                    (Some(_), Some(sheet)) => {
+                        let b = sheet.read(cx).builder();
+                        b.choices().loaded().is_some() && b.preview_lines().is_some() && b.offers_grant() == !granted
+                    }
+                    _ => false,
+                }
+            });
+            self.expect(&format!("{screen}: the rules' state"), ok);
             self.save(handle, screen);
         }
     }
@@ -5415,6 +5501,7 @@ impl Run {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         };
         let github = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
@@ -5988,6 +6075,7 @@ impl Run {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         };
         let tracker_states: [(&str, Answer, bool, bool); 3] = [
             ("settings-tracker-linear", fixture::answer, true, false),

@@ -33,7 +33,11 @@ impl IssuesSettingsPage {
     pub fn new(handle: &ProjectHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tracker = cx.new(|cx| TrackerSection::new(tracker_service(handle), window, cx));
         let eyebrow = ui::eyebrow(handle.name(), handle.key().host());
-        tracker.update(cx, |t, cx| t.set_page(PageInfo { eyebrow, ..PageInfo::default() }, cx));
+        let host = handle.key().host().map(str::to_string);
+        tracker.update(cx, |t, cx| {
+            t.set_host(host);
+            t.set_page(PageInfo { eyebrow, ..PageInfo::default() }, cx)
+        });
         let subscriptions =
             vec![cx.subscribe_in(&tracker, window, |this, _, event: &TrackerEvent, window, cx| match event {
                 // The project changed under the page: show it as written.

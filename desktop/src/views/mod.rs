@@ -162,6 +162,7 @@ pub mod terminal_preview;
 pub mod tool_select;
 pub mod tracker_connect;
 mod tracker_steps;
+pub mod rule_sheet;
 pub mod tracker_section;
 pub mod sidebar;
 pub mod sidebar_reveal;

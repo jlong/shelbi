@@ -103,6 +103,42 @@ pub fn import_counts(client: &LinearClient, board: &LinearBoardRules, viewer_id:
     Ok(counts)
 }
 
+/// One open issue in the team, for Settings' rules preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeIssue {
+    pub id: String,
+    /// `ENG-12`.
+    pub reference: String,
+    pub title: String,
+    pub facts: shelbi_core::matching::IssueFacts,
+}
+
+/// The team's open issues, newest first, at most `cap` (one page of up to
+/// 250), with their facts: what Settings' rule builder previews a draft over
+/// (the evaluator runs locally, so every draft costs this one read). The
+/// flag says there were more than `cap`.
+pub fn scope_issues(client: &LinearClient, team_id: &str, cap: u32) -> LinearResult<(Vec<ScopeIssue>, bool)> {
+    use crate::linear_client::IssueQuery;
+    let Some(scope) = scope_filter(team_id, &super::compile::Expr::True) else {
+        return Ok((Vec::new(), false));
+    };
+    let filter = with(scope, terminal_filter(false));
+    let page = client.issues_page(&IssueQuery::new(filter), cap, None)?;
+    let more = page.page_info.has_next_page;
+    let issues = page
+        .nodes
+        .into_iter()
+        .filter(|i| i.archived_at.is_none())
+        .map(|i| ScopeIssue {
+            facts: super::compile::linear_facts(&i),
+            id: i.id.clone(),
+            reference: i.identifier.clone(),
+            title: i.title.clone(),
+        })
+        .collect();
+    Ok((issues, more))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

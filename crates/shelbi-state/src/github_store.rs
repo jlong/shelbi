@@ -117,6 +117,10 @@ const STATUS_LABEL_PREFIX: &str = "shelbi:status/";
 /// GitHub's hard cap on a label name (`name is too long (maximum is 50
 /// characters)`, HTTP 422). The id anchor label must fit inside this.
 const GITHUB_LABEL_MAX: usize = 50;
+
+/// How many pages of 100 labels Settings' rule builder reads at most (a
+/// repository with Shelbi's per-issue `shelbi:id/*` labels has thousands).
+pub const CHOICE_LABEL_PAGES: usize = 25;
 /// Byte budget for the truncated slug in a long id's anchor label:
 /// `50 - 10 (prefix) - 1 (separator) - 8 (hash) = 31`.
 const ID_SLUG_BUDGET: usize = GITHUB_LABEL_MAX - ID_LABEL_PREFIX.len() - 1 - 8;
@@ -4607,6 +4611,79 @@ impl GitHubStore {
             }
         }
         Ok(missing)
+    }
+
+    /// The values Settings' rule builder lists (plan §4.2): the repository's
+    /// labels (paged, at most [`CHOICE_LABEL_PAGES`] pages of 100; Shelbi's
+    /// `shelbi:*` labels left out), assignable users, open milestones and
+    /// issue types in one more request, and, with `projects`, the projects
+    /// (v2) it can see (a scope error marks `projects_scope_missing`).
+    pub fn rule_choices(&self, projects: bool) -> Result<crate::board_rules::GithubChoices> {
+        let mut out = crate::board_rules::GithubChoices::default();
+        let lit = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+        let mut after: Option<String> = None;
+        for page in 0..CHOICE_LABEL_PAGES {
+            let after_arg = after.as_deref().map(|c| format!(", after: {}", lit(c))).unwrap_or_default();
+            let extra = if page == 0 {
+                "    assignableUsers(first: 100) { nodes { login name } }\n    milestones(first: 100, states: [OPEN]) { nodes { title } }\n    issueTypes(first: 50) { nodes { name } }\n"
+            } else {
+                ""
+            };
+            let query = format!(
+                "query BoardRulesChoices($owner: String!, $name: String!) {{\n  rateLimit {{ cost remaining resetAt }}\n  repository(owner: $owner, name: $name) {{\n    labels(first: 100{after_arg}, orderBy: {{ field: NAME, direction: ASC }}) {{ nodes {{ name color }} pageInfo {{ hasNextPage endCursor }} }}\n{extra}  }}\n}}\n"
+            );
+            let data = self.graphql_value(&query)?;
+            let repo = &data["repository"];
+            for n in repo["labels"]["nodes"].as_array().into_iter().flatten() {
+                let name = n["name"].as_str().unwrap_or_default();
+                if !name.is_empty() && !name.to_ascii_lowercase().starts_with("shelbi:") {
+                    out.labels.push((name.to_string(), n["color"].as_str().unwrap_or_default().to_string()));
+                }
+            }
+            if page == 0 {
+                for n in repo["assignableUsers"]["nodes"].as_array().into_iter().flatten() {
+                    if let Some(login) = n["login"].as_str() {
+                        out.users.push((login.to_string(), n["name"].as_str().unwrap_or_default().to_string()));
+                    }
+                }
+                for n in repo["milestones"]["nodes"].as_array().into_iter().flatten() {
+                    out.milestones.extend(n["title"].as_str().map(str::to_string));
+                }
+                // Issue types exist on organization repositories only; a
+                // user's repository answers null.
+                for n in repo["issueTypes"]["nodes"].as_array().into_iter().flatten() {
+                    out.types.extend(n["name"].as_str().map(str::to_string));
+                }
+            }
+            let info = &repo["labels"]["pageInfo"];
+            if !info["hasNextPage"].as_bool().unwrap_or(false) {
+                break;
+            }
+            after = info["endCursor"].as_str().map(str::to_string);
+            if after.is_none() {
+                break;
+            }
+        }
+        if projects {
+            match self.graphql_projects_titles() {
+                Ok(titles) => out.projects = titles,
+                Err(e) if is_scope_error(&e) => out.projects_scope_missing = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The repository's projects (v2) titles.
+    fn graphql_projects_titles(&self) -> Result<Vec<String>> {
+        const QUERY: &str = "query BoardRulesProjects($owner: String!, $name: String!) {\n  rateLimit { cost remaining resetAt }\n  repository(owner: $owner, name: $name) {\n    projectsV2(first: 100) { nodes { number title owner { ... on Organization { login } ... on User { login } } } }\n  }\n}\n";
+        let data = self.graphql_value(QUERY)?;
+        Ok(data["repository"]["projectsV2"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n["title"].as_str().map(str::to_string))
+            .collect())
     }
 
     /// The repository's projects (v2): lowercased title and `owner/number` to

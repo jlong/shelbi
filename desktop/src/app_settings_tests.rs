@@ -2486,6 +2486,7 @@ fn recording_service(asked: Arc<Mutex<Vec<ConnectTracker>>>) -> TrackerService {
         preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
         local_issues: Arc::new(|| Ok(Default::default())),
         move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+        rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
     }
 }
 
@@ -2520,11 +2521,10 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     s.click("tracker-linear-team-option-0");
     s.saved();
     assert_eq!(s.read(|_, cx| section.read(cx).form().linear().team().to_string()), "ENG");
-    assert!(s.drawn("tracker-linear-project") && s.drawn("tracker-linear-assignee"));
-    s.click("tracker-linear-assignee");
-    s.click("tracker-linear-assignee-option-1");
-    s.saved();
+    // No Project, Label or Assignee pickers: Board rules choose the issues.
+    assert!(!s.drawn("tracker-linear-project") && !s.drawn("tracker-linear-assignee"));
     assert!(s.drawn("tracker-linear-scope"));
+    assert!(!s.drawn("board-rules-section"), "rules show for the connected board, not a draft");
 
     // The agent rules: the frame's copy, the key's owner named, and a click
     // toggles one (it saves with the connection).
@@ -2554,11 +2554,105 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     assert_eq!(asked.len(), 2);
     assert!(!asked[0].force && asked[1].force);
     let TrackerChoice::Linear(conn) = &asked[1].choice else { panic!("{asked:?}") };
-    assert_eq!((conn.team.as_str(), conn.assignee.as_deref()), ("ENG", Some("me")));
+    assert_eq!((conn.team.as_str(), conn.assignee.as_deref()), ("ENG", None));
     assert_eq!(asked[1].rules, Some(shelbi_core::AgentRules { require_review: true, assigned_only: true }));
     assert!(s.drawn("tracker-status") && !s.drawn("tracker-error"));
     assert!(s.drawn("tracker-status-success"), "connected: a success callout");
     assert!(!s.drawn("tracker"), "the form bar goes once the connection is written");
+}
+
+/// [`recording_service`] whose board rules save for real (the project's
+/// YAML, through the hub's own save), counted over canned issues.
+fn rules_service(project: &'static str) -> TrackerService {
+    use shelbi_app::settings::board_rules::{fixture, RulesReply, RulesRequest};
+    TrackerService {
+        rules: Arc::new(move |req| match req {
+            // No `touched` rule: its names would be checked against GitHub.
+            RulesRequest::Save { rules, .. } => {
+                RulesReply::Saved(shelbi_orchestrator::board_rules_settings::save(project, &rules, None))
+            }
+            other => fixture::answer(other),
+        }),
+        ..recording_service(Arc::new(Mutex::new(Vec::new())))
+    }
+}
+
+#[gpui::test]
+fn the_issues_page_adds_reorders_turns_off_and_deletes_board_rules(cx: &mut TestAppContext) {
+    let home = Home::with_project("issues-rules", "alpha");
+    let file = home.root.join("projects").join("alpha.yaml");
+    let yaml = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "{yaml}issue_tracker:\n  backend: github\n  github:\n    repo: jlong/shelbi\n    rules:\n      # Mine, always.\n      - name: Mine\n        match: {{ assignee: me }}\n      - name: Private\n        exclude: true\n        match: {{ label: private }}\n"
+        ),
+    )
+    .unwrap();
+    let names = || -> Vec<(String, bool)> {
+        let p = shelbi_state::load_project("alpha").unwrap();
+        p.issue_tracker.github.unwrap().rules.iter().map(|r| (r.name.clone(), r.enabled)).collect()
+    };
+    let mut s = Settings::open_issues(cx);
+    let page = s.issues();
+    let section = s.read(|_, cx| page.read(cx).tracker());
+    s.update(|_, _, cx| section.update(cx, |t, _| t.set_service(rules_service("alpha"))));
+
+    // The card: one row a rule, the exclude rule marked, the counts in.
+    assert!(s.drawn("board-rules-section") && s.drawn("board-rule-0-row") && s.drawn("board-rule-1-row"));
+    assert!(s.drawn("board-rule-1-exclude") && !s.drawn("board-rule-0-exclude"));
+    assert!(s.drawn("board-rules-total"), "the counts are in");
+    assert!(s.above("board-rules-section", "tracker-rules-section"), "between Connection and Agent rules");
+
+    // Add: the builder, a name typed, a label picked, Save.
+    s.click("board-rules-add");
+    s.click("board-rules-add-include");
+    s.saved();
+    assert!(s.drawn("rule-sheet") && s.drawn("rule-sheet-preview"));
+    let sheet = s.read(|_, cx| section.read(cx).rule_sheet()).expect("the builder is open");
+    let name = s.read(|_, cx| sheet.read(cx).name_input());
+    s.type_into(name, "Bugs");
+    s.click("rule-sheet-add-condition");
+    s.saved();
+    assert!(s.drawn("rule-row-0"));
+    let bug = s.read(|_, cx| {
+        let b = sheet.read(cx).builder();
+        b.value_options(shelbi_core::matching::Field::Label).iter().position(|v| v.label == "bug")
+    });
+    let bug = bug.expect("the repository's labels are offered");
+    s.click("rule-row-0-add-button");
+    s.click(format!("rule-row-0-add-option-{bug}").leak());
+    s.saved();
+    assert!(s.drawn("rule-row-0-value-0"), "the label's chip");
+    s.click("rule-sheet-save");
+    s.saved();
+    assert!(!s.drawn("rule-sheet"), "the builder closes once the rule is written");
+    assert_eq!(names(), [("Mine".into(), true), ("Private".into(), true), ("Bugs".into(), true)]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("# Mine, always.") && text.contains("name: Bugs") && text.contains("bug"), "{text}");
+
+    // Reorder: Bugs up, above Private.
+    s.click("board-rule-2-menu");
+    s.click("board-rule-2-up");
+    s.saved();
+    assert_eq!(names(), [("Mine".into(), true), ("Bugs".into(), true), ("Private".into(), true)]);
+
+    // Disable: Mine's switch.
+    s.click("board-rule-0-toggle");
+    s.saved();
+    assert!(s.drawn("board-rule-0-switch-off"));
+    assert_eq!(names(), [("Mine".into(), false), ("Bugs".into(), true), ("Private".into(), true)]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("enabled: false"), "{text}");
+
+    // Delete: Private, after the confirm.
+    s.click("board-rule-2-menu");
+    s.click("board-rule-2-delete");
+    assert!(s.drawn("board-rule-delete"));
+    s.click("board-rule-delete-confirm");
+    s.saved();
+    assert!(!s.drawn("board-rule-delete") && !s.drawn("board-rule-2-row"));
+    assert_eq!(names(), [("Mine".into(), false), ("Bugs".into(), true)]);
 }
 
 #[gpui::test]

@@ -524,6 +524,13 @@ impl LinearChoice {
         self.logging_in() || self.preflighting()
     }
 
+    /// Carry the board rules saved meanwhile (Settings' Board rules) into the
+    /// connection as picked, so saving the picked connection doesn't write
+    /// the old rules back.
+    pub fn keep_rules(&mut self, rules: &[shelbi_core::matching::BoardRule]) {
+        self.connection.rules = rules.to_vec();
+    }
+
     /// The connection as picked, blanks dropped: what the config records.
     pub fn connection(&self) -> LinearConnection {
         let keep = |v: Option<&str>| v.map(str::to_string);
