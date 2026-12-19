@@ -286,6 +286,10 @@ impl Sim {
             "assignee": input["assigneeId"].as_str().map(user),
             "labels": { "nodes": labels },
             "project": input["projectId"].as_str().map(|p| json!({ "id": p })),
+            "projectMilestone": input["projectMilestoneId"].as_str().map(|m| json!({ "id": m })),
+            "cycle": input["cycleId"].as_str().map(|c| json!({ "id": c })),
+            "priority": input["priority"].as_u64().unwrap_or(0),
+            "creator": user("user-ada"),
             "attachments": { "nodes": [] },
             "team": { "id": input["teamId"] },
         });
@@ -362,25 +366,60 @@ impl Sim {
     }
 }
 
-/// Evaluate the subset of Linear's filter language the store sends.
-fn eval(value: &Value, filter: &Value) -> bool {
+/// Evaluate the subset of Linear's filter language the store sends
+/// (including what compiled board rules use: `or`, `every`, `length`, `null`,
+/// `neq` and the number comparators).
+pub fn eval(value: &Value, filter: &Value) -> bool {
+    let Some(conds) = filter.as_object() else {
+        return true;
+    };
+    let num = |v: &Value| v.as_f64();
+    conds.iter().all(|(k, cond)| match k.as_str() {
+        "and" => cond.as_array().unwrap().iter().all(|c| eval(value, c)),
+        "or" => cond.as_array().unwrap().iter().any(|c| eval(value, c)),
+        "eq" => same(value, cond),
+        "neq" => !same(value, cond),
+        "in" => cond.as_array().unwrap().iter().any(|c| same(value, c)),
+        "nin" => !cond.as_array().unwrap().iter().any(|c| same(value, c)),
+        "null" => value.is_null() == cond.as_bool().unwrap(),
+        "gt" => match (num(value), num(cond)) {
+            (Some(a), Some(b)) => a > b,
+            _ => date(value) > date(cond),
+        },
+        "gte" => num(value).zip(num(cond)).is_some_and(|(a, b)| a >= b),
+        "lt" => num(value).zip(num(cond)).is_some_and(|(a, b)| a < b),
+        "lte" => num(value).zip(num(cond)).is_some_and(|(a, b)| a <= b),
+        "startsWith" => value.as_str().is_some_and(|s| s.starts_with(cond.as_str().unwrap())),
+        "endsWith" => value.as_str().is_some_and(|s| s.ends_with(cond.as_str().unwrap())),
+        "some" => value.as_array().is_some_and(|a| a.iter().any(|e| eval(e, cond))),
+        "every" => value.as_array().is_none_or(|a| a.iter().all(|e| eval(e, cond))),
+        "length" => eval(&json!(value.as_array().map_or(0, Vec::len)), cond),
+        "labels" | "attachments" => eval(&value[k]["nodes"], cond),
+        field => {
+            let v = &value[field];
+            if v.is_null() {
+                unset_passes(cond)
+            } else {
+                eval(v, cond)
+            }
+        }
+    })
+}
+
+/// Linear's answer for a filter on an unset relation (no assignee, no
+/// project): `null: true` holds, and so do the negations (`neq`, `nin`),
+/// which "is not X" includes; every positive test fails.
+fn unset_passes(filter: &Value) -> bool {
     let Some(conds) = filter.as_object() else {
         return true;
     };
     conds.iter().all(|(k, cond)| match k.as_str() {
-        "and" => cond.as_array().unwrap().iter().all(|c| eval(value, c)),
-        "eq" => same(value, cond),
-        "in" => cond.as_array().unwrap().iter().any(|c| same(value, c)),
-        "nin" => !cond.as_array().unwrap().iter().any(|c| same(value, c)),
-        "gt" => match (value.as_f64(), cond.as_f64()) {
-            (Some(a), Some(b)) => a > b,
-            _ => date(value) > date(cond),
-        },
-        "startsWith" => value.as_str().is_some_and(|s| s.starts_with(cond.as_str().unwrap())),
-        "endsWith" => value.as_str().is_some_and(|s| s.ends_with(cond.as_str().unwrap())),
-        "some" => value.as_array().is_some_and(|a| a.iter().any(|e| eval(e, cond))),
-        "labels" | "attachments" => eval(&value[k]["nodes"], cond),
-        field => !value[field].is_null() && eval(&value[field], cond),
+        "null" => cond.as_bool() == Some(true),
+        "neq" | "nin" => true,
+        "and" => cond.as_array().unwrap().iter().all(unset_passes),
+        "or" => cond.as_array().unwrap().iter().any(unset_passes),
+        "id" | "number" | "name" => unset_passes(cond),
+        _ => false,
     })
 }
 

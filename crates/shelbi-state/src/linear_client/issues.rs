@@ -22,20 +22,52 @@ pub const SHELBI_ATTACHMENT_PREFIX: &str = "https://shelbi.dev/i/";
 
 /// The fields read for every issue. Nested connections are bounded so a page
 /// of [`PAGE_SIZE`] issues stays well inside Linear's per-query complexity
-/// limit: labels are only needed to re-check the label filter on a delta, and
-/// only Shelbi's own attachment is wanted.
+/// limit: labels are only needed to evaluate the board rules on a delta, and
+/// only Shelbi's own attachment is wanted. The single relations (creator,
+/// team, project, milestone, cycle) and `priority` are what board rules test
+/// ([`crate::linear_store`]'s facts); they add no nested connection.
 const ISSUE_FIELDS: &str = "id identifier number title description sortOrder url createdAt \
-     updatedAt archivedAt state { id name type } assignee { id name displayName email } \
-     labels(first: 25) { nodes { id } } project { id } \
+     updatedAt archivedAt priority state { id name type } assignee { id name displayName email } \
+     creator { id name displayName email } team { id key name } \
+     labels(first: 25) { nodes { id name } } project { id name } projectMilestone { id name } \
+     cycle { id number } \
      attachments(first: 3, filter: { url: { startsWith: \"https://shelbi.dev/i/\" } }) \
      { nodes { id url metadata } }";
 
 const COMMENT_FIELDS: &str = "id body createdAt user { id name displayName email }";
 
-/// `{ id }`, for the nested objects only an id is read from.
+/// `{ id name }`, for the nested objects read for their identity (labels,
+/// project, milestone). `name` is what `shelbi issue why` shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearRef {
     pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+impl LinearRef {
+    /// A ref with only an id.
+    pub fn id(id: impl Into<String>) -> Self {
+        LinearRef { id: id.into(), name: String::new() }
+    }
+}
+
+/// `{ id key name }`: the issue's team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearTeamRef {
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// `{ id number }`: the issue's cycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearCycleRef {
+    pub id: String,
+    #[serde(default)]
+    pub number: f64,
 }
 
 /// An attachment on an issue. `metadata` is Linear's free-form JSON object.
@@ -78,6 +110,18 @@ pub struct LinearIssue {
     pub project: Option<LinearRef>,
     #[serde(default)]
     pub attachments: Option<Connection<LinearAttachment>>,
+    /// Who created it (`author` in board rules).
+    #[serde(default)]
+    pub creator: Option<LinearUser>,
+    #[serde(default)]
+    pub team: Option<LinearTeamRef>,
+    #[serde(default)]
+    pub project_milestone: Option<LinearRef>,
+    #[serde(default)]
+    pub cycle: Option<LinearCycleRef>,
+    /// 0 no priority, 1 urgent .. 4 low. A float on the wire.
+    #[serde(default)]
+    pub priority: f64,
 }
 
 impl LinearIssue {

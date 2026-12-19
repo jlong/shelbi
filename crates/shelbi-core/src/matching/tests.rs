@@ -714,6 +714,30 @@ fn legacy_filters_beside_rules_narrow_every_include_rule() {
     assert!(evaluate(&rules, &mine_labelled, &res).on_board);
 }
 
+#[test]
+fn migrating_legacy_filters_keeps_the_effective_rules() {
+    let shapes = [
+        "team: ENG\nlabel: shelbi\n",
+        "team: ENG\nproject: none\nlabel: shelbi\nassignee: ME\n",
+        "team: ENG\nassignee: grace@example.com\n",
+        "team: ENG\nlabel: shelbi\nrules:\n  - name: Mine\n    match: { assignee: me }\n  - name: Private\n    exclude: true\n    match: { label: private }\n",
+        "team: ENG\nproject: Shelbi\nrules:\n  - name: Off\n    enabled: false\n    match: { label: bug }\n",
+    ];
+    for yaml in shapes {
+        let conn: LinearConnection = yaml_serde::from_str(yaml).unwrap();
+        let migrated = conn.with_legacy_as_rules().expect(yaml);
+        assert!(!migrated.has_legacy_filters(), "{yaml}");
+        assert_eq!(migrated.team, conn.team);
+        // Written and read back, the rules are the ones the board used.
+        let back: LinearConnection =
+            yaml_serde::from_str(&yaml_serde::to_string(&migrated).unwrap()).unwrap();
+        assert_eq!(back.effective_rules(), conn.effective_rules(), "{yaml}");
+        // Already migrated: nothing more to do.
+        assert!(back.with_legacy_as_rules().is_none(), "{yaml}");
+    }
+    assert!(LinearConnection::for_team("ENG").with_legacy_as_rules().is_none());
+}
+
 // --- property: evaluate equals a naive interpreter -------------------------------
 
 /// SplitMix64: a tiny deterministic generator (no proptest dependency).
