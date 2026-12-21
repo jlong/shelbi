@@ -694,7 +694,7 @@ Umbrella **`tracker-matching-rules`** on the `task` workflow (branch `jlong/trac
 - [ ] **tmr-settings-desktop**: the Board rules card, rule builder, pickers, live preview, connect-flow presets (needs tmr-why, tmr-cli, tmr-linear).
   - Shared state and summaries in `shelbi_app::settings::board_rules`; `TrackerService` operations for add, edit, reorder, toggle, duplicate, delete; Linear filter selects removed with first-save migration notice.
   - Acceptance: visual check light and dark of the list, builder, an exclude rule, a failing-closed rule; the registry smoke test passes; a desktop test drives add, reorder, disable, delete and asserts the YAML.
-- [ ] **tmr-settings-tui**: the same in the TUI (can land beside tmr-settings-desktop; shares `board_rules`).
+- [x] **tmr-settings-tui**: the same in the TUI (can land beside tmr-settings-desktop; shares `board_rules`).
   - Acceptance: `every_registry_command_runs_from_the_palette` passes; a TUI test drives the same add, reorder, disable, delete.
 - [ ] **tmr-github-search**: search pushdown for repos over 1,000 open issues (needs tmr-github-board).
   - Compiler to `ISSUE_ADVANCED`; strategy switch on reconcile with a `board-strategy` event; the 1,000-result banner; split-per-rule fallback with node-id de-duplication; doctor line.
