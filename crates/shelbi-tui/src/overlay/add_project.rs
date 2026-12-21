@@ -573,7 +573,7 @@ fn issues_rows(rows: &mut Rows, form: &Form, w: usize) -> Vec<(Field, usize)> {
     if linear {
         rows.push((Line::raw(""), None));
         let choice = issues.linear();
-        let drawn = linear_rows::rows(choice, part_of(focus), !choice.preflighting(), false, w);
+        let drawn = linear_rows::rows(choice, part_of(focus), !choice.preflighting(), false, true, w);
         let start = rows.len();
         for (line, part) in drawn.lines {
             rows.push((line, part.and_then(field_of).map(Hit::Field)));

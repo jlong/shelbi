@@ -18,23 +18,33 @@
 //!
 //! ↑/↓ move between the rows. Enter or ←/→ on a board picks it; Enter on
 //! the repo or the API key field types in it (a pasted key shows as dots,
-//! Enter verifies and stores it); the Linear pickers step with ←/→ (Enter
+//! Enter verifies and stores it); the Linear team steps with ←/→ (Enter
 //! steps too), `r` reads a list that failed again; nothing is written until
 //! Connect (or Save). The project's config is read on every visit, and its
 //! Linear reads and the connection run off the UI thread
 //! ([`IssuesPage::take_tracker_work`]).
+//!
+//! The connected GitHub or Linear board shows its **Board rules** between
+//! the connection and the agent rules ([`board_rules`]): which open issues
+//! are on the board. Unlike the rest of the page they save as they change.
+//! Linear's Project, Label and Assignee pickers aren't offered here: the
+//! rules choose the team's issues (`Plans/tracker-matching-rules.md` U8).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use shelbi_app::github_setup::{GithubAnswer, GithubRequest};
-use shelbi_app::linear_setup::{Filter, LinearAnswer, LinearRequest};
+use shelbi_app::linear_setup::{LinearAnswer, LinearRequest};
 use shelbi_app::new_project::{self as np, Tracker};
 use shelbi_app::settings::general::LineInput;
 use shelbi_app::settings::tracker::{self as tr, TrackerForm};
 use shelbi_app::settings::{Job, SettingsPage, Ticket};
 use shelbi_app::tracker_connect::{rules_copy, ConnectError, ConnectTracker, Connected};
+use shelbi_app::settings::board_rules::{RulesReply, RulesRequest};
 use shelbi_state::workflow_config::WorkflowConfig;
+
+pub(crate) mod board_rules;
+use board_rules::{After, BoardUi, RulesFrom};
 
 use super::workflows::Nav;
 use super::{field_rows, wrapped, Hit, Row};
@@ -51,7 +61,13 @@ pub(crate) enum Item {
     Key,
     ChangeKey,
     Team,
-    Filter(Filter),
+    /// A board rule's row (the connected GitHub or Linear board's).
+    Rule(usize),
+    /// Delete's confirm, under the rule it asks about.
+    ConfirmDelete,
+    CancelDelete,
+    AddRule,
+    AddExclude,
     /// The agent rules' toggles (an external tracker only).
     RequireReview,
     AssignedOnly,
@@ -68,6 +84,8 @@ pub(crate) enum TrackerWork {
     /// A GitHub read (whose account `gh` is, for the assigned-only rule's
     /// title).
     Github(GithubRequest),
+    /// A board rules save, count, preview or the pickers' values.
+    Rules(RulesFrom, RulesRequest),
 }
 
 /// Its outcome, handed back by [`IssuesPage::tracker_done`].
@@ -76,6 +94,7 @@ pub(crate) enum TrackerDone {
     Linear(LinearAnswer),
     Connected(Result<Connected, ConnectError>),
     Github(GithubAnswer),
+    Rules(RulesFrom, Box<RulesReply>),
 }
 
 impl TrackerWork {
@@ -85,6 +104,7 @@ impl TrackerWork {
             TrackerWork::Linear(req) => TrackerDone::Linear((service.linear)(req)),
             TrackerWork::Connect(req) => TrackerDone::Connected((service.connect)(req)),
             TrackerWork::Github(req) => TrackerDone::Github((service.github)(req)),
+            TrackerWork::Rules(from, req) => TrackerDone::Rules(from, Box::new((service.rules)(req))),
         }
     }
 }
@@ -102,11 +122,29 @@ pub(crate) struct IssuesPage {
     typing: Option<(Item, LineInput)>,
     /// Work for the shell to run.
     work: Vec<TrackerWork>,
+    /// The Board rules: the list, Delete's confirm, the rule editor.
+    board: BoardUi,
 }
 
 impl IssuesPage {
+    /// The stop the keys are on: the rule editor's while it's open.
     pub(crate) fn cursor(&self) -> usize {
-        self.cursor
+        match self.board.editor() {
+            Some(ed) => ed.cursor(),
+            None => self.cursor,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn board(&self) -> &BoardUi {
+        &self.board
+    }
+
+    /// Whether the Board rules show: the project's GitHub or Linear board,
+    /// while the form shows that board.
+    pub(crate) fn board_shown(&self) -> bool {
+        let t = &self.tracker;
+        t.loaded() && self.board.list().shown() && t.current_tracker() == Some(t.tracker())
     }
 
     #[cfg(test)]
@@ -131,11 +169,17 @@ impl IssuesPage {
                     items.push(Item::ChangeKey);
                 }
                 items.push(Item::Team);
-                if linear.team_option().is_some() {
-                    items.extend(Filter::ALL.map(Item::Filter));
-                }
             }
             Tracker::FileSystem => {}
+        }
+        if self.board_shown() {
+            for i in 0..self.board.list().rules().len() {
+                items.push(Item::Rule(i));
+                if self.board.confirming() == Some(i) {
+                    items.extend([Item::ConfirmDelete, Item::CancelDelete]);
+                }
+            }
+            items.extend([Item::AddRule, Item::AddExclude]);
         }
         if t.shows_rules() {
             items.extend([Item::RequireReview, Item::AssignedOnly]);
@@ -162,16 +206,27 @@ impl IssuesPage {
 
     /// Whether the page has work for the shell.
     pub(crate) fn work_due(&self) -> bool {
-        !self.work.is_empty()
+        !self.work.is_empty() || self.board.work_due()
     }
 
     /// The page's work to run now, for the project shown.
     pub(crate) fn take_tracker_work(&mut self) -> Option<(String, Vec<TrackerWork>)> {
         let project = self.load.project()?.to_string();
+        let rules = self.board.take_work().into_iter().map(|(from, req)| TrackerWork::Rules(from, req));
+        self.work.extend(rules);
         if self.work.is_empty() {
             return None;
         }
         Some((project, std::mem::take(&mut self.work)))
+    }
+
+    /// Edit as YAML was asked for (once).
+    pub(crate) fn take_open_yaml(&mut self) -> bool {
+        self.board.take_open_yaml()
+    }
+
+    pub(crate) fn take_grant_projects(&mut self) -> bool {
+        self.board.take_grant_projects()
     }
 
     /// A piece of work landed for `project`. Returns whether a connection
@@ -194,6 +249,7 @@ impl IssuesPage {
                 self.tracker.github_answer(answer);
                 false
             }
+            TrackerDone::Rules(from, reply) => self.board.done(from, *reply),
         };
         self.queue_reads();
         self.clamp_cursor();
@@ -231,6 +287,7 @@ impl IssuesPage {
             Ok(config) => {
                 self.unreadable = None;
                 self.tracker.load(&config.issue_tracker().config);
+                self.board.load(&config.issue_tracker().config);
                 self.queue_reads();
                 self.clamp_cursor();
             }
@@ -247,6 +304,7 @@ impl IssuesPage {
         self.tracker.reset();
         self.typing = None;
         self.work.clear();
+        self.board.reset();
     }
 
     // --- typing ------------------------------------------------------------------
@@ -254,6 +312,12 @@ impl IssuesPage {
     /// Whether a field is being typed (it holds every key).
     pub(crate) fn typing(&self) -> bool {
         self.typing.is_some()
+    }
+
+    /// Whether the page holds every key: a field typed, the rule editor or
+    /// Delete's confirm open (Esc closes those, not Settings).
+    pub(crate) fn holds_keys(&self) -> bool {
+        self.typing() || self.board.modal()
     }
 
     /// Drop what's typed (Esc, and leaving the page).
@@ -265,6 +329,9 @@ impl IssuesPage {
 
     /// Paste into the field being typed (an API key is usually pasted).
     pub(crate) fn paste(&mut self, text: &str) -> bool {
+        if self.board.editor().is_some() {
+            return self.board.editor_paste(text);
+        }
         match self.typing.as_mut() {
             Some((_, input)) => {
                 input.paste(text.trim());
@@ -314,7 +381,6 @@ impl IssuesPage {
         match item {
             Item::Choice(_) => self.tracker.step(forward),
             Item::Team => self.tracker.step_team(forward),
-            Item::Filter(f) => self.tracker.step_filter(f, forward),
             _ => return,
         }
         // The cursor follows the board it picked.
@@ -339,13 +405,37 @@ impl IssuesPage {
     /// A key on the page: whether it took it (`false` leaves it to Settings:
     /// Esc, Tab, a digit, the scroll keys).
     pub(crate) fn key(&mut self, k: KeyEvent, nav: Nav) -> bool {
+        if self.board.editor().is_some() {
+            self.board.editor_key(k, nav);
+            return true;
+        }
+        if self.board.confirming().is_some() {
+            self.confirm_key(k, nav);
+            return true;
+        }
         if self.typing() {
             self.typing_key(k);
             return true;
         }
-        if let (KeyCode::Char('r'), Some(Item::Team | Item::Filter(_))) =
-            (k.code, self.items().get(self.cursor).copied())
-        {
+        if self.board_shown() {
+            let rule = match self.items().get(self.cursor) {
+                Some(Item::Rule(i)) => Some(*i),
+                _ => None,
+            };
+            if let Some(after) = self.board.list_key(k, rule) {
+                let to = match after {
+                    After::Stay => None,
+                    After::Rule(i) => Some(Item::Rule(i)),
+                    After::Confirm => Some(Item::ConfirmDelete),
+                };
+                if let Some(at) = to.and_then(|to| self.items().iter().position(|i| *i == to)) {
+                    self.cursor = at;
+                }
+                self.clamp_cursor();
+                return true;
+            }
+        }
+        if let (KeyCode::Char('r'), Some(Item::Team)) = (k.code, self.items().get(self.cursor).copied()) {
             if k.modifiers.is_empty() {
                 self.tracker.retry_linear();
                 self.queue_reads();
@@ -371,9 +461,47 @@ impl IssuesPage {
         true
     }
 
+    /// A key while Delete's confirm is open: Enter (or `y`) on Delete rule
+    /// deletes, Esc (or `n`) keeps the rule, the arrows move between the
+    /// two.
+    fn confirm_key(&mut self, k: KeyEvent, nav: Nav) {
+        let Some(rule) = self.board.confirming() else { return };
+        let on_cancel = self.items().get(self.cursor) == Some(&Item::CancelDelete);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('n') => self.board.cancel_delete(),
+            KeyCode::Char('y') => self.board.confirm_delete(),
+            KeyCode::Enter if on_cancel => self.board.cancel_delete(),
+            KeyCode::Enter => self.board.confirm_delete(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                let to = if on_cancel { Item::ConfirmDelete } else { Item::CancelDelete };
+                if let Some(at) = self.items().iter().position(|i| *i == to) {
+                    self.cursor = at;
+                }
+                return;
+            }
+            _ if nav.activate && on_cancel => self.board.cancel_delete(),
+            _ if nav.activate => self.board.confirm_delete(),
+            _ => return,
+        }
+        if let Some(at) = self.items().iter().position(|item| *item == Item::Rule(rule)) {
+            self.cursor = at;
+        }
+        self.clamp_cursor();
+    }
+
     /// Run row `i` (Enter, a click).
     pub(crate) fn activate(&mut self, i: usize) {
+        if self.board.editor().is_some() {
+            self.board.editor_activate(i);
+            return;
+        }
         let Some(item) = self.items().get(i).copied() else { return };
+        if self.board.confirming().is_some() && !matches!(item, Item::ConfirmDelete | Item::CancelDelete) {
+            // A click elsewhere keeps the rule.
+            self.board.cancel_delete();
+            let Some(at) = self.items().iter().position(|x| *x == item) else { return };
+            return self.activate(at);
+        }
         self.cursor = i;
         let t = &mut self.tracker;
         match item {
@@ -396,7 +524,11 @@ impl IssuesPage {
                 }
             }
             Item::Team => t.step_team(true),
-            Item::Filter(f) => t.step_filter(f, true),
+            Item::Rule(r) => self.board.open(Some(r), false),
+            Item::AddRule => self.board.open(None, false),
+            Item::AddExclude => self.board.open(None, true),
+            Item::ConfirmDelete => self.board.confirm_delete(),
+            Item::CancelDelete => self.board.cancel_delete(),
             Item::RequireReview => t.toggle_require_review(),
             Item::AssignedOnly => t.toggle_assigned_only(),
             Item::Cancel => t.cancel(),
@@ -422,6 +554,9 @@ impl IssuesPage {
     /// written, and the buttons. Each focusable row is tagged with its
     /// item's index.
     pub(crate) fn rows(&self, width: usize, focused: bool, has_project: bool) -> Vec<Row> {
+        if let Some(editor) = self.board.editor().filter(|_| has_project) {
+            return editor.rows(width);
+        }
         let muted = Style::default().fg(palette().muted);
         let mut rows = vec![Row::text(Line::from(Span::styled(
             SettingsPage::Issues.label(),
@@ -490,7 +625,6 @@ impl IssuesPage {
                     Some(Item::Key) if focused => Some(Part::Key),
                     Some(Item::ChangeKey) if focused => Some(Part::ChangeKey),
                     Some(Item::Team) if focused => Some(Part::Team),
-                    Some(Item::Filter(f)) if focused => Some(Part::Filter(*f)),
                     _ => None,
                 };
                 // The key field shows what's typed (as dots) while it's typed.
@@ -498,13 +632,13 @@ impl IssuesPage {
                 if let Some((Item::Key, input)) = &self.typing {
                     choice.set_key_input(input.text());
                 }
-                let drawn = linear_rows::rows(&choice, focus, t.editable(), true, width);
+                let drawn = linear_rows::rows(&choice, focus, t.editable(), true, false, width);
                 for (line, part) in drawn.lines {
-                    let item = part.map(|p| match p {
-                        Part::Key => Item::Key,
-                        Part::ChangeKey => Item::ChangeKey,
-                        Part::Team => Item::Team,
-                        Part::Filter(f) => Item::Filter(f),
+                    let item = part.and_then(|p| match p {
+                        Part::Key => Some(Item::Key),
+                        Part::ChangeKey => Some(Item::ChangeKey),
+                        Part::Team => Some(Item::Team),
+                        Part::Filter(_) => None,
                     });
                     let action = item.and_then(at);
                     rows.push(Row { action, focus: item.is_some_and(on), ..Row::text(line) });
@@ -513,6 +647,10 @@ impl IssuesPage {
                     wrapped(&mut rows, "Enter verifies and stores the key; Esc puts it back.", width, muted);
                 }
             }
+        }
+        if self.board_shown() {
+            rows.push(Row::blank());
+            self.board.list_rows(&mut rows, width, &at, &on);
         }
         if t.shows_rules() {
             // The agent rules: a checkbox each, its help under it.

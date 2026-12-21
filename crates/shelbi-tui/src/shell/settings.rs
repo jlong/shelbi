@@ -283,6 +283,8 @@ pub(crate) enum SettingsAction {
     /// the UI thread
     /// ([`SettingsShell::take_tracker_work`]).
     TrackerWork,
+    /// Run the GitHub Projects authorization prompt in the foreground.
+    GrantGithubProjects,
     /// Workflows' Sync now: sync `project`'s status catalog from its
     /// tracker off the UI thread, then [`SettingsShell::statuses_synced`].
     SyncStatuses(String),
@@ -358,8 +360,15 @@ impl PartialEq for PropertiesSave {
 
 impl Eq for PropertiesSave {}
 
-/// What an Issues key or click asks for: the page's work, if it has some.
-fn issues_action(page: &IssuesPage) -> SettingsAction {
+/// What an Issues key or click asks for: the project's file for Edit as
+/// YAML, or the page's work, if it has some.
+fn issues_action(page: &mut IssuesPage) -> SettingsAction {
+    if page.take_open_yaml() {
+        return SettingsAction::Run(Effect::OpenEditor { target: EditTarget::Project });
+    }
+    if page.take_grant_projects() {
+        return SettingsAction::GrantGithubProjects;
+    }
     if page.work_due() {
         SettingsAction::TrackerWork
     } else {
@@ -1663,7 +1672,7 @@ impl SettingsShell {
             self.dropped += 1;
             return SettingsAction::Stay;
         }
-        issues_action(&self.issues)
+        issues_action(&mut self.issues)
     }
 
     /// The Documentation page's work to run now: its project, the generation to hand
@@ -1719,7 +1728,7 @@ impl SettingsShell {
         if wrote && self.nav.page() == SettingsPage::Issues {
             return (SettingsAction::Reload, true);
         }
-        (issues_action(&self.issues), wrote)
+        (issues_action(&mut self.issues), wrote)
     }
 
     /// Workflows' Sync now landed for `project`: the page reads its files
@@ -2406,12 +2415,13 @@ impl SettingsShell {
                 None => SettingsAction::Stay,
             };
         }
-        if self.region == Region::Page && self.nav.page() == SettingsPage::Issues && self.issues.typing() {
+        if self.region == Region::Page && self.nav.page() == SettingsPage::Issues && self.issues.holds_keys() {
             // The field being typed holds every key (Esc puts it back, Enter
-            // takes it; digits and Tab type).
+            // takes it; digits and Tab type), as do the rule editor and
+            // Delete's confirm (Esc closes them).
             let nav = Nav { up: false, down: false, activate: false };
             self.issues.key(k, nav);
-            return issues_action(&self.issues);
+            return issues_action(&mut self.issues);
         }
         if self.region == Region::Page && self.nav.page() == SettingsPage::Docs && self.docs.typing() {
             // The field being typed holds every key (Esc puts it back, Enter
@@ -2503,7 +2513,7 @@ impl SettingsShell {
             }
             Region::Page if self.nav.page() == SettingsPage::Issues => {
                 if self.issues.key(k, nav) {
-                    return issues_action(&self.issues);
+                    return issues_action(&mut self.issues);
                 }
                 match k.code {
                     KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(8),
@@ -2834,7 +2844,7 @@ impl SettingsShell {
                             self.issues.commit_typing();
                         }
                         self.issues.activate(i);
-                        issues_action(&self.issues)
+                        issues_action(&mut self.issues)
                     }
                     Some(Hit::Action(i)) if self.nav.page() == SettingsPage::Docs => {
                         if self.docs.typing() {
