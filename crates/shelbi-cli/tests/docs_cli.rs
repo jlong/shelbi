@@ -121,6 +121,18 @@ impl Fixture {
         }
     }
 
+    /// [`Self::start_daemon`], then wait for the hub to set up the docs the
+    /// project's block asks for. It does so on its own; until it has, a status
+    /// says it's at it.
+    fn start_daemon_with_docs(&mut self) {
+        self.start_daemon();
+        let start = Instant::now();
+        while self.json(&["sync", "status"])["set_up"] != true {
+            assert!(start.elapsed() < Duration::from_secs(30), "the docs were never set up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// `shelbi -p demo docs <args>`, with `stdin` piped in (else none).
     fn docs(&self, args: &[&str], stdin: Option<&str>) -> Output {
         self.docs_env(args, stdin, &[])
@@ -192,7 +204,7 @@ impl Drop for Fixture {
 #[test]
 fn every_docs_command_works_through_the_hub() {
     let mut fx = Fixture::new("all");
-    fx.start_daemon();
+    fx.start_daemon_with_docs();
 
     // sync status: set up, manual, on the default orphan branch.
     let status = fx.json(&["sync", "status"]);
@@ -418,3 +430,48 @@ fn init_writes_the_block_and_the_hub_sets_the_docs_up() {
 
 mod common;
 use common::tmp_dir;
+
+/// The hub as the desktop app starts it on macOS: from a thread that blocks
+/// SIGTERM. Its git reaches an origin with no docs branch over an `ssh` that
+/// exits only when told to, so with the mask passed on the setup would hang;
+/// and the hub itself still stops when asked.
+#[cfg(unix)]
+#[test]
+fn a_hub_started_with_sigterm_blocked_sets_the_docs_up_and_stops_when_asked() {
+    let mut fx = Fixture::new("mask");
+    let ssh = fx.root.join("ssh.sh");
+    std::fs::write(&ssh, "for far; do :; done\nexec sh -c \"$far\"\n").unwrap();
+    let url = format!("ssh://stand-in{}", fx.root.join("origin.git").display());
+    fx.git(&fx.root.join("hub"), &["remote", "set-url", "origin", &url]);
+    let config = format!(
+        "{}[core]\n\tsshCommand = sh '{}'\n[ssh]\n\tvariant = ssh\n",
+        std::fs::read_to_string(&fx.gitconfig).unwrap(),
+        ssh.display()
+    );
+    std::fs::write(&fx.gitconfig, config).unwrap();
+
+    let mut fx = std::thread::spawn(move || {
+        // SAFETY: plain mask calls on this thread, which ends here.
+        unsafe {
+            let mut term: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut term);
+            libc::sigaddset(&mut term, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &term, std::ptr::null_mut());
+        }
+        fx.start_daemon_with_docs();
+        fx
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fx.json(&["sync", "now"])["state"], "synced");
+    assert!(fx.git(&fx.root.join("origin.git"), &["branch", "--list"]).contains("docs/planning"));
+
+    let hub = fx.daemon.as_mut().unwrap();
+    // SAFETY: our own child, not yet reaped.
+    unsafe { libc::kill(hub.id() as libc::pid_t, libc::SIGTERM) };
+    let start = Instant::now();
+    while hub.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(15), "the hub never heard SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

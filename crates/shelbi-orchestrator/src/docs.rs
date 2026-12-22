@@ -5,8 +5,10 @@
 //! starts a service for each open project that has docs and stops the
 //! ones nobody has used for a while after their project closed; [`answer`]
 //! (called from [`crate::far::answer`]) runs one request, starting the
-//! project's service on demand. A project has docs when its YAML has a
-//! `docs:` block, or when its docs worktree
+//! project's service on demand. Setting docs up can be slow (it fetches from
+//! the remote), so it never holds up another request: those hear that it's in
+//! progress ([`DocsStatus::setting_up`]). A project has docs when its YAML has
+//! a `docs:` block, or when its docs worktree
 //! (`~/.shelbi/projects/<name>/docs/`) already exists; anything else gets
 //! one only from [`DocsRequest::Init`].
 //!
@@ -17,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use shelbi_app::docs::{
@@ -42,11 +44,35 @@ const SYNC_NOW_WAIT: Duration = Duration::from_secs(180);
 /// The longest `paths=` value an event line carries before it summarizes.
 const MAX_PATHS_BYTES: usize = 2048;
 
-/// One project's service, while it runs, and its start backoff.
+/// How long a request that finds the docs' service still starting waits for
+/// it before answering that it is. Opening docs that are already set up takes a
+/// moment, and so does most setups; only a slow one is worth telling about.
+/// (A [`DocsRequest::Status`] never waits for a setup.)
+const STARTING_WAIT: Duration = Duration::from_secs(2);
+
+/// One project's service, while it runs, its start, and its start backoff.
 #[derive(Default)]
 struct Slot {
     running: Option<Running>,
-    failed_at: Option<Instant>,
+    /// A thread is starting the service now, without holding the slot's lock:
+    /// setting docs up fetches from the remote, which can take minutes.
+    starting: Option<Starting>,
+    /// When the last start failed, and why.
+    failed: Option<(Instant, String)>,
+}
+
+impl Slot {
+    fn backing_off(&self) -> bool {
+        self.failed.as_ref().is_some_and(|(at, _)| at.elapsed() < START_BACKOFF)
+    }
+}
+
+/// What a start in progress is doing.
+#[derive(Debug, Clone, Copy)]
+struct Starting {
+    /// Setting the docs up (their worktree isn't there yet), not only opening
+    /// them.
+    creating: bool,
 }
 
 struct Running {
@@ -55,7 +81,14 @@ struct Running {
     last_used: Instant,
 }
 
-type Registry = Mutex<HashMap<String, Arc<Mutex<Slot>>>>;
+/// A project's [`Slot`], and the signal that its start ended.
+#[derive(Default)]
+struct Cell {
+    slot: Mutex<Slot>,
+    started: Condvar,
+}
+
+type Registry = Mutex<HashMap<String, Arc<Cell>>>;
 
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -66,7 +99,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn slot(project: &str) -> Arc<Mutex<Slot>> {
+fn cell(project: &str) -> Arc<Cell> {
     lock(registry()).entry(project.to_string()).or_default().clone()
 }
 
@@ -218,44 +251,163 @@ pub(crate) fn git_env() -> Vec<(String, String)> {
     tests::GIT_ENV.with(|e| e.borrow().clone())
 }
 
-/// `project`'s running service, started if it has docs (or `create`
-/// asks for one). `Ok(None)` when it has none.
-fn service(project: &str, create: bool) -> Result<Option<Arc<DocsService>>, String> {
+/// What [`service`] found.
+enum Found {
+    Running(Arc<DocsService>),
+    /// The project has no docs.
+    None,
+    /// Its service is still starting. `creating` when that is setting the
+    /// docs up.
+    Starting { creating: bool },
+    /// Only for [`Need::Status`]: the last setup failed, for this reason, too
+    /// recently to try again.
+    SetupFailed(String),
+}
+
+/// What a caller wants of [`service`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// The service, for docs the project has.
+    Docs,
+    /// The service, setting docs up for a project that has none.
+    Create,
+    /// Only where the docs stand. Never waits for a setup: one that is due is
+    /// begun on a thread of its own.
+    Status,
+}
+
+/// `project`'s running service, started if it has docs (or `need` asks for
+/// some). The start runs without the slot's lock; whoever else asks
+/// meanwhile hears [`Found::Starting`].
+fn service(project: &str, need: Need) -> Result<Found, String> {
     let loaded = shelbi_state::load_project(project).map_err(|e| e.to_string())?;
-    let config = effective_config(&loaded, create)?;
-    let slot = slot(project);
-    let mut slot = lock(&slot);
+    let config = effective_config(&loaded, need == Need::Create)?;
+    let cell = cell(project);
+    let mut slot = lock(&cell.slot);
+    let asked = Instant::now();
+    while let Some(Starting { creating }) = slot.starting {
+        let waited = asked.elapsed();
+        if waited >= STARTING_WAIT || (creating && need == Need::Status) {
+            return Ok(Found::Starting { creating });
+        }
+        slot = cell.started.wait_timeout(slot, STARTING_WAIT - waited).unwrap_or_else(|p| p.into_inner()).0;
+    }
     let Some(config) = config else {
-        slot.running = None;
-        return Ok(None);
+        let stopped = slot.running.take();
+        drop(slot);
+        drop(stopped);
+        return Ok(Found::None);
     };
     if let Some(running) = slot.running.as_mut() {
         if running.config == config {
             running.last_used = Instant::now();
-            return Ok(Some(running.service.clone()));
+            return Ok(Found::Running(running.service.clone()));
         }
     }
-    // The block changed (or nothing runs yet): start afresh.
-    slot.running = None;
     let spec = spec_for(&loaded, &config)?;
-    let sink = Arc::new(HubSink {
+    let creating = !spec.layout.worktree.join(".git").exists();
+    if creating && need == Need::Status && slot.backing_off() {
+        // The end of a failed setup is announced, and clients answer that by
+        // asking for the status: trying again here would never stop.
+        let why = slot.failed.as_ref().map(|(_, why)| why.clone()).unwrap_or_default();
+        return Ok(Found::SetupFailed(why));
+    }
+    // The block changed (or nothing runs yet): start afresh.
+    slot.starting = Some(Starting { creating });
+    let start = Start {
         project: project.to_string(),
-    });
-    match DocsService::start(spec, sink) {
-        Ok((service, setup)) => {
-            let service = Arc::new(service);
-            tracing::info!(project, ?setup, root = %service.root().display(), "docs: service started");
-            slot.failed_at = None;
-            slot.running = Some(Running {
-                service: service.clone(),
-                config,
-                last_used: Instant::now(),
-            });
-            Ok(Some(service))
+        config: Some(config),
+        replaces: slot.running.take(),
+        creating,
+        cell: cell.clone(),
+        over: false,
+    };
+    drop(slot);
+    if creating && need == Need::Status {
+        std::thread::Builder::new()
+            .name("shelbi-docs-setup".into())
+            .spawn(move || {
+                if let Err(e) = start.run(spec) {
+                    tracing::warn!(error = %e, "docs: setup failed");
+                }
+            })
+            .map_err(|e| format!("couldn't start setting up the docs: {e}"))?;
+        return Ok(Found::Starting { creating });
+    }
+    start.run(spec).map(Found::Running)
+}
+
+/// A start this thread took on (it set [`Slot::starting`]). Dropping it before
+/// it has an outcome ends the start too, so one that panics (or whose thread
+/// never ran) doesn't leave the docs "starting" for good.
+struct Start {
+    project: String,
+    config: Option<DocsConfig>,
+    /// The service on the old block, stopped before the new one starts.
+    replaces: Option<Running>,
+    creating: bool,
+    cell: Arc<Cell>,
+    /// The outcome is in the slot: another start may own it by now.
+    over: bool,
+}
+
+impl Start {
+    fn run(mut self, spec: ServiceSpec) -> Result<Arc<DocsService>, String> {
+        drop(self.replaces.take());
+        self.announce("setting-up");
+        let sink = Arc::new(HubSink {
+            project: self.project.clone(),
+        });
+        let started = DocsService::start(spec, sink);
+        let mut slot = lock(&self.cell.slot);
+        slot.starting = None;
+        self.over = true;
+        let result = match started {
+            Ok((service, setup)) => {
+                let service = Arc::new(service);
+                tracing::info!(project = %self.project, ?setup, root = %service.root().display(), "docs: service started");
+                slot.failed = None;
+                slot.running = self.config.take().map(|config| Running {
+                    service: service.clone(),
+                    config,
+                    last_used: Instant::now(),
+                });
+                Ok(service)
+            }
+            Err(e) => {
+                slot.failed = Some((Instant::now(), e.to_string()));
+                Err(e.to_string())
+            }
+        };
+        drop(slot);
+        self.cell.started.notify_all();
+        // Said after the slot has the outcome, so a client that asks on
+        // hearing it reads it.
+        match &result {
+            Ok(service) => self.announce(&service.status().status.to_string()),
+            Err(why) => self.announce(&format!("error {why}")),
         }
-        Err(e) => {
-            slot.failed_at = Some(Instant::now());
-            Err(format!("couldn't set up the docs: {e}"))
+        result.map_err(|why| format!("couldn't set up the docs: {why}"))
+    }
+
+    /// Tell the clients a setup began or ended, so one showing "setting up"
+    /// asks again. (Opening docs that are set up says nothing.) Not an
+    /// `events.log` line: only the screens follow it.
+    fn announce(&self, status: &str) {
+        if self.creating {
+            shelbi_state::publish_change(shelbi_state::ChangeNotification::DocsStatus {
+                project: self.project.clone(),
+                status: status.to_string(),
+            });
+        }
+    }
+}
+
+impl Drop for Start {
+    fn drop(&mut self) {
+        if !self.over {
+            lock(&self.cell.slot).starting = None;
+            self.cell.started.notify_all();
         }
     }
 }
@@ -264,23 +416,19 @@ fn service(project: &str, create: bool) -> Result<Option<Arc<DocsService>>, Stri
 /// stop those whose project closed and that have sat unused for a while.
 pub fn reconcile(open: &[String]) {
     for project in open {
-        let backing_off = lock(&slot(project))
-            .failed_at
-            .is_some_and(|at| at.elapsed() < START_BACKOFF);
-        if backing_off {
+        if lock(&cell(project).slot).backing_off() {
             continue;
         }
-        if let Err(e) = service(project, false) {
+        if let Err(e) = service(project, Need::Docs) {
             tracing::warn!(project = %project, error = %e, "docs: service didn't start");
         }
     }
-    let slots: Vec<(String, Arc<Mutex<Slot>>)> =
-        lock(registry()).iter().map(|(p, s)| (p.clone(), s.clone())).collect();
-    for (project, slot) in slots {
+    let cells: Vec<(String, Arc<Cell>)> = lock(registry()).iter().map(|(p, c)| (p.clone(), c.clone())).collect();
+    for (project, cell) in cells {
         if open.contains(&project) {
             continue;
         }
-        let mut slot = lock(&slot);
+        let mut slot = lock(&cell.slot);
         if slot.running.as_ref().is_some_and(|r| r.last_used.elapsed() >= IDLE_STOP) {
             tracing::info!(project = %project, "docs: service stopped (project closed)");
             slot.running = None;
@@ -289,25 +437,33 @@ pub fn reconcile(open: &[String]) {
 }
 
 /// Stop every service (the daemon is exiting). Each commits what's pending.
+/// A setup still running is left to end with the process.
 pub fn stop_all() {
-    let slots: Vec<Arc<Mutex<Slot>>> = lock(registry()).drain().map(|(_, s)| s).collect();
-    for slot in slots {
-        lock(&slot).running = None;
+    let cells: Vec<Arc<Cell>> = lock(registry()).drain().map(|(_, c)| c).collect();
+    for cell in cells {
+        lock(&cell.slot).running = None;
     }
 }
 
-/// Run one docs request for `project`. Blocking.
+/// Run one docs request for `project`. Blocking, but while the docs are being
+/// set up only briefly: the answer is then that they are.
 pub fn answer(project: &str, req: DocsRequest) -> DocsReply {
-    let create = matches!(req, DocsRequest::Init);
-    let svc = match service(project, create) {
-        Ok(Some(svc)) => svc,
-        Ok(None) if matches!(req, DocsRequest::Status) => return DocsReply::Status(DocsStatus::not_set_up()),
-        Ok(None) => {
+    let need = match req {
+        DocsRequest::Init => Need::Create,
+        DocsRequest::Status => Need::Status,
+        _ => Need::Docs,
+    };
+    let svc = match service(project, need) {
+        Ok(Found::Running(svc)) => svc,
+        Ok(Found::None) if need == Need::Status => return DocsReply::Status(DocsStatus::not_set_up()),
+        Ok(Found::None) => {
             return DocsReply::failed(
                 FailureKind::NotSetUp,
                 format!("project `{project}` has no docs yet; `shelbi docs init` sets them up"),
             )
         }
+        Ok(Found::Starting { creating }) => return starting_reply(&req, creating),
+        Ok(Found::SetupFailed(why)) => return DocsReply::Status(DocsStatus::setup_failed(why)),
         Err(e) => return DocsReply::failed(FailureKind::Failed, e),
     };
     let source_kind = shelbi_state::load_project(project)
@@ -316,6 +472,19 @@ pub fn answer(project: &str, req: DocsRequest) -> DocsReply {
         .map(|w| w.source)
         .unwrap_or_default();
     answer_for(&svc, source_kind, Some(project), req)
+}
+
+/// The answer to `req` while the docs' service starts: a status that says so,
+/// for the requests answered with one, else a failure that does.
+fn starting_reply(req: &DocsRequest, creating: bool) -> DocsReply {
+    match req {
+        DocsRequest::Init | DocsRequest::Status | DocsRequest::Sync(_) => DocsReply::Status(DocsStatus::in_setup()),
+        _ if creating => DocsReply::failed(
+            FailureKind::NotSetUp,
+            "the docs are still being set up; try again in a moment",
+        ),
+        _ => DocsReply::failed(FailureKind::Failed, "the docs are still being opened; try again in a moment"),
+    }
 }
 
 /// Run `req` against a running service.
@@ -706,6 +875,8 @@ pub fn list(root: &Path, under: &str) -> Result<Vec<DocsEntry>, OpError> {
 pub fn status_reply(report: &StatusReport, source_kind: DocsSource) -> DocsStatus {
     DocsStatus {
         set_up: true,
+        setting_up: false,
+        setup_error: None,
         state: match &report.status {
             SyncStatus::Synced => SyncState::Synced,
             SyncStatus::Syncing => SyncState::Syncing,
@@ -1085,6 +1256,179 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
 
+        stop_all();
+        GIT_ENV.with(|e| e.borrow_mut().clear());
+    }
+
+    /// A home with one project, `demo`, whose origin is reached through an
+    /// `ssh` stand-in that waits for the file `go` before it answers.
+    #[cfg(unix)]
+    struct SlowOrigin {
+        root: PathBuf,
+        env: Vec<(String, String)>,
+        _fixture: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl SlowOrigin {
+        fn new() -> Self {
+            let home = PathBuf::from(std::env::var_os("SHELBI_HOME").unwrap());
+            let fixture = tempfile::tempdir().unwrap();
+            let root = shelbi_core::platform::canonicalize(fixture.path()).unwrap();
+            let gitconfig = root.join("gitconfig");
+            std::fs::write(
+                &gitconfig,
+                "[user]\n\tname = Test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+            )
+            .unwrap();
+            let ssh = root.join("ssh.sh");
+            std::fs::write(
+                &ssh,
+                format!(
+                    "for far; do :; done\nn=0\nwhile [ ! -e '{go}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\nexec sh -c \"$far\"\n",
+                    go = root.join("go").display()
+                ),
+            )
+            .unwrap();
+            let env = vec![
+                ("GIT_CONFIG_GLOBAL".to_string(), gitconfig.to_string_lossy().into_owned()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+                ("GIT_SSH_COMMAND".to_string(), format!("sh '{}'", ssh.display())),
+                ("GIT_SSH_VARIANT".to_string(), "ssh".to_string()),
+            ];
+            let hub = root.join("hub");
+            git(&env, &root, &["init", "-q", "--bare", "origin.git"]);
+            git(&env, &root, &["init", "-q", "hub"]);
+            git(&env, &hub, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            let url = format!("ssh://stand-in{}", root.join("origin.git").display());
+            git(&env, &hub, &["remote", "add", "origin", &url]);
+            std::fs::create_dir_all(home.join("projects")).unwrap();
+            std::fs::write(
+                home.join("projects/demo.yaml"),
+                format!(
+                    "name: Demo\nrepo: {hub}\ndefault_branch: main\n\
+                     orchestrator:\n  runner: claude\n\
+                     agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+                     machines:\n  - name: local\n    kind: local\n    work_dir: {hub}\n\
+                     workspaces:\n  - {{ name: dev, machine: local, runner: claude }}\n\
+                     docs:\n  source: branch\n  sync: manual\n",
+                    hub = hub.display()
+                ),
+            )
+            .unwrap();
+            Self {
+                root,
+                env,
+                _fixture: fixture,
+            }
+        }
+
+        /// Let the origin answer.
+        fn go(&self) {
+            std::fs::write(self.root.join("go"), "").unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn status() -> DocsStatus {
+        match answer("demo", DocsRequest::Status) {
+            DocsReply::Status(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn status_until(what: &str, ok: impl Fn(&DocsStatus) -> bool) -> DocsStatus {
+        let start = Instant::now();
+        loop {
+            let s = status();
+            if ok(&s) {
+                return s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}: {s:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// While a setup waits on a slow remote, every other request hears that
+    /// it's in progress instead of waiting on it, and the clients are told
+    /// when it starts and ends.
+    #[cfg(unix)]
+    #[test]
+    fn requests_during_a_slow_setup_hear_that_it_is_in_progress() {
+        let _home = crate::test_lock::isolated_home();
+        let fx = SlowOrigin::new();
+        let sub = shelbi_state::subscribe_changes();
+        let env = fx.env.clone();
+        let setup = std::thread::spawn(move || {
+            GIT_ENV.with(|e| *e.borrow_mut() = env);
+            answer("demo", DocsRequest::Init)
+        });
+        let begun = Instant::now();
+        while lock(&cell("demo").slot).starting.is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "the setup never began");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let asked = Instant::now();
+        assert_eq!(status(), DocsStatus::in_setup());
+        assert!(asked.elapsed() < STARTING_WAIT, "a status waited {:?}", asked.elapsed());
+        let asked = Instant::now();
+        match answer("demo", DocsRequest::Tree { path: None }) {
+            DocsReply::Failed(f) => {
+                assert_eq!(f.kind, FailureKind::NotSetUp);
+                assert!(f.message.contains("still being set up"), "{}", f.message);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(answer("demo", DocsRequest::Init), DocsReply::Status(DocsStatus::in_setup()));
+        assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
+        assert!(!setup.is_finished(), "the setup was running all along");
+
+        fx.go();
+        match setup.join().unwrap() {
+            DocsReply::Status(s) => assert!(s.set_up && !s.setting_up, "{s:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(status().set_up);
+        let mut said = Vec::new();
+        while let Some(change) = sub.recv_timeout(Duration::from_millis(200)) {
+            if let shelbi_state::ChangeNotification::DocsStatus { project, status } = change {
+                if project == "demo" {
+                    said.push(status);
+                }
+            }
+        }
+        assert_eq!(said.first().map(String::as_str), Some("setting-up"), "{said:?}");
+        assert!(said.iter().any(|s| s != "setting-up"), "the end is announced too: {said:?}");
+        stop_all();
+    }
+
+    /// A status asked before anything runs begins the setup without waiting
+    /// for it. A failed one is answered with its reason, not tried again at
+    /// once (its end makes every client ask), while Set up docs does try.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_setup_is_reported_by_status_and_retried_by_init() {
+        let _home = crate::test_lock::isolated_home();
+        let fx = SlowOrigin::new();
+        GIT_ENV.with(|e| *e.borrow_mut() = fx.env.clone());
+        let origin = fx.root.join("origin.git");
+        std::fs::rename(&origin, fx.root.join("away.git")).unwrap();
+
+        assert_eq!(status(), DocsStatus::in_setup());
+        fx.go();
+        let failed = status_until("the setup to fail", |s| !s.setting_up);
+        assert!(!failed.set_up);
+        assert!(failed.setup_error.as_deref().is_some_and(|e| e.contains("git fetch failed")), "{failed:?}");
+        assert_eq!(status(), failed, "asking again doesn't try again");
+
+        std::fs::rename(fx.root.join("away.git"), &origin).unwrap();
+        match answer("demo", DocsRequest::Init) {
+            DocsReply::Status(s) => assert!(s.set_up, "{s:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(status().setup_error, None);
         stop_all();
         GIT_ENV.with(|e| e.borrow_mut().clear());
     }

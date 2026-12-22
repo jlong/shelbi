@@ -71,7 +71,8 @@ pub enum ChangeNotification {
         source: String,
     },
     /// `project`'s docs sync status is now `status` (`synced`, `syncing`,
-    /// `pending`, `offline`, `conflict`, `error <detail>`).
+    /// `pending`, `offline`, `conflict`, `error <detail>`, or `setting-up`
+    /// while they're first set up).
     #[serde(alias = "wiki-status")]
     DocsStatus { project: String, status: String },
     /// Someone asked to see `project`'s docs at `path` (its root when

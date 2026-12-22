@@ -154,9 +154,25 @@ pub fn signal_group(pgid: u32, sig: i32) -> io::Result<()> {
     imp::signal_group(pgid, sig)
 }
 
+/// Unblock every signal on the calling thread, and so on each thread and child
+/// process it starts from here on.
+///
+/// A signal mask survives `exec`, and std's `Command` hands the calling
+/// thread's on. A macOS app does its background work on Grand Central Dispatch
+/// threads, which block nearly every signal, so a process started from one
+/// can't be sent SIGTERM, nor can anything it starts: a hub the desktop app
+/// started ignored a stop, and its `git` waited forever on the `ssh` it had
+/// told to exit. Every `shelbi` process calls this first thing in `main`,
+/// before it has another thread. Nothing to do on Windows.
+pub fn unblock_signals() {
+    imp::unblock_signals()
+}
+
 /// Fully detach a child from this process: its own session (Unix `setsid`) or
 /// its own process group with no console window (Windows). It survives the
-/// launcher's exit and never receives the launcher's terminal signals.
+/// launcher's exit and never receives the launcher's terminal signals. It
+/// starts with no signal blocked, whatever the calling thread blocks (see
+/// [`unblock_signals`]).
 pub fn detach_command(cmd: &mut Command) {
     imp::detach_command(cmd)
 }
@@ -430,12 +446,23 @@ mod imp {
         }
     }
 
+    pub fn unblock_signals() {
+        // SAFETY: `none` is plain data sigemptyset fills; pthread_sigmask only
+        // changes the calling thread's mask. Both are async-signal-safe.
+        unsafe {
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+        }
+    }
+
     pub fn detach_command(cmd: &mut Command) {
-        // SAFETY: setsid(2) is async-signal-safe and touches no shared state;
-        // it runs in the forked child before exec.
+        // SAFETY: setsid(2) and the mask calls are async-signal-safe and touch
+        // no shared state; they run in the forked child before exec.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
+                unblock_signals();
                 Ok(())
             });
         }
@@ -557,6 +584,8 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    pub fn unblock_signals() {}
 
     pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
         use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
@@ -1315,6 +1344,43 @@ mod tests {
         random_bytes(&mut b).unwrap();
         assert_ne!(a, b);
         assert_ne!(a, [0u8; 32]);
+    }
+
+    /// A detached child (the hub the desktop app starts from a GCD thread)
+    /// starts with nothing blocked, though the thread starting it blocks
+    /// SIGTERM.
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_child_can_be_sent_a_signal_its_launcher_blocks() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::thread::spawn(|| {
+            // SAFETY: plain mask calls on this thread, which ends here.
+            unsafe {
+                let mut term: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut term);
+                libc::sigaddset(&mut term, libc::SIGTERM);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &term, std::ptr::null_mut());
+            }
+            let mut cmd = command("sleep");
+            cmd.arg("30");
+            spawn_detached(&mut cmd, Detached::new()).unwrap()
+        })
+        .join()
+        .unwrap();
+        send_signal(child.id(), signal::SIGTERM).unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child never heard SIGTERM");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(status.signal(), Some(signal::SIGTERM));
     }
 
     #[test]

@@ -617,6 +617,11 @@ impl DocsView {
                 DocsReply::Failed(f) => Err(f.message),
                 other => Err(format!("the hub answered {other:?}")),
             });
+            if let (Some(Ok(s)), Some((view, _))) = (&this.status, &this.onboarding) {
+                if view.update(cx, |v, cx| v.hub_status(s, cx)) {
+                    this.open_readme = true;
+                }
+            }
             this.conflict_status_landed();
             this.apply_image_base(cx);
             let set_up = matches!(&this.status, Some(Ok(s)) if s.set_up);
@@ -1152,6 +1157,7 @@ impl DocsView {
                     this.open_readme = true;
                     this.reload(window, cx);
                 }
+                super::docs_onboarding::DocsSetupEvent::Waiting => this.read_status(window, cx),
             }
         });
         self.onboarding = Some((view, sub));
@@ -1383,6 +1389,9 @@ impl DocsView {
             None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
             Some(Err(e)) => note("docs-main-error", "Couldn't reach the docs", Some(e.clone()), &theme).into_any_element(),
             Some(Ok(s)) if !s.set_up => match &self.onboarding {
+                Some((view, _)) if view.read(cx).watching_setup(s) => {
+                    note("docs-main-setting-up", shelbi_app::docs_onboarding::SETTING_UP_DOCS, None, &theme).into_any_element()
+                }
                 Some((view, _)) => view.clone().into_any_element(),
                 None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
             },
@@ -1760,6 +1769,7 @@ impl DocsView {
         let line = match &self.status {
             None => wk::StatusLine { tone: Tone::Busy, text: "Checking…".into() },
             Some(Err(e)) => wk::StatusLine { tone: Tone::Bad, text: format!("Couldn't reach the hub: {e}") },
+            Some(Ok(s)) if s.setting_up => wk::StatusLine { tone: Tone::Busy, text: wk::SETTING_UP.into() },
             Some(Ok(s)) if !s.set_up => wk::StatusLine { tone: Tone::Muted, text: "Not set up".into() },
             Some(Ok(s)) => wk::status_line(s, chrono::Utc::now()),
         };
@@ -2032,6 +2042,7 @@ impl Render for DocsView {
             let text = match &self.status {
                 None => "Loading…",
                 Some(Err(_)) => "The docs' hub is out of reach.",
+                Some(Ok(s)) if s.setting_up => shelbi_app::docs_onboarding::SETTING_UP_DOCS,
                 Some(Ok(_)) => "This project has no docs yet. Set them up from the main area.",
             };
             div()
@@ -3007,6 +3018,28 @@ pub(crate) mod tests {
         let asked = t.asked();
         assert!(!asked.contains(&DocsRequest::Init), "{asked:?}");
         assert!(asked.iter().all(|r| matches!(r, DocsRequest::Status)), "{asked:?}");
+    }
+
+    /// Opened (or come back to) while the hub sets the docs up: the page says
+    /// so, and shows the docs once the hub says they're there.
+    #[gpui::test]
+    fn a_setup_already_running_shows_until_the_docs_are_there(cx: &mut TestAppContext) {
+        let mut hub = FakeHub::sample();
+        let ready = hub.status.clone();
+        hub.status = Some(DocsStatus::in_setup());
+        let mut t = T::open(cx, hub);
+        assert!(t.drawn("docs-main-setting-up"));
+        assert!(!t.drawn("docs-main-loading") && !t.drawn("docs-setup-intro"));
+
+        // It failed: the first run is back, to try again from.
+        t.hub.lock().unwrap().status = Some(DocsStatus::setup_failed("no network"));
+        t.update(|v, window, cx| v.woke(vec![DocsWake::Status("error no network".into())], window, cx));
+        assert!(t.drawn("docs-setup-intro") && !t.drawn("docs-main-setting-up"));
+
+        t.hub.lock().unwrap().status = ready;
+        t.update(|v, window, cx| v.woke(vec![DocsWake::Status("synced".into())], window, cx));
+        assert!(!t.drawn("docs-setup"));
+        assert!(!t.titles().is_empty(), "the tree is read");
     }
 
     #[test]

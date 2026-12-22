@@ -638,3 +638,103 @@ fn a_folder_order_is_written_to_the_space_settings() {
     let cleared = shelbi_docs::fs::settings::load_space_settings(svc.root()).unwrap();
     assert!(cleared.folder_order.is_none_or(|m| !m.contains_key("Plans")));
 }
+
+/// A remote reached the way GitHub is, over an `ssh` git starts and must stop.
+#[cfg(unix)]
+mod over_ssh {
+    use super::*;
+    use shelbi_docs::git::{Git, GitError};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Much less than git's own deadline, which is what a hang would take.
+    const PROMPT: Duration = Duration::from_secs(20);
+
+    impl Fixture {
+        /// Point the hub's origin at itself through a stand-in for `ssh` that
+        /// runs the far command here. Like the real one it exits only on
+        /// SIGTERM or at the end of its input, and git keeps its input open.
+        fn use_ssh(&mut self) {
+            let ssh = self.root.join("ssh.sh");
+            std::fs::write(&ssh, "#!/bin/sh\nfor far; do :; done\nexec sh -c \"$far\"\n").unwrap();
+            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            self.env.push(("GIT_SSH_COMMAND".into(), format!("sh '{}'", ssh.display())));
+            self.env.push(("GIT_SSH_VARIANT".into(), "ssh".into()));
+            self.set_origin(&format!("ssh://stand-in{}", self.origin().display()));
+        }
+
+        fn set_origin(&self, url: &str) {
+            self.git(&self.hub(), &["remote", "set-url", "origin", url]);
+        }
+    }
+
+    /// Run `f` on a thread that blocks SIGTERM, as macOS's Grand Central
+    /// Dispatch threads do (and so everything started from one).
+    fn with_sigterm_blocked<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: plain mask calls on this thread, which ends here.
+            unsafe {
+                let mut term: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut term);
+                libc::sigaddset(&mut term, libc::SIGTERM);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &term, std::ptr::null_mut());
+            }
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(PROMPT).expect("git hung: its ssh never heard the SIGTERM")
+    }
+
+    #[test]
+    fn a_missing_branch_is_reported_at_once_from_a_thread_that_blocks_sigterm() {
+        let mut fx = Fixture::new();
+        fx.use_ssh();
+        let git = Git::new(fx.hub()).with_env(&fx.env);
+        let err = with_sigterm_blocked(move || {
+            git.ok_within(&["fetch", "-q", "origin", "+refs/heads/docs/planning:refs/remotes/origin/docs/planning"], PROMPT)
+        })
+        .unwrap_err();
+        assert!(matches!(err, GitError::Failed { .. }), "{err:?}");
+        assert!(err.stderr().contains("couldn't find remote ref"), "{err:?}");
+    }
+
+    #[test]
+    fn docs_new_to_origin_are_created_and_pushed_from_a_thread_that_blocks_sigterm() {
+        let mut fx = Fixture::new();
+        fx.use_ssh();
+        let spec = fx.spec(fx.branch_layout(), true);
+        // The service's own thread starts from this one, so its sync is under
+        // the same mask.
+        let (svc, setup) =
+            with_sigterm_blocked(move || DocsService::start(spec, Arc::new(Recorder::default())).unwrap());
+        assert_eq!(setup, Setup::Created);
+        wait_for("the first sync", PROMPT, || svc.status().last_synced.is_some());
+        assert_eq!(svc.status().status, SyncStatus::Synced);
+        assert_eq!(fx.origin_log("docs/planning"), vec!["Create docs".to_string()]);
+    }
+
+    /// Docs set up on this machine that every sync since left `offline`: the
+    /// next start picks them up as they are and pushes everything.
+    #[test]
+    fn docs_left_offline_sync_again_with_everything_they_hold() {
+        let mut fx = Fixture::new();
+        let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), Arc::new(Recorder::default())).unwrap();
+        fx.set_origin(&fx.root.join("out-of-reach.git").display().to_string());
+        svc.write("Plans/kept.md", "# Kept\n\nWritten offline.\n", ChangeSource::Agent).unwrap();
+        assert_eq!(svc.sync_now(SYNC).status, SyncStatus::Offline);
+        svc.write("Plans/late.md", "# Late\n", ChangeSource::Local).unwrap();
+        drop(svc);
+        assert_eq!(fx.origin_file("docs/planning", "README.md"), None, "never pushed");
+
+        fx.use_ssh();
+        let spec = fx.spec(fx.branch_layout(), false);
+        let (svc, setup) =
+            with_sigterm_blocked(move || DocsService::start(spec, Arc::new(Recorder::default())).unwrap());
+        assert_eq!(setup, Setup::Existing);
+        assert_eq!(svc.sync_now(PROMPT).status, SyncStatus::Synced);
+        let kept = "# Kept\n\nWritten offline.\n";
+        assert_eq!(std::fs::read_to_string(fx.worktree().join("Plans/kept.md")).unwrap(), kept);
+        assert_eq!(fx.origin_file("docs/planning", "Plans/kept.md").as_deref(), Some(kept));
+        assert_eq!(fx.origin_file("docs/planning", "Plans/late.md").as_deref(), Some("# Late\n"));
+        assert!(fx.origin_file("docs/planning", "README.md").is_some());
+    }
+}

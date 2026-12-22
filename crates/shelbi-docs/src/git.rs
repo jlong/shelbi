@@ -6,7 +6,8 @@
 //!
 //! Every run is non-interactive (no terminal prompt, no editor, stdin closed)
 //! and bounded by a deadline, so a remote that hangs can't wedge the hub's
-//! sync thread. Output is read with `LC_ALL=C` so the few messages the sync
+//! sync thread. Past it the whole process group is stopped, so no `ssh` git
+//! started outlives it. Output is read with `LC_ALL=C` so the few messages the sync
 //! classifies (offline, rejected push, missing remote branch) read the same
 //! on every machine.
 
@@ -26,7 +27,7 @@ pub enum GitError {
     /// `git` couldn't be started.
     #[error("couldn't run git: {0}")]
     Spawn(String),
-    /// It ran past its deadline and was killed.
+    /// It ran past its deadline and was stopped.
     #[error("git {command} took longer than {}s", .after.as_secs())]
     Timeout { command: String, after: Duration },
     /// It exited unsuccessfully.
@@ -253,7 +254,7 @@ impl Git {
         cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| GitError::Spawn(e.to_string()))?;
+        let mut child = crate::command::spawn(&mut cmd).map_err(|e| GitError::Spawn(e.to_string()))?;
         if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
             let bytes = bytes.to_vec();
             std::thread::spawn(move || {
@@ -271,8 +272,7 @@ impl Git {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if started.elapsed() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::command::stop(&mut child);
                     return Err(GitError::Timeout {
                         command: args.first().copied().unwrap_or("").to_string(),
                         after: deadline,
@@ -353,5 +353,24 @@ mod tests {
             .run(&["-c", "alias.nap=!sleep 5", "nap"], Duration::from_millis(200))
             .unwrap_err();
         assert!(matches!(err, GitError::Timeout { .. }), "{err:?}");
+    }
+
+    /// What git started goes with it, even one that ignores being asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_past_its_deadline_takes_what_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let alias = format!("alias.nap=!trap '' TERM; echo $$ > '{}'; sleep 30; sleep 30", pid_file.display());
+        let err = Git::new(dir.path()).run(&["-c", &alias, "nap"], Duration::from_secs(3)).unwrap_err();
+        assert!(matches!(err, GitError::Timeout { .. }), "{err:?}");
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // Killed, then reaped by init: gone within a moment.
+        let start = Instant::now();
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "git's child {pid} is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

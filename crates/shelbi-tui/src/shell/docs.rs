@@ -448,6 +448,11 @@ impl DocsPage {
                         self.conflict = None;
                     }
                 }
+                if self.setup.hub_status(&s) {
+                    // A setup Set up docs waited for is done: the README, as
+                    // after its own.
+                    self.pending_select = Some("README.md".into());
+                }
                 self.status = Some(s);
                 self.error = None;
                 // Just set up (here, or elsewhere: `shelbi docs init`,
@@ -469,6 +474,8 @@ impl DocsPage {
                     self.pending_select = Some("README.md".into());
                     self.read_status();
                     self.read_tree();
+                } else if self.setup.waiting() {
+                    self.read_status();
                 }
             }
             Msg::Status(_) => {}
@@ -900,6 +907,9 @@ impl DocsPage {
         let Some(status) = self.status.as_ref() else {
             return Line::from(Span::styled("○ Reading the docs…", Style::default().fg(p.ansi_gray)));
         };
+        if status.setting_up {
+            return Line::from(Span::styled("● Setting up", Style::default().fg(p.ansi_yellow)));
+        }
         if !status.set_up {
             return Line::from(Span::styled("○ Not set up", Style::default().fg(p.ansi_gray)));
         }
@@ -985,8 +995,12 @@ impl DocsPage {
             y += 2;
         }
 
-        if self.status.as_ref().is_some_and(|s| !s.set_up) {
-            let lines = ["This project has no docs yet.", "", "Set them up in the main area."];
+        if let Some(status) = self.status.as_ref().filter(|s| !s.set_up) {
+            let lines: &[&str] = if status.setting_up {
+                &[shelbi_app::docs_onboarding::SETTING_UP_DOCS]
+            } else {
+                &["This project has no docs yet.", "", "Set them up in the main area."]
+            };
             for line in lines {
                 if y >= list_bottom {
                     break;

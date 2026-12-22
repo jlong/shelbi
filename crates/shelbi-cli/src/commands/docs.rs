@@ -1144,6 +1144,9 @@ fn init(
         DocsSource::Branch => format!("the orphan branch {}", block.worktree_branch()),
         DocsSource::Folder => format!("the repo folder {}/", block.folder().unwrap_or("docs")),
     };
+    if status.setting_up {
+        return Ok(format!("The docs are being set up on {place}; `shelbi docs sync status` says when they're ready.\n"));
+    }
     let lead = if wrote {
         format!("The docs are set up on {place}.\n")
     } else {
@@ -1519,6 +1522,8 @@ pub fn render_status(s: &DocsStatus, json: bool) -> String {
     if json {
         return pretty(&json!({
             "set_up": s.set_up,
+            "setting_up": s.setting_up,
+            "setup_error": s.setup_error,
             "state": s.state.to_string(),
             "paused": s.paused,
             "auto": s.auto,
@@ -1529,6 +1534,12 @@ pub fn render_status(s: &DocsStatus, json: bool) -> String {
             "conflicts": s.conflicts,
             "pull_request": s.pull_request,
         }));
+    }
+    if s.setting_up {
+        return "The docs are being set up; `shelbi docs sync status` says when they're ready.\n".into();
+    }
+    if let (false, Some(why)) = (s.set_up, &s.setup_error) {
+        return format!("The docs aren't set up yet: {why}\nThe hub tries again on its own; `shelbi docs init` tries now.\n");
     }
     if !s.set_up {
         return "This project has no docs yet; `shelbi docs init` sets them up.\n".into();
@@ -1945,6 +1956,8 @@ mod tests {
     fn the_status_reads_as_lines_or_json() {
         let status = DocsStatus {
             set_up: true,
+            setting_up: false,
+            setup_error: None,
             state: shelbi_app::docs::SyncState::Conflict,
             conflicts: vec!["Plans/a.md".into()],
             paused: true,
@@ -1962,6 +1975,12 @@ mod tests {
         let v: Value = serde_json::from_str(&render_status(&status, true)).unwrap();
         assert_eq!(v["state"], "conflict");
         assert_eq!(v["conflicts"][0], "Plans/a.md");
+
+        assert!(render_status(&DocsStatus::in_setup(), false).contains("being set up"));
+        let v: Value = serde_json::from_str(&render_status(&DocsStatus::in_setup(), true)).unwrap();
+        assert_eq!((&v["set_up"], &v["setting_up"]), (&Value::Bool(false), &Value::Bool(true)));
+        let failed = render_status(&DocsStatus::setup_failed("no network"), false);
+        assert!(failed.contains("no network") && failed.contains("shelbi docs init"), "{failed}");
     }
 
     fn held() -> DocsConflict {

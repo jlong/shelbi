@@ -19,6 +19,8 @@ pub(crate) struct FakeDocs {
     pub folders: Vec<String>,
     pub asked: Vec<DocsRequest>,
     pub set_up: bool,
+    /// The hub is still setting them up (with `set_up` false).
+    pub setting_up: bool,
     /// Held documents' sides (`ours` is `docs`' text).
     pub conflicts: BTreeMap<String, DocsConflict>,
     /// The docs' root folder the status names.
@@ -40,6 +42,7 @@ impl FakeDocs {
             folders: vec!["Plans".into(), "Plans/Archive".into(), "Research".into()],
             asked: Vec::new(),
             set_up: true,
+            setting_up: false,
             conflicts: BTreeMap::new(),
             root: "/tmp/docs".into(),
         }
@@ -61,11 +64,16 @@ impl FakeDocs {
     }
 
     fn status(&self) -> DocsStatus {
+        if self.setting_up {
+            return DocsStatus::in_setup();
+        }
         if !self.set_up {
             return DocsStatus::not_set_up();
         }
         DocsStatus {
             set_up: true,
+            setting_up: false,
+            setup_error: None,
             state: if self.conflicts.is_empty() { SyncState::Synced } else { SyncState::Conflict },
             conflicts: self.conflicts.keys().cloned().collect(),
             paused: false,
@@ -488,6 +496,39 @@ fn a_docs_change_reads_the_tree_and_the_open_document_again() {
     page.changed(&["README.md".to_string()]);
     settle(&mut page);
     assert!(page.doc_content().unwrap().contains("Edited by an agent."));
+}
+
+/// Opened (or come back to) while the hub sets the docs up: the page says so
+/// and takes nothing but Esc, then reads the tree once the hub is done.
+#[test]
+fn a_setup_already_running_shows_until_the_docs_are_there() {
+    use shelbi_app::docs_onboarding::{DocsSetupStep, INTRO_TITLE, SETTING_UP_DOCS};
+    let lock = crate::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = shelbi_app::settings::agents::fixture::Home::new("tui-docs-in-setup", "proj", lock);
+    let docs = Arc::new(Mutex::new(FakeDocs::sample()));
+    {
+        let mut docs = docs.lock().unwrap();
+        (docs.set_up, docs.setting_up) = (false, true);
+    }
+    let mut page = DocsPage::new("proj", shelbi_app::settings::store::Disk::store("proj"), ask_of(&docs));
+    page.open();
+    settle(&mut page);
+    assert_eq!(page.status_line(chrono::Utc::now()).to_string(), "● Setting up");
+    let screen = drawn(&mut page, 100, 40, true);
+    assert!(screen.contains(SETTING_UP_DOCS) && !screen.contains(INTRO_TITLE), "{screen}");
+    assert!(drawn(&mut page, 40, 20, false).contains(SETTING_UP_DOCS));
+    page.handle_tree_key(key(KeyCode::Enter));
+    assert_eq!(page.setup_state().step(), DocsSetupStep::Intro, "nothing to press meanwhile");
+
+    {
+        let mut docs = docs.lock().unwrap();
+        (docs.set_up, docs.setting_up) = (true, false);
+    }
+    page.status_changed("synced");
+    settle(&mut page);
+    assert!(drawn(&mut page, 40, 20, false).contains("Plans"));
 }
 
 #[test]
