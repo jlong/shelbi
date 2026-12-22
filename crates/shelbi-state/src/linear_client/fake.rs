@@ -59,6 +59,8 @@ pub fn fixture(operation: &str) -> Option<&'static str> {
         "CommentCreate" => include_str!("../../tests/fixtures/linear/comment_create.json"),
         "ViewerAccess" => include_str!("../../tests/fixtures/linear/viewer_access.json"),
         "Organization" => include_str!("../../tests/fixtures/linear/organization.json"),
+        "TeamCycles" => include_str!("../../tests/fixtures/linear/team_cycles.json"),
+        "TeamMilestones" => include_str!("../../tests/fixtures/linear/team_milestones.json"),
         _ => return None,
     })
 }
@@ -79,6 +81,8 @@ const FIXTURE_OPERATIONS: &[&str] = &[
     "CommentCreate",
     "ViewerAccess",
     "Organization",
+    "TeamCycles",
+    "TeamMilestones",
 ];
 
 /// One canned reply.

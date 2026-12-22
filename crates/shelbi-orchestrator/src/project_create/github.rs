@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use shelbi_app::github_setup::{GithubAccount, GithubAnswer, GithubFailure, GithubRequest};
 use shelbi_app::tracker_connect::{ImportPreview, PreviewIssue, PREVIEW_ISSUES};
 use shelbi_core::child_output::{Drain, GRACE};
+use shelbi_core::matching::BoardRule;
 
 use super::issues::{classify_api_failure, github_preflight, GhCommandResult, GhProbe, GithubPreflightError};
 
@@ -90,7 +91,30 @@ pub fn answer_with<R: GhRun + ?Sized>(gh: &mut R, request: GithubRequest) -> Git
             let result = github_preflight(repo.trim(), &mut Probe(gh)).map_err(|f| f.guidance());
             GithubAnswer::Preflight { repo, result }
         }
+        GithubRequest::Labels { repo } => {
+            let result = labels(gh, repo.trim());
+            GithubAnswer::Labels { repo, result }
+        }
     }
+}
+
+/// `repo`'s labels by name, Shelbi's own (`shelbi:*`) left out: they say
+/// where an issue is, not which issues belong on a board.
+fn labels<R: GhRun + ?Sized>(gh: &mut R, repo: &str) -> Result<Vec<String>, String> {
+    let path = format!("repos/{repo}/labels?per_page=100");
+    let Some(out) = gh.gh(&["api", &path, "--paginate", "--jq", ".[].name"]) else {
+        return Err(GithubPreflightError::GhNotInstalled.guidance());
+    };
+    if !out.success {
+        return Err(match classify_api_failure(repo, &out.stderr) {
+            GithubPreflightError::ProbeFailed { detail } => format!("Couldn't list {repo}'s labels: {detail}"),
+            other => other.guidance(),
+        });
+    }
+    let mut labels = lines(&out.stdout);
+    labels.retain(|l| !l.to_ascii_lowercase().starts_with("shelbi:"));
+    labels.sort_by_key(|l| l.to_lowercase());
+    Ok(labels)
 }
 
 /// The signed-in login and its organizations. An organizations read that
@@ -145,9 +169,10 @@ fn repos<R: GhRun + ?Sized>(gh: &mut R, owner: &str) -> Result<Vec<String>, Stri
 
 /// The Review your first import read for `repo`: its open and closed issue
 /// counts (pull requests aside), how many open ones are the signed-in
-/// account's or no one's, and the newest few, in one GraphQL call.
-pub fn import_preview(repo: &str) -> Result<ImportPreview, String> {
-    import_preview_with(&mut RealGh, repo)
+/// account's or no one's, and the newest few, in one GraphQL call. With
+/// board `rules`, only the issues they put on the board count.
+pub fn import_preview(repo: &str, rules: &[BoardRule]) -> Result<ImportPreview, String> {
+    import_preview_with(&mut RealGh, repo, rules)
 }
 
 const PREVIEW_QUERY: &str = "query($owner:String!,$name:String!,$mine:String!,$none:String!){\
@@ -156,17 +181,59 @@ closed:issues(states:CLOSED){totalCount} \
 recent:issues(states:OPEN,first:3,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title}}} \
 mine:search(type:ISSUE,query:$mine){issueCount} unassigned:search(type:ISSUE,query:$none){issueCount}}";
 
+/// [`PREVIEW_QUERY`] under board rules: every count is a search, so the
+/// aliases keep the answer's shape.
+const RULED_PREVIEW_QUERY: &str = "query($open:String!,$closed:String!,$mine:String!,$none:String!){\
+open:search(type:ISSUE_ADVANCED,query:$open,first:3){issueCount nodes{...on Issue{number title}}} \
+closed:search(type:ISSUE_ADVANCED,query:$closed){issueCount} \
+mine:search(type:ISSUE_ADVANCED,query:$mine){issueCount} \
+unassigned:search(type:ISSUE_ADVANCED,query:$none){issueCount}}";
+
+/// The search that reads `rules`' open issues in `repo`, as the board's own
+/// large-repository read compiles it. `None` when there are no include rules
+/// or search can't say them (the counts are the whole repository's then).
+fn rules_query(repo: &str, rules: &[BoardRule]) -> Option<String> {
+    // `me` compiles to `@me`; the search only needs to know there's one.
+    let mut res = shelbi_state::board_rules::github_resolution(rules, Some("@me"), None, &[]);
+    res.me = Some("@me".into());
+    match shelbi_state::github_search::plan(repo, rules, &res) {
+        Ok(shelbi_state::github_search::SearchPlan::One(search)) => {
+            Some(search.query.replace("sort:updated-desc", "sort:created-desc"))
+        }
+        _ => None,
+    }
+}
+
 /// [`import_preview`] over `gh`.
-pub fn import_preview_with<R: GhRun + ?Sized>(gh: &mut R, repo: &str) -> Result<ImportPreview, String> {
+pub fn import_preview_with<R: GhRun + ?Sized>(
+    gh: &mut R,
+    repo: &str,
+    rules: &[BoardRule],
+) -> Result<ImportPreview, String> {
     let repo = repo.trim();
     let Some((owner, name)) = repo.split_once('/').filter(|(o, n)| !o.is_empty() && !n.is_empty()) else {
         return Err(format!("`{repo}` isn't an owner/repo"));
     };
-    let query = format!("query={PREVIEW_QUERY}");
-    let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
-    let mine = format!("mine=repo:{repo} is:issue is:open assignee:@me");
-    let none = format!("none=repo:{repo} is:issue is:open no:assignee");
-    let args = ["api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-f", &mine, "-f", &none];
+    let fields = match rules_query(repo, rules) {
+        Some(open) => vec![
+            format!("query={RULED_PREVIEW_QUERY}"),
+            format!("closed={}", open.replacen("is:open", "is:closed", 1)),
+            format!("mine={open} assignee:@me"),
+            format!("none={open} no:assignee"),
+            format!("open={open}"),
+        ],
+        None => vec![
+            format!("query={PREVIEW_QUERY}"),
+            format!("owner={owner}"),
+            format!("name={name}"),
+            format!("mine=repo:{repo} is:issue is:open assignee:@me"),
+            format!("none=repo:{repo} is:issue is:open no:assignee"),
+        ],
+    };
+    let mut args = vec!["api", "graphql"];
+    for field in &fields {
+        args.extend(["-f", field.as_str()]);
+    }
     let Some(out) = gh.gh(&args) else {
         return Err(GithubPreflightError::GhNotInstalled.guidance());
     };
@@ -186,9 +253,12 @@ fn parse_preview(repo: &str, stdout: &str) -> Result<ImportPreview, String> {
         return Err(bad(msg));
     }
     let count = |path: &str| v.pointer(path).and_then(|n| n.as_u64()).map(|n| n as usize);
-    let open = count("/data/repository/open/totalCount").ok_or_else(|| bad("GitHub returned no repository"))?;
+    let open = count("/data/repository/open/totalCount")
+        .or_else(|| count("/data/open/issueCount"))
+        .ok_or_else(|| bad("GitHub returned no repository"))?;
     let first = v
         .pointer("/data/repository/recent/nodes")
+        .or_else(|| v.pointer("/data/open/nodes"))
         .and_then(|n| n.as_array())
         .map(|nodes| {
             nodes
@@ -206,7 +276,7 @@ fn parse_preview(repo: &str, stdout: &str) -> Result<ImportPreview, String> {
         open,
         mine: count("/data/mine/issueCount").unwrap_or(0).min(open),
         unassigned: count("/data/unassigned/issueCount").unwrap_or(0).min(open),
-        closed: count("/data/repository/closed/totalCount").unwrap_or(0),
+        closed: count("/data/repository/closed/totalCount").or_else(|| count("/data/closed/issueCount")).unwrap_or(0),
         closed_capped: false,
         first,
     })
@@ -272,7 +342,10 @@ mod tests {
                 ["api", "user/orgs", ..] => ok("acme\nwidgets\n"),
                 ["repo", "list", "acme", ..] => ok("acme/app\nacme/site\n\n"),
                 ["repo", "list", "nobody", ..] => failed("GraphQL: Could not resolve to a RepositoryOwner"),
+                ["api", "graphql", "-f", query, ..] if query.contains("ISSUE_ADVANCED") => ok(RULED_JSON),
                 ["api", "graphql", ..] => ok(PREVIEW_JSON),
+                ["api", "repos/acme/app/labels?per_page=100", ..] => ok("shelbi:status/todo\nready\nBug\n"),
+                ["api", path, ..] if path.contains("/labels") => failed("HTTP 502"),
                 ["api", path] if path.starts_with("repos/") => {
                     ok(r#"{"permissions":{"push":true},"has_issues":true}"#)
                 }
@@ -285,10 +358,43 @@ mod tests {
         "recent":{"nodes":[{"number":130,"title":"Keep the sidebar width"},{"number":129,"title":"Restore the previous view"}]}},
         "mine":{"issueCount":48},"unassigned":{"issueCount":4}}}"#;
 
+    const RULED_JSON: &str = r#"{"data":{"open":{"issueCount":12,"nodes":[{"number":130,"title":"Keep the sidebar width"}]},
+        "closed":{"issueCount":3},"mine":{"issueCount":9},"unassigned":{"issueCount":1}}}"#;
+
+    #[test]
+    fn a_starter_rules_preview_counts_only_its_issues() {
+        let rules = |label, me| Vec::from_iter(shelbi_core::matching::starter_rule(None, label, me));
+        let mut gh = signed_in();
+        let preview = import_preview_with(&mut gh, "acme/app", &rules(Some("help wanted"), None)).unwrap();
+        assert_eq!((preview.open, preview.mine, preview.unassigned, preview.closed), (12, 9, 1, 3));
+        assert_eq!(preview.first[0].key, "#130");
+        assert_eq!(gh.asked.len(), 1, "still one read");
+        let args = &gh.asked[0];
+        let open = "repo:acme/app is:issue is:open label:\"help wanted\" sort:created-desc";
+        assert!(args.contains(&format!("open={open}")), "{args:?}");
+        assert!(args.contains(&format!("mine={open} assignee:@me")), "{args:?}");
+        assert!(args.iter().any(|a| a.starts_with("closed=repo:acme/app is:issue is:closed label:")), "{args:?}");
+
+        let mut gh = signed_in();
+        import_preview_with(&mut gh, "acme/app", &rules(None, Some("me"))).unwrap();
+        assert!(gh.asked[0].contains(&"open=repo:acme/app is:issue is:open assignee:@me sort:created-desc".to_string()), "{:?}", gh.asked[0]);
+    }
+
+    #[test]
+    fn a_repositorys_labels_leave_out_shelbis_own() {
+        let ask = |repo: &str| answer_with(&mut signed_in(), GithubRequest::Labels { repo: repo.into() });
+        assert_eq!(
+            ask("acme/app"),
+            GithubAnswer::Labels { repo: "acme/app".into(), result: Ok(vec!["Bug".into(), "ready".into()]) }
+        );
+        let GithubAnswer::Labels { result: Err(why), .. } = ask("acme/site") else { panic!() };
+        assert!(why.contains("acme/site"), "{why}");
+    }
+
     #[test]
     fn the_import_preview_is_one_graphql_read() {
         let mut gh = signed_in();
-        let preview = import_preview_with(&mut gh, " acme/app ").unwrap();
+        let preview = import_preview_with(&mut gh, " acme/app ", &[]).unwrap();
         assert_eq!((preview.open, preview.mine, preview.unassigned, preview.closed), (64, 48, 4, 12));
         assert_eq!(preview.others(), 12);
         assert_eq!(
@@ -305,8 +411,8 @@ mod tests {
         assert!(args.iter().any(|a| a.starts_with("query=query(") && !a.contains('\\')), "{args:?}");
 
         let mut gh = FakeGh { installed: true, ..FakeGh::default() };
-        assert!(import_preview_with(&mut gh, "acme/app").unwrap_err().contains("gh auth login"));
-        assert!(import_preview_with(&mut signed_in(), "acme").is_err(), "not owner/repo");
+        assert!(import_preview_with(&mut gh, "acme/app", &[]).unwrap_err().contains("gh auth login"));
+        assert!(import_preview_with(&mut signed_in(), "acme", &[]).is_err(), "not owner/repo");
         let err = parse_preview("acme/app", r#"{"errors":[{"message":"Could not resolve to a Repository"}]}"#);
         assert_eq!(err.unwrap_err(), "Couldn't read acme/app's issues: Could not resolve to a Repository");
     }

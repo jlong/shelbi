@@ -1,0 +1,13 @@
+{
+  "data": {
+    "team": {
+      "projects": {
+        "nodes": [
+          { "name": "Shelbi", "projectMilestones": { "nodes": [ { "id": "ms-beta", "name": "Beta" }, { "id": "ms-ga", "name": "GA" } ] } },
+          { "name": "Mobile", "projectMilestones": { "nodes": [ { "id": "ms-mobile-beta", "name": "Mobile beta" } ] } }
+        ],
+        "pageInfo": { "hasNextPage": false, "endCursor": "milestones-end" }
+      }
+    }
+  }
+}

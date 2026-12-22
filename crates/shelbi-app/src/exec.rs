@@ -210,6 +210,9 @@ pub enum Mutation {
         workflow: Option<String>,
         status: Option<String>,
         top: bool,
+        /// The board rule and the values picked for it
+        /// ([`shelbi_proto::control::AddSpec::rule_ask`]).
+        rule_ask: shelbi_proto::control::RuleAsk,
     },
     /// Reorder an issue within its status column: land it at absolute slot
     /// `position` (0 is the top) of the column's priority order.

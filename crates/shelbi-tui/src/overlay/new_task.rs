@@ -112,9 +112,21 @@ impl NewTaskDialog {
     /// A blank draft for `project` over its loaded `workflows`, on
     /// `default_workflow`.
     pub fn new(project: &str, workflows: &[Workflow], default_workflow: &str) -> Self {
+        Self::with_rules(project, workflows, default_workflow, None)
+    }
+
+    /// [`NewTaskDialog::new`] with the board rules a new tracker issue meets
+    /// (the board read's [`shelbi_app::board::BoardProject::new_issue`]): the
+    /// Board rule picker offers them.
+    pub fn with_rules(
+        project: &str,
+        workflows: &[Workflow],
+        default_workflow: &str,
+        rules: Option<shelbi_core::matching::NewIssueOptions>,
+    ) -> Self {
         NewTaskDialog {
             project: project.to_string(),
-            form: NewTaskForm::new(workflows, default_workflow),
+            form: NewTaskForm::new(workflows, default_workflow).with_rules(rules),
             title: TextArea::default(),
             description: TextArea::default(),
             description_top: 0,
@@ -246,7 +258,7 @@ impl NewTaskDialog {
                 self.click_description(col, row);
                 Step::Stay
             }
-            Some(Hit::Control(f @ (Field::Workflow | Field::Status | Field::Priority))) => {
+            Some(Hit::Control(f @ (Field::Workflow | Field::Status | Field::Priority | Field::Rule))) => {
                 if let Some(menu) = Menu::of(f) {
                     self.form.toggle_menu(menu);
                 }
@@ -362,6 +374,9 @@ impl NewTaskDialog {
         out.blank();
         pickers(&mut out, &m);
         out.blank();
+        if rule_picker(&mut out, &m) {
+            out.blank();
+        }
         self.description_field(&mut out, &m);
         out.blank();
         write_up(&mut out, &m);
@@ -429,6 +444,7 @@ impl NewTaskDialog {
             Menu::Workflow => &m.workflows,
             Menu::Status => &m.statuses,
             Menu::Priority => &m.priorities,
+            Menu::Rule => &m.rules,
         };
         let w = last.width as usize;
         let bottom = panel.bottom().saturating_sub(1);
@@ -524,6 +540,37 @@ fn pickers(out: &mut FormLines<Hit>, m: &NewTaskModel) {
         });
         x += widths[i] + PICKER_GAP;
     }
+}
+
+/// The Board rule picker across the row, when the new issue goes to the
+/// tracker and the project has board rules: its label (with a `*` while a
+/// choice is needed), its box, and the line on what the issue gets or still
+/// needs under it. False when it's hidden.
+fn rule_picker(out: &mut FormLines<Hit>, m: &NewTaskModel) -> bool {
+    let Some(value) = m.rule.as_deref() else {
+        return false;
+    };
+    let width = out.width;
+    let focused = m.focus == Field::Rule;
+    let label = if m.rule_needed { format!("{} *", model::RULE_LABEL) } else { model::RULE_LABEL.to_string() };
+    let first = out.lines.len();
+    out.lines.push(textbox::label(&label, focused, m.creating, width));
+    let open = m.menu.is_some_and(|(o, _)| o == Menu::Rule);
+    out.lines.extend(select_lines(value, None, focused, open, m.creating, width));
+    out.controls.push(crate::modal_form::Control {
+        first,
+        end: out.lines.len(),
+        line: first + 1,
+        x: 0,
+        w: width as u16,
+        h: textbox::BOX_H as u16,
+        hit: Hit::Control(Field::Rule),
+    });
+    if let Some(note) = &m.rule_note {
+        let color = if m.rule_needed || (!m.can_create && m.rules.is_empty()) { palette().yellow } else { palette().muted };
+        out.text(note, Style::default().fg(color));
+    }
+    true
 }
 
 /// A picker's box: `value` (after its status glyph, for Status) at the

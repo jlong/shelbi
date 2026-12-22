@@ -346,7 +346,7 @@ mod tests {
     fn github(repo: &str) -> IssueTrackerConfig {
         IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: repo.into() }),
+            github: Some(GithubConnection::for_repo(repo)),
             ..Default::default()
         }
     }

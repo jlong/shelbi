@@ -499,7 +499,7 @@ impl IssueStore for CachedIssueStore {
         Ok(out)
     }
 
-    fn add_with_assignees(&self, spec: NewIssue) -> Result<(Issue, Vec<String>)> {
+    fn add_with_assignees(&self, spec: NewIssue) -> Result<crate::Added> {
         let out = self.inner.add_with_assignees(spec)?;
         self.invalidate();
         Ok(out)

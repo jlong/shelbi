@@ -11,8 +11,10 @@
 //! or neither (the local file system), never two.
 
 pub mod flow;
+pub mod starter;
 
 use serde::{Deserialize, Serialize};
+use shelbi_core::matching::BoardRule;
 use shelbi_core::{AgentRules, GithubConnection, IssueTrackerBackend, IssueTrackerConfig, LinearConnection};
 
 /// The agent rules' copy (04-agent-rules), shared by the connection flow and
@@ -488,10 +490,21 @@ pub mod fixture {
             }
             _ => format!("#{n}"),
         };
+        // Everything, the account's, or one label's.
+        let rules = match choice {
+            TrackerChoice::Github { rules, .. } => rules.as_slice(),
+            TrackerChoice::Linear(conn) => conn.rules.as_slice(),
+            TrackerChoice::FileSystem => &[],
+        };
+        let (open, mine, unassigned) = match rules.first().map(|r| r.name.as_str()) {
+            Some(name) if name.starts_with("Labelled") => (12, 9, 1),
+            Some(name) if name.starts_with("Assigned") => (48, 48, 0),
+            _ => (64, 48, 4),
+        };
         ImportPreview {
-            open: 64,
-            mine: 48,
-            unassigned: 4,
+            open,
+            mine,
+            unassigned,
             closed: 12,
             closed_capped: false,
             first: TITLES
@@ -569,11 +582,23 @@ impl GithubLogin {
 pub enum TrackerChoice {
     /// The local markdown board (disconnects any external tracker).
     FileSystem,
-    Github { repo: String },
+    Github {
+        repo: String,
+        /// The board rules a new connection starts with
+        /// ([`starter::Starter`]). Empty keeps the project's own on the same
+        /// repository, and starts another with none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rules: Vec<BoardRule>,
+    },
     Linear(LinearConnection),
 }
 
 impl TrackerChoice {
+    /// `repo`, with no starter rule.
+    pub fn github(repo: impl Into<String>) -> Self {
+        TrackerChoice::Github { repo: repo.into(), rules: Vec::new() }
+    }
+
     pub fn backend(&self) -> IssueTrackerBackend {
         match self {
             TrackerChoice::FileSystem => IssueTrackerBackend::FileSystem,
@@ -595,7 +620,20 @@ impl TrackerChoice {
         };
         match self {
             TrackerChoice::FileSystem => {}
-            TrackerChoice::Github { repo } => cfg.github = Some(GithubConnection { repo: repo.trim().to_string() }),
+            TrackerChoice::Github { repo, rules: starter } => {
+                let repo = repo.trim().to_string();
+                // Board rules belong to the repo: reconnecting the same one keeps them.
+                let kept = || {
+                    current
+                        .github
+                        .as_ref()
+                        .filter(|g| g.repo.trim().eq_ignore_ascii_case(&repo))
+                        .map(|g| g.rules.clone())
+                        .unwrap_or_default()
+                };
+                let rules = if starter.is_empty() { kept() } else { starter.clone() };
+                cfg.github = Some(GithubConnection { repo, rules });
+            }
             TrackerChoice::Linear(conn) => cfg.linear = Some(conn.clone()),
         }
         cfg
@@ -604,9 +642,9 @@ impl TrackerChoice {
     /// The choice a config is connected to now.
     pub fn from_config(cfg: &IssueTrackerConfig) -> Self {
         match cfg.backend {
-            IssueTrackerBackend::Github => TrackerChoice::Github {
-                repo: cfg.github.as_ref().map(|g| g.repo.clone()).unwrap_or_default(),
-            },
+            IssueTrackerBackend::Github => {
+                TrackerChoice::github(cfg.github.as_ref().map(|g| g.repo.clone()).unwrap_or_default())
+            }
             IssueTrackerBackend::Linear => TrackerChoice::Linear(cfg.linear.clone().unwrap_or_default()),
             IssueTrackerBackend::FileSystem | IssueTrackerBackend::Jira => TrackerChoice::FileSystem,
         }
@@ -722,7 +760,7 @@ mod tests {
     fn a_choice_writes_only_its_own_block_and_keeps_the_cadence() {
         let current = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: "acme/app".into() }),
+            github: Some(GithubConnection::for_repo("acme/app")),
             refresh_secs: Some(90),
             ..IssueTrackerConfig::default()
         };
@@ -733,7 +771,7 @@ mod tests {
 
         let fs = TrackerChoice::FileSystem.config(&IssueTrackerConfig::default());
         assert!(fs.is_default(), "the file system writes no block");
-        assert_eq!(TrackerChoice::from_config(&current), TrackerChoice::Github { repo: "acme/app".into() });
+        assert_eq!(TrackerChoice::from_config(&current), TrackerChoice::github("acme/app"));
         assert_eq!(TrackerChoice::from_config(&linear), TrackerChoice::Linear(LinearConnection::for_team("ENG")));
     }
 
@@ -742,7 +780,7 @@ mod tests {
         let rules = AgentRules { require_review: true, assigned_only: false };
         let current = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: "acme/app".into() }),
+            github: Some(GithubConnection::for_repo("acme/app")),
             agent_rules: rules,
             ..IssueTrackerConfig::default()
         };

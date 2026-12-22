@@ -18,7 +18,17 @@
 //!   declares it, else resets it to the new workflow's initial status.
 //! - **Priority** is where the card lands in its status's queue: the end
 //!   (the default, where an add always landed) or the top.
-//! - **Create Task** is disabled while the title is blank.
+//! - **Board rule** shows when the new issue goes to the issue tracker and
+//!   the project has board rules (`Plans/tracker-matching-rules.md` U7): one
+//!   row per rule that can hold a new issue, once per way to settle its
+//!   either/or choices ("My work · project Desktop"). The rule new issues go
+//!   under is preselected when it needs no choice; one that needs a choice
+//!   leaves the picker empty and required. The line under it says what the
+//!   issue gets.
+//! - **Create Task** is disabled while the title is blank, and while the
+//!   Board rule picker needs a choice, unless the write-up switch is on: then
+//!   the Orchestrator is asked to create the issue itself, filling in what
+//!   the rule needs that wasn't picked ([`handoff_message`]).
 //!
 //! Creating is one [`CommandKind::AddIssue`], which the registry turns into
 //! a [`Mutation::AddIssue`] for the daemon. With the switch on, the
@@ -27,7 +37,9 @@
 //! issue is still created and [`Created::message`] says the write-up wasn't
 //! requested.
 
+use shelbi_core::matching::{field_flag, NewIssueOptions, PickText, RuleOptions};
 use shelbi_core::{StatusCategory, Workflow};
+use shelbi_proto::control::{FieldPick, RuleAsk};
 
 use crate::exec::{ExecError, Mutation};
 use crate::view::{title_case, NewTaskModel, NewTaskOption};
@@ -43,6 +55,9 @@ pub const TITLE_LABEL: &str = "Title";
 pub const WORKFLOW_LABEL: &str = "Workflow";
 pub const STATUS_LABEL: &str = "Status";
 pub const PRIORITY_LABEL: &str = "Priority";
+pub const RULE_LABEL: &str = "Board rule";
+/// The Board rule picker's value while a choice is needed.
+pub const RULE_PLACEHOLDER: &str = "Choose\u{2026}";
 pub const DESCRIPTION_LABEL: &str = "Description";
 /// The fields' placeholders while they're empty.
 pub const TITLE_PLACEHOLDER: &str = "What needs doing?";
@@ -91,6 +106,9 @@ pub struct StatusChoice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowChoice {
     pub name: String,
+    /// Its issues go to the project's issue tracker (`tracked:`), where board
+    /// rules apply.
+    pub tracked: bool,
     pub statuses: Vec<StatusChoice>,
     /// The index into `statuses` an issue starts in.
     pub initial: usize,
@@ -113,6 +131,7 @@ impl WorkflowChoice {
             .unwrap_or(0);
         WorkflowChoice {
             name: wf.name.clone(),
+            tracked: wf.tracked,
             statuses,
             initial,
         }
@@ -160,6 +179,10 @@ pub enum Action {
 pub struct CreateRequest {
     pub command: CommandKind,
     pub write_up: bool,
+    /// The Orchestrator creates the issue itself, from this message, instead
+    /// of the add: the write-up switch is on and the board rule still needs
+    /// something the dialog didn't pick ([`handoff_message`]).
+    pub handoff: Option<String>,
 }
 
 impl CreateRequest {
@@ -198,6 +221,24 @@ pub struct NewTaskForm {
     menu: Option<(Menu, usize)>,
     creating: bool,
     error: Option<String>,
+    /// The board rules a new tracker issue meets; `None` with none.
+    rules: Option<NewIssueOptions>,
+    /// The Board rule picker's rows.
+    rule_rows: Vec<RuleRow>,
+    /// The row picked; `None` while a choice is needed.
+    rule: Option<usize>,
+}
+
+/// One row of the Board rule picker: a rule and one way to settle its
+/// choices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuleRow {
+    /// Index into the options' rules.
+    rule: usize,
+    label: String,
+    /// The option's label ("project Desktop"), when the rule has choices.
+    option: Option<String>,
+    picks: Vec<PickText>,
 }
 
 impl NewTaskForm {
@@ -225,7 +266,138 @@ impl NewTaskForm {
             menu: None,
             creating: false,
             error: None,
+            rules: None,
+            rule_rows: Vec::new(),
+            rule: None,
         }
+    }
+
+    /// The board rules a new tracker issue meets ([`crate::board::BoardProject::new_issue`]):
+    /// the Board rule picker offers them, the rule new issues go under
+    /// preselected unless it needs a choice.
+    pub fn with_rules(mut self, rules: Option<NewIssueOptions>) -> Self {
+        self.set_rules(rules);
+        self
+    }
+
+    /// [`NewTaskForm::with_rules`] on a form already made.
+    pub fn set_rules(&mut self, rules: Option<NewIssueOptions>) {
+        let rules = rules.filter(|r| !r.rules.is_empty());
+        self.rule_rows = Vec::new();
+        for (i, r) in rules.iter().flat_map(|o| o.rules.iter()).enumerate() {
+            if !r.blocked.is_empty() {
+                continue;
+            }
+            if r.options.is_empty() {
+                self.rule_rows.push(RuleRow { rule: i, label: r.name.clone(), option: None, picks: Vec::new() });
+            }
+            for o in &r.options {
+                self.rule_rows.push(RuleRow {
+                    rule: i,
+                    label: format!("{} \u{00b7} {}", r.name, o.label),
+                    option: Some(o.label.clone()),
+                    picks: o.picks.clone(),
+                });
+            }
+        }
+        self.rule = rules
+            .as_ref()
+            .and_then(NewIssueOptions::default_rule)
+            .filter(|d| rules.as_ref().is_some_and(|o| o.rules[*d].options.is_empty()))
+            .and_then(|d| self.rule_rows.iter().position(|row| row.rule == d));
+        self.rules = rules;
+    }
+
+    /// The Board rule picker shows: the issue goes to the tracker (its
+    /// workflow is tracked) and the project has rules.
+    pub fn shows_rule(&self) -> bool {
+        self.rules.is_some() && self.workflow().tracked
+    }
+
+    /// The rule a choice is still needed for: the picked row's, else the
+    /// rule new issues go under.
+    fn pending_rule(&self) -> Option<&RuleOptions> {
+        let rules = self.rules.as_ref()?;
+        match self.rule {
+            Some(row) => rules.rules.get(self.rule_rows[row].rule),
+            None => rules.default_rule().and_then(|d| rules.rules.get(d)),
+        }
+    }
+
+    /// Whether the picked rule is settled: a row picked whose rule needs no
+    /// value the dialog can't offer.
+    fn rule_ready(&self) -> bool {
+        if !self.shows_rule() {
+            return true;
+        }
+        match self.rule {
+            Some(_) => self.pending_rule().is_some_and(|r| r.open.is_empty()),
+            None => false,
+        }
+    }
+
+    /// Create Task would hand the create to the Orchestrator: the rule isn't
+    /// settled, the switch is on, and some rule can hold the issue.
+    fn hands_off(&self) -> bool {
+        self.shows_rule() && !self.rule_ready() && self.write_up && !self.rule_rows.is_empty()
+    }
+
+    /// The line under the Board rule picker.
+    fn rule_note(&self) -> Option<String> {
+        if !self.shows_rule() {
+            return None;
+        }
+        let rules = self.rules.as_ref()?;
+        if self.rule_rows.is_empty() {
+            let why: Vec<String> =
+                rules.rules.iter().map(|r| format!("\u{201c}{}\u{201d} {}", r.name, r.blocked.join("; "))).collect();
+            return Some(format!(
+                "No board rule can hold a new issue: {}. Change the rules in Settings \u{25b8} Issues.",
+                why.join(", ").replace(" it ", " ")
+            ));
+        }
+        let rule = self.pending_rule()?;
+        let row = self.rule.map(|r| &self.rule_rows[r]);
+        if row.is_none() {
+            let options: Vec<&str> = rule.options.iter().map(|o| o.label.as_str()).collect();
+            let follow = if self.write_up { "Pick one, or the Orchestrator will" } else { "Pick one" };
+            return Some(format!("\u{201c}{}\u{201d} needs {}. {follow}.", rule.name, options.join(" or ")));
+        }
+        if !rule.open.is_empty() {
+            let open: Vec<String> = rule.open.iter().map(|f| format!("some {f}")).collect();
+            return Some(format!(
+                "\u{201c}{}\u{201d} also needs {}, which only the Orchestrator can fill in here. Turn on \u{201c}{WRITE_UP}\u{201d}.",
+                rule.name,
+                open.join(" and ")
+            ));
+        }
+        let mut gets: Vec<String> = Vec::new();
+        if !rule.gets.is_empty() {
+            gets.push(rule.gets.clone());
+        }
+        gets.extend(row.and_then(|r| r.option.clone()));
+        Some(if gets.is_empty() {
+            format!("Any new issue is on the board through \u{201c}{}\u{201d}.", rule.name)
+        } else {
+            format!("New issues get: {}", gets.join(" \u{00b7} "))
+        })
+    }
+
+    /// Pick Board rule row `i`.
+    pub fn pick_rule(&mut self, i: usize) {
+        if self.creating || i >= self.rule_rows.len() {
+            return;
+        }
+        self.rule = Some(i);
+        self.focus = Field::Rule;
+        self.menu = None;
+        self.error = None;
+    }
+
+    /// The tab order: [`Field::ALL`] without the Board rule picker while it's
+    /// hidden.
+    fn tab_order(&self) -> Vec<Field> {
+        Field::ALL.into_iter().filter(|f| *f != Field::Rule || self.shows_rule()).collect()
     }
 
     pub fn title(&self) -> &str {
@@ -272,9 +444,10 @@ impl NewTaskForm {
         self.error.as_deref()
     }
 
-    /// Create Task can be pressed: a title, and no create already out.
+    /// Create Task can be pressed: a title, no create already out, and the
+    /// board rule settled (or the Orchestrator asked to settle it).
     pub fn can_create(&self) -> bool {
-        !self.creating && !self.title.trim().is_empty()
+        !self.creating && !self.title.trim().is_empty() && (self.rule_ready() || self.hands_off())
     }
 
     /// What a client draws.
@@ -307,6 +480,21 @@ impl NewTaskForm {
                 .iter()
                 .map(|p| option(p.label().to_string(), None, *p == self.position))
                 .collect(),
+            rule: self.shows_rule().then(|| match self.rule {
+                Some(i) => self.rule_rows[i].label.clone(),
+                None => RULE_PLACEHOLDER.to_string(),
+            }),
+            rules: if self.shows_rule() {
+                self.rule_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| option(r.label.clone(), None, self.rule == Some(i)))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            rule_note: self.rule_note(),
+            rule_needed: self.shows_rule() && self.rule.is_none(),
             description: self.description.clone(),
             write_up: self.write_up,
             focus: self.focus,
@@ -397,6 +585,7 @@ impl NewTaskForm {
             Menu::Workflow => self.workflows.len(),
             Menu::Status => self.workflow().statuses.len(),
             Menu::Priority => Position::ALL.len(),
+            Menu::Rule => self.rule_rows.len(),
         }
     }
 
@@ -406,6 +595,7 @@ impl NewTaskForm {
             Menu::Workflow => self.workflow,
             Menu::Status => self.status,
             Menu::Priority => Position::ALL.iter().position(|p| *p == self.position).unwrap_or(0),
+            Menu::Rule => self.rule.unwrap_or(0),
         }
     }
 
@@ -436,6 +626,7 @@ impl NewTaskForm {
                     self.pick_position(*p);
                 }
             }
+            Menu::Rule => self.pick_rule(i),
         }
     }
 
@@ -471,10 +662,11 @@ impl NewTaskForm {
         match key {
             Key::Tab | Key::BackTab => {
                 if !self.creating {
-                    let at = Field::ALL.iter().position(|f| *f == self.focus).unwrap_or(0);
-                    let n = Field::ALL.len();
+                    let order = self.tab_order();
+                    let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+                    let n = order.len();
                     let next = if key == Key::Tab { (at + 1) % n } else { (at + n - 1) % n };
-                    self.focus = Field::ALL[next];
+                    self.focus = order[next];
                 }
                 Action::Stay
             }
@@ -510,7 +702,7 @@ impl NewTaskForm {
     /// Open the picker of a picker field (a no-op for any other).
     fn open_for(&mut self, field: Field) {
         if let Some(menu) = Menu::of(field) {
-            if self.menu.is_none() {
+            if self.menu.is_none() && self.menu_len(menu) > 0 {
                 self.toggle_menu(menu);
             }
         }
@@ -558,21 +750,47 @@ impl NewTaskForm {
             self.focus = Field::Title;
             return Action::Stay;
         }
+        let handoff = self.hands_off();
+        if !self.rule_ready() && !handoff {
+            // The Board rule needs a choice: the keyboard goes there.
+            self.focus = Field::Rule;
+            return Action::Stay;
+        }
         let body = self.description.trim_end();
         let workflow = (self.workflow != self.default_workflow).then(|| self.workflow().name.clone());
+        let rule_ask = match (self.shows_rule(), self.rule) {
+            (true, Some(i)) => {
+                let row = &self.rule_rows[i];
+                RuleAsk {
+                    rule: self.rules.as_ref().map(|o| o.rules[row.rule].name.clone()),
+                    picks: row
+                        .picks
+                        .iter()
+                        .map(|p| FieldPick { field: p.field.key().to_string(), value: p.value.clone() })
+                        .collect(),
+                }
+            }
+            _ => RuleAsk::default(),
+        };
         let command = CommandKind::AddIssue {
             title: title.to_string(),
             body: (!body.trim().is_empty()).then(|| body.to_string()),
             workflow,
             status: Some(self.status().id.clone()),
             top: self.position == Position::Top,
+            rule_ask,
         };
+        let handoff = handoff.then(|| {
+            let rule = self.pending_rule().cloned().unwrap_or_default();
+            handoff_message(&command, &rule, self.rule.map(|i| &self.rule_rows[i].picks[..]))
+        });
         self.error = None;
         self.menu = None;
         self.creating = true;
         Action::Create(CreateRequest {
             command,
             write_up: self.write_up,
+            handoff,
         })
     }
 
@@ -628,16 +846,26 @@ pub enum WriteUp {
 /// A created issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Created {
-    /// The new issue's id, as the daemon reported it.
+    /// The new issue's id, as the daemon reported it; `None` when the
+    /// Orchestrator was asked to create it.
     pub id: Option<String>,
     pub title: String,
     pub write_up: WriteUp,
+    /// The Orchestrator was asked to create the issue itself
+    /// ([`CreateRequest::handoff`]).
+    pub handed_off: bool,
 }
 
 impl Created {
     /// The line a client shows (its status line or toast) once the dialog
     /// closes.
     pub fn message(&self) -> String {
+        if self.handed_off {
+            return format!(
+                "Asked the Orchestrator to create and write up \u{201c}{}\u{201d} under the board rules",
+                self.title
+            );
+        }
         let what = match &self.id {
             Some(id) => format!("Created {id}"),
             None => format!("Created \u{201c}{}\u{201d}", self.title),
@@ -663,6 +891,74 @@ pub fn write_up_message(id: &str) -> String {
     )
 }
 
+/// What the orchestrator is sent to create a new issue itself: the dialog's
+/// draft, created in the tracker under board rule `rule` with the values
+/// `picked`, filling in what the rule needs that wasn't picked, then written
+/// up as [`write_up_message`] asks.
+pub fn handoff_message(command: &CommandKind, rule: &RuleOptions, picked: Option<&[PickText]>) -> String {
+    let CommandKind::AddIssue { title, body, workflow, status, top, .. } = command else {
+        return String::new();
+    };
+    let flag = |p: &PickText| match field_flag(p.field) {
+        Some(f) => format!("{f} {}", shell_word(&p.value)),
+        None => format!("{} {}", p.field, p.value),
+    };
+    let mut args: Vec<String> = vec![format!("--rule {}", shell_word(&rule.name))];
+    if let Some(status) = status {
+        args.push(format!("--status {status}"));
+    }
+    if let Some(wf) = workflow {
+        args.push(format!("--workflow {wf}"));
+    }
+    if *top {
+        args.push("--top".into());
+    }
+    args.extend(picked.into_iter().flatten().map(flag));
+    let mut needs: Vec<String> = Vec::new();
+    if picked.is_none() && !rule.options.is_empty() {
+        let options: Vec<String> = rule
+            .options
+            .iter()
+            .map(|o| format!("{} (`{}`)", o.label, o.picks.iter().map(flag).collect::<Vec<_>>().join(" ")))
+            .collect();
+        needs.push(format!("one of: {}", options.join(", ")));
+    }
+    for f in &rule.open {
+        needs.push(match field_flag(*f) {
+            Some(flag) => format!("some {f} (`{flag} <name>`)"),
+            None => format!("some {f}"),
+        });
+    }
+    let draft = body.as_deref().unwrap_or(title);
+    let mut out = format!(
+        "Please create and write up a new issue I drafted in the New task dialog. Title: \u{201c}{title}\u{201d}. \
+         My draft:\n\n{draft}\n\nCreate it in the issue tracker with `shelbi issue add {} \"<title>\"` so it lands \
+         under board rule \u{201c}{}\u{201d}.",
+        args.join(" "),
+        rule.name
+    );
+    if !needs.is_empty() {
+        out.push_str(&format!(
+            " The rule also needs {}: pick what fits the work and pass it too.",
+            needs.join(", and ")
+        ));
+    }
+    out.push_str(
+        " Then rewrite its body into a complete task with acceptance criteria, using this project's task \
+         templates and keeping what my draft asks for.",
+    );
+    out
+}
+
+/// `word`, quoted for a shell when it has to be.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:".contains(c)) {
+        word.to_string()
+    } else {
+        format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
 /// Create `request` in `project`: run its mutation through `add` (the
 /// daemon's add, answering with the new id), then, when asked, send the
 /// orchestrator [`write_up_message`] through `messenger`. The issue is
@@ -674,6 +970,23 @@ pub fn create(
     add: impl FnOnce(&Mutation) -> Result<Option<String>, ExecError>,
     messenger: &dyn OrchestratorMessenger,
 ) -> Result<Created, String> {
+    if let Some(text) = &request.handoff {
+        // The Orchestrator creates it: nothing exists until it does.
+        return match messenger.send(project, text) {
+            Ok(()) => Ok(Created {
+                id: None,
+                title: request.title().to_string(),
+                write_up: WriteUp::Requested,
+                handed_off: true,
+            }),
+            Err(HandoffError::NotRunning) => Err(
+                "The Orchestrator isn\u{2019}t running, so it can\u{2019}t fill in what the board rule needs. \
+                 Pick a Board rule option to create the task yourself."
+                    .to_string(),
+            ),
+            Err(HandoffError::Failed(e)) => Err(format!("Couldn\u{2019}t ask the Orchestrator to create the task: {e}")),
+        };
+    }
     let id = add(&request.mutation(project)).map_err(|e| format!("Couldn\u{2019}t create the task: {e}"))?;
     let write_up = if !request.write_up {
         WriteUp::NotAsked
@@ -691,6 +1004,7 @@ pub fn create(
         id,
         title: request.title().to_string(),
         write_up,
+        handed_off: false,
     })
 }
 

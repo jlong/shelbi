@@ -60,7 +60,10 @@ use shelbi_app::settings::tracker::{
 use shelbi_app::settings::SettingsPage;
 use shelbi_app::source::ProjectHandle;
 use shelbi_app::tracker_connect::rules_copy;
+use shelbi_app::tracker_connect::starter::{self, StarterKind};
 use shelbi_core::IssueTrackerConfig;
+
+mod board_rules;
 
 use super::linear_fields::{self, LinearSelects, LinearUi, Pick};
 use super::settings_ui::{self as ui, CalloutTone};
@@ -80,11 +83,18 @@ const MENU_GAP: f32 = 4.0;
 /// The tracker service for `handle`'s project: this machine's, or its far
 /// daemon's.
 pub fn tracker_service(handle: &ProjectHandle) -> TrackerService {
-    if handle.link.is_remote() {
+    let service = if handle.link.is_remote() {
         TrackerService::far(&handle.link)
     } else {
         shelbi_orchestrator::tracker_connect::local_service(handle.name())
-    }
+    };
+    // A test's page counts its board rules over canned issues, never `gh`.
+    #[cfg(test)]
+    let service = TrackerService {
+        rules: std::sync::Arc::new(shelbi_app::settings::board_rules::fixture::answer),
+        ..service
+    };
+    service
 }
 
 /// What the section asks of the page.
@@ -146,6 +156,9 @@ pub struct TrackerSection {
     linear: LinearUi,
     selects: LinearSelects,
     repo_input: Entity<InputState>,
+    /// The starter board rule's label, and its options' keyboard focus.
+    label_input: Entity<InputState>,
+    starter_focus: FocusHandle,
     choices_focus: FocusHandle,
     /// The agent rules' rows: review, assigned only.
     rule_focus: [FocusHandle; 2],
@@ -154,6 +167,12 @@ pub struct TrackerSection {
     menu_open: bool,
     menu_anchor: style::Anchor,
     scroll: ScrollHandle,
+    /// The Board rules card ([`board_rules`]).
+    board: board_rules::BoardRulesUi,
+    /// The machine a far project lives on (Grant access runs there).
+    host: Option<String>,
+    /// A confirm dialog's keyboard focus.
+    dialog_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -162,6 +181,7 @@ impl EventEmitter<TrackerEvent> for TrackerSection {}
 impl TrackerSection {
     pub fn new(service: TrackerService, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let linear = LinearUi::new(window, cx);
+        let label_input = cx.new(|cx| InputState::new(window, cx).placeholder("a label's name"));
         let selects = LinearSelects::new(cx);
         let repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
         let mut subscriptions = vec![
@@ -169,6 +189,15 @@ impl TrackerSection {
                 InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
                     this.form.set_repo(&text);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.connect(false, window, cx),
+                _ => {}
+            }),
+            cx.subscribe_in(&label_input, window, |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    this.form.set_starter_label(&text);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.connect(false, window, cx),
@@ -199,6 +228,8 @@ impl TrackerSection {
             linear,
             selects,
             repo_input,
+            label_input,
+            starter_focus: cx.focus_handle(),
             choices_focus: cx.focus_handle(),
             rule_focus: [cx.focus_handle(), cx.focus_handle()],
             skeleton: cx.new(ui::Skeleton::new),
@@ -206,6 +237,9 @@ impl TrackerSection {
             menu_open: false,
             menu_anchor: Default::default(),
             scroll: ScrollHandle::new(),
+            board: Default::default(),
+            host: None,
+            dialog_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -228,6 +262,15 @@ impl TrackerSection {
         let text = text.to_string();
         self.repo_input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
         self.form.set_repo(&text);
+        cx.notify();
+    }
+
+    /// Show the page scrolled so the Board rules card leads (the visual
+    /// check's frames): past the tracker cards and the connection.
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_scroll_to_board(&mut self, cx: &mut Context<Self>) {
+        let max = self.scroll.max_offset();
+        self.scroll.set_offset(gpui::point(px(0.0), -max.y.min(px(330.0))));
         cx.notify();
     }
 
@@ -256,9 +299,16 @@ impl TrackerSection {
         cx.notify();
     }
 
+    /// The machine a far project lives on.
+    pub fn set_host(&mut self, host: Option<String>) {
+        self.host = host;
+    }
+
     /// The project's connection was read (or read again).
     pub fn load(&mut self, cfg: &IssueTrackerConfig, window: &mut Window, cx: &mut Context<Self>) {
         self.form.load(cfg);
+        self.board.list.load(cfg);
+        self.run_board(window, cx);
         self.after_change(window, cx);
     }
 
@@ -266,6 +316,10 @@ impl TrackerSection {
         let repo = self.form.issues().repo().to_string();
         if self.repo_input.read(cx).value() != repo.as_str() {
             self.repo_input.update(cx, |s, cx| s.set_value(repo, window, cx));
+        }
+        let label = self.form.starter().label().to_string();
+        if self.label_input.read(cx).value() != label.as_str() {
+            self.label_input.update(cx, |s, cx| s.set_value(label, window, cx));
         }
         let key = self.form.linear().key_input().to_string();
         self.linear.sync_key(&key, window, cx);
@@ -498,6 +552,66 @@ impl TrackerSection {
         }
     }
 
+    /// The board rule a new connection starts with (while the tracker picked
+    /// isn't the project's yet; then Board rules takes over): its options,
+    /// and the label's field under Labelled.
+    fn starter(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.form.shows_starter() {
+            return None;
+        }
+        let picked = self.form.starter().kind();
+        let selected = StarterKind::ALL.iter().position(|k| *k == picked).unwrap_or(0);
+        let options = StarterKind::ALL
+            .into_iter()
+            .map(|kind| OptionItem::new(self.form.starter_title(kind)).id(super::tracker_steps::starter_id(kind)))
+            .collect();
+        let this = cx.entity().downgrade();
+        let list = option_list("tracker-starter", options, selected, theme)
+            .focus(&self.starter_focus)
+            .disabled(!self.form.editable())
+            .on_select(move |ix, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.form.select_starter(StarterKind::ALL[ix]);
+                    this.after_change(window, cx);
+                });
+            });
+        let label = (picked == StarterKind::Labelled).then(|| {
+            let focused = self.label_input.read(cx).focus_handle(cx).is_focused(window);
+            let error = self.form.starter_error();
+            let input = div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&self.label_input).appearance(false).h_full().px_0().text_color(theme.form_text));
+            let field = if error.is_some() {
+                controls::invalid_field(input, focused, theme)
+            } else {
+                controls::field(input, focused, theme)
+            }
+            .w(px(controls::FIELD_W))
+            .debug_selector(|| "tracker-starter-label".into());
+            ui::card("tracker-starter-label-card", theme).child(
+                ui::row_inline("tracker-starter-label-row", starter::LABEL_FIELD, theme)
+                    .control(field)
+                    .error(error.map(str::to_string)),
+            )
+        });
+        let group = div()
+            .id("tracker-starter-group")
+            .role(Role::RadioGroup)
+            .aria_label(starter::HEADING)
+            .relative()
+            .w_full()
+            .child(list);
+        Some(
+            ui::section("tracker-starter", theme)
+                .title(starter::HEADING)
+                .child(group)
+                .children(label)
+                .footnote_element(ui::footnote(starter::SETTINGS_NOTE, theme))
+                .into_any_element(),
+        )
+    }
+
     /// The Agent rules section: a switch each (an external tracker only).
     fn rules(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.form.loaded() || !self.form.shows_rules() {
@@ -656,14 +770,19 @@ impl Render for TrackerSection {
         let page = page
             .child(self.trackers(&theme, cx))
             .children(self.connection(&theme, window, cx))
+            .children(self.starter(&theme, window, cx))
+            .children(self.board_section(&theme, window, cx))
             .children(self.rules(&theme, window, cx));
         let bar = self.form_bar(&theme, cx);
+        let overlay = self.board_overlay(&theme, cx);
         div()
             .id("tracker-section")
             .debug_selector(|| "tracker-section".into())
             .role(Role::Group)
             .aria_label(SettingsPage::Issues.label())
+            .relative()
             .size_full()
             .child(ui::with_form_bar(page, bar))
+            .children(overlay)
     }
 }

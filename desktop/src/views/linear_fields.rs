@@ -545,13 +545,9 @@ pub fn settings_rows<V: 'static>(
     let teams_failed = choice.teams().error().filter(|_| !choice.needs_key());
     let error = teams_failed.map(|e| format!("{} {e}", copy::TEAMS_FAILED)).or(team_error.map(str::to_string));
     rows.push(pick_row(Pick::Team, TEAM_LABEL, selects, error, teams_failed.is_some(), enabled, on, theme, cx));
-    if choice.team_option().is_some() {
-        for f in Filter::ALL {
-            let error = choice.filter_options(f).error().map(str::to_string);
-            let failed = error.is_some();
-            rows.push(pick_row(Pick::Filter(f), f.label(), selects, error, failed, enabled, on, theme, cx));
-        }
-    }
+    // No Project, Label or Assignee pickers: which of the team's issues are
+    // on the board is the Board rules card's (the old filters became rules,
+    // `Plans/tracker-matching-rules.md` U8).
     rows
 }
 

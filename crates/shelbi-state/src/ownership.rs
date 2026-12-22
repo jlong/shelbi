@@ -29,18 +29,21 @@
 //! ([`ensure_owned_for_dispatch`] with `take`), which assigns it to them on the
 //! tracker first. The orchestrator never passes that override on its own.
 //!
-//! The project's [`AgentRules`] (`issue_tracker.agent_rules`) adjust the gate:
-//! with `assigned_only` off an **unassigned** issue is startable too, and
-//! starting it claims it as `--take` would ([`OwnershipGate::claims_on_start`]).
-//! A teammate's issue stays off limits either way, and an unresolved login
-//! still fails closed (there is no one to assign it to).
+//! The agent rules each issue is under (the project's `agent_rules`, with the
+//! board rules' overrides) adjust the gate: with `assigned_only` off an
+//! **unassigned** issue is startable too, and starting it claims it as `--take`
+//! would. [`crate::issue_rules::StartPolicy`] combines the two, and is what a
+//! caller deciding about an issue asks. A teammate's issue stays off limits
+//! either way, and an unresolved login still fails closed (there is no one to
+//! assign it to).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use shelbi_core::{AgentRules, IssueTrackerBackend, IssueTrackerConfig, Result};
+use shelbi_core::{IssueTrackerBackend, IssueTrackerConfig, Result};
 
+use crate::issue_rules::{RuleSource, StartPolicy};
 use crate::{IssueFile, IssueStore};
 
 /// Who "the user" is for tracker ownership, and hence which issues pass.
@@ -69,6 +72,9 @@ pub enum TrackerOwner {
     Other(Vec<String>),
     /// Nobody is assigned on the tracker.
     Unassigned,
+    /// Nobody is assigned, and starting the issue assigns it to the user first
+    /// (its `assigned_only` rule is off).
+    ClaimOnStart,
     /// The user's own login is unknown, so it can't be told whether these
     /// assignees include them (an empty list reads as unassigned instead).
     Unknown(Vec<String>),
@@ -82,24 +88,28 @@ impl TrackerOwner {
 
     /// The `owner=` value on task event lines: `me`, `other:<login>[,<login>]`,
     /// `unassigned`, or `unknown` (the user's login is unresolved). One token,
-    /// so a reaction rule can match it without another call.
+    /// so a reaction rule can match it without another call. An issue that
+    /// starting would claim gets a second one, `unassigned claim=on_start`
+    /// ([`CLAIM_ON_START`]).
     pub fn token(&self) -> String {
         match self {
             TrackerOwner::Me => "me".to_string(),
             TrackerOwner::Other(logins) => format!("other:{}", logins.join(",")),
             TrackerOwner::Unassigned => "unassigned".to_string(),
+            TrackerOwner::ClaimOnStart => format!("unassigned {CLAIM_ON_START}"),
             TrackerOwner::Unknown(_) => "unknown".to_string(),
         }
     }
 
     /// A short label for a list column or a board card: `me`, `@alice`,
-    /// `@alice, @bob`, or `unassigned`. An unknown owner names the assignees,
+    /// `@alice, @bob`, `unassigned`, or `claim on start`. An unknown owner names the assignees,
     /// since that is all that is known.
     pub fn label(&self) -> String {
         match self {
             TrackerOwner::Me => "me".to_string(),
             TrackerOwner::Other(logins) | TrackerOwner::Unknown(logins) => at_logins(logins),
             TrackerOwner::Unassigned => "unassigned".to_string(),
+            TrackerOwner::ClaimOnStart => "claim on start".to_string(),
         }
     }
 }
@@ -156,20 +166,6 @@ impl OwnershipGate {
         }
     }
 
-    /// Whether an issue with these assignees may be started under `rules`: the
-    /// user's own, or (with `assigned_only` off) an unassigned one this gate can
-    /// claim on start. What the Zen scan and every dispatch path gate on.
-    pub fn startable(&self, rules: &AgentRules, tracker_assignees: &[String]) -> bool {
-        self.allows(tracker_assignees) || self.claims_on_start(rules, tracker_assignees)
-    }
-
-    /// Whether starting an issue with these assignees assigns it to the user
-    /// first: `assigned_only` is off, nobody is assigned, and the user's login
-    /// is known. Shown on task event lines as `claim=on_start`.
-    pub fn claims_on_start(&self, rules: &AgentRules, tracker_assignees: &[String]) -> bool {
-        !rules.assigned_only && tracker_assignees.is_empty() && self.login().is_some()
-    }
-
     /// The authenticated login, when this gate resolved one.
     pub fn login(&self) -> Option<&str> {
         match self {
@@ -191,7 +187,7 @@ impl OwnershipGate {
                 .owner(tracker_assignees)
                 .unwrap_or(TrackerOwner::Unassigned),
             login_check: login_check(None),
-            assigned_only_rule: false,
+            assigned_only: None,
         })
     }
 }
@@ -205,9 +201,10 @@ pub struct NotOwned {
     pub owner: TrackerOwner,
     /// What to check when the login didn't resolve ([`login_check`]).
     pub login_check: &'static str,
-    /// The project's "Only work on issues assigned to me" rule is why an
-    /// unassigned issue was refused (with it off, the start would claim it).
-    pub assigned_only_rule: bool,
+    /// Where the "Only work on issues assigned to me" rule that refused an
+    /// unassigned issue came from (with it off, the start would claim it).
+    /// `None` when something else refused it.
+    pub assigned_only: Option<RuleSource>,
 }
 
 impl NotOwned {
@@ -246,22 +243,34 @@ impl fmt::Display for NotOwned {
                  --take` (assigns it to you on the tracker, then starts it)",
                 at_logins(logins)
             ),
-            TrackerOwner::Unassigned => {
+            TrackerOwner::Unassigned | TrackerOwner::ClaimOnStart => {
                 write!(
                     f,
                     "issue `{id}` is not assigned to anyone on the issue tracker; Shelbi only \
                      starts issues assigned to you. Assign it to yourself on the tracker, or run \
                      `shelbi issue start {id} --take` to claim and start it"
                 )?;
-                if self.assigned_only_rule {
-                    write!(
+                match &self.assigned_only {
+                    None => Ok(()),
+                    Some(RuleSource::Project) => write!(
                         f,
                         ". This is the project's agent rule \"Only work on issues assigned to me\" \
                          (`issue_tracker.agent_rules.assigned_only`); turn it off in Settings ▸ \
                          Issues to let Shelbi start unassigned issues"
-                    )?;
+                    ),
+                    Some(RuleSource::BoardRule(rule)) => write!(
+                        f,
+                        ". This is \"Only work on issues assigned to me\" on the board rule `{rule}` \
+                         (its `agent_rules.assigned_only`); turn it off there, in Settings ▸ Issues, \
+                         to let Shelbi start its unassigned issues"
+                    ),
+                    Some(RuleSource::Unsettled) => write!(
+                        f,
+                        ". The project's board rules haven't been applied to it yet, so Shelbi \
+                         can't tell whether one lets it start unassigned issues; they are applied \
+                         at the next board refresh"
+                    ),
                 }
-                Ok(())
             }
             TrackerOwner::Unknown(logins) => {
                 let assigned = if logins.is_empty() {
@@ -330,11 +339,12 @@ pub enum Claim {
 /// board, or a local issue on a tracker project); with
 /// `take`, an issue that isn't yet is first assigned to the user on the
 /// tracker. `Err` is the user-facing refusal. Only an explicit human request
-/// passes `take`; automatic dispatch never does. With the project's
-/// `assigned_only` rule off, an unassigned issue is claimed the same way
-/// without `take` ([`OwnershipGate::claims_on_start`]); a teammate's still
-/// needs it.
+/// passes `take`; automatic dispatch never does. With the issue's
+/// `assigned_only` rule off (the project's, or a board rule's:
+/// [`StartPolicy::claims_on_start`]), an unassigned issue is claimed the same
+/// way without `take`; a teammate's still needs it.
 pub fn ensure_owned_for_dispatch(
+    project: &str,
     cfg: &IssueTrackerConfig,
     store: &dyn IssueStore,
     tf: &IssueFile,
@@ -345,21 +355,23 @@ pub fn ensure_owned_for_dispatch(
         // and there is no tracker login to resolve for it.
         return Ok(Claim::NotNeeded);
     }
-    let gate = dispatch_gate(cfg, store);
-    match &gate {
+    let policy = StartPolicy::for_dispatch(project, cfg, store);
+    let gate = &policy.gate;
+    match gate {
         OwnershipGate::Unrestricted => return Ok(Claim::NotNeeded),
-        _ if gate.allows(&tf.tracker_assignees) => return Ok(Claim::AlreadyMine),
+        _ if policy.is_mine(tf) => return Ok(Claim::AlreadyMine),
         _ => {}
     }
     let id = &tf.task.id;
-    let rules = &cfg.agent_rules;
-    if !take && !gate.claims_on_start(rules, &tf.tracker_assignees) {
+    if !take && !policy.claims_on_start(tf) {
         let mut refusal = gate
             .check(id, &tf.tracker_assignees)
             .expect_err("a refused issue fails the check")
             .for_backend(cfg.backend);
-        refusal.assigned_only_rule =
-            rules.assigned_only && refusal.owner == TrackerOwner::Unassigned && gate.login().is_some();
+        let under = policy.rules.for_issue(tf);
+        if under.rules.assigned_only && refusal.owner == TrackerOwner::Unassigned && gate.login().is_some() {
+            refusal.assigned_only = Some(under.assigned_only_from);
+        }
         return Err(refusal.to_string());
     }
     let Some(login) = gate.login().map(str::to_string) else {
@@ -421,8 +433,8 @@ pub fn creation_warning(
 /// carry the issue (a terminal card, or one created since the last tick), so
 /// the token is simply omitted.
 ///
-/// An unassigned issue that starting would claim (the project's
-/// `assigned_only` rule is off) gets a second token, `owner=unassigned
+/// An unassigned issue that starting would claim (its `assigned_only` rule is
+/// off, by the project or by a board rule) gets a second token, `owner=unassigned
 /// claim=on_start`, so the orchestrator knows a plain `shelbi issue start`
 /// takes it. `owner=` itself never changes meaning.
 pub fn event_owner_token(project: &str, task_id: &str) -> Option<String> {
@@ -436,13 +448,7 @@ pub fn event_owner_token(project: &str, task_id: &str) -> Option<String> {
         return None;
     }
     let tf = crate::indexed_issue(project, &cfg, task_id)?;
-    let gate = gate_from_index(project, &cfg).ok()?;
-    let owner = gate.owner(&tf.tracker_assignees)?.token();
-    Some(if gate.claims_on_start(&cfg.agent_rules, &tf.tracker_assignees) {
-        format!("{owner} {CLAIM_ON_START}")
-    } else {
-        owner
-    })
+    Some(StartPolicy::from_index(project, &cfg).ok()?.owner(&tf)?.token())
 }
 
 /// The token after `owner=unassigned` on a task event line when starting the
@@ -451,6 +457,8 @@ pub const CLAIM_ON_START: &str = "claim=on_start";
 
 #[cfg(test)]
 mod tests {
+    use shelbi_core::AgentRules;
+
     use super::*;
 
     fn logins(v: &[&str]) -> Vec<String> {
@@ -501,6 +509,8 @@ mod tests {
         assert_eq!(TrackerOwner::Me.label(), "me");
         assert_eq!(TrackerOwner::Other(logins(&["alice", "bob"])).label(), "@alice, @bob");
         assert_eq!(TrackerOwner::Unassigned.label(), "unassigned");
+        assert_eq!(TrackerOwner::ClaimOnStart.token(), "unassigned claim=on_start");
+        assert_eq!(TrackerOwner::ClaimOnStart.label(), "claim on start");
     }
 
     #[test]
@@ -540,23 +550,30 @@ mod tests {
 
     #[test]
     fn assigned_only_off_makes_unassigned_issues_startable_but_never_a_teammates() {
-        let gate = OwnershipGate::RequireAssignee("octocat".into());
-        let on = AgentRules::default();
-        let off = AgentRules { assigned_only: false, ..AgentRules::default() };
+        let policy = |gate: OwnershipGate, assigned_only| StartPolicy {
+            gate,
+            rules: crate::StartRules::project_only(AgentRules { assigned_only, ..AgentRules::default() }),
+        };
+        let octocat = OwnershipGate::RequireAssignee("octocat".into());
+        let issue = |assignees: &[&str]| issue_at("eng-1", linear_home(), assignees);
         // On (the default): only the user's own.
-        assert!(gate.startable(&on, &logins(&["octocat"])));
-        assert!(!gate.startable(&on, &[]));
-        assert!(!gate.claims_on_start(&on, &[]));
+        let on = policy(octocat.clone(), true);
+        assert!(on.startable(&issue(&["octocat"])));
+        assert!(!on.startable(&issue(&[])));
+        assert!(!on.claims_on_start(&issue(&[])));
+        assert_eq!(on.owner(&issue(&[])), Some(TrackerOwner::Unassigned));
         // Off: an unassigned issue too, claimed on start; a teammate's never.
-        assert!(gate.startable(&off, &[]));
-        assert!(gate.claims_on_start(&off, &[]));
-        assert!(!gate.startable(&off, &logins(&["alice"])));
-        assert!(!gate.claims_on_start(&off, &logins(&["octocat"])), "already mine: nothing to claim");
+        let off = policy(octocat, false);
+        assert!(off.startable(&issue(&[])));
+        assert!(off.claims_on_start(&issue(&[])));
+        assert_eq!(off.owner(&issue(&[])), Some(TrackerOwner::ClaimOnStart));
+        assert!(!off.startable(&issue(&["alice"])));
+        assert!(!off.claims_on_start(&issue(&["octocat"])), "already mine: nothing to claim");
         // An unknown login can't claim anything, so it still fails closed.
-        assert!(!OwnershipGate::FailClosed.startable(&off, &[]));
+        assert!(!policy(OwnershipGate::FailClosed, false).startable(&issue(&[])));
         // The filesystem board is unrestricted whatever the rules.
-        assert!(OwnershipGate::Unrestricted.startable(&on, &logins(&["alice"])));
-        assert!(!OwnershipGate::Unrestricted.claims_on_start(&off, &[]), "no login, no claim");
+        assert!(policy(OwnershipGate::Unrestricted, true).startable(&issue(&["alice"])));
+        assert!(!policy(OwnershipGate::Unrestricted, false).claims_on_start(&issue(&[])), "no login, no claim");
     }
 
     fn issue_at(id: &str, home: crate::IssueHome, assignees: &[&str]) -> IssueFile {
@@ -584,7 +601,7 @@ mod tests {
         let theirs = issue_at("eng-1", linear_home(), &["alice"]);
         assert_eq!(*gate.for_issue(&local), OwnershipGate::Unrestricted);
         assert_eq!(gate.for_issue(&local).owner(&local.tracker_assignees), None);
-        assert!(gate.for_issue(&local).startable(&AgentRules::default(), &[]));
+        assert!(StartPolicy::from(gate.clone()).startable(&local));
         assert_eq!(*gate.for_issue(&theirs), gate);
         assert!(!gate.for_issue(&theirs).allows(&theirs.tracker_assignees));
         // An unresolved login fails tracker issues closed, never local work.
@@ -607,9 +624,9 @@ mod tests {
         // A store that knows no login: the tracker gate fails closed.
         let store = crate::FileSystemStore::local_half("p");
         let local = issue_at("scratch", crate::IssueHome::Local, &[]);
-        assert_eq!(ensure_owned_for_dispatch(&cfg, &store, &local, false), Ok(Claim::NotNeeded));
+        assert_eq!(ensure_owned_for_dispatch("p", &cfg, &store, &local, false), Ok(Claim::NotNeeded));
         let tracked = issue_at("eng-1", linear_home(), &[]);
-        let refused = ensure_owned_for_dispatch(&cfg, &store, &tracked, false).unwrap_err();
+        let refused = ensure_owned_for_dispatch("p", &cfg, &store, &tracked, false).unwrap_err();
         assert!(refused.contains("not assigned to anyone"), "{refused}");
     }
 
@@ -618,10 +635,14 @@ mod tests {
         let gate = OwnershipGate::RequireAssignee("octocat".into());
         let mut refusal = gate.check("t", &[]).unwrap_err();
         assert!(!refusal.to_string().contains("agent rule"));
-        refusal.assigned_only_rule = true;
+        refusal.assigned_only = Some(RuleSource::Project);
         let text = refusal.to_string();
         assert!(text.contains("\"Only work on issues assigned to me\""), "{text}");
         assert!(text.contains("Settings ▸ Issues to let"), "{text}");
         assert!(text.contains("--take"), "the override still shows: {text}");
+        // A board rule's own setting is named as that rule's.
+        refusal.assigned_only = Some(RuleSource::BoardRule("Triage".into()));
+        let text = refusal.to_string();
+        assert!(text.contains("on the board rule `Triage`") && !text.contains("the project's agent rule"), "{text}");
     }
 }

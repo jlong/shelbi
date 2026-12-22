@@ -254,6 +254,8 @@ pub fn handle_popover_key(app: &mut KanbanApp, key: KeyEvent, km: &Keymaps) {
         // (as the board's `m` and `/` are), so no config upgrade is needed;
         // a binding the user gave `t` wins.
         None if key.code == KeyCode::Char('t') && key.modifiers.is_empty() => app.popover_move_home(),
+        // `w`: why the card is on the board, rule by rule. Fixed like `t`.
+        None if key.code == KeyCode::Char('w') && key.modifiers.is_empty() => app.toggle_popover_why(),
         None => {}
     }
 }
@@ -573,15 +575,18 @@ mod tests {
                 display_name: None,
                 workspaces: Vec::new(),
                 ownership: shelbi_state::OwnershipGate::Unrestricted,
+                start_rules: Default::default(),
                 remote_search: false,
                 tracker: shelbi_core::IssueTrackerBackend::Linear,
                 connection: None,
+                new_issue: None,
             }),
             state_snapshot: None,
             workflows: Ok(vec![shelbi_core::default_workflow()]),
             project_statuses: Ok(shelbi_core::default_project_statuses()),
             board: BoardOutcome::Warm { banner: None, base_tasks: tasks },
             estimates: None,
+            membership: None,
         });
         app.tasks = app.input.tasks();
         app.popover = Some(TaskPopover { task_id: open.into(), scroll: 0, pr_row: None });
@@ -630,6 +635,52 @@ mod tests {
         let mut app = app_with_pr_card(None);
         handle_popover_key(&mut app, key(KeyCode::Char('t')), &km);
         assert_eq!(app.take_command(), None);
+    }
+
+    /// What the board rules made of a board: `mine` is on it through "My
+    /// work"; the issue with no facts joined since the publish.
+    fn ruled(mine: &str) -> shelbi_state::board_rules::BoardMembership {
+        use shelbi_core::matching::{BoardRule, Condition, Field, FieldCondition, IssueFacts, FactRef, Resolution, Value};
+        let rule = BoardRule::include("My work", Condition::field(FieldCondition::any_of(Field::Assignee, [Value::Me])));
+        shelbi_state::board_rules::BoardMembership {
+            settings: Default::default(),
+            rules: vec![rule],
+            resolution: Resolution { me: Some("ada".into()), ..Resolution::default() },
+            facts: [(mine.to_string(), IssueFacts { assignees: vec![FactRef::new("ada", "ada")], ..IssueFacts::default() })]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w_shows_and_hides_why_the_popovers_card_is_on_the_board() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let km = fresh_keymaps();
+        let mut mine = task_file("mine", Column::todo());
+        mine.home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some("#1".into()),
+            url: None,
+            rank: None,
+        };
+        let mut late = mine.clone();
+        late.task.id = "late".into();
+        let mut app = linear_board(vec![mine, late], "mine");
+        app.input.membership = Some(ruled("mine"));
+
+        assert!(!app.popover_why);
+        handle_popover_key(&mut app, key(KeyCode::Char('w')), &km);
+        assert!(app.popover_why, "w opens the trace");
+        handle_popover_key(&mut app, key(KeyCode::Char('w')), &km);
+        assert!(!app.popover_why, "and closes it");
+        assert!(app.popover_is_open());
+
+        // A card with no facts yet has nothing to trace.
+        app.popover = Some(TaskPopover { task_id: "late".into(), scroll: 0, pr_row: None });
+        handle_popover_key(&mut app, key(KeyCode::Char('w')), &km);
+        assert!(!app.popover_why);
+        assert_eq!(app.status_line, "late: this board has no board rules to explain");
     }
 
     #[test]
@@ -983,6 +1034,7 @@ mod tests {
                 base_tasks: vec![a, b],
             },
             estimates: None,
+            membership: None,
         });
         let km = Keymaps::default();
         let press = |app: &mut KanbanApp, code: KeyCode| {

@@ -528,6 +528,9 @@ impl AddProjectView {
         if reached_key {
             let focus = self.flow_ui.linear_ui.key_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
+        } else if self.wizard.screen() == Screen::Issues && step == FlowStep::BoardIssues {
+            // ↑ / ↓ move the board rule's options.
+            window.focus(&self.flow_ui.starter_focus, cx);
         } else {
             self.sync_focus(window, cx);
         }
@@ -2349,25 +2352,33 @@ mod tests {
         r.click("tracker-github-repo");
         r.click("tracker-github-repo-0");
         r.click("add-project-primary");
-        assert_eq!(r.flow(|f| f.step()), FlowStep::AgentRules, "a passed one moves on");
+        assert_eq!(r.flow(|f| f.step()), FlowStep::BoardIssues, "a passed one moves on");
+        r.keys("down");
+        assert!(r.drawn("tracker-starter-mine-dot"), "assigned to me");
+        r.click("add-project-primary");
+        assert_eq!(r.flow(|f| f.step()), FlowStep::AgentRules);
         assert!(r.drawn("tracker-rule-review-off") && r.drawn("tracker-rule-assigned-on"), "today's rules");
         r.click("tracker-rule-review");
 
         // Back walks the sub-screens, keeping the answers.
         r.click("add-project-back");
+        assert!(r.drawn("tracker-starter-mine-dot"));
+        r.click("add-project-back");
         assert_eq!(r.flow(|f| (f.step(), f.repo().to_string())), (FlowStep::ChooseProject, "acme/app".into()));
         r.click("add-project-back");
         assert_eq!(r.flow(|f| f.step()), FlowStep::Chooser);
         assert!(r.drawn("tracker-card-github-connected"));
-        r.click("add-project-primary");
-        r.click("add-project-primary");
+        for _ in 0..3 {
+            r.click("add-project-primary");
+        }
         assert!(r.drawn("tracker-rule-review-on"), "the rule kept");
         r.click("add-project-primary");
         assert_eq!(r.wizard(|w| w.screen()), Screen::Settings);
         r.keys("enter");
         let created = r.created.lock().unwrap().clone();
         let cfg = &created[0].plan.issue_tracker;
-        assert_eq!(cfg.github.as_ref().map(|g| g.repo.as_str()), Some("acme/app"));
+        let github = cfg.github.as_ref().unwrap();
+        assert_eq!((github.repo.as_str(), github.rules[0].name.as_str()), ("acme/app", "Assigned to me"));
         assert_eq!(cfg.agent_rules, shelbi_core::AgentRules { require_review: true, assigned_only: true });
     }
 
@@ -2413,14 +2424,17 @@ mod tests {
         r.click("tracker-connect-linear-project");
         r.click("tracker-connect-linear-project-1");
         r.keys("enter");
-        assert_eq!(r.flow(|f| f.step()), FlowStep::AgentRules, "the preflight passed");
+        assert_eq!(r.flow(|f| f.step()), FlowStep::BoardIssues, "the preflight passed");
+        r.keys("enter");
+        assert_eq!(r.flow(|f| f.step()), FlowStep::AgentRules);
         assert_eq!(r.flow(|f| f.heading()), "How should agents handle issues created in Linear?");
         r.keys("enter");
         assert_eq!(r.wizard(|w| w.screen()), Screen::Settings);
         r.keys("enter");
         let created = r.created.lock().unwrap().clone();
         let linear = created[0].plan.issue_tracker.linear.clone().unwrap();
-        assert_eq!((linear.team.as_str(), linear.project.as_deref()), ("ENG", Some("Shelbi")));
+        assert_eq!((linear.team.as_str(), linear.has_legacy_filters()), ("ENG", false));
+        assert_eq!(linear.rules[0].name, "Project Shelbi", "the project picked, as a board rule");
         assert!(created[0].plan.issue_tracker.github.is_none(), "one external tracker");
     }
 

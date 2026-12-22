@@ -712,6 +712,23 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
             state.dirty = true;
         }
 
+        if std::mem::take(&mut state.pending_github_projects_grant) {
+            state.toast.dismiss();
+            restore_terminal();
+            let result = shelbi_core::gh_cli::command()
+                .args(["auth", "refresh", "-h", "github.com", "-s", "read:project"])
+                .status();
+            let _ = enter_terminal_modes();
+            let _ = clear_screen(&mut term);
+            state.status = Some(match result {
+                Ok(status) if status.success() => "GitHub authorization finished. Select Check again.".into(),
+                Ok(status) => format!("GitHub authorization exited with {status}"),
+                Err(err) => format!("Couldn't start GitHub authorization: {err}"),
+            });
+            state.reported_main = None;
+            state.dirty = true;
+        }
+
         // A remote session was opened: hand the terminal to the other
         // machine's Shelbi until the user quits it, then repaint.
         if let Some(session) = state.pending_remote.take() {
@@ -1855,6 +1872,7 @@ struct ShellState {
     /// [`Self::pending_editor`]: it hands the terminal to the other machine's
     /// Shelbi over `ssh` and waits (`remote_session`).
     pending_remote: Option<RemoteSession>,
+    pending_github_projects_grant: bool,
     /// Where the palette's on-disk inputs come from (disk in production).
     palette_inputs: Arc<dyn PaletteInputs>,
     /// Test seam: when set, [`ShellState::dispatch_effect`] records each effect
@@ -2004,6 +2022,7 @@ impl ShellState {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         });
         #[cfg(not(test))]
         let docs_ports: DocsPortsFor = Arc::new(|project: &str| {
@@ -2202,6 +2221,7 @@ impl ShellState {
             docs: None,
             pending_editor_line: None,
             pending_remote: None,
+            pending_github_projects_grant: false,
             palette_inputs: Arc::new(DiskPaletteInputs),
             #[cfg(test)]
             effect_tap: None,
@@ -5090,6 +5110,7 @@ impl ShellState {
             SettingsAction::EditWorkflow { name, status } => self.edit_workflow(&name, status),
             SettingsAction::EditorWork => self.start_editor_work(),
             SettingsAction::TrackerWork => self.start_tracker_work(),
+            SettingsAction::GrantGithubProjects => self.pending_github_projects_grant = true,
             SettingsAction::SyncStatuses(project) => self.sync_statuses(project),
             SettingsAction::AgentWork => self.start_agent_work(),
             SettingsAction::EditYaml(file) => self.edit_settings_file(file),
@@ -5338,7 +5359,12 @@ impl ShellState {
     /// Open New task for `project` over the current view, its pickers from
     /// the board's loaded workflows.
     fn open_new_task(&mut self, project: &str) {
-        let dialog = ActiveOverlay::new_task(project, &self.kanban.input.workflows, &self.kanban.input.default_workflow_name);
+        let dialog = ActiveOverlay::new_task(
+            project,
+            &self.kanban.input.workflows,
+            &self.kanban.input.default_workflow_name,
+            self.kanban.input.new_issue.clone(),
+        );
         self.overlay = Some(dialog);
         self.dirty = true;
     }
@@ -9141,6 +9167,9 @@ mod tests {
     mod diff_view;
     // The Documentation: its nav row, tree, document and editor (`tests/docs.rs`).
     mod docs;
+    // Settings ▸ Issues' Board rules: the list and the rule editor
+    // (`tests/board_rules.rs`).
+    mod board_rules;
     // A resize between layout and draw never panics (`tests/resize.rs`).
     mod resize;
     // Split panes: keys, mouse, sessions and the catalog rows
@@ -15529,6 +15558,7 @@ mod tests {
                 preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
                 local_issues: Arc::new(|| Ok(Default::default())),
                 move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+                rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
             }
         })
     }
@@ -15786,9 +15816,9 @@ mod tests {
     #[test]
     fn the_issue_tracker_section_connects_linear_from_the_keys_and_forces_a_refused_switch() {
         use settings::issues::Item;
-        use shelbi_app::linear_setup::Filter;
         use shelbi_app::new_project::Tracker;
         let home = agents_home("tracker");
+        use shelbi_app::tracker_connect::starter::StarterKind;
         let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -15807,18 +15837,14 @@ mod tests {
             st.settings.issues().tracker().linear().account().is_some()
         });
 
-        // The team with →, then Assignee → Me.
+        // The team with →. No Project, Label or Assignee pickers: Board
+        // rules choose the team's issues (they show once it's connected).
         cursor_to(&mut st, Item::Team);
         press(&mut st, KeyCode::Right);
         assert_eq!(st.settings.issues().tracker().linear().team(), "ENG");
-        settle_agents(&mut st, "the team's lists load", |st| {
-            st.settings.issues().items().contains(&Item::Filter(Filter::Assignee))
-                && st.settings.issues().tracker().linear().filter_options(Filter::Assignee).loaded().is_some()
-        });
-        cursor_to(&mut st, Item::Filter(Filter::Assignee));
-        press(&mut st, KeyCode::Right);
-        assert_eq!(st.settings.issues().tracker().linear().filter(Filter::Assignee), Some("me"));
+        assert!(!st.settings.issues().items().iter().any(|i| matches!(i, Item::Rule(_))));
         let text = capture_screen(&mut st, "settings-tracker-linear");
+        assert!(!text.contains("Assignee") && !text.contains("Board rules"), "{text}");
         for want in [
             "Issues",
             "Where this project's issues live",
@@ -15826,7 +15852,7 @@ mod tests {
             "Linear account  Ada Lovelace <ada@example.com>",
             "Change key…",
             "ENG  Engineering",
-            "Shelbi shows and creates issues in ENG, assigned to you.",
+            "Shelbi shows and creates issues in ENG",
             "[ ] Require review before work starts",
             "Agents wait until someone moves an issue",
             "[x] Only issues assigned to me",
@@ -15835,6 +15861,20 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
         }
+        // The board rule it starts with: everything, until another is
+        // picked. Labelled… types its label at once.
+        assert!(text.contains("Which issues belong on this board?") && text.contains("(•) Everything in ENG"), "{text}");
+        cursor_to(&mut st, Item::Starter(StarterKind::Everything));
+        press(&mut st, KeyCode::Right);
+        assert_eq!(st.settings.issues().tracker().starter().kind(), StarterKind::Mine);
+        cursor_to(&mut st, Item::Starter(StarterKind::Labelled));
+        press(&mut st, KeyCode::Enter);
+        for c in "shelbi".chars() {
+            press(&mut st, KeyCode::Char(c));
+        }
+        press(&mut st, KeyCode::Enter);
+        let text = capture_screen(&mut st, "settings-tracker-starter");
+        assert!(text.contains("(•) Labelled shelbi") && text.contains("You can add and change rules"), "{text}");
         // The rules toggle with Enter and ride with the connection.
         cursor_to(&mut st, Item::RequireReview);
         press(&mut st, KeyCode::Enter);
@@ -15859,7 +15899,9 @@ mod tests {
         assert_eq!(asked.len(), 2);
         assert!(!asked[0].force && asked[1].force);
         let shelbi_app::tracker_connect::TrackerChoice::Linear(conn) = &asked[1].choice else { panic!("{asked:?}") };
-        assert_eq!((conn.team.as_str(), conn.assignee.as_deref()), ("ENG", Some("me")));
+        assert_eq!((conn.team.as_str(), conn.has_legacy_filters()), ("ENG", false));
+        assert_eq!(conn.rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Labelled shelbi"]);
+        assert!(!st.settings.issues().tracker().shows_starter(), "connected: the Board rules take over");
         assert_eq!(
             asked[1].rules,
             Some(shelbi_core::AgentRules { require_review: true, assigned_only: false })
@@ -15908,6 +15950,7 @@ mod tests {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         });
         st.dispatch_effect(Effect::OpenSettings);
         type_key(&mut st, '9');
@@ -15934,6 +15977,7 @@ mod tests {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         });
         press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the key is stored and the teams load", |st| {

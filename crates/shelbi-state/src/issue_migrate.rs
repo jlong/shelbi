@@ -363,6 +363,7 @@ pub(crate) fn new_issue_from(tf: &IssueFile) -> NewIssue {
             .collect(),
         priority: Some(tf.task.priority),
         tracked: None,
+        rule_ask: None,
     }
 }
 

@@ -137,6 +137,37 @@ pub struct LinearLabel {
     pub color: String,
     #[serde(default)]
     pub is_group: bool,
+    /// The group label this one sits in, if any (a board rule naming the
+    /// group matches its children).
+    #[serde(default)]
+    pub parent: Option<super::issues::LinearRef>,
+}
+
+/// A team cycle, as board rules need it: which is current, next and
+/// previous, and when the current one ends (the board re-reads then).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinearCycle {
+    pub id: String,
+    #[serde(default)]
+    pub number: f64,
+    #[serde(default)]
+    pub ends_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub is_next: bool,
+    #[serde(default)]
+    pub is_previous: bool,
+}
+
+/// A project milestone (`milestone` in board rules), with its project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearMilestone {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub project: String,
 }
 
 /// What the API key's owner may do, for the "can this key create issues in
@@ -354,12 +385,57 @@ impl LinearClient {
         let query = format!(
             "query Labels($teamId: ID, $first: Int, $after: String) {{ issueLabels(first: $first, \
              after: $after, filter: {{ or: [{{ team: {{ id: {{ eq: $teamId }} }} }}, \
-             {{ team: {{ null: true }} }}] }}) {{ nodes {{ id name color isGroup }} {PAGE_INFO} }} }}"
+             {{ team: {{ null: true }} }}] }}) {{ nodes {{ id name color isGroup parent {{ id }} }} {PAGE_INFO} }} }}"
         );
         let mut labels: Vec<LinearLabel> =
             self.paginate("Labels", &query, json!({ "teamId": team_id }), &["issueLabels"])?;
         labels.sort_by_key(|l| l.name.to_lowercase());
         Ok(labels)
+    }
+
+    /// A team's current, next and previous cycles (at most three).
+    pub fn team_cycles(&self, team_id: &str) -> LinearResult<Vec<LinearCycle>> {
+        let query = format!(
+            "query TeamCycles($teamId: String!, $first: Int, $after: String) {{ team(id: $teamId) \
+             {{ cycles(first: $first, after: $after, filter: {{ or: [{{ isActive: {{ eq: true }} }}, \
+             {{ isNext: {{ eq: true }} }}, {{ isPrevious: {{ eq: true }} }}] }}) {{ nodes {{ id number \
+             endsAt isActive isNext isPrevious }} {PAGE_INFO} }} }} }}"
+        );
+        self.paginate("TeamCycles", &query, json!({ "teamId": team_id }), &["team", "cycles"])
+    }
+
+    /// The milestones of a team's projects, sorted by name.
+    pub fn team_milestones(&self, team_id: &str) -> LinearResult<Vec<LinearMilestone>> {
+        #[derive(Deserialize)]
+        struct Milestone {
+            id: String,
+            name: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Project {
+            name: String,
+            project_milestones: Connection<Milestone>,
+        }
+        let query = format!(
+            "query TeamMilestones($teamId: String!, $first: Int, $after: String) {{ team(id: $teamId) \
+             {{ projects(first: $first, after: $after) {{ nodes {{ name projectMilestones(first: 50) \
+             {{ nodes {{ id name }} }} }} {PAGE_INFO} }} }} }}"
+        );
+        let projects: Vec<Project> =
+            self.paginate("TeamMilestones", &query, json!({ "teamId": team_id }), &["team", "projects"])?;
+        let mut out: Vec<LinearMilestone> = projects
+            .into_iter()
+            .flat_map(|p| {
+                let project = p.name;
+                p.project_milestones
+                    .nodes
+                    .into_iter()
+                    .map(move |m| LinearMilestone { id: m.id, name: m.name, project: project.clone() })
+            })
+            .collect();
+        out.sort_by_key(|m| m.name.to_lowercase());
+        Ok(out)
     }
 
     /// A team's members, sorted by name.

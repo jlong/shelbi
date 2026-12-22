@@ -1,20 +1,24 @@
 //! The Linear backend for the [`IssueStore`] seam.
 //!
 //! A project whose `issue_tracker.backend` is `linear` keeps its board as
-//! issues in one Linear team, narrowed by the project's filters
-//! ([`LinearConnection`]: team required; project, label and assignee
-//! optional). It follows the GitHub backend's contract
+//! issues in one Linear team, narrowed by the project's board rules
+//! ([`LinearConnection::effective_rules`]: the team is required; the legacy
+//! project, label and assignee filters are one rule). It follows the GitHub backend's contract
 //! ([`crate::github_store`]) with Linear's own mechanisms:
 //!
-//! * **Visible set.** Every read is `issues(filter: …)` with the team filter
-//!   and each set optional filter, so the board (and every Shelbi agent) sees
-//!   exactly the matching issues, done and canceled history included
-//!   ([`IssueStore::list`]). `list_open` / `list_closed` add a state-type
+//! * **Visible set.** The rules compile to one `IssueFilter`
+//!   ([`compile`]: include rules ORed, exclude rules negated by De Morgan,
+//!   names resolved to ids by [`crate::linear_client::resolve_board_rules`]),
+//!   so every read is one `issues(filter: …)` query and the board (and every
+//!   Shelbi agent) sees exactly the matching issues, done and canceled
+//!   history included ([`IssueStore::list`]). Search, `closed_page` and
+//!   `poll_changes` use the same filter. `list_open` / `list_closed` add a state-type
 //!   filter; `closed_page` reads 50 at a time, newest-updated first.
-//! * **Creates apply the filters.** `issueCreate` sets the team, the
-//!   project, the label and the assignee filters; with no assignee filter the
-//!   issue is assigned to the API key's owner, so it is the user's for the
-//!   Zen ownership gate (the parity of GitHub's auto-assign).
+//! * **Creates meet the rules** ([`create`]): the shared planner picks the
+//!   rule and the values (project, labels, assignee, milestone, cycle,
+//!   priority); with no assignee in the plan the issue is assigned to the API
+//!   key's owner, so it is the user's for the Zen ownership gate (the parity
+//!   of GitHub's auto-assign). A legacy config creates exactly as before.
 //! * **Status.** Each issue's workflow state maps to a Shelbi status in one
 //!   function, [`mapping::column_for_state`]: through the synced status
 //!   catalog's `external_id` (the state uuid, [`crate::linear_statuses`])
@@ -36,8 +40,9 @@
 //!   identifier (`ENG-123` → `eng-123`). `get(id)` resolves the team-scoped
 //!   issue number from a process cache, the published board index's
 //!   `numbers`, or the id itself, and reads that one issue; any other id is
-//!   found by its attachment URL. Both reads keep the visible filters, so an
-//!   issue outside them is absent.
+//!   found by its attachment URL. Both reads keep to the rules, so an issue
+//!   outside them is absent, unless it is on the published board (one held
+//!   there after it stopped matching), which is read in the whole team.
 //! * **Ownership.** `tracker_assignees` holds the assignee's display name
 //!   (unique within a Linear workspace) and [`IssueStore::viewer_login`] the
 //!   API key owner's, so [`crate::ownership`] works unchanged; `claim`
@@ -46,8 +51,11 @@
 //!   exactly as on GitHub.
 //! * **Changes.** `refresh_board` reads the whole open board cold, and on a
 //!   warm tick only the team's issues updated since the watermark (archived
-//!   ones included), dropping any that closed, were archived or left the
-//!   filters. `poll_changes` reports issues updated past its cursor (so a card
+//!   ones included), and runs the evaluator over them and the untouched
+//!   cards' recorded facts ([`crate::board_rules::apply_rules`]): one that
+//!   stopped matching leaves, unless work on it has started (held, U4). A
+//!   rules edit or a new resolution (a cycle rolled over) reads cold, one
+//!   query that also reads back the previous board. `poll_changes` reports issues updated past its cursor (so a card
 //!   moved in Linear becomes the poller's normal `from -> to` event) and
 //!   comments created past it.
 //! * **Writes with an unknown outcome.** Issues and comments are created with
@@ -60,8 +68,16 @@
 //! budget and the request log. A rate limit surfaces from every method as an
 //! error naming when calls resume.
 
+mod compile;
+mod create;
 mod mapping;
 pub mod preview;
+
+/// `In Review` → `in-review`: the Shelbi status id a Linear state's name
+/// becomes.
+pub(crate) fn slug_name(name: &str) -> String {
+    mapping::slug(name)
+}
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -82,16 +98,18 @@ use crate::issue_store::{
     IssueFields, IssueStore, NewIssue, PrioMove, StatusMove,
 };
 use crate::linear_client::{
-    merge_attachment, resolve_filters_cached, IssueOrder, IssueQuery, LinearClient, LinearError,
-    LinearIssue, LinearState, LinearUser, ResolvedLinearFilters, TransportFailure,
+    merge_attachment, resolve_board_rules_cached, IssueOrder, IssueQuery, LinearBoardRules,
+    LinearClient, LinearError, LinearIssue, LinearState, LinearUser, TransportFailure,
 };
+use crate::board_rules::{rules_fingerprint, RulesRead, ScanRow};
 use crate::IssueFile;
 
+use create::{creation_fields, CreateFields};
+use compile::{linear_facts, numbers_expr, rules_expr, scope_filter, Expr};
 use mapping::{
-    attachment_filter, attachment_input, column_for_state, is_closed_state, matches_filters,
-    new_uuid,
+    attachment_filter, attachment_input, column_for_state, is_closed_state, new_uuid,
     number_from_id, read_meta, shelbi_id, sort_between, state_for_column, state_ids_for_column,
-    strictly_between, team_filter, terminal_filter, user_token, visible_filter, with, LinearMeta,
+    strictly_between, team_filter, terminal_filter, user_token, with, LinearMeta,
 };
 
 /// How long a team's workflow states are reused before being read again.
@@ -124,10 +142,26 @@ impl std::fmt::Debug for LinearStore {
 /// One call's resolved context.
 struct Ctx {
     client: LinearClient,
-    filters: ResolvedLinearFilters,
+    /// The team and the board rules, resolved to ids.
+    board: LinearBoardRules,
+    /// The rules as one filter expression ([`compile::rules_expr`]).
+    rules: Expr,
     /// The project's status catalog when it is synced from Linear (each
     /// status carries its state's uuid); `None` maps by state name.
     catalog: Option<ProjectStatuses>,
+}
+
+impl Ctx {
+    /// The `IssueFilter` of the board's issues (the team scope and the
+    /// rules), or `None` when the rules match nothing.
+    fn visible(&self) -> Option<serde_json::Map<String, Value>> {
+        scope_filter(&self.board.team_id, &self.rules)
+    }
+
+    /// The team scope alone.
+    fn team(&self) -> serde_json::Map<String, Value> {
+        team_filter(&self.board.team_id)
+    }
 }
 
 /// A mapped issue plus what the store needs beside it.
@@ -187,11 +221,12 @@ impl LinearStore {
 
     fn ctx(&self) -> Result<Ctx> {
         let client = self.client()?;
-        let filters = resolve_filters_cached(&client, &self.project, &self.conn)?;
+        let board = resolve_board_rules_cached(&client, &self.project, &self.conn)?;
+        let rules = rules_expr(&board.rules, &board.resolution);
         let catalog = crate::load_project_statuses(&self.project)
             .ok()
             .filter(|c| c.managed_by == Some(TrackerName::Linear));
-        Ok(Ctx { client, filters, catalog })
+        Ok(Ctx { client, board, rules, catalog })
     }
 
     /// The board-index identity this store's index carries.
@@ -203,7 +238,7 @@ impl LinearStore {
 
     /// The team's workflow states, from the process cache when fresh.
     fn states(&self, ctx: &Ctx, fresh: bool) -> Result<Vec<LinearState>> {
-        let team = &ctx.filters.team_id;
+        let team = &ctx.board.team_id;
         if !fresh {
             if let Some((at, states)) = lock(states_cache()).get(team) {
                 if at.elapsed() < STATES_TTL {
@@ -228,7 +263,7 @@ impl LinearStore {
         Err(Error::Other(format!(
             "no Linear workflow state in team {} maps to status `{}`; add a state named `{}` \
              to the team (or rename one)",
-            ctx.filters.team_key,
+            ctx.board.team_key,
             col.as_str(),
             col.default_status_name(),
         )))
@@ -246,20 +281,20 @@ impl LinearStore {
     }
 
     fn remember(&self, ctx: &Ctx, row: &Row) {
-        let key = (ctx.filters.team_id.clone(), row.tf.task.id.clone());
+        let key = (ctx.board.team_id.clone(), row.tf.task.id.clone());
         lock(number_cache()).insert(key.clone(), row.number);
         lock(sort_cache()).insert(key, row.sort);
     }
 
     fn cached_number(&self, ctx: &Ctx, id: &str) -> Option<i64> {
         lock(number_cache())
-            .get(&(ctx.filters.team_id.clone(), id.to_string()))
+            .get(&(ctx.board.team_id.clone(), id.to_string()))
             .copied()
     }
 
     fn cached_sort(&self, ctx: &Ctx, id: &str) -> Option<f64> {
         lock(sort_cache())
-            .get(&(ctx.filters.team_id.clone(), id.to_string()))
+            .get(&(ctx.board.team_id.clone(), id.to_string()))
             .copied()
     }
 
@@ -285,13 +320,14 @@ impl LinearStore {
             }
         };
         let id = shelbi_id(&issue, &meta);
+        let workflow = meta.workflow.or_else(|| self.rule_workflow(ctx, &issue, &id));
         let task = Issue {
             id,
             title: issue.title.clone(),
             column: column_for_state(&issue.state, ctx.catalog.as_ref()),
             priority,
             assigned_to: None,
-            workflow: meta.workflow,
+            workflow,
             branch: meta.branch,
             pr: meta.pr,
             depends_on: meta.depends_on,
@@ -314,6 +350,16 @@ impl LinearStore {
             number: issue.number_i64(),
             sort: issue.sort_order,
         }
+    }
+
+    /// The workflow a board rule gives `issue`: only an issue made in Linear
+    /// that carries no Shelbi metadata takes one (plan D6), and it is the one
+    /// the published board shows. Nothing is read with no rules.
+    fn rule_workflow(&self, ctx: &Ctx, issue: &LinearIssue, id: &str) -> Option<String> {
+        if ctx.board.rules.is_empty() || issue.shelbi_attachment().is_some() {
+            return None;
+        }
+        crate::issue_rules::published_workflow(&self.project, &self.identity(), &ctx.board.rules, id)
     }
 
     /// Map a set of issues, ranking each within its status by `sortOrder`.
@@ -361,8 +407,10 @@ impl LinearStore {
     // --- reads ----------------------------------------------------------------
 
     fn read(&self, ctx: &Ctx, extra: Value) -> Result<Vec<Row>> {
-        let filter = with(visible_filter(&ctx.filters), extra);
-        let issues = ctx.client.issues(&IssueQuery::new(filter))?;
+        let Some(visible) = ctx.visible() else {
+            return Ok(Vec::new());
+        };
+        let issues = ctx.client.issues(&IssueQuery::new(with(visible, extra)))?;
         Ok(self.rows(ctx, issues))
     }
 
@@ -371,21 +419,40 @@ impl LinearStore {
         Ok(finish(self.read(ctx, extra)?, &assignments).0)
     }
 
-    /// The visible issues matching `extra` (one page is plenty for a lookup).
-    fn lookup(&self, ctx: &Ctx, extra: Value) -> Result<Vec<LinearIssue>> {
-        let filter = with(visible_filter(&ctx.filters), extra);
-        Ok(ctx.client.issues_page(&IssueQuery::new(filter), 10, None)?.nodes)
+    /// The issues matching `extra` among the board's, or the whole team's
+    /// when `team_wide` (one page is plenty for a lookup).
+    fn lookup(&self, ctx: &Ctx, extra: Value, team_wide: bool) -> Result<Vec<LinearIssue>> {
+        let base = if team_wide { Some(ctx.team()) } else { ctx.visible() };
+        let Some(base) = base else {
+            return Ok(Vec::new());
+        };
+        Ok(ctx.client.issues_page(&IssueQuery::new(with(base, extra)), 10, None)?.nodes)
     }
 
-    /// Resolve a Shelbi id to its Linear issue (visible filters applied).
+    /// Whether `id` is on the published board (or the board this process
+    /// last read): such an issue is read in the whole team, so one kept on the board after it stopped matching the
+    /// rules (work under way on it) is still found.
+    fn on_published_board(&self, id: &str) -> bool {
+        lock(board_memo()).get(&self.project).is_some_and(|ids| ids.contains(id))
+            || self.valid_index().is_some_and(|i| i.board.iter().any(|tf| tf.task.id == id))
+    }
+
+    /// Resolve a Shelbi id to its Linear issue: among the issues the rules
+    /// select, or in the whole team when it is on the published board.
     fn get_raw(&self, ctx: &Ctx, id: &str) -> Result<Option<LinearIssue>> {
+        self.find(ctx, id, self.on_published_board(id))
+    }
+
+    /// [`get_raw`](Self::get_raw) in the whole team (`team_wide`), or only
+    /// among the issues the rules select.
+    fn find(&self, ctx: &Ctx, id: &str, team_wide: bool) -> Result<Option<LinearIssue>> {
         shelbi_core::validate_task_id(id)?;
         let mut numbers: Vec<i64> = Vec::new();
         let index_number = || self.valid_index().and_then(|i| i.numbers.get(id).copied());
         for n in [
             self.cached_number(ctx, id),
             index_number(),
-            number_from_id(id, &ctx.filters.team_key),
+            number_from_id(id, &ctx.board.team_key),
         ]
         .into_iter()
         .flatten()
@@ -395,16 +462,44 @@ impl LinearStore {
             }
         }
         for n in numbers {
-            for issue in self.lookup(ctx, json!({ "number": { "eq": n } }))? {
+            for issue in self.lookup(ctx, json!({ "number": { "eq": n } }), team_wide)? {
                 if self.id_of(&issue) == id {
                     return Ok(Some(issue));
                 }
             }
         }
         Ok(self
-            .lookup(ctx, attachment_filter(id))?
+            .lookup(ctx, attachment_filter(id), team_wide)?
             .into_iter()
             .find(|issue| self.id_of(issue) == id))
+    }
+
+    /// Why the team's issue `id` is, or isn't, on the board, read fresh
+    /// whatever the rules say of it: what `shelbi issue why` answers for one
+    /// that isn't on the published board. `None` when the team has no such
+    /// issue.
+    pub(crate) fn why(&self, reference: &str, id: &str) -> Result<Option<shelbi_core::matching::IssueWhy>> {
+        let ctx = self.ctx()?;
+        // `ENG-12` names the issue whatever Shelbi's own id for it is.
+        let numbered = match number_from_id(id, &ctx.board.team_key) {
+            Some(n) => self.lookup(&ctx, json!({ "number": { "eq": n } }), true)?.into_iter().next(),
+            None => None,
+        };
+        let Some(issue) = numbered.map_or_else(|| self.find(&ctx, id, true), |i| Ok(Some(i)))? else {
+            return Ok(None);
+        };
+        let facts = linear_facts(&issue);
+        let row = self.row(&ctx, issue, 0);
+        let mut trace = shelbi_core::matching::explain(&ctx.board.rules, &facts, &ctx.board.resolution);
+        trace.keep_own_workflow(&ctx.board.rules, &facts, crate::board_rules::own_workflow(&row.tf));
+        let mut why = shelbi_core::matching::IssueWhy::evaluated(reference, trace, None);
+        if row.closed {
+            why = why.closed();
+        }
+        why.id = Some(row.tf.task.id.clone());
+        why.tracker_ref = row.tf.home.identifier().map(str::to_string);
+        why.title = Some(row.tf.task.title.clone());
+        Ok(Some(why))
     }
 
     fn id_of(&self, issue: &LinearIssue) -> String {
@@ -414,8 +509,8 @@ impl LinearStore {
     fn require(&self, ctx: &Ctx, id: &str) -> Result<LinearIssue> {
         self.get_raw(ctx, id)?.ok_or_else(|| {
             Error::Other(format!(
-                "issue `{id}` not found in Linear team {} (or outside this project's filters)",
-                ctx.filters.team_key
+                "issue `{id}` not found in Linear team {} (or outside this project's board rules)",
+                ctx.board.team_key
             ))
         })
     }
@@ -423,7 +518,7 @@ impl LinearStore {
     /// An issue by its uuid, team-scoped but without the optional filters
     /// (the reconcile read after an unknown-outcome create).
     fn by_uuid(&self, ctx: &Ctx, uuid: &str) -> Result<Option<LinearIssue>> {
-        let filter = with(team_filter(&ctx.filters), json!({ "id": { "eq": uuid } }));
+        let filter = with(ctx.team(), json!({ "id": { "eq": uuid } }));
         Ok(ctx
             .client
             .issues_page(&IssueQuery::new(filter), 1, None)?
@@ -444,6 +539,68 @@ impl LinearStore {
             .into_iter()
             .map(|r| (r.tf.task.id, r.uuid, r.sort))
             .collect())
+    }
+
+    /// Decide which of `scanned` (open issues, each with its facts) are on
+    /// the board under the rules: matched, or held because work had started
+    /// on one that stopped matching ([`crate::board_rules::apply_rules`]).
+    /// Returns the ranked board with the overlay folded, its numbers, and
+    /// what the rules did.
+    fn apply_rules(
+        &self,
+        ctx: &Ctx,
+        scanned: Vec<(Row, shelbi_core::matching::IssueFacts)>,
+        previous: &[IssueFile],
+        assignments: &BTreeMap<String, String>,
+    ) -> (Vec<IssueFile>, Vec<(String, i64)>, RulesRead) {
+        let scan = scanned
+            .iter()
+            .map(|(row, facts)| ScanRow {
+                issue: fold(row.tf.clone(), assignments),
+                number: row.number,
+                facts: facts.clone(),
+                entering: false,
+            })
+            .collect();
+        let applied = crate::board_rules::apply_rules(
+            &self.project,
+            &ctx.board.rules,
+            &ctx.board.resolution,
+            scan,
+            previous,
+        );
+        // The kept issues, on the workflow the rules settled them on.
+        let keep: BTreeMap<&str, &Option<String>> =
+            applied.board.iter().map(|tf| (tf.task.id.as_str(), &tf.task.workflow)).collect();
+        let mut rows: Vec<Row> = scanned
+            .into_iter()
+            .filter_map(|(mut row, _)| {
+                row.tf.task.workflow = keep.get(row.tf.task.id.as_str()).map(|w| (*w).clone())?;
+                Some(row)
+            })
+            .collect();
+        rank(&mut rows);
+        for row in rows.iter().filter(|r| !r.uuid.is_empty()) {
+            self.remember(ctx, row);
+        }
+        {
+            let mut cache = lock(facts_cache());
+            for (id, facts) in &applied.rules.facts {
+                if keep.contains_key(id.as_str()) {
+                    cache.insert((ctx.board.team_id.clone(), id.clone()), facts.clone());
+                }
+            }
+        }
+        lock(board_memo()).insert(self.project.clone(), keep.keys().map(|id| id.to_string()).collect());
+        lock(rules_memo()).insert(
+            self.project.clone(),
+            (
+                applied.rules.fingerprint.clone(),
+                (!applied.rules.rules.is_empty()).then(|| applied.rules.resolution.clone()),
+            ),
+        );
+        let (board, numbers) = finish(rows, assignments);
+        (board, numbers, applied.rules)
     }
 
     // --- writes ---------------------------------------------------------------
@@ -486,7 +643,7 @@ impl LinearStore {
     /// Write `meta` into the issue's Shelbi attachment and fold it onto
     /// `issue`.
     fn write_meta(&self, ctx: &Ctx, issue: &mut LinearIssue, id: &str, meta: &LinearMeta) -> Result<()> {
-        let input = attachment_input(&issue.id, &ctx.filters.team_key, id, meta)
+        let input = attachment_input(&issue.id, &ctx.board.team_key, id, meta)
             .map_err(|detail| Error::MalformedIssueMetadata { id: id.to_string(), detail })?;
         let att = ctx.client.upsert_attachment(input)?;
         merge_attachment(issue, att);
@@ -584,7 +741,10 @@ impl LinearStore {
         let failed = |e: Error| E::Failed(e.to_string());
         let term = query.trim();
         let ctx = self.ctx().map_err(failed)?;
-        let filter = Value::Object(visible_filter(&ctx.filters));
+        let Some(visible) = ctx.visible() else {
+            return Ok(crate::IssueSearchPage { issues: Vec::new(), total_count: 0, incomplete: false });
+        };
+        let filter = Value::Object(visible);
         let page = page.max(1) as usize;
         let key = (self.identity(), term.to_string());
         let mut known: Vec<Option<String>> =
@@ -645,7 +805,10 @@ impl IssueStore for LinearStore {
 
     fn closed_page(&self, after: Option<&str>) -> Result<ClosedPage> {
         let ctx = self.ctx()?;
-        let filter = with(visible_filter(&ctx.filters), terminal_filter(true));
+        let Some(visible) = ctx.visible() else {
+            return Ok(ClosedPage::default());
+        };
+        let filter = with(visible, terminal_filter(true));
         let page = ctx.client.issues_page(
             &IssueQuery::new(filter).order(IssueOrder::UpdatedAt),
             CLOSED_PAGE_SIZE,
@@ -680,10 +843,10 @@ impl IssueStore for LinearStore {
             (tight.remaining, tight.reset_at)
         };
         let assignments = crate::task_assignments(&self.project)?;
-        let cold = |ctx: &Ctx| -> Result<BoardRead> {
-            let (board, numbers) = finish(self.read(ctx, terminal_filter(false))?, &assignments);
+        let index = self.valid_index();
+        let read = |board: Vec<IssueFile>, numbers: Vec<(String, i64)>, rules: RulesRead| {
             let (remaining, reset) = budget(&ctx.client);
-            Ok(BoardRead {
+            BoardRead {
                 board,
                 numbers,
                 remaining,
@@ -691,19 +854,58 @@ impl IssueStore for LinearStore {
                 rest_fallback: false,
                 reopened: Vec::new(),
                 viewer_login: viewer_login.clone(),
-            })
+                rules: Some(rules),
+            }
+        };
+        let cold = || -> Result<BoardRead> {
+            // The rules' open issues, plus every issue on the previous board,
+            // so one that stopped matching is seen (and held, or reported as
+            // having left) rather than silently missing. Still one query.
+            let numbers: Vec<i64> = previous
+                .iter()
+                .filter_map(|tf| {
+                    self.cached_number(&ctx, &tf.task.id)
+                        .or_else(|| index.as_ref().and_then(|i| i.numbers.get(&tf.task.id).copied()))
+                })
+                .collect();
+            let issues = match scope_filter(&ctx.board.team_id, &Expr::or([ctx.rules.clone(), numbers_expr(&numbers)])) {
+                Some(filter) => ctx.client.issues(&IssueQuery::new(with(filter, terminal_filter(false))))?,
+                None => Vec::new(),
+            };
+            let scanned = issues
+                .into_iter()
+                .map(|issue| {
+                    let facts = linear_facts(&issue);
+                    (self.row(&ctx, issue, 0), facts)
+                })
+                .collect();
+            let (board, numbers, rules) = self.apply_rules(&ctx, scanned, previous, &assignments);
+            Ok(read(board, numbers, rules))
         };
         let Some(since) = since else {
-            return cold(&ctx);
+            return cold();
         };
+        // A rules edit, or a resolve that changed (a cycle rolled over), can
+        // change what the board selects: read it whole.
+        // What the last board was read under: this process's memo, else
+        // what the published index records (a restarted daemon).
+        let expected = (
+            rules_fingerprint(&ctx.board.rules),
+            (!ctx.board.rules.is_empty()).then(|| ctx.board.resolution.clone()),
+        );
+        let last = lock(rules_memo()).get(&self.project).cloned().or_else(|| {
+            index
+                .as_ref()
+                .and_then(|i| Some((i.rules_fingerprint.clone()?, i.rules_resolution.clone())))
+        });
+        if last.as_ref() != Some(&expected) {
+            return cold();
+        }
 
         // Warm tick: every team issue touched since the watermark, archived
-        // ones included, so a card that closed, was archived, or left the
-        // filters leaves the board.
-        let filter = with(
-            team_filter(&ctx.filters),
-            json!({ "updatedAt": { "gt": since.to_rfc3339() } }),
-        );
+        // ones included, so a card that closed, was archived, or stopped
+        // matching the rules is seen.
+        let filter = with(ctx.team(), json!({ "updatedAt": { "gt": since.to_rfc3339() } }));
         let touched = ctx.client.issues(
             &IssueQuery::new(filter)
                 .order(IssueOrder::UpdatedAt)
@@ -712,47 +914,46 @@ impl IssueStore for LinearStore {
         // Ranking the merged board needs every card's sortOrder; a process
         // that hasn't seen one (a daemon restart) reads the board whole once.
         if !touched.is_empty() && previous.iter().any(|tf| self.cached_sort(&ctx, &tf.task.id).is_none()) {
-            return cold(&ctx);
+            return cold();
         }
-        let mut by_id: BTreeMap<String, Row> = previous
-            .iter()
-            .map(|tf| {
-                let id = tf.task.id.clone();
-                let row = Row {
-                    tf: tf.clone(),
-                    closed: false,
-                    uuid: String::new(),
-                    number: self.cached_number(&ctx, &id).unwrap_or(0),
-                    sort: self.cached_sort(&ctx, &id).unwrap_or(f64::MAX),
-                };
-                (id, row)
-            })
-            .collect();
-        let mut numbers = Vec::new();
+        // The untouched cards are evaluated again with the facts the last
+        // publish recorded; without them (an index from before the rules)
+        // there is nothing to evaluate, so read whole.
+        let facts = index.as_ref().map(|i| i.facts.clone()).unwrap_or_default();
+        let mut by_id: BTreeMap<String, (Row, shelbi_core::matching::IssueFacts)> = BTreeMap::new();
+        for tf in previous {
+            let id = tf.task.id.clone();
+            let memo = lock(facts_cache()).get(&(ctx.board.team_id.clone(), id.clone())).cloned();
+            let known = match memo.or_else(|| facts.get(&id).cloned()) {
+                Some(f) => f,
+                None if ctx.board.rules.is_empty() => Default::default(),
+                None => return cold(),
+            };
+            let row = Row {
+                tf: tf.clone(),
+                closed: false,
+                uuid: String::new(),
+                number: self.cached_number(&ctx, &id).unwrap_or(0),
+                sort: self.cached_sort(&ctx, &id).unwrap_or(f64::MAX),
+            };
+            by_id.insert(id, (row, known));
+        }
         for issue in touched {
-            let gone = issue.archived_at.is_some() || !matches_filters(&issue, &ctx.filters);
+            let archived = issue.archived_at.is_some();
+            let facts = linear_facts(&issue);
             let row = self.row(&ctx, issue, 0);
-            if gone || row.closed {
+            if archived || row.closed {
                 by_id.remove(&row.tf.task.id);
             } else {
-                self.remember(&ctx, &row);
-                numbers.push((row.tf.task.id.clone(), row.number));
-                by_id.insert(row.tf.task.id.clone(), row);
+                by_id.insert(row.tf.task.id.clone(), (row, facts));
             }
         }
-        let mut rows: Vec<Row> = by_id.into_values().collect();
-        rank(&mut rows);
-        let (board, _) = finish(rows, &assignments);
-        let (remaining, reset) = budget(&ctx.client);
-        Ok(BoardRead {
-            board,
-            numbers,
-            remaining,
-            reset,
-            rest_fallback: false,
-            reopened: Vec::new(),
-            viewer_login,
-        })
+        let (board, numbers, rules) = self.apply_rules(&ctx, by_id.into_values().collect(), previous, &assignments);
+        Ok(read(board, numbers, rules))
+    }
+
+    fn rules_fingerprint(&self) -> Option<String> {
+        Some(rules_fingerprint(&self.conn.effective_rules()))
     }
 
     fn list_in_status(&self, status: &Column) -> Result<Vec<IssueFile>> {
@@ -800,7 +1001,7 @@ impl IssueStore for LinearStore {
             let n = self
                 .cached_number(&ctx, id)
                 .or_else(|| index.as_ref().and_then(|i| i.numbers.get(*id).copied()))
-                .or_else(|| number_from_id(id, &ctx.filters.team_key));
+                .or_else(|| number_from_id(id, &ctx.board.team_key));
             match n {
                 Some(n) => {
                     numbered.insert(n, (*id).to_string());
@@ -812,8 +1013,27 @@ impl IssueStore for LinearStore {
         let mut failed = Vec::new();
         if !numbered.is_empty() {
             let nums: Vec<i64> = numbered.keys().copied().collect();
-            let filter = with(visible_filter(&ctx.filters), json!({ "number": { "in": nums } }));
-            match ctx.client.issues(&IssueQuery::new(filter)) {
+            // The board's issues, and any of these on the published board
+            // (one kept after it stopped matching is still read).
+            let on_board: Vec<i64> = index
+                .as_ref()
+                .map(|i| {
+                    numbered
+                        .iter()
+                        .filter(|(_, id)| i.board.iter().any(|tf| tf.task.id == **id))
+                        .map(|(n, _)| *n)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let scope = scope_filter(&ctx.board.team_id, &Expr::or([ctx.rules.clone(), numbers_expr(&on_board)]));
+            let read = match scope {
+                Some(scope) => {
+                    let filter = with(scope, json!({ "number": { "in": nums } }));
+                    ctx.client.issues(&IssueQuery::new(filter))
+                }
+                None => Ok(Vec::new()),
+            };
+            match read {
                 Ok(issues) => {
                     let wanted: Vec<&String> = numbered.values().collect();
                     let mut hit: Vec<String> = Vec::new();
@@ -849,17 +1069,36 @@ impl IssueStore for LinearStore {
     }
 
     fn add(&self, spec: NewIssue) -> Result<Issue> {
-        Ok(self.add_with_assignees(spec)?.0)
+        Ok(self.add_with_assignees(spec)?.issue)
     }
 
-    fn add_with_assignees(&self, spec: NewIssue) -> Result<(Issue, Vec<String>)> {
+    fn add_with_assignees(&self, mut spec: NewIssue) -> Result<crate::Added> {
         shelbi_core::validate_task_id(&spec.id)?;
         let ctx = self.ctx()?;
-        let f = &ctx.filters;
+        // Under the board rules, plan the issue before anything is written: a
+        // create no rule would show is refused with what's missing (plan §3.2,
+        // U7). A create that asks nothing (a migration onto Linear) gets the
+        // default rule's fields when one can hold it, and just the viewer
+        // otherwise, with a warning.
+        let mut warnings = Vec::new();
+        let plan = match spec.rule_ask.take() {
+            Some(ask) => Some(self.plan_create(&ctx, &ask, &spec.column)?),
+            None => match self.plan_create(&ctx, &crate::RuleAsk::cli(), &spec.column) {
+                Ok(plan) => Some(plan),
+                Err(e) => {
+                    warnings.push(format!("`{}` was created outside the board rules: {e}", spec.id));
+                    None
+                }
+            },
+        };
+        let fields = match &plan {
+            Some(plan) => creation_fields(plan, &ctx.board.resolution)?,
+            None => CreateFields { assignee: ctx.board.resolution.me.clone(), ..CreateFields::default() },
+        };
         if self.get_raw(&ctx, &spec.id)?.is_some() {
             return Err(Error::Other(format!(
                 "issue `{}` already exists in Linear team {}",
-                spec.id, f.team_key
+                spec.id, ctx.board.team_key
             )));
         }
         let state = self.target_state(&ctx, &spec.column)?;
@@ -867,44 +1106,17 @@ impl IssueStore for LinearStore {
         let position = spec.priority.map(|p| p as usize).unwrap_or(order.len()).min(order.len());
         let sort = Self::sort_for_position(&order, Some(position));
 
-        // The assignee filter when set; otherwise the API key's owner, so the
-        // issue is the user's (Zen only starts issues assigned to the user).
-        let assignee = match &f.assignee_id {
-            Some(a) => Some(a.clone()),
-            None => match self.viewer(&ctx) {
-                Ok(v) => Some(v.id),
-                Err(e) => {
-                    tracing::warn!(
-                        project = %self.project,
-                        id = %spec.id,
-                        error = %e,
-                        "could not resolve the Linear API key's user; creating the issue \
-                         unassigned (it will not be Zen-eligible until assigned)"
-                    );
-                    None
-                }
-            },
-        };
-
         let uuid = new_uuid();
         let mut input = json!({
             "id": uuid,
-            "teamId": f.team_id,
+            "teamId": ctx.board.team_id,
             "title": spec.title,
             "description": spec.body,
             "stateId": state.id,
             "sortOrder": sort,
             "preserveSortOrderOnCreate": true,
         });
-        if let Some(p) = &f.project_id {
-            input["projectId"] = json!(p);
-        }
-        if let Some(l) = &f.label_id {
-            input["labelIds"] = json!([l]);
-        }
-        if let Some(a) = &assignee {
-            input["assigneeId"] = json!(a);
-        }
+        fields.apply(&mut input);
         let meta = LinearMeta {
             id: Some(spec.id.clone()),
             workflow: spec.workflow.clone(),
@@ -916,7 +1128,7 @@ impl IssueStore for LinearStore {
             launch: spec.launch.clone(),
             params: spec.params.clone(),
         };
-        let attachment = attachment_input(&uuid, &f.team_key, &spec.id, &meta).map_err(|detail| {
+        let attachment = attachment_input(&uuid, &ctx.board.team_key, &spec.id, &meta).map_err(|detail| {
             Error::MalformedIssueMetadata {
                 id: spec.id.clone(),
                 detail,
@@ -943,13 +1155,17 @@ impl IssueStore for LinearStore {
                          may not have been created; it was not retried to avoid a duplicate. \
                          Run `shelbi issue show {id}` to check, then retry only if it is absent.",
                         id = spec.id,
-                        team = f.team_key,
+                        team = ctx.board.team_key,
                     )))
                 }
             },
             Err(e) => return Err(e.into()),
         };
 
+        let mut notes = Vec::new();
+        if let Some(plan) = &plan {
+            self.check_created(&ctx, plan, &created, &mut notes, &mut warnings);
+        }
         let mut row = self.row(&ctx, created, position as u32);
         row.tf.task.column = spec.column.clone();
         self.remember(&ctx, &row);
@@ -960,7 +1176,7 @@ impl IssueStore for LinearStore {
         let assignees = tf.tracker_assignees.clone();
         let mut issue = tf.task;
         issue.assigned_to = None;
-        Ok((issue, assignees))
+        Ok(crate::Added { issue, tracker_assignees: assignees, notes, warnings })
     }
 
     fn viewer_login(&self) -> Option<String> {
@@ -974,11 +1190,11 @@ impl IssueStore for LinearStore {
     }
 
     fn is_native_id(&self, id: &str) -> bool {
-        // The team key from the resolved filters (cached in `linear.json`), else
+        // The team key from the resolved rules (cached in `linear.json`), else
         // the configured team when it is itself the key.
         let key = self
             .ctx()
-            .map(|ctx| ctx.filters.team_key)
+            .map(|ctx| ctx.board.team_key)
             .unwrap_or_else(|_| self.conn.team.trim().to_string());
         is_team_number_id(id, &key)
     }
@@ -1090,6 +1306,7 @@ impl IssueStore for LinearStore {
         if let Some(v) = prefers_machine {
             meta.prefers_machine = v;
         }
+        let sets_workflow = workflow.is_some();
         if let Some(v) = workflow {
             meta.workflow = v;
         }
@@ -1106,6 +1323,12 @@ impl IssueStore for LinearStore {
         // A Linear-authored issue has no attachment yet: its first write
         // records the id it is known by.
         let meta_changed = meta != before || issue.shelbi_attachment().is_none() && meta != LinearMeta::default();
+
+        // From here on the issue has Shelbi metadata, so it is on its own
+        // workflow: record the one a board rule put it on.
+        if meta_changed && !sets_workflow && meta.workflow.is_none() {
+            meta.workflow = self.rule_workflow(&ctx, &issue, id);
+        }
 
         let mut input = serde_json::Map::new();
         if let Some(t) = title.filter(|t| *t != issue.title) {
@@ -1126,6 +1349,11 @@ impl IssueStore for LinearStore {
         }
         if meta_changed {
             self.write_meta(&ctx, &mut issue, id, &meta)?;
+            // The next board pass may evaluate the facts it has for the issue
+            // rather than read it again.
+            if let Some(facts) = lock(facts_cache()).get_mut(&(ctx.board.team_id.clone(), id.to_string())) {
+                facts.native = false;
+            }
         }
         let row = self.single_row(&ctx, issue);
         self.publish(&row)?;
@@ -1196,18 +1424,17 @@ impl IssueStore for LinearStore {
 
     fn poll_changes(&self, since: &Cursor) -> Result<(Vec<IssueChange>, Cursor)> {
         let ctx = self.ctx()?;
+        let Some(visible) = ctx.visible() else {
+            return Ok((Vec::new(), *since));
+        };
         let Some(w) = since.watermark() else {
             // First poll: just the high-water mark.
-            let q = IssueQuery::new(Value::Object(visible_filter(&ctx.filters)))
-                .order(IssueOrder::UpdatedAt);
+            let q = IssueQuery::new(Value::Object(visible.clone())).order(IssueOrder::UpdatedAt);
             let newest = ctx.client.issues_page(&q, 1, None)?.nodes;
             let high = newest.first().map(|i| i.updated_at).unwrap_or_else(Utc::now);
             return Ok((Vec::new(), Cursor::at(high)));
         };
-        let filter = with(
-            visible_filter(&ctx.filters),
-            json!({ "updatedAt": { "gt": w.to_rfc3339() } }),
-        );
+        let filter = with(visible, json!({ "updatedAt": { "gt": w.to_rfc3339() } }));
         let touched = ctx
             .client
             .issues(&IssueQuery::new(filter).order(IssueOrder::UpdatedAt))?;
@@ -1426,6 +1653,30 @@ fn sort_cache() -> &'static IdCache<f64> {
     C.get_or_init(Default::default)
 }
 
+/// What the board rules evaluated for each issue this process last put on a
+/// board, so a warm tick evaluates the untouched cards again with no read.
+fn facts_cache() -> &'static IdCache<shelbi_core::matching::IssueFacts> {
+    static C: OnceLock<IdCache<shelbi_core::matching::IssueFacts>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The rules (fingerprint, and resolution when there are rules) each
+/// project's last board was read under in this process.
+type RulesMemo = Mutex<HashMap<String, (String, Option<shelbi_core::matching::Resolution>)>>;
+
+fn rules_memo() -> &'static RulesMemo {
+    static C: OnceLock<RulesMemo> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The ids on each project's last board read in this process.
+type BoardMemo = Mutex<HashMap<String, std::collections::BTreeSet<String>>>;
+
+fn board_memo() -> &'static BoardMemo {
+    static C: OnceLock<BoardMemo> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
 /// Search cursors per (board identity, query): the cursor after each page.
 type SearchCursors = Mutex<HashMap<(String, String), Vec<Option<String>>>>;
 
@@ -1452,5 +1703,8 @@ pub fn clear_linear_caches_for_test() {
     lock(viewer_cache()).clear();
     lock(number_cache()).clear();
     lock(sort_cache()).clear();
+    lock(facts_cache()).clear();
+    lock(rules_memo()).clear();
+    lock(board_memo()).clear();
     lock(search_cursor_cache()).clear();
 }

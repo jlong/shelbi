@@ -1,0 +1,239 @@
+---
+title: shelbi tracker rules
+order: 21.6
+summary: List, add, edit, reorder and preview the board rules that choose which GitHub or Linear issues are on a project's board.
+---
+
+```text
+shelbi tracker rules <COMMAND> [OPTIONS]
+```
+
+Board rules choose which of the tracker's open issues are on the project's
+board. An issue is on the board when any include rule matches it and no exclude
+rule does. With no include rules, every open issue in the repository or team is
+in, less what the exclude rules hide.
+
+The rules live in the project config, under `issue_tracker.github.rules` or
+`issue_tracker.linear.rules`. These commands edit that list and keep the comments
+in your YAML. For how rules behave, see "Choosing which issues are on the board"
+for [GitHub](/docs/concepts/github-issues#choosing-which-issues-are-on-the-board)
+or [Linear](/docs/concepts/linear#choosing-which-issues-are-on-the-board). For
+every condition a rule can hold, see the
+[board rules reference](/docs/configuration/project#board-rules). The desktop app
+and the TUI edit the same list in **Settings > Issues**.
+
+Every subcommand accepts the global `-p / --project <PROJECT>` flag, which picks
+the Shelbi project. A rule is named by its name, in quotes when it has spaces;
+case doesn't matter.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| [`list`](#list) | Lists the rules in order, with how many open issues each one matches. |
+| [`show <NAME>`](#show) | Shows one rule: its YAML, what it matches in words, and what a new issue created under it gets. |
+| [`add <NAME>`](#add) | Adds a rule built from flags. |
+| [`edit <NAME>`](#edit) | Opens a rule's YAML in `$EDITOR`, or replaces it from a file. |
+| `on <NAME>`, `off <NAME>` | Turns a rule on or off. A rule that is off stays in the list and matches nothing. |
+| [`mv <NAME>`](#mv) | Moves a rule in the list. |
+| `rename <NAME> <NEW>` | Renames a rule. |
+| `cp <NAME> <NEW>` | Copies a rule under a new name, just after the original. |
+| `rm <NAME>` | Removes a rule. |
+| [`test [NAME]`](#test) | Previews the saved rules, one rule, or a draft, and saves nothing. |
+
+A command that changes the list prints the file it wrote and, on GitHub, how
+many issues the new list puts on the board. The board itself follows on its next
+refresh.
+
+## list
+
+```text
+shelbi tracker rules list [--format text|json]
+```
+
+```text
+  #  Rule               Kind           Matches  Condition
+★ 1  My work            include              3  assignee is me and label has none of wontfix
+  2  Triage             include              1  assignee is unassigned and label has needs-triage
+  3  Bugs from support  include              2  label has all of bug, from-support
+  4  Private            exclude              1  label has private
+On the board: 4 of 7 open issues (counts from the last board read).
+★ new issues are created under this rule.
+```
+
+The star marks the rule [new issues](/docs/cli/issue#creating-an-issue-under-the-board-rules)
+are created under when nothing else decides it. A rule that is off reads
+`include (off)` or `exclude (off)`.
+
+The counts come from the board's last read, so listing the rules makes no
+request. They are available for GitHub only: on a Linear project the Matches
+column shows `-`. Settings counts for both.
+
+## show
+
+```text
+shelbi tracker rules show <NAME> [--format text|json]
+```
+
+```text
+Rule `Bugs from support`: include, 3rd of 4
+
+    name: Bugs from support
+    match:
+      label:
+        all:
+        - bug
+        - from-support
+
+Shows: label has all of bug, from-support
+Gives its issues: the project's defaults
+New issues created under it get: label bug · label from-support
+```
+
+## add
+
+```text
+shelbi tracker rules add <NAME> [OPTIONS]
+```
+
+Flags are combined with AND: an issue has to meet all of them. `--any` combines
+them with OR instead. For anything richer, such as a group inside a group, add
+the rule and then [`edit`](#edit) it, or write the YAML by hand.
+
+```bash
+shelbi tracker rules add "My work" --assignee me --no-label wontfix
+shelbi tracker rules add Triage --assignee unassigned --label needs-triage
+shelbi tracker rules add "Bugs from support" --all-labels bug,from-support
+shelbi tracker rules add "Shelbi work" --any --label shelbi --assignee me
+shelbi tracker rules add Private --exclude --label private
+```
+
+| Flag | Matches issues that |
+| --- | --- |
+| `--label <LABEL>` | have this label. Repeat it for "any of these". |
+| `--all-labels <LABEL,..>` | have all of these labels (separated by commas). |
+| `--no-label <LABEL>` | don't have this label. Repeatable. |
+| `--assignee <WHO>` | are assigned to `me`, `unassigned`, `anyone` or a user. Repeat it for "any of these". |
+| `--no-assignee <WHO>` | aren't assigned to this user. Repeatable. |
+| `--author <WHO>` | were opened by `me` or a user. Repeat it for "any of these". |
+| `--tracker-project <PROJECT>` | are in this GitHub Project or Linear project, or `none` / `any`. Repeat it for "any of these". |
+| `--no-tracker-project <PROJECT>` | aren't in this project. Repeatable. |
+| `--milestone <MILESTONE>` | are in this milestone, or `none` / `any`. |
+| `--status <STATUS>` | are in this status. Repeat it for "any of these". |
+| `--no-status <STATUS>` | aren't in this status. Repeatable. |
+| `--type <TYPE>` | have this GitHub issue type, or `none` / `any`. GitHub only. |
+| `--priority <PRIORITY>` | have this priority: `urgent`, `high`, `medium`, `low` or `none`. Linear only. |
+| `--priority-at-least <PRIORITY>` | have this priority or a more urgent one. Linear only. |
+| `--cycle <CYCLE>` | are in this cycle: `current`, `next`, `previous`, `none`, `any` or a number. Linear only. |
+| `--team <TEAM>` | are in this team. Linear only, and the project reads one team. |
+
+The rest say what kind of rule it is and where it goes:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--exclude` | off | Makes it an exclude rule: what it matches is never on the board. |
+| `--any` | off | Match when any one of the flags matches. |
+| `--off` | off | Adds it turned off. |
+| `--first`, `--before <RULE>`, `--after <RULE>` | last | Where it goes in the list. |
+| `--workflow <WORKFLOW>` | none | The [workflow](/docs/configuration/project#rule-workflow-and-agent-rules) for the rule's issues that have none of their own. Not for an exclude rule. |
+| `--require-review`, `--no-require-review` | project's | Whether a person has to move the rule's issues out of the backlog before an agent works on them. Not for an exclude rule. |
+| `--assigned-only`, `--no-assigned-only` | project's | Whether only issues assigned to you can be started. Not for an exclude rule. |
+
+When several rules match an issue, each of the last three comes from the first rule
+in the list that sets it. The
+[project configuration](/docs/configuration/project#rule-workflow-and-agent-rules)
+has the details.
+
+`--tracker-project` names a project in the tracker. `--project` is always the
+Shelbi project.
+
+### Names are checked before saving
+
+A rule with a mistake in it isn't saved. On GitHub that includes a name the
+repository doesn't have:
+
+```text
+not saved:
+  rule `Bad` names label `wontfixx`, which doesn't exist. Did you mean `wontfix`?
+```
+
+If GitHub can't be reached, the rule is saved and a note says the names couldn't be
+checked. On Linear the CLI doesn't check names when it saves; Settings does.
+
+## edit
+
+```text
+shelbi tracker rules edit <NAME> [--from <FILE>]
+```
+
+Opens the rule's YAML in `$EDITOR` and checks it before saving. `--from <FILE>`
+replaces the rule with the file's contents instead, and `--from -` reads stdin:
+
+```bash
+shelbi tracker rules edit Triage --from - <<'YAML'
+name: Triage
+match:
+  assignee: unassigned
+  label: [needs-triage, needs-info]
+YAML
+```
+
+## mv
+
+```text
+shelbi tracker rules mv <NAME> --first | --last | --before <RULE> | --after <RULE>
+```
+
+Order never changes which issues are on the board. It decides which rule new
+issues are created under.
+
+## test
+
+```text
+shelbi tracker rules test [NAME] [--file <FILE>] [--limit <N>] [--refresh] [--format text|json]
+```
+
+Counts what the rules match and lists a sample, without saving anything:
+
+```text
+Previewing the saved rules over 7 open issues in owner/repo (the last board read):
+  My work            include        matches 3 · 2 on the board · 1 only through it
+  Triage             include        matches 1 · 1 on the board · 1 only through it
+  Bugs from support  include        matches 2 · 2 on the board · 1 only through it
+  Private            exclude        matches 1 · hides 1
+Total: 4 of 7 on the board · 1 in more than one rule (overlap) · 1 hidden by exclude rules
+Sample:
+  #398  Split the config loader  [My work]
+  #401  Export fails on large files  [Triage]
+  #405  Login loops after a reset  [Bugs from support]
+  #420  Upload stalls at 99%  [My work, Bugs from support]
+```
+
+| Argument or flag | Default | Description |
+| --- | --- | --- |
+| `<NAME>` | all rules | Preview just this rule. |
+| `--file <FILE>` | the saved rules | Preview the rules in this YAML file: a list of rules, one rule, or a document with `rules:`. `-` reads stdin. |
+| `--limit <N>` | `10` | How many issues to list. |
+| `--refresh` | off | Read the open issues from GitHub now instead of using the board's last read. |
+| `--format <FORMAT>` | `text` | `text` or `json`. |
+
+To try a change before making it, write the rules to a file and preview that:
+
+```bash
+shelbi tracker rules test --file draft-rules.yaml
+```
+
+`test` works on GitHub projects only. For a Linear project, the rule editor in
+**Settings > Issues** previews a rule as you build it.
+
+## See also
+
+- [`shelbi issue why`](/docs/cli/issue#why): why one issue is, or isn't, on the
+  board.
+- [Board rules reference](/docs/configuration/project#board-rules): the YAML.
+- [GitHub Issues](/docs/concepts/github-issues#choosing-which-issues-are-on-the-board)
+  and [Linear](/docs/concepts/linear#choosing-which-issues-are-on-the-board): how
+  the rules behave on each tracker.
+- [`shelbi config lint`](/docs/cli/config#board-rules): the checks on rules you
+  write by hand.
+- [`shelbi tracker`](/docs/cli/tracker): connecting a tracker.

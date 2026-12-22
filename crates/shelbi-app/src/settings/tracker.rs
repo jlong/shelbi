@@ -10,10 +10,11 @@
 //!  Connection
 //!    Account          ● Ada Lovelace <ada@…>               [Change key]
 //!    Team             [ Engineering              ⇅ ]
-//!    Project          [ Any                      ⇅ ]
-//!    Label            [ Any                      ⇅ ]
-//!    Assignee         [ Me                       ⇅ ]
-//!    Shelbi shows and creates issues in ENG, project Shelbi, assigned to you.
+//!
+//!  Which issues belong on this board?        (a board being connected only)
+//!    (•) Everything in ENG
+//!    ( ) Assigned to me
+//!    ( ) Labelled…    [                        ]
 //!
 //!  Agent rules
 //!    Require review before work starts                              ( ●)
@@ -42,6 +43,7 @@ use crate::github_setup::{GithubAnswer, GithubRequest};
 use crate::linear_setup::{Filter, LinearAnswer, LinearChoice, LinearRequest, TEAM_REQUIRED};
 use crate::new_project::{github_config, IssuesChoice, Tracker};
 use crate::source::ProjectLink;
+use crate::tracker_connect::starter::{self, Starter, StarterKind};
 use crate::tracker_connect::{
     rules_copy, ConnectError, ConnectTracker, Connected, GithubLogin, StatusSync, TrackerChoice,
 };
@@ -141,6 +143,9 @@ pub struct TrackerService {
     /// Move the local board's issues into a connection before switching to
     /// it (`shelbi issue-store migrate --apply`, with comments).
     pub move_issues: Arc<dyn Fn(crate::tracker_connect::TrackerChoice) -> Result<crate::tracker_connect::Moved, crate::tracker_connect::MoveFailed> + Send + Sync>,
+    /// The Board rules' saves, counts and pickers' values
+    /// ([`super::board_rules`]).
+    pub rules: Arc<dyn Fn(super::board_rules::RulesRequest) -> super::board_rules::RulesReply + Send + Sync>,
 }
 
 impl std::fmt::Debug for TrackerService {
@@ -153,7 +158,7 @@ impl TrackerService {
     /// The far daemon's, over `link`.
     pub fn far(link: &ProjectLink) -> Self {
         let (a, b, c, d, e) = (link.clone(), link.clone(), link.clone(), link.clone(), link.clone());
-        let (f, g) = (link.clone(), link.clone());
+        let (f, g, h) = (link.clone(), link.clone(), link.clone());
         TrackerService {
             connect: Arc::new(move |req| crate::far::connect_tracker(&a, req)),
             linear: Arc::new(move |req| crate::far::linear(&b, req)),
@@ -162,6 +167,7 @@ impl TrackerService {
             preview: Arc::new(move |choice| crate::far::import_preview(&e, choice)),
             local_issues: Arc::new(move || crate::far::local_issues(&f)),
             move_issues: Arc::new(move |choice| crate::far::move_issues(&g, choice)),
+            rules: Arc::new(move |req| crate::far::board_rules(&h, req)),
         }
     }
 }
@@ -215,6 +221,16 @@ impl TrackerForm {
         self.current = Some(cfg.clone());
         if changed && !self.edited {
             self.seed();
+        } else if changed && self.tracker() == Tracker::Linear {
+            // A draft kept over a reload keeps the board rules as written
+            // now (they save on their own, from the Board rules card).
+            let same_team = cfg.linear.as_ref().filter(|l| {
+                cfg.backend == IssueTrackerBackend::Linear
+                    && l.team.trim().eq_ignore_ascii_case(self.choice.linear().connection().team.trim())
+            });
+            if let Some(l) = same_team {
+                self.choice.linear_mut().keep_rules(&l.rules);
+            }
         }
     }
 
@@ -231,7 +247,7 @@ impl TrackerForm {
                 c.select(Tracker::FileSystem);
                 c
             }
-            TrackerChoice::Github { repo } => IssuesChoice::recommended(Some(&repo)),
+            TrackerChoice::Github { repo, .. } => IssuesChoice::recommended(Some(&repo)),
             TrackerChoice::Linear(conn) => IssuesChoice::linear_with(conn),
         };
         self.rules = cfg.agent_rules;
@@ -380,6 +396,53 @@ impl TrackerForm {
         self.choice.linear_answer(answer);
     }
 
+    // ---- the starter board rule --------------------------------------------
+
+    /// Whether the board rule the connection starts with is offered: for an
+    /// external tracker the project isn't on yet. Once connected its Board
+    /// rules card takes over.
+    pub fn shows_starter(&self) -> bool {
+        self.loaded() && self.tracker() != Tracker::FileSystem && Some(self.tracker()) != self.current_tracker()
+    }
+
+    /// The board rule the connection starts with.
+    pub fn starter(&self) -> &Starter {
+        self.choice.starter()
+    }
+
+    /// An option's words, naming the repository or team picked.
+    pub fn starter_title(&self, kind: StarterKind) -> String {
+        let source = match self.tracker() {
+            Tracker::Github => self.choice.repo(),
+            Tracker::Linear => self.linear().team(),
+            Tracker::FileSystem => "",
+        };
+        self.starter().title(kind, source)
+    }
+
+    /// Pick a starter option.
+    pub fn select_starter(&mut self, kind: StarterKind) {
+        if self.editable() && self.shows_starter() && kind != self.starter().kind() {
+            self.choice.starter_mut().select(kind);
+            self.edit();
+        }
+    }
+
+    /// The next (or previous) starter option, wrapping.
+    pub fn step_starter(&mut self, forward: bool) {
+        let mut next = self.starter().clone();
+        next.step(forward);
+        self.select_starter(next.kind());
+    }
+
+    /// The starter label field's text.
+    pub fn set_starter_label(&mut self, label: &str) {
+        if self.editable() && self.shows_starter() && label != self.starter().label() {
+            self.choice.starter_mut().set_label(label);
+            self.edit();
+        }
+    }
+
     // ---- agent rules ------------------------------------------------------
 
     /// Whether the agent rules apply to the board picked: an external
@@ -456,18 +519,25 @@ impl TrackerForm {
         }
     }
 
-    /// The connection as picked, `None` while it can't be one (a Linear
-    /// choice with no team, an empty repo).
+    /// The connection as picked, a new one with its starter board rule;
+    /// `None` while it can't be one (a Linear choice with no team, an empty
+    /// repo).
     pub fn wanted(&self) -> Option<TrackerChoice> {
         match self.tracker() {
             Tracker::FileSystem => Some(TrackerChoice::FileSystem),
             Tracker::Github => {
                 let repo = self.choice.repo().trim();
-                (!repo.is_empty()).then(|| TrackerChoice::Github { repo: repo.to_string() })
+                (!repo.is_empty()).then(|| match self.shows_starter() {
+                    true => self.starter().github(repo),
+                    false => TrackerChoice::github(repo),
+                })
             }
             Tracker::Linear => {
                 let conn = self.linear().connection();
-                conn.team_ref().is_some().then_some(TrackerChoice::Linear(conn))
+                conn.team_ref().is_some().then(|| match self.shows_starter() {
+                    true => self.starter().linear(&conn),
+                    false => TrackerChoice::Linear(conn),
+                })
             }
         }
     }
@@ -520,24 +590,21 @@ impl TrackerForm {
         if !self.editable() || self.linear_busy() || !self.dirty() {
             return None;
         }
-        let choice = match self.tracker() {
-            Tracker::FileSystem => TrackerChoice::FileSystem,
-            Tracker::Github => match github_config(self.choice.repo()) {
-                Ok(_) => TrackerChoice::Github { repo: self.choice.repo().trim().to_string() },
-                Err(why) => {
-                    self.error = Some(why);
-                    return None;
-                }
-            },
-            Tracker::Linear => match self.wanted() {
-                _ if self.linear().needs_key() => return None,
-                Some(choice) => choice,
-                None => {
-                    self.error = Some(TEAM_REQUIRED.into());
-                    return None;
-                }
-            },
+        if self.tracker() == Tracker::Linear && self.linear().needs_key() {
+            return None;
+        }
+        let refused = match self.tracker() {
+            Tracker::Github => github_config(self.choice.repo()).err(),
+            Tracker::Linear if self.wanted().is_none() => Some(TEAM_REQUIRED.into()),
+            _ => None,
         };
+        let refused =
+            refused.or_else(|| (self.shows_starter() && !self.starter().ready()).then(|| starter::LABEL_REQUIRED.into()));
+        if refused.is_some() {
+            self.error = refused;
+            return None;
+        }
+        let choice = self.wanted()?;
         self.error = None;
         self.refused = None;
         self.connected = None;
@@ -555,7 +622,13 @@ impl TrackerForm {
         match result {
             Ok(done) => {
                 if let (Some(current), Some(wanted)) = (&self.current, self.wanted()) {
-                    self.current = Some(self.request(wanted, false).config(current));
+                    let now = self.request(wanted, false).config(current);
+                    // The starter is the board's own rule now.
+                    *self.choice.starter_mut() = Starter::default();
+                    if let Some(conn) = &now.linear {
+                        self.choice.linear_mut().written(conn);
+                    }
+                    self.current = Some(now);
                 }
                 self.edited = false;
                 self.connected = Some(done);
@@ -595,7 +668,12 @@ impl TrackerForm {
     /// Why the choice can't be connected, refused before it ran: a
     /// malformed repo, no team. It belongs to the field it names.
     pub fn field_error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_deref().filter(|e| *e != starter::LABEL_REQUIRED)
+    }
+
+    /// The starter rule's label is missing: it belongs to the label field.
+    pub fn starter_error(&self) -> Option<&str> {
+        self.error.as_deref().filter(|e| *e == starter::LABEL_REQUIRED)
     }
 
     /// Why the last connection was refused (or the Linear choice didn't
@@ -674,7 +752,7 @@ mod tests {
     fn github(repo: &str) -> IssueTrackerConfig {
         IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: repo.into() }),
+            github: Some(GithubConnection::for_repo(repo)),
             ..IssueTrackerConfig::default()
         }
     }
@@ -717,6 +795,29 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_linear_draft_keeps_board_rules_saved_meanwhile() {
+        use shelbi_core::matching::{BoardRule, Condition};
+        let cfg = |rules: Vec<BoardRule>| IssueTrackerConfig {
+            backend: IssueTrackerBackend::Linear,
+            linear: Some(shelbi_core::LinearConnection { rules, ..shelbi_core::LinearConnection::for_team("ENG") }),
+            ..IssueTrackerConfig::default()
+        };
+        let mut form = TrackerForm::default();
+        form.load(&cfg(Vec::new()));
+        answer_reads(&mut form);
+        form.toggle_require_review();
+        assert!(form.dirty());
+        // The Board rules card saved a rule while the agent-rule edit waits.
+        let rules = vec![BoardRule::include("Mine", Condition::default())];
+        form.load(&cfg(rules.clone()));
+        assert!(form.dirty(), "the draft survives");
+        answer_reads(&mut form);
+        let req = form.submit(false).unwrap();
+        let TrackerChoice::Linear(conn) = req.choice else { panic!("{req:?}") };
+        assert_eq!(conn.rules, rules, "saving the draft keeps the new rules");
+    }
+
+    #[test]
     fn it_seeds_from_the_project_and_saves_nothing_until_connect() {
         let mut form = TrackerForm::default();
         assert!(!form.editable() && form.submit(false).is_none());
@@ -739,7 +840,7 @@ mod tests {
         assert!(form.error().unwrap().contains("owner/repo"), "{:?}", form.error());
         form.set_repo("acme/new");
         let req = form.submit(false).unwrap();
-        assert_eq!(req.choice, TrackerChoice::Github { repo: "acme/new".into() });
+        assert_eq!(req.choice, TrackerChoice::github("acme/new"));
         assert!(form.connecting() && !form.editable());
         assert_eq!(form.status_line().as_deref(), Some(CONNECTING));
     }
@@ -780,7 +881,8 @@ mod tests {
         );
         let req = form.submit(false).unwrap();
         let TrackerChoice::Linear(conn) = &req.choice else { panic!("{req:?}") };
-        assert_eq!((conn.team.as_str(), conn.assignee.as_deref()), ("ENG", Some("me")));
+        assert_eq!((conn.team.as_str(), conn.has_legacy_filters()), ("ENG", false));
+        assert_eq!(conn.rules[0].name, "Labelled shelbi, assigned to me in Shelbi", "one board rule, not filters");
 
         form.connected(Ok(connected(IssueTrackerBackend::Linear)));
         assert!(!form.dirty(), "the section shows the new connection");
@@ -792,6 +894,44 @@ mod tests {
         let outcome = form.outcome().unwrap();
         assert_eq!(outcome.tone, OutcomeTone::Success);
         assert_eq!(outcome.message, "Connected to Linear: ENG (Engineering).");
+    }
+
+    #[test]
+    fn a_new_connection_offers_a_starter_rule_and_a_connected_one_doesnt() {
+        let mut form = TrackerForm::default();
+        assert!(!form.shows_starter());
+        form.load(&github("acme/app"));
+        assert!(!form.shows_starter(), "its Board rules card has the rules");
+        form.select(Tracker::Linear);
+        answer_reads(&mut form);
+        assert!(form.shows_starter());
+        assert_eq!(form.starter_title(StarterKind::Everything), "Everything");
+        form.select_team("ENG");
+        answer_reads(&mut form);
+        assert_eq!(form.starter_title(StarterKind::Everything), "Everything in ENG");
+        form.step_starter(false);
+        assert_eq!(form.starter().kind(), StarterKind::Labelled);
+        assert!(form.submit(false).is_none());
+        assert_eq!((form.starter_error(), form.field_error()), (Some(starter::LABEL_REQUIRED), None));
+        form.set_starter_label("shelbi");
+        let req = form.submit(false).unwrap();
+        let TrackerChoice::Linear(conn) = &req.choice else { panic!("{req:?}") };
+        assert_eq!(conn.rules[0].name, "Labelled shelbi");
+        form.connected(Ok(connected(IssueTrackerBackend::Linear)));
+        assert!(!form.shows_starter() && !form.dirty(), "written: nothing left to save");
+        assert_eq!(form.current().unwrap().linear.as_ref().unwrap().rules.len(), 1);
+
+        // GitHub from the local board, and back: no rule leaks.
+        let mut form = TrackerForm::default();
+        form.load(&IssueTrackerConfig::default());
+        form.select(Tracker::Github);
+        form.set_repo("acme/app");
+        form.select_starter(StarterKind::Mine);
+        let Some(TrackerChoice::Github { rules, .. }) = form.wanted() else { panic!() };
+        assert_eq!(rules[0].name, "Assigned to me");
+        form.select(Tracker::FileSystem);
+        assert!(!form.shows_starter());
+        assert_eq!(form.wanted(), Some(TrackerChoice::FileSystem));
     }
 
     #[test]

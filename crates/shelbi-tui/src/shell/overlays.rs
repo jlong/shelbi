@@ -255,8 +255,18 @@ impl ActiveOverlay {
 
     /// Open New task for `project` over its loaded `workflows`, on
     /// `default_workflow`.
-    pub fn new_task(project: &str, workflows: &[shelbi_core::Workflow], default_workflow: &str) -> Self {
-        ActiveOverlay::NewTask(Box::new(overlay::new_task::NewTaskDialog::new(project, workflows, default_workflow)))
+    pub fn new_task(
+        project: &str,
+        workflows: &[shelbi_core::Workflow],
+        default_workflow: &str,
+        rules: Option<shelbi_core::matching::NewIssueOptions>,
+    ) -> Self {
+        ActiveOverlay::NewTask(Box::new(overlay::new_task::NewTaskDialog::with_rules(
+            project,
+            workflows,
+            default_workflow,
+            rules,
+        )))
     }
 
     /// Open Switch orchestrator provider for `project`'s orchestrator.
@@ -605,6 +615,7 @@ impl ActiveOverlay {
                     Some(task.as_ref()),
                     None,
                     None,
+                    None,
                     &columns,
                     scroll,
                     keymaps.as_ref(),
@@ -791,7 +802,7 @@ mod tests {
             ActiveOverlay::add_project(Path::new("/tmp/alpha")),
             ActiveOverlay::about(true),
             ActiveOverlay::feedback(shelbi_app::feedback::Remembered::default(), true),
-            ActiveOverlay::new_task("alpha", &[shelbi_core::task_workflow()], "task"),
+            ActiveOverlay::new_task("alpha", &[shelbi_core::task_workflow()], "task", None),
             ActiveOverlay::OrchestratorSwitch(Box::new(overlay::orchestrator_switch::SwitchDialog::unread("alpha"))),
             ActiveOverlay::task_description(
                 sample_task(),

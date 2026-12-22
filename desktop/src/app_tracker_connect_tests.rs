@@ -46,6 +46,7 @@ fn service(asked: Arc<Mutex<Vec<ConnectTracker>>>) -> TrackerService {
         preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
         local_issues: Arc::new(|| Ok(Default::default())),
         move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+        rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
     }
 }
 
@@ -147,6 +148,11 @@ fn rules_review_import_and_board(
     let backend = choice.backend();
     let name = copy::tracker_name(if backend == IssueTrackerBackend::Linear { Tracker::Linear } else { Tracker::Github });
 
+    // Which issues belong on this board? Everything, unless changed.
+    assert_eq!(f.flow(|f| f.step()), Step::BoardIssues);
+    assert!(f.drawn("tracker-starter-everything-dot"));
+    f.enter();
+
     // How should agents handle issues created in <Tracker>? Both on.
     assert_eq!(f.flow(|f| f.step()), Step::AgentRules);
     assert_eq!(f.flow(|f| f.heading()), format!("How should agents handle issues created in {name}?"));
@@ -225,7 +231,7 @@ fn github_connects_and_imports_through_to_the_board(cx: &mut TestAppContext) {
     f.click("tracker-github-repo");
     f.click("tracker-github-repo-0");
     f.enter();
-    rules_review_import_and_board(&mut h, &issues, &mut f, &asked, TrackerChoice::Github { repo: "acme/app".into() }, "acme/app");
+    rules_review_import_and_board(&mut h, &issues, &mut f, &asked, TrackerChoice::github("acme/app"), "acme/app");
 }
 
 #[gpui::test]

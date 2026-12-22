@@ -233,6 +233,7 @@ fn apply_add_lands_at_the_end_by_default_and_at_the_top_when_asked() {
             tracked: None,
             reason: None,
             review_path: None,
+            rule_ask: Default::default(),
         }))
     };
 
@@ -462,6 +463,7 @@ fn apply_add_writes_a_creation_line_in_every_status_with_the_clients_reason() {
             tracked: None,
             reason: None,
             review_path: None,
+            rule_ask: Default::default(),
         })),
         &mut sink,
         &mut recheck,
@@ -495,6 +497,7 @@ fn apply_add_writes_a_creation_line_in_every_status_with_the_clients_reason() {
             tracked: None,
             reason: Some("user:app:add".into()),
             review_path: None,
+            rule_ask: Default::default(),
         })),
         &mut sink,
         &mut no_recheck(),
@@ -546,6 +549,7 @@ fn apply_add_top_into_a_non_default_status_lands_at_slot_zero() {
             tracked: None,
             reason: None,
             review_path: None,
+            rule_ask: Default::default(),
         })),
         &mut sink,
         &mut no_recheck(),
@@ -1735,6 +1739,7 @@ fn add_spec(title: &str, id: Option<&str>, tracked: Option<bool>) -> MutationKin
         tracked,
         reason: None,
         review_path: None,
+        rule_ask: Default::default(),
     }))
 }
 

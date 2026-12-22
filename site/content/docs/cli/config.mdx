@@ -72,7 +72,7 @@ changing it usually means running that command, not only writing the file.
 ## lint
 
 ```text
-shelbi config lint [--project <PROJECT> | --all] [--staged <DIR>] [--format human|json]
+shelbi config lint [--project <PROJECT> | --all] [--staged <DIR>] [--offline] [--format human|json]
 ```
 
 Validate configuration surfaces without mutating them. By default `lint` reads
@@ -100,6 +100,32 @@ Diagnostics come back with a stable `code` (for example `CONFIG_UNKNOWN_FIELD`,
 `KEYBINDINGS_COLLISION`, `WORKFLOW_STATUS_REFERENCE_INVALID`,
 `TEMPLATE_UNKNOWN_PLACEHOLDER`, `ZENMODE_SUMMARY_MISSING`), a `severity`
 (`warning` or `error`), a source `location`, and often a `remediation` hint.
+
+### Board rules
+
+`lint` also checks a project's
+[board rules](/docs/configuration/project#board-rules). These findings have codes
+that start with `rules.`:
+
+| Code | Severity | What it found |
+| --- | --- | --- |
+| `rules.name-missing`, `rules.name-duplicate` | error | A rule has no name, or two rules share one (ignoring case). |
+| `rules.field-unsupported` | error | A rule tests something the tracker's issues don't have, such as `cycle` on GitHub or `type` on Linear. |
+| `rules.too-deep` | error | Groups are nested more than four deep. |
+| `rules.terminal-status` | error | A rule only matches finished statuses, so it could never show an open issue. |
+| `rules.workflow-unknown` | error | A rule names a workflow the project doesn't have. |
+| `rules.reference-unknown` | error | A rule names a label, person, milestone or project the repo doesn't have. A warning when GitHub couldn't be asked. |
+| `rules.reference-ambiguous` | error | A name fits more than one thing. Use its id. |
+| `rules.legacy-and-rules` | error | A Linear project has [the older filters](/docs/configuration/project#the-older-linear-filters) beside `rules`. |
+| `rules.projects-scope` | warning | A rule tests a GitHub Project, and the token can't read projects. |
+| `rules.matches-everything` | warning | An include rule has no conditions, so the other include rules do nothing. |
+| `rules.exclude-everything` | warning | An exclude rule has no conditions, so the board is empty. |
+| `rules.unreachable` | warning | An exclude rule hides everything an include rule matches. |
+| `rules.not-creatable` | warning | No include rule can hold an issue created in Shelbi. |
+| `rules.empty-group` | warning | A rule has an empty `all: []` or `any: []`. |
+
+Checking names asks GitHub. With `--offline`, `lint` makes no request and goes by the
+last check the board made. On a Linear project, `lint` doesn't check names.
 
 ### Exit code
 

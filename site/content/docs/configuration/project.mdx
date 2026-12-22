@@ -137,8 +137,9 @@ workspaces:
 Settings ▸ Project edits `name`, `github_url`, `default_branch`,
 `default_workflow` and the two intervals in the desktop app and the TUI.
 Settings ▸ Issues connects, switches or disconnects the `issue_tracker`
-backend and edits the Linear filters, saving only when you press Connect or
-Save (see [`shelbi tracker`](/docs/cli/tracker#from-settings-or-a-new-project)). It checks each value first and
+backend, saving only when you press Connect or Save (see
+[`shelbi tracker`](/docs/cli/tracker#from-settings-or-a-new-project)), and edits its
+[board rules](#board-rules), which save as you change them. It checks each value first and
 refuses a file the loader wouldn't take, writes only the keys that changed,
 and keeps the file's comments. It leaves every other key as it is, `editor`
 included.
@@ -585,10 +586,10 @@ and [Linear](/docs/concepts/linear) for the concepts and the full behavior.
 | `backend` | `file_system` \| `github` \| `jira` \| `linear` | no | `file_system` | The live backend. `file_system` (local markdown), `github` and `linear` resolve to a working board; `jira` parses and validates but returns a "store is not built yet" error. |
 | `github` | [GithubConnection](#github-connection) | when `backend: github` | — | GitHub connection facts. |
 | `jira` | object | when `backend: jira` | — | `{ project: KEY }`. Stub backend. |
-| `linear` | [LinearConnection](#linear-connection) | when `backend: linear` | — | Linear team plus optional filters. |
+| `linear` | [LinearConnection](#linear-connection) | when `backend: linear` | none | Linear team and its board rules. |
 | `refresh_secs` | integer | no | `30` (`60` for `linear`) | How often (seconds) the hub daemon re-reads a **remote** board and rewrites `board-index.json`. `0` or absent folds to the default. Ignored for `file_system`, whose local read is free. |
 | `budget` | [Budget](#issue_tracker-budget) | no | all defaults | Rate-limit governor thresholds for a remote backend. |
-| `agent_rules` | [AgentRules](#issue_tracker-agent-rules) | no | today's behavior | How agents treat the tracker's issues: whether Zen may promote them, and whether only issues assigned to you can be started. |
+| `agent_rules` | [AgentRules](#issue_tracker-agent-rules) | no | today's behavior | How agents treat the tracker's issues: whether Zen may promote them, and whether only issues assigned to you can be started. A [board rule](#rule-workflow-and-agent-rules) can override either for its own issues. |
 
 A project connects to **one** external tracker. At most one of the `github:`,
 `jira:` and `linear:` blocks may be present, and with an external backend
@@ -614,36 +615,241 @@ issue_tracker:
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `repo` | string | yes (when `backend: github`) | — | `owner/repo` slug naming the repository the issues live in. Validated as a well-formed slug. |
+| `rules` | list of [board rules](#board-rules) | no | every open issue | Which of the repo's open issues are on the board. |
 
 ### linear connection
 
-The filters that pick which Linear issues the project's board (and its agents)
-see. Every value is matched case-insensitively against the Linear object's key,
-name or id. Issues Shelbi creates are created with these filters applied. Use
-[`shelbi tracker linear`](/docs/cli/tracker) to list the values and to check what
-they resolve to.
+The Linear team the project works in, and the rules that pick which of its issues
+the board (and the agents) see. A project reads one team. Use
+[`shelbi tracker linear`](/docs/cli/tracker) to list the teams, projects, labels
+and people you can name.
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `team` | string | yes (when `backend: linear`) | — | Team key, name or id (e.g. `ENG`). Statuses come from this team. |
-| `project` | string | no | any | Linear project name or id. |
-| `label` | string | no | any | Issue label name or id (a team or workspace label). |
-| `assignee` | string | no | anyone | `me` (the API key's owner), an email, or a user id. |
+| `rules` | list of [board rules](#board-rules) | no | every open issue | Which of the team's open issues are on the board. |
+| `project`, `label`, `assignee` | string | no | none | The [older filters](#the-older-linear-filters), rewritten as a rule on the next start. |
 
 ```yaml
 issue_tracker:
   backend: linear
   linear:
     team: ENG
-    project: Shelbi
-    label: shelbi
-    assignee: me
+    rules:
+      - name: My work
+        match:
+          assignee: me
+          project: [Shelbi, Desktop]
+          label: { none: [wontfix] }
 ```
 
-With `backend: linear` the board is the team's issues matching these filters.
 [Linear](/docs/concepts/linear) walks through setting it up.
 See [`shelbi tracker`](/docs/cli/tracker#the-board-on-the-hub-daemon) for how the
 hub daemon refreshes it against the key's rate limits.
+
+### board rules
+
+`rules`, inside the `github:` or `linear:` block, is the list of rules that choose
+which of the tracker's open issues are on the board. An issue is on the board when
+any enabled include rule matches it and no enabled exclude rule does. With no
+include rules, everything in the repo or team is in, less what the exclude rules
+hide. An absent or empty list shows every open issue.
+
+For how rules behave day to day, see "Choosing which issues are on the board" for
+[GitHub](/docs/concepts/github-issues#choosing-which-issues-are-on-the-board) and
+[Linear](/docs/concepts/linear#choosing-which-issues-are-on-the-board). Edit the
+list here, in **Settings > Issues**, or with
+[`shelbi tracker rules`](/docs/cli/tracker-rules).
+
+```yaml
+issue_tracker:
+  backend: github
+  github:
+    repo: owner/repo
+    rules:
+      - name: My work
+        match:
+          assignee: me
+          label: { none: [wontfix] }
+      - name: Triage
+        match:
+          assignee: unassigned
+          label: needs-triage
+      - name: Q1 experiment
+        enabled: false
+        match:
+          label: experiment
+      - name: Private
+        exclude: true
+        match: { label: private }
+```
+
+Each rule has these keys. Any other key is an error.
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string | yes | none | What the rule is called in Settings, `shelbi issue why` and the events log. Unique in the list, ignoring case. |
+| `match` | [condition](#conditions) | no | every issue | Which issues the rule matches. |
+| `exclude` | boolean | no | `false` | `true` makes it an exclude rule: what it matches is never on the board. |
+| `enabled` | boolean | no | `true` | `false` keeps the rule in the list and matches nothing. |
+| `workflow` | string | no | project default | A [workflow](/docs/configuration/workflow) for the rule's issues that have none of their own. See [Rule workflow and agent rules](#rule-workflow-and-agent-rules). Include rules only. |
+| `agent_rules` | object | no | project's | `require_review` and `assigned_only` for the rule's issues. See [Rule workflow and agent rules](#rule-workflow-and-agent-rules). Include rules only. |
+
+The order of the list never changes which issues are on the board. It decides which
+rule a new issue is created under (the first one it can meet), and which rule's
+[workflow and agent rules](#rule-workflow-and-agent-rules) an issue gets when
+several match.
+
+#### Conditions
+
+A condition is a map of fields, and an issue has to meet **all** of them. Each
+field takes a value in one of these forms:
+
+| Form | Matches when |
+| --- | --- |
+| `label: bug` | the issue has it. |
+| `label: [bug, regression]` | it has any of them. The same as `{ any: [...] }`. |
+| `label: { all: [bug, from-support] }` | it has every one of them. |
+| `label: { none: [wontfix, duplicate] }` | it has none of them. |
+| `label: { any: [bug], none: [wontfix] }` | both hold. The keys can be combined. |
+| `priority: { at_least: high }` | it is that urgent or more. `at_most` is the reverse. For `priority` only; an issue with no priority meets neither. |
+
+To say "either of these", use a group. `any` takes a list of conditions and matches
+when one of them does; `all` matches when every one does. A group is the only key
+in its map, and groups nest up to four deep:
+
+```yaml
+issue_tracker:
+  backend: linear
+  linear:
+    team: ENG
+    rules:
+      - name: Pickups
+        match:
+          all:
+            - project: Shelbi
+            - any:
+                - assignee: me
+                - all:
+                    - assignee: unassigned
+                    - label: [bug, regression]
+```
+
+#### Fields
+
+Names are matched ignoring case. An id works too, and settles a name that fits more
+than one thing.
+
+| Field | GitHub | Linear | Special values |
+| --- | --- | --- | --- |
+| `label` | label | label. A label group stands for the labels in it. | |
+| `assignee` | login | email, name or id | `me`, `unassigned`, `anyone` (someone is assigned) |
+| `author` | login | email, name or id | `me` |
+| `project` | GitHub Project, by title or `owner/number`. Needs the [`read:project` scope](/docs/concepts/github-issues#github-projects-need-one-more-permission). | project | `none`, `any` |
+| `milestone` | milestone | project milestone | `none`, `any` |
+| `status` | Shelbi status | workflow state, or its Shelbi status id | |
+| `type` | issue type | not available: use a label | `none`, `any` |
+| `priority` | not available | `urgent`, `high`, `medium`, `low`, `none` | |
+| `cycle` | not available | cycle number | `current`, `next`, `previous`, `none`, `any` |
+| `team` | not available | the connected team | |
+
+`me` is the connected account: the `gh` login on GitHub, the API key's owner on
+Linear.
+
+`none` and `any` as a value (`milestone: none`) mean the field is empty or is set to
+something. To name a project that is really called "None", put it in an explicit
+list: `project: { any: ["None"] }`.
+
+There is no field for open or closed: the board shows open issues, and the Done
+column has the finished ones that match. A rule that only matches finished statuses
+is an error.
+
+#### Rule workflow and agent rules
+
+An include rule can set a workflow and override the project's
+[agent rules](#issue_tracker-agent-rules) for the issues it matches:
+
+```yaml
+issue_tracker:
+  backend: github
+  github:
+    repo: owner/repo
+    rules:
+      - name: Bugs from support
+        match:
+          label: { all: [bug, from-support] }
+        workflow: bugfix
+        agent_rules:
+          require_review: true
+          assigned_only: false
+```
+
+**Which rule wins.** When several rules match an issue, each setting comes from the
+first matching rule in the list that has it. A setting no matching rule has is the
+project's.
+
+**`workflow`** is for issues made in the tracker. An issue that Shelbi created, or
+whose workflow someone has set, keeps its own. The first time Shelbi writes its own
+metadata to an issue (a branch, for example), it records the workflow too, and later
+edits to the rule don't change that issue. A rule never moves an issue between the
+tracker and Shelbi's own board, even when its workflow has `tracked: false`.
+
+**`agent_rules`** work as they do for the project, in either direction.
+`require_review: true` keeps Zen from starting the rule's issues, and `false` lets it
+where the project asks for a review. `assigned_only: false` lets an unassigned issue
+be started, which assigns it to you, and `true` stops that.
+
+**Work under way keeps its settings.** An issue that stops matching after work has
+started stays on the board, with the workflow and agent rules it had when it last
+matched.
+
+**After you edit the rules**, the new settings apply at the next board refresh. Until
+then Zen starts none of the tracker's issues. The same goes for an issue Shelbi can't
+settle, for example when a rule that asks for a review names a label that can't be
+looked up.
+
+`shelbi issue why <id>` shows what an issue ended up with, and which rule each setting
+came from.
+
+#### The older Linear filters
+
+Before board rules, `linear:` had three optional filters beside `team`. They still
+load:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `project` | string | Only issues in this Linear project. |
+| `label` | string | Only issues with this label. |
+| `assignee` | string | Only issues assigned to `me`, an email or a user id. |
+
+**With no `rules`**, they act as a single rule named `Linear filters` that needs all
+of them. The [config-upgrade pass](/docs/concepts/config-upgrade) rewrites them that
+way on the next hub start or `shelbi reload`. The board shows the same issues, your
+comments are kept, and the change is recorded in `events.log` as
+`LINEAR_LEGACY_FILTERS`.
+
+```yaml
+# Before
+linear:
+  team: ENG
+  project: Shelbi
+  assignee: me
+
+# After
+linear:
+  team: ENG
+  rules:
+    - name: Linear filters
+      match:
+        project: Shelbi
+        assignee: me
+```
+
+**Beside `rules`**, they narrow every include rule, which is rarely what you meant.
+Shelbi doesn't rewrite this one, because it can't tell which rules should keep the
+filters. `shelbi config lint` reports it as `rules.legacy-and-rules`, and the
+orchestrator brings it up with you. Add the conditions to the rules that need them
+and delete the old keys.
 
 ### issue_tracker agent rules
 

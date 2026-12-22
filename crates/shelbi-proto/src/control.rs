@@ -184,6 +184,37 @@ pub struct AddSpec {
     /// client's request still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_path: Option<String>,
+    /// The board rule a new tracker issue is created under and the field
+    /// values asked for (`--rule`, `--label`, ...; the New task dialog's rule
+    /// pick). Ignored for a local issue. Defaulted so an older client's
+    /// request still parses (it creates under the default rule).
+    #[serde(default, skip_serializing_if = "RuleAsk::is_empty")]
+    pub rule_ask: RuleAsk,
+}
+
+/// What a new tracker issue asks of the board rules: the rule to create it
+/// under (`None`: the default one) and field values (`label`, `assignee`,
+/// `project`, `milestone`, `type`, as a rule writes them). See
+/// `shelbi_core::matching::plan_new_issue`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuleAsk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<FieldPick>,
+}
+
+impl RuleAsk {
+    pub fn is_empty(&self) -> bool {
+        self.rule.is_none() && self.picks.is_empty()
+    }
+}
+
+/// One field value asked for: `{ "field": "label", "value": "bug" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldPick {
+    pub field: String,
+    pub value: String,
 }
 
 /// A non-interactive edit. The `$EDITOR` path and reading piped stdin / a
@@ -294,7 +325,14 @@ pub enum MutationKind {
     /// Move the issue between a tracker project's two homes, keeping its id
     /// (`shelbi issue track` / `untrack`): into the tracker, or onto
     /// Shelbi's own board (the tracker copy canceled and hidden).
-    MoveHome { to: IssueHomeTarget },
+    MoveHome {
+        to: IssueHomeTarget,
+        /// Into the tracker: the board rule and field values to create it
+        /// with (`issue track --rule ...`). Defaulted so an older client's
+        /// request still parses.
+        #[serde(default, skip_serializing_if = "RuleAsk::is_empty")]
+        rule_ask: RuleAsk,
+    },
 }
 
 /// Where [`MutationKind::MoveHome`] sends an issue.
@@ -1113,13 +1151,13 @@ mod tests {
                 project: "p".into(),
                 id: "lab".into(),
                 expected: None,
-                kind: MutationKind::MoveHome { to },
+                kind: MutationKind::MoveHome { to, rule_ask: RuleAsk::default() },
             });
             let bytes = encode(&msg).unwrap();
             let (back, _): (ClientMsg, usize) = decode(&bytes).unwrap();
             assert_eq!(back, msg);
         }
-        assert_eq!(MutationKind::MoveHome { to: IssueHomeTarget::Local }.verb(), "move-home");
+        assert_eq!(MutationKind::MoveHome { to: IssueHomeTarget::Local, rule_ask: RuleAsk::default() }.verb(), "move-home");
     }
 
     #[test]

@@ -213,7 +213,67 @@ pub struct BoardIndex {
     /// closed (nothing eligible) rather than promoting issues it can't attribute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_login: Option<String>,
+    /// The fingerprint of the board rules this board was published under
+    /// ([`crate::board_rules::rules_fingerprint`]). When the project's rules
+    /// no longer hash to it, the daemon re-evaluates the scan cache and
+    /// republishes without a tracker call. `None` for a backend that applies
+    /// no rules and on an index written before rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_fingerprint: Option<String>,
+    /// For each issue on the board through an include rule, the rules that
+    /// matched it (`Plans/tracker-matching-rules.md` §2.4, §5). Keyed by shelbi
+    /// id like [`numbers`](Self::numbers); empty when there are no include
+    /// rules.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub matched: std::collections::BTreeMap<String, Vec<String>>,
+    /// Issues on the board although they no longer match the rules, because
+    /// work has started on them (the user's decision U4): shown with a "No
+    /// longer matches" note until they're done or move back to backlog/ready.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub held: std::collections::BTreeSet<String>,
+    /// Issues that left the board because they stopped matching (still open
+    /// on the tracker), with when, kept for [`LEFT_RETENTION`]. A reader that
+    /// finds an issue missing checks here before treating it as gone (plan
+    /// D15): unmatched is not deleted.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub left: std::collections::BTreeMap<String, String>,
+    /// Rules the board couldn't apply as written, with the reason: an exclude
+    /// rule naming something that no longer exists is ignored (U10), project
+    /// conditions without `read:project`. Settings, lint and the board notice
+    /// read these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_notices: Vec<crate::board_rules::RuleNotice>,
+    /// The board rules this board was published under, as written (empty with
+    /// none). With [`rules_resolution`](Self::rules_resolution) and
+    /// [`facts`](Self::facts), what explains any board issue without an API
+    /// call (`Plans/tracker-matching-rules.md` §5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<shelbi_core::matching::BoardRule>,
+    /// The resolution the rules were evaluated with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_resolution: Option<shelbi_core::matching::Resolution>,
+    /// What the rules evaluated for each issue on the board, keyed by shelbi
+    /// id. Empty with no rules.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub facts: std::collections::BTreeMap<String, shelbi_core::matching::IssueFacts>,
+    /// The workflow and agent rules the board rules give each issue on the
+    /// board, for the issues they give any
+    /// ([`crate::board_rules::RulesRead::settings`]). Read through
+    /// [`crate::issue_rules`], never on its own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settings: std::collections::BTreeMap<String, shelbi_core::matching::ResolvedAttrs>,
+    /// How the board was read cold: the repo scan, or (past
+    /// [`crate::github_search::SEARCH_THRESHOLD`] open issues) a search for
+    /// the rules' issues, with whether the search hit its result cap. `None`
+    /// on a backend with one way to read and on an index written before
+    /// search pushdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_strategy: Option<crate::board_rules::StrategyRead>,
 }
+
+/// How long an issue that stopped matching stays in [`BoardIndex::left`]: one
+/// reconcile period, long enough that no reader mistakes it for deleted.
+pub const LEFT_RETENTION: Duration = Duration::from_secs(600);
 
 impl BoardIndex {
     /// Build a fresh index from a board just read from the backend:
@@ -263,7 +323,66 @@ impl BoardIndex {
             // The authenticated login is a daemon-publish concern (captured from
             // the GraphQL board read); a freshly constructed index records none.
             viewer_login: None,
+            // Board-rule state is stamped by the daemon's publish.
+            rules_fingerprint: None,
+            matched: Default::default(),
+            held: Default::default(),
+            left: Default::default(),
+            rule_notices: Vec::new(),
+            rules: Vec::new(),
+            rules_resolution: None,
+            facts: Default::default(),
+            settings: Default::default(),
+            read_strategy: None,
         }
+    }
+
+    /// What the board rules made of this board, for explaining an issue on it
+    /// ([`crate::board_rules::BoardMembership`]). `None` when the board was
+    /// published under no rules.
+    pub fn membership(&self) -> Option<crate::board_rules::BoardMembership> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        Some(crate::board_rules::BoardMembership {
+            rules: self.rules.clone(),
+            resolution: self.rules_resolution.clone().unwrap_or_default(),
+            matched: self.matched.clone(),
+            held: self.held.clone(),
+            facts: self.facts.clone(),
+            settings: self.settings.clone(),
+        })
+    }
+
+    /// The board notice for rules the board couldn't apply (non-blocking), or
+    /// `None` when every rule applies.
+    pub fn rules_notice(&self) -> Option<String> {
+        // A search that hit its result cap comes first: the board is missing
+        // issues the rules match (`Plans/tracker-matching-rules.md` §2.2).
+        let cap = self.read_strategy.as_ref().and_then(|s| s.cap_notice());
+        let rules = match self.rule_notices.as_slice() {
+            [] => None,
+            [one] => Some(one.describe()),
+            many => {
+                let mut rules: Vec<&str> = Vec::new();
+                for n in many {
+                    if !rules.contains(&n.rule.as_str()) {
+                        rules.push(&n.rule);
+                    }
+                }
+                Some(format!("{} board rules can't be applied ({})", rules.len(), rules.join(", ")))
+            }
+        };
+        match (cap, rules) {
+            (Some(cap), Some(rules)) => Some(format!("{cap} · {rules}")),
+            (cap, rules) => cap.or(rules),
+        }
+    }
+
+    /// Whether `id` left this board within [`LEFT_RETENTION`] because it
+    /// stopped matching the rules (it is still open on the tracker).
+    pub fn left_unmatched(&self, id: &str) -> bool {
+        self.left.contains_key(id)
     }
 
     /// Whether this index's stamped identity matches `expected_repo` and the
@@ -737,6 +856,11 @@ pub struct BoardFreshness {
     pub reset: Option<i64>,
     /// Which backend read path produced the index.
     pub read_path: ReadPath,
+    /// Board rules the board couldn't apply, in one line (an ignored broken
+    /// exclude rule, project conditions without access): a non-blocking
+    /// notice appended to the banner ([`BoardIndex::rules_notice`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_notice: Option<String>,
 }
 
 impl BoardFreshness {
@@ -749,6 +873,7 @@ impl BoardFreshness {
             remaining: None,
             reset: None,
             read_path: ReadPath::Unknown,
+            rules_notice: None,
         }
     }
 
@@ -761,6 +886,7 @@ impl BoardFreshness {
             remaining: None,
             reset: None,
             read_path: ReadPath::Unknown,
+            rules_notice: None,
         }
     }
 
@@ -773,6 +899,15 @@ impl BoardFreshness {
     /// - cache fallback → `board 4m cached · no daemon` (distinct from a stale
     ///   index, per review note 2)
     pub fn banner(&self) -> Option<String> {
+        let banner = self.freshness_banner()?;
+        Some(match &self.rules_notice {
+            Some(notice) => format!("{banner} · {notice}"),
+            None => banner,
+        })
+    }
+
+    /// [`banner`](Self::banner) without the rules notice.
+    fn freshness_banner(&self) -> Option<String> {
         let age = self.age_secs.map(format_age);
         match self.source {
             BoardSource::Local | BoardSource::None => None,
@@ -808,6 +943,11 @@ pub struct BoardReport {
     pub state: BoardState,
     /// The freshness envelope for the banner and diagnostics.
     pub freshness: BoardFreshness,
+    /// What the board rules made of the board, from the index
+    /// ([`BoardIndex::membership`]): the issue pane's reason and trace. `None`
+    /// with no rules, and off the index (a local board, a cache fallback).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership: Option<crate::board_rules::BoardMembership>,
 }
 
 /// [`read_board`] with the freshness envelope attached — the read the sidebar,
@@ -835,12 +975,14 @@ pub fn read_board_report_with_cfg(project: &str, cfg: &IssueTrackerConfig) -> Re
         return Ok(BoardReport {
             state: BoardState::Warm(store.list_open()?),
             freshness: BoardFreshness::local(),
+            membership: None,
         });
     }
     let report = remote_board_report(project, cfg);
     Ok(BoardReport {
         state: with_local_half(project, report.state)?,
         freshness: report.freshness,
+        membership: report.membership,
     })
 }
 
@@ -868,13 +1010,15 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
             remaining: idx.remaining,
             reset: idx.reset,
             read_path,
+            rules_notice: idx.rules_notice(),
         };
+        let membership = idx.membership();
         let state = if stale {
             BoardState::Stale(idx.board)
         } else {
             BoardState::Warm(idx.board)
         };
-        return BoardReport { state, freshness };
+        return BoardReport { state, freshness, membership };
     }
     // No index file. Tell "daemon up, not published yet" (Cold) apart from
     // "no daemon" (per-process cache fallback).
@@ -882,6 +1026,7 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
         return BoardReport {
             state: BoardState::Cold,
             freshness: BoardFreshness::none(),
+            membership: None,
         };
     }
     // No daemon: serve this process's snapshot cache (§5). A warm cache is
@@ -900,7 +1045,9 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
                 remaining: None,
                 reset: None,
                 read_path: ReadPath::Unknown,
+                rules_notice: None,
             },
+            membership: None,
         },
         _ => BoardReport {
             state: BoardState::Cold,
@@ -911,7 +1058,9 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
                 remaining: None,
                 reset: None,
                 read_path: ReadPath::Unknown,
+                rules_notice: None,
             },
+            membership: None,
         },
     }
 }
@@ -1220,7 +1369,9 @@ mod tests {
                 remaining: Some(4000),
                 reset: Some(1_793_000_000),
                 read_path: ReadPath::RestFallback,
+                rules_notice: None,
             },
+            membership: None,
         };
         let expected = serde_json::json!({
             "state": { "stale": [{
@@ -1446,6 +1597,7 @@ mod tests {
             backend: IssueTrackerBackend::Github,
             github: Some(GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         }
@@ -1456,6 +1608,7 @@ mod tests {
     fn index_aged(board: Vec<IssueFile>, secs_ago: i64, stale: bool) -> BoardIndex {
         let fetched_at = (Utc::now() - chrono::Duration::seconds(secs_ago)).to_rfc3339();
         BoardIndex {
+            settings: Default::default(),
             board,
             numbers: std::collections::BTreeMap::new(),
             last_cold_read: Some(fetched_at.clone()),
@@ -1473,6 +1626,15 @@ mod tests {
             repo: Some(github_board_repo("owner/repo")),
             schema_version: BOARD_INDEX_SCHEMA_VERSION,
             viewer_login: None,
+            rules_fingerprint: None,
+            matched: Default::default(),
+            held: Default::default(),
+            left: Default::default(),
+            rule_notices: Vec::new(),
+            rules: Vec::new(),
+            rules_resolution: None,
+            facts: Default::default(),
+            read_strategy: None,
         }
     }
 
@@ -2095,6 +2257,7 @@ mod tests {
             remaining: None,
             reset: None,
             read_path: ReadPath::Graphql,
+            rules_notice: None,
         };
         assert_eq!(warm.banner().as_deref(), Some("board 12s"));
         // stale + reset → the plan's exact shape (time is local, so just check the shape)
@@ -2105,6 +2268,7 @@ mod tests {
             remaining: Some(50),
             reset: Some(1_800_000_000),
             read_path: ReadPath::Graphql,
+            rules_notice: None,
         };
         let b = stale.banner().unwrap();
         assert!(b.starts_with("board 4m stale · quota resets "), "{b}");
@@ -2116,6 +2280,7 @@ mod tests {
             remaining: None,
             reset: None,
             read_path: ReadPath::Unknown,
+            rules_notice: None,
         };
         assert_eq!(cache.banner().as_deref(), Some("board cached · no daemon"));
     }

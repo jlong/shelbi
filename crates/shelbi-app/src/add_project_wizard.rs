@@ -1192,6 +1192,13 @@ impl Wizard {
                 self.step_choice(self.focus, forward);
                 Action::Stay
             }
+            // Which issues belong on this board?: the arrows pick.
+            Key::Up | Key::Down | Key::Left | Key::Right
+                if bare && !in_text && self.screen == Screen::Issues && self.flow.step() == FlowStep::BoardIssues =>
+            {
+                self.flow.step_starter(matches!(chord.code, Key::Down | Key::Right));
+                Action::Stay
+            }
             // The arrows move between the chooser's rows.
             Key::Up | Key::Down | Key::Left | Key::Right if bare && !in_text && matches!(self.focus, Focus::Tracker(_)) => {
                 let forward = matches!(chord.code, Key::Down | Key::Right);
@@ -1297,6 +1304,7 @@ pub fn prose(warning: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracker_connect::starter::StarterKind;
     use crate::github_setup::{fixture as github_fixture, GithubRequest};
     use crate::linear_setup::{fixture as linear_fixture, Filter, LinearRequest, TEAM_REQUIRED};
     use crate::new_project::github_config;
@@ -1965,6 +1973,9 @@ mod tests {
         assert_eq!(w.flow().error().as_deref(), Some("gh is not signed in"));
         w.primary();
         signed_in(&mut w);
+        assert_eq!(w.flow().step(), FlowStep::BoardIssues);
+        assert_eq!(w.flow().starter_count(StarterKind::Everything), None, "a new project counts nothing");
+        w.primary();
         assert_eq!(w.flow().step(), FlowStep::AgentRules);
         assert_eq!(w.flow().heading(), "How should agents handle issues created in GitHub?");
         assert_eq!(w.flow().rules(), NEW_PROJECT_RULES, "today's rules");
@@ -1986,6 +1997,8 @@ mod tests {
         w.flow_mut().set_repo("acme/app");
         w.primary();
         signed_in(&mut w);
+        w.flow_mut().select_starter(StarterKind::Mine);
+        w.primary();
         let rules = AgentRules { require_review: true, assigned_only: false };
         w.flow_mut().set_rules(rules);
         w.primary();
@@ -1995,6 +2008,8 @@ mod tests {
         assert_eq!(w.back(), Action::Stay);
         assert_eq!((w.screen(), w.flow().step()), (Screen::Issues, FlowStep::AgentRules), "back to the rules");
         assert_eq!(w.flow().rules(), rules);
+        w.back();
+        assert_eq!((w.flow().step(), w.flow().starter().kind()), (FlowStep::BoardIssues, StarterKind::Mine));
         w.back();
         assert_eq!(w.flow().step(), FlowStep::ChooseProject);
         assert_eq!(w.flow().repo(), "acme/app");
@@ -2011,11 +2026,13 @@ mod tests {
         assert_eq!(w.flow().step(), FlowStep::ChooseProject, "the Connected chooser's Continue");
         assert_eq!(w.flow().repo(), "acme/app");
         w.primary();
-        assert_eq!(w.flow().step(), FlowStep::AgentRules, "the repo passed already");
+        assert_eq!(w.flow().step(), FlowStep::BoardIssues, "the repo passed already");
+        w.primary();
         w.primary();
         assert_eq!((w.screen(), w.mode()), (Screen::Settings, ConfigMode::Global));
         let Action::Create(request) = w.primary() else { panic!("Create Project") };
-        let mut want = github_config("acme/app").unwrap();
+        let mut want = w.flow().starter().github("acme/app").config(&IssueTrackerConfig::default());
+        assert_eq!(want.github.as_ref().unwrap().rules[0].name, "Assigned to me");
         want.agent_rules = rules;
         assert_eq!(request.plan.issue_tracker, want);
     }
@@ -2028,7 +2045,9 @@ mod tests {
         w.primary();
         signed_in(&mut w);
         w.primary();
+        w.primary();
         assert_eq!(w.screen(), Screen::Settings);
+        w.back();
         w.back();
         w.back();
         w.back();
@@ -2111,7 +2130,8 @@ mod tests {
         w.flow_mut().linear_mut().select_filter(Filter::Project, Some("Shelbi"));
         w.primary();
         run_reads(&mut w, github_fixture::answer, &linear);
-        assert_eq!(w.flow().step(), FlowStep::AgentRules);
+        assert_eq!(w.flow().step(), FlowStep::BoardIssues);
+        w.primary();
         assert_eq!(w.flow().heading(), "How should agents handle issues created in Linear?");
         w.primary();
         assert_eq!(w.screen(), Screen::Settings);
@@ -2162,8 +2182,8 @@ mod tests {
         };
         let old_linear = IssuesChoice::linear_with(linear.clone());
         for (choice, old) in [
-            (TrackerChoice::Github { repo: "acme/app".into() }, gh.config()),
-            (TrackerChoice::Linear(linear), old_linear.linear().config()),
+            (TrackerChoice::github("acme/app"), gh.config()),
+            (TrackerChoice::Linear(linear.with_filters_as_rules()), old_linear.linear().config()),
         ] {
             let new = ConnectTracker::new(choice, false).with_rules(NEW_PROJECT_RULES).config(&IssueTrackerConfig::default());
             assert_eq!(new, old);

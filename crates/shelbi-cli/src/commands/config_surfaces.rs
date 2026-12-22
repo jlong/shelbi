@@ -150,9 +150,18 @@ pub fn inventory(projects: &[String]) -> Result<Inventory> {
     Ok(inventory)
 }
 
-pub fn lint_live(projects: &[String]) -> Result<LintReport> {
+/// How `config lint` may check board rules against the tracker: `Live` asks
+/// GitHub when its last name check is stale, `Offline` uses only that check
+/// (and says so when it can't vouch for the names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackerLint {
+    Live,
+    Offline,
+}
+
+pub fn lint_live(projects: &[String], tracker: TrackerLint) -> Result<LintReport> {
     let inventory = inventory(projects)?;
-    let result = lint_inventory(&inventory, None);
+    let result = lint_inventory(&inventory, None, tracker);
     let _ = fs::remove_dir_all(&inventory.staged_dir);
     result
 }
@@ -171,7 +180,11 @@ pub fn live_entries(projects: &[String]) -> Result<Vec<InventoryEntry>> {
     Ok(entries)
 }
 
-pub fn lint_staged(staged: &Path, selected_projects: Option<&[String]>) -> Result<LintReport> {
+pub fn lint_staged(
+    staged: &Path,
+    selected_projects: Option<&[String]>,
+    tracker: TrackerLint,
+) -> Result<LintReport> {
     let manifest_path = staged.join(MANIFEST_FILE);
     let text = fs::read_to_string(&manifest_path).with_context(|| {
         format!(
@@ -211,7 +224,7 @@ pub fn lint_staged(staged: &Path, selected_projects: Option<&[String]>) -> Resul
         entry.canonical_path = checked_candidate(staged, &entry.candidate_path)?;
     }
     augment_staged_entries(staged, &mut inventory.entries)?;
-    lint_inventory(&inventory, selected_projects)
+    lint_inventory(&inventory, selected_projects, tracker)
 }
 
 fn augment_staged_entries(stage: &Path, entries: &mut Vec<InventoryEntry>) -> Result<()> {
@@ -737,6 +750,7 @@ fn absolute(path: PathBuf) -> Result<PathBuf> {
 fn lint_inventory(
     inventory: &Inventory,
     selected_projects: Option<&[String]>,
+    tracker: TrackerLint,
 ) -> Result<LintReport> {
     let stage = &inventory.staged_dir;
     let mut entries: Vec<&InventoryEntry> = inventory
@@ -779,7 +793,7 @@ fn lint_inventory(
         .filter_map(|e| e.scope.strip_prefix("project:").map(str::to_string))
         .collect();
     for project in project_names {
-        lint_project(&project, &entries, &texts, &mut diagnostics);
+        lint_project(&project, &entries, &texts, tracker, &mut diagnostics);
     }
     diagnostics.sort_by(|a, b| {
         (&a.file, a.location.line, a.location.column, &a.code).cmp(&(
@@ -937,6 +951,7 @@ fn lint_project(
     project: &str,
     entries: &[&InventoryEntry],
     texts: &HashMap<String, String>,
+    tracker: TrackerLint,
     out: &mut Vec<Diagnostic>,
 ) {
     let global_id = format!("project.{project}.registration");
@@ -1198,6 +1213,24 @@ fn lint_project(
                 }
             }
             Err(e) => push_parse(entry, "WORKFLOW_INVALID", e, out),
+        }
+    }
+
+    if let Some(project_config) = &registration {
+        let entry = find_entry(entries, &global_id).or_else(|| find_entry(entries, &shared_id));
+        if let Some(entry) = entry {
+            let text = texts.get(&entry.logical_id).map(String::as_str).unwrap_or_default();
+            let workflows: Vec<String> = workflow_names.keys().cloned().collect();
+            lint_board_rules(
+                entry,
+                text,
+                project,
+                project_config,
+                &workflows,
+                statuses.as_ref(),
+                tracker,
+                out,
+            );
         }
     }
 
@@ -1560,6 +1593,57 @@ fn find_entry<'a>(entries: &'a [&InventoryEntry], logical_id: &str) -> Option<&'
         .find(|entry| entry.logical_id == logical_id)
 }
 
+/// The board-rule findings for a project (`Plans/tracker-matching-rules.md`
+/// §4.5), from [`super::tracker_rules::lint_findings`]: the codes that need
+/// nothing from the tracker, and the name checks against it.
+#[allow(clippy::too_many_arguments)]
+fn lint_board_rules(
+    entry: &InventoryEntry,
+    text: &str,
+    project: &str,
+    config: &Project,
+    workflows: &[String],
+    statuses: Option<&ProjectStatuses>,
+    tracker: TrackerLint,
+    out: &mut Vec<Diagnostic>,
+) {
+    use shelbi_core::matching::DiagnosticLevel;
+    let findings = super::tracker_rules::lint_findings(
+        project,
+        config,
+        Some(workflows),
+        statuses,
+        tracker == TrackerLint::Offline,
+    );
+    for finding in findings {
+        let severity = match finding.level {
+            DiagnosticLevel::Error => Severity::Error,
+            DiagnosticLevel::Warning | DiagnosticLevel::Hint => Severity::Warning,
+        };
+        let location = finding
+            .rule
+            .as_deref()
+            .and_then(|rule| locate_rule(text, rule))
+            .unwrap_or_else(|| locate_key(text, "rules"));
+        out.push(diag(entry, severity, finding.code, finding.message, None, location));
+    }
+}
+
+/// The `- name: <rule>` line of a board rule, when the file has one.
+fn locate_rule(text: &str, rule: &str) -> Option<Location> {
+    text.lines().enumerate().find_map(|(i, line)| {
+        let trimmed = line.trim_start();
+        let rest = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
+        let value = rest.strip_prefix("name:")?.trim();
+        let value = value.split(" #").next().unwrap_or(value).trim();
+        let value = value.trim_matches(|c| c == '"' || c == '\'');
+        value.eq_ignore_ascii_case(rule.trim()).then(|| Location {
+            line: i + 1,
+            column: line.len() - trimmed.len() + 1,
+        })
+    })
+}
+
 pub(crate) fn locate_key(text: &str, key: &str) -> Location {
     for (line_index, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
@@ -1763,6 +1847,19 @@ pub fn render_human(report: &LintReport) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_board_rule_finding_points_at_its_name_line() {
+        let text = concat!(
+            "issue_tracker:\n  github:\n    rules:\n",
+            "      - name: My work\n        match: { assignee: me }\n",
+            "      - name: \"Private\" # hidden\n        exclude: true\n",
+        );
+        assert_eq!(locate_rule(text, "my work"), Some(Location { line: 4, column: 7 }));
+        assert_eq!(locate_rule(text, "Private"), Some(Location { line: 6, column: 7 }));
+        assert_eq!(locate_rule(text, "Nope"), None);
+    }
+
     use super::*;
 
     fn fake_entry(id: &str, format: SurfaceFormat) -> InventoryEntry {

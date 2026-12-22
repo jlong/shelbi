@@ -150,6 +150,10 @@ pub enum CommandKind {
         workflow: Option<String>,
         status: Option<String>,
         top: bool,
+        /// The board rule a tracker issue is created under and the values
+        /// picked for it (the dialog's Board rule picker); empty for the
+        /// default rule.
+        rule_ask: shelbi_proto::control::RuleAsk,
     },
     /// Open the New task dialog (the palette's New Issue, the board's `n`
     /// and its New issue button).
@@ -354,6 +358,7 @@ impl CommandKind {
                 workflow,
                 status,
                 top,
+                rule_ask,
             } => Effect::Mutate(Mutation::AddIssue {
                 project: p(),
                 title: title.clone(),
@@ -361,6 +366,7 @@ impl CommandKind {
                 workflow: workflow.clone(),
                 status: status.clone(),
                 top: *top,
+                rule_ask: rule_ask.clone(),
             }),
             CommandKind::NewIssue => Effect::NewIssue { project: p() },
             CommandKind::ConnectTracker => Effect::ConnectTracker { project: p() },

@@ -8,6 +8,7 @@ pub mod github;
 pub mod home;
 pub mod integration;
 pub mod login_env;
+pub mod matching;
 pub mod model;
 pub mod nav;
 pub mod opencode;

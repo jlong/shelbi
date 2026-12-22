@@ -412,13 +412,11 @@ fn print_issue_tracker_plan(tracker: &IssueTrackerConfig) {
         }
         IssueTrackerBackend::Linear => {
             let conn = tracker.linear.clone().unwrap_or_default();
-            let mut line = format!("✓ issue tracker: Linear (team {}", conn.team);
-            for (what, value) in [("project", conn.project_ref()), ("label", conn.label_ref()), ("assignee", conn.assignee_ref())] {
-                if let Some(value) = value {
-                    line.push_str(&format!(", {what} {value}"));
-                }
+            let line = format!("✓ issue tracker: Linear (team {})", conn.team);
+            println!("{line}");
+            for rule in &conn.rules {
+                println!("  board rule: {} ({})", rule.name, shelbi_core::matching::describe_condition(&rule.matcher));
             }
-            println!("{line})");
         }
         _ => println!("✓ issue tracker: file system (local markdown)"),
     }
@@ -724,14 +722,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(plan.issue_tracker.connection_blocks(), vec!["linear"], "the GitHub origin isn't written too");
-        assert_eq!(plan.issue_tracker.linear, Some(conn("Bug")));
+        // The flags are written as one board rule, not the older filter fields.
+        let linear = plan.issue_tracker.linear.clone().unwrap();
+        assert_eq!(linear, conn("Bug").with_filters_as_rules());
+        assert_eq!(linear.rules[0].name, "Labelled Bug, assigned to me");
 
         let slug = project_create::create_project(&plan, Attempt::New, &mut project_create::NullReporter).unwrap();
         let yaml = std::fs::read_to_string(temp.path().join("home/projects").join(format!("{slug}.yaml"))).unwrap();
         assert!(yaml.contains("backend: linear") && yaml.contains("team: eng"), "{yaml}");
         assert!(!yaml.contains("github:"), "{yaml}");
+        let linear = shelbi_state::load_project(&slug).unwrap().issue_tracker.linear.unwrap();
+        assert!(!linear.has_legacy_filters() && linear.rules.len() == 1, "{yaml}");
         let cache = temp.path().join("home/projects").join(&slug).join("linear.json");
-        assert!(std::fs::read_to_string(cache).unwrap().contains("label-bug"), "filters cached at creation");
+        assert!(std::fs::read_to_string(cache).unwrap().contains("team-eng"), "the team cached at creation");
     }
 
     #[test]
@@ -815,7 +818,7 @@ mod tests {
         assert_eq!(w.primary(), Action::Stay);
         assert_eq!(w.primary(), Action::Stay);
         // The chooser, Choose your GitHub project, the agent rules.
-        for _ in 0..3 {
+        for _ in 0..4 {
             assert_eq!(w.screen(), Screen::Issues);
             assert_eq!(w.primary(), Action::Stay);
             loop {

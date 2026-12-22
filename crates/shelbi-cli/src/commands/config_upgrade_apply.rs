@@ -417,6 +417,11 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
         || id.ends_with(".registration.shared")
         || id.ends_with(".registration.local")
     {
+        // The legacy Linear filters -> one board rule. A comment-preserving
+        // edit of its own; the structural rewrite below re-reads the file.
+        if codes.contains(super::config_upgrade::LINEAR_LEGACY_FILTERS_CODE) {
+            heal_linear_legacy_filters(entry, applied);
+        }
         heal_registration(entry, &codes, applied);
     } else if id.ends_with(".statuses") {
         heal_statuses(entry, applied);
@@ -434,6 +439,30 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
 
 // ---------------------------------------------------------------------------
 // Project registration YAML — structural mutation
+
+/// Write a Linear block's legacy filters as the board rule they meant
+/// ([`shelbi_state::tracker_config::migrate_legacy_linear_filters`]): same
+/// board, comments kept. A file that no longer has them is left alone.
+fn heal_linear_legacy_filters(entry: &InventoryEntry, applied: &mut Vec<AppliedChange>) {
+    let path = &entry.canonical_path;
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Some(out) = shelbi_state::tracker_config::migrate_legacy_linear_filters(&text) else {
+        return;
+    };
+    if let Err(e) = write_atomic(path, &out) {
+        eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
+        return;
+    }
+    record(
+        applied,
+        entry,
+        super::config_upgrade::LINEAR_LEGACY_FILTERS_CODE,
+        path,
+        "linear filters->rules".into(),
+    );
+}
 
 fn heal_registration(entry: &InventoryEntry, codes: &BTreeSet<&str>, applied: &mut Vec<AppliedChange>) {
     let path = &entry.canonical_path;
@@ -1904,6 +1933,69 @@ wiki:
         // Idempotent.
         let report2 = detect(&["demo".to_string()]).unwrap();
         assert!(apply_auto_heal(&["demo".to_string()], &report2).is_empty());
+    }
+
+    #[test]
+    fn legacy_linear_filters_heal_to_a_rule_with_the_same_board() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = fresh_home();
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        guard.set("SHELBI_HOME", &home);
+        guard.remove("SHELBI_HUB_SOCK");
+
+        let legacy = "\
+name: demo
+repo: /tmp/demo
+machines:
+- name: hub
+  kind: local
+  work_dir: /tmp/demo
+orchestrator:
+  runner: claude
+agent_runners:
+  claude:
+    command: claude
+issue_tracker:
+  backend: linear
+  linear:
+    team: ENG # the engineering team
+    project: Shelbi
+    label: shelbi
+    assignee: me
+";
+        let path = home.join("projects/demo.yaml");
+        std::fs::write(&path, legacy).unwrap();
+        let before = shelbi_state::load_project("demo").unwrap().issue_tracker.effective_rules();
+        assert_eq!(before.len(), 1);
+
+        let report = detect(&["demo".to_string()]).unwrap();
+        let found = report
+            .findings
+            .iter()
+            .find(|f| f.code == super::super::config_upgrade::LINEAR_LEGACY_FILTERS_CODE)
+            .expect("found");
+        assert_eq!(found.classification, Classification::AutoHeal);
+        let applied = apply_auto_heal(&["demo".to_string()], &report);
+        assert!(
+            applied.iter().any(|c| c.code == super::super::config_upgrade::LINEAR_LEGACY_FILTERS_CODE),
+            "{applied:?}"
+        );
+
+        // On disk: a rule, no legacy keys, the comment kept, the same board.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("team: ENG # the engineering team"), "{text}");
+        assert!(text.contains("rules:"), "{text}");
+        assert!(!text.contains("\n    label: shelbi"), "{text}");
+        let project = shelbi_state::load_project("demo").unwrap();
+        let linear = project.issue_tracker.linear.as_ref().unwrap();
+        assert!(!linear.has_legacy_filters());
+        assert_eq!(project.issue_tracker.effective_rules(), before);
+
+        // Already migrated: no finding, no change.
+        let report2 = detect(&["demo".to_string()]).unwrap();
+        assert!(!report2.findings.iter().any(|f| f.code.starts_with("LINEAR_LEGACY")), "{:?}", report2.findings);
+        assert!(apply_auto_heal(&["demo".to_string()], &report2).is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

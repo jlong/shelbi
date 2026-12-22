@@ -183,9 +183,11 @@ fn board_read_round_trips() {
             display_name: Some("Shelbi".into()),
             workspaces: vec!["alpha".into(), "beta".into()],
             ownership: OwnershipGate::RequireAssignee("jlong".into()),
+            start_rules: Default::default(),
             remote_search: true,
             tracker: shelbi_core::IssueTrackerBackend::Github,
             connection: None,
+            new_issue: None,
         }),
         state_snapshot: Some(shelbi_state::State {
             workspace_filter: Some("alpha".into()),
@@ -204,6 +206,7 @@ fn board_read_round_trips() {
             next_alert_at: "2026-11-15T12:00:00Z".parse().unwrap(),
             workspace: Some("alpha".into()),
         }]),
+        membership: None,
     };
     // The workflow's own form is its on-disk YAML shape, pinned by
     // shelbi-core's workflow round-trip tests; this pins the envelope
@@ -272,6 +275,7 @@ fn board_read_round_trips() {
         }),
         board: BoardOutcome::Failed("refresh failed: x".into()),
         estimates: None,
+        membership: None,
     };
     assert_round_trip(
         &cold,

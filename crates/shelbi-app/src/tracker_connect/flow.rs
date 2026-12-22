@@ -15,8 +15,8 @@
 //!                     (Add API key /
 //!                      Sign in to GitHub)
 //!
-//!  Choose project ──▶ Agent rules ──▶ Review import ──▶ Importing
-//!                ◀──Back──       ◀──Back──
+//!  Choose project ──▶ Board issues ──▶ Agent rules ──▶ Review import ──▶ Importing
+//!                ◀──Back──        ◀──Back──       ◀──Back──
 //! ```
 //!
 //! No step shows a counter: every footer is Back and the primary button,
@@ -46,6 +46,12 @@
 //!   choice can be connected; it runs the connection's own preflight
 //!   ([`FlowRequest::Github`] / [`FlowRequest::Linear`]) and moves on when
 //!   that passes, or shows why it didn't.
+//! - **Board issues** (`Plans/tracker-matching-rules.md` §4.3): the board
+//!   rule the connection starts with ([`Starter`]): everything (no rules,
+//!   the preselection), what's assigned to the account, or what has a label.
+//!   Each option says how many open issues it holds, from the same reads
+//!   Review import makes (a new project has no count: nothing imports yet).
+//!   Any other rule is Settings' Board rules card's.
 //! - **Agent rules** (04-agent-rules): the project's [`AgentRules`]
 //!   (`issue_tracker.agent_rules`), two switches (both on for a project
 //!   with no tracker yet), written with the connection.
@@ -72,11 +78,12 @@
 
 use shelbi_core::{IssueTrackerBackend, IssueTrackerConfig};
 
+use super::starter::{self, Starter, StarterKind};
 use super::{
     import_copy, move_copy, ConnectError, ConnectTracker, Connected, ImportPreview, MoveFailed, Moved, TrackerChoice,
 };
 use crate::github_setup::{GithubAnswer, GithubAuth, GithubChoice, GithubRequest, REPO_REQUIRED};
-use crate::linear_setup::{KeyState, LinearAnswer, LinearChoice, LinearRequest, Loadable, TEAM_REQUIRED};
+use crate::linear_setup::{Filter, KeyState, LinearAnswer, LinearChoice, LinearRequest, Loadable, TEAM_REQUIRED};
 use crate::new_project::{github_config, Tracker};
 
 /// The chooser's heading and the line under it. (No note under the cards:
@@ -158,6 +165,8 @@ pub enum Step {
     /// to sign the GitHub CLI in.
     Authorize,
     ChooseProject,
+    /// Which issues belong on the board: the starter board rule.
+    BoardIssues,
     AgentRules,
     ReviewImport,
     Importing,
@@ -231,10 +240,11 @@ pub enum Apply {
     Refused(ConnectError),
 }
 
-/// The Review import step's read of what the import would bring in.
+/// A read of what an import would bring in: the Review import step's, and
+/// the counts beside the Board issues step's options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preview {
-    /// Not asked for (any step before Review import).
+    /// Not asked for.
     Idle,
     /// Asked for: [`TrackerFlow::due`] hands it to the host next.
     Wanted,
@@ -351,10 +361,14 @@ pub struct TrackerFlow {
     /// Continue was pressed on Choose project: the step moves on when the
     /// preflight it started passes.
     advancing: bool,
+    /// The board rule the connection starts with, and the repository or team
+    /// its label was picked for.
+    starter: Starter,
+    starter_source: String,
     rules: AgentRules,
-    /// The Review import step's read, and the connection it was read for.
-    preview: Preview,
-    preview_for: Option<TrackerChoice>,
+    /// The reads of what an import would bring in, by the connection each
+    /// was read for.
+    previews: Vec<(TrackerChoice, Preview)>,
     /// The local board's issues, and whether Import moves them first.
     local: LocalIssues,
     /// Local issues on workflows that keep them on Shelbi's board: the
@@ -396,9 +410,10 @@ impl Default for TrackerFlow {
             github: GithubChoice::default(),
             linear: LinearChoice::default(),
             advancing: false,
+            starter: Starter::default(),
+            starter_source: String::new(),
             rules: DEFAULT_RULES,
-            preview: Preview::Idle,
-            preview_for: None,
+            previews: Vec::new(),
             local: LocalIssues::Idle,
             staying: 0,
             move_on: true,
@@ -768,6 +783,7 @@ impl TrackerFlow {
                 _ => GITHUB_AUTH_HEADING.into(),
             },
             Step::ChooseProject => format!("Choose your {name} project"),
+            Step::BoardIssues => starter::HEADING.into(),
             Step::AgentRules => format!("How should agents handle issues created in {name}?"),
             Step::ReviewImport => "Review your first import".into(),
             Step::Importing => "Importing your issues".into(),
@@ -788,11 +804,12 @@ impl TrackerFlow {
                 Some(Tracker::Linear) => "Select the team whose issues you want to work on in Shelbi.".into(),
                 _ => "Connect the project whose issues you want to work on in Shelbi.".into(),
             },
+            Step::BoardIssues => starter::SUBHEADING.into(),
             Step::AgentRules => format!("These rules apply only to new issues imported from {name}."),
             // With local issues the move card says what becomes of them.
-            Step::ReviewImport if self.offers_move() => format!("Import from {}.", self.source_name()),
+            Step::ReviewImport if self.offers_move() => format!("Import from {}.", self.import_source()),
             Step::ReviewImport => {
-                format!("Import from {}. Your existing Shelbi tasks stay on this board.", self.source_name())
+                format!("Import from {}. Your existing Shelbi tasks stay on this board.", self.import_source())
             }
             Step::Importing => format!("Connecting {} and preparing your board.", self.source_name()),
         }
@@ -808,6 +825,16 @@ impl TrackerFlow {
                 conn.project.clone().filter(|p| !p.trim().is_empty()).unwrap_or(conn.team)
             }
             _ => String::new(),
+        }
+    }
+
+    /// [`Self::source_name`] with the starter rule that narrows it
+    /// (`acme/app (Labelled bug)`).
+    fn import_source(&self) -> String {
+        let source = self.source_name();
+        match self.starter.kind() {
+            StarterKind::Everything => source,
+            kind => format!("{source} ({})", self.starter.title(kind, &source)),
         }
     }
 
@@ -849,18 +876,128 @@ impl TrackerFlow {
         &mut self.linear
     }
 
-    /// The connection as picked, `None` while it can't be one (no tracker,
-    /// an empty or malformed repo, a Linear choice with no team or key).
+    /// The connection as picked, with its starter board rule; `None` while
+    /// it can't be one (no tracker, an empty or malformed repo, a Linear
+    /// choice with no team or key).
     pub fn wanted(&self) -> Option<TrackerChoice> {
+        self.choice_with(&self.starter)
+    }
+
+    fn choice_with(&self, starter: &Starter) -> Option<TrackerChoice> {
         match self.tracker? {
-            Tracker::Github => github_config(self.github.repo()).ok().map(|_| TrackerChoice::Github {
-                repo: self.github.repo().to_string(),
-            }),
+            Tracker::Github => github_config(self.github.repo()).ok().map(|_| starter.github(self.github.repo())),
             Tracker::Linear => {
                 let conn = self.linear.connection();
-                (!self.linear.needs_key() && conn.team_ref().is_some()).then_some(TrackerChoice::Linear(conn))
+                (!self.linear.needs_key() && conn.team_ref().is_some()).then(|| starter.linear(&conn))
             }
             Tracker::FileSystem => None,
+        }
+    }
+
+    // ---- Board issues -----------------------------------------------------
+
+    /// The board rule the connection starts with.
+    pub fn starter(&self) -> &Starter {
+        &self.starter
+    }
+
+    /// Pick an option of the Board issues step.
+    pub fn select_starter(&mut self, kind: StarterKind) {
+        if self.step == Step::BoardIssues {
+            self.error = None;
+            self.starter.select(kind);
+            self.want_counts();
+        }
+    }
+
+    /// An arrow key on the step's options.
+    pub fn step_starter(&mut self, forward: bool) {
+        let mut starter = self.starter.clone();
+        starter.step(forward);
+        self.select_starter(starter.kind());
+    }
+
+    /// Pick the label option's label.
+    pub fn select_starter_label(&mut self, label: &str) {
+        if self.step == Step::BoardIssues {
+            self.error = None;
+            self.starter.set_label(label);
+            self.want_counts();
+        }
+    }
+
+    /// The labels the label option offers: the repository's, or the Linear
+    /// team's.
+    pub fn starter_labels(&self) -> Loadable<Vec<String>> {
+        match self.tracker {
+            Some(Tracker::Github) => self.github.labels(),
+            Some(Tracker::Linear) => match self.linear.filter_options(Filter::Label) {
+                // The first row is Any.
+                Loadable::Loaded(rows) => Loadable::Loaded(rows.into_iter().skip(1).map(|r| r.value).collect()),
+                Loadable::Idle => Loadable::Idle,
+                Loadable::Loading => Loadable::Loading,
+                Loadable::Failed(why) => Loadable::Failed(why),
+            },
+            _ => Loadable::Idle,
+        }
+    }
+
+    /// Read the labels again after a failure (the step's Retry).
+    pub fn retry_starter_labels(&mut self) {
+        match self.tracker {
+            Some(Tracker::Github) => self.github.want_labels(),
+            Some(Tracker::Linear) => self.linear.retry(),
+            _ => {}
+        }
+    }
+
+    /// An option's words.
+    pub fn starter_title(&self, kind: StarterKind) -> String {
+        self.starter.title(kind, &self.source_name())
+    }
+
+    /// How many open issues an option holds, once read.
+    pub fn starter_count(&self, kind: StarterKind) -> Option<usize> {
+        let open_of = |choice: Option<TrackerChoice>| match self.preview_of(&choice?) {
+            Preview::Loaded(p) => Some(p),
+            _ => None,
+        };
+        let everything = || open_of(self.choice_with(&Starter::default()));
+        match kind {
+            StarterKind::Everything => everything().map(|p| p.open),
+            StarterKind::Mine => everything().map(|p| p.mine),
+            StarterKind::Labelled => {
+                let mut starter = self.starter.clone();
+                starter.select(StarterKind::Labelled);
+                starter.ready().then(|| open_of(self.choice_with(&starter)).map(|p| p.open)).flatten()
+            }
+        }
+    }
+
+    /// Reaching the step: its labels and counts, and a label picked for
+    /// another repository or team forgotten.
+    fn enter_board_issues(&mut self) {
+        let source = self.move_target();
+        if source != self.starter_source {
+            self.starter.clear_label();
+            self.starter_source = source;
+        }
+        if self.tracker == Some(Tracker::Github) {
+            self.github.want_labels();
+        }
+        self.want_counts();
+        self.step = Step::BoardIssues;
+    }
+
+    /// Read the counts the step shows: everything's (which counts the
+    /// account's too), and the picked label's.
+    fn want_counts(&mut self) {
+        if self.new_project {
+            return;
+        }
+        self.want_preview(self.choice_with(&Starter::default()));
+        if self.starter.kind() == StarterKind::Labelled && self.starter.ready() {
+            self.want_preview(self.wanted());
         }
     }
 
@@ -898,48 +1035,53 @@ impl TrackerFlow {
 
     // ---- Review import ----------------------------------------------------
 
-    /// The Review import step's read.
+    /// The Review import step's read: the connection as picked's.
     pub fn preview(&self) -> &Preview {
-        &self.preview
+        match self.wanted() {
+            Some(choice) => self.preview_of(&choice),
+            None => &Preview::Idle,
+        }
+    }
+
+    fn preview_of(&self, choice: &TrackerChoice) -> &Preview {
+        self.previews.iter().find(|(c, _)| c == choice).map_or(&Preview::Idle, |(_, p)| p)
     }
 
     /// The preview, once read.
     pub fn previewed(&self) -> Option<&ImportPreview> {
-        match &self.preview {
+        match self.preview() {
             Preview::Loaded(p) => Some(p),
             _ => None,
         }
     }
 
-    /// Ask for the preview of the current choice unless it's read (or being
-    /// read) already: on reaching Review import, and on Retry.
-    fn want_preview(&mut self) {
-        let choice = self.wanted();
-        let fresh = choice.is_some() && self.preview_for == choice;
-        match self.preview {
-            Preview::Loaded(_) | Preview::Loading | Preview::Wanted if fresh => {}
-            _ => {
-                self.preview = Preview::Wanted;
-                self.preview_for = choice;
-            }
+    /// Ask for `choice`'s preview unless it's read (or being read) already:
+    /// on reaching the steps that show it, and on Retry.
+    fn want_preview(&mut self, choice: Option<TrackerChoice>) {
+        let Some(choice) = choice else { return };
+        match self.previews.iter_mut().find(|(c, _)| *c == choice) {
+            Some((_, Preview::Loaded(_) | Preview::Loading | Preview::Wanted)) => {}
+            Some((_, preview)) => *preview = Preview::Wanted,
+            None => self.previews.push((choice, Preview::Wanted)),
         }
     }
 
     /// The failed read's Retry.
     pub fn retry_preview(&mut self) {
-        if self.step == Step::ReviewImport && matches!(self.preview, Preview::Failed(_)) {
-            self.preview = Preview::Idle;
-            self.want_preview();
+        if self.step == Step::ReviewImport && matches!(self.preview(), Preview::Failed(_)) {
+            self.want_preview(self.wanted());
         }
     }
 
-    /// The answer to a [`FlowRequest::Preview`]. An answer for a choice that
-    /// has since changed is dropped.
+    /// The answer to a [`FlowRequest::Preview`]. An answer nothing waits for
+    /// is dropped.
     pub fn preview_answer(&mut self, choice: &TrackerChoice, result: Result<ImportPreview, String>) {
-        if self.preview != Preview::Loading || self.preview_for.as_ref() != Some(choice) {
+        let Some((_, preview)) =
+            self.previews.iter_mut().find(|(c, p)| c == choice && *p == Preview::Loading)
+        else {
             return;
-        }
-        self.preview = match result {
+        };
+        *preview = match result {
             Ok(p) => Preview::Loaded(p),
             Err(why) => Preview::Failed(why),
         };
@@ -1152,12 +1294,13 @@ impl TrackerFlow {
                 };
                 !blocked && self.wanted().is_some()
             }
+            Step::BoardIssues => self.starter.ready(),
             Step::AgentRules => true,
             // The count is in the button: it waits for the read (a failed
             // read can still import, or Retry), and for the local count (so
             // the move card shows before Import can be pressed).
             Step::ReviewImport => {
-                matches!(self.preview, Preview::Loaded(_) | Preview::Failed(_))
+                matches!(self.preview(), Preview::Loaded(_) | Preview::Failed(_))
                     && !matches!(self.local, LocalIssues::Wanted | LocalIssues::Loading)
             }
             Step::Importing => {
@@ -1232,7 +1375,7 @@ impl TrackerFlow {
         self.advancing = false;
         if self.step == Step::ChooseProject && self.verified() && self.wanted().is_some() {
             self.error = None;
-            self.step = Step::AgentRules;
+            self.enter_board_issues();
         }
     }
 
@@ -1260,6 +1403,9 @@ impl TrackerFlow {
                     }
                     _ => None,
                 };
+            }
+            if self.step == Step::BoardIssues {
+                self.error = Some(starter::LABEL_REQUIRED.into());
             }
             return false;
         }
@@ -1300,9 +1446,13 @@ impl TrackerFlow {
                 self.show_connected(tracker);
                 Step::Chooser
             }
-            Step::ChooseProject => Step::AgentRules,
+            Step::ChooseProject => {
+                self.enter_board_issues();
+                Step::BoardIssues
+            }
+            Step::BoardIssues => Step::AgentRules,
             Step::AgentRules => {
-                self.want_preview();
+                self.want_preview(self.wanted());
                 self.want_local();
                 Step::ReviewImport
             }
@@ -1324,7 +1474,7 @@ impl TrackerFlow {
             // A key being verified finishes first (its answer decides
             // where Change account's Back lands).
             Step::Authorize => !self.linear.logging_in(),
-            Step::ChooseProject | Step::AgentRules | Step::ReviewImport => true,
+            Step::ChooseProject | Step::BoardIssues | Step::AgentRules | Step::ReviewImport => true,
             Step::Importing => matches!(self.apply, Apply::Refused(_)) || matches!(self.moving, Move::Failed(_)),
         }
     }
@@ -1362,7 +1512,11 @@ impl TrackerFlow {
                 self.beat = Beat::Idle;
                 Step::Chooser
             }
-            Step::AgentRules => Step::ChooseProject,
+            Step::BoardIssues => Step::ChooseProject,
+            Step::AgentRules => {
+                self.enter_board_issues();
+                Step::BoardIssues
+            }
             Step::ReviewImport => Step::AgentRules,
             Step::Importing => {
                 self.apply = Apply::Idle;
@@ -1395,7 +1549,7 @@ impl TrackerFlow {
             Step::Chooser if self.ready() && !self.in_beat() => CONTINUE,
             Step::Chooser => return None,
             Step::ChooseProject if self.checking() => CHECKING,
-            Step::Authorize | Step::ChooseProject | Step::AgentRules => CONTINUE,
+            Step::Authorize | Step::ChooseProject | Step::BoardIssues | Step::AgentRules => CONTINUE,
             Step::ReviewImport => {
                 return Some(match self.previewed() {
                     Some(p) => import_copy::import_button(p.open),
@@ -1472,14 +1626,9 @@ impl TrackerFlow {
             self.apply = Apply::Running;
             return Some(FlowRequest::Connect(ConnectTracker::new(choice, force).with_rules(self.rules)));
         }
-        if self.preview == Preview::Wanted {
-            match self.preview_for.clone() {
-                Some(choice) => {
-                    self.preview = Preview::Loading;
-                    return Some(FlowRequest::Preview(choice));
-                }
-                None => self.preview = Preview::Idle,
-            }
+        if let Some((choice, preview)) = self.previews.iter_mut().find(|(_, p)| *p == Preview::Wanted) {
+            *preview = Preview::Loading;
+            return Some(FlowRequest::Preview(choice.clone()));
         }
         if self.local == LocalIssues::Wanted {
             self.local = LocalIssues::Loading;
@@ -1490,7 +1639,7 @@ impl TrackerFlow {
         // (from the Connected chooser on, read ahead during the beat).
         let reads = match self.step {
             Step::Chooser => self.authorizing.is_some() || self.authorized.is_some(),
-            Step::Authorize | Step::ChooseProject => true,
+            Step::Authorize | Step::ChooseProject | Step::BoardIssues => true,
             _ => false,
         };
         if reads {
@@ -1577,7 +1726,7 @@ mod tests {
     fn github(repo: &str) -> IssueTrackerConfig {
         IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: repo.into() }),
+            github: Some(GithubConnection::for_repo(repo)),
             ..IssueTrackerConfig::default()
         }
     }
@@ -1636,6 +1785,15 @@ mod tests {
         flow.cards().iter().map(|c| (c.tracker, c.state)).collect()
     }
 
+    /// Choose project's Continue through the Board issues step (everything,
+    /// the preselection) to the agent rules.
+    fn to_rules(flow: &mut TrackerFlow) {
+        assert!(continue_(flow));
+        assert_eq!(flow.step(), Step::BoardIssues);
+        assert!(continue_(flow));
+        assert_eq!(flow.step(), Step::AgentRules);
+    }
+
     /// Continue, with the preflight it starts answered.
     fn continue_(flow: &mut TrackerFlow) -> bool {
         let before = flow.step();
@@ -1651,7 +1809,8 @@ mod tests {
         flow.load(&local());
         connect(&mut flow, Tracker::Github);
         flow.set_repo(repo);
-        assert!(continue_(&mut flow) && continue_(&mut flow));
+        to_rules(&mut flow);
+        assert!(continue_(&mut flow));
         assert_eq!(flow.step(), Step::ReviewImport);
         flow
     }
@@ -1673,8 +1832,7 @@ mod tests {
             }
             _ => flow.set_repo("acme/app"),
         }
-        assert!(continue_(&mut flow));
-        assert_eq!(flow.step(), Step::AgentRules);
+        to_rules(&mut flow);
         flow.advance();
         assert_eq!(flow.step(), Step::ReviewImport);
         let mut local = Some(local);
@@ -1712,8 +1870,7 @@ mod tests {
         beat(&mut flow);
         // The step's toggles are what Import writes.
         flow.set_repo("acme/app");
-        assert!(continue_(&mut flow));
-        assert_eq!(flow.step(), Step::AgentRules);
+        to_rules(&mut flow);
         let off = AgentRules { require_review: false, assigned_only: false };
         flow.set_rules(off);
         assert!(continue_(&mut flow));
@@ -1725,7 +1882,7 @@ mod tests {
         let mut flow = TrackerFlow::new();
         let mut cfg = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(shelbi_core::GithubConnection { repo: "acme/app".into() }),
+            github: Some(shelbi_core::GithubConnection::for_repo("acme/app")),
             ..IssueTrackerConfig::default()
         };
         cfg.agent_rules = off;
@@ -1750,7 +1907,7 @@ mod tests {
             assert!(continue_(&mut flow), "{:?} continues", flow.step());
             seen.push(flow.step());
         }
-        assert_eq!(seen, vec![Step::ChooseProject, Step::AgentRules, Step::ReviewImport, Step::Importing]);
+        assert_eq!(seen, vec![Step::ChooseProject, Step::BoardIssues, Step::AgentRules, Step::ReviewImport, Step::Importing]);
         assert_eq!(flow.secondary(), Some(Secondary::Close), "the connection runs: no Back");
         assert!(!flow.back());
     }
@@ -1846,6 +2003,8 @@ mod tests {
         assert!(flow.back());
         assert_eq!(flow.step(), Step::AgentRules);
         assert_eq!(flow.heading(), "How should agents handle issues created in GitHub?");
+        assert!(flow.back());
+        assert_eq!(flow.step(), Step::BoardIssues);
         assert!(flow.back() && flow.back());
         assert_eq!(flow.step(), Step::Chooser);
         assert_eq!(flow.authorized(), Some(Tracker::Github));
@@ -1892,7 +2051,8 @@ mod tests {
         assert!(!flow.ready(), "one preflight at a time");
         let Some(FlowRequest::Linear(req @ LinearRequest::Preflight(_))) = flow.due() else { panic!("the preflight") };
         flow.linear_answer(fixture::answer(req));
-        assert_eq!(flow.step(), Step::AgentRules, "it passed: on to the next step");
+        assert_eq!(flow.step(), Step::BoardIssues, "it passed: on to the next step");
+        assert!(flow.advance());
         assert_eq!(flow.heading(), "How should agents handle issues created in Linear?");
         assert_eq!(flow.linear().workspace().loaded().map(String::as_str), Some(fixture::WORKSPACE));
         assert_eq!(flow.source_name(), "ENG", "no project picked: the team");
@@ -1926,7 +2086,7 @@ mod tests {
         // ...but the pass is kept: Continue moves straight on.
         assert!(flow.advance());
         assert!(flow.advance());
-        assert_eq!(flow.step(), Step::AgentRules);
+        assert_eq!(flow.step(), Step::BoardIssues);
     }
 
     #[test]
@@ -2083,7 +2243,7 @@ mod tests {
         assert_eq!(
             flow.due(),
             Some(FlowRequest::Connect(
-                ConnectTracker::new(TrackerChoice::Github { repo: "acme/app".into() }, false)
+                ConnectTracker::new(TrackerChoice::github("acme/app"), false)
                     .with_rules(DEFAULT_RULES)
             ))
         );
@@ -2111,20 +2271,26 @@ mod tests {
         flow.load(&local());
         connect(&mut flow, Tracker::Github);
         flow.set_repo("acme/app");
-        assert!(continue_(&mut flow));
-        assert_eq!(flow.step(), Step::AgentRules);
-        assert_eq!(flow.preview(), &Preview::Idle, "not read before the step");
+        assert_eq!(flow.preview(), &Preview::Idle, "not read before Board issues");
+        // Straight through Board issues: its count is the review's read.
         flow.advance();
+        while let Some(FlowRequest::Github(req)) = flow.due() {
+            flow.github_answer(github_fixture::answer(req));
+            if flow.step() == Step::BoardIssues {
+                break;
+            }
+        }
+        assert!(flow.advance() && flow.advance());
         assert_eq!(flow.step(), Step::ReviewImport);
-        let choice = TrackerChoice::Github { repo: "acme/app".into() };
-        assert_eq!(flow.due(), Some(FlowRequest::Preview(choice.clone())));
+        let choice = TrackerChoice::github("acme/app");
+        assert_eq!(flow.due(), Some(FlowRequest::Preview(choice.clone())), "read once for both steps");
         assert_eq!(flow.due(), Some(FlowRequest::LocalIssues), "and the local board's count");
         flow.local_answer(Ok(Default::default()));
         assert_eq!(flow.due(), None, "asked once");
         assert!(!flow.ready(), "Import waits for the count");
         assert_eq!(flow.primary_label().as_deref(), Some(IMPORT));
         // A stale answer (another repo) is dropped.
-        flow.preview_answer(&TrackerChoice::Github { repo: "acme/web".into() }, Err("x".into()));
+        flow.preview_answer(&TrackerChoice::github("acme/web"), Err("x".into()));
         assert_eq!(flow.preview(), &Preview::Loading);
         flow.preview_answer(&choice, Err("gh: rate limited".into()));
         assert_eq!(flow.preview(), &Preview::Failed("gh: rate limited".into()));
@@ -2143,12 +2309,109 @@ mod tests {
         assert_eq!(flow.expected(), Some(64));
         flow.back();
         flow.back();
+        flow.back();
         flow.set_repo("acme/web");
         answer_reads(&mut flow);
-        assert!(continue_(&mut flow) && continue_(&mut flow));
+        to_rules(&mut flow);
+        assert!(continue_(&mut flow));
         assert_eq!(flow.step(), Step::ReviewImport);
         assert_eq!(flow.expected(), Some(64), "acme/web's read (the fixture's counts)");
         assert_eq!(flow.subheading(), "Import from acme/web. Your existing Shelbi tasks stay on this board.");
+    }
+
+    #[test]
+    fn board_issues_counts_each_option_and_its_rule_is_what_connects() {
+        let mut flow = TrackerFlow::new();
+        flow.load(&local());
+        connect(&mut flow, Tracker::Github);
+        flow.set_repo("acme/app");
+        assert!(continue_(&mut flow));
+        assert_eq!((flow.step(), flow.heading()), (Step::BoardIssues, starter::HEADING.to_string()));
+        assert_eq!(flow.starter().kind(), StarterKind::Everything, "the board as it was before rules");
+        assert_eq!(flow.starter_title(StarterKind::Everything), "Everything in acme/app");
+        assert_eq!(flow.starter_count(StarterKind::Everything), Some(64));
+        assert_eq!(flow.starter_count(StarterKind::Mine), Some(48));
+        assert_eq!(flow.starter_count(StarterKind::Labelled), None, "no label yet");
+        assert_eq!(flow.starter_labels().loaded().map(Vec::len), Some(github_fixture::LABELS.len()));
+
+        // The label option waits for its label, and says so.
+        flow.select_starter(StarterKind::Labelled);
+        assert!(!flow.ready() && !flow.advance());
+        assert_eq!(flow.error().as_deref(), Some(starter::LABEL_REQUIRED));
+        flow.select_starter_label("bug");
+        assert_eq!(flow.error(), None);
+        answer_reads(&mut flow);
+        assert_eq!(flow.starter_count(StarterKind::Labelled), Some(12));
+
+        // Review counts the rule's issues, without reading them again.
+        assert!(flow.advance() && flow.advance());
+        assert_eq!(flow.subheading(), "Import from acme/app (Labelled bug). Your existing Shelbi tasks stay on this board.");
+        assert_eq!(flow.due(), Some(FlowRequest::LocalIssues));
+        flow.local_answer(Ok(Default::default()));
+        assert_eq!(flow.primary_label().as_deref(), Some("Import 12 issues"));
+        flow.primary();
+        let Some(FlowRequest::Connect(req)) = flow.due() else { panic!("the connection") };
+        let TrackerChoice::Github { rules, .. } = &req.choice else { panic!("{req:?}") };
+        assert_eq!(rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Labelled bug"]);
+        flow.connected(Ok(connected()));
+        assert_eq!(flow.current().unwrap().github.as_ref().unwrap().rules, *rules);
+
+        // Another repository: its own labels, the picked one forgotten.
+        let mut flow = TrackerFlow::new();
+        flow.load(&local());
+        connect(&mut flow, Tracker::Github);
+        flow.set_repo("acme/app");
+        continue_(&mut flow);
+        flow.select_starter_label("bug");
+        flow.back();
+        flow.set_repo("acme/web");
+        continue_(&mut flow);
+        assert_eq!((flow.step(), flow.starter().label()), (Step::BoardIssues, ""));
+        assert!(!flow.ready());
+    }
+
+    #[test]
+    fn a_linear_starter_offers_the_teams_labels_and_folds_in_the_project() {
+        let mut flow = TrackerFlow::new();
+        flow.load(&local());
+        connect(&mut flow, Tracker::Linear);
+        flow.linear_mut().select_team("ENG");
+        answer_reads(&mut flow);
+        flow.linear_mut().select_filter(Filter::Project, Some("Shelbi"));
+        assert!(continue_(&mut flow));
+        assert_eq!(flow.step(), Step::BoardIssues);
+        assert_eq!(flow.starter_title(StarterKind::Everything), "Everything in Shelbi");
+        assert!(flow.starter_labels().loaded().unwrap().contains(&"shelbi".to_string()));
+        flow.step_starter(true);
+        assert_eq!(flow.starter().kind(), StarterKind::Mine);
+        let Some(TrackerChoice::Linear(conn)) = flow.wanted() else { panic!("a connection") };
+        assert!(!conn.has_legacy_filters(), "{conn:?}");
+        assert_eq!(conn.rules[0].name, "Assigned to me in Shelbi");
+    }
+
+    #[test]
+    fn labels_that_dont_read_say_why_and_retry() {
+        let mut flow = TrackerFlow::new();
+        flow.load(&local());
+        connect(&mut flow, Tracker::Github);
+        flow.set_repo("acme/app");
+        flow.advance();
+        while let Some(req) = flow.due() {
+            match req {
+                FlowRequest::Github(GithubRequest::Labels { repo }) => {
+                    flow.github_answer(GithubAnswer::Labels { repo, result: Err("offline".into()) })
+                }
+                FlowRequest::Github(req) => flow.github_answer(github_fixture::answer(req)),
+                FlowRequest::Preview(choice) => flow.preview_answer(&choice, Err("offline".into())),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(flow.starter_labels().error(), Some("offline"));
+        assert_eq!(flow.starter_count(StarterKind::Everything), None);
+        assert!(flow.ready(), "everything still connects");
+        flow.retry_starter_labels();
+        answer_reads(&mut flow);
+        assert!(flow.starter_labels().loaded().is_some());
     }
 
     #[test]
@@ -2420,8 +2683,7 @@ mod tests {
         answer_reads(&mut flow);
         beat(&mut flow);
         assert_eq!((flow.step(), flow.repo()), (Step::ChooseProject, "acme/app"));
-        assert!(continue_(&mut flow));
-        assert_eq!(flow.step(), Step::AgentRules);
+        to_rules(&mut flow);
         assert!(flow.advance());
         assert_eq!(flow.step(), Step::AgentRules, "the rules are the last screen");
         assert!(flow.take_complete() && !flow.take_complete());
