@@ -342,7 +342,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
 
 ### Track A: issues that don't produce commits
 
-- [ ] **A1. `result-workflow-field`** (no dependencies)
+- [x] **A1. `result-workflow-field`** (no dependencies)
   - `produces:` parses, validates and round-trips; a conflicting edge is an error naming it.
   - Files without the key behave exactly as before (tests for all three existing shapes).
   - The workflow editor shows it in both clients. `WORKFLOW_PRODUCES_UNDECLARED` and `WORKFLOW_TRANSITIONS_MISSING` ship.
