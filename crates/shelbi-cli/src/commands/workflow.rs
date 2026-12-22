@@ -47,6 +47,13 @@ pub enum WorkflowCmd {
         #[arg(long, value_enum)]
         to: MoveIssuesTo,
     },
+    /// Set up review workspaces to serve the project's website: `detect`
+    /// proposes a review server from the project's own run scripts, `set`
+    /// saves the one the user confirmed as the workflow's `review:` block.
+    Serve {
+        #[command(subcommand)]
+        cmd: super::workflow_serve::ServeCmd,
+    },
 }
 
 /// Where `shelbi workflow move-issues` sends them.
@@ -66,6 +73,7 @@ pub fn run(project_opt: Option<String>, cmd: WorkflowCmd) -> Result<()> {
         WorkflowCmd::New { name, edit } => new(&project, &name, edit),
         WorkflowCmd::Edit { name } => edit_cmd(&project, &name),
         WorkflowCmd::MoveIssues { name, to } => move_issues(&project, &name, to),
+        WorkflowCmd::Serve { cmd } => super::workflow_serve::run(&project, cmd),
     }
 }
 

@@ -101,6 +101,14 @@ hands back the `url`. Swap the `npm` lines for whatever your project needs:
 `workdir: site` (or `app`, `docs`) so each workflow serves its own
 subdirectory on the slot's port.
 
+You don't have to write this block by hand. When the orchestrator sets up a
+review workspace it runs
+[`shelbi workflow serve detect`](/docs/cli/workflow#serve), which proposes the
+block from your project's own run scripts, shows it to you, and saves it with
+`shelbi workflow serve set` once you confirm. You can decline and keep a
+diff-only review, and a `review:` block you already wrote is kept unless you
+agree to replace it. Run the two commands yourself to do the same.
+
 These are the shipped `task` workflow's edges. Entering review pushes the branch
 and opens a PR; the `review → done` transition is the accept edge, and it pushes
 and merges the branch. Omit the `review:` block entirely and the Review agent falls back

@@ -84,6 +84,14 @@ review:
   url: http://localhost:$SLOT                  # reviewable URL; gates the "Open Browser" action
 ```
 
+For a web project the orchestrator offers this block when it sets up a review
+workspace: [`shelbi workflow serve detect`](/docs/cli/workflow#serve) proposes
+it from the project's own run scripts, the orchestrator shows you the proposal
+(serving is the default choice) and asks for anything it couldn't work out, and
+[`shelbi workflow serve set`](/docs/cli/workflow#serve) saves it once you
+confirm. Declining keeps a diff-only review, and a block you already wrote is
+kept unless you agree to replace it.
+
 The `review:` block carries exactly these fields, matching the
 [`ReviewServe`](/docs/configuration/workflow#review) struct in source:
 

@@ -1677,3 +1677,70 @@ fn the_changelog_block_saves_round_trips_and_a_bad_one_never_fails_the_load() {
     assert!(cfg.changelog_unreadable().unwrap().contains("unknown changelog source `git`"));
     assert!(!cfg.set_changelog(None).unwrap().is_dirty(), "left alone");
 }
+
+/// The review-workspace setup's save (`review_serve_setup`): it writes the
+/// recipe into the workflows that route to a review workspace, keeps a
+/// different recipe the user already set unless told to replace it, and
+/// writes nothing when nothing changes.
+#[test]
+fn review_serve_setup_saves_without_clobbering_a_custom_recipe() {
+    use crate::review_serve_setup::{review_routes, save_review_serve, SaveError, SaveOutcome};
+
+    let home = Home::new();
+    let routes = review_routes(&load());
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    assert_eq!((routes[0].workflow.as_str(), routes[0].status.as_str()), ("task", "review"));
+    assert_eq!(routes[0].review, None);
+
+    let site = ReviewServe {
+        workdir: Some("site/".into()),
+        setup: Some("npm install --no-audit --no-fund".into()),
+        serve: "npm run dev -- -p $SLOT".into(),
+        ready: Some(" ".into()),
+        url: Some("http://localhost:$SLOT".into()),
+    };
+    // Only `task` routes to a review workspace, so only it is written; the
+    // blank probe is dropped and the workdir tidied.
+    let out = save_review_serve(PROJECT, &site, &[], false).unwrap();
+    assert_eq!(out, [("task".to_string(), SaveOutcome::Saved)]);
+    let saved = crate::load_workflow(PROJECT, "task").unwrap().review.unwrap();
+    assert_eq!(saved.workdir.as_deref(), Some("site"));
+    assert_eq!(saved.ready, None);
+    assert_eq!(crate::load_workflow(PROJECT, "subtask").unwrap().review, None);
+    assert!(home.read("task.yaml").contains("serve: npm run dev -- -p $SLOT"));
+
+    // The same recipe again changes nothing.
+    let before = home.read("task.yaml");
+    let out = save_review_serve(PROJECT, &saved, &[], false).unwrap();
+    assert_eq!(out, [("task".to_string(), SaveOutcome::Unchanged)]);
+    assert_eq!(home.read("task.yaml"), before);
+
+    // A different recipe keeps the user's own, until replacing is asked for.
+    let other = ReviewServe { serve: "make serve PORT=$SLOT".into(), ..saved.clone() };
+    let out = save_review_serve(PROJECT, &other, &[], false).unwrap();
+    assert_eq!(out, [("task".to_string(), SaveOutcome::Kept)]);
+    assert_eq!(home.read("task.yaml"), before);
+    let out = save_review_serve(PROJECT, &other, &[], true).unwrap();
+    assert_eq!(out, [("task".to_string(), SaveOutcome::Replaced)]);
+    assert_eq!(crate::load_workflow(PROJECT, "task").unwrap().review, Some(other.clone()));
+
+    // A named workflow is written even though it doesn't route to review.
+    let out = save_review_serve(PROJECT, &other, &["subtask".to_string()], false).unwrap();
+    assert_eq!(out, [("subtask".to_string(), SaveOutcome::Saved)]);
+
+    // An empty serve command and an unknown workflow are refused.
+    let empty = ReviewServe { serve: "  ".into(), ..other.clone() };
+    assert!(matches!(save_review_serve(PROJECT, &empty, &[], false), Err(SaveError::EmptyServe)));
+    let err = save_review_serve(PROJECT, &other, &["nope".to_string()], false).unwrap_err();
+    assert!(err.to_string().contains("nope"), "{err}");
+
+    // With no workflow routing to a review workspace, the caller must name one.
+    let cfg = load()
+        .set_status_tags("task", "review", &[])
+        .unwrap();
+    save(&cfg);
+    assert!(matches!(
+        save_review_serve(PROJECT, &other, &[], false),
+        Err(SaveError::NoReviewWorkflow)
+    ));
+}

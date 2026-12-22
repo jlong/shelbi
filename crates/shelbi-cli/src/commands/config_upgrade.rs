@@ -461,6 +461,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_worker_jobs(entry, &text, out);
         sniff_orchestrator_dialog_keys(entry, &text, out);
         sniff_orchestrator_first_boot_agent_files(entry, &text, out);
+        sniff_orchestrator_review_serve_setup(entry, &text, out);
         sniff_deprecated_task_command(entry, &text, out);
         sniff_zen_merge_reason_format(entry, &text, out);
         sniff_zen_assignee_scope(entry, &text, out);
@@ -2933,6 +2934,47 @@ fn sniff_orchestrator_job_log(entry: &InventoryEntry, text: &str, out: &mut Vec<
     ));
 }
 
+/// Code for an orchestrator copy that sets up review workspaces but never
+/// offers to serve the project's website on them.
+pub(crate) const ORCH_REVIEW_SERVE_SETUP_CODE: &str = "ORCH_REVIEW_SERVE_SETUP_MISSING";
+
+/// The command the shipped `## Serving the website on review workspaces`
+/// section runs. A copy that names it already has the step.
+const ORCH_REVIEW_SERVE_SETUP_MARKER: &str = "shelbi workflow serve detect";
+
+/// Flag orchestrator instructions that set up review workspaces (they create
+/// one with `--tag review`) but predate the step that detects how a web
+/// project serves its site and offers, with the user's confirmation, to save
+/// it as the workflow's review server. Without it a web project's review
+/// workspaces only show the diff until someone writes the `review:` block by
+/// hand.
+///
+/// The step is a new section of user-forkable prose plus a pointer from the
+/// first-boot interview, so it routes to [`Classification::NeedsJudgment`]. A
+/// copy that names `shelbi workflow serve detect` never fires (idempotent);
+/// one that never adds a review workspace has nowhere for the step to go.
+fn sniff_orchestrator_review_serve_setup(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains("--tag review") || text.contains(ORCH_REVIEW_SERVE_SETUP_MARKER) {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_REVIEW_SERVE_SETUP_CODE,
+        "orchestrator instructions set up review workspaces but never offer to serve a web \
+         project's site on them, so its reviews only show the diff until a `review:` block is \
+         written by hand",
+        "Add the shipped `## Serving the website on review workspaces` section after `## \
+         First-boot workspace provisioning`, and point the end of the first-boot interview at it: \
+         once review workspaces exist, run `shelbi workflow serve detect`; with no website keep \
+         the normal review setup; otherwise ask (serving recommended) with the proposed setup \
+         shown, ask for any `missing` detail first, keep a workflow's own review server unless \
+         the user agrees to `--replace`, and save the confirmed one with `shelbi workflow serve \
+         set`. Mirror the shipped default template.",
+        locate_line_containing(text, "--tag review"),
+    ));
+}
+
 /// Code for an orchestrator copy that still says a Codex `[SHELBI_EVENT_BATCH]`
 /// names a command to run.
 pub(crate) const ORCH_CODEX_BATCH_DRAIN_CODE: &str = "ORCH_CODEX_BATCH_NAMES_DRAIN";
@@ -4727,6 +4769,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "These are prose instructions a project may have forked and customized, so the \
              Codex batch wording can't be rewritten mechanically without risking local edits; \
              the orchestrator refreshes its own copy instead."
+        }
+        ORCH_REVIEW_SERVE_SETUP_CODE => {
+            "These are prose instructions a project may have forked and customized, so the \
+             website-serving step can't be merged in mechanically without risking local edits; \
+             the orchestrator adds it to its own copy instead."
         }
         ORCH_JOB_LOG_CODE => {
             "These are prose instructions a project may have forked and customized, so the \
@@ -7167,6 +7214,39 @@ My own rule: keep bodies short.
             sniff_orchestrator_job_log(&orch_entry(), clean, &mut out);
             assert!(find(&out, ORCH_JOB_LOG_CODE).is_none(), "{clean}: {:?}", codes(&out));
         }
+    }
+
+    // ---- serving the website on review workspaces --------------------------
+
+    #[test]
+    fn review_setup_without_serving_is_needs_judgment() {
+        let text = "# Orchestrator\n\nAdd it:\n\n    shelbi workspace add review --tag review\n";
+        let mut out = Vec::new();
+        sniff_orchestrator_review_serve_setup(&orch_entry(), text, &mut out);
+        let f = find(&out, ORCH_REVIEW_SERVE_SETUP_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert!(!f.rationale.is_empty(), "needs-judgment finding needs a rationale");
+        assert_eq!(f.location.line, 5);
+
+        // A copy with the step, or one that never adds a review workspace, is clean.
+        for clean in [
+            format!("{text}\nThen run `{ORCH_REVIEW_SERVE_SETUP_MARKER}`.\n"),
+            "# Orchestrator\n\nNo review workspaces here.\n".to_string(),
+        ] {
+            let mut out = Vec::new();
+            sniff_orchestrator_review_serve_setup(&orch_entry(), &clean, &mut out);
+            assert!(out.is_empty(), "{clean}: {:?}", codes(&out));
+        }
+    }
+
+    /// Drift guard: the shipped orchestrator template carries the step.
+    #[test]
+    fn shipped_orchestrator_does_not_trip_the_review_serve_setup_sniffer() {
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        assert!(shipped.contains("--tag review"), "the sniffer's trigger left the template");
+        let mut out = Vec::new();
+        sniff_orchestrator_review_serve_setup(&orch_entry(), shipped, &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
     }
 
     /// Drift guard: the shipped orchestrator template teaches `shelbi job log`.

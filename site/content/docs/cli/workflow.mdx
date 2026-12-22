@@ -1,7 +1,7 @@
 ---
 title: shelbi workflow
 order: 23
-summary: Manage the per-project workflow YAML files — list, show, scaffold, and edit the status schemas issues run under.
+summary: Manage the per-project workflow YAML files — list, show, scaffold, and edit the status schemas issues run under, and set up review workspaces to serve the site.
 ---
 
 ```text
@@ -144,6 +144,70 @@ skipped design-lab-header: Stop alpha first
 moved 3 issues to Linear, skipped 1
 ```
 
+## serve
+
+```text
+shelbi workflow serve detect [--dir <DIR>] [--json]
+shelbi workflow serve set --serve <CMD> [--setup <CMD>] [--ready <CMD>] [--url <URL>]
+                          [--workdir <DIR>] [--workflow <NAME>]... [--replace]
+```
+
+Set up a web project's review workspaces to serve its site. A review workspace
+serves a branch only when the workflow that routes issues to it declares a
+[`review:`](/docs/configuration/workflow#review) block; these two commands
+propose one and save it. The orchestrator runs them when it sets up a review
+workspace, and asks you to confirm in between.
+
+`detect` reads the project's own run scripts and config and proposes a review
+server for each site it finds: a `package.json` dev script (Next.js, Vite,
+SvelteKit, Astro, Nuxt, Remix, Gatsby, Create React App, Angular, Docusaurus,
+VitePress, Eleventy, Parcel, webpack, or a Node server), a `Procfile` `web:`
+line, or a Rails, Django, Jekyll, Hugo, MkDocs or static layout. It looks at the
+repo root, then common site folders (`site`, `web`, `docs`, `apps/*`, ...). The
+package manager follows the lockfile. Each proposal's port is written `$SLOT`,
+the review workspace's port. A `missing` line says what it couldn't work out
+(for example, a dev script that sets its own port), and a project with no
+website gets no proposal. It also lists the project's review workspaces and the
+review server each review-routed workflow already has. It writes nothing.
+
+```text
+Review workspaces: review (port 4310)
+Workflows routed to a review workspace:
+  task (status `review`): no review server yet
+
+Website: Next.js, from site/package.json "dev": "next dev"
+   workdir  site
+   setup    npm install --no-audit --no-fund
+   serve    npm run dev -- -p $SLOT
+   ready    curl -s -o /dev/null http://localhost:$SLOT
+   url      http://localhost:$SLOT
+   save     shelbi workflow serve set --workdir site --setup 'npm install --no-audit --no-fund' --serve 'npm run dev -- -p $SLOT' --ready 'curl -s -o /dev/null http://localhost:$SLOT' --url 'http://localhost:$SLOT'
+```
+
+`set` saves a recipe as the `review:` block of every workflow routed to a
+review workspace (a status that requires the `review` tag), or of each
+`--workflow` you name. A workflow that already declares a different recipe
+keeps it unless you pass `--replace`. Single-quote the values so your shell
+leaves `$SLOT` alone. From then on a review loaded onto a review workspace runs
+the recipe and serves the issue's branch.
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--dir <DIR>` | path | the hub checkout | `detect`: the folder to look in. |
+| `--json` | flag | off | `detect`: print JSON. |
+| `--serve <CMD>` | string | none | `set`: required. The command that starts the server, its port written `$SLOT`. |
+| `--setup <CMD>` | string | none | `set`: a one-shot install or build that must succeed first. |
+| `--ready <CMD>` | string | none | `set`: a command polled until it exits 0 once the server is up. |
+| `--url <URL>` | string | none | `set`: the address the reviewer opens. |
+| `--workdir <DIR>` | string | repo root | `set`: the folder to run in, relative to the repo root. |
+| `--workflow <NAME>` | string, repeatable | every review-routed workflow | `set`: the workflows to write. |
+| `--replace` | flag | off | `set`: replace a different recipe a workflow already declares. |
+
+```text
+task: saved
+A review loaded from now on serves the task's branch.
+```
+
 ## Examples
 
 See every workflow declared in the project:
@@ -168,6 +232,13 @@ Edit the shipped default track:
 
 ```bash
 shelbi workflow edit task
+```
+
+Propose how review workspaces could serve the site, then save it:
+
+```bash
+shelbi workflow serve detect
+shelbi workflow serve set --workdir site --serve 'npm run dev -- -p $SLOT' --url 'http://localhost:$SLOT'
 ```
 
 ## See also
