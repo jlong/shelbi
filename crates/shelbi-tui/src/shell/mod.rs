@@ -679,7 +679,7 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if std::mem::take(&mut state.pending_github_projects_grant) {
             state.toast.dismiss();
             restore_terminal();
-            let result = std::process::Command::new("gh")
+            let result = shelbi_core::gh_cli::command()
                 .args(["auth", "refresh", "-h", "github.com", "-s", "read:project"])
                 .status();
             let _ = enter_terminal_modes();
