@@ -696,15 +696,15 @@ Umbrella **`tracker-matching-rules`** on the `task` workflow (branch `jlong/trac
   - Acceptance: visual check light and dark of the list, builder, an exclude rule, a failing-closed rule; the registry smoke test passes; a desktop test drives add, reorder, disable, delete and asserts the YAML.
 - [x] **tmr-settings-tui**: the same in the TUI (can land beside tmr-settings-desktop; shares `board_rules`).
   - Acceptance: `every_registry_command_runs_from_the_palette` passes; a TUI test drives the same add, reorder, disable, delete.
-- [ ] **tmr-github-search**: search pushdown for repos over 1,000 open issues (needs tmr-github-board).
+- [x] **tmr-github-search**: search pushdown for repos over 1,000 open issues (needs tmr-github-board).
   - Compiler to `ISSUE_ADVANCED`; strategy switch on reconcile with a `board-strategy` event; the 1,000-result banner; split-per-rule fallback with node-id de-duplication; doctor line.
   - Acceptance: a stub repo with 1,500 open issues uses one search per cold read; a rule list past five nesting levels splits; the 1,000 cap shows the banner.
 - [ ] **tmr-linear-teams**: several Linear teams (needs tmr-linear; waits on U5).
   - `linear.teams` scope; status mapping by name then type (D18); moves in non-primary teams; `tracker linear sync` reporting; `rules.team-states-differ` lint.
-- [ ] **tmr-orchestrator**: instructions and upgrade (needs tmr-create, tmr-why).
+- [x] **tmr-orchestrator**: instructions and upgrade (needs tmr-create, tmr-why).
   - `default_orchestrator.md.template`: in "New work request", tracker issues are created under a board rule (`issue add --rule <name>` when the user names one, and what to do when `issue add` refuses); `## Reaction rules` reads `issue-joined-board` / `issue-left-board`; `## Tool surface` lists `issue why` and `tracker rules list`.
   - `ORCH_BOARD_RULES_GUIDANCE_MISSING`, a `NeedsJudgment` sniffer (customizable prose) firing on an orchestrator `instructions.md` without the marker `issue add --rule`, with a test that it fires on the old template and not the new; awareness marker blocks stay balanced.
-- [ ] **tmr-docs**: site docs (after the rest).
+- [x] **tmr-docs**: site docs (after the rest).
   - Concept pages for GitHub and Linear gain "Choosing which issues are on the board"; the project configuration reference documents `issue_tracker.rules`, `linear.teams` and the legacy fields; CLI pages for `tracker rules` and `issue why`. No em dashes. `npm run lint && npm run build` pass.
 
 ## 7. Confirmed live (2026-12-18)
