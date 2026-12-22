@@ -15,11 +15,14 @@
 //! unified  [blame ]  old  new │ + text
 //! split    [blame ]  old - text              │  new + text
 //! ```
+//!
+//! A changed image's rows are left blank here, and its preview
+//! ([`super::images`]) is laid over them.
 
 use std::ops::Range;
 
 use gpui::{
-    fill, point, px, relative, size, App, Bounds, ContentMask, Element, ElementId, Entity, GlobalElementId, Hsla,
+    fill, point, px, relative, size, AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, LayoutId, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
     Window,
 };
@@ -28,7 +31,7 @@ use shelbi_app::diff::highlight::SyntaxSpan;
 use shelbi_app::diff::{DiffLine, DiffState, FileDiff, FileStatus, LineKind, PrPart, PrTone, Row, ThreadPart};
 
 use super::text::{age, digits, stretches, Shown};
-use super::DiffView;
+use super::{images, DiffView};
 use crate::elements::terminal::metrics::CellMetrics;
 use crate::elements::terminal::TerminalSettings;
 use crate::theme::diff::{syntax_color, DiffColors};
@@ -88,6 +91,8 @@ impl DiffBody {
 pub struct Frame {
     fills: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<Text>,
+    /// The changed images in view, over everything.
+    previews: Vec<AnyElement>,
     row_h: Pixels,
 }
 
@@ -139,7 +144,7 @@ impl Element for DiffBody {
         window: &mut Window,
         cx: &mut App,
     ) -> Frame {
-        self.view.update(cx, |view, cx| {
+        let (mut frame, previews) = self.view.update(cx, |view, cx| {
             let settings = TerminalSettings::current(cx);
             let metrics = CellMetrics::cached(window, &settings.font_family, settings.font_size);
             let theme = Theme::of(cx);
@@ -147,6 +152,7 @@ impl Element for DiffBody {
             let rows = ((f32::from(bounds.size.height) / f32::from(row_h)) as usize).max(1);
             let focused = view.focus_handle.is_focused(window) && !view.list_focus();
             view.session.state_mut().set_viewport(rows);
+            view.session.set_images(Some(images::setup(bounds, row_h)));
             let mut painter = Painter {
                 state: view.session.state(),
                 theme: &theme,
@@ -171,15 +177,23 @@ impl Element for DiffBody {
             let max_scroll_x = (widest - text_w + metrics.width * 2.0).max(px(0.0));
             view.scroll_x = scroll_x;
             view.geometry = BodyGeometry { bounds, row_h, cell_w: metrics.width, max_scroll_x };
-            frame
-        })
+            (frame, images::previews(view, bounds, row_h, focused, window, cx))
+        });
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (mut preview, origin) in previews {
+                let room = size(AvailableSpace::MinContent, AvailableSpace::MinContent);
+                preview.prepaint_as_root(origin, room, window, cx);
+                frame.previews.push(preview);
+            }
+        });
+        frame
     }
 
     fn paint(
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _state: &mut (),
         frame: &mut Frame,
         window: &mut Window,
@@ -193,6 +207,11 @@ impl Element for DiffBody {
                 let _ = text.line.paint(text.origin, frame.row_h, TextAlign::Left, None, window, cx);
             });
         }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for preview in &mut frame.previews {
+                preview.paint(window, cx);
+            }
+        });
     }
 }
 
@@ -327,12 +346,13 @@ impl<'a> Painter<'a> {
             Row::Thread { thread, part, .. } => self.thread_row(thread, part, y),
             Row::Pr { part } => self.pr_row(part, y),
             Row::Notice { file, kind } => {
-                let Some(f) = self.state.file(file) else { return };
-                let text = kind.text(f);
+                let text = self.state.notice_text(file, kind);
                 let clip = self.row_clip(y);
                 let x = self.bounds.origin.x + self.cells(self.gutter_cells() + 1);
                 self.plain(text, self.colors.muted, x, y, clip);
             }
+            // The preview draws them all, over the cursor's row.
+            Row::Image { .. } => {}
         }
     }
 

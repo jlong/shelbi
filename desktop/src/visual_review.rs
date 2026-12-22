@@ -19,6 +19,8 @@
 //!   `diff-help.png`, `diff-palette-files.png`, `diff-palette-commands.png`,
 //!   `diff-palette-commits.png`, `diff-search.png`, `diff-folded.png`,
 //!   `diff-blame.png`, `diff-filter.png`, `diff-visual.png`,
+//!   `diff-image-side-by-side.png`, `diff-image-onion-skin.png` (a changed
+//!   image each way),
 //!   `diff-comment.png` (the editor) and `diff-thread.png` (what it left).
 //!   Run with `SHELBI_VISUAL_THEME=light` for the light frames;
 //! - `review-shell.png`: Shell, the user shell filling the main area, and
@@ -46,7 +48,7 @@ use gpui::{px, size, AnyWindowHandle, AppContext, Entity, VisualTestAppContext, 
 use shelbi_app::review::{ActiveView, PanelEffect, ReviewInfo, ReviewTarget};
 use shelbi_app::session::{self as app_session, ConnectFailure, ReconnectPolicy, Relauncher, RetryPolicy, SessionRef};
 use shelbi_app::view::{ReviewRow, ReviewState, SidebarModel, WorkspaceBadge, WorkspaceRow};
-use shelbi_app::diff::ViewMode;
+use shelbi_app::diff::{ImageMode, ViewMode};
 use shelbi_app::ReviewSessionOp;
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 use shelbi_client::SessionEvent;
@@ -263,7 +265,12 @@ pub fn run(out: PathBuf) -> ! {
                     reconnect: ReconnectPolicy::default(),
                     clock: Rc::new(Instant::now),
                 }),
-                diff: DiffDeps::canned(crate::views::diff_view::canned::SAMPLE_PATCH, Arc::default()),
+                diff: DiffDeps::canned_with(
+                    crate::views::diff_view::canned::SAMPLE_PATCH,
+                    None,
+                    crate::views::diff_view::canned::sample_files(),
+                    Arc::default(),
+                ),
             };
             cx.new(|cx| ShelbiWindow::offscreen("demo", sidebar_model(), deps, Rc::new(move || clock.get()), window, cx))
         })
@@ -445,6 +452,19 @@ impl Run {
         self.diff_keys("v j");
         self.save("diff-visual.png");
         self.diff_keys("esc");
+
+        // The changed icon: side by side, then as an onion skin.
+        self.diff_keys("shift-g");
+        self.settle();
+        self.settle();
+        let mode = self.diff_read(|d| d.state().image_mode());
+        self.expect("a changed image opens side by side", mode == ImageMode::SideBySide);
+        self.save("diff-image-side-by-side.png");
+        self.diff_keys("shift-o");
+        let mode = self.diff_read(|d| d.state().image_mode());
+        self.expect("O lays the new version over the old", mode == ImageMode::OnionSkin);
+        self.save("diff-image-onion-skin.png");
+        self.diff_keys("shift-o g g l ] h");
 
         self.diff_keys("enter W h y space t h i s ?");
         let mode = self.diff_read(|d| d.state().mode().label());

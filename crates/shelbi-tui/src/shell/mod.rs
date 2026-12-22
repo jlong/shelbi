@@ -8326,7 +8326,9 @@ where
         // into the sidebar's column (`sidebar_rect`), the content terminal view
         // into the main area (`main_rect`) — two columns, panel and content.
         if let Some(r) = review.as_mut().filter(|_| !is_settings && !is_ack) {
+            r.set_graphics(graphics);
             let cur = r.render(frame, content_rect, main_rect, truecolor, main_focus);
+            placements = r.take_placements();
             if overlay.is_none() {
                 cursor = cur;
             }
@@ -8342,7 +8344,9 @@ where
         // The workspace interface renders the same way — panel into the sidebar
         // column, content terminal view into the main area.
         if let Some(w) = workspace.as_mut().filter(|_| !is_settings && !is_ack) {
+            w.set_graphics(graphics);
             let cur = w.render(frame, content_rect, main_rect, truecolor, main_focus);
+            placements = w.take_placements();
             if overlay.is_none() {
                 cursor = cur;
             }

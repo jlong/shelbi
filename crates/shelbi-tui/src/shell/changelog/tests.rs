@@ -566,7 +566,7 @@ fn a_kitty_terminal_draws_the_picture_under_its_caption() {
     assert_eq!(placements.len(), 1, "{placements:?}");
     let p = &placements[0];
     assert_eq!((p.cols, p.rows, p.skip, p.shown), (40, 5, 0, 5));
-    assert!(p.path.ends_with("jobs.png"));
+    assert!(matches!(&p.source, crate::kitty::Source::File(path) if path.ends_with("jobs.png")));
     let (cx, cy) = find(&buf, "Jobs sheet after the change").unwrap();
     assert_eq!((cx, cy), (p.x, p.y + 5), "the caption sits right under the picture");
     let (_, prose) = find(&buf, "Opening a job floats a pane.").unwrap();

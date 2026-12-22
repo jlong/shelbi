@@ -19,6 +19,7 @@ use shelbi_core::{Host, IssuePr};
 use super::base::{self, BranchList, DefaultBase};
 use super::comments::{CommentDoc, CommentOp};
 use super::git::{self, BlameLine, GitRunner, HostGit, RawChangeset};
+use super::image::{ImageBytes, ImageSpec};
 use super::model::CommitScope;
 use super::pr::{NoPr, PrDetails, PrSource, PrWrite, ProjectGh, TaskPr};
 use super::revert::{self, RevertPlan, RevertSpec};
@@ -86,6 +87,8 @@ pub trait DiffBackend: Send + Sync {
     fn branches(&self) -> Result<BranchList, String>;
     /// Blame `path` at `rev`, or the worktree.
     fn blame(&self, path: &str, rev: Option<&str>) -> Result<Vec<BlameLine>, String>;
+    /// One version of a changed image, to preview ([`super::image`]).
+    fn image(&self, spec: &ImageSpec) -> Result<Vec<u8>, String>;
     fn comments(&self) -> Result<CommentDoc, String>;
     fn apply_comment(&self, op: &CommentOp) -> Result<CommentDoc, String>;
     fn viewed(&self) -> Result<ViewedDoc, String>;
@@ -223,6 +226,10 @@ impl DiffBackend for HostBackend {
         git::blame(&*self.git, path, rev)
     }
 
+    fn image(&self, spec: &ImageSpec) -> Result<Vec<u8>, String> {
+        git::read_image(&*self.git, spec)
+    }
+
     fn comments(&self) -> Result<CommentDoc, String> {
         self.store.comments()
     }
@@ -286,6 +293,7 @@ pub enum DiffOp {
     DefaultBase,
     Branches,
     Blame { path: String, rev: Option<String> },
+    Image(ImageSpec),
     Comments,
     ApplyComment(CommentOp),
     Viewed,
@@ -306,6 +314,7 @@ pub enum DiffReply {
     DefaultBase(Result<DefaultBase, String>),
     Branches(Result<BranchList, String>),
     Blame(Result<Vec<BlameLine>, String>),
+    Image(Result<ImageBytes, String>),
     Comments(Result<CommentDoc, String>),
     Viewed(Result<ViewedDoc, String>),
     Sent(Result<AgentDelivery, String>),
@@ -365,6 +374,10 @@ pub fn answer_with(backend: Result<&HostBackend, String>, op: &DiffOp) -> DiffRe
         DiffOp::Blame { path, rev } => run(
             &|b| DiffReply::Blame(b.blame(path, rev.as_deref())),
             &|e| DiffReply::Blame(Err(e)),
+        ),
+        DiffOp::Image(spec) => run(
+            &|b| DiffReply::Image(b.image(spec).map(ImageBytes)),
+            &|e| DiffReply::Image(Err(e)),
         ),
         DiffOp::Comments => run(&|b| DiffReply::Comments(b.comments()), &|e| DiffReply::Comments(Err(e))),
         DiffOp::ApplyComment(c) => run(
@@ -448,6 +461,18 @@ impl DiffBackend for FarBackend {
         match self.ask(op)? {
             DiffReply::Blame(result) => result,
             other => Err(wrong(other)),
+        }
+    }
+
+    fn image(&self, spec: &ImageSpec) -> Result<Vec<u8>, String> {
+        match self.ask(DiffOp::Image(spec.clone())) {
+            Ok(DiffReply::Image(result)) => result.map(|bytes| bytes.0),
+            Ok(other) => Err(wrong(other)),
+            // A daemon from before previews doesn't know the question.
+            Err(e) if e.contains("unknown variant") => {
+                Err("the Shelbi on the project's machine is too old to send it".to_string())
+            }
+            Err(e) => Err(e),
         }
     }
 

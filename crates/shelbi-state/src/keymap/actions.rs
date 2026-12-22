@@ -157,6 +157,7 @@ pub enum DiffAction {
     CommandPalette,
     Help,
     ToggleSplit,
+    ToggleImageMode,
     NextHunkFilter,
     PrevHunkFilter,
     ToggleBlame,
@@ -327,6 +328,7 @@ impl Action {
                 DiffAction::CommandPalette => "Diff: command palette",
                 DiffAction::Help => "Diff: show the keys",
                 DiffAction::ToggleSplit => "Diff: unified or split view",
+                DiffAction::ToggleImageMode => "Diff: images side by side or as an onion skin",
                 DiffAction::NextHunkFilter => "Diff: next hunk filter (all, additions, deletions)",
                 DiffAction::PrevHunkFilter => "Diff: previous hunk filter",
                 DiffAction::ToggleBlame => "Diff: blame gutter",
@@ -487,6 +489,7 @@ impl Action {
                 DiffAction::CommandPalette => "Command palette",
                 DiffAction::Help => "Show the keys",
                 DiffAction::ToggleSplit => "Unified or split view",
+                DiffAction::ToggleImageMode => "Images side by side or as an onion skin",
                 DiffAction::NextHunkFilter => "Next hunk filter (all, additions, deletions)",
                 DiffAction::PrevHunkFilter => "Previous hunk filter",
                 DiffAction::ToggleBlame => "Blame gutter",
@@ -660,7 +663,8 @@ impl Action {
                 ActivityAction::ToggleWorkspacesFilter => &["w"],
             },
             // Skim's defaults, plus the arrows, and `m` (viewed), `c` (one
-            // commit) and backslash (file list), which have no key in Skim.
+            // commit), `O` (onion skin) and backslash (file list), which have no
+            // key in Skim.
             Action::Diff(a) => match a {
                 DiffAction::CursorDown => &["j", "down"],
                 DiffAction::CursorUp => &["k", "up"],
@@ -692,6 +696,7 @@ impl Action {
                 DiffAction::CommandPalette => &[":"],
                 DiffAction::Help => &["?"],
                 DiffAction::ToggleSplit => &["s"],
+                DiffAction::ToggleImageMode => &["O"],
                 DiffAction::NextHunkFilter => &["tab"],
                 DiffAction::PrevHunkFilter => &["back-tab"],
                 DiffAction::ToggleBlame => &["B"],
@@ -759,8 +764,8 @@ impl Action {
     /// chord that `keys.yaml` binds to another action is dropped from this
     /// one (instead of the two colliding), unless `keys.yaml` sets this
     /// action itself. For defaults added after people already had a
-    /// `keys.yaml`: Ctrl+J and Ctrl+K, and the tab steps' chords, which some
-    /// bound to their own use.
+    /// `keys.yaml`: Ctrl+J and Ctrl+K, the tab steps' chords, and the diff
+    /// view's `O`, which some bound to their own use.
     pub const fn default_yields(&self) -> bool {
         matches!(
             self,
@@ -769,7 +774,7 @@ impl Action {
                     | GlobalAction::FocusAbove
                     | GlobalAction::NextTab
                     | GlobalAction::PreviousTab
-            )
+            ) | Action::Diff(DiffAction::ToggleImageMode)
         )
     }
 
@@ -888,6 +893,7 @@ impl Action {
                 DiffAction::CommandPalette => "command_palette",
                 DiffAction::Help => "help",
                 DiffAction::ToggleSplit => "toggle_split",
+                DiffAction::ToggleImageMode => "toggle_image_mode",
                 DiffAction::NextHunkFilter => "next_hunk_filter",
                 DiffAction::PrevHunkFilter => "prev_hunk_filter",
                 DiffAction::ToggleBlame => "toggle_blame",
@@ -1044,6 +1050,7 @@ impl Action {
             DiffAction::CommandPalette,
             DiffAction::Help,
             DiffAction::ToggleSplit,
+            DiffAction::ToggleImageMode,
             DiffAction::NextHunkFilter,
             DiffAction::PrevHunkFilter,
             DiffAction::ToggleBlame,

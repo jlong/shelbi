@@ -81,6 +81,7 @@
 pub mod about;
 pub mod activity;
 pub mod add_project_wizard;
+mod base64;
 pub mod board;
 pub mod board_search;
 pub mod changelog;

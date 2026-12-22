@@ -23,11 +23,14 @@ use super::comments::{
 use super::draft::{CommentDraft, DraftStep, DraftTarget};
 use super::git::BlameLine;
 use super::highlight::FileHighlights;
+use super::image::{
+    self, ImageLayout, ImageMode, ImagePreview, ImageRequest, ImageSetup, ImageVersion, IMAGE_HEAD_ROWS, MAX_IMAGE_ROWS,
+};
 use super::model::{Changeset, CommitScope, DiffLine, FileDiff, LineKind, Side};
 use super::palette::{DiffPalette, PaletteMode, PaletteStep, PaletteTarget};
 use super::pr::{place_threads, PrDetails, PrPart, PrSpan, PrThread, PrTone, PrView, PrWrite, ReviewEvent};
 use super::revert::{RevertPlan, RevertSpec};
-use super::rows::{build_rows, Folds, HunkFilter, Row, RowInput, RowTable, ThreadPart, Threads, ViewMode};
+use super::rows::{build_rows, Folds, HunkFilter, NoticeKind, Row, RowInput, RowTable, ThreadPart, Threads, ViewMode};
 use super::search::{matches_on, search, SearchMatch};
 use super::store::{ViewedDoc, ViewedOp};
 
@@ -121,8 +124,52 @@ enum Spot {
     Hunk { path: String, old_start: u32 },
     Line { path: String, old_start: u32, side: Side, number: u32, text: String },
     Thread { id: String, path: String },
+    /// A row of an image's preview, or the notice where one will go.
+    Image { path: String, line: u16 },
     Pr(PrPart),
     Nothing,
+}
+
+/// The bytes of pictures held before the ones far from view are let go of.
+const IMAGE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// A changed image's versions, as far as they've been read.
+struct Preview {
+    /// The change they're of.
+    fingerprint: u64,
+    /// A read is out for them.
+    reading: bool,
+    /// The old and new versions, at least one of them a picture, or why there's
+    /// nothing to show.
+    found: Option<Result<[ImageVersion; 2], String>>,
+}
+
+impl Preview {
+    fn versions(&self) -> Option<&[ImageVersion; 2]> {
+        self.found.as_ref()?.as_ref().ok()
+    }
+
+    /// The bytes held, in both versions.
+    fn held(&self) -> usize {
+        self.versions().into_iter().flatten().filter_map(|v| Some(v.image()?.bytes()?.len())).sum()
+    }
+
+    /// Whether a picture's bytes were let go of.
+    fn released(&self) -> bool {
+        self.versions().into_iter().flatten().any(|v| v.image().is_some_and(|i| i.bytes().is_none()))
+    }
+
+    /// What was found, or why none of it can be shown.
+    fn settle(versions: [ImageVersion; 2]) -> Result<[ImageVersion; 2], String> {
+        if versions.iter().any(|v| v.image().is_some()) {
+            return Ok(versions);
+        }
+        let why = versions.into_iter().find_map(|v| match v {
+            ImageVersion::Failed(why) => Some(why),
+            _ => None,
+        });
+        Err(why.unwrap_or_else(|| "there's nothing to show".to_string()))
+    }
 }
 
 /// The state.
@@ -187,6 +234,12 @@ pub struct DiffState {
     error: Option<String>,
     /// What the changes are compared with.
     base: BaseView,
+    /// How the client draws images. `None` when it can't, which leaves a
+    /// changed image its notice.
+    image_setup: Option<ImageSetup>,
+    image_mode: ImageMode,
+    /// The images read, by path.
+    previews: HashMap<String, Preview>,
 }
 
 impl DiffState {
@@ -233,6 +286,9 @@ impl DiffState {
             loading: true,
             error: None,
             base: BaseView::default(),
+            image_setup: None,
+            image_mode: ImageMode::default(),
+            previews: HashMap::new(),
         }
     }
 
@@ -462,6 +518,41 @@ impl DiffState {
         Some(super::rows::thread_text(comment, part, self.thread_expanded(&comment.id), self.thread_outdated(thread)))
     }
 
+    /// How changed images show.
+    pub fn image_mode(&self) -> ImageMode {
+        self.image_mode
+    }
+
+    /// The preview a [`Row::Image`] is part of.
+    pub fn image_preview(&self, file: u32) -> Option<ImagePreview<'_>> {
+        let setup = self.image_setup.as_ref()?;
+        let file = self.file(file)?;
+        let preview = self.previews.get(&file.path).filter(|p| p.fingerprint == file.fingerprint)?;
+        let [old, new] = preview.versions()?;
+        let both = old.image().is_some() && new.image().is_some();
+        let mode = if both { self.image_mode } else { ImageMode::SideBySide };
+        let size = |v: &ImageVersion| v.image().map(|i| (i.width, i.height));
+        let layout: ImageLayout = image::lay_out(size(old), size(new), mode, setup, self.image_rows());
+        Some(ImagePreview { old, new, mode, button: both.then(|| mode.other()), layout })
+    }
+
+    /// The most rows a picture gets: its button and labels stay in view with it.
+    fn image_rows(&self) -> usize {
+        self.height.saturating_sub(usize::from(IMAGE_HEAD_ROWS) + 1).clamp(3, MAX_IMAGE_ROWS)
+    }
+
+    /// What a [`Row::Notice`] says. A changed image that has no preview says
+    /// why, or that it's on its way.
+    pub fn notice_text(&self, file: u32, kind: NoticeKind) -> String {
+        let Some(f) = self.file(file) else { return String::new() };
+        let text = kind.text(f);
+        match self.previews.get(&f.path).filter(|p| p.fingerprint == f.fingerprint) {
+            Some(Preview { found: Some(Err(why)), .. }) => format!("{text} · no preview: {why}"),
+            Some(Preview { found: None, .. }) => format!("{text} · loading the preview…"),
+            _ => text,
+        }
+    }
+
     /// What's shown of the changes: `all`, `uncommitted`, or a commit's short
     /// sha (`Commits: all ▾`).
     pub fn scope_label(&self) -> String {
@@ -559,8 +650,168 @@ impl DiffState {
 
     /// How many rows the client shows.
     pub fn set_viewport(&mut self, height: usize) {
+        let image_rows = self.image_rows();
         self.height = height.max(1);
+        if self.image_rows() != image_rows {
+            self.refit_images();
+        }
         self.keep_cursor_in_view();
+    }
+
+    /// How the client draws images, or that it can't (a terminal with no
+    /// graphics). [`super::DiffSession::set_images`] reads the ones in view.
+    pub fn set_image_setup(&mut self, setup: Option<ImageSetup>) {
+        if self.image_setup != setup {
+            self.image_setup = setup;
+            self.refit_images();
+        }
+    }
+
+    /// The room for images changed: lay the rows out again.
+    fn refit_images(&mut self) {
+        if self.previews.values().any(|p| p.versions().is_some()) {
+            self.keeping_rows(|_| {});
+        }
+    }
+
+    /// The files whose rows are in view, or within a screen of it.
+    fn files_near_view(&self) -> Vec<u32> {
+        let start = self.top.saturating_sub(self.height);
+        let mut files: Vec<u32> = self
+            .table
+            .slice(start, self.top - start + self.height * 2)
+            .iter()
+            .filter(|row| !matches!(row, Row::Pr { .. }))
+            .map(Row::file)
+            .collect();
+        files.dedup();
+        files
+    }
+
+    /// The images to read now: those near the view that aren't here and
+    /// haven't been asked for.
+    pub fn wanted_images(&mut self) -> Vec<ImageRequest> {
+        if self.image_setup.is_none() {
+            return Vec::new();
+        }
+        let mut wanted = Vec::new();
+        for file in self.files_near_view() {
+            let Some(f) = self.changeset.files.get(file as usize) else { continue };
+            if self.folds.file_folded(&f.path) || !image::previewable(f) {
+                continue;
+            }
+            match self.previews.get_mut(&f.path).filter(|p| p.fingerprint == f.fingerprint) {
+                Some(preview) if preview.reading || !preview.released() => continue,
+                Some(preview) => preview.reading = true,
+                None => {
+                    let preview = Preview { fingerprint: f.fingerprint, reading: true, found: None };
+                    self.previews.insert(f.path.clone(), preview);
+                }
+            }
+            wanted.push(ImageRequest::of(&self.changeset, self.kind, f));
+        }
+        wanted
+    }
+
+    /// An [`ImageRequest`]'s answer. One for a change that has moved on is
+    /// dropped.
+    pub fn set_images(&mut self, path: &str, fingerprint: u64, versions: [ImageVersion; 2]) {
+        let Some(setup) = self.image_setup else { return };
+        let Some(preview) = self.previews.get_mut(path).filter(|p| p.fingerprint == fingerprint) else { return };
+        let found = Preview::settle(versions.map(|version| match version {
+            ImageVersion::Image(image) => match setup.check(&image) {
+                Ok(()) => ImageVersion::Image(image),
+                Err(why) => ImageVersion::Failed(why),
+            },
+            other => other,
+        }));
+        preview.reading = false;
+        self.keeping_rows(|state| {
+            if let Some(preview) = state.previews.get_mut(path) {
+                preview.found = Some(found);
+            }
+        });
+        self.release_far_images();
+    }
+
+    /// Past the budget, let go of the bytes of pictures that aren't near the
+    /// view. They're read again when they are.
+    fn release_far_images(&mut self) {
+        let mut held: usize = self.previews.values().map(Preview::held).sum();
+        if held <= IMAGE_BUDGET {
+            return;
+        }
+        let files = &self.changeset.files;
+        let near: HashSet<&str> =
+            self.files_near_view().into_iter().filter_map(|f| Some(files.get(f as usize)?.path.as_str())).collect();
+        for (path, preview) in &mut self.previews {
+            if held <= IMAGE_BUDGET {
+                return;
+            }
+            if near.contains(path.as_str()) {
+                continue;
+            }
+            held -= preview.held();
+            if let Some(Ok(versions)) = &mut preview.found {
+                for version in versions {
+                    if let ImageVersion::Image(image) = version {
+                        image.release();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The client couldn't decode the picture `id`: say so in its place.
+    pub fn image_failed(&mut self, id: u64) {
+        let is_it = |v: &ImageVersion| v.image().is_some_and(|i| i.id == id);
+        if !self.previews.values().any(|p| p.versions().into_iter().flatten().any(is_it)) {
+            return;
+        }
+        self.keeping_rows(|state| {
+            for preview in state.previews.values_mut() {
+                let Some(Ok(versions)) = preview.found.take_if(|found| {
+                    found.as_ref().is_ok_and(|versions| versions.iter().any(is_it))
+                }) else {
+                    continue;
+                };
+                preview.found = Some(Preview::settle(versions.map(|version| {
+                    if is_it(&version) {
+                        ImageVersion::Failed("the file is damaged".to_string())
+                    } else {
+                        version
+                    }
+                })));
+            }
+        });
+    }
+
+    /// Asked to read everything again: try the images that couldn't be.
+    pub(super) fn retry_images(&mut self) {
+        let failed = |preview: &Preview| match &preview.found {
+            None => false,
+            Some(Err(_)) => true,
+            Some(Ok(versions)) => versions.iter().any(|v| matches!(v, ImageVersion::Failed(_))),
+        };
+        if self.previews.values().any(|p| !p.reading && failed(p)) {
+            self.keeping_rows(|state| state.previews.retain(|_, p| p.reading || !failed(p)));
+        }
+    }
+
+    /// Switch between side by side and onion skin.
+    fn toggle_image_mode(&mut self) {
+        if self.image_setup.is_none() {
+            self.flash = Some("This terminal doesn't show images".to_string());
+            return;
+        }
+        let here = self.current_file().and_then(|f| self.image_preview(f as u32));
+        if here.is_some_and(|preview| preview.button.is_none()) {
+            self.flash = Some("There's only one version of this image to show".to_string());
+            return;
+        }
+        self.image_mode = self.image_mode.other();
+        self.keeping_rows(|_| {});
+        self.flash = Some(format!("Images: {}", self.image_mode.label()));
     }
 
     /// Scroll the view without moving past the rows. The cursor stays in view.
@@ -617,6 +868,11 @@ impl DiffState {
         self.base.loaded(&self.changeset.against);
         self.highlights.clear();
         self.blame.clear();
+        let changeset = &self.changeset;
+        self.previews.retain(|path, preview| {
+            let file = changeset.file_index(path).map(|f| &changeset.files[f]);
+            file.is_some_and(|f| f.fingerprint == preview.fingerprint)
+        });
         self.loading = false;
         self.error = None;
         self.place_threads();
@@ -754,12 +1010,20 @@ impl DiffState {
     /// Change the threads or the block, with the cursor on the same text at the
     /// same height in the view.
     fn keeping_view(&mut self, change: impl FnOnce(&mut Self)) {
+        self.keeping_rows(|state| {
+            change(state);
+            state.place_threads();
+        });
+    }
+
+    /// Change what the rows are built from and build them again, with the
+    /// cursor on the same text at the same height in the view.
+    fn keeping_rows(&mut self, change: impl FnOnce(&mut Self)) {
         let spot = self.spot();
         let offset = self.cursor.saturating_sub(self.top);
         // Nobody has moved yet: the block that just came is what they should see.
         let at_start = self.cursor == 0 && self.top == 0;
         change(self);
-        self.place_threads();
         self.rebuild();
         if at_start {
             return;
@@ -1269,6 +1533,7 @@ impl DiffState {
                 };
                 self.reflow();
             }
+            DiffAction::ToggleImageMode => self.toggle_image_mode(),
             DiffAction::NextHunkFilter => {
                 self.filter = self.filter.next();
                 self.reflow();
@@ -1464,6 +1729,7 @@ impl DiffState {
                 .into_iter()
                 .flatten()
                 .any(|at| self.line(file, hunk, at).is_some_and(|l| l.kind != LineKind::Context)),
+            Row::Image { .. } => true,
             _ => false,
         }
     }
@@ -1713,6 +1979,11 @@ impl DiffState {
             self.mode = Mode::Normal;
             return self.comment_on_rows(start, end);
         }
+        // `Enter` presses the preview's button.
+        if self.on_image() {
+            self.toggle_image_mode();
+            return Vec::new();
+        }
         if let Some((comment, reply)) = self.thread_at_cursor() {
             // A GitHub thread can't be edited from here: `Enter` answers it.
             if let Some(thread) = self.github_thread(comment) {
@@ -1792,7 +2063,16 @@ impl DiffState {
         }
     }
 
+    /// Whether the cursor is on an image's preview.
+    fn on_image(&self) -> bool {
+        matches!(self.table.rows.get(self.cursor), Some(Row::Image { .. }))
+    }
+
     fn toggle_thread(&mut self) {
+        if self.on_image() {
+            self.toggle_image_mode();
+            return;
+        }
         if matches!(self.table.rows.get(self.cursor), Some(Row::Pr { .. })) {
             self.pr.folded = !self.pr.folded;
             self.reflow();
@@ -1985,6 +2265,14 @@ impl DiffState {
         let show_outdated = self.changeset.scope == CommitScope::All;
         self.threads = Threads::new(&self.shown, &self.places, self.open_threads(), show_outdated);
         let pr = self.pr.parts();
+        let mut images = HashMap::new();
+        if !self.previews.is_empty() {
+            for file in 0..self.changeset.files.len() as u32 {
+                if let Some(preview) = self.image_preview(file) {
+                    images.insert(file, IMAGE_HEAD_ROWS + preview.layout.rows);
+                }
+            }
+        }
         self.table = build_rows(&RowInput {
             changeset: &self.changeset,
             mode: self.view,
@@ -1992,6 +2280,7 @@ impl DiffState {
             folds: &self.folds,
             threads: &self.threads,
             pr: &pr,
+            images: &images,
         });
     }
 
@@ -2003,7 +2292,9 @@ impl DiffState {
         let Some(file) = self.changeset.files.get(row.file() as usize) else { return Spot::Nothing };
         let path = file.path.clone();
         match *row {
-            Row::File { .. } | Row::Notice { .. } => Spot::File { path },
+            Row::File { .. } => Spot::File { path },
+            Row::Notice { .. } => Spot::Image { path, line: 0 },
+            Row::Image { line, .. } => Spot::Image { path, line },
             Row::Hunk { hunk, .. } => Spot::Hunk { path, old_start: file.hunks[hunk as usize].old_start },
             Row::Line { .. } | Row::Split { .. } => {
                 let hunk = row.hunk().unwrap_or(0) as usize;
@@ -2039,6 +2330,7 @@ impl DiffState {
             }
             Spot::Thread { id, path } => (path, self.thread_row(id)),
             Spot::File { path } => (path, None),
+            Spot::Image { path, line } => (path, self.image_row(path, *line)),
             Spot::Hunk { path, old_start } => (path, self.hunk_row(path, *old_start)),
             Spot::Line { path, old_start, side, number, text } => {
                 let line = self.line_row(path, *side, *number, text);
@@ -2061,6 +2353,16 @@ impl DiffState {
         let start = *self.table.file_rows.get(file)? as usize;
         let end = self.table.file_rows.get(file + 1).map_or(self.table.len(), |r| *r as usize);
         Some(start..end)
+    }
+
+    /// The row of `path`'s preview at `line`, or its last one, or the notice
+    /// that's there instead.
+    fn image_row(&self, path: &str, line: u16) -> Option<usize> {
+        self.file_range(path)?.rev().find(|at| match self.table.rows[*at] {
+            Row::Image { line: here, .. } => here <= line,
+            Row::Notice { .. } => true,
+            _ => false,
+        })
     }
 
     fn hunk_row(&self, path: &str, old_start: u32) -> Option<usize> {

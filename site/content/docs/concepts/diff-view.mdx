@@ -47,6 +47,38 @@ commit. On the right are the changes, with syntax highlighting and word-level
 highlights inside changed lines. The status bar shows the mode, the layout, the
 filter, your place in the files, and how many comments are waiting.
 
+### Changed images
+
+A changed PNG, JPEG or GIF is shown where its lines would be, with the version
+before the change beside the one after. Each is labeled with its size in pixels and
+on disk. The button above them switches to an **onion skin**: the new version over
+the old one at half strength, lined up at the top left, so what moved or changed
+color stands out. Click it, press `O` anywhere in the diff, or press `Enter` on the
+image. The choice covers every image in the diff.
+
+An added or deleted image shows the version there is and says which side is
+missing. An animated GIF shows its first frame. Images in Git LFS show as pictures
+too. An SVG is text, so it keeps its ordinary diff.
+
+<Desktop>
+
+The desktop app also shows WebP and BMP images.
+
+</Desktop>
+<Tui>
+
+The TUI shows images in a terminal that draws the Kitty graphics protocol, such as
+Kitty, Ghostty or WezTerm. In any other terminal, and inside tmux or Screen, a
+changed image is a row that says **Binary file**, with its status in the file list
+as usual.
+
+</Tui>
+
+An image over 10 MB or 40 megapixels, or one that can't be read, isn't shown. Its
+row says why, and `r` tries again.
+
+### Getting around
+
 Press `?` for every key as it's bound now. `s` switches between unified and split,
 `Tab` filters hunks to additions or deletions, `B` adds a blame gutter, and `/`
 searches every file in the changeset (smart case).
@@ -172,6 +204,7 @@ motion repeats it: `3j`, `2]h`.
 | Keys | Action | Name |
 | --- | --- | --- |
 | `s` | Unified or split | `toggle_split` |
+| `O` | Images side by side or as an onion skin | `toggle_image_mode` |
 | `Tab` / `Shift-Tab` | Next / previous hunk filter (all, additions, deletions) | `next_hunk_filter` / `prev_hunk_filter` |
 | `B` | Blame gutter | `toggle_blame` |
 | `Ctrl-b`, `\` | Show or hide the file list | `toggle_file_list` |

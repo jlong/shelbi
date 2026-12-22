@@ -102,6 +102,8 @@ pub struct WorkspaceInterface {
     /// The main area shows [`Self::diff`].
     diff_showing: bool,
     diff_setup: DiffSetup,
+    /// The terminal's kitty graphics, when it draws images.
+    graphics: Option<crate::kitty::Graphics>,
     /// A test's session in place of the worktree's.
     diff_opener: Option<DiffOpener>,
 }
@@ -154,6 +156,7 @@ impl WorkspaceInterface {
             diff_task,
             diff_showing: false,
             diff_setup: DiffSetup::default(),
+            graphics: None,
             diff_opener: None,
         }
     }
@@ -162,6 +165,16 @@ impl WorkspaceInterface {
     pub fn with_diff_setup(mut self, setup: DiffSetup) -> Self {
         self.diff_setup = setup;
         self
+    }
+
+    /// The terminal's kitty graphics, for the built-in diff's changed images.
+    pub(crate) fn set_graphics(&mut self, graphics: Option<crate::kitty::Graphics>) {
+        self.graphics = graphics;
+    }
+
+    /// Where the last frame drew the built-in diff's pictures.
+    pub(crate) fn take_placements(&mut self) -> Vec<crate::kitty::Placement> {
+        self.diff.as_mut().map(DiffView::take_placements).unwrap_or_default()
     }
 
     /// The keymap changed in Settings.
@@ -571,7 +584,9 @@ impl WorkspaceInterface {
         render_full(frame, &mut self.panel, panel_rect);
         let buf = frame.buffer_mut();
         let keyboard = focus_main && self.focus == WsFocus::Content;
+        let graphics = self.graphics;
         if let Some(diff) = self.showing_diff() {
+            diff.set_graphics(graphics);
             return diff.render(buf, content_rect, truecolor, keyboard);
         }
         let mut cursor = None;

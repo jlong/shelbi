@@ -774,7 +774,7 @@ fn a_kitty_terminal_draws_a_documents_images_relative_to_its_folder() {
     assert_eq!(placements.len(), 1, "{placements:?}");
     let p = &placements[0];
     assert_eq!((p.cols, p.rows, p.shown), (20, 3, 3));
-    assert_eq!(p.path, root.path().join("Plans/img/board.png"));
+    assert_eq!(p.source, crate::kitty::Source::File(root.path().join("Plans/img/board.png")));
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines[p.y as usize - 2].contains("Intro."), "{text}");
     assert!(lines[p.y as usize + 3].contains("The board"), "{text}");

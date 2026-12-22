@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowAppearance};
-use shelbi_app::diff::{HunkFilter, TargetKind, ThreadPart, ViewMode};
+use shelbi_app::diff::{HunkFilter, ImageMode, TargetKind, ThreadPart, ViewMode};
 use shelbi_app::theme::ThemePreference;
 
 use super::canned::{Opened, SAMPLE_PATCH};
@@ -733,7 +733,7 @@ fn open_pr(cx: &mut TestAppContext, pr: Result<shelbi_app::diff::pr::PrDetails, 
         gpui_kit::init(cx);
     });
     let opened: Opened = Arc::default();
-    let deps = DiffDeps::canned_with(SAMPLE_PATCH, Some(pr), opened.clone());
+    let deps = DiffDeps::canned_with(SAMPLE_PATCH, Some(pr), Arc::default(), opened.clone());
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
             let view = cx.new(|cx| DiffView::new(target(), FilePlace::Local("/wt".into()), &deps, cx));
@@ -882,4 +882,141 @@ fn the_help_lists_the_pull_request_keys(cx: &mut TestAppContext) {
     h.keys("?");
     assert!(h.drawn("diff-help-ToggleResolved"));
     assert!(h.drawn("diff-help-PrInfo"));
+}
+
+// ---- Changed images --------------------------------------------------------
+
+/// Named in the order the changeset sorts them.
+const IMAGES: &str = "diff --git a/a-both.png b/a-both.png
+Binary files a/a-both.png and b/a-both.png differ
+diff --git a/b-new.png b/b-new.png
+new file mode 100644
+Binary files /dev/null and b/b-new.png differ
+diff --git a/c-gone.png b/c-gone.png
+deleted file mode 100644
+Binary files a/c-gone.png and /dev/null differ
+diff --git a/d-broken.png b/d-broken.png
+new file mode 100644
+Binary files /dev/null and b/d-broken.png differ
+diff --git a/x.rs b/x.rs
+--- a/x.rs
++++ b/x.rs
+@@ -1 +1 @@
+-old
++new
+";
+
+fn open_images(cx: &mut TestAppContext) -> Harness {
+    cx.update(|cx| {
+        cx.set_global(Theme::resolve(ThemePreference::Dark, WindowAppearance::Dark));
+        gpui_kit::init(cx);
+    });
+    let one = |w: u32, h: u32, shade: u8| super::canned::png(w, h, move |_, _| [shade, 0, 0, 255]);
+    // Its header reads, and there's no picture after it.
+    let broken = one(40, 40, 5)[..40].to_vec();
+    let files = Arc::new(vec![
+        ("a-both.png".to_string(), false, one(80, 40, 1)),
+        ("a-both.png".to_string(), true, one(100, 60, 2)),
+        ("b-new.png".to_string(), true, one(50, 40, 3)),
+        ("c-gone.png".to_string(), false, one(50, 40, 4)),
+        ("d-broken.png".to_string(), true, broken),
+    ]);
+    let opened: Opened = Arc::default();
+    let deps = DiffDeps::canned_with(IMAGES, None, files, opened.clone());
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            let view = cx.new(|cx| DiffView::new(target(), FilePlace::Local("/wt".into()), &deps, cx));
+            cx.new(|_| Host { view })
+        })
+        .unwrap()
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap().read_with(&vcx, |h, _| h.view.clone());
+    vcx.update(|window, cx| {
+        let handle = view.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    });
+    let mut h = Harness { view, cx: vcx, opened };
+    h.wait(|s| !s.loading());
+    // Drawing asks for the images, then decodes the files that landed, which
+    // finds the damaged one: keep drawing, as the wake does in the app.
+    let start = Instant::now();
+    loop {
+        h.draw();
+        let damaged = h.read(|v| {
+            v.state().table().rows.iter().any(|r| match *r {
+                Row::Notice { file: 3, kind } => v.state().notice_text(3, kind).contains("damaged"),
+                _ => false,
+            })
+        });
+        if damaged && h.read(|v| v.pictures.decoded()) == 4 {
+            return h;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "the images didn't land");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Harness {
+    fn bounds(&mut self, selector: &'static str) -> gpui::Bounds<Pixels> {
+        self.draw();
+        self.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"))
+    }
+}
+
+#[gpui::test]
+fn a_changed_image_shows_before_and_after_with_their_labels(cx: &mut TestAppContext) {
+    let mut h = open_images(cx);
+    let (old, new) = (h.bounds("diff-image-old-0"), h.bounds("diff-image-new-0"));
+    assert_eq!((old.size.width, old.size.height), (px(80.0), px(40.0)));
+    assert_eq!((new.size.width, new.size.height), (px(100.0), px(60.0)));
+    assert!(old.right() < new.left() && old.top() == new.top(), "side by side");
+    let label = h.bounds("diff-image-label-new-0");
+    assert!(label.bottom() <= new.top() && label.left() == new.left(), "each label is over its picture");
+}
+
+#[gpui::test]
+fn an_added_or_deleted_image_shows_the_side_there_is(cx: &mut TestAppContext) {
+    let mut h = open_images(cx);
+    assert!(h.drawn("diff-image-new-1") && !h.drawn("diff-image-old-1"));
+    assert!(h.drawn("diff-image-old-2") && !h.drawn("diff-image-new-2"));
+    for missing in ["diff-image-label-old-1", "diff-image-label-new-2"] {
+        assert!(h.drawn(missing), "{missing} says it's missing");
+    }
+    assert!(!h.drawn("diff-image-mode-1") && !h.drawn("diff-image-mode-2"), "nothing to switch");
+}
+
+#[gpui::test]
+fn the_mode_button_switches_to_an_onion_skin_and_back(cx: &mut TestAppContext) {
+    let mut h = open_images(cx);
+    h.click("diff-image-mode-0");
+    assert_eq!(h.read(|v| v.state().image_mode()), ImageMode::OnionSkin);
+    let row = h.cursor();
+    assert_eq!(h.read(|v| v.state().table().rows[row]), Row::Image { file: 0, line: 0 }, "the click lands on its row");
+    let (old, new) = (h.bounds("diff-image-old-0"), h.bounds("diff-image-new-0"));
+    assert_eq!(old.origin, new.origin, "laid over each other");
+    // The keyboard's still the diff's, so its keys switch back.
+    h.keys("enter");
+    assert_eq!(h.read(|v| v.state().image_mode()), ImageMode::SideBySide);
+    h.keys("shift-o");
+    assert_eq!(h.read(|v| v.state().image_mode()), ImageMode::OnionSkin);
+    assert_eq!(h.mode(), "NORMAL");
+}
+
+#[gpui::test]
+fn a_damaged_image_leaves_its_file_and_the_rest_of_the_diff(cx: &mut TestAppContext) {
+    let mut h = open_images(cx);
+    assert!(!h.drawn("diff-image-3"));
+    let notice = h.read(|v| {
+        v.state().table().rows.iter().find_map(|r| match *r {
+            Row::Notice { file: 3, kind } => Some(v.state().notice_text(3, kind)),
+            _ => None,
+        })
+    });
+    assert!(notice.as_ref().is_some_and(|n| n.contains("the file is damaged")), "{notice:?}");
+    assert!(h.drawn("diff-file-3"), "it's still in the list");
+    h.keys("l l l");
+    assert_eq!(h.file(), Some(3));
+    h.keys("l");
+    assert_eq!(h.file(), Some(4));
 }

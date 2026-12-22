@@ -145,6 +145,7 @@ pub const CONTEXTS: &[KeymapContext] = &[
             Action::Diff(DiffAction::CommandPalette),
             Action::Diff(DiffAction::Help),
             Action::Diff(DiffAction::ToggleSplit),
+            Action::Diff(DiffAction::ToggleImageMode),
             Action::Diff(DiffAction::NextHunkFilter),
             Action::Diff(DiffAction::PrevHunkFilter),
             Action::Diff(DiffAction::ToggleBlame),

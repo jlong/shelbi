@@ -227,6 +227,15 @@ paths on every `cargo test`.
   and clicking it opens the picker. The default (the open PR's base, else the
   workflow's merge target, else the project's base) is worked out in
   `shelbi_app::diff::base`, so the two can't disagree.
+- **Changed images in the diff** (`image-diff-preview`): both clients draw
+  `DiffState::image_preview` (`shelbi_app::diff::image`): the two versions side
+  by side with their labels, or as an onion skin, in the `Row::Image` rows. The
+  mode, the `O` key, Enter on a preview, the button's words, the layout and why
+  something can't be shown are shared; a client passes an `ImageSetup` (its room
+  and the formats it decodes) and draws. The desktop always has previews and
+  adds WebP and BMP. The TUI has them where the terminal draws kitty graphics
+  (`crate::kitty`), and otherwise passes no setup: nothing is read, the row says
+  "Binary file", and no escape is written.
 - **What the diff view decided, for both clients** (`native-diff-view`):
   - Asking for it hands it the keyboard. It has nothing to do without keys. Going
     to another view with it held, by a chord or a click, moves the keyboard to that

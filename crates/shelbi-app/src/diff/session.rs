@@ -22,6 +22,8 @@
 //!   change to it, and every [`PR_WATCH`] while anyone's looking, and carries out
 //!   those changes in order (a comment may have to start the review the next one
 //!   joins). The view never waits on it: what it can't read, the block says.
+//! - The **image reader** reads the versions of a changed image as it nears
+//!   the view, the one asked for last first: that's where the reader is now.
 //!
 //! Dropping the session ends them all; none is joined, so dropping never
 //! blocks on a git command still running (each has a deadline).
@@ -41,6 +43,7 @@ use super::base::{BranchList, DefaultBase};
 use super::comments::{Author, CommentDoc, CommentOp};
 use super::git::BlameLine;
 use super::highlight::{highlight_file, FileHighlights};
+use super::image::{DiffImage, ImageRequest, ImageSetup, ImageSpec, ImageVersion};
 use super::model::{Changeset, CommitScope};
 use super::pr::{PrDetails, PrWrite};
 use super::revert::{RevertPlan, RevertSpec};
@@ -94,6 +97,8 @@ enum Event {
     /// Highlights for changeset `published`.
     Highlights { published: u64, file: u32, highlights: Arc<FileHighlights> },
     Blame { path: String, blame: Vec<BlameLine> },
+    /// The versions of a changed image, for the change with `fingerprint`.
+    Images { path: String, fingerprint: u64, versions: [ImageVersion; 2] },
     /// The backend's default base.
     DefaultBase(DefaultBase),
     Branches(Result<BranchList, String>),
@@ -151,6 +156,7 @@ pub struct DiffSession {
     load: Sender<LoadCommand>,
     store: Sender<StoreCommand>,
     pr: Sender<PrCommand>,
+    images: Sender<ImageRequest>,
     /// The newest load asked for.
     generation: u64,
     /// The changeset on show.
@@ -191,6 +197,7 @@ impl DiffSession {
         let (load, load_rx) = mpsc::channel();
         let (store, store_rx) = mpsc::channel();
         let (pr, pr_rx) = mpsc::channel();
+        let (images, images_rx) = mpsc::channel();
         let priority = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -209,6 +216,7 @@ impl DiffSession {
             load: load.clone(),
             store,
             pr,
+            images,
             generation: 0,
             published: 0,
             priority,
@@ -222,7 +230,7 @@ impl DiffSession {
         };
         let mut session = session;
         let spawned = thread::Builder::new().name("diff-loader".into()).spawn(move || match open_backend() {
-            Ok(backend) => run_workers(backend, load_rx, store_rx, pr_rx, shared, watch),
+            Ok(backend) => run_workers(backend, load_rx, store_rx, pr_rx, images_rx, shared, watch),
             Err(e) => shared.send(Event::Loaded {
                 generation: 0,
                 published: 0,
@@ -291,6 +299,7 @@ impl DiffSession {
         for effect in effects {
             match effect {
                 DiffEffect::Refresh => {
+                    self.state.retry_images();
                     self.request_load(self.scope.clone());
                     let _ = self.pr.send(PrCommand::Refresh);
                 }
@@ -368,6 +377,20 @@ impl DiffSession {
         if let Some(DiffEffect::LoadBlame { path, rev }) = self.state.blame_request() {
             self.ask_blame(path, rev);
         }
+        self.ask_images();
+    }
+
+    /// How the client draws images this frame, or `None` when it can't. Reads
+    /// the ones that came into view.
+    pub fn set_images(&mut self, setup: Option<ImageSetup>) {
+        self.state.set_image_setup(setup);
+        self.ask_images();
+    }
+
+    fn ask_images(&mut self) {
+        for request in self.state.wanted_images() {
+            let _ = self.images.send(request);
+        }
     }
 
     /// Ask once: a file blame can't read (a new file) isn't asked again.
@@ -415,6 +438,10 @@ impl DiffSession {
                     }
                 }
                 Event::Blame { path, blame } => self.state.set_blame(path, blame),
+                Event::Images { path, fingerprint, versions } => {
+                    self.state.set_images(&path, fingerprint, versions);
+                    self.ask_images();
+                }
                 Event::DefaultBase(default) => self.state.set_default_base(default),
                 Event::Branches(branches) => self.state.set_branches(branches),
                 Event::Comments(doc) => {
@@ -506,6 +533,7 @@ fn run_workers(
     load: Receiver<LoadCommand>,
     store: Receiver<StoreCommand>,
     pr: Receiver<PrCommand>,
+    images: Receiver<ImageRequest>,
     shared: Shared,
     watch: Option<Duration>,
 ) {
@@ -521,6 +549,13 @@ fn run_workers(
     // The diff doesn't need it, so losing it costs only the block.
     if let Err(e) = spawned {
         tracing::warn!("couldn't start the diff's PR reader: {e}");
+    }
+    let (image_backend, image_shared) = (backend.clone(), shared.clone());
+    let spawned = thread::Builder::new()
+        .name("diff-images".into())
+        .spawn(move || run_images(image_backend, images, image_shared));
+    if let Err(e) = spawned {
+        tracing::warn!("couldn't start the diff's image reader: {e}");
     }
     run_loader(backend, load, shared, watch);
 }
@@ -586,6 +621,29 @@ impl SeenState {
                 shared.send(Event::Viewed(doc));
             }
             Err(e) => shared.send(Event::StoreFailed(e)),
+        }
+    }
+}
+
+fn run_images(backend: Arc<dyn DiffBackend>, requests: Receiver<ImageRequest>, shared: Shared) {
+    let read = |spec: Option<ImageSpec>| match spec.map(|spec| backend.image(&spec).and_then(DiffImage::read)) {
+        None => ImageVersion::Missing,
+        Some(Ok(image)) => ImageVersion::Image(image),
+        Some(Err(why)) => ImageVersion::Failed(why.lines().next().unwrap_or("it couldn't be read").to_string()),
+    };
+    let mut waiting = Vec::new();
+    loop {
+        if waiting.is_empty() {
+            // Ends with the session, which holds the other side.
+            let Ok(request) = requests.recv() else { return };
+            waiting.push(request);
+        }
+        waiting.extend(requests.try_iter());
+        if shared.stopped() {
+            return;
+        }
+        if let Some(ImageRequest { path, fingerprint, old, new }) = waiting.pop() {
+            shared.send(Event::Images { path, fingerprint, versions: [read(old), read(new)] });
         }
     }
 }

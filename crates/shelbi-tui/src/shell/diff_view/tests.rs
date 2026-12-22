@@ -119,8 +119,9 @@ fn draw(state: &mut DiffState, width: u16, height: u16, truecolor: bool) -> Buff
         focused: true,
         store_error: None,
         empty: "No changes",
+        graphics: None,
     };
-    paint(&p, &mut buf, area, &at, 0);
+    paint(&p, &mut buf, area, &at, 0, &mut Vec::new());
     buf
 }
 
@@ -286,8 +287,9 @@ fn the_help_overlay_shows_a_rebound_key_and_scrolls() {
         focused: true,
         store_error: None,
         empty: "",
+        graphics: None,
     };
-    paint(&p, &mut buf, area, &at, 0);
+    paint(&p, &mut buf, area, &at, 0, &mut Vec::new());
     let text = lines(&buf).join("\n");
     assert!(text.contains(" e "), "{text}");
     assert!(!text.contains("j, Down"), "{text}");
@@ -1312,5 +1314,189 @@ mod pr {
         let leftover = v.session().carry_out(effects);
         v.carry_out(leftover);
         assert_eq!(*COPIED.lock().unwrap(), "my words");
+    }
+}
+
+/// Changed images, in a terminal that draws them and in one that doesn't.
+mod images {
+    use super::*;
+    use crate::kitty::{Graphics, Images, Placement, Source};
+    use shelbi_app::diff::image::{DiffImage, ImageMode, ImageVersion};
+    use shelbi_app::diff::Row;
+
+    const IMAGES: &str = "diff --git a/both.png b/both.png
+Binary files a/both.png and b/both.png differ
+diff --git a/new.png b/new.png
+new file mode 100644
+Binary files /dev/null and b/new.png differ
+diff --git a/gone.png b/gone.png
+deleted file mode 100644
+Binary files a/gone.png and /dev/null differ
+diff --git a/x.rs b/x.rs
+--- a/x.rs
++++ b/x.rs
+@@ -1 +1 @@
+-old
++new
+";
+
+    fn png(w: u32, h: u32, shade: u8) -> ImageVersion {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([shade, 0, 0, 255])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        ImageVersion::Image(DiffImage::read(png).unwrap())
+    }
+
+    /// A view on [`IMAGES`] in a terminal of 10 by 20 pixel cells, if it draws
+    /// images at all, with each file's versions read.
+    fn view_of_images(graphics: bool) -> DiffView {
+        let mut v = view();
+        let files = parse_patch(IMAGES);
+        v.session().state_mut().set_changeset(Arc::new(Changeset { files, ..Changeset::default() }));
+        v.set_graphics(graphics.then_some(Graphics { cell: (10, 20) }));
+        render(&mut v, 80, 30);
+        v.session().state_mut().set_file_list(false);
+        render(&mut v, 80, 30);
+        let versions = [
+            [png(100, 60, 10), png(100, 80, 20)],
+            [ImageVersion::Missing, png(50, 40, 30)],
+            [png(50, 40, 40), ImageVersion::Missing],
+        ];
+        for (file, versions) in versions.into_iter().enumerate() {
+            let f = v.session().state().changeset().files[file].clone();
+            v.session().state_mut().set_images(&f.path, f.fingerprint, versions);
+        }
+        v
+    }
+
+    fn draw(v: &mut DiffView) -> (Vec<String>, Vec<Placement>, Buffer) {
+        let buf = render(v, 80, 30);
+        // The cells under a picture hold the sentinel, which isn't text.
+        (lines(&buf), v.take_placements(), buf)
+    }
+
+    fn row(screen: &[String], needle: &str) -> usize {
+        screen.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle:?} in\n{}", screen.join("\n")))
+    }
+
+    #[test]
+    fn a_modified_image_shows_both_versions_labeled() {
+        let mut v = view_of_images(true);
+        let (screen, placements, _) = draw(&mut v);
+        let head = row(&screen, " Onion Skin  Shift+o  Showing: Side by Side");
+        let labels = &screen[head + 1];
+        let (before, after) = (labels.find("Before · 100 × 60").unwrap(), labels.find("After · 100 × 80").unwrap());
+        let column = |byte: usize| labels[..byte].chars().count() as u16;
+        let [old, new] = &placements[..2] else { panic!("{placements:?}") };
+        assert_eq!((old.x, old.y as usize, old.cols, old.rows, old.shown), (column(before), head + 2, 10, 3, 3));
+        assert_eq!((new.x, new.y as usize, new.cols, new.rows, new.shown), (column(after), head + 2, 10, 4, 4));
+        assert!(matches!((&old.source, &new.source), (Source::Version(a), Source::Version(b)) if a.id != b.id));
+    }
+
+    #[test]
+    fn an_added_or_deleted_image_names_the_missing_side() {
+        let mut v = view_of_images(true);
+        let (screen, placements, _) = draw(&mut v);
+        let added = row(&screen, "Image added");
+        assert!(screen[added + 1].contains("Before · not there yet"), "{}", screen[added + 1]);
+        assert!(screen[added + 1].contains("After · 50 × 40"), "{}", screen[added + 1]);
+        let deleted = row(&screen, "Image deleted");
+        assert!(screen[deleted + 1].contains("Before · 50 × 40"), "{}", screen[deleted + 1]);
+        assert!(screen[deleted + 1].contains("After · deleted"), "{}", screen[deleted + 1]);
+        assert_eq!(placements.len(), 4, "two versions, then one each");
+        assert_eq!(placements[3].x, placements[0].x, "the deleted one is on the before side");
+    }
+
+    #[test]
+    fn beside_the_file_list_in_eighty_columns_the_labels_still_say_which_is_missing() {
+        let mut v = view_of_images(true);
+        v.session().state_mut().set_file_list(true);
+        let (screen, ..) = draw(&mut v);
+        assert!(screen[row(&screen, "Image added") + 1].contains("Before · not there yet"), "{}", screen.join("\n"));
+        assert!(screen[row(&screen, "Image deleted") + 1].contains("After · deleted"), "{}", screen.join("\n"));
+        assert!(screen[row(&screen, "Showing: ") + 1].contains("Before · 100 × 60 · 389… After"), "{}", screen.join("\n"));
+    }
+
+    #[test]
+    fn the_button_works_from_the_keyboard_and_the_mouse() {
+        let mut v = view_of_images(true);
+        v.key(ch('O'));
+        let (screen, placements, _) = draw(&mut v);
+        let head = row(&screen, " Side by Side  Shift+o  Showing: Onion Skin");
+        assert!(screen[head + 1].contains("After, over it at 50%"), "{}", screen[head + 1]);
+        assert!(matches!(&placements[0].source, Source::Onion(..)), "{placements:?}");
+        assert_eq!((placements[0].cols, placements[0].rows), (10, 4));
+        assert_eq!(placements.len(), 3, "one picture for the pair");
+
+        // Reached with the diff's own keys, the button shows focus and Enter
+        // presses it.
+        v.key(ch('j'));
+        let at = v.session().state().cursor();
+        assert_eq!(v.session().state().table().rows[at], Row::Image { file: 0, line: 0 });
+        let (_, _, buf) = draw(&mut v);
+        let button = crate::button::Button::secondary("Side by Side").focused(true).look().0;
+        assert_eq!(buf[(3, head as u16)].bg, button);
+        v.key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(v.session().state().image_mode(), ImageMode::SideBySide);
+        assert!(matches!(v.session().state().mode(), Mode::Normal));
+
+        let (screen, _, _) = draw(&mut v);
+        let click = |column: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: row(&screen, "Showing: Side by Side") as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        v.mouse(click(40));
+        assert_eq!(v.session().state().image_mode(), ImageMode::SideBySide, "beside the button");
+        v.mouse(click(4));
+        assert_eq!(v.session().state().image_mode(), ImageMode::OnionSkin);
+    }
+
+    #[test]
+    fn a_preview_scrolled_half_away_is_cropped() {
+        let mut v = view_of_images(true);
+        render(&mut v, 80, 12);
+        v.session().state_mut().scroll_by(4);
+        render(&mut v, 80, 12);
+        assert_eq!(v.session().state().top(), 4);
+        let placements = v.take_placements();
+        // The file's row, the button and the labels, then one row of picture.
+        assert_eq!((placements[0].skip, placements[0].shown, placements[0].rows), (1, 2, 3));
+        assert_eq!((placements[1].skip, placements[1].shown, placements[1].rows), (1, 3, 4));
+        assert_eq!(placements[0].y, placements[1].y);
+    }
+
+    #[test]
+    fn an_overlay_over_a_picture_takes_its_cells() {
+        let mut v = view_of_images(true);
+        v.key(ch('?'));
+        let buf = render(&mut v, 80, 30);
+        let whole: u16 = 3 + 4 + 2 + 2;
+        let left: u16 = crate::kitty::clip_to_intact(&buf, v.take_placements()).iter().map(|p| p.shown).sum();
+        assert!(left < whole, "the help is over the pictures: {left} of {whole} rows left");
+    }
+
+    #[test]
+    fn without_kitty_graphics_the_file_and_its_status_show_and_nothing_else_does() {
+        let mut v = view_of_images(false);
+        v.session().state_mut().set_file_list(true);
+        for key in ['O', 'j', 'j', 'O'] {
+            v.key(ch(key));
+        }
+        let (screen, placements, buf) = draw(&mut v);
+        for expected in ["M both.png", "A new.png", "D gone.png", "Binary file", "▾ both.png"] {
+            row(&screen, expected);
+        }
+        assert!(!screen.join("\n").contains("Onion Skin"));
+        assert_eq!(placements, []);
+        assert!(buf.content.iter().all(|cell| !cell.symbol().contains('\x1b')));
+        // And with graphics off the tracker writes nothing for the frame.
+        assert!(Images::inline_for_tests().frame(&placements).is_empty());
+        // The rest of the diff is where it was.
+        v.key(ch('G'));
+        let (screen, ..) = draw(&mut v);
+        row(&screen, "+new");
     }
 }

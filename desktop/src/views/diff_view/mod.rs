@@ -34,12 +34,15 @@
 //! - **The header** names the branch the changes are compared with and marks
 //!   the default ([`DiffState::base_header`]); its button opens the base picker
 //!   (`g b`), whose branches the session lists on a worker.
+//! - **Changed images** are rows too: before and after, side by side or as an
+//!   onion skin, with a button that switches ([`images`]).
 //! - **Esc** lets go of what's held (a count, a selection, a search's marks);
 //!   with nothing held it hands the keyboard back to the host's panel.
 
 mod body;
 #[cfg(any(test, feature = "visual-check"))]
 pub mod canned;
+mod images;
 mod overlays;
 pub mod text;
 
@@ -131,14 +134,16 @@ impl DiffDeps {
     /// checks draw.
     #[cfg(any(test, feature = "visual-check"))]
     pub fn canned(patch: &str, opened: canned::Opened) -> Self {
-        Self::canned_with(patch, None, opened)
+        Self::canned_with(patch, None, canned::Files::default(), opened)
     }
 
-    /// [`Self::canned`], with a pull request (or why GitHub won't answer).
+    /// [`Self::canned`], with a pull request (or why GitHub won't answer), and
+    /// the changed images' `files`.
     #[cfg(any(test, feature = "visual-check"))]
     pub fn canned_with(
         patch: &str,
         pr: Option<Result<shelbi_app::diff::pr::PrDetails, String>>,
+        files: canned::Files,
         opened: canned::Opened,
     ) -> Self {
         let patch = patch.to_string();
@@ -146,7 +151,7 @@ impl DiffDeps {
             // No wake: a gpui test scheduler refuses one from another thread.
             // A test or a visual check looks with `poll_now`.
             open: Rc::new(move |target, _wake| {
-                let mut canned = canned::Canned::new(&patch);
+                let mut canned = canned::Canned::new(&patch).with_files(files.clone());
                 if let Some(pr) = pr.clone() {
                     canned = canned.with_pr(pr);
                 }
@@ -218,6 +223,8 @@ pub struct DiffView {
     /// The wheel's rows, not yet a whole one.
     wheel_rows: f32,
     pub(super) geometry: BodyGeometry,
+    /// The changed images decoded for drawing.
+    pictures: images::Pictures,
     /// Take the keyboard at the next frame (the host swapped this in while
     /// its terminal had it).
     wants_focus: bool,
@@ -250,6 +257,7 @@ impl DiffView {
                 }
             }
         });
+        cx.on_release(|this, cx| this.pictures.release(cx)).detach();
         DiffView {
             target,
             place,
@@ -262,6 +270,7 @@ impl DiffView {
             scroll_x: px(0.0),
             wheel_rows: 0.0,
             geometry: BodyGeometry::default(),
+            pictures: images::Pictures::default(),
             wants_focus: false,
             _pump: pump,
         }

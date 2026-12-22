@@ -18,6 +18,8 @@
 //! - [`comments`] and [`store`] hold a task's threads and viewed marks, in the
 //!   project's state directory, finding each thread's lines again after a
 //!   refresh.
+//! - [`image`] previews a changed image: its versions, and where they go in the
+//!   rows.
 //! - [`rows`] flattens all of it, through folds, the hunk filter and the view
 //!   mode, into the row table a client virtualizes over. [`search`] and
 //!   [`palette`] sit beside it.
@@ -42,6 +44,7 @@ pub mod draft;
 pub mod git;
 pub mod help;
 pub mod highlight;
+pub mod image;
 pub mod intraline;
 pub mod model;
 pub mod palette;
@@ -59,6 +62,7 @@ pub use backend::{
     DiffTarget, FarBackend, HostBackend, TargetKind,
 };
 pub use base::{BaseSource, BaseView, BranchList, DefaultBase};
+pub use image::{ImageMode, ImagePreview, ImageSetup, ImageSpec, ImageVersion};
 pub use model::{Changeset, CommitInfo, CommitScope, DiffLine, Eol, FileDiff, FileStatus, Hunk, LineKind, Side};
 pub use pr::{PrPart, PrSpan, PrTone, PrWrite, ReviewEvent};
 pub use rows::{Folds, HunkFilter, NoticeKind, Row, RowTable, ThreadPart, ViewMode};
