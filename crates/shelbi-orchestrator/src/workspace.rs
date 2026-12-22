@@ -9115,14 +9115,16 @@ mod tests {
         shelbi_state::save_project_statuses("myapp", &shelbi_core::default_project_statuses())
             .unwrap();
         shelbi_state::materialize_default_agents("myapp").unwrap();
-        for (name, edge) in [
-            ("plan", "{ from: in-progress, to: review }"),
-            ("app", "{ from: in-progress, to: review, actions: [push_branch, open_pr] }"),
+        for (name, head, edge) in [
+            ("plan", "", "{ from: in-progress, to: review }"),
+            ("app", "", "{ from: in-progress, to: review, actions: [push_branch, open_pr] }"),
+            ("said-result", "produces: result\n", "{ from: in-progress, to: review }"),
+            ("said-changes", "produces: changes\n", "{ from: in-progress, to: review }"),
         ] {
             std::fs::write(
                 wf_dir.join(format!("{name}.yaml")),
                 format!(
-                    "name: {name}\nstatuses:\n  \
+                    "name: {name}\n{head}statuses:\n  \
                      - {{ id: in-progress, owner: agent, agent: developer }}\n  \
                      - {{ id: review,      owner: user }}\n\
                      transitions:\n  - {edge}\n"
@@ -9152,12 +9154,16 @@ mod tests {
         let alice = project.workspace("alice").unwrap();
         let plan = classify_handoff(&project, alice, "plan");
         let app = classify_handoff(&project, alice, "app");
+        let said_result = classify_handoff(&project, alice, "said-result");
+        let said_changes = classify_handoff(&project, alice, "said-changes");
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&tmp);
 
         assert_eq!(plan, HandoffPlan::NoBranch);
         assert_eq!(app, HandoffPlan::Developer);
+        assert_eq!(said_result, HandoffPlan::NoBranch);
+        assert_eq!(said_changes, HandoffPlan::Developer, "the key overrides the transitions");
     }
 
     #[test]

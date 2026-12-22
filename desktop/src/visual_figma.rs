@@ -4872,7 +4872,7 @@ impl Run {
         let handle = open(self);
         edit(self, handle, edited);
         edit(self, handle, &|e, _, cx| {
-            e.offscreen_scroll_to(680.0);
+            e.offscreen_scroll_to(871.0);
             cx.notify();
         });
         self.save(handle, "state-workflow-form-panels");

@@ -66,6 +66,14 @@ pub struct Workflow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// What this workflow's issues hand off (`produces: changes | result`).
+    /// `None` when the file doesn't say: [`Workflow::produced`] then works it
+    /// out from the transitions, as Shelbi did before the key existed. Kept as
+    /// written, so an explicit `produces: changes` survives a round trip (it
+    /// overrides the inference; an absent key doesn't).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produces: Option<Produces>,
+
     /// Ordered list of statuses. Order matters: it's the left-to-right
     /// column order in the Kanban TUI and the implicit default for
     /// [`Workflow::initial_status`] when that field is absent. At least
@@ -84,8 +92,10 @@ pub struct Workflow {
     /// Transitions are **any-to-any** per `Plans/workflows.md` §11 — this
     /// block does *not* restrict which moves are legal, it only declares
     /// the side-effects to run on the edges where work needs to happen.
-    /// Edges not listed are pure status moves with no actions. `None` ↔
-    /// `Some(vec![])` ↔ no actions on any edge.
+    /// Edges not listed are pure status moves with no actions. `None` isn't
+    /// `Some(vec![])`: a workflow with no block runs the implicit flow
+    /// ([`Workflow::uses_implicit_flow`]), whose handoff needs commits and
+    /// pushes them, unless it says `produces: result`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transitions: Option<Vec<Transition>>,
 
@@ -531,10 +541,11 @@ impl Workflow {
     /// True iff a task in `from` is on a transition that fires `merge` —
     /// i.e., Zen Mode's confidence bar should apply.
     ///
-    /// When this workflow has *no* `transitions:` block declared at all,
-    /// fall back to the legacy convention: a task in the workflow's
-    /// **handoff** status triggers the bar. This back-compat path keeps
-    /// existing projects (whose migrated `default.yaml` carries no
+    /// When this workflow follows the implicit flow
+    /// ([`Workflow::uses_implicit_flow`]: no `transitions:` block and no
+    /// `produces: result`), fall back to the legacy convention: a task in the
+    /// workflow's **handoff** status triggers the bar. This back-compat path
+    /// keeps existing projects (whose migrated `default.yaml` carries no
     /// transitions block) on the same trigger they had before workflows
     /// landed; new projects that opt into the action-based bar by
     /// declaring transitions get the action-based semantic exclusively.
@@ -544,38 +555,53 @@ impl Workflow {
     /// status (e.g. `qa`) still trips the bar, consistent with the
     /// category-not-name contract every other generic consumer honors.
     pub fn fires_merge_bar(&self, from: &str) -> bool {
-        match &self.transitions {
-            Some(_) => !self.outgoing_merge_transitions(from).is_empty(),
-            None => self
+        if self.uses_implicit_flow() {
+            return self
                 .status(from)
-                .map(|s| s.category == StatusCategory::Handoff)
-                .unwrap_or(false),
+                .is_some_and(|s| s.category == StatusCategory::Handoff);
         }
+        !self.outgoing_merge_transitions(from).is_empty()
     }
 
-    /// True iff this workflow declares work that produces no branch: its
-    /// `transitions:` block has no edge that pushes, opens a PR, merges, or
-    /// restacks. Its deliverable lives outside the repo (a plan written to a
-    /// document store, say), so a worker hands off with zero commits and the
-    /// review card has nothing to merge.
+    /// True iff the workflow runs the implicit flow: it declares no
+    /// `transitions:` block, so nothing says what its edges do. A handoff on it
+    /// needs commits and pushes them, but opens no PR, and no edge merges.
+    ///
+    /// `produces: result` opts out: such a workflow has said that it hands off
+    /// no branch, so a file with neither block nor edge is complete.
+    pub fn uses_implicit_flow(&self) -> bool {
+        self.transitions.is_none() && self.produces != Some(Produces::Result)
+    }
+
+    /// What this workflow's issues hand off: the declared [`Workflow::produces`]
+    /// or, in a file without the key, what [`Workflow::inferred_produces`]
+    /// works out.
+    pub fn produced(&self) -> Produces {
+        self.produces.unwrap_or_else(|| self.inferred_produces())
+    }
+
+    /// What the workflow hands off judging by its transitions alone: a result
+    /// when it has a `transitions:` block and no edge in it pushes, opens a PR,
+    /// merges, or restacks ([`TransitionAction::needs_branch`]), else changes.
     ///
     /// Judged across the whole workflow, not one edge: a pure status-move
     /// handoff followed by `review -> done: [merge]` still needs a branch.
     /// `close_pr` and `delete_branch` only clean up, so they don't count. A
-    /// workflow with no `transitions:` block is the legacy implicit flow, which
-    /// pushes and opens a PR regardless, so it is never branch-free.
+    /// workflow with no `transitions:` block is the implicit flow, whose handoff
+    /// pushes the branch (it opens no PR), so it reads as changes.
+    pub fn inferred_produces(&self) -> Produces {
+        match &self.transitions {
+            Some(ts) if !ts.iter().flat_map(|t| &t.actions).any(|a| a.needs_branch()) => Produces::Result,
+            _ => Produces::Changes,
+        }
+    }
+
+    /// True iff this workflow's issues hand off no branch
+    /// ([`Workflow::produced`] is a result). The deliverable lives outside the
+    /// repo (a plan in the docs, a deployment), so a worker hands off with zero
+    /// commits and the review card has nothing to merge.
     pub fn produces_no_branch(&self) -> bool {
-        self.transitions.as_ref().is_some_and(|ts| {
-            !ts.iter().flat_map(|t| &t.actions).any(|a| {
-                matches!(
-                    a,
-                    TransitionAction::PushBranch
-                        | TransitionAction::OpenPr
-                        | TransitionAction::Merge
-                        | TransitionAction::Restack
-                )
-            })
-        })
+        self.produced() == Produces::Result
     }
 
     /// Full semantic check. Run after deserialization to catch the
@@ -666,6 +692,17 @@ impl Workflow {
                         "workflow `{}`: duplicate transition `{} -> {}`",
                         self.name, t.from, t.to
                     )));
+                }
+                // A result workflow has no branch for these actions to act on.
+                if self.produces == Some(Produces::Result) {
+                    if let Some(action) = t.actions.iter().find(|a| a.needs_branch()) {
+                        return Err(workflow_err(format!(
+                            "workflow `{}`: transition `{} -> {}` runs `{action}`, but \
+                             `produces: result` hands off no branch. Remove `{action}` from the \
+                             transition, or set `produces: changes`",
+                            self.name, t.from, t.to
+                        )));
+                    }
                 }
             }
         }
@@ -928,6 +965,32 @@ impl Workflow {
     }
 }
 
+/// What a workflow's issues hand off for review: the `produces:` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Produces {
+    /// Changes to the project's files.
+    Changes,
+    /// A written result: no branch, commit, PR or merge.
+    Result,
+}
+
+impl Produces {
+    /// The spelling in a workflow file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Produces::Changes => "changes",
+            Produces::Result => "result",
+        }
+    }
+}
+
+impl std::fmt::Display for Produces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl<'de> Deserialize<'de> for Workflow {
     /// Custom deserializer: route through [`RawWorkflow`] so the lenient
     /// status schema (legacy `owner: <name>` rewrites, optional id/name
@@ -955,6 +1018,7 @@ pub fn default_workflow() -> Workflow {
     Workflow {
         name: "default".to_string(),
         description: Some("The standard one-track flow shipped with every project.".to_string()),
+        produces: None,
         statuses: vec![
             Status {
                 id: "backlog".into(),
@@ -1043,6 +1107,7 @@ pub fn task_workflow() -> Workflow {
             "Branch work with a review gate: the default track shipped with every project."
                 .to_string(),
         ),
+        produces: None,
         statuses: vec![
             Status {
                 id: "backlog".into(),
@@ -1160,6 +1225,7 @@ pub fn subtask_workflow() -> Workflow {
             "A piece of a parent task, squash-merged into the parent's branch with no PR or review."
                 .to_string(),
         ),
+        produces: None,
         statuses: vec![
             Status {
                 id: "backlog".into(),
@@ -1622,6 +1688,19 @@ pub enum TransitionAction {
 }
 
 impl TransitionAction {
+    /// Whether the action works on commits the issue handed off: pushing,
+    /// opening a PR for, merging or rebasing its branch. `close_pr` and
+    /// `delete_branch` only clean up.
+    pub fn needs_branch(self) -> bool {
+        match self {
+            TransitionAction::PushBranch
+            | TransitionAction::OpenPr
+            | TransitionAction::Merge
+            | TransitionAction::Restack => true,
+            TransitionAction::ClosePr | TransitionAction::DeleteBranch => false,
+        }
+    }
+
     /// Stable wire-format spelling. Matches the serde rename so callers
     /// don't need to round-trip through serde to format a single value.
     pub fn as_str(self) -> &'static str {
@@ -1791,6 +1870,8 @@ struct RawWorkflow {
     name: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    produces: Option<Produces>,
     statuses: Vec<RawStatus>,
     #[serde(default)]
     initial_status: Option<String>,
@@ -1903,6 +1984,7 @@ fn convert_raw_workflow(raw: RawWorkflow) -> crate::Result<(Workflow, Vec<Status
         Workflow {
             name: raw.name,
             description: raw.description,
+            produces: raw.produces,
             statuses,
             initial_status: raw.initial_status,
             transitions: raw.transitions,
@@ -3131,6 +3213,82 @@ transitions:
         assert!(!default_workflow().produces_no_branch());
     }
 
+    /// `edges` as a whole workflow, with `head` (more top-level keys) above it.
+    fn handoff_shape(head: &str, edges: &str) -> crate::Result<Workflow> {
+        Workflow::from_yaml_str(&format!(
+            "name: w\n{head}statuses:\n  \
+             - {{ name: Doing,  category: active,   owner: agent, agent: developer }}\n  \
+             - {{ name: Review, category: handoff,  owner: user }}\n  \
+             - {{ name: Done,   category: done,     owner: user }}\n{edges}"
+        ))
+    }
+
+    const NO_BRANCH_EDGES: &str = "transitions:\n  - { from: Review, to: Done, actions: [delete_branch] }\n";
+    const PUSHING_EDGES: &str = "transitions:\n  - { from: Doing, to: Review, actions: [push_branch, open_pr] }\n  \
+                                 - { from: Review, to: Done, actions: [merge] }\n";
+
+    #[test]
+    fn a_file_without_produces_behaves_as_it_did_before_the_key() {
+        // The three shapes on disk today: git actions, transitions that use no
+        // branch, and no transitions at all.
+        for (edges, no_branch, implicit, bar) in
+            [(PUSHING_EDGES, false, false, true), (NO_BRANCH_EDGES, true, false, false), ("", false, true, true)]
+        {
+            let wf = handoff_shape("", edges).unwrap();
+            assert_eq!(wf.produces, None);
+            assert_eq!(wf.produces_no_branch(), no_branch, "{edges}");
+            assert_eq!(wf.uses_implicit_flow(), implicit, "{edges}");
+            assert_eq!(wf.fires_merge_bar("Review"), bar, "{edges}");
+            assert!(!yaml_serde::to_string(&wf).unwrap().contains("produces"), "no key is written: {edges}");
+        }
+    }
+
+    #[test]
+    fn produces_overrides_what_the_transitions_say_and_round_trips() {
+        for (value, produces) in [("changes", Produces::Changes), ("result", Produces::Result)] {
+            for edges in [NO_BRANCH_EDGES, ""] {
+                let wf = handoff_shape(&format!("produces: {value}\n"), edges).unwrap();
+                assert_eq!(wf.produces, Some(produces));
+                assert_eq!(wf.produced(), produces);
+                assert_eq!(wf.produces_no_branch(), produces == Produces::Result, "{value} {edges}");
+                let yaml = yaml_serde::to_string(&wf).unwrap();
+                assert!(yaml.contains(&format!("\nproduces: {value}\n")), "{yaml}");
+                assert_eq!(yaml_serde::from_str::<Workflow>(&yaml).unwrap().produces, Some(produces));
+            }
+        }
+        // A short result file is complete: no transitions, and still no
+        // implicit push and no merge to gate.
+        let short = handoff_shape("produces: result\n", "").unwrap();
+        assert!(!short.uses_implicit_flow() && !short.fires_merge_bar("Review"));
+        let changes = handoff_shape("produces: changes\n", "").unwrap();
+        assert!(changes.uses_implicit_flow() && changes.fires_merge_bar("Review"));
+    }
+
+    #[test]
+    fn produces_result_refuses_an_edge_that_needs_a_branch_and_names_it() {
+        for action in ["push_branch", "open_pr", "merge", "restack"] {
+            let edges = format!(
+                "transitions:\n  - {{ from: Doing, to: Review }}\n  \
+                 - {{ from: Review, to: Done, actions: [delete_branch, {action}] }}\n"
+            );
+            let err = handoff_shape("produces: result\n", &edges).unwrap_err().to_string();
+            assert!(err.contains("`Review -> Done`") && err.contains(&format!("`{action}`")), "{err}");
+            assert!(handoff_shape("produces: changes\n", &edges).is_ok());
+            assert!(handoff_shape("", &edges).is_ok());
+        }
+        assert!(handoff_shape(
+            "produces: result\n",
+            "transitions:\n  - { from: Review, to: Done, actions: [close_pr, delete_branch] }\n"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn produces_takes_only_its_two_values() {
+        let err = handoff_shape("produces: commits\n", "").unwrap_err().to_string();
+        assert!(err.contains("changes") && err.contains("result"), "{err}");
+    }
+
     #[test]
     fn fires_merge_bar_uses_actions_when_transitions_declared() {
         // Workflow has an explicit transitions block → action-based: only
@@ -3365,6 +3523,7 @@ statuses:
         let wf = Workflow {
             name: "w".into(),
             description: None,
+            produces: None,
             statuses: vec![Status {
                 id: "todo".into(),
                 name: "Todo".into(),

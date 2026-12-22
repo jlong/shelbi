@@ -136,8 +136,8 @@ Set `default_workflow: contribution` in `project.yaml` so new issues use
 it (or put `workflow: contribution` in each issue's frontmatter).
 
 The `transitions:` block is there to switch git side-effects *off*. A
-workflow with no `transitions:` block at all gets the legacy hand-off,
-which opens a PR. With the block, every edge that isn't listed with
+workflow with no `transitions:` block at all still needs commits at
+hand-off, and pushes them. With the block, every edge that isn't listed with
 actions is a pure status move. Git work on GitHub stays yours:
 
 - **No `open_pr`.** The contributor already opened the PR from their fork.

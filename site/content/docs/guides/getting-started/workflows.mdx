@@ -94,7 +94,11 @@ statuses:
 # ~/.shelbi/projects/<project>/workflows/example.yaml
 # An illustrative custom workflow (the shipped task.yaml is shown below).
 name: example
-description: A one-track flow with no git side-effects.
+description: A one-track flow whose issues hand off a written result.
+
+# Optional. What issues on this workflow hand off: `changes` to the project's
+# files, or a written `result` with no branch, commit, PR, or merge.
+produces: result
 
 # Reference statuses by id. name/category come from statuses.yaml and are
 # never repeated here: a workflow file adds only owner (+ optional agent).
@@ -119,7 +123,8 @@ statuses:
 # Optional. Edge-by-edge action declarations. Each entry says what side
 # effects to run when an issue crosses that edge. Omitted edges run no
 # actions: pure status moves. Transitions are any-to-any: this block
-# does NOT restrict which moves are legal.
+# does NOT restrict which moves are legal. A `result` workflow has no
+# branch, so these two edges need `produces: changes`.
 # transitions:
 #   - from: in-progress
 #     to: review
@@ -137,8 +142,10 @@ workflow files; the loader **rejects** a workflow that repeats `name:` or
 `category:` inline, or that references an `id` the catalog doesn't declare.
 
 The required fields are `name` and `statuses` (at least one). Everything
-else is optional. A workflow without `transitions:` is a pure
-bookkeeping workflow: no git side-effects fire on any move.
+else is optional. For work with no branch, like research or planning, say
+[`produces: result`](/docs/configuration/workflow#produces). Leaving out
+`transitions:` doesn't do that: the handoff still needs commits and pushes
+them, though it opens no PR and nothing merges.
 
 Validation runs at load time and catches:
 
@@ -146,6 +153,8 @@ Validation runs at load time and catches:
 - `initial_status` pointing at nothing;
 - transition edges referencing undeclared statuses, and duplicate
   `from -> to` transitions;
+- a `produces: result` workflow with an edge that pushes, opens a PR,
+  merges, or restacks;
 - an `agent:` with no matching `agents/<name>/` directory (the error lists
   the available agents);
 - an invalid literal `git.branch` or `git.branch_prefix` (a templated

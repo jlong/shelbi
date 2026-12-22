@@ -4255,13 +4255,13 @@ fn verify_handoff_or_refuse(
         crate::workspace::workspace_ready_refused_marker(machine, workspace);
 
     // Nothing to push → nothing to verify. A workflow with no `transitions:`
-    // block is the legacy implicit flow, whose handoff pushes and opens a PR
-    // regardless (the shipped default) — always git-bearing. When transitions
-    // ARE declared, only a forward edge that pushes / opens a PR / merges
-    // carries git work whose absence (empty branch) or staleness (uncommitted)
-    // matters; a pure status-move edge legitimately has nothing to push and is
-    // exempt (the task's "nothing to push" carve-out).
-    let touches_git = workflow.transitions.is_none()
+    // block is the implicit flow, whose handoff pushes the branch (it opens no
+    // PR and merges nothing), so it is git-bearing unless it says `produces:
+    // result`. When transitions ARE declared, only a forward edge that pushes /
+    // opens a PR / merges carries git work whose absence (empty branch) or
+    // staleness (uncommitted) matters; a pure status-move edge legitimately has
+    // nothing to push and is exempt (the task's "nothing to push" carve-out).
+    let touches_git = workflow.uses_implicit_flow()
         || workflow
             .actions_for_transition(from_status, to_status)
             .iter()
@@ -13104,6 +13104,18 @@ transitions:
   - { from: in-progress, to: canceled, actions: [delete_branch] }
 "#;
 
+    /// The same, said outright: `produces: result` and no `transitions:`.
+    const RESULT_WORKFLOW: &str = r#"
+name: plan
+produces: result
+statuses:
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review,      owner: user }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+"#;
+
     /// The events logged for `task`.
     fn task_events(task: &str) -> Vec<String> {
         std::fs::read_to_string(shelbi_state::events_log_path().unwrap())
@@ -13116,6 +13128,15 @@ transitions:
 
     #[test]
     fn a_no_branch_issue_reaches_review_with_zero_commits_and_done_without_a_merge() {
+        zero_commits_reach_review_then_done(NO_BRANCH_WORKFLOW);
+    }
+
+    #[test]
+    fn a_result_workflow_needs_no_transitions_to_hand_off_with_zero_commits() {
+        zero_commits_reach_review_then_done(RESULT_WORKFLOW);
+    }
+
+    fn zero_commits_reach_review_then_done(workflow: &str) {
         if !git_available() {
             eprintln!("skipping: git not on PATH");
             return;
@@ -13136,7 +13157,7 @@ transitions:
         let (project, wt, bare) = push_fixture(&home, branch);
         assert!(git_in(&wt, &["reset", "-q", "--hard", "main"]).status.success());
         shelbi_state::save_project(&project).unwrap();
-        write_project_workflow("plan", NO_BRANCH_WORKFLOW);
+        write_project_workflow("plan", workflow);
 
         let mut task = in_progress_task("write-plan", "alpha");
         task.workflow = Some("plan".into());

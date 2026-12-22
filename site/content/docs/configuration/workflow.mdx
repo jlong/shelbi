@@ -1,7 +1,7 @@
 ---
 title: Workflow
 order: 32
-summary: Field-by-field reference for a workflow YAML — statuses (reference-only), initial_status, transitions and their actions, and per-workflow git/zen overrides.
+summary: Field-by-field reference for a workflow YAML — statuses (reference-only), initial_status, what issues produce, transitions and their actions, and per-workflow git/zen overrides.
 ---
 
 A workflow file declares the pipeline a task moves through: which
@@ -38,8 +38,8 @@ desktop app and in the TUI (press `,` in the sidebar, then `4`), lists the
 project's workflows and its [status catalog](/docs/configuration/statuses).
 From there you can create, duplicate, rename, and delete a workflow, pick the
 project's default, and open one in an editor: a form plus a graph builder for
-its statuses (owner, agent, tags), `initial_status`, transitions (actions,
-`target`, `url`), `git`, `required_params`, and `review:`. A transition's
+its statuses (owner, agent, tags), `initial_status`, [`produces`](#produces),
+transitions (actions, `target`, `url`), `git`, `required_params`, and `review:`. A transition's
 [`run`, `ready`, and `ready_timeout`](#run-ready-and-teardown) show as a
 **Run script** action, always last in its Actions since it runs after the git
 actions: pick it from Add action to enter its commands one per row, in order,
@@ -90,7 +90,8 @@ git:
 | `statuses` | list of [Status](#statuses) | yes | — | Statuses this workflow uses (at least one). Board columns render in [`statuses.yaml`](/docs/configuration/statuses) order; the first entry here is the default `initial_status`. |
 | `description` | string | no | — | Free-form description surfaced in `shelbi workflow list` and the picker. |
 | `initial_status` | string | no | first status | Stable `id` a new task lands in. Must reference a status declared here. |
-| `transitions` | list of [Transition](#transitions) | no | — | Side-effect declarations for specific edges. Omitting it means all moves are pure status changes. |
+| `produces` | `changes` \| `result` | no | worked out from `transitions` | What this workflow's issues hand off: changes to the project's files, or a written result with no branch. See [produces](#produces). |
+| `transitions` | list of [Transition](#transitions) | no | — | Side-effect declarations for specific edges. With no block at all, a handoff still needs commits and pushes them, but opens no PR, and nothing merges. |
 | `required_params` | list of string | no | — | Task frontmatter fields every task on this workflow must carry. Every `{{var}}` in [`git.base_branch`](#git) must appear here, or the workflow is rejected at load. See [Required params](#required_params). |
 | `git` | [Git](#git) | no | inherit project | Per-workflow override of the project's `git:` block. |
 | `zen` | [Zen](#zen) | no | inherit project | Per-workflow override of the project's Zen Mode config. |
@@ -172,13 +173,14 @@ transitions:
 ### Work with no branch
 
 Some issues deliver something outside the repo, like a plan written to a
-document store. Give them a workflow whose edges never push, open a PR, merge,
-or restack. `close_pr` and `delete_branch` only clean up, so they're fine to
-keep.
+document store. Give them a workflow that says [`produces: result`](#produces).
+Its edges can't push, open a PR, merge, or restack. `close_pr` and
+`delete_branch` only clean up, so they're fine to keep.
 
 ```yaml
 # workflows/plan.yaml
 name: plan
+produces: result
 statuses:
   - { id: backlog, owner: user }
   - { id: todo, owner: agent, agent: orchestrator }
@@ -193,8 +195,7 @@ transitions:
 A worker on this workflow writes the ready marker with no commits ahead of the
 base. The card moves to review with no PR and no branch on origin, and moving it
 to done merges nothing. If the worker does commit, those commits are still
-pushed at handoff. A workflow with any `push_branch`, `open_pr`, `merge`, or
-`restack` edge, or no `transitions:` block at all, still needs a branch.
+pushed at handoff.
 
 ### run, ready, and teardown
 
@@ -375,6 +376,7 @@ code-style checks without affecting `task`.
 ```yaml
 # workflows/research.yaml — no code checks, no auto-merge risk
 name: research
+produces: result
 statuses:
   - { id: todo, owner: agent, agent: developer }
   - { id: done, owner: user }
@@ -382,6 +384,46 @@ zen:
   checks:
     local: []            # skip the project's cargo/npm checks entirely
 ```
+
+## produces
+
+What this workflow's issues hand off for review:
+
+- `changes`: changes to the project's files. The worker commits on a branch,
+  and the handoff needs those commits.
+- `result`: a written result, with no branch, commit, PR, or merge. The handoff
+  needs no commits. Use it for research, planning, and other work that lands
+  outside the repo.
+
+```yaml
+# workflows/research.yaml
+name: research
+produces: result
+statuses: [...]
+```
+
+`produces: result` is enough on its own: the file needs no `transitions:`
+block. If it has one, an edge with `push_branch`, `open_pr`, `merge`, or
+`restack` fails the load with an error that names the edge.
+
+**Without the key**, Shelbi works it out from [`transitions`](#transitions):
+
+| The file has | Read as |
+| --- | --- |
+| An edge that pushes, opens a PR, merges, or restacks | `changes` |
+| A `transitions:` block where no edge does | `result` |
+| No `transitions:` block | `changes`: the handoff needs commits and pushes them, but opens no PR, and moving the card to done merges nothing |
+
+Say it rather than leave it to be worked out, because adding one `push_branch`
+would otherwise change what the workflow is. The
+[config upgrade](/docs/concepts/config-upgrade) pass reports a workflow in
+either of the last two rows (`WORKFLOW_PRODUCES_UNDECLARED` and
+`WORKFLOW_TRANSITIONS_MISSING`) for you to settle with the orchestrator. A
+Shelbi older than this key ignores it and reads the transitions, so keep the
+block in a file that such an install also loads.
+
+In Settings it is the **Produces** field, under Initial status in the
+workflow editor.
 
 ## tracked
 

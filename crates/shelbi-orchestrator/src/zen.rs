@@ -16988,6 +16988,7 @@ mod dry_run_tests {
         Workflow {
             name: name.into(),
             description: None,
+            produces: None,
             statuses: statuses
                 .iter()
                 .map(|(n, c)| WorkflowStatus {
