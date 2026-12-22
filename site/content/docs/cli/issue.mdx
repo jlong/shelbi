@@ -100,6 +100,12 @@ Pass `--status todo` to skip triage when you're already sure.
 | `--top` | flag | off | Land the new issue at the top of its status's queue instead of the end. |
 | `--local` | flag | off | With an issue tracker connected, keep this issue on Shelbi's board only, even when its workflow is tracked. Ignored when the project has no tracker. Can't be combined with `--tracked`. |
 | `--tracked` | flag | off | With an issue tracker connected, create this issue in the tracker (Linear or GitHub), even when its workflow keeps issues local. Ignored when the project has no tracker. Can't be combined with `--local`. |
+| `--rule <NAME>` | string | the first rule it can meet | With [board rules](/docs/configuration/project#board-rules), create the issue under this rule, adding what the rule needs. |
+| `--label <NAME>` | string (repeatable) | none | A label to set in the tracker. |
+| `--assignee <WHO>` | string | you | Who to assign it to in the tracker: a user, `me` or `unassigned`. |
+| `--tracker-project <NAME>` | string (repeatable) | none | The GitHub Project or Linear project to put it in. The Shelbi project is `--project`. |
+| `--milestone <NAME>` | string | none | The tracker milestone to set. |
+| `--type <NAME>` | string | none | The GitHub issue type to set. |
 | `--review-path <PATH>` | string | — | The page the review browser opens on, such as `/about`. See [the review entry point](/docs/concepts/review-workspaces#the-review-entry-point). |
 
 With neither flag, the issue's workflow decides where it lives: a workflow
@@ -108,6 +114,39 @@ workflow creates them in the tracker. Both kinds share one board and one set of
 ids. A local issue can't take an id in the tracker's own shape (`42` on GitHub,
 `ENG-42` on Linear): a generated id gets `-local` appended, and an explicit
 `--id` in that shape is refused.
+
+### Creating an issue under the board rules
+
+On a project with [board rules](/docs/configuration/project#board-rules), a new
+tracker issue has to match a rule to show on the board. `add` takes care of it:
+
+1. With `--rule <NAME>`, the issue is created under that rule.
+2. Otherwise, if what you asked for already matches a rule, it's created as asked.
+3. Otherwise, it's created under the first include rule it can meet.
+
+In the first and last case, Shelbi sets what the rule needs and you left out, and
+says so: `On the board through rule “Bugs from support”, which added label bug and
+label from-support.`
+
+```bash
+shelbi issue add "Export fails on large files" --rule "Bugs from support"
+shelbi issue add "Add a dark icon" --tracker-project Desktop
+```
+
+When a rule leaves a choice open, `add` doesn't guess. It creates nothing and says
+what to pass:
+
+```text
+No board rule would show this issue, so it wasn’t created: the board rule new issues go under, “My work” needs project Shelbi or project Desktop. Pass `--tracker-project Shelbi` or `--tracker-project Desktop`. Or create under another rule with `--rule <name>`: “Triage”, “Bugs from support”.
+```
+
+It also refuses when no rule could show the issue, for example because an exclude
+rule hides the label you asked for. To keep such an issue anyway, put it on Shelbi's
+own board with `--local`, where rules don't apply.
+
+The New task dialog in the desktop app and the TUI follows the same rules. Its
+**Board rule** picker starts on the rule a new issue goes under, and asks you to
+choose when there's a choice to make.
 
 ## list
 
@@ -147,6 +186,72 @@ issue with a [review entry point](/docs/concepts/review-workspaces#the-review-en
 gets `→ review path: /about (opens http://localhost:4101/about)`. The
 same view the orchestrator reads before deciding whether an issue is ready to
 dispatch.
+
+## why
+
+```text
+shelbi issue why <REF> [--format text|json]
+```
+
+Explain why an issue is, or isn't, on the board. On a project connected to GitHub
+or Linear, [board rules](/docs/configuration/project#board-rules) choose which
+issues show, and `why` checks one issue against each of them:
+
+```text
+$ shelbi issue why '#420'
+#420  Upload stalls at 99%                                      on the board
+  on the board through My work, Bugs from support
+  ✓ My work             assignee is me                      ✓ (ada)
+                        label has none of wontfix           ✓ (bug, from-support)
+  ✗ Triage              assignee is unassigned              ✗ (ada)
+                        label has needs-triage              ✗ (bug, from-support)
+  ✓ Bugs from support   label has all of bug, from-support  ✓ (bug, from-support)
+  · Private  exclude    label has private                   ✗ (bug, from-support)
+
+$ shelbi issue why '#412'
+#412  Rotate the signing keys                                   not on the board
+  not on the board: hidden by Private
+  ✓ My work             assignee is me                      ✓ (ada)
+                        label has none of wontfix           ✓ (private)
+  ✗ Triage              assignee is unassigned              ✗ (ada)
+                        label has needs-triage              ✗ (private)
+  ✗ Bugs from support   label has all of bug, from-support  ✗ (missing bug, from-support)
+  ✓ Private  exclude    label has private                   ✓ (private) → hides it
+```
+
+`<REF>` is a Shelbi id, `#123` or `123`, `owner/repo#123`, `ENG-123`, or the URL of
+an issue or pull request. In a shell, quote a reference that starts with `#`.
+
+The first line names the issue and the outcome, and the second gives the reason:
+
+| Outcome | What it means |
+| --- | --- |
+| `on the board` | An include rule matches it (the reason names each one), or there are no include rules. |
+| `held on the board` | It no longer matches, and stays while a workspace is on it or it's in progress or in review. |
+| `not on the board` | An exclude rule hides it, or no rule matches it. |
+| `out of scope` | It's in another repository or team, which this project doesn't read. |
+| `local issue` | It's on Shelbi's own board, where rules don't apply. |
+| `pull request` | The board shows issues only. |
+| `unresolved` | Shelbi can't find an issue by that reference. |
+
+A finished issue's outcome starts with `closed ·`.
+
+Then comes a line for each condition of each rule, ending with the issue's own
+value. The mark before a rule's name says what the rule did:
+
+| Mark | The rule |
+| --- | --- |
+| `✓` | matches: it puts the issue on the board, or, for an exclude rule, hides it. |
+| `✗` | is an include rule that doesn't match. |
+| `·` | is an exclude rule that doesn't match, so it does nothing here. |
+| `○` | is off. |
+| `!` | is an exclude rule that is ignored, because it names something that doesn't exist. |
+
+`--format json` prints the outcome, the reason and the same trace as one object.
+
+An issue on the board, or one the rules keep off it, is explained from the board's
+last read with no request to the tracker. Anything else costs one request. On Linear,
+an issue that isn't on the board gets the outcome without the rule-by-rule trace.
 
 ## depends
 
@@ -418,15 +523,15 @@ destroying its history, move it to `canceled` instead.
 ## track / untrack
 
 ```text
-shelbi issue track <ID>
+shelbi issue track <ID> [--rule <NAME>] [--label <NAME>] [--assignee <WHO>] [--tracker-project <NAME>] [--milestone <NAME>] [--type <NAME>]
 shelbi issue untrack <ID>
 ```
 
 On a project connected to GitHub or Linear, move one issue between the tracker
 and Shelbi's own board. Its id, branch, status and comments come with it.
-`track` creates the issue in the tracker, with the project's filters applied,
-then removes the local copy; if the create fails, the local issue stays where
-it was. `untrack` writes the issue to Shelbi's board first, then cancels the
+`track` creates the issue in the tracker, under a board rule and with the same
+flags as [`add`](#creating-an-issue-under-the-board-rules), then removes the local
+copy; if the create fails or is refused, the local issue stays where it was. `untrack` writes the issue to Shelbi's board first, then cancels the
 tracker copy (Linear's Canceled status, or closed as not planned on GitHub)
 with a comment saying it moved. The board hides that canceled copy, and a
 later `track` reopens it rather than making a second one.
@@ -562,5 +667,7 @@ shelbi issue resume docs-write-changelog-page
   `start` route into.
 - [Orchestrator](/docs/concepts/orchestrator) — how `--reason` tags get
   parsed by the scheduler.
+- [`shelbi tracker rules`](/docs/cli/tracker-rules): choosing which of the
+  tracker's issues are on the board.
 - [GitHub Issues backend](/docs/concepts/github-issues): how these subcommands
   behave when the board is GitHub issues rather than local markdown.
