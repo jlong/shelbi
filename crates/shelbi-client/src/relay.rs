@@ -54,8 +54,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use shelbi_proto::{
@@ -87,6 +87,12 @@ const DEFAULT_UNREACHABLE_DEADLINE: Duration = Duration::from_secs(30);
 /// giving up on the channel. The relay sends it first thing, so this only runs
 /// out on a far side that never started `shelbi relay` at all.
 pub const PEER_HELLO_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long a relay that is up may take to answer one request: list its
+/// sessions, open a stream. It answers from its own machine, so this only runs
+/// out when it is stuck, which the keepalive can't see (its pings are still
+/// answered).
+const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The most bytes one [`RelayFrame::Data`] carries from a stream writer or a
 /// service. A larger write (a big query answer or issue body) goes out as
@@ -170,7 +176,7 @@ impl StreamState {
 }
 
 /// Shared channel state, held by [`RelayChannel`], every [`RelayStream`], and
-/// the demux and keepalive threads.
+/// the demux, keepalive and ping threads.
 struct Inner {
     /// The channel's write half. Whole relay frames are written under this lock,
     /// so a per-stream `Data` write never interleaves with another's.
@@ -208,6 +214,23 @@ impl Inner {
         Ok(())
     }
 
+    /// Ping the relay, unless a write is under way: there's no need to queue
+    /// behind it. The ping itself can block, on a pipe that is already full.
+    fn ping(&self) -> Result<(), ClientError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(ClientError::RelayUnreachable);
+        }
+        let bytes = RelayFrame::Ping.encode()?;
+        let mut w = match self.write.try_lock() {
+            Ok(w) => w,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => return Err(ClientError::RelayUnreachable),
+        };
+        w.write_all(&bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
     /// Tear the channel down: declare it unreachable (or just closed), wake
     /// every stream reader with EOF, and fail every outstanding request.
     fn teardown(&self, reachable: bool) {
@@ -235,11 +258,21 @@ impl Inner {
 /// [`RelayStream`] to hand to [`Connection::connect`](crate::Connection::connect).
 pub struct RelayChannel {
     inner: Arc<Inner>,
+    /// [`ANSWER_DEADLINE`], shorter in tests.
+    answer_deadline: Duration,
     _demux: std::thread::JoinHandle<()>,
     _keepalive: std::thread::JoinHandle<()>,
+    _ping: std::thread::JoinHandle<()>,
 }
 
 impl RelayChannel {
+    /// How long to wait for the relay's answer to a request (tests).
+    #[doc(hidden)]
+    pub fn answer_within(mut self, deadline: Duration) -> Self {
+        self.answer_deadline = deadline;
+        self
+    }
+
     /// Open a relay channel over `read`/`write` with the default keepalive.
     pub fn new(
         read: Box<dyn Read + Send>,
@@ -277,15 +310,22 @@ impl RelayChannel {
             let inner = inner.clone();
             std::thread::spawn(move || demux_loop(inner, read))
         };
+        let (ping_tx, ping_rx) = sync_channel(1);
+        let ping = {
+            let inner = inner.clone();
+            std::thread::spawn(move || ping_loop(inner, ping_rx))
+        };
         let keepalive = {
             let inner = inner.clone();
-            std::thread::spawn(move || keepalive_loop(inner, keepalive))
+            std::thread::spawn(move || keepalive_loop(inner, keepalive, ping_tx))
         };
 
         Ok(Self {
             inner,
+            answer_deadline: ANSWER_DEADLINE,
             _demux: demux,
             _keepalive: keepalive,
+            _ping: ping,
         })
     }
 
@@ -307,7 +347,9 @@ impl RelayChannel {
         let (tx, rx) = sync_channel(1);
         self.inner.pending_list.lock().unwrap().push_back(tx);
         self.inner.send(&RelayFrame::ListSessions)?;
-        rx.recv().map_err(|_| ClientError::RelayUnreachable)
+        // Too late an answer still finds its place in the queue, so the next
+        // one goes to whoever asked for it.
+        rx.recv_timeout(self.answer_deadline).map_err(|_| ClientError::RelayUnreachable)
     }
 
     /// Bridge a logical stream to the session `short_id` and return it as a
@@ -408,10 +450,11 @@ impl RelayChannel {
             return Err(e);
         }
 
-        match rx.recv() {
+        match rx.recv_timeout(self.answer_deadline) {
             Ok(Ok(())) => Ok(RelayStream {
                 inner: self.inner.clone(),
                 state,
+                answer_deadline: self.answer_deadline,
             }),
             Ok(Err(reason)) => {
                 self.inner.streams.lock().unwrap().remove(&stream);
@@ -419,6 +462,8 @@ impl RelayChannel {
             }
             Err(_) => {
                 self.inner.streams.lock().unwrap().remove(&stream);
+                self.inner.pending_open.lock().unwrap().remove(&stream);
+                let _ = self.inner.send(&RelayFrame::Close { stream });
                 Err(ClientError::RelayUnreachable)
             }
         }
@@ -427,7 +472,7 @@ impl RelayChannel {
 
 impl Drop for RelayChannel {
     fn drop(&mut self) {
-        // Stop the keepalive thread and wake any stream readers; the demux
+        // Stop the keepalive and ping threads and wake any stream readers; the demux
         // thread exits on the next channel EOF/error.
         self.inner.teardown(self.inner.reachable.load(Ordering::Relaxed));
     }
@@ -438,6 +483,8 @@ impl Drop for RelayChannel {
 pub struct RelayStream {
     inner: Arc<Inner>,
     state: Arc<StreamState>,
+    /// [`RelayChannel::answer_deadline`].
+    answer_deadline: Duration,
 }
 
 impl Transport for RelayStream {
@@ -446,6 +493,8 @@ impl Transport for RelayStream {
             state: self.state.clone(),
             leftover: Vec::new(),
             pos: 0,
+            timeout: Mutex::new(None),
+            answer_deadline: self.answer_deadline,
         };
         let writer = RelayStreamWriter {
             inner: self.inner.clone(),
@@ -473,11 +522,15 @@ struct RelayStreamReader {
     /// The frame currently being handed out, and how far through it we are.
     leftover: Vec<u8>,
     pos: usize,
+    /// The most one read waits, while set.
+    timeout: Mutex<Option<Duration>>,
+    answer_deadline: Duration,
 }
 
 impl Read for RelayStreamReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.leftover.len() {
+            let until = self.timeout.lock().unwrap().map(|timeout| Instant::now() + timeout);
             let mut st = self.state.inbound.lock().unwrap();
             let frame = loop {
                 if let Some(f) = st.queue.pop_front() {
@@ -486,7 +539,13 @@ impl Read for RelayStreamReader {
                 if st.closed {
                     return Ok(0); // EOF
                 }
-                st = self.state.cv.wait(st).unwrap();
+                st = match until {
+                    None => self.state.cv.wait(st).unwrap(),
+                    Some(until) => match until.checked_duration_since(Instant::now()) {
+                        Some(left) => self.state.cv.wait_timeout(st, left).unwrap().0,
+                        None => return Err(io::ErrorKind::TimedOut.into()),
+                    },
+                };
             };
             drop(st);
             self.leftover = frame;
@@ -500,11 +559,12 @@ impl Read for RelayStreamReader {
 }
 
 impl crate::transport::ReadTimeout for RelayStreamReader {
-    /// No-op: a relay stream has no socket-level read timeout. Its reads are
-    /// already bounded by the relay keepalive (silence past the deadline surfaces
-    /// as [`ClientError::RelayUnreachable`](crate::ClientError::RelayUnreachable)),
-    /// so the hello handshake over a relay does not need this extra bound.
-    fn set_read_timeout(&self, _dur: Option<std::time::Duration>) -> std::io::Result<()> {
+    /// The keepalive ends every read once the machine goes quiet, but not one
+    /// on a session that is stuck there while its relay still answers. There
+    /// is a network in between, so it's given [`ANSWER_DEADLINE`] when `dur`,
+    /// meant for a session on this machine, is shorter.
+    fn set_read_timeout(&self, dur: Option<std::time::Duration>) -> std::io::Result<()> {
+        *self.timeout.lock().unwrap() = dur.map(|dur| dur.max(self.answer_deadline));
         Ok(())
     }
 }
@@ -779,21 +839,34 @@ fn route_relay_frame(inner: &Arc<Inner>, frame: RelayFrame) {
     }
 }
 
-/// The keepalive thread: probe the channel and declare it unreachable after the
-/// silence deadline.
-fn keepalive_loop(inner: Arc<Inner>, cfg: Keepalive) {
+/// The keepalive thread: have the channel probed, and declare it unreachable
+/// after the silence deadline. It never writes to the channel or waits for its
+/// write lock, since a write stuck on a far side that stopped reading is what
+/// it is here to notice. [`ping_loop`] does the writing.
+fn keepalive_loop(inner: Arc<Inner>, cfg: Keepalive, ping: SyncSender<()>) {
     loop {
         std::thread::sleep(cfg.interval);
         if inner.closed.load(Ordering::Relaxed) {
             return;
         }
-        // A failed probe means the write side is gone: unreachable.
-        if inner.send(&RelayFrame::Ping).is_err() {
+        let silent_for = inner.last_activity.lock().unwrap().elapsed();
+        if silent_for > cfg.deadline {
             inner.teardown(false);
             return;
         }
-        let silent_for = inner.last_activity.lock().unwrap().elapsed();
-        if silent_for > cfg.deadline {
+        // Full: the last ping hasn't gone out yet, so another wouldn't either.
+        if let Err(TrySendError::Disconnected(())) = ping.try_send(()) {
+            return;
+        }
+    }
+}
+
+/// The ping thread: send a ping each time [`keepalive_loop`] asks, until that
+/// ends. One can block until the channel's pipe closes.
+fn ping_loop(inner: Arc<Inner>, asked: Receiver<()>) {
+    while asked.recv().is_ok() {
+        // A failed probe means the write side is gone: unreachable.
+        if inner.ping().is_err() {
             inner.teardown(false);
             return;
         }
@@ -1099,5 +1172,97 @@ fn discover_sessions(root: &Path) -> Vec<RelaySession> {
             })
             .collect(),
         Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Sender};
+    use std::thread::JoinHandle;
+
+    /// The channel's pipe to a far side that stopped reading: a write of a
+    /// frame `blocks` picks says so on `stuck` and waits for the pipe to close
+    /// (`closed`'s sender dropped). Any other write goes through.
+    struct FullPipe {
+        blocks: fn(&RelayFrame) -> bool,
+        stuck: Sender<()>,
+        closed: Receiver<()>,
+    }
+
+    impl Write for FullPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (frame, len) = RelayFrame::decode(buf).unwrap();
+            if (self.blocks)(&frame) {
+                let _ = self.stuck.send(());
+                let _ = self.closed.recv();
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A silent relay's channel over a [`FullPipe`].
+    struct Silent {
+        channel: RelayChannel,
+        /// Told when a write blocks.
+        stuck: Receiver<()>,
+        /// Dropped to close the pipe.
+        pipe: Sender<()>,
+        /// Keeps the channel's read end open.
+        _far: io::PipeWriter,
+    }
+
+    fn silent_relay(blocks: fn(&RelayFrame) -> bool) -> Silent {
+        let (read, _far) = io::pipe().unwrap();
+        let ((stuck_tx, stuck), (pipe, closed)) = (channel(), channel());
+        let write = FullPipe { blocks, stuck: stuck_tx, closed };
+        let ka = Keepalive { interval: Duration::from_millis(20), deadline: Duration::from_millis(200) };
+        let channel = RelayChannel::with_keepalive(Box::new(read), Box::new(write), ka).unwrap();
+        Silent { channel, stuck, pipe, _far }
+    }
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < SOON, "still waiting: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_end(what: &str, thread: &JoinHandle<()>) {
+        wait_until(what, || thread.is_finished());
+    }
+
+    #[test]
+    fn a_ping_stuck_on_a_full_pipe_does_not_stop_the_keepalive() {
+        let relay = silent_relay(|frame| matches!(frame, RelayFrame::Ping));
+        // Nobody else writes, so it's the ping that blocks.
+        relay.stuck.recv_timeout(SOON).expect("a ping is sent");
+        wait_until("the channel is given up on", || !relay.channel.is_reachable());
+        wait_end("the keepalive ends", &relay.channel._keepalive);
+        assert!(!relay.channel._ping.is_finished(), "the ping is the one stuck write");
+        drop(relay.pipe);
+        wait_end("the ping ends with the pipe", &relay.channel._ping);
+    }
+
+    #[test]
+    fn a_stuck_write_leaves_no_keepalive_thread_behind() {
+        let relay = silent_relay(|frame| matches!(frame, RelayFrame::ListSessions));
+        let inner = relay.channel.inner.clone();
+        let write = std::thread::spawn(move || drop(inner.send(&RelayFrame::ListSessions)));
+        relay.stuck.recv_timeout(SOON).expect("the request is sent");
+        wait_until("the channel is given up on", || !relay.channel.is_reachable());
+        wait_end("the keepalive ends", &relay.channel._keepalive);
+        wait_end("the ping thread ends", &relay.channel._ping);
+        assert!(!write.is_finished(), "the write is still stuck");
+        drop(relay.pipe);
+        wait_end("the write ends with the pipe", &write);
     }
 }

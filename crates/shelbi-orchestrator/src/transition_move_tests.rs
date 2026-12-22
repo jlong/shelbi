@@ -291,6 +291,10 @@ impl TransitionRunner for StubRunner {
         Ok(Vec::new())
     }
 
+    fn publish_branch(&self, edge: &TransitionEdge<'_>) -> Result<()> {
+        self.record("publish_branch", format!("publish_branch {}", edge.issue.task.id))
+    }
+
     fn detach_worktree_on_handoff(&self, _project_name: &str, task: &Issue) {
         self.log
             .lock()
@@ -567,12 +571,13 @@ fn move_to_the_current_status_is_a_quiet_no_op() {
 }
 
 #[test]
-fn active_to_handoff_move_of_an_assigned_card_detaches_the_worktree() {
+fn active_to_handoff_move_of_an_assigned_card_publishes_then_detaches() {
     // The headline for the non-marker handoff: an `in-progress -> review` hand
     // move (the shape of `shelbi issue move <id> --to review`, incl. the
     // orchestrator's heartbeat recovery) of an *assigned* card releases the
     // worker's worktree from the task branch, after the status write — so a
-    // later `shelbi zen probe` isn't refused by the still-held branch.
+    // later `shelbi zen probe` isn't refused by the still-held branch. The
+    // branch goes to origin first, while the move can still be refused.
     for req in [cli_request("review"), board_request("review")] {
         let fx = Fixture::new("handoff-detach");
         let store = fx.store_assigned(Column::in_progress(), "alpha");
@@ -582,12 +587,47 @@ fn active_to_handoff_move_of_an_assigned_card_detaches_the_worktree() {
         assert_eq!(
             fx.calls(),
             vec![
+                "publish_branch t".to_string(),
                 format!("move_status t -> review reason={}", req.reason),
                 "detach_worktree_on_handoff t".to_string(),
             ],
             "detach must run, and only after the status write",
         );
     }
+}
+
+#[test]
+fn a_handoff_whose_branch_cannot_be_pushed_is_refused() {
+    for req in [cli_request("review"), board_request("review")] {
+        let fx = Fixture::new("handoff-push-fails");
+        let store = fx.store_assigned(Column::in_progress(), "alpha");
+        let runner = fx.runner().failing("publish_branch");
+
+        let err = move_issue_with(&store, &runner, &req, &mut no_warnings).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "`t` stays in `in-progress`: publish_branch exploded. To move it without pushing, \
+             add --skip-transition-actions",
+        );
+        assert_eq!(fx.calls(), vec!["publish_branch t"]);
+        assert_eq!(store.column(), Column::in_progress());
+        assert!(fx.events().is_empty());
+    }
+}
+
+#[test]
+fn a_handoff_that_skips_its_actions_pushes_nothing() {
+    let fx = Fixture::new("handoff-skip");
+    let store = fx.store_assigned(Column::in_progress(), "alpha");
+    let req = MoveRequest { skip_transition_actions: true, ..cli_request("review") };
+
+    move_issue_with(&store, &fx.runner(), &req, &mut no_warnings).unwrap();
+
+    assert_eq!(
+        fx.calls(),
+        vec!["move_status t -> review reason=user:cli", "detach_worktree_on_handoff t"],
+    );
 }
 
 #[test]

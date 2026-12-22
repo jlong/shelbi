@@ -263,6 +263,8 @@ pub(crate) fn print_workspaces(project: &str) -> Result<()> {
         println!("\n{line}");
     }
 
+    print_not_polled(project, None);
+
     // Cutover: call out workspaces still pending the tmux→session migration, so
     // the user can see why dispatch to them is paused. Only surfaced when
     // something is actually pending, so the table is unchanged for a
@@ -861,6 +863,7 @@ fn status(project: &str, name: Option<&str>) -> Result<()> {
             ));
         }
         print_status_table(project, &[only.to_string()])?;
+        print_not_polled(project, Some(only));
         println!();
         let path = shelbi_state::workspace_status_path(project, only).map_err(|e| anyhow!(e))?;
         if path.exists() {
@@ -882,7 +885,28 @@ fn status(project: &str, name: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let names: Vec<String> = p.workspaces.iter().map(|w| w.name.clone()).collect();
-    print_status_table(project, &names)
+    print_status_table(project, &names)?;
+    print_not_polled(project, None);
+    Ok(())
+}
+
+/// Say below a table which workspaces the hub hasn't been able to poll, so
+/// what the table has for them may be out of date.
+fn print_not_polled(project: &str, only: Option<&str>) {
+    for line in not_polled_lines(project, only, Utc::now()) {
+        println!("\n{line}");
+    }
+}
+
+fn not_polled_lines(project: &str, only: Option<&str>, now: DateTime<Utc>) -> Vec<String> {
+    shelbi_state::poll_stalls::poll_stalls(project)
+        .iter()
+        .filter(|(name, _)| only.is_none_or(|only| only == *name))
+        .map(|(name, stall)| {
+            let what = shelbi_app::view::no_update_sentence(&stall.machine, &stall.age(now));
+            format!("{name}: {what}")
+        })
+        .collect()
 }
 
 fn print_status_table(project: &str, names: &[String]) -> Result<()> {
@@ -963,6 +987,26 @@ mod tests {
             WorkspaceCmd::Add { name, machine, tags, slot, .. } => (name, machine, tags, slot),
             other => panic!("parsed as {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_workspace_that_is_not_polled_is_named_with_how_long() {
+        use shelbi_state::poll_stalls::{save_poll_stalls, PollStall};
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let before = std::env::var_os("SHELBI_HOME");
+        std::env::set_var("SHELBI_HOME", home.path());
+        let now = Utc::now();
+        let stall = PollStall { machine: "mac2".into(), since: now - chrono::Duration::minutes(7) };
+        save_poll_stalls("demo", &[("india".to_string(), stall)].into()).unwrap();
+        let all = not_polled_lines("demo", None, now);
+        let other = not_polled_lines("demo", Some("juliet"), now);
+        match before {
+            Some(home) => std::env::set_var("SHELBI_HOME", home),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
+        assert_eq!(all, ["india: No update from mac2 for 7m, so what it's doing isn't known."]);
+        assert!(other.is_empty());
     }
 
     #[test]

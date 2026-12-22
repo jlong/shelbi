@@ -2388,6 +2388,12 @@ pub enum MachineEvent {
     /// Its connection was replaced under running workers, which can't report
     /// back until they are restarted.
     CutOff { work: MachineWork },
+    /// Shelbi hasn't been able to check on some of its workspaces since then:
+    /// the machine doesn't answer, or the hub is stuck asking it. `work` counts
+    /// only those.
+    NotPolled { since: DateTime<Utc>, names: Vec<String>, work: MachineWork },
+    /// It can again.
+    Polled { names: Vec<String> },
 }
 
 /// What a project has on a machine that something happened to.
@@ -2407,6 +2413,8 @@ pub struct MachineWork {
 /// <rfc3339> project=<p> machine=devbox state=online source=tailscale
 /// <rfc3339> project=<p> machine=devbox state=needs-approval source=tailscale workspaces=3 active=1 link="https://login.tailscale.com/a/…"
 /// <rfc3339> project=<p> machine=devbox state=cut-off source=tailscale workspaces=3 active=1 note="Workers there can't report back. …"
+/// <rfc3339> project=<p> machine=devbox state=not-polled source=poller since=2026-12-15T14:50:00Z workspaces=2 active=1 names=alpha,bravo note="…"
+/// <rfc3339> project=<p> machine=devbox state=polled source=poller names=alpha,bravo
 /// ```
 pub fn append_machine_event(project: &str, machine: &str, event: MachineEvent) -> Result<()> {
     let (state, work) = match &event {
@@ -2414,19 +2422,28 @@ pub fn append_machine_event(project: &str, machine: &str, event: MachineEvent) -
         MachineEvent::Online => ("online", None),
         MachineEvent::NeedsApproval { work, .. } => ("needs-approval", Some(work)),
         MachineEvent::CutOff { work } => ("cut-off", Some(work)),
+        MachineEvent::NotPolled { work, .. } => ("not-polled", Some(work)),
+        MachineEvent::Polled { .. } => ("polled", None),
     };
     // The name as the user wrote it, since readers show it and look it up.
     let machine = match sanitize_field(machine) {
         bare if bare == machine && !bare.is_empty() => bare,
         _ => quote_event_text(machine, machine.len()),
     };
+    let source = match &event {
+        MachineEvent::NotPolled { .. } | MachineEvent::Polled { .. } => "poller",
+        _ => "tailscale",
+    };
     let mut line = format!(
-        "{} project={} machine={machine} state={state} source=tailscale",
+        "{} project={} machine={machine} state={state} source={source}",
         Utc::now().to_rfc3339(),
         sanitize_field(project),
     );
     if let MachineEvent::Offline { last_seen: Some(seen), .. } = &event {
         line.push_str(&format!(" last_seen={}", seen.to_rfc3339_opts(SecondsFormat::Secs, true)));
+    }
+    if let MachineEvent::NotPolled { since, .. } = &event {
+        line.push_str(&format!(" since={}", since.to_rfc3339_opts(SecondsFormat::Secs, true)));
     }
     if let Some(work) = work {
         line.push_str(&format!(" workspaces={}", work.workspaces));
@@ -2440,9 +2457,19 @@ pub fn append_machine_event(project: &str, machine: &str, event: MachineEvent) -
             let note = "Workers there can't report back. Restart them when you can.";
             line.push_str(&format!(" note={}", quote_event_text(note, AWARENESS_TEXT_BUDGET)));
         }
+        MachineEvent::NotPolled { names, .. } => {
+            let note = "What they are doing isn't known, and an issue finished there isn't picked up, until they are polled again.";
+            line.push_str(&format!(" names={} note={}", names_field(names), quote_event_text(note, AWARENESS_TEXT_BUDGET)));
+        }
+        MachineEvent::Polled { names } => line.push_str(&format!(" names={}", names_field(names))),
         MachineEvent::Offline { .. } | MachineEvent::Online => {}
     }
     append_event_line(&line)
+}
+
+/// Workspace names as one field: `alpha,bravo`.
+fn names_field(names: &[String]) -> String {
+    names.iter().map(|name| sanitize_field(name)).collect::<Vec<_>>().join(",")
 }
 
 /// Whether a machine line wakes the orchestrator, from the line's `key=value`
@@ -2456,8 +2483,8 @@ pub fn machine_event_wakes(fields: &BTreeMap<String, String>) -> Option<bool> {
     field("machine")?;
     field("source")?;
     match field("state")? {
-        "offline" | "needs-approval" | "cut-off" => Some(field("active").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0)),
-        "online" => Some(false),
+        "offline" | "needs-approval" | "cut-off" | "not-polled" => Some(field("active").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0)),
+        "online" | "polled" => Some(false),
         _ => None,
     }
 }
@@ -4716,7 +4743,8 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        let last_seen = Some("2026-12-15T14:50:00.1Z".parse().unwrap());
+        let since: DateTime<Utc> = "2026-12-15T14:50:00.1Z".parse().unwrap();
+        let last_seen = Some(since);
         let work = |active| MachineWork { workspaces: 3, active };
         let offline = |active| MachineEvent::Offline { last_seen, work: work(active) };
         let link = "https://login.tailscale.com/a/123".to_string();
@@ -4730,6 +4758,13 @@ mod tests {
             append_machine_event("demo", "devbox", event).unwrap();
         }
         append_machine_event("demo", "devbox", MachineEvent::CutOff { work: work(Some(2)) }).unwrap();
+        let names = || vec!["alpha".to_string(), "bravo".to_string()];
+        for active in [1, 0] {
+            let work = MachineWork { workspaces: 2, active: Some(active) };
+            let event = MachineEvent::NotPolled { since, names: names(), work };
+            append_machine_event("demo", "devbox", event).unwrap();
+        }
+        append_machine_event("demo", "devbox", MachineEvent::Polled { names: names() }).unwrap();
         let log = std::fs::read_to_string(events_log_path().unwrap()).unwrap();
         let bodies: Vec<_> = log.lines().map(|l| l.split_once(' ').unwrap().1).collect();
         assert_eq!(
@@ -4743,6 +4778,11 @@ mod tests {
                 "project=demo machine=devbox state=needs-approval source=tailscale workspaces=3 active=0 link=\"https://login.tailscale.com/a/123\"",
                 "project=demo machine=devbox state=cut-off source=tailscale workspaces=3 active=2 \
                  note=\"Workers there can't report back. Restart them when you can.\"",
+                "project=demo machine=devbox state=not-polled source=poller since=2026-12-15T14:50:00Z workspaces=2 active=1 \
+                 names=alpha,bravo note=\"What they are doing isn't known, and an issue finished there isn't picked up, until they are polled again.\"",
+                "project=demo machine=devbox state=not-polled source=poller since=2026-12-15T14:50:00Z workspaces=2 active=0 \
+                 names=alpha,bravo note=\"What they are doing isn't known, and an issue finished there isn't picked up, until they are polled again.\"",
+                "project=demo machine=devbox state=polled source=poller names=alpha,bravo",
             ]
         );
         let fields = |line: &str| -> BTreeMap<String, String> {
@@ -4750,7 +4790,7 @@ mod tests {
             words.map(|(k, v)| (k.to_string(), v.to_string())).collect()
         };
         let wakes: Vec<_> = log.lines().map(|l| machine_event_wakes(&fields(l))).collect();
-        assert_eq!(wakes, [true, false, false, false, true, false, true].map(Some));
+        assert_eq!(wakes, [true, false, false, false, true, false, true, true, false, false].map(Some));
         for line in log.lines() {
             let envelope = EventEnvelope::from_log_line(line);
             assert_eq!((envelope.kind, envelope.project.as_deref()), (EventKind::Machine, Some("demo")), "{line}");

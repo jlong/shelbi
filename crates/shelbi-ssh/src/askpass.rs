@@ -40,7 +40,7 @@
 //! ([`NOTIFY_ENV`]) open for as long as the dialog is up.
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
 #[cfg(windows)]
@@ -50,6 +50,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use shelbi_core::child_output::{Drain, Feed, GRACE};
 use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 
 /// Set (to `1`) in the environment of an `ssh` that may ask: when ssh runs
@@ -598,45 +599,37 @@ pub fn run_until_fed(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let pipe = child.stdin.take();
+    let stdout = Drain::spawn(child.stdout.take().expect("stdout was piped"));
+    let stderr = Drain::spawn(child.stderr.take().expect("stderr was piped"));
+    // A child that exits early closes the pipe: its own words say why, so
+    // whether everything was written isn't asked. Dropping it stops the write.
+    let _feed = child.stdin.take().zip(stdin).map(|(pipe, bytes)| Feed::spawn(pipe, bytes.to_vec()));
     let mut clock = AskingClock::start(watch.as_mut());
-    let status = std::thread::scope(|scope| {
-        if let (Some(mut pipe), Some(bytes)) = (pipe, stdin) {
-            // A child that exits early closes the pipe: its own words say why.
-            // Killing it (below) ends this write too.
-            scope.spawn(move || {
-                let _ = pipe.write_all(bytes);
-            });
-        }
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) => {}
-                Err(e) => {
-                    kill_tree(&mut child);
-                    return Err(e);
-                }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                kill_tree(&mut child);
+                return Err(e);
             }
-            let error = if cancelled() {
-                stopped()
-            } else if clock.expired(deadline) {
-                no_answer(deadline)
-            } else {
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            };
-            kill_tree(&mut child);
-            let _ = child.wait();
-            return Err(error);
         }
-    })?;
-    Ok(Output {
-        status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    })
+        let error = if cancelled() {
+            stopped()
+        } else if clock.expired(deadline) {
+            no_answer(deadline)
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        kill_tree(&mut child);
+        let _ = child.wait();
+        return Err(error);
+    };
+    // The shared connection this opened, or rode, can hold the pipes long after
+    // the command is gone.
+    let until = Instant::now() + GRACE;
+    Ok(Output { status, stdout: stdout.finish(until), stderr: stderr.finish(until) })
 }
 
 /// Kill `child`. On Windows, everything it started too: an MSYS `exec` leaves
@@ -646,18 +639,6 @@ fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     let _ = shelbi_core::platform::signal_group(child.id(), shelbi_core::platform::signal::SIGKILL);
     let _ = child.kill();
-}
-
-/// Read a child's pipe to the end on its own thread, so a chatty one never
-/// blocks on a full pipe.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    })
 }
 
 #[cfg(test)]

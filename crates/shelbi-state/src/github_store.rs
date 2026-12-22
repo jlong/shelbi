@@ -3105,9 +3105,9 @@ struct GhRawOutput {
 /// pipes drained on their own threads, so it can neither prompt (a `gh` that
 /// decides to ask blocks on an inherited terminal otherwise) nor deadlock the
 /// waiter on a full pipe buffer. On the deadline the whole process group is
-/// SIGKILLed — killing only the direct child would leave a grandchild holding
-/// the pipe write ends, so the readers would never see EOF and the deadline
-/// path would block anyway. This mirrors [`shelbi_ssh::run_with_deadline`];
+/// SIGKILLed, so a grandchild doesn't go on running. Collecting the output is
+/// bounded too ([`shelbi_core::child_output`]), for a holder of the pipes the
+/// kill can't reach. This mirrors [`shelbi_ssh::run_with_deadline`];
 /// `shelbi-state` deliberately does not depend on `shelbi-ssh`, so the pattern
 /// is reproduced rather than shared.
 ///
@@ -3115,7 +3115,7 @@ struct GhRawOutput {
 /// a completed child — success or non-zero exit — comes back as `Ok` so the two
 /// callers can diverge on how they treat a non-zero exit.
 fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<GhRawOutput> {
-    use std::io::Read;
+    use shelbi_core::child_output::{Drain, GRACE};
     use std::process::Stdio;
 
     let cmd_str = || format!("gh {}", args.join(" "));
@@ -3141,18 +3141,8 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
         },
     })?;
 
-    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let stdout_reader = Drain::spawn(child.stdout.take().expect("stdout was piped"));
+    let stderr_reader = Drain::spawn(child.stderr.take().expect("stderr was piped"));
 
     let start = std::time::Instant::now();
     let status = loop {
@@ -3178,9 +3168,11 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
             );
             let _ = child.kill();
             let _ = child.wait();
-            // The kill closed the pipes, so the readers see EOF and finish.
-            let _ = stdout_reader.join();
-            let partial = stderr_reader.join().unwrap_or_default();
+            // The kill normally closed the pipes, so the readers see EOF and
+            // finish; a holder outside the group can't keep us here.
+            let until = std::time::Instant::now() + GRACE;
+            let _ = stdout_reader.finish(until);
+            let partial = stderr_reader.finish(until);
             let partial = String::from_utf8_lossy(&partial);
             let partial = partial.trim();
             // Reuse `Error::Command` rather than adding an `Error` variant: the
@@ -3203,8 +3195,9 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
         std::thread::sleep(GH_DEADLINE_POLL);
     };
 
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let until = std::time::Instant::now() + GRACE;
+    let stdout = stdout_reader.finish(until);
+    let stderr = stderr_reader.finish(until);
     Ok(GhRawOutput {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),

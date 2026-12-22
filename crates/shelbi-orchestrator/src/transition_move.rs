@@ -16,10 +16,13 @@
 //! 3. An edge that declares `merge` runs its gated merge (the pre-merge prefix
 //!    plus `merge`). A failure aborts here: nothing is written and the issue
 //!    stays where it was.
-//! 4. Write the status and append the move event (an event that can't be
+//! 4. A move from active work to a handoff status (`in-progress -> review`)
+//!    pushes the assigned workspace's branch, so what is handed off is on
+//!    origin. A failure aborts here too.
+//! 5. Write the status and append the move event (an event that can't be
 //!    appended rolls the status back), then record the move's effect on the
 //!    card's Zen demotion.
-//! 5. Fire the merge edge's remaining actions (`delete_branch`, `run:` /
+//! 6. Fire the merge edge's remaining actions (`delete_branch`, `run:` /
 //!    `ready:`), best-effort — the move already landed.
 //!
 //! This function never prints: a caller's surface may be a full-screen TUI.
@@ -75,6 +78,11 @@ pub trait TransitionRunner {
         skip: &[TransitionAction],
     ) -> Result<Vec<ActionOutcome>>;
 
+    /// Before an active→handoff move is written, put the assigned workspace's
+    /// branch on origin, where the review checkout, the Zen probe and the PR
+    /// read it ([`crate::poller::publish_branch_for_hand_move`]).
+    fn publish_branch(&self, edge: &TransitionEdge<'_>) -> Result<()>;
+
     /// After an active→handoff move lands, release the assigned workspace's
     /// worktree from the task branch — the non-marker equivalent of the
     /// ready-marker handoff's detach, so a later `shelbi zen probe` / review
@@ -128,6 +136,11 @@ impl TransitionRunner for GitTransitionRunner {
             edge.to,
             skip,
         )
+    }
+
+    fn publish_branch(&self, edge: &TransitionEdge<'_>) -> Result<()> {
+        crate::poller::publish_branch_for_hand_move(edge.project, edge.workflow, &edge.issue.task)
+            .map_err(Error::Other)
     }
 
     fn detach_worktree_on_handoff(&self, project_name: &str, task: &Issue) {
@@ -225,6 +238,13 @@ pub enum MoveError {
         to: String,
         error: Box<Error>,
     },
+    /// The assigned workspace's commits couldn't be put on origin for a move
+    /// to a handoff status. Nothing written.
+    Push {
+        id: String,
+        from: String,
+        error: Box<Error>,
+    },
     /// The status was written but its move event couldn't be appended, so the
     /// status was rolled back (`rollback` is `Some` when that failed too).
     EventAppend {
@@ -251,6 +271,11 @@ impl fmt::Display for MoveError {
                 f,
                 "merge for `{id}` failed; leaving it in `{from}` \
                  (NOT advancing to `{to}`): {error}"
+            ),
+            MoveError::Push { id, from, error } => write!(
+                f,
+                "`{id}` stays in `{from}`: {error}. To move it without pushing, \
+                 add --skip-transition-actions"
             ),
             MoveError::EventAppend {
                 id,
@@ -395,6 +420,29 @@ pub fn move_issue_with(
         None
     };
 
+    // A handoff by hand publishes the work the same way the ready marker's
+    // does. Without it the card reads as ready for review while its commits
+    // are only in the worktree, with no branch on origin to review.
+    let hands_off = column != tf.task.column
+        && tf.task.assigned_to.is_some()
+        && is_active_to_handoff(&workflow, &from_status, &to_status);
+    if hands_off && !skip_transition_actions {
+        let project_yaml = shelbi_state::load_project(project).map_err(MoveError::LoadProject)?;
+        let edge = TransitionEdge {
+            project: &project_yaml,
+            project_name: project,
+            issue: &tf,
+            workflow: &workflow,
+            from: &from_status,
+            to: &to_status,
+        };
+        runner.publish_branch(&edge).map_err(|error| MoveError::Push {
+            id: id.to_string(),
+            from: from_status.clone(),
+            error: Box::new(error),
+        })?;
+    }
+
     let moved = store
         .move_status(id, &column, reason)
         .map_err(MoveError::Move)?;
@@ -456,10 +504,7 @@ pub fn move_issue_with(
     // the git side so an interrupted worker's uncommitted/unpushed work is left
     // attached and logged `status=skipped`. Best-effort — the move already
     // landed above and is the source of truth.
-    if moved.is_some()
-        && tf.task.assigned_to.is_some()
-        && is_active_to_handoff(&workflow, &from_status, &to_status)
-    {
+    if moved.is_some() && hands_off {
         runner.detach_worktree_on_handoff(project, &tf.task);
     }
 

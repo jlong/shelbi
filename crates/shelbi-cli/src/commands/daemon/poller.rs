@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use shelbi_orchestrator::poll_watch;
 use shelbi_orchestrator::poller::WorkspacePoller;
+use shelbi_state::{MachineEvent, MachineWork};
 
 /// How often the manager wakes to reconcile running pollers against the open
 /// set. Matches the board refresh manager's cadence so a freshly opened project
@@ -45,10 +47,52 @@ fn manager_tick() -> Duration {
 /// signal stops them all); dropping the pollers on the way out joins their
 /// threads and releases their per-project locks.
 pub(super) fn spawn_poller_manager(stop: Arc<AtomicBool>) {
+    let watched = stop.clone();
     thread::Builder::new()
         .name("shelbi-poller-mgr".into())
         .spawn(move || poller_manager_loop(&stop))
         .ok();
+    // Apart from the manager, which can wait on a poller itself (for one to
+    // stop when its project closes).
+    thread::Builder::new()
+        .name("shelbi-poll-watch".into())
+        .spawn(move || poll_watch_loop(&watched))
+        .ok();
+}
+
+/// Report workspaces that stop being polled, and that are polled again.
+fn poll_watch_loop(stop: &AtomicBool) {
+    let tick = manager_tick();
+    while !stop.load(Ordering::SeqCst) {
+        report_stalls(poll_watch::limit());
+        sleep_until_stop(tick, stop);
+    }
+}
+
+fn report_stalls(limit: Duration) {
+    for change in poll_watch::check(limit) {
+        let names = change.workspaces.join(", ");
+        let event = match change.since {
+            Some(since) => {
+                tracing::warn!(project = %change.project, machine = %change.machine, "not being polled: {names}");
+                let busy = shelbi_state::load_project(&change.project)
+                    .ok()
+                    .and_then(|project| super::tailnet::busy_workspaces(&change.project, &project));
+                let work = MachineWork {
+                    workspaces: change.workspaces.len(),
+                    active: busy.map(|busy| change.workspaces.iter().filter(|w| busy.contains(*w)).count()),
+                };
+                MachineEvent::NotPolled { since, names: change.workspaces, work }
+            }
+            None => {
+                tracing::info!(project = %change.project, machine = %change.machine, "polled again: {names}");
+                MachineEvent::Polled { names: change.workspaces }
+            }
+        };
+        if let Err(e) = shelbi_state::append_machine_event(&change.project, &change.machine, event) {
+            tracing::warn!(project = %change.project, error = %e, "couldn't report what isn't polled: {names}");
+        }
+    }
 }
 
 fn poller_manager_loop(stop: &AtomicBool) {
@@ -86,6 +130,7 @@ fn reconcile(running: &mut HashMap<String, WorkspacePoller>) {
         // Drop the poller first (sets its shutdown flag, joins the supervisor),
         // then wait for the now-cancelled threads to drain.
         running.remove(project);
+        poll_watch::forget(project);
         if !barrier.wait() {
             tracing::warn!(
                 project = %project,

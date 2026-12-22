@@ -245,6 +245,12 @@ pub fn legacy_workspace_ready_marker(machine: &Machine, workspace: &WorkspaceSpe
 pub fn read_ready_marker(host: &Host, marker: &Path) -> Result<Option<String>> {
     let path = marker.to_string_lossy().into_owned();
     let out = shelbi_ssh::run(host, ["cat", path.as_str()]).map_err(Error::Io)?;
+    if !host.is_local() && out.status.code() == Some(255) {
+        // ssh's own failure: nobody looked.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let why = shelbi_ssh::failure::last_line(&stderr).unwrap_or_else(|| "ssh failed".into());
+        return Err(Error::Io(std::io::Error::other(why)));
+    }
     if !out.status.success() {
         // Missing file → cat exits non-zero. Not an error for us: the
         // workspace simply hasn't signalled it's done yet.
@@ -6116,7 +6122,7 @@ fn scp(ssh_host: &str, src: &Path, dest: &str) -> Result<std::process::Output> {
     if let Some(failed) = shelbi_ssh::not_ready(&host, shelbi_ssh::SIGN_IN_DEADLINE).map_err(Error::Io)? {
         return Ok(failed);
     }
-    scp_command(ssh_host, src, dest).output().map_err(Error::Io)
+    shelbi_ssh::output(scp_command(ssh_host, src, dest)).map_err(Error::Io)
 }
 
 fn scp_command(ssh_host: &str, src: &Path, dest: &str) -> std::process::Command {

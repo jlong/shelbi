@@ -1685,8 +1685,9 @@ pub fn parse_event_line(line: &str) -> Event {
 
 /// Parse a machine going offline or coming back (the `project=` scope already
 /// peeled), or another thing that happened to it: `machine=<name>
-/// state=offline|online|needs-approval|cut-off source=tailscale [last_seen=…]
-/// [workspaces=…] [active=…] [link=…] [note=…]`. `active` is how many workers
+/// state=offline|online|needs-approval|cut-off|not-polled|polled
+/// source=tailscale|poller [last_seen=…] [since=…] [workspaces=…] [active=…]
+/// [names=…] [link=…] [note=…]`. `active` is how many workers
 /// there have an issue in progress. The name is the event's own: the project
 /// may no longer declare the machine.
 fn parse_machine(ts: DateTime<Utc>, project: Option<String>, rest: &str, raw: &str) -> Option<SystemEvent> {
@@ -1701,7 +1702,10 @@ fn parse_machine(ts: DateTime<Utc>, project: Option<String>, rest: &str, raw: &s
         Some(1) => format!("{happened} · 1 issue in progress"),
         Some(n) => format!("{happened} · {n} issues in progress"),
     };
+    let names = kv.get("names").map(|names| names.replace(',', ", ")).unwrap_or_default();
     let detail = match state.as_str() {
+        "not-polled" => with_work(&format!("has no updates for {names}")),
+        "polled" => format!("has updates again for {names}"),
         "offline" => with_work("went offline"),
         "online" => "is back".to_string(),
         "needs-approval" => with_work("needs you to approve the sign-in on Tailscale"),
@@ -3156,6 +3160,11 @@ mod tests {
                 "project=shelbi machine=devbox state=cut-off source=tailscale workspaces=3 active=2 note=\"Restart them.\"".into(),
                 "devbox has workers that can't report back · 2 issues in progress",
             ),
+            (
+                "project=shelbi machine=mac2 state=not-polled source=poller since=2026-12-15T16:52:00Z workspaces=2 active=1 names=india,juliet note=\"Not known.\"".into(),
+                "mac2 has no updates for india, juliet · 1 issue in progress",
+            ),
+            ("project=shelbi machine=mac2 state=polled source=poller names=india".into(), "mac2 has updates again for india"),
             // A state from a newer hub is still a sentence.
             ("project=shelbi machine=devbox state=falling_asleep".into(), "devbox is falling asleep"),
         ] {

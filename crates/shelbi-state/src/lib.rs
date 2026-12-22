@@ -77,6 +77,7 @@ pub mod linear_client;
 pub mod linear_statuses;
 pub mod pool_config;
 pub mod pr_status;
+pub mod poll_stalls;
 pub mod review_bumps;
 pub mod review_serve_setup;
 pub mod project_properties;

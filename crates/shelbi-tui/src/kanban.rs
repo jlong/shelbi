@@ -3413,6 +3413,9 @@ fn persist_move_step(
         MoveError::Merge { from, error, .. } => {
             format!("merge failed: {id} stays in {from}: {error}")
         }
+        MoveError::Push { from, error, .. } => {
+            format!("push failed: {id} stays in {from}: {error}")
+        }
         e @ (MoveError::Move(_) | MoveError::EventAppend { .. }) => format!("move failed: {e}"),
     })?;
     Ok(PersistedMove {
@@ -5288,6 +5291,11 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
                 run.join(", ")
             ));
             Ok(Vec::new())
+        }
+
+        fn publish_branch(&self, edge: &shelbi_orchestrator::transition::TransitionEdge<'_>) -> shelbi_core::Result<()> {
+            self.calls.lock().unwrap().push(format!("publish_branch {}", edge.issue.task.id));
+            Ok(())
         }
 
         fn detach_worktree_on_handoff(&self, _project_name: &str, task: &shelbi_core::Issue) {

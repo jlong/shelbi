@@ -198,11 +198,13 @@ pub struct WorkspaceRow {
     /// workspace is paused, in a few words: its runner's own report, such as
     /// an OpenCode pane on a provider limit ([`pause_reason_label`]), or the
     /// limit read off a Claude pane (`Weekly limit · resumes 11pm`,
-    /// [`limit_pause_label`]). Shown as the row's right label in place of the
-    /// agent. `None` when there is no reason to give.
+    /// [`limit_pause_label`]). On a [`WorkspaceBadge::Unknown`] one, for how
+    /// long the hub couldn't poll it ([`no_update_label`]). Shown as the row's
+    /// right label in place of the agent. `None` when there is no reason to
+    /// give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
-    /// The same pause as a sentence, with the detail the short label drops
+    /// The same as a sentence, for a pause with the detail the short label drops
     /// (the reset's timezone): `Stopped at its weekly limit. Continues
     /// automatically at 11pm (America/New_York).` ([`limit_pause_sentence`]).
     /// The row's tooltip, through [`WorkspaceRow::state_detail`]. `None` when
@@ -282,9 +284,10 @@ pub enum WorkspaceBadge {
     /// status read lands), and the real badge replaces it within ~one refresh.
     #[default]
     Loading,
-    /// ○ — state unknown: the hub daemon is unreachable, so what the row last
-    /// read may no longer be true. Never read from disk or the wire: a client
-    /// draws it over its model while its link is down
+    /// ○ — state unknown, so what the row last read may no longer be true.
+    /// Either the hub hasn't been able to poll the workspace for a while
+    /// (`pause_reason` says for how long), or the hub daemon is unreachable: a
+    /// client draws that over its model while its link is down
     /// ([`SidebarModel::with_statuses_unknown`], [`crate::daemon_link`]).
     Unknown,
 }
@@ -376,10 +379,10 @@ impl WorkspaceRow {
     /// The right-aligned label on the workspace's row: the agent's name in
     /// title case, `idle` with no task, nothing for a skeleton row whose
     /// state hasn't been read yet (its `…` badge carries that), or `—` while
-    /// its state is unknown.
+    /// its state is unknown (`No update 7m` when the hub couldn't poll it).
     pub fn right_label(&self) -> String {
         if self.badge == WorkspaceBadge::Unknown {
-            return crate::daemon_link::UNKNOWN_MARK.to_string();
+            return self.pause_reason.clone().unwrap_or_else(|| crate::daemon_link::UNKNOWN_MARK.to_string());
         }
         if matches!(self.badge, WorkspaceBadge::Paused | WorkspaceBadge::LimitReached) {
             if let Some(reason) = &self.pause_reason {
@@ -405,10 +408,22 @@ impl WorkspaceRow {
                 .pause_detail
                 .clone()
                 .or_else(|| self.pause_reason.as_ref().map(|r| format!("Paused: {r}"))),
-            (WorkspaceBadge::Unknown, _) => Some(crate::daemon_link::UNKNOWN_STATUS_TIP.to_string()),
+            (WorkspaceBadge::Unknown, _) => {
+                Some(self.pause_detail.clone().unwrap_or_else(|| crate::daemon_link::UNKNOWN_STATUS_TIP.to_string()))
+            }
             _ => None,
         }
     }
+}
+
+/// The right label of a workspace the hub couldn't poll for `age` (`7m`).
+pub fn no_update_label(age: &str) -> String {
+    format!("No update {age}")
+}
+
+/// [`no_update_label`] as a sentence, for a tooltip or a subtitle.
+pub fn no_update_sentence(machine: &str, age: &str) -> String {
+    format!("No update from {machine} for {age}, so what it's doing isn't known.")
 }
 
 /// What a waiting workspace waits on, from the running jobs it started

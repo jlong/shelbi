@@ -7,12 +7,12 @@
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
-use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use shelbi_core::child_output::{self, Drain, Feed, GRACE};
 use shelbi_core::Host;
 use shelbi_state::tailnet::ssh::{set_approval, in_force, Connection};
 
@@ -756,8 +756,8 @@ where
     S: AsRef<OsStr>,
 {
     // Honor an ambient cancellation scope (a daemon job): bound the call on the
-    // scope's deadline and kill it on cancellation. No scope → unbounded, as
-    // before.
+    // scope's deadline and kill it on cancellation. No scope: the command may
+    // run as long as it likes, but not its output (`child_output`).
     check_host(host)?;
     if let Some(scope) = current_cancel_scope() {
         return run_with_deadline_cancellable(host, argv, scope.deadline, Some(&scope.cancel));
@@ -767,8 +767,26 @@ where
     }
     let mut cmd = build_command(host, argv);
     tracing::debug!(?cmd, host = ?host, "ssh::run");
-    cmd.output()
+    child_output::output(&mut cmd)
 }
+
+/// Run `cmd`, which goes over `ssh` in some way, and return its output: under
+/// an ambient [`CancelScope`] by its deadline and cancel flag, else with no
+/// limit on how long it runs. Either way it returns once `cmd` itself has
+/// ended, whatever still holds its pipes ([`shelbi_core::child_output`]).
+pub fn output(mut cmd: Command) -> std::io::Result<Output> {
+    match current_cancel_scope() {
+        Some(scope) => finish_by_deadline(cmd, scope.deadline, Some(&scope.cancel)),
+        None => child_output::output(&mut cmd),
+    }
+}
+
+/// How long a question to a shared connection's master on this machine
+/// (`ssh -O check`, `ssh -O exit`) may take. Nothing goes over the network. Like
+/// [`SIGN_IN_DEADLINE`] on the upkeep of a shared connection, it holds in any
+/// thread, and a [`CancelScope`] doesn't cut it short: half-done upkeep reads
+/// as a broken connection.
+const CONTROL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Whether a failed command's [`Output`] is a recoverable *transport* failure
 /// (the multiplexed ControlMaster died) rather than a genuine remote-command
@@ -853,9 +871,9 @@ where
         Host::Local => run(host, argv),
         Host::Ssh { host } => {
             ssh_supported()?;
-            let mut cmd = build_no_forward_command(host, argv);
+            let cmd = build_no_forward_command(host, argv);
             tracing::debug!(?cmd, host = %host, "ssh::run_no_multiplex");
-            cmd.output()
+            output(cmd)
         }
     }
 }
@@ -938,58 +956,6 @@ where
 /// that a fast probe isn't slowed noticeably; large enough not to spin.
 const DEADLINE_POLL: Duration = Duration::from_millis(15);
 
-/// How long [`run_with_deadline`] waits for its output readers once the child
-/// is gone (killed, or exited on Windows) before returning what they have.
-/// Their pipes close as soon as the last process holding a write end exits,
-/// which is normally at once. A process outside the killed tree can still hold
-/// one: a daemon that left the process group, or (Windows) an unrelated child
-/// another thread spawned with handle inheritance at the moment ours were
-/// inheritable. Waiting on that would block for the holder's whole life, which
-/// is the unbounded hang the deadline exists to prevent.
-const READER_GRACE: Duration = Duration::from_secs(2);
-
-/// A pipe drained on its own thread into a shared buffer, so the bytes read
-/// so far can be taken without waiting for end-of-file.
-struct Drain {
-    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    done: std::sync::mpsc::Receiver<()>,
-}
-
-impl Drain {
-    fn spawn(mut pipe: impl std::io::Read + Send + 'static) -> Self {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (tx, done) = std::sync::mpsc::channel();
-        let sink = std::sync::Arc::clone(&buf);
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            let _ = tx.send(());
-        });
-        Drain { buf, done }
-    }
-
-    /// The bytes read, after end-of-file or, with `until`, by that instant at
-    /// the latest (the reader thread is then left to finish on its own).
-    fn finish(self, until: Option<std::time::Instant>) -> Vec<u8> {
-        match until {
-            None => {
-                let _ = self.done.recv();
-            }
-            Some(until) => {
-                let _ = self.done.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
-            }
-        }
-        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-}
-
 /// Run a command like [`run`], but bound its total wall-clock time: if the
 /// child hasn't exited within `deadline` it is killed and the call returns
 /// `ErrorKind::TimedOut`.
@@ -1066,8 +1032,19 @@ where
 
 /// Run `cmd` to its end, or kill it and everything it started at the deadline,
 /// or once `cancel` trips.
-fn finish_by_deadline(mut cmd: Command, deadline: Duration, cancel: Option<&AtomicBool>) -> std::io::Result<Output> {
-    cmd.stdin(Stdio::null())
+fn finish_by_deadline(cmd: Command, deadline: Duration, cancel: Option<&AtomicBool>) -> std::io::Result<Output> {
+    finish_fed_by_deadline(cmd, None, deadline, cancel).map(|(output, _)| output)
+}
+
+/// [`finish_by_deadline`], with `stdin` written to `cmd` (nothing: null). The
+/// second result is whether all of it was.
+fn finish_fed_by_deadline(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    deadline: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<(Output, std::io::Result<()>)> {
+    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Put the child in its own process group so a timeout can kill the whole
@@ -1087,20 +1064,18 @@ fn finish_by_deadline(mut cmd: Command, deadline: Duration, cancel: Option<&Atom
 
     let stdout_reader = Drain::spawn(child.stdout.take().expect("stdout was piped"));
     let stderr_reader = Drain::spawn(child.stderr.take().expect("stderr was piped"));
+    let feed = stdin.map(|bytes| Feed::spawn(child.stdin.take().expect("stdin was piped"), bytes.to_vec()));
 
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             // The direct child — our process-group leader — has exited and
-            // been reaped. A grandchild it backgrounded can still hold the
-            // write ends of our stdout/stderr pipes, so the `read_to_end`
-            // calls in the reader threads would never see EOF and the joins
-            // below would block for that grandchild's entire lifetime — an
-            // unbounded hang the deadline loop can no longer catch, since it
-            // has already exited. Reap any such survivor by signalling the
-            // child's process group (pgid == the leader's pid, captured above;
-            // `ESRCH` when the group is already empty, which is the common
-            // clean case). The pattern mirrors the timeout branch below.
+            // been reaped. A grandchild it backgrounded can still be running,
+            // and holding the write ends of our stdout/stderr pipes. Reap any
+            // such survivor by signalling the child's process group (pgid ==
+            // the leader's pid, captured above; `ESRCH` when the group is
+            // already empty, which is the common clean case). The pattern
+            // mirrors the timeout branch below.
             // Not on Windows: there the group is the leader's process tree,
             // which `taskkill /T` can no longer walk once the leader is gone,
             // so the call would only cost a spawn.
@@ -1123,16 +1098,18 @@ fn finish_by_deadline(mut cmd: Command, deadline: Duration, cancel: Option<&Atom
             let _ = child.kill();
             let _ = child.wait();
             // The kill normally closed the pipes, so the readers see EOF and
-            // finish; a holder outside the tree can't keep us here past
-            // `READER_GRACE` (see there).
-            let until = std::time::Instant::now() + READER_GRACE;
-            let _ = stdout_reader.finish(Some(until));
+            // finish. Not when the master of a shared connection holds copies
+            // of them, which it does for every `ssh` that rides it: those stay
+            // open until the far side closes the channel, which a machine that
+            // is gone never does. So no longer than `GRACE`.
+            let until = std::time::Instant::now() + GRACE;
+            let _ = stdout_reader.finish(until);
             // Surface whatever the child wrote to stderr *before* the kill —
             // a Tailscale-SSH web-auth wedge, for instance, prints its
             // "To authenticate, visit …" line and then parks, and that line is
             // the actionable diagnostic. Without folding it in, the timeout
             // error would be as blank as the `exit 255` case this task fixes.
-            let partial = stderr_reader.finish(Some(until));
+            let partial = stderr_reader.finish(until);
             let partial = String::from_utf8_lossy(&partial);
             let partial = partial.trim();
             if cancelled && !timed_out {
@@ -1152,18 +1129,13 @@ fn finish_by_deadline(mut cmd: Command, deadline: Duration, cancel: Option<&Atom
         }
         std::thread::sleep(DEADLINE_POLL);
     };
-    // Unix killed any group member still holding the pipes above, so EOF is
-    // near; a plain wait keeps every byte. Windows can't reach a grandchild
-    // once the leader is gone, so a backgrounded one (or a foreign inheritor)
-    // would hold the readers for its whole life: bound the wait there.
-    let until = cfg!(windows).then(|| std::time::Instant::now() + READER_GRACE);
+    // Here too: an `ssh` that exited on its own can leave the master holding
+    // the pipes, out of reach of the group kill above.
+    let until = std::time::Instant::now() + GRACE;
     let stdout = stdout_reader.finish(until);
     let stderr = stderr_reader.finish(until);
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    let fed = feed.map_or(Ok(()), Feed::finish);
+    Ok((Output { status, stdout, stderr }, fed))
 }
 
 /// Run a command and return stdout as String on success, returning the
@@ -1254,27 +1226,22 @@ where
         .stderr(Stdio::piped());
     tracing::debug!(?cmd, host = ?host, bytes = stdin.len(), "ssh::run_with_stdin");
 
-    let mut child = cmd.spawn().map_err(shelbi_core::Error::Io)?;
-    // Capture (don't `?`) the write error. If the child died early — an
-    // unreachable host or refused auth exits within milliseconds — a
-    // payload larger than the pipe buffer hits EPIPE here. Returning on the
-    // `?` would (a) leave the child unreaped: `Child`'s `Drop` doesn't
-    // `wait`, so the long-lived hub daemon would accumulate `<defunct>` ssh
-    // processes, and (b) surface a bare `BrokenPipe` while the real
-    // diagnostic ("Connection refused", "Permission denied") sits unread in
-    // the child's stderr (Shelbi ContextStore
-    // docs/planning:reviews/adversarial-2026-07/process-boundaries.md F8).
-    // Instead we record the
-    // error, always drain to `wait_with_output` below (which reaps the
-    // child), and fold its stderr into the returned error.
-    let write_err = {
-        let mut child_stdin = child.stdin.take().expect("stdin was piped");
-        child_stdin.write_all(stdin).err()
-        // child_stdin drops here, closing the pipe so a healthy child sees
-        // EOF on stdin and can finish.
-    };
-    let output = child.wait_with_output().map_err(shelbi_core::Error::Io)?;
-    if let Some(werr) = write_err {
+    // Keep (don't `?`) the write error. If the child died early (an
+    // unreachable host or refused auth exits within milliseconds), a payload
+    // larger than the pipe buffer hits EPIPE, while the real diagnostic
+    // ("Connection refused", "Permission denied") is in the child's stderr
+    // (Shelbi ContextStore
+    // docs/planning:reviews/adversarial-2026-07/process-boundaries.md F8). So
+    // the child is always reaped and its stderr folded into the error below.
+    let (output, fed) = match current_cancel_scope() {
+        Some(scope) => finish_fed_by_deadline(cmd, Some(stdin), scope.deadline, Some(&scope.cancel)),
+        None => cmd.spawn().and_then(|mut child| {
+            let feed = Feed::spawn(child.stdin.take().expect("stdin was piped"), stdin.to_vec());
+            Ok((child_output::collect(child)?, feed.finish()))
+        }),
+    }
+    .map_err(shelbi_core::Error::Io)?;
+    if let Err(werr) = fed {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         // Prefer the child's own diagnostic when it left one; fall back to
         // the raw IO error only when stderr is empty (e.g. the write failed
@@ -1331,7 +1298,7 @@ fn drop_master_over(hostname: &str, connection: &Connection) {
         cmd.arg(o);
     }
     cmd.arg("-O").arg("exit").arg(hostname);
-    let _ = cmd.output();
+    let _ = finish_by_deadline(cmd, CONTROL_DEADLINE, None);
 }
 
 /// Close the shared connection to `hostname` that signs in as `before` did, now
@@ -1360,7 +1327,7 @@ fn master_check(hostname: &str) -> String {
         cmd.arg(o);
     }
     cmd.arg("-O").arg("check").arg(hostname);
-    match cmd.output() {
+    match finish_by_deadline(cmd, CONTROL_DEADLINE, None) {
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             let stderr = stderr.trim();
@@ -1374,7 +1341,7 @@ fn master_check(hostname: &str) -> String {
             }
             format!("no output ({})", o.status)
         }
-        Err(e) => format!("could not spawn `ssh -O check`: {e}"),
+        Err(e) => format!("`ssh -O check` failed: {e}"),
     }
 }
 
@@ -1397,7 +1364,7 @@ pub fn master_alive(hostname: &str) -> bool {
         cmd.arg(o);
     }
     cmd.arg("-O").arg("check").arg(hostname);
-    matches!(cmd.output(), Ok(o) if o.status.success())
+    matches!(finish_by_deadline(cmd, CONTROL_DEADLINE, None), Ok(o) if o.status.success())
 }
 
 /// Format the Shelbi-side annotation used when a failed command left an empty
@@ -1519,7 +1486,7 @@ fn open_master(hostname: &str, args: Vec<String>) -> std::io::Result<Output> {
     }
     cmd.args(args);
     tracing::debug!(?cmd, host = %hostname, "ssh::open_master");
-    cmd.output()
+    finish_by_deadline(cmd, SIGN_IN_DEADLINE, None)
 }
 
 /// Assemble the argv (after the `ssh` program) for a TCP-loopback master open:
@@ -2378,9 +2345,8 @@ where
 {
     let cmd = build_no_forward_command(hostname, argv);
     if !has_tailscale_server(hostname) {
-        let mut cmd = cmd;
         tracing::debug!(?cmd, host = %hostname, "ssh::run_without_reverse_forward");
-        return cmd.output();
+        return finish_by_deadline(cmd, SIGN_IN_DEADLINE, None);
     }
     // Tailscale can want each sign-in approved again hours after the first, so
     // ride the shared connection while there is one, and don't wait for ever.

@@ -22,7 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use shelbi_client::relay::Keepalive;
-use shelbi_client::{Connection, RelayChannel, SessionEvent, SessionEvents, Transport};
+use shelbi_client::{ClientError, Connection, RelayChannel, SessionEvent, SessionEvents, Transport};
 use shelbi_core::platform::{self, ipc::{UnixListener, UnixStream}};
 use shelbi_proto::{
     capability, decode_any, AnyFrame, Exited, Frame, Hello, Output, PROTOCOL_VERSION,
@@ -431,6 +431,79 @@ fn silent_channel_is_detected_as_unreachable_within_the_deadline() {
     // Keep the dead peer alive until here so the writes do not fail early for
     // the wrong reason.
     drop(_dead_peer);
+}
+
+/// A relay that says hello and answers every ping, so its channel stays up, and
+/// opens a stream when `opens`, but answers nothing else.
+fn stuck_relay(opens: bool, answer_within: Duration) -> RelayChannel {
+    use shelbi_proto::{ProtoError, RelayFrame};
+    let (hub, mut relay) = UnixStream::pair().unwrap();
+    std::thread::spawn(move || {
+        let mut say = relay.try_clone().unwrap();
+        let mut send = |frame: RelayFrame| say.write_all(&frame.encode().unwrap());
+        let version = shelbi_proto::RELAY_PROTOCOL_VERSION;
+        send(RelayFrame::Hello { version })?;
+        let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+        loop {
+            loop {
+                match RelayFrame::decode(&buf) {
+                    Ok((frame, used)) => {
+                        buf.drain(..used);
+                        match frame {
+                            RelayFrame::Ping => send(RelayFrame::Pong)?,
+                            RelayFrame::Open { stream, .. } if opens => send(RelayFrame::Opened { stream })?,
+                            _ => {}
+                        }
+                    }
+                    Err(ProtoError::Incomplete { .. }) => break,
+                    Err(e) => return Err(std::io::Error::other(e)),
+                }
+            }
+            match relay.read(&mut chunk)? {
+                0 => return Ok(()),
+                n => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    });
+    let ka = Keepalive { interval: Duration::from_millis(50), deadline: Duration::from_secs(20) };
+    RelayChannel::with_keepalive(Box::new(hub.try_clone().unwrap()), Box::new(hub), ka)
+        .unwrap()
+        .answer_within(answer_within)
+}
+
+#[test]
+fn a_relay_that_only_answers_pings_does_not_hold_a_request_up() {
+    let channel = stuck_relay(false, Duration::from_millis(200));
+    let start = Instant::now();
+    assert!(matches!(channel.list_sessions(), Err(ClientError::RelayUnreachable)));
+    assert!(matches!(channel.open("ab"), Err(ClientError::RelayUnreachable)));
+    assert!(start.elapsed() < DEADLINE, "{:?}", start.elapsed());
+    assert!(channel.is_reachable(), "its pings are answered: only the requests gave up");
+}
+
+#[test]
+fn a_far_session_that_says_nothing_does_not_hold_a_bounded_read_up() {
+    let channel = stuck_relay(true, Duration::from_millis(200));
+    let (mut read, _write, _shutdown) = Box::new(channel.open("ab").unwrap()).split().unwrap();
+    // What the connect does while it waits for the hello. A far session is
+    // given the relay's own limit, for the network in between.
+    read.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+    let start = Instant::now();
+    assert_eq!(read.read(&mut [0u8; 16]).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(start.elapsed() >= Duration::from_millis(200) && start.elapsed() < DEADLINE);
+}
+
+/// A write bigger than the pipe, to a far side that reads nothing, must not
+/// keep the keepalive from giving the channel up.
+#[test]
+fn a_stuck_write_does_not_stop_the_keepalive() {
+    let (hub, _relay) = UnixStream::pair().unwrap();
+    let ka = Keepalive { interval: Duration::from_millis(50), deadline: Duration::from_millis(300) };
+    let channel =
+        Arc::new(RelayChannel::with_keepalive(Box::new(hub.try_clone().unwrap()), Box::new(hub), ka).unwrap());
+    let stuck = channel.clone();
+    std::thread::spawn(move || stuck.open(&"x".repeat(4_000_000)).is_ok());
+    wait_for(DEADLINE, || (!channel.is_reachable()).then_some(())).expect("the channel is given up on");
 }
 
 #[test]

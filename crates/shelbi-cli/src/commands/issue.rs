@@ -71,7 +71,8 @@ pub enum IssueCmd {
         /// `merge` means the branch is genuinely NOT merged by Shelbi;
         /// skipping `push_branch`/`open_pr` means no PR is opened. The move is
         /// stamped `actions=skipped` in the event log so the board history is
-        /// honest that side effects were bypassed.
+        /// honest that side effects were bypassed. It also skips the push a
+        /// move to review makes of the workspace's branch.
         #[arg(long)]
         skip_transition_actions: bool,
     },

@@ -111,7 +111,7 @@ fn parse_list(json: &str) -> Option<PullRequest> {
 }
 
 fn gh(mut command: std::process::Command, dir: &Path, args: &[&str]) -> Result<String, String> {
-    use std::io::Read;
+    use crate::git::{read_pipe, PIPE_GRACE};
     use std::process::Stdio;
     command
         .args(args)
@@ -126,6 +126,7 @@ fn gh(mut command: std::process::Command, dir: &Path, args: &[&str]) -> Result<S
         std::io::ErrorKind::NotFound if dir.is_dir() => "couldn't find `gh`, the GitHub CLI".to_string(),
         _ => format!("couldn't run gh: {e}"),
     })?;
+    let (out, err) = (read_pipe(child.stdout.take()), read_pipe(child.stderr.take()));
     let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -138,18 +139,14 @@ fn gh(mut command: std::process::Command, dir: &Path, args: &[&str]) -> Result<S
             Err(e) => return Err(e.to_string()),
         }
     };
-    let mut out = String::new();
-    let mut err = String::new();
-    if let Some(mut p) = child.stdout.take() {
-        let _ = p.read_to_string(&mut out);
-    }
-    if let Some(mut p) = child.stderr.take() {
-        let _ = p.read_to_string(&mut err);
-    }
+    // `gh` runs `git` and what git runs, any of which can outlive it.
+    let text = |pipe: std::sync::mpsc::Receiver<Vec<u8>>| {
+        String::from_utf8_lossy(&pipe.recv_timeout(PIPE_GRACE).unwrap_or_default()).into_owned()
+    };
     if status.success() {
-        Ok(out)
+        Ok(text(out))
     } else {
-        Err(format!("gh {} failed: {}", args[..2].join(" "), err.trim()))
+        Err(format!("gh {} failed: {}", args[..2].join(" "), text(err).trim()))
     }
 }
 

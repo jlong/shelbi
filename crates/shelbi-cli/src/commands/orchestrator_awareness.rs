@@ -126,6 +126,7 @@ fn label(event: &NormalizedEvent) -> Option<&'static str> {
         "machine_state" if shelbi_state::machine_event_wakes(&event.metadata) == Some(true) => {
             match event.metadata.get("state").map(String::as_str) {
                 Some("offline") => "machine offline",
+                Some("not-polled") => "workspaces not polled",
                 _ => "machine",
             }
         }

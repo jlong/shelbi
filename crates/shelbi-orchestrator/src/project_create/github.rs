@@ -9,12 +9,12 @@
 //! Every call goes through the [`GhRun`] seam so the parsing and the
 //! failure classification are unit-tested without `gh`.
 
-use std::io::Read;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use shelbi_app::github_setup::{GithubAccount, GithubAnswer, GithubFailure, GithubRequest};
 use shelbi_app::tracker_connect::{ImportPreview, PreviewIssue, PREVIEW_ISSUES};
+use shelbi_core::child_output::{Drain, GRACE};
 
 use super::issues::{classify_api_failure, github_preflight, GhCommandResult, GhProbe, GithubPreflightError};
 
@@ -44,22 +44,8 @@ impl GhRun for RealGh {
             .stderr(Stdio::piped())
             .spawn()
             .ok()?;
-        let mut out = child.stdout.take();
-        let mut err = child.stderr.take();
-        let reader = std::thread::spawn(move || {
-            let mut stdout = String::new();
-            if let Some(o) = out.as_mut() {
-                let _ = o.read_to_string(&mut stdout);
-            }
-            stdout
-        });
-        let err_reader = std::thread::spawn(move || {
-            let mut stderr = String::new();
-            if let Some(e) = err.as_mut() {
-                let _ = e.read_to_string(&mut stderr);
-            }
-            stderr
-        });
+        let out = Drain::spawn(child.stdout.take()?);
+        let err = Drain::spawn(child.stderr.take()?);
         let started = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -72,8 +58,9 @@ impl GhRun for RealGh {
                 }
             }
         };
-        let stdout = reader.join().unwrap_or_default();
-        let stderr = err_reader.join().unwrap_or_default();
+        let until = Instant::now() + GRACE;
+        let text = |pipe: Drain| String::from_utf8_lossy(&pipe.finish(until)).into_owned();
+        let (stdout, stderr) = (text(out), text(err));
         Some(match status {
             Some(status) => GhCommandResult { success: status.success(), stdout, stderr },
             None => GhCommandResult {
