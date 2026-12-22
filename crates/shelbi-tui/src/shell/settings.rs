@@ -121,7 +121,7 @@ use crate::theme::palette;
 mod agent_editor;
 mod agents;
 pub(crate) mod issues;
-mod machine_form;
+pub(crate) mod machine_form;
 pub(crate) mod properties;
 mod ssh_layer;
 mod theme_list;
@@ -1686,6 +1686,16 @@ impl SettingsShell {
             self.dropped += 1;
         }
         docs_action(&self.docs)
+    }
+
+    /// The Documentation page's clock while it shows a setup of the docs:
+    /// whether to redraw, and whether there's work to run
+    /// ([`Self::take_docs_work`]).
+    pub(crate) fn tick_docs_setup(&mut self, now: std::time::Instant) -> (bool, bool) {
+        if self.nav.page() != SettingsPage::Docs {
+            return (false, false);
+        }
+        self.docs.tick(now)
     }
 
     /// The Changelog page's work to run now, for its project.

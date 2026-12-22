@@ -10,7 +10,15 @@
 //!      (●) A separate branch in this repo · Branch [ docs/planning ]
 //!      ( ) A folder in the repo · Folder [ docs/ ]
 //!      ──────────────────────────────────────────  [ Set up docs ]
+//!   3  Setting up your docs
+//!      ✓ Saved the project’s settings
+//!      ⠹ Checking GitHub for docs/planning…
+//!        Create the docs branch
 //! ```
+//!
+//! The third replaces either while the docs are being set up, by this client
+//! or by the hub on its own. A failed one says where and why, over Back and
+//! Try Again ([`progress_lines`], which Settings ▸ Documentation draws too).
 //!
 //! Keys (the tree's or the main area's, whichever has them): on step 1
 //! Enter or Space is Get started and Esc leaves the Documentation; on step 2
@@ -18,10 +26,14 @@
 //! Enter or Space on a choice picks it (← → step between them), typing in a
 //! field edits it (and picks its choice), Enter in a field or on the button
 //! sets the docs up, and Esc goes back to step 1. A click picks a choice,
-//! focuses a field, or presses a button.
+//! focuses a field, or presses a button. During a setup only Esc does
+//! anything (it leaves the Documentation; the setup goes on). On a failed one
+//! Tab and the arrows move between Back and Try Again, and Esc is Back.
 //!
 //! The config's read and the setup run off the input loop as [`Msg::Setup`]
 //! answers; nothing asks the hub to set anything up before Set up docs.
+
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -31,10 +43,13 @@ use ratatui::{
     text::{Line, Span},
 };
 use shelbi_app::docs_onboarding::{
-    self as model, DocsSetupStep, CHOOSE_BODY, CHOOSE_TITLE, GET_STARTED, INTRO_BODY, INTRO_TITLE, LOADING, SOURCES,
+    self as model, DocsSetupStep, CHOOSE_BODY, CHOOSE_TITLE, GET_STARTED, INTRO_BODY, INTRO_TITLE, LOADING, SET_UP, SOURCES,
 };
+use shelbi_app::docs_setup::{SetupProgress, BACK, TRY_AGAIN};
+use shelbi_app::settings::machine_check::StageState;
 use shelbi_core::DocsSource;
 
+use super::super::settings::machine_form::spinner;
 use super::{DocsPage, DocsStep, Msg};
 use crate::button::{self, Align, Button};
 use crate::panel::{self, display_width};
@@ -53,18 +68,64 @@ pub(crate) enum SetupItem {
     Choice(DocsSource),
     Field(DocsSource),
     SetUp,
+    /// A failed setup's buttons.
+    Back,
+    TryAgain,
+}
+
+/// The spinner's frame as last drawn, so a setup redraws only as it turns.
+#[derive(Debug, Default)]
+pub(crate) struct SetupFrame(u128);
+
+impl SetupFrame {
+    /// Whether `progress` runs and its spinner is on another frame than when
+    /// last asked.
+    pub(crate) fn advance(&mut self, progress: &SetupProgress, now: Instant) -> bool {
+        let frame = progress.elapsed(now).as_millis() / FRAME_MS;
+        progress.busy() && std::mem::replace(&mut self.0, frame) != frame
+    }
+}
+
+/// How long a spinner's frame shows.
+const FRAME_MS: u128 = 100;
+
+/// The setup's steps at `w` columns: each with its mark (a failed one's
+/// reason under it), then the note that it's slow.
+pub(crate) fn progress_lines(progress: &SetupProgress, now: Instant, w: usize) -> Vec<Line<'static>> {
+    let p = palette();
+    let muted = Style::default().fg(p.muted);
+    let red = Style::default().fg(p.red);
+    let mut out = Vec::new();
+    for step in progress.steps() {
+        let (mark, color, text) = match step.state {
+            StageState::Waiting | StageState::Skipped => (' ', p.muted, muted),
+            StageState::Running => (spinner(Some(progress.elapsed(now))), p.yellow, Style::default().fg(p.foreground)),
+            StageState::Passed => ('✓', p.green, Style::default().fg(p.foreground)),
+            StageState::Attention => ('!', p.yellow, Style::default().fg(p.foreground)),
+            StageState::Failed => ('✗', p.red, red),
+        };
+        for (i, line) in wrap_text(&step.text, w.saturating_sub(2)).into_iter().enumerate() {
+            let mark = if i == 0 { mark } else { ' ' };
+            out.push(Line::from(vec![
+                Span::styled(format!("{mark} "), Style::default().fg(color)),
+                Span::styled(line, text),
+            ]));
+        }
+        for line in step.detail.iter().flat_map(|d| wrap_text(d, w.saturating_sub(2))) {
+            out.push(Line::from(vec![Span::raw("  "), Span::styled(line, muted)]));
+        }
+    }
+    if let Some(note) = progress.slow_note(now) {
+        out.push(Line::default());
+        out.extend(wrap_text(&note, w).into_iter().map(|l| Line::from(Span::styled(l, muted))));
+    }
+    out
 }
 
 impl DocsPage {
     /// Whether the hub says the project has no docs (the first run shows).
     pub(super) fn not_set_up(&self) -> bool {
         self.status.as_ref().is_some_and(|s| !s.set_up)
-    }
-
-    /// Whether the page says the hub is setting the docs up, in place of the
-    /// first run.
-    fn watching_setup(&self) -> bool {
-        self.setup.watching_setup(self.status.as_ref())
     }
 
     /// Run the first run's waiting work (its config read, its setup).
@@ -97,6 +158,8 @@ impl DocsPage {
                 items.push(SetupItem::SetUp);
                 items
             }
+            DocsSetupStep::SettingUp if self.setup.progress().failed() => vec![SetupItem::Back, SetupItem::TryAgain],
+            DocsSetupStep::SettingUp => Vec::new(),
         }
     }
 
@@ -104,7 +167,9 @@ impl DocsPage {
     fn settle_setup_focus(&mut self) {
         let items = self.setup_items();
         if !items.contains(&self.setup_focus) {
-            self.setup_focus = items[0];
+            // A step's first control; a failed setup's Try Again.
+            let first = if items.contains(&SetupItem::TryAgain) { items.last() } else { items.first() };
+            self.setup_focus = first.copied().unwrap_or(self.setup_focus);
         }
     }
 
@@ -136,20 +201,32 @@ impl DocsPage {
             }
             SetupItem::Choice(source) => self.setup.choose(source),
             SetupItem::Field(source) => self.setup.choose(source),
-            SetupItem::SetUp => {
+            SetupItem::SetUp | SetupItem::TryAgain => {
                 if self.setup.set_up() {
                     self.run_setup();
                 }
             }
+            SetupItem::Back => self.setup.back(),
         }
     }
 
     /// A key while the first run shows.
     pub(super) fn handle_setup_key(&mut self, k: KeyEvent) -> DocsStep {
         self.settle_setup_focus();
-        if self.watching_setup() {
-            // Nothing to press while the hub sets them up.
+        if self.setup.busy() {
+            // Nothing to press while the docs are being set up.
             return if k.code == KeyCode::Esc { DocsStep::Back } else { DocsStep::Stay };
+        }
+        if self.setup.progress().failed() {
+            match k.code {
+                KeyCode::Tab | KeyCode::Right | KeyCode::Down => self.step_setup_focus(true),
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Up => self.step_setup_focus(false),
+                KeyCode::Enter | KeyCode::Char(' ') => self.press_setup(self.setup_focus),
+                KeyCode::Esc => self.press_setup(SetupItem::Back),
+                _ => {}
+            }
+            self.settle_setup_focus();
+            return DocsStep::Stay;
         }
         if self.setup.step() == DocsSetupStep::Intro {
             match k.code {
@@ -225,15 +302,39 @@ impl DocsPage {
             return;
         }
         self.settle_setup_focus();
-        if self.watching_setup() {
-            let col = column(area, INTRO_W);
-            let text = Span::styled(model::SETTING_UP_DOCS, Style::default().fg(palette().muted));
-            draw_rows(buf, col, &[(centered(vec![text], col.width as usize), None)]);
-            return;
-        }
         match self.setup.step() {
             DocsSetupStep::Intro => self.render_setup_intro(buf, area),
             DocsSetupStep::Choose => self.render_setup_choose(buf, area),
+            DocsSetupStep::SettingUp => self.render_setup_progress(buf, area),
+        }
+    }
+
+    /// The setup's steps, and a failed one's buttons.
+    fn render_setup_progress(&mut self, buf: &mut Buffer, area: Rect) {
+        let col = column(area, INTRO_W);
+        let w = col.width as usize;
+        let progress = self.setup.progress();
+        let mut rows: Vec<(Line<'static>, Option<SetupItem>)> = vec![
+            (Line::from(Span::styled(progress.title(), title_style())), None),
+            (Line::default(), None),
+        ];
+        rows.extend(progress_lines(progress, Instant::now(), w).into_iter().map(|l| (l, None)));
+        if !progress.failed() {
+            draw_rows(buf, col, &rows);
+            return;
+        }
+        rows.push((Line::default(), None));
+        let buttons = [
+            Button::secondary(BACK).focused(self.setup_focus == SetupItem::Back),
+            Button::primary(TRY_AGAIN).focused(self.setup_focus == SetupItem::TryAgain).enabled(self.setup.can_set_up()),
+        ];
+        let (lines, at) = button::row(&buttons, w, Align::Right);
+        let buttons_at = rows.len() as u16;
+        rows.extend(lines.into_iter().map(|l| (l, None)));
+        let top = draw_rows(buf, col, &rows);
+        for (&(x, width), item) in at.iter().zip([SetupItem::Back, SetupItem::TryAgain]) {
+            let hit = Rect { x: col.x + x, y: top + buttons_at, width, height: 3 };
+            self.setup_hits.push((hit.intersection(area), item));
         }
     }
 
@@ -268,7 +369,6 @@ impl DocsPage {
         let col = column(area, COLUMN_W);
         let w = col.width as usize;
         let p = palette();
-        let busy = self.setup.busy();
         let mut rows: Vec<(Line<'static>, Option<SetupItem>)> = Vec::new();
         rows.push((Line::from(Span::styled(CHOOSE_TITLE, title_style())), None));
         rows.push((Line::default(), None));
@@ -301,15 +401,14 @@ impl DocsPage {
             let error = self.setup.field_error(source);
             let fw = w.saturating_sub(4);
             rows.push((
-                indent(textbox::label(model::field_label(source), field_focused, busy, fw)),
+                indent(textbox::label(model::field_label(source), field_focused, false, fw)),
                 Some(SetupItem::Field(source)),
             ));
             let text = self.setup.text(source).to_string();
             let boxed = Textbox::new(&text)
                 .caret_at_end()
                 .placeholder(model::placeholder(source))
-                .focused(field_focused && !busy)
-                .disabled(busy)
+                .focused(field_focused)
                 .invalid(error.is_some());
             for line in boxed.lines(fw) {
                 rows.push((indent(line), Some(SetupItem::Field(source))));
@@ -323,7 +422,7 @@ impl DocsPage {
         rows.push((Line::default(), None));
         rows.push((Line::from(Span::styled("─".repeat(w), Style::default().fg(p.table_rule))), None));
         rows.push((Line::default(), None));
-        let label = if !self.setup.loaded() { LOADING } else { self.setup.button_label() };
+        let label = if self.setup.loaded() { SET_UP } else { LOADING };
         let set_up = Button::primary(label)
             .focused(self.setup_focus == SetupItem::SetUp)
             .enabled(self.setup.can_set_up());

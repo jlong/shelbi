@@ -3274,6 +3274,14 @@ impl Run {
             .unwrap();
         self.settle(handle);
         self.save(handle, "docs-setup-choose");
+        // Setting up: a slow first step, and one that failed.
+        for (screen, status) in [("docs-setup-progress", setting_up_docs()), ("docs-setup-failed", docs_setup_failed())] {
+            let h = hub(false);
+            h.lock().unwrap().status = Some(status);
+            let (handle, _, _) = open_docs(self, &h);
+            self.settle(handle);
+            self.save(handle, screen);
+        }
 
         // Every heading level, each over a line of body text.
         let h = hub(true);
@@ -3963,7 +3971,13 @@ impl Run {
         use shelbi_app::docs::{DocsReply, DocsStatus, SyncState};
         use shelbi_core::{DocsConfig, DocsSource, DocsSyncMode};
         let synced = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
-        for screen in ["settings-docs", "settings-docs-setup", "settings-docs-folder"] {
+        for screen in [
+            "settings-docs",
+            "settings-docs-setup",
+            "settings-docs-setup-progress",
+            "settings-docs-setup-failed",
+            "settings-docs-folder",
+        ] {
             let (block, status) = match screen {
                 "settings-docs" => (
                     Some(DocsConfig {
@@ -3984,6 +3998,8 @@ impl Run {
                     },
                 ),
                 "settings-docs-setup" => (None, DocsStatus::not_set_up()),
+                "settings-docs-setup-progress" => (None, setting_up_docs()),
+                "settings-docs-setup-failed" => (None, docs_setup_failed()),
                 _ => (
                     Some(DocsConfig {
                         source: DocsSource::Folder,
@@ -8083,4 +8099,36 @@ fn tailnet_sample() -> Vec<shelbi_app::launch::TailnetPeer> {
         peer("pi", "linux", "pi.tail0000.ts.net"),
         peer("studio", "macOS", "studio.tail0000.ts.net"),
     ]
+}
+
+/// A hub 12 seconds into the first step of setting the docs up.
+fn setting_up_docs() -> shelbi_app::docs::DocsStatus {
+    use shelbi_app::settings::machine_check::StageState;
+    let steps = [
+        ("Checking GitHub for docs/planning…", StageState::Running),
+        ("Create the docs branch", StageState::Waiting),
+        ("Add starter files", StageState::Waiting),
+    ];
+    shelbi_app::docs::DocsStatus::in_setup().with_setup(Some(docs_setup(&steps, None)))
+}
+
+/// A hub whose setup of the docs didn't reach GitHub.
+fn docs_setup_failed() -> shelbi_app::docs::DocsStatus {
+    use shelbi_app::settings::machine_check::StageState;
+    let why = "git fetch took longer than 120s";
+    let steps = [("Couldn’t reach GitHub for docs/planning", StageState::Failed)];
+    shelbi_app::docs::DocsStatus::setup_failed(why).with_setup(Some(docs_setup(&steps, Some(why))))
+}
+
+fn docs_setup(
+    steps: &[(&str, shelbi_app::settings::machine_check::StageState)],
+    detail: Option<&str>,
+) -> shelbi_app::docs::DocsSetup {
+    let line = |(text, state): &(&str, _)| shelbi_app::docs::DocsSetupLine {
+        text: (*text).into(),
+        state: *state,
+        detail: detail.map(str::to_string),
+        limit_secs: 120,
+    };
+    shelbi_app::docs::DocsSetup { steps: steps.iter().map(line).collect(), running_ms: 12_000 }
 }

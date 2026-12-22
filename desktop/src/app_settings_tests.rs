@@ -2201,6 +2201,38 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     assert_eq!(asked.lock().unwrap().first(), Some(&DocsRequest::Sync(SyncOp::Now)));
 }
 
+/// A setup that fails says where and why in the Sync card, over Back and Try
+/// Again; a setup the hub is still running shows its steps.
+#[gpui::test]
+fn the_docs_page_shows_a_running_and_a_failed_setup(cx: &mut TestAppContext) {
+    use shelbi_app::docs::{DocsSetup, DocsSetupLine, DocsStatus};
+    use shelbi_app::settings::machine_check::StageState;
+    let _home = Home::with_project("docs-progress", "alpha");
+    let running = DocsStatus::in_setup().with_setup(Some(DocsSetup {
+        steps: vec![DocsSetupLine {
+            text: "Checking GitHub for docs/planning…".into(),
+            state: StageState::Running,
+            detail: None,
+            limit_secs: 120,
+        }],
+        running_ms: 11_000,
+    }));
+    let status = std::sync::Arc::new(std::sync::Mutex::new(running));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = Settings::open_docs(cx, status.clone(), asked);
+    assert!(s.drawn("docs-setup-progress") && s.drawn("docs-setup-step-0") && s.drawn("docs-setup-slow"));
+    assert!(!s.drawn("docs-setup-retry") && !s.drawn("docs-setup-empty"));
+
+    *status.lock().unwrap() = DocsStatus::setup_failed("no network");
+    let page = s.docs();
+    s.update(|_, window, cx| page.update(cx, |p, cx| p.visit(window, cx)));
+    s.saved();
+    assert!(s.drawn("docs-setup-reason") && s.drawn("docs-setup-back") && s.drawn("docs-setup-retry"));
+    s.click("docs-setup-back");
+    s.saved();
+    assert!(s.drawn("docs-setup-empty") && !s.drawn("docs-setup-progress"));
+}
+
 // ---- Settings ▸ Changelog (`changelog-storage`) --------------------------
 
 impl Settings {

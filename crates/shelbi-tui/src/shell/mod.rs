@@ -916,6 +916,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if state.poll_settings() {
             state.dirty = true;
         }
+        if state.tick_docs_setup() {
+            state.dirty = true;
+        }
         if state.poll_retry_notices(Instant::now()) {
             state.dirty = true;
         }
@@ -2931,10 +2934,12 @@ impl ShellState {
         let Some(page) = self.docs.as_mut() else {
             return false;
         };
+        let mut moved = false;
         if shown {
             page.tick(Instant::now());
+            moved = page.tick_setup(Instant::now());
         }
-        page.poll()
+        page.poll() || moved
     }
 
     /// A Documentation edit the editor is done with.
@@ -4640,6 +4645,19 @@ impl ShellState {
         if let Err(e) = spawned {
             self.status = Some(format!("Couldn't start the docs' work: {e}"));
         }
+    }
+
+    /// While Settings ▸ Documentation shows a setup of the docs: ask the hub
+    /// where it is. `true` when its spinner moved on.
+    fn tick_docs_setup(&mut self) -> bool {
+        if !self.settings_open() {
+            return false;
+        }
+        let (moved, work) = self.settings.tick_docs_setup(Instant::now());
+        if work {
+            self.start_docs_work();
+        }
+        moved
     }
 
     /// Start Settings ▸ Changelog's waiting work off the UI thread, in

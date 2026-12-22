@@ -26,8 +26,9 @@
 //! ```
 //!
 //! Status comes first: it's what people open this page to check. Before the
-//! project has docs, the Sync card is an empty state with Set up docs, and
-//! Storage is the setup's draft: nothing is written until it's pressed.
+//! project has docs, the Sync card is an empty state with Set up docs (then the
+//! setup's steps, as the Documentation shows them), and Storage is the setup's
+//! draft: nothing is written until it's pressed.
 //!
 //! The project's config is read off the UI thread through the window's
 //! config store (the project's daemon, here or on the far machine), and the
@@ -45,6 +46,7 @@ use gpui::{
     Toggled, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
+use shelbi_app::docs_setup::{BACK, TRY_AGAIN};
 use shelbi_app::settings::docs::{
     self as wk, Ask, DocsDone, DocsForm, Tone, AUTO_SYNC_HELP, AUTO_SYNC_LABEL, BLOCK_UNREADABLE, EMPTY_HINT,
     EMPTY_TITLE, SOURCES, STORAGE_TITLE, SYNC_TITLE, TITLE,
@@ -55,6 +57,7 @@ use shelbi_app::settings::tracker::UNREADABLE;
 use shelbi_app::source::ProjectHandle;
 use shelbi_core::DocsSource;
 
+use super::docs_onboarding::steps;
 use super::properties::{input_field, FileMenu};
 use super::settings_ui::{self as ui, CalloutTone, SaveIndicator, Skeleton};
 use crate::assets::icons;
@@ -70,6 +73,9 @@ const DOT: f32 = 8.0;
 const DOT_GAP: f32 = 8.0;
 /// The status line to the line under it (where the docs are).
 const STATUS_LINE_GAP: f32 = 2.0;
+
+/// How often the page's clock runs during a setup.
+const CLOCK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A source's option card's selector.
 pub fn source_selector(source: DocsSource) -> &'static str {
@@ -101,6 +107,8 @@ pub struct DocsSettingsPage {
     scroll: ScrollHandle,
     /// Re-read the page on the next draw (it was shown again).
     reload: bool,
+    /// Asks the hub where its setup of the docs is, while one runs.
+    clock: Option<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -129,6 +137,7 @@ impl DocsSettingsPage {
             project_label: None,
             scroll: ScrollHandle::new(),
             reload: false,
+            clock: None,
             _subscriptions: subscriptions,
         };
         // A test's page never reads the real `~/.shelbi`.
@@ -202,6 +211,7 @@ impl DocsSettingsPage {
     /// result back as it lands.
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_save(cx);
+        self.follow_setup(window, cx);
         if !self.form.work_due() {
             return;
         }
@@ -231,6 +241,29 @@ impl DocsSettingsPage {
             this.update_in(cx, |this, window, cx| this.run(window, cx)).ok();
         })
         .detach();
+    }
+
+    /// Keep asking the hub where its setup is, until it's over.
+    fn follow_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.form.setting_up() || self.clock.is_some() {
+            return;
+        }
+        self.clock = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(CLOCK).await;
+            let on = this.update_in(cx, |this, window, cx| {
+                if !this.form.setting_up() {
+                    this.clock = None;
+                    return false;
+                }
+                if this.form.tick(std::time::Instant::now()) {
+                    this.run(window, cx);
+                }
+                true
+            });
+            if !on.unwrap_or(false) {
+                return;
+            }
+        }));
     }
 
     /// Point the header's indicator at the form's last save.
@@ -289,6 +322,12 @@ impl DocsSettingsPage {
         // What's typed goes with it.
         self.typed(cx);
         self.form.press();
+        self.after(window, cx);
+    }
+
+    /// Back on a failed setup.
+    fn dismiss_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.dismiss_setup();
         self.after(window, cx);
     }
 
@@ -463,9 +502,10 @@ impl DocsSettingsPage {
         let f = &self.form;
         let section = ui::section("settings-docs-sync", theme).title(SYNC_TITLE);
         let content = match f.hub() {
+            _ if f.progress().shows() => ui::card("docs-sync", theme).child(self.setup_steps(theme, cx)).into_any_element(),
             Some(Ok(s)) if !s.set_up => {
                 let (button, enabled) = f.button();
-                let label = if f.setting_up() { wk::SETTING_UP } else { button.label() };
+                let label = button.label();
                 let action = style::button("docs-sync-button", label, ButtonKind::Primary, ButtonSize::Small, false, theme)
                     .role(Role::Button)
                     .aria_label(label)
@@ -494,7 +534,7 @@ impl DocsSettingsPage {
                 .into_any_element(),
         };
         let section = section.child(content);
-        // Why the last Sync now or Set up failed, in the section it ran in.
+        // Why the last Sync now failed, in the section it ran in.
         let section = match f.sync_error() {
             Some(e) => section.child(
                 div()
@@ -504,6 +544,35 @@ impl DocsSettingsPage {
             None => section,
         };
         Some(section.into_any_element())
+    }
+
+    /// The docs' setup: its steps, and a failed one's Back and Try Again.
+    fn setup_steps(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let progress = self.form.progress();
+        let (_, enabled) = self.form.button();
+        let buttons = progress.failed().then(|| {
+            let back = style::button("docs-setup-back", BACK, ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                .role(Role::Button)
+                .aria_label(BACK)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.dismiss_setup(window, cx)));
+            let again = style::button("docs-setup-retry", TRY_AGAIN, ButtonKind::Primary, ButtonSize::Small, false, theme)
+                .role(Role::Button)
+                .aria_label(TRY_AGAIN)
+                .when(!enabled, |d| d.opacity(ui::DISABLED_OPACITY))
+                .when(enabled, |d| d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.press(window, cx))));
+            div().flex().flex_row().justify_end().gap(px(8.0)).child(back).child(again)
+        });
+        div()
+            .debug_selector(|| "docs-setup-progress".into())
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w_full()
+            .px(px(ui::ROW_PAD_X))
+            .py(px(CARD_GAP))
+            .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(progress.title()))
+            .child(steps(progress, theme).type_style(Type::Small))
+            .children(buttons)
     }
 
     /// The location field: the branch or the folder, monospace.

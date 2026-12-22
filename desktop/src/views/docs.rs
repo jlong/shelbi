@@ -585,12 +585,17 @@ impl DocsView {
         }
     }
 
-    /// The clock: the Undo bar's expiry, and the hub's Active ping.
+    /// The clock: the Undo bar's expiry, the hub's Active ping, and where the
+    /// hub's setup of the docs is while one shows.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         if self.undo.as_ref().is_some_and(|u| now >= u.until) {
             self.undo = None;
             cx.notify();
+        }
+        let poll = self.onboarding.as_ref().is_some_and(|(view, _)| view.update(cx, |v, _| v.poll_due(now)));
+        if poll {
+            self.read_status(window, cx);
         }
         let set_up = matches!(&self.status, Some(Ok(s)) if s.set_up);
         if self.shown && set_up && self.last_active.is_none_or(|at| now.duration_since(at) >= ACTIVE_EVERY) {
@@ -617,10 +622,21 @@ impl DocsView {
                 DocsReply::Failed(f) => Err(f.message),
                 other => Err(format!("the hub answered {other:?}")),
             });
-            if let (Some(Ok(s)), Some((view, _))) = (&this.status, &this.onboarding) {
-                if view.update(cx, |v, cx| v.hub_status(s, cx)) {
-                    this.open_readme = true;
-                }
+            // No docs: the first run, which also shows a setup the hub runs.
+            // Nothing is set up here: it only reads the config, and the hub is
+            // asked to set the docs up only from its Set up docs.
+            if matches!(&this.status, Some(Ok(s)) if !s.set_up) && this.onboarding.is_none() {
+                this.start_onboarding(window, cx);
+            }
+            if let Some((view, _)) = &this.onboarding {
+                let mine = view.update(cx, |v, cx| match &this.status {
+                    Some(Ok(s)) => v.hub_status(s, cx),
+                    _ => {
+                        v.hub_status_failed();
+                        false
+                    }
+                });
+                this.open_readme |= mine;
             }
             this.conflict_status_landed();
             this.apply_image_base(cx);
@@ -628,12 +644,6 @@ impl DocsView {
             if set_up && (!was_set_up || !this.tree.is_loaded()) {
                 this.read_tree(window, cx);
                 this.last_active = None;
-            }
-            // Nothing is set up here: the first run only reads the config,
-            // and the hub is asked to set the docs up only from its Set up
-            // docs.
-            if !set_up && this.onboarding.is_none() {
-                this.start_onboarding(window, cx);
             }
         });
     }
@@ -1157,7 +1167,6 @@ impl DocsView {
                     this.open_readme = true;
                     this.reload(window, cx);
                 }
-                super::docs_onboarding::DocsSetupEvent::Waiting => this.read_status(window, cx),
             }
         });
         self.onboarding = Some((view, sub));
@@ -1389,9 +1398,6 @@ impl DocsView {
             None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
             Some(Err(e)) => note("docs-main-error", "Couldn't reach the docs", Some(e.clone()), &theme).into_any_element(),
             Some(Ok(s)) if !s.set_up => match &self.onboarding {
-                Some((view, _)) if view.read(cx).watching_setup(s) => {
-                    note("docs-main-setting-up", shelbi_app::docs_onboarding::SETTING_UP_DOCS, None, &theme).into_any_element()
-                }
                 Some((view, _)) => view.clone().into_any_element(),
                 None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
             },
@@ -3020,21 +3026,51 @@ pub(crate) mod tests {
         assert!(asked.iter().all(|r| matches!(r, DocsRequest::Status)), "{asked:?}");
     }
 
-    /// Opened (or come back to) while the hub sets the docs up: the page says
-    /// so, and shows the docs once the hub says they're there.
+    /// The hub on its first step, `ms` into it.
+    fn checking(ms: u64) -> DocsStatus {
+        use shelbi_app::docs::{DocsSetup, DocsSetupLine};
+        use shelbi_app::settings::machine_check::StageState;
+        let line = |text: &str, state| DocsSetupLine { text: text.into(), state, detail: None, limit_secs: 120 };
+        DocsStatus::in_setup().with_setup(Some(DocsSetup {
+            steps: vec![
+                line("Checking GitHub for docs/planning…", StageState::Running),
+                line("Create the docs branch", StageState::Waiting),
+            ],
+            running_ms: ms,
+        }))
+    }
+
+    /// Opened (or come back to) while the hub sets the docs up: the page shows
+    /// its steps, asks for the next, and shows the docs once they're there.
     #[gpui::test]
     fn a_setup_already_running_shows_until_the_docs_are_there(cx: &mut TestAppContext) {
         let mut hub = FakeHub::sample();
         let ready = hub.status.clone();
-        hub.status = Some(DocsStatus::in_setup());
+        hub.status = Some(checking(12_000));
         let mut t = T::open(cx, hub);
-        assert!(t.drawn("docs-main-setting-up"));
+        t.draw();
+        assert!(t.drawn("docs-setup-progress") && t.drawn("docs-setup-step-1"));
+        assert!(t.drawn("docs-setup-slow"), "12 seconds is slow");
         assert!(!t.drawn("docs-main-loading") && !t.drawn("docs-setup-intro"));
+        assert!(!t.drawn("docs-setup-retry") && !t.drawn("docs-setup-back"));
 
-        // It failed: the first run is back, to try again from.
+        // The clock asks the hub where it is: the next step isn't slow yet.
+        t.asked();
+        t.hub.lock().unwrap().status = Some(checking(0));
+        t.now.set(t.now.get() + shelbi_app::docs_setup::POLL * 2);
+        t.update(|v, window, cx| v.tick(window, cx));
+        t.draw();
+        assert!(t.asked().contains(&DocsRequest::Status));
+        assert!(!t.drawn("docs-setup-slow"));
+
+        // It failed: the step and the reason, over Back and Try Again.
         t.hub.lock().unwrap().status = Some(DocsStatus::setup_failed("no network"));
         t.update(|v, window, cx| v.woke(vec![DocsWake::Status("error no network".into())], window, cx));
-        assert!(t.drawn("docs-setup-intro") && !t.drawn("docs-main-setting-up"));
+        t.draw();
+        assert!(t.drawn("docs-setup-reason") && t.drawn("docs-setup-retry"));
+        t.click("docs-setup-back");
+        t.draw();
+        assert!(t.drawn("docs-setup-choose") && !t.drawn("docs-setup-progress"));
 
         t.hub.lock().unwrap().status = ready;
         t.update(|v, window, cx| v.woke(vec![DocsWake::Status("synced".into())], window, cx));
