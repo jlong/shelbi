@@ -1,13 +1,14 @@
 ---
 title: Linear
 order: 19.5
-summary: Keep a project's board as Linear issues in one team, from getting an API key to a working board, covering filters, statuses synced from Linear, ownership and Zen, rate limits, migration and troubleshooting.
+summary: Keep a project's board as Linear issues in one team, from getting an API key to a working board, covering board rules, statuses synced from Linear, ownership and Zen, rate limits, migration and troubleshooting.
 ---
 
 A Shelbi project keeps its board in one place. By default that is private
 markdown on your own machine. Connect the project to Linear and the board
-becomes **the issues of one Linear team**, optionally narrowed to a Linear
-project, a label or an assignee. Every card is a real Linear issue your team
+becomes **the issues of one Linear team**, optionally narrowed by
+[board rules](#choosing-which-issues-are-on-the-board) to the ones you want to
+see. Every card is a real Linear issue your team
 can see, triage and comment on in Linear, while Shelbi's orchestrator and
 agents keep driving it from the desktop app, the TUI and the CLI.
 
@@ -18,9 +19,9 @@ integration behaves. The command reference is
 
 ## What you get
 
-- **The board is your Linear issues.** Shelbi reads the team's issues that
-  match your filters, and every issue it creates lands in that team with the
-  same filters applied.
+- **The board is your Linear issues.** Shelbi shows the team's issues that
+  match your board rules, and every issue it creates lands in that team with
+  what the rules need.
 - **Statuses come from Linear.** The board's columns are the team's workflow
   states, in Linear's order. You rename, add and reorder them in Linear;
   Shelbi follows.
@@ -83,12 +84,12 @@ ask for the key when this machine has none.
 <Step title="Connect the project">
 
 Pick whichever way suits you. All three run the same checks before anything
-is written, and all three end with the same config.
+is written.
 
 **A new project.** [`shelbi init`](/docs/cli/init#where-your-issues-live)
 (and adding a project in the desktop app or the TUI) asks where the project's
-issues live. Choose **Linear**, then pick the team and, optionally, the
-filters from lists read from Linear. Without a terminal, pass them as flags:
+issues live. Choose **Linear**, then pick the team and, optionally, a project,
+a label and an assignee from lists read from Linear. Without a terminal, pass them as flags:
 
 ```bash
 shelbi init -y --issue-tracker linear --linear-team ENG --linear-assignee me
@@ -101,36 +102,39 @@ shelbi tracker linear teams
 shelbi tracker linear connect --team ENG --label shelbi --assignee me
 ```
 
-At a terminal you can leave out `--team` and pick the team and filters from
-lists. The Linear project filter is `--linear-project`, because `--project`
-already selects the Shelbi project.
+At a terminal you can leave out `--team` and pick from lists. The Linear
+project is `--linear-project`, because `--project` already selects the Shelbi
+project.
 
 **An existing project, from Settings.** In the desktop app or the TUI, open
 **Settings > Issues**. Choose
 **Linear**. The page shows whose API key this machine uses (with
-**Change key…**), or a field to paste one and **Verify**. Pick the **Team**
-(required) and, if you want, a **Project**, a **Label** and an **Assignee**. A
-line under the pickers says what you'll get, for example:
+**Change key…**), or a field to paste one and **Verify**. Pick the **Team**.
+Nothing is written until you press **Connect**. Once it's connected, the same
+page has the project's [board rules](#editing-the-rules).
 
-```text
-Shelbi shows and creates issues in ENG, project Shelbi, assigned to you.
-```
-
-Nothing is written until you press **Connect**.
-
-Before writing, every path checks that the key works, that the team and each
-filter you set match exactly one thing in Linear, and that the key's owner can
-create issues in the team. Each failure names the fix. On success the project
-config gets this block:
+Before writing, every path checks that the key works, that the team, project,
+label and assignee you picked each match exactly one thing in Linear, and that
+the key's owner can create issues in the team. Each failure names the fix. On
+success the project config gets this block. A project, label or assignee you
+picked becomes the first
+[board rule](#choosing-which-issues-are-on-the-board):
 
 ```yaml
 issue_tracker:
   backend: linear
   linear:
     team: ENG
-    label: shelbi
-    assignee: me
+    rules:
+      - name: Linear filters
+        match:
+          label: shelbi
+          assignee: me
 ```
+
+(`shelbi init` writes them in the
+[older form](#projects-set-up-before-board-rules), which means the same and is
+rewritten as this rule the next time Shelbi starts.)
 
 Connecting an existing project also syncs its statuses from the team right
 away, and maps its workflows onto them (next step), so the project loads as
@@ -205,13 +209,15 @@ Linear
   viewer:    Ada Lovelace <ada@example.com> [<user id>]
   team:      ENG (Engineering) [<team id>]
   project:   any
-  label:     shelbi [<label id>]
-  assignee:  Ada Lovelace [<user id>]
+  label:     any
+  assignee:  any
   budget:    <requests and complexity left, with reset times>
 ```
 
-It shows where the key comes from, who it belongs to, what each filter
-resolved to (with Linear's ids) and how much of the rate limit is left.
+It shows where the key comes from, who it belongs to, the team, and how much of
+the rate limit is left. The project, label and assignee lines are for the
+[older filters](#projects-set-up-before-board-rules) and read `any` when the
+project uses board rules; `shelbi tracker rules list` shows those.
 
 Open the project and the board shows the team's matching issues, in Linear's
 columns. From here the orchestrator works it like any other board:
@@ -221,45 +227,157 @@ Linear.
 </Step>
 </Steps>
 
-## Filters
+## Choosing which issues are on the board
 
-A project sees one team's issues, narrowed by up to three optional filters.
+Connected to a team, the board is every open issue in it. **Board rules** narrow
+that down: only the issues assigned to you, only two of the team's projects,
+everything except the private ones.
 
-| Filter | Config key | What it matches |
-| --- | --- | --- |
-| Team | `team` | **Required.** A team key, name or id (for example `ENG`). The statuses come from this team. |
-| Project | `project` | A Linear project's name or id. |
-| Label | `label` | A label's name or id: the team's own labels or the workspace's. The pickers leave out group labels, which can't be put on an issue. |
-| Assignee | `assignee` | `me` (the API key's owner), an email, or a user id. |
+Each rule has a name and a condition, and is either an **include** rule or an
+**exclude** rule:
 
-Each value is matched case-insensitively against the key, name or id of the
-thing in Linear. A value that matches nothing, or more than one thing, is
-refused with the list of valid values. The listing commands show them:
+- An issue is on the board when **any** include rule matches it and **no** exclude
+  rule does. An exclude rule wins wherever it is in the list.
+- With no include rules, every open issue in the team is in, less what the exclude
+  rules hide.
 
-```bash
-shelbi tracker linear teams
-shelbi tracker linear projects --team ENG
-shelbi tracker linear labels --team ENG
-shelbi tracker linear users --team ENG
+```yaml
+issue_tracker:
+  backend: linear
+  linear:
+    team: ENG
+    rules:
+      - name: My work
+        match:
+          assignee: me
+          project: [Shelbi, Desktop]
+          label: { none: [wontfix] }
+      - name: This cycle
+        match:
+          cycle: current
+          priority: { at_least: high }
+      - name: Private
+        exclude: true
+        match:
+          label: private
 ```
 
-The filters work both ways:
+This board has your issues in two projects, less the ones labeled `wontfix`, plus
+everything of high or urgent priority in the current cycle. An issue labeled
+`private` is never on it.
 
-- **The board shows only matching issues.** So does everything that reads the
-  board: the orchestrator, the agents, `shelbi issue list`, board search.
-  An issue that stops matching (someone removes the label, say) leaves the
-  board on the next refresh.
-- **New issues get the filters.** An issue Shelbi creates is created in the
-  team, inside the project, with the label, and assigned to the assignee
-  filter. With no assignee filter, it is assigned to the API key's owner, so
-  it is yours for the [ownership gate](#ownership-and-zen).
+A condition can test an issue's labels, assignee, creator (`author`), project,
+milestone, status, priority and cycle. `me` is the API key's owner. A label group
+stands for every label in it, and `cycle: current` moves on by itself when the
+next cycle starts. The [board rules reference](/docs/configuration/project#board-rules)
+lists every field and form.
 
-A label filter is a handy way to share a team with people who don't use
-Shelbi: only the issues carrying, say, a `shelbi` label show up on the board.
+Everything that reads the board sees the same issues: the orchestrator, the
+agents, `shelbi issue list` and board search. The Done column's history follows the
+rules too. An issue [kept on Shelbi's own board](#keeping-work-local) is always on
+the board.
 
-To change the filters later, run `connect` again with new values, or edit them
-under **Settings > Issues** and press **Save**. A filter
-change on the same team isn't a switch, so it is never refused.
+A project reads **one team**. Statuses come from that team, so to work two teams,
+make a Shelbi project for each.
+
+### Editing the rules
+
+In the desktop app or the TUI, open **Settings > Issues**. The **Board rules**
+list shows each rule with the number of issues it matches. **Add rule** and **Add
+exclude rule** open a builder that lists the team's own labels, people, projects
+and cycles, and previews the issues a rule brings in as you build it. Switching a
+rule on or off, moving it, duplicating it and deleting it save right away; the
+builder saves when you press **Save**.
+
+On the command line, use [`shelbi tracker rules`](/docs/cli/tracker-rules):
+
+```bash
+shelbi tracker rules add "My work" --assignee me --tracker-project Shelbi
+shelbi tracker rules list
+```
+
+Issue counts and the `test` preview on the command line are for GitHub only so far.
+On a Linear project, use Settings to preview a rule before you save it.
+
+A name is matched against the thing's name, ignoring case; a person can also be
+given by email, and anything by its Linear id. The listing commands show what
+there is:
+
+```bash
+shelbi tracker linear projects
+shelbi tracker linear labels
+shelbi tracker linear users
+```
+
+### When an issue stops matching
+
+Someone removes the label, or a rule changes, and an issue no longer matches:
+
+- **In a backlog or ready status**, it leaves the board on the next refresh. In
+  Linear nothing changes.
+- **With work under way**, it's **held**: it stays on the board while a workspace is
+  assigned to it or it's in progress or in review, so a label edit never pulls an
+  issue out from under an agent. It leaves when the work ends.
+
+The [events log](/docs/concepts/events-log#board-rules) records each issue that
+joins or leaves this way. To see why one issue is, or isn't, on the board, run
+[`shelbi issue why eng-123`](/docs/cli/issue#why). The issue pane shows the same
+answer (`On the board through My work`): press **Why** in the desktop app, or `w`
+in the TUI, for the details.
+
+### New issues land on the board
+
+An issue you create in Shelbi has to match the rules too, or it would vanish as
+soon as it was made. Shelbi creates it under a rule and adds what that rule needs,
+such as a project, a label or an assignee. If the rule doesn't mention an assignee,
+the issue is yours, so it passes the [ownership gate](#ownership-and-zen).
+
+When a rule needs a choice only you can make (the example's `My work` needs
+Shelbi **or** Desktop), or no rule could show the issue, `shelbi issue add` refuses
+and says which flag to pass, and the New task dialog asks you to pick. See
+[creating an issue under the board rules](/docs/cli/issue#creating-an-issue-under-the-board-rules).
+
+### Rules that name something missing
+
+If a rule names a label, person, project or milestone the team doesn't have, or a
+name that fits more than one:
+
+- in an **include** rule, that condition matches nothing;
+- an **exclude** rule is **ignored** until you fix it, so the issues it was hiding
+  come back. The board's status line says so.
+
+If you rename a label or a project in Linear, rename it in your rules as well, or
+use its id.
+
+### Projects set up before board rules
+
+Older configs narrowed the board with up to three filters beside `team`:
+
+```yaml
+linear:
+  team: ENG
+  project: Shelbi
+  label: shelbi
+  assignee: me
+```
+
+You don't need to do anything. The next time Shelbi starts, it rewrites them as one
+rule, `Linear filters`, that shows exactly the same issues:
+
+```yaml
+linear:
+  team: ENG
+  rules:
+    - name: Linear filters
+      match:
+        project: Shelbi
+        label: shelbi
+        assignee: me
+```
+
+Rename it or add more rules beside it as you like. The one case Shelbi leaves to you
+is a config with both the old filters and `rules`; see
+[the older Linear filters](/docs/configuration/project#the-older-linear-filters).
 
 ## Statuses
 
@@ -351,7 +469,7 @@ One Shelbi card is one Linear issue.
 - **Comments** are native Linear comments, both ways. Shelbi marks the
   comments it posts so a retried post never duplicates.
 - **Issues filed in Linear** need nothing from Shelbi: any issue in the team
-  that matches the filters is on the board, under the project's default
+  that matches the [board rules](#choosing-which-issues-are-on-the-board) is on the board, under the project's default
   workflow, in the column for its state.
 - **Workspace assignment** (which Shelbi workspace is working a card) stays
   on your machine. It is never written to Linear.
@@ -401,9 +519,9 @@ carry the same thing as an `owner=` token: `owner=me`,
 `owner=other:<name>`, `owner=unassigned`. A person's name here is their Linear
 display name.
 
-Since new issues are assigned to you unless an assignee filter says
-otherwise, the work Shelbi files for you stays yours. An `assignee: me` filter
-narrows the board itself to your issues.
+Since new issues are assigned to you unless a board rule says otherwise, the
+work Shelbi files for you stays yours. A board rule with `assignee: me` narrows
+the board itself to your issues.
 
 All of this is about issues in Linear. An issue kept on Shelbi's own board
 (next section) has no Linear assignee: it is always yours.
@@ -509,8 +627,8 @@ shelbi issue untrack eng-482            # Linear, onto Shelbi's board
 
 Either way the issue keeps its id, branch, status and comments.
 
-- **Into Linear**, the issue is created in the team with the project's
-  filters applied (project, label, assignee), and only then is the local copy
+- **Into Linear**, the issue is created in the team
+  [under a board rule](#new-issues-land-on-the-board), and only then is the local copy
   removed. If the create fails, nothing changes.
 - **Onto Shelbi's board**, the local copy is written first. Then the Linear
   issue gets a comment, `Moved to a local Shelbi board by <name>.`, and is
@@ -582,7 +700,7 @@ To see where you stand:
 
 - `shelbi tracker linear status` shows the budget left.
 - [`shelbi status --full`](/docs/cli/status) prints a `## Linear` section:
-  the account, the filters, the board's age and last refresh, both budgets
+  the account, the team, the board's age and last refresh, both budgets
   with their reset times, and the request rate.
 - [`shelbi doctor`](/docs/cli/doctor) projects the request rate forward and
   warns when the budget would run out within 30 minutes, naming the top
@@ -653,7 +771,8 @@ The key was revoked or mistyped. Create a new personal API key and run
 
 **"no Linear team `ENG`" or "... is ambiguous"**
 
-A filter matched nothing, or more than one thing. Run the listing command
+The team, or a project, label or assignee you connected with, matched nothing,
+or more than one thing. Run the listing command
 the error names (`shelbi tracker linear teams`, `projects`, `labels` or
 `users`) and use a key, an exact name or an id.
 
@@ -681,9 +800,10 @@ The daemon checks for state changes at most every five minutes. Run
 
 **An issue is missing from the board**
 
-It doesn't match the filters (another project, no label, a different
-assignee), or it is in a completed or canceled state and so in the history.
-`shelbi tracker linear status` shows the filters in effect.
+Run `shelbi issue why <ENG-123>`. It says whether a
+[board rule](#choosing-which-issues-are-on-the-board) hides the issue, no rule
+matches it, or it belongs to another team. An issue in a completed or canceled
+state is in the history, not on the open board.
 
 **Shelbi won't start an issue: "Shelbi only starts issues assigned to you"**
 
@@ -702,6 +822,9 @@ switch anyway with `--force` (they stay where they are).
 ## See also
 
 - [`shelbi tracker`](/docs/cli/tracker): every Linear command and flag.
+- [`shelbi tracker rules`](/docs/cli/tracker-rules) and the
+  [board rules reference](/docs/configuration/project#board-rules): editing the
+  rules, and everything a rule can say.
 - [Project config](/docs/configuration/project#linear-connection): the
   `issue_tracker.linear` block.
 - [Statuses](/docs/configuration/statuses): the status catalog, including

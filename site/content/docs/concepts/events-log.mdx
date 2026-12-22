@@ -95,6 +95,32 @@ carries:
   `actions=skipped` (the move ran with `--skip-transition-actions`), and
   `pr=<n> sha=<oid>` on `poller:github-merge-reconcile` lines.
 
+### Board rules
+
+On a project with [board rules](/docs/configuration/project#board-rules), an issue
+can come onto the board, or leave it, without changing status:
+
+```
+<rfc3339-timestamp> project=<name> issue-joined-board id=<id> [rule=<name>]
+<rfc3339-timestamp> project=<name> issue-left-board id=<id> reason=unmatched
+<rfc3339-timestamp> project=<name> board-rules-changed joined=<N> left=<M>
+```
+
+- `issue-joined-board`: an issue started matching. `rule=` is the first rule that
+  matches it.
+- `issue-left-board`: an issue stopped matching (it was relabeled or reassigned,
+  say). It's still open in the tracker. An issue with work under way is held on
+  the board instead, and writes no line until it leaves.
+- `board-rules-changed`: you edited the rules, and the board was read again under
+  them. One line gives the totals, with no line for each issue.
+
+`board-strategy strategy=search` or `strategy=scan` marks a GitHub board switching
+between reading every open issue and using GitHub's search, as the repo passes
+1,000 open issues.
+
+To see why one issue came or went, run
+[`shelbi issue why <id>`](/docs/cli/issue#why).
+
 ### Heartbeats
 
 ```

@@ -1,7 +1,7 @@
 ---
 title: GitHub Issues backend
 order: 19
-summary: Keep a project's Kanban board as GitHub issues in one repo, covering the label scheme, the metadata block, assignee-gated Zen, and the daemon's cached, rate-limit-aware reads.
+summary: Keep a project's Kanban board as GitHub issues in one repo, covering the board rules that choose which issues show, the label scheme, the metadata block, assignee-gated Zen, and the daemon's cached, rate-limit-aware reads.
 ---
 
 A Shelbi project keeps its board in one place. By default the board is
@@ -12,8 +12,9 @@ single repo** instead (or Linear issues in one team: see
 comment on from github.com, while Shelbi keeps driving it from the TUI and the
 CLI exactly as before.
 
-This page covers how that mapping works, what Shelbi writes onto GitHub (and
-what it deliberately does not), how assignees gate Zen Mode, and how the daemon
+This page covers how that mapping works, how to
+[choose which issues are on the board](#choosing-which-issues-are-on-the-board),
+what Shelbi writes onto GitHub (and what it deliberately does not), how assignees gate Zen Mode, and how the daemon
 keeps reads fresh without burning through your API budget.
 
 ## Enabling it
@@ -27,6 +28,9 @@ issue_tracker:
   github:
     repo: owner/repo
 ```
+
+The board starts as every open issue in the repo. To narrow it, add
+[board rules](#choosing-which-issues-are-on-the-board).
 
 `github.repo` is the `owner/repo` slug of the repository the issues live in.
 It is required whenever `backend: github`, and it is validated at load time: a
@@ -201,6 +205,153 @@ GitHub's default grey. The first write also creates the full stock
 `shelbi:status/*` set, so every stock column has its label. Creation is
 idempotent: a label that already exists, or that races into existence, is left
 untouched. There is no separate provisioning step.
+
+## Choosing which issues are on the board
+
+Out of the box the board is every open issue in the repo. **Board rules** narrow
+that down: only the issues assigned to you, only the ones with a certain label,
+everything except the private ones.
+
+Each rule has a name and a condition, and is either an **include** rule or an
+**exclude** rule:
+
+- An issue is on the board when **any** include rule matches it and **no** exclude
+  rule does. An exclude rule wins wherever it is in the list.
+- With no include rules, every open issue is in, less what the exclude rules hide.
+
+```yaml
+issue_tracker:
+  backend: github
+  github:
+    repo: owner/repo
+    rules:
+      - name: My work
+        match:
+          assignee: me
+          label: { none: [wontfix] }
+      - name: Bugs from support
+        match:
+          label: { all: [bug, from-support] }
+      - name: Shelbi work
+        match:
+          any:
+            - label: shelbi
+            - author: me
+      - name: Private
+        exclude: true
+        match:
+          label: private
+```
+
+This board has the issues assigned to you that aren't labeled `wontfix`, the
+support bugs, and anything labeled `shelbi` or opened by you. An issue labeled
+`private` is never on it.
+
+A condition can test an issue's labels, assignees, author, GitHub Projects,
+milestone, status and issue type. `me` is the account `gh` is signed in as. The
+[board rules reference](/docs/configuration/project#board-rules) lists every field
+and form.
+
+Rules are about the tracker's open issues, and the Done column's history follows
+them too. An issue [kept on Shelbi's own board](#keeping-work-local) is always on
+the board, and a pull request never is.
+
+### Editing the rules
+
+In the desktop app or the TUI, open **Settings > Issues**. The **Board rules**
+list shows each rule with the number of issues it matches. **Add rule** and **Add
+exclude rule** open a builder that lists the repo's own labels, people and
+milestones, and previews the issues a rule brings in as you build it. Switching a
+rule on or off, moving it, duplicating it and deleting it save right away; the
+builder saves when you press **Save**.
+
+On the command line, use
+[`shelbi tracker rules`](/docs/cli/tracker-rules):
+
+```bash
+shelbi tracker rules add "My work" --assignee me --no-label wontfix
+shelbi tracker rules test        # preview, saving nothing
+shelbi tracker rules list
+```
+
+You can also edit the YAML by hand. Then run
+[`shelbi config lint`](/docs/cli/config#board-rules), which catches a misspelled
+label or a rule that can't match anything.
+
+### When an issue stops matching
+
+Someone removes the label, or a rule changes, and an issue no longer matches:
+
+- **In a backlog or ready status**, it leaves the board on the next refresh. It
+  stays open on GitHub, untouched.
+- **With work under way**, it's **held**: it stays on the board while a workspace is
+  assigned to it or it's in progress or in review, so a label edit never pulls an
+  issue out from under an agent. It leaves when the work ends.
+
+The [events log](/docs/concepts/events-log#board-rules) records each issue that
+joins or leaves this way.
+
+### Why is this issue here, or missing?
+
+[`shelbi issue why`](/docs/cli/issue#why) checks one issue against every rule:
+
+```text
+$ shelbi issue why '#412'
+#412  Rotate the signing keys                                   not on the board
+  not on the board: hidden by Private
+  ✓ My work             assignee is me                      ✓ (ada)
+                        label has none of wontfix           ✓ (private)
+  ✗ Bugs from support   label has all of bug, from-support  ✗ (missing bug, from-support)
+  ✗ Shelbi work         any of:                             ✗
+                          label has shelbi                  ✗ (private)
+                          author is me                      ✗ (sam)
+  ✓ Private  exclude    label has private                   ✓ (private) → hides it
+```
+
+For an issue on the board, the issue pane says the same thing (`On the board
+through My work`). Press **Why** in the desktop app, or `w` in the TUI, to see each
+condition.
+
+### New issues land on the board
+
+An issue you create in Shelbi has to match the rules too, or it would vanish as
+soon as it was made. Shelbi creates it under a rule and adds what that rule needs,
+such as a label or an assignee. When a rule needs a choice only you can make, or
+no rule could show the issue, `shelbi issue add` refuses and says which flag to
+pass, and the New task dialog asks you to pick. See
+[creating an issue under the board rules](/docs/cli/issue#creating-an-issue-under-the-board-rules).
+
+### Rules that name something missing
+
+If a rule names a label, person, milestone or project the repo doesn't have:
+
+- in an **include** rule, that condition matches nothing;
+- an **exclude** rule is **ignored** until you fix it, so the issues it was hiding
+  come back. The board's status line says so: ``Rule `Private` is ignored: it
+  names label `private`, which doesn't exist``.
+
+If you rename a label on GitHub, rename it in your rules as well.
+
+### GitHub Projects need one more permission
+
+A `project` condition tests membership in a GitHub Project, which the token can
+only read with the `read:project` scope:
+
+```bash
+gh auth refresh -h github.com -s read:project
+```
+
+In Settings, **Grant access** does this for you. Until the scope is granted, no
+project condition can match.
+
+### Large repositories
+
+Shelbi reads every open issue and applies the rules on your machine, so editing a
+rule costs no request. In a repo with more than 1,000 open issues it asks GitHub's
+search for the matching ones instead. Search returns at most 1,000 results; if
+your rules match more, the board shows the most recently updated 1,000 and its
+status line suggests narrowing the rules.
+[`shelbi doctor`](/docs/cli/doctor) says which way your board is read.
 
 ## What is not synced to GitHub
 
@@ -390,7 +541,8 @@ rather than calling GitHub itself.
 
 The daemon runs one refresh loop per open project. It reads the board through the
 store and publishes it to `board-index.json` in the project's state directory
-(`~/.shelbi/projects/<name>/`). The index holds the open board, an id-to-number
+(`~/.shelbi/projects/<name>/`). The index holds the open board (the issues the
+[board rules](#choosing-which-issues-are-on-the-board) let through), an id-to-number
 map, and a freshness envelope (when it was fetched, the last-seen rate-limit
 remaining and reset, the active read path, and the authenticated login).
 
@@ -554,6 +706,9 @@ workspace assignments are dropped. The same command moves a board onto Linear
 
 ## See also
 
+- [`shelbi tracker rules`](/docs/cli/tracker-rules) and the
+  [board rules reference](/docs/configuration/project#board-rules): editing the
+  rules, and everything a rule can say.
 - [Project config](/docs/configuration/project#issue_tracker): the
   `issue_tracker` block's full field reference, including `refresh_secs` and the
   rate-limit `budget` thresholds.

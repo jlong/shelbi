@@ -36,9 +36,16 @@ It checks:
   budget and are counted on their own line, and failed attempts are reported
   separately so a dead network never reads as a high spend rate.
 
+- **Board rules.** For a GitHub project with
+  [board rules](/docs/configuration/project#board-rules): how many rules are on
+  and off, whether the board reads every open issue or uses GitHub's search (for a
+  repo with more than 1,000 open issues), how many issues are on the board and held
+  there, and how old the last check of the rules' names is. It warns about a rule
+  that names something missing, and a token that can't read GitHub Projects when a
+  rule needs it.
 - **Linear API budget.** For a project whose board is on
   [Linear](/docs/cli/tracker#the-board-on-the-hub-daemon), where the API key
-  comes from, the account and filters, the requests bucket's observed rate over
+  comes from, the account and team, the requests bucket's observed rate over
   the last hour with its remaining count and projected time until it runs out,
   the complexity bucket's remaining count and reset, failed attempts by class,
   and a live `RATELIMITED` pause. The request log is hub-wide, so the rate
@@ -102,6 +109,8 @@ GitHub API budget health for `shelbi`:
 
 - [GitHub Issues backend](/docs/concepts/github-issues): how Shelbi reads and
   writes a GitHub board, and why it watches the API budget.
+- [`shelbi tracker rules`](/docs/cli/tracker-rules): listing and fixing board
+  rules.
 - [Linear](/docs/concepts/linear#rate-limits): how a Linear board stays inside
   the API key's rate limits.
 - [`shelbi config lint`](/docs/cli/config#lint): static checks of the
