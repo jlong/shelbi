@@ -404,7 +404,7 @@ fn apply_move(
         MoveError::Move(e) | MoveError::LoadProject(e) | MoveError::BranchCut(e) => {
             MutateError::backend(e)
         }
-        e @ (MoveError::Merge { .. } | MoveError::EventAppend { .. }) => {
+        e @ (MoveError::Merge { .. } | MoveError::Push { .. } | MoveError::EventAppend { .. }) => {
             MutateError::Backend(e.to_string())
         }
     })?;

@@ -5022,7 +5022,7 @@ mod tests {
         assert_eq!(priority(&format!("{offline} active=1")), Some(WakePriority::MachineOffline));
         assert_eq!(priority(&format!("{offline} active=0")), None);
         assert_eq!(priority(offline), None);
-        for state in ["needs-approval", "cut-off"] {
+        for state in ["needs-approval", "cut-off", "not-polled"] {
             let line = format!("state={state} source=tailscale workspaces=3 active=");
             assert_eq!(priority(&format!("{line}1")), Some(WakePriority::MachineOffline));
             assert_eq!(priority(&format!("{line}0")), None);

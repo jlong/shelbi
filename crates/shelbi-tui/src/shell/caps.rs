@@ -505,7 +505,7 @@ pub(crate) fn pane_keys_notice(
 /// `deadline`. `None` when tmux isn't there, fails, or is too slow.
 /// Blocking: call it off the UI thread.
 pub(crate) fn read_tmux_root_table(deadline: std::time::Duration) -> Option<String> {
-    use std::io::Read;
+    use shelbi_core::child_output::{Drain, GRACE};
     use std::process::{Command, Stdio};
     use std::time::Instant;
     let mut child = Command::new("tmux")
@@ -515,12 +515,7 @@ pub(crate) fn read_tmux_root_table(deadline: std::time::Duration) -> Option<Stri
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = stdout.read_to_string(&mut out);
-        out
-    });
+    let stdout = Drain::spawn(child.stdout.take()?);
     let until = Instant::now() + deadline;
     let status = loop {
         match child.try_wait() {
@@ -533,8 +528,8 @@ pub(crate) fn read_tmux_root_table(deadline: std::time::Duration) -> Option<Stri
             }
         }
     };
-    let out = reader.join().ok()?;
-    status.filter(|s| s.success()).map(|_| out)
+    let out = stdout.finish(Instant::now() + GRACE);
+    status.filter(|s| s.success()).map(|_| String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]

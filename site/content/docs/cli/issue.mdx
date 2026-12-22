@@ -184,11 +184,16 @@ action is gated: the branch is merged before the card moves, and a failed merge
 leaves the issue where it was. A move into `in_progress` also cuts the issue's
 branch on the hub first.
 
+A move from active work to review pushes the assigned workspace's branch to
+`origin` first, over SSH when the workspace is on another machine. If the branch
+can't be pushed, or the machine can't be reached, the move is refused with the
+reason and the issue stays where it was. Uncommitted changes aren't pushed.
+
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--to <STATUS>` | string | — | Destination status (required). Must be a status declared by the issue's workflow. |
 | `--reason <REASON>` | string | `user:cli` | Reason tag recorded in `~/.shelbi/events.log`. The orchestrator parses this to tell auto-dispatches apart from user actions. |
-| `--skip-transition-actions` | flag | off | Recovery escape hatch: advance the card without running the destination transition's actions (`merge`, `push_branch`, `open_pr`, …). Use only when the git work already happened out of band, such as a PR merged by hand. The move is stamped `actions=skipped` in the event log. |
+| `--skip-transition-actions` | flag | off | Recovery escape hatch: advance the card without running the destination transition's actions (`merge`, `push_branch`, `open_pr`, …). Also skips the push a move to review makes. Use only when the git work already happened out of band, such as a PR merged by hand. The move is stamped `actions=skipped` in the event log. |
 
 ## assign
 

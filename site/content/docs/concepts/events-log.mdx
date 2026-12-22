@@ -195,6 +195,8 @@ nothing else wakes the orchestrator on a schedule.
 <ts> project=<p> machine=<name> state=online source=tailscale
 <ts> project=<p> machine=<name> state=needs-approval source=tailscale workspaces=<n> active=<n> link="<url>"
 <ts> project=<p> machine=<name> state=cut-off source=tailscale workspaces=<n> active=<n> note="<text>"
+<ts> project=<p> machine=<name> state=not-polled source=poller since=<ts> workspaces=<n> active=<n> names=<a,b> note="<text>"
+<ts> project=<p> machine=<name> state=polled source=poller names=<a,b>
 ```
 
 When the hub uses Tailscale, it writes a line for each project that uses a
@@ -210,6 +212,13 @@ machine again. `cut-off` means the machine stopped offering Tailscale SSH and it
 connection dropped, so Shelbi went back to plain SSH, and workers already running
 there can't report back over the new connection. They carry on, but nothing they
 say arrives until they're restarted. When they can still report, there is no line.
+
+The last two don't need Tailscale. `not-polled` means Shelbi hasn't been able to
+check on the workspaces in `names=` for five minutes, whether the machine isn't
+answering or the hub itself is stuck. It's written once. Until `polled` follows,
+the sidebar shows those workspaces as `No update` with how long it has been, and
+an issue finished there isn't picked up. Here `workspaces=` and `active=` count
+only the workspaces named.
 
 ### Zen and CI lines
 

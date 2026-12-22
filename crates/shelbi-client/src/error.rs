@@ -30,6 +30,11 @@ pub enum ClientError {
     #[error("session accepted the connection but did not answer within the handshake timeout")]
     HandshakeTimeout,
 
+    /// The session took a request and never answered it. The connection is done
+    /// for: a late answer would be taken for the next one's.
+    #[error("the session did not answer within {}s", .0.as_secs())]
+    NoReply(std::time::Duration),
+
     /// The daemon and client speak incompatible control protocols; relaunch.
     #[error("hub daemon control protocol {daemon} != client {client}; run `shelbi daemon restart`")]
     ControlProtocolMismatch { daemon: u32, client: u32 },

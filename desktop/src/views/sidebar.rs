@@ -583,7 +583,7 @@ pub fn row_text(row: &SidebarRow, model: &SidebarModel) -> RowText {
         } => RowText {
             label: name.clone(),
             right: if *badge == WorkspaceBadge::Unknown {
-                Some(shelbi_app::daemon_link::UNKNOWN_MARK.into())
+                Some(right_label.clone())
             } else if workspace_busy(model, name) {
                 (!right_label.is_empty()).then(|| right_label.clone())
             } else if *badge == WorkspaceBadge::Loading {
@@ -2599,6 +2599,16 @@ mod render_tests {
                 Some(shelbi_app::daemon_link::UNKNOWN_STATUS_TIP)
             );
         }
+        // One the hub can't poll says for how long.
+        let mut model = fixture_model();
+        let alpha = model.workspaces.iter_mut().find(|w| w.name == "alpha").unwrap();
+        alpha.badge = WorkspaceBadge::Unknown;
+        alpha.pause_reason = Some(shelbi_app::view::no_update_label("7m"));
+        alpha.pause_detail = Some("why".into());
+        let row = model.rows().into_iter().find(|r| row_selector(r) == "sidebar-ws-alpha").unwrap();
+        assert_eq!(row_text(&row, &model).right.as_deref(), Some("No update 7m"));
+        assert_eq!(workspace_tooltip(&model, "alpha").as_deref(), Some("why"));
+
         let theme = Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark);
         let (StateGlyph::Drawn(dot, unknown), StateGlyph::Drawn(idle_dot, idle)) = (
             workspace_glyph(WorkspaceBadge::Unknown, &theme),

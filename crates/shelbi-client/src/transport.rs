@@ -43,9 +43,8 @@ pub(crate) fn connect_local(path: &Path) -> std::io::Result<UnixStream> {
 /// thread starts, so steady-state output reads block normally
 /// (`rt-review-screen-hangs-on-connecting`).
 pub trait ReadTimeout: Read {
-    /// Apply a read timeout to this half (`None` clears it). A channel with no
-    /// socket-level timeout (the relay) is free to make this a no-op — its reads
-    /// are already bounded by the relay keepalive.
+    /// Apply a read timeout to this half (`None` clears it). A read that runs
+    /// out of time fails with `WouldBlock` or `TimedOut`.
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()>;
 }
 

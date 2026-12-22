@@ -26,7 +26,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +76,10 @@ impl SessionEvents {
 /// healthy local session.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a session may take to answer one request (a snapshot, its size).
+/// It answers from memory, so this only runs out on a stuck one.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A live connection to one session, past the hello handshake.
 pub struct Connection {
     /// The write half, shared with the reader thread (which writes keepalive
@@ -85,7 +89,10 @@ pub struct Connection {
     write: SharedWrite,
     /// Serializes request/reply round-trips and owns the reply receiver, so only
     /// one in-flight request waits on a reply at a time.
-    replies: Mutex<Receiver<Reply>>,
+    /// `None` once one went unanswered: what comes next would be its answer.
+    replies: Mutex<Option<Receiver<Reply>>>,
+    /// [`REPLY_TIMEOUT`], shorter in tests.
+    reply_timeout: Duration,
     /// Capabilities the session announced in its hello.
     announced: Vec<String>,
     /// The frozen-core protocol version the session speaks (detected, not
@@ -242,7 +249,8 @@ impl Connection {
 
         let conn = Connection {
             write,
-            replies: Mutex::new(reply_rx),
+            replies: Mutex::new(Some(reply_rx)),
+            reply_timeout: REPLY_TIMEOUT,
             announced,
             session_protocol_version,
             shutdown: Some(shutdown),
@@ -275,11 +283,19 @@ impl Connection {
         Ok(())
     }
 
-    /// Send a request and block for its reply, serialized against other requests.
+    /// Send a request and wait for its reply ([`REPLY_TIMEOUT`]), serialized against other requests.
     fn request(&self, bytes: &[u8]) -> Result<Reply, ClientError> {
-        let rx = self.replies.lock().map_err(|_| ClientError::ReaderGone)?;
+        let mut replies = self.replies.lock().map_err(|_| ClientError::ReaderGone)?;
+        let rx = replies.as_ref().ok_or(ClientError::ReaderGone)?;
         self.send(bytes)?;
-        rx.recv().map_err(|_| ClientError::ReaderGone)
+        match rx.recv_timeout(self.reply_timeout) {
+            Ok(reply) => Ok(reply),
+            Err(RecvTimeoutError::Disconnected) => Err(ClientError::ReaderGone),
+            Err(RecvTimeoutError::Timeout) => {
+                *replies = None;
+                Err(ClientError::NoReply(self.reply_timeout))
+            }
+        }
     }
 
     /// Subscribe to the output stream. The session replies with a full-state
@@ -526,5 +542,32 @@ mod tests {
             "the connect should end right after the bound (took {elapsed:?})",
         );
         let _ = accepted.join();
+    }
+
+    /// A session that says hello and then never answers, for `held` at most.
+    fn mute(held: Duration) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let capabilities = capability::ALL.iter().map(|c| c.to_string()).collect();
+            let hello = Hello { protocol_version: PROTOCOL_VERSION, colors: None, capabilities };
+            stream.write_all(&Frame::Hello(hello).encode().unwrap()).unwrap();
+            std::thread::sleep(held);
+        });
+        (dir, sock)
+    }
+
+    #[test]
+    fn a_request_nobody_answers_ends_and_so_does_its_connection() {
+        let (_dir, sock) = mute(Duration::from_secs(10));
+        let (mut conn, _events) = Connection::open(&sock, None, capability::ALL).unwrap();
+        conn.reply_timeout = Duration::from_millis(150);
+        let start = Instant::now();
+        assert!(matches!(conn.snapshot(None), Err(ClientError::NoReply(_))));
+        // The next request can't be handed the late answer to this one.
+        assert!(matches!(conn.info(), Err(ClientError::ReaderGone)));
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 }

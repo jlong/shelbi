@@ -654,6 +654,9 @@ fn run_workspace_poll_loop(
     let job = crate::cancel::register(&project_name, Some(&workspace_name), crate::cancel::JobKind::Poll);
     let _scope = crate::cancel::enter_scope(poll_subprocess_deadline(), job.cancel_flag());
 
+    // What says, from outside this thread, that it is stuck.
+    let pulse = crate::poll_watch::Pulse::start(&project_name, &workspace_name);
+
     loop {
         if shutdown.load(Ordering::SeqCst) || job.is_cancelled() {
             break;
@@ -673,11 +676,13 @@ fn run_workspace_poll_loop(
         };
         let interval = Duration::from_secs(project.workspace_poll_interval_secs.max(1));
 
+        pulse.trying(&workspace.machine);
         let machine = project.machine(&workspace.machine);
         let reach = machine.map_or(Reach::AsUsual, |m| machine_watch::look(&m.host()));
         if reach == Reach::Offline {
             // Nothing below can learn anything: every latch stays as it is, as
             // when the machine doesn't answer.
+            pulse.not_asking();
             sleep_interruptible(interval, &shutdown, &job);
             continue;
         }
@@ -685,7 +690,7 @@ fn run_workspace_poll_loop(
             keep_forward_healthy(&workspace_name, machine, reach, &mut next_forward_check);
         }
 
-        poll_one(
+        let heard = poll_one(
             &project,
             workspace,
             &mut last_known,
@@ -698,6 +703,9 @@ fn run_workspace_poll_loop(
             &mut orphan_reap,
             &mut reap_wedged_streak,
         );
+        if heard {
+            pulse.heard();
+        }
 
         sleep_interruptible(
             limit_resume_sleep_interval(&limit_resume, interval, Utc::now()),
@@ -1816,6 +1824,9 @@ fn events_log_mtime() -> Option<SystemTime> {
     std::fs::metadata(&path).and_then(|m| m.modified()).ok()
 }
 
+/// Look at one workspace and act on what it says. `false` when its machine
+/// couldn't be asked whether the worker is running, or whether it left a ready
+/// marker (the two go over different connections, and either can be out).
 #[allow(clippy::too_many_arguments)]
 fn poll_one(
     project: &Project,
@@ -1829,7 +1840,7 @@ fn poll_one(
     limit_resume: &mut LimitResumeState,
     orphan_reap: &mut OrphanReap,
     reap_wedged_streak: &mut HashMap<String, u32>,
-) {
+) -> bool {
     // Gate the whole tick before reading/consuming ready or transition
     // markers. Under a mismatch those durable markers stay in place, and the
     // next compatible tick applies each one once. This also covers workspace
@@ -1841,14 +1852,14 @@ fn poll_one(
             error = %e,
             "poller mutations paused for daemon mismatch",
         );
-        return;
+        return true;
     }
     let Some(machine) = project.machine(&workspace.machine) else {
-        return;
+        return true;
     };
     let host = machine.host();
     let Ok(addr) = crate::workspace::workspace_target(project, workspace) else {
-        return;
+        return true;
     };
 
     // Reap any "alive but not listening" zombie session left beside this slot's
@@ -1867,7 +1878,7 @@ fn poll_one(
     // Claude has overwritten its title) so nothing the agent's UI does can
     // hide the signal. `addr` is threaded in so a dev workspace whose task we
     // just handed off can close its own session immediately (spec §16).
-    maybe_apply_ready_handoff(project, workspace, machine, &host, &addr);
+    let asked = maybe_apply_ready_handoff(project, workspace, machine, &host, &addr);
 
     // Agent-initiated status transition (bounce / send-back). A reviewer or
     // gate agent writes a transition marker naming its own task and a target
@@ -1894,7 +1905,7 @@ fn poll_one(
     if project.effective_tags(workspace).contains("review")
         && handle_review_slot(project, workspace, machine, &host, &addr, last_known)
     {
-        return;
+        return asked;
     }
 
     // No pane → no marker. The display-message call would fail anyway,
@@ -1913,7 +1924,7 @@ fn poll_one(
                 reason,
                 "keeping pane state until the machine answers",
             );
-            return;
+            return false;
         }
     };
 
@@ -1937,7 +1948,7 @@ fn poll_one(
         *last_agent_exited = false;
         *limit_resume = LimitResumeState::Idle;
         *orphan_reap = OrphanReap::default();
-        return;
+        return asked;
     }
 
     // Orphaned-pane reconciliation. A dev workspace whose task left the active
@@ -1957,7 +1968,7 @@ fn poll_one(
         *idle_debounce_streak = 0;
         *last_agent_exited = false;
         *limit_resume = LimitResumeState::Idle;
-        return;
+        return asked;
     }
 
     // Pane-stall detection. One `capture-pane` sample feeds both detectors,
@@ -2049,7 +2060,7 @@ fn poll_one(
                         }
                     }
                     *last_known = Some(outcome.status.state);
-                    return;
+                    return asked;
                 }
             }
         }
@@ -2090,7 +2101,7 @@ fn poll_one(
         let Some(task_id) = active_task else {
             suppress_limit_banner(project, workspace, limit_resume, banner, "no-active-task");
             *last_dialog = None;
-            return;
+            return asked;
         };
 
         // A confirmed send (or a lifecycle change) can leave the old modal's
@@ -2099,7 +2110,7 @@ fn poll_one(
         // re-recording Paused or arming another send.
         if limit_resume.suppresses_banner(&banner) {
             *last_dialog = None;
-            return;
+            return asked;
         }
 
         // Bind every schedule to the exact task that owned the pane when the
@@ -2118,7 +2129,7 @@ fn poll_one(
                 "active-task-changed",
             );
             *last_dialog = None;
-            return;
+            return asked;
         }
 
         let stalled_at = record_usage_limit_pause(project, workspace, last_known, &stall);
@@ -2139,7 +2150,7 @@ fn poll_one(
                 *limit_resume = LimitResumeState::Idle;
             }
             *last_dialog = None;
-            return;
+            return asked;
         }
         // The action half of the detection: schedule a resume off this
         // structurally paired banner's reset time and, once it comes due,
@@ -2159,7 +2170,7 @@ fn poll_one(
         );
         // Pause supersedes any tracked advisory dialog.
         *last_dialog = None;
-        return;
+        return asked;
     }
     // A good sample with no current limit banner invalidates a not-yet-fired
     // schedule, but it does not by itself prove a paused worker recovered:
@@ -2189,7 +2200,7 @@ fn poll_one(
             // busy/ready sample, pane death, or lifecycle change advances it.
             if workspace_is_paused(&project.name, &workspace.name, last_known) && !recovered {
                 *last_dialog = None;
-                return;
+                return asked;
             }
         }
     }
@@ -2252,10 +2263,10 @@ fn poll_one(
         None => {
             let title = match backend().title(&host, &addr) {
                 Ok(t) => t,
-                Err(_) => return,
+                Err(_) => return asked,
             };
             let Some(marker) = parse_pane_title_marker(&title) else {
-                return;
+                return asked;
             };
             marker.workspace_state()
         }
@@ -2356,6 +2367,7 @@ fn poll_one(
     // the agent's UI can't clobber.
 
     *last_known = Some(outcome.status.state);
+    asked
 }
 
 /// Consecutive polls an *unrecognized* selection menu must persist before the
@@ -3214,13 +3226,15 @@ fn limit_resume_eligible_now(project_name: &str, workspace_name: &str, task_id: 
 /// before, so work can't be stranded. A `review`-tagged workspace is left
 /// running (it reaches the handoff status by being *loaded* onto, not by
 /// finishing an in-progress task), so the guard is defensive.
+///
+/// `false` when the machine couldn't be asked for the marker.
 pub(crate) fn maybe_apply_ready_handoff(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
     machine: &shelbi_core::Machine,
     host: &shelbi_core::Host,
     addr: &SessionTarget,
-) {
+) -> bool {
     let mut marker = crate::workspace::workspace_ready_marker(machine, workspace);
     let legacy_marker =
         crate::workspace::legacy_workspace_ready_marker(machine, workspace);
@@ -3238,15 +3252,15 @@ pub(crate) fn maybe_apply_ready_handoff(
                 marker = legacy_marker;
                 id
             }
-            Ok(None) => return,
+            Ok(None) => return true,
             Err(e) => {
                 tracing::warn!(workspace = %workspace.name, error = %e, "read_ready_marker (legacy path) failed");
-                return;
+                return !matches!(e, shelbi_core::Error::Io(_));
             }
         },
         Err(e) => {
             tracing::warn!(workspace = %workspace.name, error = %e, "read_ready_marker failed");
-            return;
+            return !matches!(e, shelbi_core::Error::Io(_));
         }
     };
 
@@ -3353,7 +3367,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                     tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "append_marker_skipped_event failed");
                 }
                 let _ = crate::workspace::clear_ready_marker(host, &marker);
-                return;
+                return true;
             };
             let to_column = Column::from_status_id(&to_status);
 
@@ -3375,7 +3389,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                 project, workspace, machine, host, &workflow, &tf.task, &from_status, &to_status,
                 &task_id,
             ) {
-                return;
+                return true;
             }
 
             // A workflow that produces no branch, on a branch with nothing on
@@ -3414,7 +3428,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                     task = %task_id,
                     "handoff push failed; leaving ready marker in place and NOT advancing to review",
                 );
-                return;
+                return true;
             }
 
             // The push just published a new version of the branch, past any
@@ -3487,7 +3501,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                                 &conflict,
                                 &e.to_string(),
                             );
-                            return;
+                            return true;
                         }
                         // Merge failed: leave the task in-progress and the
                         // marker in place so a transient failure (e.g. a
@@ -3511,7 +3525,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                             error = %detail,
                             "handoff-less merge edge failed; leaving task in-progress and marker in place (NOT advancing to done)",
                         );
-                        return;
+                        return true;
                     }
                 }
             } else {
@@ -3566,7 +3580,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                             error = %detail,
                             "ready-handoff transition action failed; leaving ready marker in place and NOT advancing to review",
                         );
-                        return;
+                        return true;
                     }
                 }
             }
@@ -3603,7 +3617,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                 Err(e) => {
                     // Leave the marker in place so we retry on the next tick.
                     tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "status advance on ready handoff failed");
-                    return;
+                    return true;
                 }
             }
 
@@ -3736,13 +3750,14 @@ pub(crate) fn maybe_apply_ready_handoff(
             }
             // Return WITHOUT clearing the marker: the signal must survive the
             // outage.
-            return;
+            return true;
         }
     }
 
     if let Err(e) = crate::workspace::clear_ready_marker(host, &marker) {
         tracing::warn!(workspace = %workspace.name, error = %e, "clear_ready_marker failed");
     }
+    true
 }
 
 /// Classify a failed read or write of a task into a short, stable token for the
@@ -4980,6 +4995,105 @@ fn push_workspace_branch_before_handoff(
     }
     false
 }
+
+/// Put the assigned workspace's branch on origin for a move to review made by
+/// hand (`shelbi issue move`, a card dragged across a board), the way
+/// [`push_workspace_branch_before_handoff`] does for a ready marker. It pushes
+/// what is there and doesn't rebase first: the mover asked for a move, not for
+/// the branch to change.
+///
+/// `Err` says why the commits in the workspace couldn't be published. With no
+/// worktree, no such branch in it, or no branch work, there is nothing to
+/// publish. Uncommitted changes don't stop it; the move that follows leaves
+/// such a worktree attached.
+pub(crate) fn publish_branch_for_hand_move(
+    project: &Project,
+    workflow: &Workflow,
+    task: &shelbi_core::Issue,
+) -> std::result::Result<(), String> {
+    use crate::workspace::PushOutcome;
+    let Some(workspace) = task.assigned_to.as_deref().and_then(|name| project.workspace(name)) else {
+        return Ok(());
+    };
+    let Some(machine) = project.machine(&workspace.machine) else {
+        return Ok(());
+    };
+    let host = &machine.host();
+    let worktree = crate::workspace::workspace_worktree(machine, workspace);
+    let branch = crate::branch::branch_name_for_task(project, Some(workflow), task)
+        .map_err(|e| format!("couldn't tell which branch it is on: {e}"))?;
+
+    // A machine that can't be reached must not read as one with no worktree.
+    let there = |argv: &[&str]| -> std::result::Result<Option<String>, String> {
+        let why = match shelbi_ssh::run_with_deadline(host, argv, HAND_MOVE_PROBE_DEADLINE) {
+            Ok(o) if o.status.success() => {
+                return Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+            }
+            Ok(o) if host.is_local() || o.status.code() == Some(1) => return Ok(None),
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                shelbi_ssh::failure::last_line(&stderr).unwrap_or_else(|| o.status.to_string())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                format!("no answer in {}s", HAND_MOVE_PROBE_DEADLINE.as_secs())
+            }
+            Err(e) => e.to_string(),
+        };
+        let (workspace, machine) = (&workspace.name, &machine.name);
+        Err(format!("couldn't check {workspace} on {machine} for commits that aren't pushed ({why})"))
+    };
+    let wt = worktree.to_string_lossy();
+    if there(&["test", "-e", &format!("{wt}/.git")])?.is_none() {
+        return Ok(());
+    }
+    let head = format!("refs/heads/{branch}^{{commit}}");
+    let Some(tip) = there(&["git", "-C", &wt, "rev-parse", "--verify", "--quiet", &head])? else {
+        return Ok(());
+    };
+    if handoff_has_no_branch_work(project, workspace, machine, host, workflow, task) {
+        return Ok(());
+    }
+
+    let pushed_tip_marker = crate::workspace::workspace_pushed_tip_marker(machine, workspace);
+    let recorded_tip = crate::workspace::read_deferred_marker(host, &pushed_tip_marker)
+        .ok()
+        .flatten()
+        .and_then(|body| parse_pushed_tip(&body, &branch));
+    // Origin has the commit Zen made from this very tip: it is published, and
+    // pushing would replace that commit.
+    let published = std::cell::Cell::new(false);
+    let outcome = crate::workspace::push_workspace_branch_to_origin(host, &worktree, &branch, &|remote| {
+        published.set(crate::zen_flow::published_for_head(project, &task.id, &tip, remote));
+        !published.get()
+            && handoff_remote_tip_pushed_by_shelbi(project, &task.id, &branch, recorded_tip.as_deref(), remote)
+    });
+    if published.get() {
+        return Ok(());
+    }
+    let (status, detail) = (outcome.status_token(), outcome.detail());
+    if let Err(e) = append_push_event(&task.id, &workspace.name, &branch, status, &detail) {
+        tracing::warn!(workspace = %workspace.name, task = %task.id, error = %e, "append_push_event failed");
+    }
+    let why = match &outcome {
+        PushOutcome::Blocked { .. } => {
+            "origin has commits on that branch that Shelbi didn't push, and pushing would replace them".to_string()
+        }
+        PushOutcome::Failed { reason } => reason.clone(),
+        PushOutcome::UpToDate { .. } | PushOutcome::Pushed { .. } | PushOutcome::NoRemote => {
+            let blocked = crate::workspace::workspace_push_blocked_marker(machine, workspace);
+            let _ = crate::workspace::clear_deferred_marker(host, &blocked);
+            if let Some(sha) = outcome.handed_off_sha() {
+                let _ = crate::workspace::record_pushed_tip(host, &worktree, &branch, sha);
+            }
+            return Ok(());
+        }
+    };
+    Err(format!("couldn't push `{branch}` from {} on {}: {why}", workspace.name, machine.name))
+}
+
+/// How long a move made by hand waits for the workspace's machine to say
+/// whether there is anything to push.
+const HAND_MOVE_PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Detach the finishing worker's worktree from its task branch after a ready
 /// handoff, on the workspace's own host (SSH for a remote machine, local for
@@ -12513,6 +12627,227 @@ transitions:
         );
     }
 
+    /// An issue assigned to the fixture's workspace, on `branch`, ready to be
+    /// moved by hand.
+    fn assigned_on(branch: &str) -> shelbi_core::Issue {
+        let mut task = in_progress_task("fix-login", "alpha");
+        task.branch = Some(branch.into());
+        task
+    }
+
+    #[test]
+    fn a_move_to_review_by_hand_pushes_what_was_not_pushed() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let home = fresh_test_home("hand-move");
+        std::env::set_var("SHELBI_HOME", &home);
+        let branch = "shelbi/fix-login";
+        let (project, wt, bare) = push_fixture(&home, branch);
+        let task = assigned_on(branch);
+        let publish = || publish_branch_for_hand_move(&project, &default_workflow(), &task);
+
+        publish().unwrap();
+        assert_eq!(rev(&bare, branch), rev(&wt, branch));
+
+        // Reworked since: the tip origin has is Shelbi's own push.
+        assert!(git_in(&wt, &["commit", "-q", "--amend", "-m", "again"]).status.success());
+        publish().unwrap();
+        assert_eq!(rev(&bare, branch), rev(&wt, branch));
+
+        // The whole move, from the live runner: the worktree is let go of.
+        shelbi_state::save_project(&project).unwrap();
+        shelbi_state::save_task("demo", &task, "body").unwrap();
+        std::fs::write(wt.join("more.txt"), "more\n").unwrap();
+        assert!(git_in(&wt, &["add", "more.txt"]).status.success());
+        assert!(git_in(&wt, &["commit", "-q", "-m", "more"]).status.success());
+        let request = crate::transition::MoveRequest {
+            project: "demo",
+            id: "fix-login",
+            to: "review",
+            reason: "user:cli",
+            workspace_fallback: "cli",
+            skip_transition_actions: false,
+        };
+        crate::transition::move_issue(&request, &mut |_| {}).unwrap();
+        let events = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+        let column = shelbi_state::load_task("demo", "fix-login").unwrap().task.column;
+        let (origin, local) = (rev(&bare, branch), rev(&wt, branch));
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(column, Column::review());
+        assert_eq!(origin, local);
+        assert!(!events.contains("status=skipped"), "{events}");
+        assert!(events.contains("worktree-detach"), "{events}");
+    }
+
+    #[test]
+    fn a_move_to_review_by_hand_says_why_it_cannot_push() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let home = fresh_test_home("hand-move-refused");
+        std::env::set_var("SHELBI_HOME", &home);
+        let branch = "shelbi/fix-login";
+        let (project, wt, bare) = push_fixture(&home, branch);
+        let task = assigned_on(branch);
+        let publish = |task: &shelbi_core::Issue| publish_branch_for_hand_move(&project, &default_workflow(), task);
+
+        // Somebody else's commit is on origin.
+        let other = home.join("other");
+        let (from, to) = (bare.to_str().unwrap(), other.to_str().unwrap());
+        assert!(git_in(&home, &["clone", "-q", from, to]).status.success());
+        assert!(git_in(&other, &["checkout", "-q", "-b", branch]).status.success());
+        std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
+        assert!(git_in(&other, &["add", "theirs.txt"]).status.success());
+        assert!(git_in(&other, &["commit", "-q", "-m", "theirs"]).status.success());
+        assert!(git_in(&other, &["push", "-q", "origin", branch]).status.success());
+        let blocked = publish(&task);
+        let kept = rev(&bare, branch) == rev(&other, branch);
+
+        // Origin is gone.
+        std::fs::remove_dir_all(&bare).unwrap();
+        let failed = publish(&task);
+
+        // Nothing of the issue's is in the worktree.
+        let on_another = assigned_on("shelbi/other");
+        let elsewhere = publish(&on_another);
+        std::fs::remove_dir_all(&wt).unwrap();
+        let no_worktree = publish(&task);
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(
+            blocked.unwrap_err(),
+            "couldn't push `shelbi/fix-login` from alpha on hub: origin has commits on that branch that \
+             Shelbi didn't push, and pushing would replace them"
+        );
+        assert!(kept, "their commit is still there");
+        assert!(failed.unwrap_err().contains("ls_remote_failed"), "says what git said");
+        assert_eq!((elsewhere, no_worktree), (Ok(()), Ok(())));
+    }
+
+    /// [`push_fixture`] with the workspace's machine reached over `ssh`, which
+    /// is a stand-in that runs what it's given here. While `<home>/down` exists
+    /// it doesn't answer: it is what an `ssh` riding a shared connection to a
+    /// machine that dropped off is like, down to something else holding on to
+    /// its output after it is killed. While `<home>/refused` exists it fails.
+    #[cfg(unix)]
+    fn over_ssh(home: &std::path::Path, branch: &str) -> (Project, std::path::PathBuf, std::path::PathBuf) {
+        let (mut project, wt, bare) = push_fixture(home, branch);
+        project.machines[0].name = "mac2".into();
+        project.machines[0].kind = shelbi_core::MachineKind::Ssh;
+        project.machines[0].host = Some("mac2".into());
+        project.workspaces[0].machine = "mac2".into();
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = format!(
+            "#!/bin/sh\nif [ -e {home}/down ]; then\n  \
+             perl -MPOSIX -e 'POSIX::setsid(); sleep 30' &\n  exec sleep 30\nfi\n\
+             if [ -e {home}/refused ]; then echo 'ssh: connect to host mac2 port 22: No route to host' >&2; exit 255; fi\n\
+             while [ \"$1\" != mac2 ]; do shift; done\nshift\n[ \"$1\" = -- ] && shift\nexec sh -c \"$*\"\n",
+            home = home.display(),
+        );
+        shelbi_state::test_support::write_executable(bin.join("ssh"), stub);
+        (project, wt, bare)
+    }
+
+    /// `f` with `<home>/bin` first on `PATH`.
+    #[cfg(unix)]
+    fn with_bin_on_path<T>(home: &std::path::Path, f: impl FnOnce() -> T) -> T {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(home.join("bin")).chain(std::env::split_paths(&path));
+        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+        let result = f();
+        std::env::set_var("PATH", path);
+        result
+    }
+
+    /// A worker finishes while the shared connection to its machine is being
+    /// reopened. The poll that looks then gets nothing, within its limit, and
+    /// leaves everything as it was; a later one picks the marker up.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_written_while_the_connection_reopens_is_picked_up_later() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let home = fresh_test_home("marker-reopen");
+        std::env::set_var("SHELBI_HOME", &home);
+        let branch = "shelbi/fix-login";
+        let (project, wt, bare) = over_ssh(&home, branch);
+        shelbi_state::save_task("demo", &assigned_on(branch), "body").unwrap();
+        let machine = &project.machines[0];
+        let tick = |limit: Duration| {
+            let _scope = crate::cancel::enter_scope(limit, Arc::new(AtomicBool::new(false)));
+            let started = Instant::now();
+            let addr = SessionTarget::slot("s", "w");
+            let asked = maybe_apply_ready_handoff(&project, &project.workspaces[0], machine, &machine.host(), &addr);
+            (started.elapsed(), asked)
+        };
+        let column = || shelbi_state::load_task("demo", "fix-login").unwrap().task.column;
+
+        let ((took, asked), during, marker_kept) = with_bin_on_path(&home, || {
+            std::fs::write(home.join("down"), "").unwrap();
+            write_marker(&project, "fix-login\n");
+            let took = tick(Duration::from_secs(1));
+            let kept = crate::workspace::workspace_ready_marker(machine, &project.workspaces[0]).exists();
+            let during = column();
+            std::fs::remove_file(home.join("down")).unwrap();
+            assert!(tick(Duration::from_secs(60)).1);
+            (took, during, kept)
+        });
+        let (after, origin, local) = (column(), rev(&bare, branch), rev(&wt, branch));
+        let events = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap_or_default();
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(took < Duration::from_secs(15), "the poll that got nothing took {took:?}");
+        assert!(!asked, "a poll that saw nothing doesn't count as one that found no marker");
+        assert!(marker_kept);
+        assert_eq!((during, after), (Column::in_progress(), Column::review()), "{events}");
+        assert_eq!(origin, local, "with its work on origin");
+    }
+
+    /// The same for a move by hand of an issue on another machine: refused with
+    /// the reason while the machine can't be reached, and pushed once it can.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_to_review_by_hand_pushes_from_another_machine_or_says_why_not() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let home = fresh_test_home("hand-move-remote");
+        std::env::set_var("SHELBI_HOME", &home);
+        let branch = "shelbi/fix-login";
+        let (project, wt, bare) = over_ssh(&home, branch);
+        let task = assigned_on(branch);
+        let publish = || publish_branch_for_hand_move(&project, &default_workflow(), &task);
+        let (refused, pushed) = with_bin_on_path(&home, || {
+            std::fs::write(home.join("refused"), "").unwrap();
+            let refused = publish();
+            std::fs::remove_file(home.join("refused")).unwrap();
+            (refused, publish())
+        });
+        let (origin, local) = (rev(&bare, branch), rev(&wt, branch));
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(
+            refused.unwrap_err(),
+            "couldn't check alpha on mac2 for commits that aren't pushed \
+             (No route to host)"
+        );
+        assert_eq!(pushed, Ok(()));
+        assert_eq!(origin, local);
+    }
+
     fn rev(dir: &std::path::Path, rev: &str) -> String {
         String::from_utf8_lossy(&git_in(dir, &["rev-parse", rev]).stdout).trim().to_string()
     }
@@ -15581,6 +15916,30 @@ transitions:
             assert_eq!(fx.event_lines(restart), 0, "{restart}: {}", events());
         }
         assert_eq!(shelbi_state::load_host_forward("devbox"), Some(tcp));
+
+        // It stops answering while nobody can say it is offline. That is what
+        // the poll watch reports, and takes back when it answers again.
+        let stalls = || {
+            let changes = crate::poll_watch::check(Duration::from_millis(500)).into_iter();
+            let ours = changes.filter(|c| c.project == "remote-reap");
+            ours.map(|c| (c.machine, c.workspaces, c.since.is_some())).collect::<Vec<_>>()
+        };
+        let devbox = |out| vec![("devbox".to_string(), vec!["delta".to_string()], out)];
+        assert_eq!(stalls(), [], "it is being polled");
+        seam.down.store(true, Ordering::SeqCst);
+        crate::remote_session::reset_relays();
+        ticks(2);
+        assert_eq!(stalls(), devbox(true));
+        seam.down.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let back = loop {
+            let changes = stalls();
+            if !changes.is_empty() || Instant::now() > deadline {
+                break changes;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(back, devbox(false));
 
         shutdown.store(true, Ordering::SeqCst);
         poller.join().unwrap();

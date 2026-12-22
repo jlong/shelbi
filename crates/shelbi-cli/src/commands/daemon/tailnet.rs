@@ -318,7 +318,7 @@ pub(super) fn tell_projects(host: &str, event: impl Fn(&dyn Fn() -> MachineWork)
 
 /// The workspaces with an issue in progress. A board that is a little old still
 /// says which: the outage is often why it is.
-fn busy_workspaces(id: &str, project: &Project) -> Option<HashSet<String>> {
+pub(super) fn busy_workspaces(id: &str, project: &Project) -> Option<HashSet<String>> {
     let board = match shelbi_state::read_board_with_cfg(id, &project.issue_tracker) {
         Ok(BoardState::Warm(board) | BoardState::Stale(board)) => board,
         Ok(BoardState::Cold) => return None,

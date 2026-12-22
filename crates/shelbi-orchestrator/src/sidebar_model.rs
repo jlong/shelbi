@@ -224,6 +224,8 @@ fn apply_workspaces(project: &str, in_progress: &[IssueFile], model: &mut Sideba
 /// up" from "broken config".
 fn load_workspaces(project: &str, in_progress: &[IssueFile]) -> anyhow::Result<Vec<WorkspaceRow>> {
     let p = load_project(project)?;
+    let not_polled = shelbi_state::poll_stalls::poll_stalls(project);
+    let now = chrono::Utc::now();
     let mut out = Vec::with_capacity(p.workspaces.len());
     for workspace in &p.workspaces {
         if p.effective_tags(workspace).contains("review") {
@@ -245,7 +247,15 @@ fn load_workspaces(project: &str, in_progress: &[IssueFile]) -> anyhow::Result<V
                 .unwrap_or_else(|| DEFAULT_TASK_AGENT.to_string())
         });
         let badge = derive_workspace_badge(project, &workspace.name, current_task.as_deref());
-        let (badge, pause_reason, pause_detail) = if badge == WorkspaceBadge::Paused {
+        let (badge, pause_reason, pause_detail) = if let Some(stall) = not_polled.get(&workspace.name) {
+            // What's on record is as old as the last poll.
+            let age = stall.age(now);
+            (
+                WorkspaceBadge::Unknown,
+                Some(shelbi_app::view::no_update_label(&age)),
+                Some(shelbi_app::view::no_update_sentence(&stall.machine, &age)),
+            )
+        } else if badge == WorkspaceBadge::Paused {
             paused_display(project, &workspace.name, current_task.as_deref())
         } else {
             (badge, None, None)
@@ -842,6 +852,36 @@ mod tests {
         );
         assert_eq!(reread.pause.unwrap().limit.as_deref(), Some("weekly"));
         assert_eq!(resumed, WorkspaceBadge::Working);
+    }
+
+    /// One the hub can't poll doesn't go on showing what was last known.
+    #[test]
+    fn a_workspace_that_is_not_polled_says_so_instead_of_its_last_state() {
+        use shelbi_state::poll_stalls::{save_poll_stalls, PollStall};
+        let _home = crate::test_lock::isolated_home();
+        let projects = shelbi_state::shelbi_home().unwrap().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            projects.join("demo.yaml"),
+            "name: demo\nrepo: https://example.com/demo.git\ndefault_branch: main\n\
+             machines:\n  - name: hub\n    kind: local\n    work_dir: /tmp/demo\n\
+             orchestrator:\n  runner: claude\n\
+             agent_runners:\n  claude:\n    command: claude\n\
+             workspaces:\n  - name: alpha\n    machine: hub\n    runner: claude\n\
+             \x20 - name: bravo\n    machine: hub\n    runner: claude\n",
+        )
+        .unwrap();
+        let since = chrono::Utc::now() - chrono::Duration::minutes(7);
+        let stall = PollStall { machine: "hub".into(), since };
+        save_poll_stalls("demo", &[("alpha".to_string(), stall)].into()).unwrap();
+        let rows = load_workspaces("demo", &[]).unwrap();
+        assert_eq!(rows[0].badge, WorkspaceBadge::Unknown);
+        assert_eq!(rows[0].right_label(), "No update 7m");
+        assert_eq!(
+            rows[0].state_detail().as_deref(),
+            Some("No update from hub for 7m, so what it's doing isn't known.")
+        );
+        assert_ne!(rows[1].badge, WorkspaceBadge::Unknown);
     }
 
     #[test]

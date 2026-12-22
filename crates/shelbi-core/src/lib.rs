@@ -1,4 +1,5 @@
 pub mod agent_manifest;
+pub mod child_output;
 pub mod duration;
 pub mod error;
 pub mod file_limit;

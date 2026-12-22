@@ -48,6 +48,7 @@ pub mod mutate;
 pub mod offline;
 mod opencode_inbox;
 mod opencode_sessions;
+pub mod poll_watch;
 pub mod poller;
 pub mod pool_admin;
 mod pr_record;
