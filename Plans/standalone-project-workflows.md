@@ -1,6 +1,6 @@
 # Projects without Git, and issues without commits
 
-Status: draft for review, 2026-12-22. Issue `standalone-project-workflows` (GitHub #2865). Builds on `docs:Plans/workflows.md`, `docs:Plans/tracker-per-workflow.md`, `docs:Plans/workflow-transition-hooks.md` and `docs:Plans/default-install-experience-workflows-and-agents.md`. Code references were read at commit `62b409d1`; `orch/` is `crates/shelbi-orchestrator/src/`, `core/`, `state/`, `app/` and `cli/` are the matching crates' `src/`.
+Status: approved 2026-12-22, all eight decisions as recommended. In progress. Issue `standalone-project-workflows` (GitHub #2865). Builds on `docs:Plans/workflows.md`, `docs:Plans/tracker-per-workflow.md`, `docs:Plans/workflow-transition-hooks.md` and `docs:Plans/default-install-experience-workflows-and-agents.md`. Code references were read at commit `62b409d1`; `orch/` is `crates/shelbi-orchestrator/src/`, `core/`, `state/`, `app/` and `cli/` are the matching crates' `src/`.
 
 ## Summary
 
@@ -408,13 +408,15 @@ Suggested order: B1, A1, A2, A3, A4, A5, A6, A7, then B2, B3, B4, B5, B6, B7, B8
 
 This plan is from reading the code. I ran Git by hand to confirm how a plain folder and an empty repository respond, and checked that accepted research issues still have branches. I didn't run Shelbi in either kind of project.
 
-## Open decisions
+## Decisions
 
-1. **Ship separately, commit-free issues first?** Recommended: yes, with B1 pulled forward as a bug fix.
-2. **How should a plain folder isolate work?** Recommended: one folder workspace (option A). The alternative is a hidden Git repository (D): parallel work and undo, for much more code and risk.
-3. **Should canceling and accepting run edges that have no `merge`?** Recommended: yes, for done and archived statuses. This is the one change GitHub projects would notice: canceling a card would close its PR and delete its branch, as the shipped `task` workflow already lists. The smaller alternative is to run only `run:` commands and leave `close_pr` and `delete_branch` as they are.
-4. **Post results as comments on GitHub and Linear issues?** Recommended: yes by default, with untracked workflows staying local. The alternative is to ask per project.
-5. **Is a result required?** Recommended: yes for `produces: result`, only requested for older inferred workflows.
-6. **Is `produces: changes | result` the right name?** Recommended: yes. `changes` also fits a plain folder, where `commits` or `branch` wouldn't.
-7. **Ship a third default workflow, `research`?** Recommended: yes, for new projects only. `Plans/default-install-experience-workflows-and-agents.md` settled on two, so this reopens that. Deployment stays a documented recipe, because it differs in every project.
-8. **Should Git stay the default for a folder without it?** Recommended: yes, with "Use it without Git" one click away.
+Settled by the user on 2026-12-22: every recommendation below was accepted ("yes to all").
+
+1. **Ship separately, commit-free issues first?** Decided: yes, with B1 pulled forward as a bug fix.
+2. **How should a plain folder isolate work?** Decided: one folder workspace (option A). The alternative is a hidden Git repository (D): parallel work and undo, for much more code and risk.
+3. **Should canceling and accepting run edges that have no `merge`?** Decided: yes, for done and archived statuses. This is the one change GitHub projects would notice: canceling a card would close its PR and delete its branch, as the shipped `task` workflow already lists. The smaller alternative is to run only `run:` commands and leave `close_pr` and `delete_branch` as they are.
+4. **Post results as comments on GitHub and Linear issues?** Decided: yes by default, with untracked workflows staying local. The alternative is to ask per project.
+5. **Is a result required?** Decided: yes for `produces: result`, only requested for older inferred workflows.
+6. **Is `produces: changes | result` the right name?** Decided: yes. `changes` also fits a plain folder, where `commits` or `branch` wouldn't.
+7. **Ship a third default workflow, `research`?** Decided: yes, for new projects only. `Plans/default-install-experience-workflows-and-agents.md` settled on two, so this reopens that. Deployment stays a documented recipe, because it differs in every project.
+8. **Should Git stay the default for a folder without it?** Decided: yes, with "Use it without Git" one click away.
