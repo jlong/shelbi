@@ -50,6 +50,11 @@ name: default              # filename minus .yaml; used in task frontmatter
 description: |             # surfaces in CLI listings + TUI workflow picker
   The standard one-track flow shipped with every project.
 
+# Optional: what the workflow's issues hand off, `changes` (the default) or
+# `result`. A result is written, not committed: no branch, PR or merge. See
+# "Workflows without git" in §12.
+# produces: changes
+
 statuses:
   - id: backlog            # stable identifier — referenced by tasks and transitions
     name: Backlog          # display label (renamable without breaking references)
@@ -90,8 +95,8 @@ initial_status: backlog
 # merge_strategy: squash` from `project.yaml`. Declare here only when this
 # workflow needs a different target (e.g., a feature-task workflow targeting
 # a feature branch). See §12 for the action set, semantics, and worked
-# scenarios. Omitting the `git:` and `transitions:` blocks both gives a
-# pure bookkeeping workflow (no git side-effects).
+# scenarios. Omitting it, or `transitions:`, doesn't turn git off: say
+# `produces: result` for that.
 # git:
 #   base_branch: main
 #   merge_strategy: squash         # squash | merge
@@ -416,7 +421,15 @@ feature: dashboard-v2                # resolves base_branch → feature/dashboar
 ---
 ```
 
-**Workflows without git.** Research, planning, and other no-code workflows can omit both `git:` and `transitions:` entirely. Tasks move through statuses purely as bookkeeping — no side-effects fire.
+**Workflows without git.** Research, planning, and other no-code workflows say `produces: result`: their issues hand off a written result, with no branch, commit, PR or merge. An edge with `push_branch`, `open_pr`, `merge` or `restack` is then a validation error that names the edge. `close_pr` and `delete_branch` only clean up, so they stay legal. The file needs no `transitions:` block, though one is worth keeping for an older Shelbi, which ignores `produces:`.
+
+Without the key, Shelbi works it out from the transitions:
+
+- **A `transitions:` block where no edge pushes, opens a PR, merges or restacks** hands off no branch. A handoff with no commits is accepted, nothing is pushed, and done merges nothing.
+- **Any edge that does one of those** makes it a workflow that produces changes.
+- **No `transitions:` block at all** is not pure bookkeeping, as this plan first said. The handoff is refused without commits (`no-commits-ahead`). With commits the branch is pushed, but no PR is opened and nothing merges at done.
+
+`shelbi config upgrade` reports the first shape (`WORKFLOW_PRODUCES_UNDECLARED`) and the last (`WORKFLOW_TRANSITIONS_MISSING`) for the orchestrator to settle with the user. The design is in `docs:Plans/standalone-project-workflows.md`.
 
 **Dependent tasks (stacked PRs).** Tasks may declare a `depends_on: <task-id>` field in their frontmatter to express a parent/child relationship. This is how Graphite-style stacked PRs are modeled — task B builds on top of task A's branch, which builds on `main`.
 
