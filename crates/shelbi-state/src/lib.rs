@@ -218,7 +218,7 @@ pub use daemon_lifecycle::{
     StopOutcome, DAEMON_JOB_DRAIN, DAEMON_RESTART_WINDOW,
 };
 pub use change_bus::{
-    publish_change, publish_layout, subscribe_changes, ChangeNotification, ChangeSubscription,
+    publish_change, publish_layout, subscribe_changes, ChangeNotification, ChangeSubscription, DocsMove,
     LayoutEvent,
 };
 pub use daemon_poller::{acquire_poller_lock, poller_lock_path, PollerLock};

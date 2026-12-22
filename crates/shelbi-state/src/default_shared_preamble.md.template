@@ -43,7 +43,8 @@ instead of blocking on it; run quick ones directly:
 The project's docs hold its plans, designs, decisions and other long-form
 context, shared by everyone on the project. Before starting work, read the plan
 your task names, or look for one with `shelbi docs search "<topic>"`. Write any
-plan, design doc or decision record there (`shelbi docs new Plans/<name>.md`),
-never as a file in the repo. Read and write them only through `shelbi docs`; the
-hub commits and syncs every change. The `shelbi-docs` skill has the commands and
-the rules.
+plan, design doc or decision record there, never as a file in the repo:
+`shelbi docs new Plans/ --title "<title>"`. The file is named after the title, so
+use the path the command prints. Read and write them only through `shelbi docs`;
+the hub commits and syncs every change. The `shelbi-docs` skill has the commands
+and the rules.

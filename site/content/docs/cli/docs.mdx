@@ -63,6 +63,12 @@ worker's machine, and nothing is kept there.
 **Paths** are relative to the docs' root (`Plans/auth.md`). A path ending in
 `.md` is a document; any other path is a folder. A trailing `/` is optional.
 
+A document's file is named after its title, so a command that sets a title can
+rename it. The output has the path the document ended up with (`path` with
+`--format json`); use that one from then on. A command given a path the document
+had before exits with `2` and says where it is now. See
+[Names follow titles](/docs/concepts/docs#names-follow-titles).
+
 **Content** for `new`, `write`, `append` and `prepend` comes from `--content`,
 or from stdin when it is piped (`--content -` reads stdin explicitly).
 `--content` may start with `-`, so a list item or frontmatter works as is.
@@ -78,7 +84,8 @@ or from stdin when it is piped (`--content -` reads stdin explicitly).
 | `4` | Conflict: the document is held by a sync conflict, or changed elsewhere while you edited it. |
 
 With `--format json` or `--agent`, a failure prints
-`{"error": {"kind": "...", "message": "..."}}` on stderr.
+`{"error": {"kind": "...", "message": "..."}}` on stderr. A document that was
+renamed adds `moved_to`, its path now.
 
 ## Browsing
 
@@ -150,13 +157,21 @@ shelbi docs log Plans/auth.md -n 5
 
 ### new
 
-Creates a document (a path ending in `.md`) or a folder (any other path). A
-document starts with `# <title>`: `--title`, else a title made from the file
-name, unless the content starts with a heading of its own. A folder's
-`--content` is its description. Fails with exit code `3` when the path exists.
+Creates a document or a folder. Give a document's folder with a trailing `/`,
+and its `--title`: the title becomes its `#` heading and names its file, so
+"API design" is saved as `api-design.md`. When that name is taken, the document
+gets a free one (`api-design-1.md`). The command prints the path it used.
+
+A path ending in `.md` works too. With no `--title` (and no heading in the
+content), the title is made from the file name. With a title that doesn't match
+the file name, the document is saved under the title's name, and the output says
+so.
+
+Any other path is a folder, whose `--content` is its description. Nothing is
+written over: a path that exists fails with exit code `3`.
 
 ```sh
-shelbi docs new Plans/auth.md --title "Auth" --content "## Goals"
+shelbi docs new Plans/ --title "API design" --content "## Goals"
 cat notes.md | shelbi docs new Research/notes.md
 shelbi docs new Design --content "Design docs"
 ```
@@ -164,7 +179,8 @@ shelbi docs new Design --content "Design docs"
 ### write
 
 Replaces a document's text. Its frontmatter and title stay unless the new
-content brings its own; `--title` sets the title. With `--section`, only that
+content brings its own; `--title` sets the title. A new title renames the file,
+and the output has its new path. With `--section`, only that
 section's body is replaced and its heading stays. The document must exist.
 
 ```sh
@@ -187,7 +203,8 @@ shelbi docs prepend Plans/log.md --content "Latest first."
 Copies a document to a temporary file and opens it in `$EDITOR` (else
 `$VISUAL`, else `vi`). When the editor exits, a changed file is saved through
 the hub. If the document changed elsewhere in the meantime, nothing is saved:
-the command exits with `4` and prints where your copy is.
+the command exits with `4` and prints where your copy is. A title you changed
+renames the file.
 
 ```sh
 EDITOR="code --wait" shelbi docs edit Plans/auth.md
@@ -198,7 +215,8 @@ EDITOR="code --wait" shelbi docs edit Plans/auth.md
 ### mv and cp
 
 Move, rename or copy a document or folder. A destination that is an existing
-folder receives the source inside it.
+folder receives the source inside it. The name is the one you give, whatever the
+document's title is; it stays until the title next changes.
 
 ```sh
 shelbi docs mv Plans/old.md Plans/new.md

@@ -22,6 +22,7 @@ pub mod conflicts;
 pub mod history;
 pub mod message;
 pub mod pr;
+pub mod renames;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use std::time::Duration;
 
 use crate::git::{split_z, Git, GitError, LOCAL_DEADLINE, NETWORK_DEADLINE};
 use conflicts::{Conflict, ConflictStore};
+use renames::Move;
 
 /// The remote every docs sync with.
 pub const REMOTE: &str = "origin";
@@ -241,6 +243,8 @@ pub struct Integrated {
     pub changed: Vec<String>,
     /// Paths newly held because they couldn't be merged.
     pub conflicts: Vec<String>,
+    /// The documents among them that were renamed or moved.
+    pub moves: Vec<Move>,
 }
 
 /// What [`Engine::fetch`] found on the remote.
@@ -268,6 +272,7 @@ pub struct Engine {
     layout: Layout,
     git: Git,
     conflicts: ConflictStore,
+    renames: renames::Renames,
 }
 
 impl Engine {
@@ -330,6 +335,7 @@ impl Engine {
             layout,
             git,
             conflicts: ConflictStore::load(conflicts_file),
+            renames: Default::default(),
         };
         engine.clear_stale_merge()?;
         Ok(engine)
@@ -373,6 +379,7 @@ impl Engine {
         if self.layout.folder.is_some() && !self.layout.docs_root().exists() && self.git.ok(&["ls-files", "--", &scope])?.trim().is_empty() {
             return Ok(None);
         }
+        self.commit_renames(by)?;
         let mut add: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), format!(":(literal){scope}")];
         for held in self.conflicts.paths() {
             add.push(format!(":(exclude,literal){}", self.layout.repo_path(&held)));
@@ -431,6 +438,7 @@ impl Engine {
         if let (Some(f), true) = (&self.layout.folder, fetched.base) {
             targets.push(Layout::remote_ref(&f.base));
         }
+        let noted = self.move_count();
         for target in targets {
             out.conflicts.extend(self.merge_one(&target)?);
         }
@@ -441,6 +449,14 @@ impl Engine {
                     .git
                     .ok(&["diff", "--name-only", "-z", "--no-renames", before, after, "--", self.layout.scope()])?;
                 out.changed = split_z(&changed).into_iter().filter_map(|p| self.layout.docs_path(p)).collect();
+                // Those a merge settled itself, then those the commits show.
+                out.moves = self.moves_after(noted);
+                for moved in self.moves_between(before, after)? {
+                    if !out.moves.iter().any(|m| m.from == moved.from) {
+                        self.note_move(moved.clone());
+                        out.moves.push(moved);
+                    }
+                }
             }
         }
         for path in &out.conflicts {
@@ -524,8 +540,26 @@ impl Engine {
         }
         let mut held = Vec::new();
         let mut keep_ours = Vec::new();
+        // Git leaves a document renamed on both sides as three files, one of
+        // them nobody's: settle those first, and point links at the name kept.
+        let twice = self.under_two_names(head, target, &unmerged)?;
+        for two in &twice {
+            if let Some((path, ours)) = self.settle_two_names(two, head, target)? {
+                keep_ours.push((path.clone(), ours));
+                held.push(path);
+            }
+        }
+        let unmerged = if twice.is_empty() {
+            unmerged
+        } else {
+            let left = self.git.ok(&["diff", "--name-only", "--diff-filter=U", "-z"])?;
+            split_z(&left).into_iter().map(str::to_string).collect()
+        };
         for repo_path in &unmerged {
-            let sides = self.sides(repo_path)?;
+            let mut sides = self.sides(repo_path)?;
+            if let Some(next) = sides.ours.as_ref().and_then(|c| self.with_kept_names(repo_path, c, &twice)) {
+                sides.ours = Some(next);
+            }
             let resolved = match (&sides.ours, &sides.theirs) {
                 (Some(ours), Some(theirs)) if repo_path.ends_with(".md") => {
                     match crate::merge::resolve(sides.base.as_deref().unwrap_or(""), ours, theirs) {
@@ -557,6 +591,7 @@ impl Engine {
                 }
             }
         }
+        self.relink_kept_names(&twice, &unmerged.iter().cloned().collect())?;
         self.git.ok(&["commit", "-q", "--no-edit", "--no-verify"])?;
         for (path, ours) in keep_ours {
             self.write_worktree(&path, ours.as_deref())?;

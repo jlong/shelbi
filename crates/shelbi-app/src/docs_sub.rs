@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::thread;
 
 use shelbi_state::ChangeNotification;
+pub use shelbi_state::DocsMove;
 
 use crate::changes::{ChangeSubscription, StreamEnd};
 
@@ -22,8 +23,9 @@ use crate::changes::{ChangeSubscription, StreamEnd};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocsWake {
     /// Documents (and folders' files) changed: their docs-relative paths,
-    /// and who changed them (`local`, `agent` or `pull`).
-    Changed { paths: Vec<String>, source: String },
+    /// and who changed them (`local`, `agent` or `pull`). `moves` are the
+    /// ones that are somewhere else now.
+    Changed { paths: Vec<String>, source: String, moves: Vec<DocsMove> },
     /// The sync's status is now this word (`synced`, `syncing`, `pending`,
     /// `offline`, `conflict`, `error <detail>`).
     Status(String),
@@ -129,7 +131,7 @@ fn wake_for(line: &[u8], project: &str) -> Option<DocsWake> {
         return None;
     }
     match change {
-        ChangeNotification::Docs { paths, source, .. } => Some(DocsWake::Changed { paths, source }),
+        ChangeNotification::Docs { paths, source, moves, .. } => Some(DocsWake::Changed { paths, source, moves }),
         ChangeNotification::DocsStatus { status, .. } => Some(DocsWake::Status(status)),
         ChangeNotification::DocsOpen { path, .. } => Some(DocsWake::Open(path)),
         ChangeNotification::Board { .. } | ChangeNotification::Workspace { .. } | ChangeNotification::Layout { .. } => {
@@ -145,7 +147,7 @@ mod tests {
     #[test]
     fn only_this_projects_docs_lines_wake() {
         let changed = br#"{"change":"docs","project":"demo","paths":["Plans/a.md"],"source":"agent"}"#;
-        assert_eq!(wake_for(changed, "demo"), Some(DocsWake::Changed { paths: vec!["Plans/a.md".into()], source: "agent".into() }));
+        assert_eq!(wake_for(changed, "demo"), Some(DocsWake::Changed { paths: vec!["Plans/a.md".into()], source: "agent".into(), moves: Vec::new() }));
         let status = br#"{"change":"docs-status","project":"demo","status":"syncing"}"#;
         assert_eq!(wake_for(status, "demo"), Some(DocsWake::Status("syncing".into())));
         let open = br#"{"change":"docs-open","project":"demo","path":"README.md"}"#;

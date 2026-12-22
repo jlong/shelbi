@@ -3998,7 +3998,7 @@ const DOCS_COMMAND_MARKER: &str = "shelbi docs";
 pub(crate) const SHARED_PREAMBLE_DOCS_MISSING: &str = "SHARED_PREAMBLE_DOCS_MISSING";
 
 /// The stable code for "the orchestrator instructions predate the Documentation rule"
-/// (plans go in the docs via `shelbi docs new Plans/<name>.md`). An auto-heal,
+/// (plans go in the docs via `shelbi docs new Plans/ --title "<title>"`). An auto-heal,
 /// appended like the Changelog rule.
 pub(crate) const ORCH_DOCS_RULE_MISSING: &str = "ORCH_DOCS_RULE_MISSING";
 
@@ -4050,10 +4050,86 @@ pub(crate) const SHARED_PREAMBLE_WIKI_SECTION_EDITED: &str = "SHARED_PREAMBLE_WI
 pub(crate) const ORCH_WIKI_RULE: &str = "ORCH_WIKI_RULE";
 pub(crate) const ORCH_WIKI_RULE_EDITED: &str = "ORCH_WIKI_RULE_EDITED";
 
-/// What a copy has of the docs section from before the rename.
+/// The shared preamble's `## Docs` section as it shipped before a document's
+/// title named its file (`shelbi docs new Plans/<name>.md`), byte for byte.
+pub(crate) const PATH_NAMED_PREAMBLE_DOCS_SECTION: &str = "\
+The project's docs hold its plans, designs, decisions and other long-form
+context, shared by everyone on the project. Before starting work, read the plan
+your task names, or look for one with `shelbi docs search \"<topic>\"`. Write any
+plan, design doc or decision record there (`shelbi docs new Plans/<name>.md`),
+never as a file in the repo. Read and write them only through `shelbi docs`; the
+hub commits and syncs every change. The `shelbi-docs` skill has the commands and
+the rules.
+";
+
+/// The orchestrator instructions' section as it shipped before that.
+pub(crate) const PATH_NAMED_ORCH_DOCS_SECTION: &str = "\
+The project's docs hold its plans, designs, decisions and research, shared
+with the user and every workspace. Read and write them with `shelbi docs` (the
+`shelbi-docs` skill has the commands); the hub commits and syncs each change.
+
+- **Plans go in the docs.** When you write a plan, or the user asks for one,
+  create it with `shelbi docs new Plans/<name>.md`, never as a file in the repo.
+  Record each decision the user makes in the plan it belongs to.
+- **Read before you plan or dispatch.** `shelbi docs search \"<topic>\"` finds an
+  existing plan to extend rather than start a second one.
+- **Name the plan in the issues you make from it** (`Plan: docs:Plans/<name>.md`
+  at the end of the body), and still copy what the workspace needs into the body
+  (see `## Task body templates`).
+- When a plan's work lands, check its tasks off (`shelbi docs check
+  Plans/<name>.md \"<task>\"`) so the plan stays true.
+";
+
+/// How those sections make a plan. The hub names the file after the title now,
+/// so an agent that picks the name itself can end up holding a path that isn't
+/// the document's.
+const PATH_NAMED_DOCS_MARKERS: &[&str] = &["shelbi docs new Plans/<name>.md"];
+
+/// The stable code for "the shared preamble has the shipped `## Docs` section
+/// that makes a plan by file name". An auto-heal: that section is replaced in
+/// place by the shipped one (`--title`, and use the path the command prints).
+pub(crate) const SHARED_PREAMBLE_DOCS_BY_PATH: &str = "SHARED_PREAMBLE_DOCS_BY_PATH";
+/// The same for a preamble whose section was edited, or that names the old
+/// command elsewhere: needs judgment, to keep the user's wording.
+pub(crate) const SHARED_PREAMBLE_DOCS_BY_PATH_EDITED: &str = "SHARED_PREAMBLE_DOCS_BY_PATH_EDITED";
+/// The orchestrator instructions' counterparts of the two above.
+pub(crate) const ORCH_DOCS_RULE_BY_PATH: &str = "ORCH_DOCS_RULE_BY_PATH";
+pub(crate) const ORCH_DOCS_RULE_BY_PATH_EDITED: &str = "ORCH_DOCS_RULE_BY_PATH_EDITED";
+
+/// A docs section as it once shipped: how to find a copy that still has it.
+struct OldDocs {
+    heading: &'static str,
+    /// The body under `heading`, byte for byte.
+    shipped: &'static str,
+    /// What only a copy from then says.
+    markers: &'static [&'static str],
+}
+
+const WIKI_PREAMBLE: OldDocs = OldDocs {
+    heading: LEGACY_DOCS_SECTION_HEADING,
+    shipped: LEGACY_PREAMBLE_DOCS_SECTION,
+    markers: LEGACY_DOCS_MARKERS,
+};
+const WIKI_ORCH: OldDocs = OldDocs { shipped: LEGACY_ORCH_DOCS_SECTION, ..WIKI_PREAMBLE };
+const PATH_NAMED_PREAMBLE: OldDocs = OldDocs {
+    heading: DOCS_SECTION_HEADING,
+    shipped: PATH_NAMED_PREAMBLE_DOCS_SECTION,
+    markers: PATH_NAMED_DOCS_MARKERS,
+};
+const PATH_NAMED_ORCH: OldDocs = OldDocs { shipped: PATH_NAMED_ORCH_DOCS_SECTION, ..PATH_NAMED_PREAMBLE };
+
+impl OldDocs {
+    /// Whether `text` has one of the markers, however its lines are wrapped.
+    fn mentioned_in(&self, text: &str) -> bool {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.markers.iter().any(|m| flat.contains(m))
+    }
+}
+
+/// What a copy has of the docs section from before.
 #[derive(Debug, PartialEq, Eq)]
 enum LegacyDocs {
-    /// Nothing: no `## Wiki` heading and no `shelbi wiki`.
+    /// Nothing: neither the old section nor one of its markers.
     None,
     /// The shipped section, unedited, at bytes `span` (heading through its
     /// body's last non-blank line), and no legacy mention elsewhere.
@@ -4062,12 +4138,16 @@ enum LegacyDocs {
     Edited,
 }
 
-fn legacy_docs(text: &str, shipped: &str) -> LegacyDocs {
-    let mentions = |t: &str| LEGACY_DOCS_MARKERS.iter().any(|m| t.contains(m));
+fn legacy_docs(text: &str, old: &OldDocs) -> LegacyDocs {
+    let mentions = |t: &str| old.mentioned_in(t);
+    // A section still called what it was then is old only if it says so.
+    if old.heading == DOCS_SECTION_HEADING && !mentions(text) {
+        return LegacyDocs::None;
+    }
     let mut offset = 0usize;
     let mut start = None;
     for line in text.split_inclusive('\n') {
-        if line.trim_end() == LEGACY_DOCS_SECTION_HEADING {
+        if line.trim_end() == old.heading {
             start = Some(offset);
             break;
         }
@@ -4076,21 +4156,21 @@ fn legacy_docs(text: &str, shipped: &str) -> LegacyDocs {
     let Some(start) = start else {
         return if mentions(text) { LegacyDocs::Edited } else { LegacyDocs::None };
     };
-    let body = markdown_section(&text[start..], LEGACY_DOCS_SECTION_HEADING).unwrap_or("");
+    let body = markdown_section(&text[start..], old.heading).unwrap_or("");
     let heading_len = text[start..].split_inclusive('\n').next().map_or(0, str::len);
     let end = start + heading_len + body.trim_end().len();
     let rest = format!("{}{}", &text[..start], &text[end..]);
-    if body.trim() == shipped.trim() && !mentions(&rest) {
+    if body.trim() == old.shipped.trim() && !mentions(&rest) {
         LegacyDocs::Shipped { span: start..end }
     } else {
         LegacyDocs::Edited
     }
 }
 
-/// `text` with its shipped pre-rename section replaced by `section` (the
+/// `text` with its shipped `old` section replaced by `section` (the
 /// shipped `## Docs` one), in place; `text` itself when it has none.
-fn replace_legacy_docs_section(text: &str, shipped: &str, section: &str) -> String {
-    match legacy_docs(text, shipped) {
+fn replace_legacy_docs_section(text: &str, old: &OldDocs, section: &str) -> String {
+    match legacy_docs(text, old) {
         LegacyDocs::Shipped { span } => format!("{}{}{}", &text[..span.start], section, &text[span.end..]),
         _ => text.to_string(),
     }
@@ -4098,24 +4178,71 @@ fn replace_legacy_docs_section(text: &str, shipped: &str, section: &str) -> Stri
 
 /// The healer's write-back for [`SHARED_PREAMBLE_WIKI_SECTION`].
 pub(crate) fn replace_preamble_wiki_section(text: &str) -> String {
-    replace_legacy_docs_section(text, LEGACY_PREAMBLE_DOCS_SECTION, &shipped_preamble_docs_section())
+    replace_legacy_docs_section(text, &WIKI_PREAMBLE, &shipped_preamble_docs_section())
 }
 
 /// The healer's write-back for [`ORCH_WIKI_RULE`].
 pub(crate) fn replace_orchestrator_wiki_section(text: &str) -> String {
-    replace_legacy_docs_section(text, LEGACY_ORCH_DOCS_SECTION, &shipped_orchestrator_docs_section())
+    replace_legacy_docs_section(text, &WIKI_ORCH, &shipped_orchestrator_docs_section())
+}
+
+/// The healer's write-back for [`SHARED_PREAMBLE_DOCS_BY_PATH`].
+pub(crate) fn replace_preamble_docs_by_path(text: &str) -> String {
+    replace_legacy_docs_section(text, &PATH_NAMED_PREAMBLE, &shipped_preamble_docs_section())
+}
+
+/// The healer's write-back for [`ORCH_DOCS_RULE_BY_PATH`].
+pub(crate) fn replace_orchestrator_docs_by_path(text: &str) -> String {
+    replace_legacy_docs_section(text, &PATH_NAMED_ORCH, &shipped_orchestrator_docs_section())
+}
+
+/// A finding for a copy that makes a plan by file name (`shelbi docs new
+/// Plans/<name>.md`): the hub names a document's file after its title.
+fn sniff_docs_by_path(
+    entry: &InventoryEntry,
+    text: &str,
+    old: &OldDocs,
+    (auto_code, judgment_code): (&str, &str),
+    what: &str,
+    out: &mut Vec<UpgradeFinding>,
+) {
+    let legacy = legacy_docs(text, old);
+    let line = text.lines().position(|l| l.contains("shelbi docs new")).map_or(1, |i| i + 1);
+    let location = Location { line, column: 1 };
+    match legacy {
+        LegacyDocs::None => {}
+        LegacyDocs::Shipped { .. } => out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            auto_code,
+            &format!("{what} still makes a plan by file name, and a document's file is named after its title now"),
+            "Replace the `## Docs` section with the shipped one: `shelbi docs new Plans/ --title \"<title>\"`, \
+             then use the path the command prints.",
+            location,
+        )),
+        LegacyDocs::Edited => out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            judgment_code,
+            &format!("{what} still teaches `shelbi docs new Plans/<name>.md`, and a document's file is named after its title now"),
+            "Change it in the copy, keeping its wording: make a plan with `shelbi docs new Plans/ --title \
+             \"<title>\"`, and say to use the path the command prints. (The old form still works; the \
+             document is saved under its title's name.)",
+            location,
+        )),
+    }
 }
 
 /// A finding for a copy that predates the rename, or `false` when it doesn't.
 fn sniff_legacy_docs(
     entry: &InventoryEntry,
     text: &str,
-    shipped: &str,
+    old: &OldDocs,
     (auto_code, judgment_code): (&str, &str),
     what: &str,
     out: &mut Vec<UpgradeFinding>,
 ) -> bool {
-    let legacy = legacy_docs(text, shipped);
+    let legacy = legacy_docs(text, old);
     let line = text
         .lines()
         .position(|l| l.trim_end() == LEGACY_DOCS_SECTION_HEADING || LEGACY_DOCS_MARKERS.iter().any(|m| l.contains(m)))
@@ -4211,9 +4338,11 @@ pub(crate) fn append_orchestrator_docs_section(text: &str) -> String {
 /// heading.
 fn sniff_shared_preamble_docs(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
     let codes = (SHARED_PREAMBLE_WIKI_SECTION, SHARED_PREAMBLE_WIKI_SECTION_EDITED);
-    if sniff_legacy_docs(entry, text, LEGACY_PREAMBLE_DOCS_SECTION, codes, "the shared agent preamble", out) {
+    if sniff_legacy_docs(entry, text, &WIKI_PREAMBLE, codes, "the shared agent preamble", out) {
         return;
     }
+    let codes = (SHARED_PREAMBLE_DOCS_BY_PATH, SHARED_PREAMBLE_DOCS_BY_PATH_EDITED);
+    sniff_docs_by_path(entry, text, &PATH_NAMED_PREAMBLE, codes, "the shared agent preamble", out);
     if text.trim().is_empty() || has_docs_section(text) {
         return;
     }
@@ -4224,8 +4353,8 @@ fn sniff_shared_preamble_docs(entry: &InventoryEntry, text: &str, out: &mut Vec<
         "the shared agent preamble has no `## Docs` section, so agents don't read the \
          project's plans before starting and write new plans into the repo",
         "Append the shipped `## Docs` section: read the plan a task names (or `shelbi docs \
-         search`), write plans and design docs with `shelbi docs new Plans/<name>.md` rather \
-         than as repo files, and use the `shelbi-docs` skill for the commands.",
+         search`), write plans and design docs with `shelbi docs new Plans/ --title \"<title>\"` \
+         rather than as repo files, and use the `shelbi-docs` skill for the commands.",
         Location {
             line: text.lines().count().max(1),
             column: 1,
@@ -4234,14 +4363,16 @@ fn sniff_shared_preamble_docs(entry: &InventoryEntry, text: &str, out: &mut Vec<
 }
 
 /// Sniff an orchestrator `instructions.md` for the Documentation rule: plans go in the
-/// docs via `shelbi docs new Plans/<name>.md`. An absence sniff routed to
+/// docs via `shelbi docs new Plans/ --title "<title>"`. An absence sniff routed to
 /// [`Classification::AutoHeal`], like the Changelog rule (append-only, never
 /// fires on a copy that has the heading or names `shelbi docs` anywhere).
 fn sniff_orchestrator_docs(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
     let codes = (ORCH_WIKI_RULE, ORCH_WIKI_RULE_EDITED);
-    if sniff_legacy_docs(entry, text, LEGACY_ORCH_DOCS_SECTION, codes, "the orchestrator instructions", out) {
+    if sniff_legacy_docs(entry, text, &WIKI_ORCH, codes, "the orchestrator instructions", out) {
         return;
     }
+    let codes = (ORCH_DOCS_RULE_BY_PATH, ORCH_DOCS_RULE_BY_PATH_EDITED);
+    sniff_docs_by_path(entry, text, &PATH_NAMED_ORCH, codes, "the orchestrator instructions", out);
     if text.trim().is_empty() || has_docs_section(text) {
         return;
     }
@@ -4251,8 +4382,8 @@ fn sniff_orchestrator_docs(entry: &InventoryEntry, text: &str, out: &mut Vec<Upg
         ORCH_DOCS_RULE_MISSING,
         "orchestrator instructions have no `## Docs` rule, so plans end up in repo files or \
          other tools instead of the project's docs",
-        "Append the shipped `## Docs` section: write plans with `shelbi docs new \
-         Plans/<name>.md`, search the docs before planning, name the plan in the issues made \
+        "Append the shipped `## Docs` section: write plans with `shelbi docs new Plans/ --title \
+         \"<title>\"`, search the docs before planning, name the plan in the issues made \
          from it, and check its tasks off as they land.",
         Location {
             line: text.lines().count().max(1),

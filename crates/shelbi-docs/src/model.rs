@@ -101,10 +101,9 @@ pub fn visible_documents(docs: Vec<Document>, space_root: &Path) -> Vec<Document
 /// A document's display title: its first `# ` heading, skipping any YAML
 /// frontmatter. `None` sends the caller to the file name.
 pub fn document_title(content: &str) -> Option<String> {
-    strip_frontmatter(content)
-        .lines()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix("# ").map(|rest| rest.trim().to_string()))
+    // Shelbi change: the heading the file is named after, so a `# ` comment in
+    // a code block is neither's title.
+    crate::doc_rename::heading(content)
 }
 
 /// The title of `path` given its `content`: [`document_title`], else the
@@ -130,20 +129,6 @@ pub fn pin_priority(display_name: &str, filename_stem: &str, project_name: &str)
         2
     } else {
         3
-    }
-}
-
-/// Drop a leading `---`-delimited YAML frontmatter block, returning the body.
-/// Anything that doesn't open with `---` on the first line is returned whole.
-fn strip_frontmatter(content: &str) -> &str {
-    let rest = match content.strip_prefix("---\n") {
-        Some(rest) => rest,
-        None => return content,
-    };
-    match rest.find("\n---") {
-        // Past the closing fence and its newline, if there is one.
-        Some(end) => rest[end + 4..].trim_start_matches('\n'),
-        None => content,
     }
 }
 

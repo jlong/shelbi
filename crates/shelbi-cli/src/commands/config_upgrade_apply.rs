@@ -359,6 +359,23 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
             super::config_upgrade::replace_preamble_wiki_section,
         );
     }
+    // The same for a shipped `## Docs` section that makes plans by file name.
+    if codes.contains(super::config_upgrade::ORCH_DOCS_RULE_BY_PATH) {
+        heal_docs_section(
+            entry,
+            applied,
+            super::config_upgrade::ORCH_DOCS_RULE_BY_PATH,
+            super::config_upgrade::replace_orchestrator_docs_by_path,
+        );
+    }
+    if codes.contains(super::config_upgrade::SHARED_PREAMBLE_DOCS_BY_PATH) {
+        heal_docs_section(
+            entry,
+            applied,
+            super::config_upgrade::SHARED_PREAMBLE_DOCS_BY_PATH,
+            super::config_upgrade::replace_preamble_docs_by_path,
+        );
+    }
     if codes.contains(ORCH_DOCS_RULE_MISSING) {
         heal_docs_section(entry, applied, ORCH_DOCS_RULE_MISSING, append_orchestrator_docs_section);
     }
@@ -2641,7 +2658,7 @@ zen:
             let healed = std::fs::read_to_string(&path).unwrap();
             assert!(healed.starts_with(&original), "the project's text was rewritten: {healed}");
             assert!(healed.ends_with(&format!("\n\n{section}\n")), "{healed}");
-            assert!(section.contains("shelbi docs new Plans/<name>.md"), "{section}");
+            assert!(section.contains("shelbi docs new Plans/ --title \"<title>\""), "{section}");
             assert!(section.contains("never as a file in the repo"), "{section}");
             let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap_or_default();
             assert!(log.contains(code), "no disclosure: {log}");
@@ -2724,6 +2741,74 @@ zen:
                 assert!(!has_code(&report, code));
                 apply_auto_heal(&["demo".to_string()], &report);
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+            }
+        }
+    }
+
+    /// A project with the shipped `## Docs` section from before titles named
+    /// files: boot swaps it for the current one in place, so the file reads as
+    /// a new project's. An edited copy that still makes a plan by file name
+    /// goes to the orchestrator, and one that doesn't is left alone.
+    #[test]
+    fn a_docs_section_that_makes_plans_by_path_is_replaced_or_handed_over_when_edited() {
+        use crate::commands::config_upgrade as cu;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        for (preamble, current, section, old, code, edited_code) in [
+            (
+                true,
+                shelbi_state::DEFAULT_SHARED_PREAMBLE,
+                cu::shipped_preamble_docs_section(),
+                cu::PATH_NAMED_PREAMBLE_DOCS_SECTION,
+                cu::SHARED_PREAMBLE_DOCS_BY_PATH,
+                cu::SHARED_PREAMBLE_DOCS_BY_PATH_EDITED,
+            ),
+            (
+                false,
+                shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS,
+                cu::shipped_orchestrator_docs_section(),
+                cu::PATH_NAMED_ORCH_DOCS_SECTION,
+                cu::ORCH_DOCS_RULE_BY_PATH,
+                cu::ORCH_DOCS_RULE_BY_PATH_EDITED,
+            ),
+        ] {
+            let seed = |text: &str| {
+                if preamble {
+                    home_with_shared_preamble(&guard, text)
+                } else {
+                    home_with_orchestrator_instructions(&guard, text)
+                }
+            };
+            let before = current.replace(&section, &format!("## Docs\n\n{}", old.trim_end()));
+            assert_ne!(before, current);
+            let (_home, path) = seed(&before);
+            let report = detect(&["demo".to_string()]).unwrap();
+            assert!(
+                report.findings.iter().any(|f| f.code == code && f.classification == Classification::AutoHeal),
+                "{code}: {:?}",
+                report.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
+            );
+            let applied = apply_auto_heal(&["demo".to_string()], &report);
+            assert!(applied.iter().any(|c| c.code == code), "{applied:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), current, "it reads as a new project's");
+            let report2 = detect(&["demo".to_string()]).unwrap();
+            assert!(!has_code(&report2, code) && !has_code(&report2, edited_code), "{report2:?}");
+
+            for (edited, flagged) in [
+                (before.replace("designs, decisions and", "designs, decisions, and"), true),
+                (format!("{current}\nMake one with `shelbi docs new\nPlans/<name>.md`.\n"), true),
+                ("# Notes\n\n## Docs\n\nAsk before you write to `shelbi docs`.\n".to_string(), false),
+            ] {
+                let (_home, path) = seed(&edited);
+                let report = detect(&["demo".to_string()]).unwrap();
+                let found = report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == edited_code && f.classification == Classification::NeedsJudgment);
+                assert_eq!(found, flagged, "{edited_code}: {edited}");
+                assert!(!has_code(&report, code));
+                apply_auto_heal(&["demo".to_string()], &report);
+                assert!(std::fs::read_to_string(&path).unwrap().contains(edited.lines().last().unwrap()));
             }
         }
     }

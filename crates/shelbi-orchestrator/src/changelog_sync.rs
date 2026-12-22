@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use shelbi_app::changelog_storage::{StorageReply, StorageRequest, StorageStatus};
 use shelbi_core::{ChangelogConfig, ChangelogSource, Project};
 use shelbi_docs::service::{ChangeSource, DocsService, EventSink, ServiceSpec, SyncStatus, Timing};
+use shelbi_docs::sync::renames::Move;
 use shelbi_docs::sync::{Content, Layout};
 use shelbi_state::changelog::storage::{self, Storage};
 
@@ -375,7 +376,7 @@ struct HubSink {
 }
 
 impl EventSink for HubSink {
-    fn changed(&self, _paths: &[String], _source: ChangeSource) {}
+    fn changed(&self, _paths: &[String], _moves: &[Move], _source: ChangeSource) {}
 
     fn status(&self, status: &SyncStatus) {
         if !matches!(status, SyncStatus::Error(_) | SyncStatus::Conflict | SyncStatus::Offline) {

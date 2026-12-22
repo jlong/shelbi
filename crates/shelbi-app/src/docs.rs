@@ -31,12 +31,18 @@ pub enum DocsRequest {
     /// A document, or one section of it (`## Heading`, as written). Answers
     /// [`DocsReply::Doc`].
     Read { path: String, section: Option<String> },
-    /// Replace a document (creating it), or one section's body.
+    /// Replace a document (creating it), or one section's body. A write that
+    /// changes the document's title (any of these, not only this one) renames
+    /// its file after it, unless the docs' settings say not to: the answer is
+    /// [`DocsReply::Saved`] then.
     Write {
         path: String,
         content: String,
         section: Option<String>,
         by: Author,
+        /// Absent (a plain replacement) from an older client's.
+        #[serde(default, skip_serializing_if = "SaveKind::is_replace")]
+        save: SaveKind,
     },
     /// Add to the end of a document or section.
     Append {
@@ -63,10 +69,14 @@ pub enum DocsRequest {
         title: Option<String>,
         by: Author,
     },
-    /// A new document (a path ending in `.md`) or folder (any other path).
-    /// A document gets `# <title>` (else a title from its file name) unless
-    /// `content` starts with an H1 of its own; a folder's `content` is its
-    /// description.
+    /// A new document or folder. With a `title` and a folder's path (ending
+    /// in `/`, or `""` for the root), a document in that folder named after
+    /// the title. A path ending in `.md` is a document there, or under its
+    /// title's name in that folder when it has a title (`title`, or an H1
+    /// that starts `content`) saying something else; without one its title is
+    /// made from its file name. Any other path is a folder, and `content` its
+    /// description. Answers [`DocsReply::Saved`] when the document isn't at
+    /// `path`.
     New {
         path: String,
         content: Option<String>,
@@ -148,6 +158,27 @@ pub enum DocsRequest {
     },
 }
 
+/// Who a [`DocsRequest::Write`] of a whole document is from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveKind {
+    /// Someone giving a path and its text.
+    #[default]
+    Replace,
+    /// An editor saving back what it opened: if the document has been
+    /// renamed since, it's saved where it is now.
+    Edited,
+    /// [`Self::Edited`], from an editor that saves as its user types: a
+    /// changed title renames the file once it stops changing, announced as a
+    /// move, and not in the answer.
+    Typing,
+}
+
+impl SaveKind {
+    fn is_replace(&self) -> bool {
+        *self == SaveKind::Replace
+    }
+}
+
 /// How [`DocsRequest::Resolve`] settles a held file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resolution {
@@ -216,6 +247,10 @@ pub enum DocsReply {
     Conflict(DocsConflict),
     /// A write (or move, copy, remove) was made.
     Done,
+    /// A write was made, and its document is at `path`, not the one the
+    /// request named (or, for a new one, the name its title gave it). `why`
+    /// says so in a few words, when there's a reason to give.
+    Saved { path: String, why: Option<String> },
     /// [`DocsRequest::Trash`] removed it; `token` undoes it.
     Trashed { token: String },
     Failed(DocsFailure),
@@ -473,6 +508,10 @@ pub struct DocsFailure {
     /// that failed. Absent from an older hub's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<DocsSetup>,
+    /// [`FailureKind::NotFound`] for a document that was renamed or moved:
+    /// where it is now. Absent from an older hub's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -508,6 +547,7 @@ impl DocsReply {
             kind,
             message: message.into(),
             setup: None,
+            moved_to: None,
         })
     }
 }
@@ -559,6 +599,7 @@ mod tests {
             content: "# A\n".into(),
             section: Some("## Goals".into()),
             by: Author::Agent,
+            save: SaveKind::Replace,
         });
         let json = serde_json::to_value(&req).unwrap();
         let back: Request = serde_json::from_value(json).unwrap();

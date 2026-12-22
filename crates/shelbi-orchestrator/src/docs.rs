@@ -23,12 +23,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use shelbi_app::docs::{
-    Author, DocsFailure, EntryKind, FailureKind, NodeKind, SyncOp, SyncState, DocsCommit, DocsConflict, DocsEntry, DocsMatch,
+    Author, DocsFailure, EntryKind, FailureKind, NodeKind, SaveKind, SyncOp, SyncState, DocsCommit, DocsConflict, DocsEntry, DocsMatch,
     DocsNode, DocsReply, DocsRequest, DocsSetup, DocsSetupLine, DocsStatus, DocsTask,
 };
 use shelbi_app::settings::machine_check::StageState;
 use shelbi_core::{Project, DocsConfig, DocsSource, DocsSyncMode};
-use shelbi_docs::service::{ChangeSource, EventSink, OpError, ServiceSpec, StatusReport, SyncStatus, Timing, DocsService};
+use shelbi_docs::service::{
+    ChangeSource, DocsService, EventSink, OpError, Save, Saved, ServiceSpec, StatusReport, SyncStatus, Timing,
+};
+use shelbi_docs::sync::renames::Move;
 use shelbi_docs::sync::{Layout, SetupStep, SyncError};
 
 /// How long docs whose project closed keeps running after its last
@@ -583,6 +586,7 @@ pub fn answer(project: &str, req: DocsRequest) -> DocsReply {
                 kind: FailureKind::Failed,
                 message: format!("couldn't set up the docs: {}", failed.why),
                 setup: failed.setup,
+                moved_to: None,
             })
         }
         Err(e) => return DocsReply::failed(FailureKind::Failed, e),
@@ -635,11 +639,12 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
             content,
             section,
             by,
+            save,
         } => match section {
-            None => svc.write(&path, &content, source(by)),
+            None => svc.write(&path, &content, save_kind(save), source(by)),
             Some(h) => svc.update(&path, source(by), |c| compose::write_section(c, &h, &content).map_err(section_error)),
         }
-        .map(|()| DocsReply::Done),
+        .map(|at| saved(&path, at)),
         DocsRequest::Overwrite {
             path,
             content,
@@ -647,7 +652,7 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
             by,
         } => svc
             .update(&path, source(by), |c| Ok(compose::render_write_output(c, &content, title.as_deref())))
-            .map(|()| DocsReply::Done),
+            .map(|at| saved(&path, at)),
         DocsRequest::Append {
             path,
             content,
@@ -658,7 +663,7 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
                 None => Ok(compose::append_to_document(c, &content)),
                 Some(h) => compose::append_to_section(c, h, &content).map_err(section_error),
             })
-            .map(|()| DocsReply::Done),
+            .map(|at| saved(&path, at)),
         DocsRequest::Prepend {
             path,
             content,
@@ -669,29 +674,21 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
                 None => Ok(compose::prepend_to_document(c, &content)),
                 Some(h) => compose::prepend_to_section(c, h, &content).map_err(section_error),
             })
-            .map(|()| DocsReply::Done),
+            .map(|at| saved(&path, at)),
         DocsRequest::New {
             path,
             content,
             title,
             by,
-        } => if path.ends_with(".md") {
-            let content = new_document(&path, content.as_deref(), title.as_deref());
-            svc.create_document(&path, &content, source(by))
-        } else {
-            svc.create_folder(&path, source(by)).and_then(|()| match content.filter(|c| !c.trim().is_empty()) {
-                Some(description) => describe_folder(svc, &path, description.trim(), source(by)),
-                None => Ok(()),
-            })
-        }
-        .map(|()| DocsReply::Done),
+        } => new(svc, &path, content.as_deref(), title.as_deref(), source(by)),
         DocsRequest::Move { from, to, by } => svc.rename(&from, &to, source(by)).map(|()| DocsReply::Done),
         DocsRequest::Copy { from, to, by } => svc.copy(&from, &to, source(by)).map(|()| DocsReply::Done),
         DocsRequest::Remove { path, section, by } => match section {
-            None => svc.remove(&path, source(by)),
-            Some(h) => svc.update(&path, source(by), |c| compose::remove_section(c, &h).map_err(section_error)),
-        }
-        .map(|()| DocsReply::Done),
+            None => svc.remove(&path, source(by)).map(|()| DocsReply::Done),
+            Some(h) => svc
+                .update(&path, source(by), |c| compose::remove_section(c, &h).map_err(section_error))
+                .map(|at| saved(&path, at)),
+        },
         DocsRequest::Trash { path, by } => svc.trash(&path, source(by)).map(|token| DocsReply::Trashed { token }),
         DocsRequest::Untrash { token, by } => svc.untrash(&token, source(by)).map(|_| DocsReply::Done),
         DocsRequest::Reorder { folder, order, by } => {
@@ -710,7 +707,7 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
             by,
         } => svc
             .update(&path, source(by), |c| set_task(c, &text, section.as_deref(), checked))
-            .map(|()| DocsReply::Done),
+            .map(|at| saved(&path, at)),
         DocsRequest::Diff { path } => svc.diff(path.as_deref()).map(DocsReply::Text),
         DocsRequest::Log { path, limit } => svc.log(path.as_deref(), limit).map(|commits| {
             DocsReply::Log(
@@ -751,9 +748,70 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
             .resolve_with(&path, source(by), |held| {
                 shelbi_app::docs_conflict::resolve(&wire_conflict(held.clone()), &resolution).map_err(OpError::Conflict)
             })
-            .map(|()| DocsReply::Done),
+            .map(|at| saved(&path, at)),
     };
-    result.unwrap_or_else(op_failure)
+    result.unwrap_or_else(|e| match &e {
+        OpError::NotFound(path) => match svc.moved_to(path) {
+            Some(to) => moved_failure(path, to),
+            None => op_failure(e),
+        },
+        _ => op_failure(e),
+    })
+}
+
+/// The failure for a document that isn't at `path` any more.
+fn moved_failure(path: &str, to: String) -> DocsReply {
+    DocsReply::Failed(DocsFailure {
+        kind: FailureKind::NotFound,
+        message: format!("not found: {path} (it's at {to} now)"),
+        setup: None,
+        moved_to: Some(to),
+    })
+}
+
+/// The answer to a write that asked for `path`.
+fn saved(path: &str, at: Saved) -> DocsReply {
+    if at.path == path.trim_matches('/') {
+        return DocsReply::Done;
+    }
+    DocsReply::Saved { path: at.path, why: at.why }
+}
+
+fn save_kind(save: SaveKind) -> Save {
+    match save {
+        SaveKind::Replace => Save::Replace,
+        SaveKind::Edited => Save::Edited,
+        SaveKind::Typing => Save::Typing,
+    }
+}
+
+/// A new document or folder (see [`DocsRequest::New`]).
+fn new(
+    svc: &DocsService,
+    path: &str,
+    content: Option<&str>,
+    title: Option<&str>,
+    by: ChangeSource,
+) -> Result<DocsReply, OpError> {
+    let title = title.map(str::trim).filter(|t| !t.is_empty());
+    let in_folder = path.ends_with('/') || matches!(path, "" | ".");
+    if let Some(title) = title.filter(|_| in_folder) {
+        return svc
+            .create_titled(path, title, &new_document(path, content, Some(title)), by)
+            .map(|at| saved(path, at));
+    }
+    if path.ends_with(".md") {
+        let text = new_document(path, content, title);
+        // A title made from the file name says nothing the name doesn't.
+        let own = content.and_then(shelbi_docs::doc_rename::heading);
+        let titled = title.is_some() || (own.is_some() && own == shelbi_docs::doc_rename::heading(&text));
+        return svc.create_document(path, &text, titled, by).map(|at| saved(path, at));
+    }
+    svc.create_folder(path, by)?;
+    if let Some(description) = content.map(str::trim).filter(|c| !c.is_empty()) {
+        describe_folder(svc, path, description, by)?;
+    }
+    Ok(DocsReply::Done)
 }
 
 fn wire_conflict(c: shelbi_docs::sync::conflicts::Conflict) -> DocsConflict {
@@ -793,14 +851,19 @@ fn section_error(e: shelbi_docs::markdown::MarkdownError) -> OpError {
     }
 }
 
-/// A new document's text: `content` under `# <title>` (the title from the
-/// file name when none is given), unless `content` has an H1 of its own.
+/// A new document's text: `content` under `# <title>`, in place of the H1 it
+/// starts with, if any. With no title, `content`'s H1 is it, else one made
+/// from the file name.
 fn new_document(path: &str, content: Option<&str>, title: Option<&str>) -> String {
-    let title = title.map(str::to_string).unwrap_or_else(|| {
-        let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        shelbi_docs::fs::paths::humanize_folder_name(&stem)
-    });
-    shelbi_docs::markdown::compose::render_new_document(&title, content.unwrap_or(""))
+    use shelbi_docs::markdown::compose;
+    let content = content.unwrap_or("");
+    match title {
+        Some(title) => compose::render_write_output("", content, Some(title)),
+        None => {
+            let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            compose::render_new_document(&shelbi_docs::fs::paths::humanize_folder_name(&stem), content)
+        }
+    }
 }
 
 /// Give a folder a description: its `.contextstore/settings.yml`, as
@@ -814,7 +877,8 @@ fn describe_folder(svc: &DocsService, path: &str, description: &str, by: ChangeS
         description: Some(description.to_string()),
     });
     let yaml = yaml_serde::to_string(&file).map_err(|e| OpError::Failed(e.to_string()))?;
-    svc.write(&format!("{}/.contextstore/settings.yml", path.trim_matches('/')), &yaml, by)
+    svc.write(&format!("{}/.contextstore/settings.yml", path.trim_matches('/')), &yaml, Save::Replace, by)
+        .map(|_| ())
 }
 
 /// Check or uncheck the one task matching `needle` (in `section` when
@@ -1102,7 +1166,7 @@ struct HubSink {
 }
 
 impl EventSink for HubSink {
-    fn changed(&self, paths: &[String], source: ChangeSource) {
+    fn changed(&self, paths: &[String], moves: &[Move], source: ChangeSource) {
         let line = changed_line(&self.project, paths, source.as_str());
         if let Err(e) = shelbi_state::append_external_event(&line) {
             tracing::warn!(project = %self.project, error = %e, "docs: couldn't log a change");
@@ -1111,6 +1175,10 @@ impl EventSink for HubSink {
             project: self.project.clone(),
             paths: paths.to_vec(),
             source: source.as_str().to_string(),
+            moves: moves
+                .iter()
+                .map(|m| shelbi_state::DocsMove { from: m.from.clone(), to: m.to.clone() })
+                .collect(),
         });
     }
 
@@ -1302,7 +1370,7 @@ pub(crate) mod tests {
 
         let doc = "# Plan\n\n## Goals\n\nShip it.\n";
         assert_eq!(
-            answer("demo", DocsRequest::Write { path: "Plans/plan.md".into(), content: doc.into(), section: None, by: Author::Agent }),
+            answer("demo", DocsRequest::Write { path: "Plans/plan.md".into(), content: doc.into(), section: None, by: Author::Agent, save: SaveKind::Replace }),
             DocsReply::Done
         );
         assert!(
@@ -1364,7 +1432,7 @@ pub(crate) mod tests {
         }
         let mut pulled: Vec<String> = Vec::new();
         while let Some(change) = sub.recv_timeout(Duration::from_millis(200)) {
-            if let shelbi_state::ChangeNotification::Docs { project, paths, source } = change {
+            if let shelbi_state::ChangeNotification::Docs { project, paths, source, .. } = change {
                 if project == "demo" && source == "pull" {
                     pulled.extend(paths);
                 }
@@ -1591,19 +1659,13 @@ pub(crate) mod tests {
     struct NoSink;
 
     impl EventSink for NoSink {
-        fn changed(&self, _: &[String], _: ChangeSource) {}
+        fn changed(&self, _: &[String], _: &[Move], _: ChangeSource) {}
         fn status(&self, _: &SyncStatus) {}
     }
 
-    /// A conflict settled per hunk through [`answer_with`]: the client's
-    /// choices, made on the [`DocsRequest::Conflict`] it read, applied to the
-    /// hub's own diff of the sides; stale choices are refused.
-    #[test]
-    fn a_held_document_resolves_per_hunk_through_the_hub() {
-        use shelbi_app::docs::Resolution;
-        use shelbi_app::docs_conflict::{diff_of, revision, Side};
-
-        let _home = crate::test_lock::isolated_home();
+    /// The docs of a throwaway project, syncing only when told, and the
+    /// folder and git environment they live in.
+    fn throwaway_docs() -> (DocsService, PathBuf, Vec<(String, String)>, tempfile::TempDir) {
         let fixture = tempfile::tempdir().unwrap();
         let root = shelbi_core::platform::canonicalize(fixture.path()).unwrap();
         let gitconfig = root.join("gitconfig");
@@ -1634,12 +1696,106 @@ pub(crate) mod tests {
             pull_requests: None,
         };
         let (svc, _) = DocsService::start(spec, Arc::new(NoSink)).unwrap();
+        (svc, root, env, fixture)
+    }
+
+    /// A title names its document's file whichever request sets it, and the
+    /// answer says where the document is.
+    #[test]
+    fn a_title_names_the_file_whatever_request_sets_it() {
+        let _home = crate::test_lock::isolated_home();
+        let (svc, _, _, _fixture) = throwaway_docs();
+        let by = Author::Agent;
+        let ask = |req| answer_with(&svc, DocsSource::Branch, req);
+        let new = |path: &str, title: Option<&str>, content: Option<&str>| {
+            ask(DocsRequest::New {
+                path: path.into(),
+                content: content.map(Into::into),
+                title: title.map(Into::into),
+                by,
+            })
+        };
+        let at = |reply: DocsReply| match reply {
+            DocsReply::Saved { path, why } => (path, why.unwrap_or_default()),
+            other => panic!("{other:?}"),
+        };
+        let read = |path: &str| match ask(DocsRequest::Read { path: path.into(), section: None }) {
+            DocsReply::Doc { content, .. } => content,
+            other => panic!("{other:?}"),
+        };
+
+        assert_eq!(at(new("Plans/", Some("API design"), None)), ("Plans/api-design.md".into(), String::new()));
+        assert_eq!(at(new("", Some("At the root"), None)).0, "at-the-root.md");
+        let (path, why) = at(new("Plans/", Some("API design"), Some("Another.")));
+        assert_eq!((path.as_str(), why.as_str()), ("Plans/api-design-1.md", "`Plans/api-design.md` is taken"));
+        let (path, why) = at(new("Plans/foo.md", Some("Auth"), Some("# Something else\n\nBody.")));
+        assert_eq!(path, "Plans/auth.md");
+        assert!(why.contains("named after its title"), "{why}");
+        assert_eq!(read(&path), "# Auth\n\nBody.\n", "the title asked for is the document's");
+        assert_eq!(at(new("Plans/bar.md", None, Some("# Sessions\n"))).0, "Plans/sessions.md");
+        // A file name alone is kept, however its title reads.
+        assert_eq!(new("Plans/v1.2 notes.md", None, None), DocsReply::Done);
+        assert_eq!(new("Plans/Archive", None, None), DocsReply::Done, "a folder");
+
+        let path = "Plans/auth.md".to_string();
+        let retitle = DocsRequest::Overwrite { path, content: "Body.".into(), title: Some("Tokens".into()), by };
+        assert_eq!(at(ask(retitle)).0, "Plans/tokens.md");
+        let write = |path: &str, content: &str, save| {
+            ask(DocsRequest::Write { path: path.into(), content: content.into(), section: None, by, save })
+        };
+        assert_eq!(write("Plans/tokens.md", "# Tokens\n\nMore.\n", SaveKind::Replace), DocsReply::Done);
+        assert_eq!(at(write("Plans/tokens.md", "# Keys\n", SaveKind::Replace)).0, "Plans/keys.md");
+
+        // Every request for the old path says where it is now, but an editor
+        // that had it open just saves there.
+        for req in [
+            DocsRequest::Read { path: "Plans/auth.md".into(), section: None },
+            DocsRequest::Log { path: Some("Plans/auth.md".into()), limit: 5 },
+            DocsRequest::Open { path: Some("Plans/auth.md".into()) },
+            DocsRequest::Append { path: "Plans/auth.md".into(), content: "x".into(), section: None, by },
+            DocsRequest::Write {
+                path: "Plans/auth.md".into(),
+                content: "# Auth\n".into(),
+                section: None,
+                by,
+                save: SaveKind::Replace,
+            },
+            DocsRequest::Move { from: "Plans/auth.md".into(), to: "a.md".into(), by },
+            DocsRequest::Remove { path: "Plans/auth.md".into(), section: None, by },
+        ] {
+            match ask(req.clone()) {
+                DocsReply::Failed(f) => {
+                    assert_eq!((f.kind, f.moved_to.as_deref()), (FailureKind::NotFound, Some("Plans/keys.md")), "{req:?}");
+                    assert_eq!(f.message, "not found: Plans/auth.md (it's at Plans/keys.md now)");
+                }
+                other => panic!("{req:?}: {other:?}"),
+            }
+        }
+        assert_eq!(at(write("Plans/auth.md", "# Keys\n\nEdited.\n", SaveKind::Edited)).0, "Plans/keys.md");
+        assert_eq!(read("Plans/keys.md"), "# Keys\n\nEdited.\n");
+        match ask(DocsRequest::Read { path: "Plans/never.md".into(), section: None }) {
+            DocsReply::Failed(f) => assert_eq!((f.message.as_str(), f.moved_to), ("not found: Plans/never.md", None)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A conflict settled per hunk through [`answer_with`]: the client's
+    /// choices, made on the [`DocsRequest::Conflict`] it read, applied to the
+    /// hub's own diff of the sides; stale choices are refused.
+    #[test]
+    fn a_held_document_resolves_per_hunk_through_the_hub() {
+        use shelbi_app::docs::Resolution;
+        use shelbi_app::docs_conflict::{diff_of, revision, Side};
+
+        let _home = crate::test_lock::isolated_home();
+        let (svc, root, env, _fixture) = throwaway_docs();
         let ask = |req| answer_with(&svc, DocsSource::Branch, req);
         let write = |content: &str| DocsRequest::Write {
             path: "Plan.md".into(),
             content: content.into(),
             section: None,
             by: Author::Person,
+            save: SaveKind::Replace,
         };
         let sync = || match ask(DocsRequest::Sync(SyncOp::Now)) {
             DocsReply::Status(s) => s,

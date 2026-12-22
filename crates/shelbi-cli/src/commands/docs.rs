@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use shelbi_app::docs::{
-    Author, EntryKind, FailureKind, NodeKind, Resolution, SyncOp, DocsConflict, DocsEntry, DocsFailure, DocsNode,
+    Author, EntryKind, FailureKind, NodeKind, Resolution, SaveKind, SyncOp, DocsConflict, DocsEntry, DocsFailure, DocsNode,
     DocsReply, DocsRequest, DocsStatus,
 };
 use shelbi_core::{DocsConfig, DocsSource};
@@ -46,7 +46,7 @@ BROWSING
   log         Show the docs' history
 
 EDITING
-  new         Create a document (path.md) or a folder
+  new         Create a document (named after its --title) or a folder
   edit        Open a document in $EDITOR and save it through the hub
   write       Replace a document's text, or one section's
   append      Add to the end of a document or section
@@ -84,15 +84,17 @@ EXAMPLES
   shelbi docs tree --documents                     Every folder and document
   shelbi docs ls Plans --stats                     A folder's documents with counts
   shelbi docs read Plans/docs.md --section \"## Design\"
-  shelbi docs new Plans/auth.md --title \"Auth\" --content \"## Goals\"
+  shelbi docs new Plans/ --title \"Auth plan\" --content \"## Goals\"
   cat notes.md | shelbi docs write Plans/auth.md   Replace the text (title kept)
   shelbi docs search \"PIX-\\d+\" --regex
   shelbi docs tasks Plans/ --pending               Open tasks across a folder
   shelbi docs sync now
   shelbi docs resolve Plans/auth.md --theirs       Settle a conflict
 
-Paths are relative to the docs' root. Every read and write goes through the
-hub, the docs' single writer, which commits and syncs on its own.
+Paths are relative to the docs' root. A document's file is named after its
+title, so a new title renames it: use the path a command prints. Every read and
+write goes through the hub, the docs' single writer, which commits and syncs on
+its own.
 Exit codes: 0 ok, 1 error, 2 not found, 3 invalid, 4 conflict.
 
 Run `shelbi docs <command> --help` for a command's flags and examples.
@@ -188,19 +190,28 @@ EXAMPLES
         #[command(flatten)]
         lines: LineArgs,
     },
-    /// Create a document (a path ending in `.md`) or a folder.
+    /// Create a document in a folder, named after its title, or a folder.
     #[command(after_help = "\
-A document gets `# <title>` as its first line: --title, else one made from its
-file name, unless its content starts with an H1 of its own. A folder's
---content is its description. Content may also be piped on stdin.
+With --title, PATH is the folder the document goes in, ending in `/` (`.` is
+the docs' root), and the title names its file: `API design` is saved as
+`api-design.md`, or `api-design-1.md` when that name is taken. The command
+prints the path it used.
+
+PATH may also be a file name. If the document's title (--title, or an H1 its
+content starts with) says something else, the title's name is used instead, and
+the command says so. With no title, one is made from the file name.
+
+Any other path is a folder; its --content is its description. Content may also
+be piped on stdin.
 
 EXAMPLES
   shelbi docs new Design                               A folder
   shelbi docs new Design --content \"Design docs\"       A folder with a description
-  shelbi docs new Plans/api.md --title \"API Design\"    A document
+  shelbi docs new Plans/ --title \"API design\"         Creates Plans/api-design.md
   cat notes.md | shelbi docs new Plans/notes.md        Content from stdin")]
     New {
-        /// `path.md` for a document; any other path is a folder.
+        /// The folder for a document with a --title, ending in `/`; or
+        /// `path.md` for a document; any other path is a new folder.
         path: String,
         /// The document's title (its H1).
         #[arg(long)]
@@ -225,7 +236,8 @@ EXAMPLES
     /// Replace a document's text, or one section's body.
     #[command(after_help = "\
 Without --section the document's text is replaced, but its frontmatter and H1
-stay unless the new content brings its own (--title sets the H1). With
+stay unless the new content brings its own (--title sets the H1). A new title
+renames the file after it, and the command prints the new path. With
 --section only that section's body is replaced; its heading stays. Content
 comes from --content or stdin (--content wins). The document must exist.
 
@@ -274,7 +286,8 @@ EXAMPLES
     },
     /// Move or rename a document or folder.
     #[command(after_help = "\
-A destination that is an existing folder receives the source inside it.
+A destination that is an existing folder receives the source inside it. To give
+a document a new title and file name at once, use `shelbi docs write --title`.
 
 EXAMPLES
   shelbi docs mv Plans/old.md Plans/new.md       Rename a document
@@ -575,6 +588,8 @@ impl Hub for LocalHub {
 pub struct Failure {
     pub kind: FailureKind,
     pub message: String,
+    /// Where the document it didn't find is now, when that's known.
+    pub moved_to: Option<String>,
 }
 
 impl Failure {
@@ -582,6 +597,7 @@ impl Failure {
         Self {
             kind: FailureKind::Invalid,
             message: message.into(),
+            moved_to: None,
         }
     }
 
@@ -589,6 +605,7 @@ impl Failure {
         Self {
             kind: FailureKind::Failed,
             message: message.into(),
+            moved_to: None,
         }
     }
 
@@ -596,6 +613,7 @@ impl Failure {
         Self {
             kind: f.kind,
             message: f.message,
+            moved_to: f.moved_to,
         }
     }
 }
@@ -616,10 +634,11 @@ pub fn run(project: Option<String>, args: DocsArgs) -> anyhow::Result<()> {
         }
         Err(f) => {
             if json {
-                eprintln!(
-                    "{}",
-                    json!({ "error": { "kind": kind_word(f.kind), "message": f.message } })
-                );
+                let mut error = json!({ "kind": kind_word(f.kind), "message": f.message });
+                if let Some(to) = &f.moved_to {
+                    error["moved_to"] = json!(to);
+                }
+                eprintln!("{}", json!({ "error": error }));
             } else {
                 eprintln!("shelbi docs: {}", f.message);
             }
@@ -777,20 +796,8 @@ pub fn execute(hub: &dyn Hub, input: &dyn Input, cmd: DocsCmd, json: bool) -> Ou
         }
         DocsCmd::Cat { paths, headers, lines } => cat(hub, &paths, headers, lines, json),
         DocsCmd::New { path, title, content } => {
-            let path = clean(&path)?;
             let content = optional_content(input, content.content)?;
-            let is_doc = path.ends_with(".md");
-            if title.is_some() && !is_doc {
-                return Err(Failure::invalid("--title is for a document (a path ending in .md)"));
-            }
-            expect_done(hub.ask(DocsRequest::New {
-                path: path.clone(),
-                content,
-                title,
-                by,
-            }))?;
-            let what = if is_doc { "document" } else { "folder" };
-            Ok(done(json, &format!("Created {what}: {path}"), json!({ "created": what, "path": path })))
+            new(hub, &path, title, content, by, json)
         }
         DocsCmd::Edit { path } => edit(hub, input, &clean(&path)?, by, json),
         DocsCmd::Write {
@@ -807,6 +814,7 @@ pub fn execute(hub: &dyn Hub, input: &dyn Input, cmd: DocsCmd, json: bool) -> Ou
                     content,
                     section: Some(h),
                     by,
+                    save: SaveKind::Replace,
                 },
                 None => DocsRequest::Overwrite {
                     path: path.clone(),
@@ -815,30 +823,32 @@ pub fn execute(hub: &dyn Hub, input: &dyn Input, cmd: DocsCmd, json: bool) -> Ou
                     by,
                 },
             };
-            expect_done(hub.ask(req))?;
-            Ok(done(json, &format!("Wrote {path}"), json!({ "written": path })))
+            let at = landed(&path, hub.ask(req))?;
+            Ok(at.report(json, |p| format!("Wrote {p}"), json!({ "written": at.path })))
         }
         DocsCmd::Append { path, section, content } => {
             let path = clean(&path)?;
             let content = required_content(input, content.content)?;
-            expect_done(hub.ask(DocsRequest::Append {
+            let req = DocsRequest::Append {
                 path: path.clone(),
                 content,
                 section: section.section,
                 by,
-            }))?;
-            Ok(done(json, &format!("Appended to {path}"), json!({ "appended": path })))
+            };
+            let at = landed(&path, hub.ask(req))?;
+            Ok(at.report(json, |p| format!("Appended to {p}"), json!({ "appended": at.path })))
         }
         DocsCmd::Prepend { path, section, content } => {
             let path = clean(&path)?;
             let content = required_content(input, content.content)?;
-            expect_done(hub.ask(DocsRequest::Prepend {
+            let req = DocsRequest::Prepend {
                 path: path.clone(),
                 content,
                 section: section.section,
                 by,
-            }))?;
-            Ok(done(json, &format!("Prepended to {path}"), json!({ "prepended": path })))
+            };
+            let at = landed(&path, hub.ask(req))?;
+            Ok(at.report(json, |p| format!("Prepended to {p}"), json!({ "prepended": at.path })))
         }
         DocsCmd::Mv { source, destination } => {
             let (from, to) = (clean(&source)?, clean(&destination)?);
@@ -861,16 +871,17 @@ pub fn execute(hub: &dyn Hub, input: &dyn Input, cmd: DocsCmd, json: bool) -> Ou
         DocsCmd::Rm { path, section } => {
             let path = clean(&path)?;
             let heading = section.section.clone();
-            expect_done(hub.ask(DocsRequest::Remove {
+            let req = DocsRequest::Remove {
                 path: path.clone(),
                 section: section.section,
                 by,
-            }))?;
+            };
+            let at = landed(&path, hub.ask(req))?;
             Ok(match heading {
-                Some(h) => done(
+                Some(h) => at.report(
                     json,
-                    &format!("Removed section \"{h}\" from {path}"),
-                    json!({ "removed": path, "section": h }),
+                    |p| format!("Removed section \"{h}\" from {p}"),
+                    json!({ "removed": at.path, "section": h }),
                 ),
                 None => done(json, &format!("Removed: {path}"), json!({ "removed": path })),
             })
@@ -996,15 +1007,16 @@ pub fn execute(hub: &dyn Hub, input: &dyn Input, cmd: DocsCmd, json: bool) -> Ou
                 }
             };
             let side = if ours { "ours" } else { "theirs" };
-            expect_done(hub.ask(DocsRequest::Resolve {
+            let req = DocsRequest::Resolve {
                 path: path.clone(),
                 resolution,
                 by,
-            }))?;
-            Ok(done(
+            };
+            let at = landed(&path, hub.ask(req))?;
+            Ok(at.report(
                 json,
-                &format!("Resolved {path} ({side}); committed \"Resolve merge conflicts\""),
-                json!({ "resolved": path, "side": side }),
+                |p| format!("Resolved {p} ({side}); committed \"Resolve merge conflicts\""),
+                json!({ "resolved": at.path, "side": side }),
             ))
         }
         DocsCmd::Init { source, branch, path } => init(hub, source.map(DocsSource::from), branch, path, json),
@@ -1076,6 +1088,103 @@ fn shell_word(path: &str) -> String {
     } else {
         format!("'{}'", path.replace('\'', "'\\''"))
     }
+}
+
+/// Where a write left its document.
+struct Landed {
+    /// The path the command gave.
+    asked: String,
+    path: String,
+    why: Option<String>,
+}
+
+/// The document a write to `asked` changed, from the hub's answer.
+fn landed(asked: &str, reply: DocsReply) -> Result<Landed, Failure> {
+    let (path, why) = match reply {
+        DocsReply::Done => (asked.to_string(), None),
+        DocsReply::Saved { path, why } => (path, why),
+        other => return Err(unexpected(other)),
+    };
+    Ok(Landed {
+        asked: asked.to_string(),
+        path,
+        why,
+    })
+}
+
+impl Landed {
+    /// The confirmation: `line` for the document's path, and, when its file
+    /// was renamed, from what and why. In JSON the path is always `path`,
+    /// beside the command's own key for it.
+    fn report(&self, json: bool, line: impl Fn(&str) -> String, mut fields: Value) -> String {
+        let mut said = line(&self.path);
+        fields["path"] = json!(self.path);
+        if self.path != self.asked {
+            let why = self.why.as_deref().map(|w| format!(": {w}")).unwrap_or_default();
+            said.push_str(&format!("\nRenamed from {}{why}.", self.asked));
+            fields["renamed_from"] = json!(self.asked);
+            fields["why"] = json!(self.why);
+        }
+        done(json, &said, fields)
+    }
+}
+
+/// `new`: a document in a folder, named after its title; one at a file name;
+/// or a folder.
+fn new(
+    hub: &dyn Hub,
+    path: &str,
+    title: Option<String>,
+    content: Option<String>,
+    by: Author,
+    json: bool,
+) -> Outcome {
+    let raw = path.trim();
+    let mut path = clean(raw)?;
+    let root = matches!(path.as_str(), "" | ".");
+    let is_file = path.ends_with(".md");
+    let in_folder = title.is_some() && !is_file && (root || raw.ends_with('/'));
+    if title.is_some() && !is_file && !in_folder {
+        return Err(Failure::invalid(format!(
+            "to create a document titled that in {path}, end the folder with a slash: {}",
+            shell_word(&format!("{path}/"))
+        )));
+    }
+    if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(Failure::invalid("the title is empty"));
+    }
+    if in_folder {
+        path = if root { String::new() } else { format!("{path}/") };
+    }
+    let reply = hub.ask(DocsRequest::New {
+        path: path.clone(),
+        content,
+        title,
+        by,
+    });
+    if in_folder && reply == DocsReply::Done {
+        // An older hub made (or had) the folder, and no document.
+        return Err(Failure::failed(format!(
+            "the hub's shelbi is too old to name a document after its title; update it, or give a file name ({path}<name>.md)"
+        )));
+    }
+    let at = landed(&path, reply)?;
+    if !is_file && !in_folder {
+        return Ok(done(json, &format!("Created folder: {path}"), json!({ "created": "folder", "path": path })));
+    }
+    let mut line = format!("Created document: {}", at.path);
+    let mut fields = json!({ "created": "document", "path": at.path });
+    if let Some(why) = at.why.filter(|_| at.path != path) {
+        line.push_str(&match in_folder {
+            true => format!("\n{why}."),
+            false => format!("\nNot {path}: {why}."),
+        });
+        if is_file {
+            fields["requested"] = json!(path);
+        }
+        fields["why"] = json!(why);
+    }
+    Ok(done(json, &line, fields))
 }
 
 /// `init`: the block the flags ask for (over the one the project YAML has),
@@ -1259,18 +1368,19 @@ fn set_task(
     if text.trim().is_empty() {
         return Err(Failure::invalid("the task text is empty"));
     }
-    expect_done(hub.ask(DocsRequest::SetTask {
+    let req = DocsRequest::SetTask {
         path: path.clone(),
         text: text.clone(),
         section: section.section,
         checked,
         by,
-    }))?;
+    };
+    let at = landed(&path, hub.ask(req))?;
     let verb = if checked { "Checked" } else { "Unchecked" };
-    Ok(done(
+    Ok(at.report(
         json,
-        &format!("{verb} \"{text}\" in {path}"),
-        json!({ "path": path, "task": text, "checked": checked }),
+        |p| format!("{verb} \"{text}\" in {p}"),
+        json!({ "path": at.path, "task": text, "checked": checked }),
     ))
 }
 
@@ -1351,10 +1461,17 @@ fn edit(hub: &dyn Hub, input: &dyn Input, path: &str, by: Author, json: bool) ->
         let _ = std::fs::remove_dir_all(&dir);
         return Ok(done(json, &format!("No changes to {path}"), json!({ "path": path, "changed": false })));
     }
-    let now = expect_doc(hub.ask(DocsRequest::Read {
-        path: path.to_string(),
-        section: None,
-    }))?;
+    let read = |path: &str| {
+        expect_doc(hub.ask(DocsRequest::Read {
+            path: path.to_string(),
+            section: None,
+        }))
+    };
+    let now = read(path).or_else(|f| match &f.moved_to {
+        // Renamed while it was open here: the save follows it.
+        Some(to) => read(to),
+        None => Err(f),
+    })?;
     if now != original {
         return Err(Failure {
             kind: FailureKind::Conflict,
@@ -1362,16 +1479,19 @@ fn edit(hub: &dyn Hub, input: &dyn Input, path: &str, by: Author, json: bool) ->
                 "`{path}` changed elsewhere while you edited it; nothing was saved. Your copy is at {}",
                 file.display()
             ),
+            moved_to: None,
         });
     }
-    expect_done(hub.ask(DocsRequest::Write {
+    let req = DocsRequest::Write {
         path: path.to_string(),
         content: edited,
         section: None,
         by,
-    }))?;
+        save: SaveKind::Edited,
+    };
+    let at = landed(path, hub.ask(req))?;
     let _ = std::fs::remove_dir_all(&dir);
-    Ok(done(json, &format!("Saved {path}"), json!({ "path": path, "changed": true })))
+    Ok(at.report(json, |p| format!("Saved {p}"), json!({ "path": at.path, "changed": true })))
 }
 
 /// Bring the desktop app up (macOS): it opens the Documentation the hub just
@@ -1913,6 +2033,34 @@ mod tests {
         ));
         assert_eq!(exec(&hub, None, &["new", "Design"]).unwrap(), "Created folder: Design\n");
         assert_eq!(exec(&hub, None, &["new", "Design", "--title", "x"]).unwrap_err().kind.exit_code(), 3);
+    }
+
+    #[test]
+    fn a_document_is_reported_where_the_hub_put_it() {
+        let at = |path: &'static str, why: Option<&'static str>| {
+            FakeHub::new(move |_| DocsReply::Saved { path: path.into(), why: why.map(Into::into) })
+        };
+        let hub = at("Plans/api-design.md", None);
+        assert_eq!(
+            exec(&hub, None, &["new", "Plans/", "--title", "API design"]).unwrap(),
+            "Created document: Plans/api-design.md\n"
+        );
+        assert!(matches!(
+            &hub.asked.borrow()[0],
+            DocsRequest::New { path, title: Some(t), .. } if path == "Plans/" && t == "API design"
+        ));
+        let hub = at("a/new.md", Some("a document's file is named after its title"));
+        let json: serde_json::Value =
+            serde_json::from_str(&exec(&hub, None, &["write", "a/old.md", "--content", "# New", "--format", "json"]).unwrap())
+                .unwrap();
+        assert_eq!((json["path"].as_str(), json["renamed_from"].as_str()), (Some("a/new.md"), Some("a/old.md")));
+        let text = exec(&hub, None, &["write", "a/old.md", "--content", "# New"]).unwrap();
+        assert!(text.contains("a/new.md") && text.contains("Renamed from a/old.md"), "{text}");
+
+        // An older hub makes a folder of it, and no document.
+        let hub = FakeHub::new(|_| DocsReply::Done);
+        let err = exec(&hub, None, &["new", "Plans/", "--title", "API design"]).unwrap_err();
+        assert!(err.message.contains("too old"), "{}", err.message);
     }
 
     #[test]

@@ -87,6 +87,17 @@ impl DocSync {
         self.path = path.into();
     }
 
+    /// Send `text` again though the hub has it, as an edit that is finished:
+    /// a title typed a moment ago names its file now. None while a save is on
+    /// its way or the changed-elsewhere bar waits.
+    pub fn finish(&mut self, text: &str) -> Option<String> {
+        if self.sending.is_some() || self.elsewhere.is_some() {
+            return None;
+        }
+        self.sending = Some(text.to_string());
+        self.sending.clone()
+    }
+
     /// Whether `text` (the editor's) has edits the hub doesn't have yet.
     pub fn is_dirty(&self, text: &str) -> bool {
         text != self.base

@@ -130,7 +130,7 @@ fn a_hub_change_refreshes_the_tree_and_the_open_document() {
     press(&mut st, KeyCode::Enter);
     settle_docs(&mut st);
     docs.lock().unwrap().docs.insert("README.md".into(), "# Shelbi docs\n\nAn agent was here.\n".into());
-    tx.send(shelbi_app::changes::ChangeWake::Docs { paths: vec!["README.md".into()] }).unwrap();
+    tx.send(shelbi_app::changes::ChangeWake::Docs { paths: vec!["README.md".into()], moves: Vec::new() }).unwrap();
     let (board_changed, _) = st.drain_change_wakes();
     assert!(!board_changed, "docs change isn't a board refresh");
     settle_docs(&mut st);

@@ -211,13 +211,13 @@ fn every_docs_command_works_through_the_hub() {
     assert_eq!((status["set_up"].as_bool(), status["branch"].as_str()), (Some(true), Some("docs/planning")));
     assert!(fx.ok(&["sync"]).contains("(manual)"));
 
-    // new: a document (title from --title, content after it), from stdin, and
-    // a folder with a description.
+    // new: a document named after its title (content after it), one from
+    // stdin titled after its file name, and a folder with a description.
     assert_eq!(
-        fx.ok(&["new", "Plans/plan.md", "--title", "The Plan", "--content", "## Goals\n\n- [ ] Ship it\n- [ ] Tell people\n\n## Notes\n\nNone yet."]),
-        "Created document: Plans/plan.md\n"
+        fx.ok(&["new", "Plans/", "--title", "The Plan", "--content", "## Goals\n\n- [ ] Ship it\n- [ ] Tell people\n\n## Notes\n\nNone yet."]),
+        "Created document: Plans/the-plan.md\n"
     );
-    assert_eq!(fx.docs_file("Plans/plan.md"), "# The Plan\n\n## Goals\n\n- [ ] Ship it\n- [ ] Tell people\n\n## Notes\n\nNone yet.\n");
+    assert_eq!(fx.docs_file("Plans/the-plan.md"), "# The Plan\n\n## Goals\n\n- [ ] Ship it\n- [ ] Tell people\n\n## Notes\n\nNone yet.\n");
     fx.ok_in(&["new", "Plans/piped.md"], Some("Piped body."));
     assert_eq!(fx.docs_file("Plans/piped.md"), "# Piped\n\nPiped body.\n");
     assert_eq!(fx.ok(&["new", "Research", "--content", "Background reading"]), "Created folder: Research\n");
@@ -227,90 +227,100 @@ fn every_docs_command_works_through_the_hub() {
     assert_eq!(fx.code(&["new", "Research/r.md"]), 3, "an existing document is invalid");
 
     // read: whole, one section, head/tail, JSON.
-    assert!(fx.ok(&["read", "Plans/plan.md"]).starts_with("# The Plan\n"));
-    assert_eq!(fx.ok(&["read", "Plans/plan.md", "--section", "## Notes"]), "## Notes\n\nNone yet.\n");
-    assert_eq!(fx.ok(&["read", "Plans/plan.md", "--head", "1"]), "# The Plan\n");
-    assert_eq!(fx.ok(&["read", "Plans/plan.md", "--tail", "1"]), "None yet.\n");
-    let read = fx.json(&["read", "Plans/plan.md"]);
-    assert_eq!((read["title"].as_str(), read["path"].as_str()), (Some("The Plan"), Some("Plans/plan.md")));
+    assert!(fx.ok(&["read", "Plans/the-plan.md"]).starts_with("# The Plan\n"));
+    assert_eq!(fx.ok(&["read", "Plans/the-plan.md", "--section", "## Notes"]), "## Notes\n\nNone yet.\n");
+    assert_eq!(fx.ok(&["read", "Plans/the-plan.md", "--head", "1"]), "# The Plan\n");
+    assert_eq!(fx.ok(&["read", "Plans/the-plan.md", "--tail", "1"]), "None yet.\n");
+    let read = fx.json(&["read", "Plans/the-plan.md"]);
+    assert_eq!((read["title"].as_str(), read["path"].as_str()), (Some("The Plan"), Some("Plans/the-plan.md")));
 
     // Frontmatter for the section commands to keep.
-    fx.ok(&["write", "Plans/plan.md", "--content", "---\nstatus: draft\n---\n# The Plan\n\n## Goals\n\n- [ ] Ship it\n- [ ] Tell people\n\n## Notes\n\nNone yet.\n"]);
+    fx.ok(&["write", "Plans/the-plan.md", "--content", "---\nstatus: draft\n---\n# The Plan\n\n## Goals\n\n- [ ] Ship it\n- [ ] Tell people\n\n## Notes\n\nNone yet.\n"]);
 
     // write a section, append/prepend to a section and to the document: the
     // frontmatter and the H1 stay put.
-    fx.ok(&["write", "Plans/plan.md", "--section", "## Notes", "--content", "Rewritten."]);
-    fx.ok(&["append", "Plans/plan.md", "--section", "## Goals", "--content", "- [x] Plan it"]);
-    fx.ok(&["prepend", "Plans/plan.md", "--section", "## Notes", "--content", "First note."]);
-    fx.ok_in(&["append", "Plans/plan.md"], Some("## Later\n\nAt the end."));
-    fx.ok(&["prepend", "Plans/plan.md", "--content", "> Summary."]);
-    let text = fx.docs_file("Plans/plan.md");
+    fx.ok(&["write", "Plans/the-plan.md", "--section", "## Notes", "--content", "Rewritten."]);
+    fx.ok(&["append", "Plans/the-plan.md", "--section", "## Goals", "--content", "- [x] Plan it"]);
+    fx.ok(&["prepend", "Plans/the-plan.md", "--section", "## Notes", "--content", "First note."]);
+    fx.ok_in(&["append", "Plans/the-plan.md"], Some("## Later\n\nAt the end."));
+    fx.ok(&["prepend", "Plans/the-plan.md", "--content", "> Summary."]);
+    let text = fx.docs_file("Plans/the-plan.md");
     assert!(text.starts_with("---\nstatus: draft\n---\n\n# The Plan\n\n> Summary.\n\n## Goals"), "{text}");
     assert!(text.contains("- [ ] Tell people\n- [x] Plan it\n\n## Notes"), "{text}");
     assert!(text.contains("## Notes\n\nFirst note.\n\nRewritten.\n"), "{text}");
     assert!(text.ends_with("At the end.\n"), "{text}");
 
     // rm a section keeps the rest (frontmatter and H1 included).
-    fx.ok(&["rm", "Plans/plan.md", "--section", "## Later"]);
-    let text = fx.docs_file("Plans/plan.md");
+    fx.ok(&["rm", "Plans/the-plan.md", "--section", "## Later"]);
+    let text = fx.docs_file("Plans/the-plan.md");
     assert!(!text.contains("At the end.") && text.starts_with("---\nstatus: draft\n---\n") && text.contains("# The Plan"), "{text}");
 
     // write the whole document without an H1 or frontmatter: both kept.
     fx.ok(&["write", "Plans/piped.md", "--content", "Replaced."]);
     assert_eq!(fx.docs_file("Plans/piped.md"), "# Piped\n\nReplaced.\n");
-    fx.ok(&["write", "Plans/piped.md", "--content", "Again.", "--title", "Renamed"]);
-    assert_eq!(fx.docs_file("Plans/piped.md"), "# Renamed\n\nAgain.\n");
+    // A new title renames the file, and the answer says so; the old path
+    // names the new one.
+    let renamed = fx.ok(&["write", "Plans/piped.md", "--content", "Again.", "--title", "Renamed"]);
+    assert!(renamed.contains("Plans/renamed.md") && renamed.contains("Renamed from Plans/piped.md"), "{renamed}");
+    assert_eq!(fx.docs_file("Plans/renamed.md"), "# Renamed\n\nAgain.\n");
+    assert!(!fx.home.join("projects/demo/docs/Plans/piped.md").exists());
+    let old = fx.docs(&["read", "Plans/piped.md"], None);
+    assert_eq!(old.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&old.stderr).contains("Plans/renamed.md"), "{}", String::from_utf8_lossy(&old.stderr));
+    let old = fx.docs(&["read", "Plans/piped.md", "--agent"], None);
+    let err: serde_json::Value = serde_json::from_slice(&old.stderr).unwrap();
+    assert_eq!(err["error"]["moved_to"], "Plans/renamed.md");
 
     // tasks, check, uncheck.
-    assert_eq!(fx.ok(&["tasks", "Plans/plan.md", "--pending"]), "[ ] Ship it\n[ ] Tell people\n");
-    fx.ok(&["check", "Plans/plan.md", "ship"]);
-    fx.ok(&["uncheck", "Plans/plan.md", "Plan it", "--section", "## Goals"]);
-    assert_eq!(fx.ok(&["tasks", "Plans/plan.md"]), "[x] Ship it\n[ ] Tell people\n[ ] Plan it\n");
-    assert_eq!(fx.ok(&["tasks", "Plans/", "--pending"]), "Plans/plan.md: [ ] Tell people\nPlans/plan.md: [ ] Plan it\n");
-    let tasks = fx.json(&["tasks", "Plans/plan.md"]);
+    assert_eq!(fx.ok(&["tasks", "Plans/the-plan.md", "--pending"]), "[ ] Ship it\n[ ] Tell people\n");
+    fx.ok(&["check", "Plans/the-plan.md", "ship"]);
+    fx.ok(&["uncheck", "Plans/the-plan.md", "Plan it", "--section", "## Goals"]);
+    assert_eq!(fx.ok(&["tasks", "Plans/the-plan.md"]), "[x] Ship it\n[ ] Tell people\n[ ] Plan it\n");
+    assert_eq!(fx.ok(&["tasks", "Plans/", "--pending"]), "Plans/the-plan.md: [ ] Tell people\nPlans/the-plan.md: [ ] Plan it\n");
+    let tasks = fx.json(&["tasks", "Plans/the-plan.md"]);
     assert_eq!(tasks[0]["checked"], true);
-    assert_eq!(fx.code(&["check", "Plans/plan.md", "nothing like it"]), 2);
-    assert_eq!(fx.code(&["check", "Plans/plan.md", "t"]), 3, "more than one task matches");
+    assert_eq!(fx.code(&["check", "Plans/the-plan.md", "nothing like it"]), 2);
+    assert_eq!(fx.code(&["check", "Plans/the-plan.md", "t"]), 3, "more than one task matches");
 
     // ls: folders then documents, stats, a document's headings, JSON.
     let root = fx.ok(&["ls"]);
     assert!(root.contains("Plans/\n") && root.contains("Research/\n") && root.contains("README.md\n"), "{root}");
-    assert_eq!(fx.ok(&["ls", "Plans"]), "piped.md\nplan.md\n");
+    assert_eq!(fx.ok(&["ls", "Plans"]), "renamed.md\nthe-plan.md\n");
     let stats = fx.ok(&["ls", "Plans", "--stats"]);
     assert!(stats.contains("lines") && stats.contains("2 documents"), "{stats}");
-    assert_eq!(fx.ok(&["ls", "Plans/plan.md"]), "# The Plan\n## Goals\n## Notes\n");
-    assert!(fx.ok(&["ls", "Plans/plan.md", "--stats"]).contains("## Goals"));
+    assert_eq!(fx.ok(&["ls", "Plans/the-plan.md"]), "# The Plan\n## Goals\n## Notes\n");
+    assert!(fx.ok(&["ls", "Plans/the-plan.md", "--stats"]).contains("## Goals"));
     let ls = fx.json(&["ls", "Plans", "--stats"]);
     assert_eq!(ls[0]["type"], "document");
     assert!(ls[0]["words"].as_u64().unwrap() > 0);
 
     // tree.
     let tree = fx.ok(&["tree", "--documents"]);
-    assert!(tree.contains("├── Plans/") && tree.contains("│   ├── piped.md") && tree.contains("README.md"), "{tree}");
+    assert!(tree.contains("├── Plans/") && tree.contains("│   ├── renamed.md") && tree.contains("README.md"), "{tree}");
     assert!(!fx.ok(&["tree"]).contains("README.md"));
-    assert!(!fx.ok(&["tree", "--documents", "-L", "1"]).contains("piped.md"));
+    assert!(!fx.ok(&["tree", "--documents", "-L", "1"]).contains("renamed.md"));
     let tree = fx.json(&["tree", "Plans", "--documents"]);
     assert_eq!(tree[0]["kind"], "Document");
 
     // cat.
     let cat = fx.ok(&["cat", "Plans/", "--headers"]);
-    assert!(cat.starts_with("--- Plans/piped.md ---\n\n# Renamed") && cat.contains("--- Plans/plan.md ---"), "{cat}");
-    let cat = fx.json(&["cat", "Plans/piped.md", "Research/r.md"]);
+    assert!(cat.starts_with("--- Plans/renamed.md ---\n\n# Renamed") && cat.contains("--- Plans/the-plan.md ---"), "{cat}");
+    let cat = fx.json(&["cat", "Plans/renamed.md", "Research/r.md"]);
     assert_eq!(cat.as_array().unwrap().len(), 2);
 
     // search.
-    let line = fx.docs_file("Plans/plan.md").lines().position(|l| l == "Rewritten.").unwrap() + 1;
-    let hit = format!("Plans/plan.md:{line}: Rewritten.\n");
+    let line = fx.docs_file("Plans/the-plan.md").lines().position(|l| l == "Rewritten.").unwrap() + 1;
+    let hit = format!("Plans/the-plan.md:{line}: Rewritten.\n");
     assert_eq!(fx.ok(&["search", "rewritten"]), hit);
     assert_eq!(fx.ok(&["search", "R[a-z]+en\\.", "--regex", "--folder", "Plans"]), hit);
-    assert_eq!(fx.ok(&["search", "Again", "--document", "Plans/plan.md"]), "");
+    assert_eq!(fx.ok(&["search", "Again", "--document", "Plans/the-plan.md"]), "");
     let found = fx.json(&["search", "again"]);
-    assert_eq!(found[0]["path"], "Plans/piped.md");
+    assert_eq!(found[0]["path"], "Plans/renamed.md");
     assert_eq!(fx.code(&["search", "(", "--regex"]), 3);
 
     // mv, cp, rm.
-    assert_eq!(fx.ok(&["mv", "Plans/piped.md", "Research/"]), "Moved Plans/piped.md → Research\n");
-    fx.ok(&["cp", "Research/piped.md", "Plans/copy.md"]);
+    assert_eq!(fx.ok(&["mv", "Plans/renamed.md", "Research/"]), "Moved Plans/renamed.md → Research\n");
+    fx.ok(&["cp", "Research/renamed.md", "Plans/copy.md"]);
     assert_eq!(fx.docs_file("Plans/copy.md"), "# Renamed\n\nAgain.\n");
     fx.ok(&["rm", "Plans/copy.md"]);
     assert!(!fx.home.join("projects/demo/docs/Plans/copy.md").exists());
@@ -331,16 +341,16 @@ fn every_docs_command_works_through_the_hub() {
     };
     let out = fx.docs_env(&["edit", "Research/r.md"], None, &[("EDITOR", editor.to_str().unwrap())]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(fx.docs_file("Research/r.md"), "# Edited\n\nBy the editor.\n");
+    assert_eq!(fx.docs_file("Research/edited.md"), "# Edited\n\nBy the editor.\n");
 
     // open: announced (no app launched here); a missing path is not found.
-    assert!(fx.ok(&["open", "Plans/plan.md", "--no-launch"]).contains("Plans/plan.md"));
+    assert!(fx.ok(&["open", "Plans/the-plan.md", "--no-launch"]).contains("Plans/the-plan.md"));
     assert_eq!(fx.code(&["open", "Nope.md", "--no-launch"]), 2);
 
     // diff: the uncommitted change (manual sync), new files included.
     let diff = fx.ok(&["diff"]);
-    assert!(diff.contains("Plans/plan.md") && diff.contains("+Rewritten."), "{diff}");
-    let one = fx.ok(&["diff", "Research/r.md"]);
+    assert!(diff.contains("Plans/the-plan.md") && diff.contains("+Rewritten."), "{diff}");
+    let one = fx.ok(&["diff", "Research/edited.md"]);
     assert!(one.contains("+By the editor.") && !one.contains("plan.md"), "{one}");
     assert!(fx.json(&["diff"])["diff"].as_str().unwrap().contains("Rewritten."));
 
@@ -350,11 +360,29 @@ fn every_docs_command_works_through_the_hub() {
     assert_eq!(fx.ok(&["diff"]), "");
     let log = fx.ok(&["log"]);
     assert!(log.lines().count() >= 2, "{log}");
-    let commits = fx.json(&["log", "Plans/plan.md", "-n", "1"]);
+    let commits = fx.json(&["log", "Plans/the-plan.md", "-n", "1"]);
     assert_eq!(commits.as_array().unwrap().len(), 1);
-    assert!(commits[0]["paths"].as_array().unwrap().iter().any(|p| p == "Plans/plan.md"), "{commits}");
-    let pushed = fx.git(&fx.root.join("origin.git"), &["show", "docs/planning:Plans/plan.md"]);
+    assert!(commits[0]["paths"].as_array().unwrap().iter().any(|p| p == "Plans/the-plan.md"), "{commits}");
+    let pushed = fx.git(&fx.root.join("origin.git"), &["show", "docs/planning:Plans/the-plan.md"]);
     assert!(pushed.contains("Rewritten."), "{pushed}");
+
+    // A new title keeps the document's history, and the links to it.
+    fx.ok(&["new", "Notes.md", "--content", "See [the plan](Plans/the-plan.md)."]);
+    fx.ok(&["sync", "now"]);
+    let json = fx.json(&["write", "Plans/the-plan.md", "--title", "The Road Ahead", "--content", "Shorter."]);
+    assert_eq!((json["path"].as_str(), json["renamed_from"].as_str()), (Some("Plans/the-road-ahead.md"), Some("Plans/the-plan.md")), "{json}");
+    assert_eq!(fx.docs_file("Notes.md"), "# Notes\n\nSee [the plan](Plans/the-road-ahead.md).\n");
+    fx.ok(&["sync", "now"]);
+    let log = fx.json(&["log", "Plans/the-road-ahead.md"]);
+    assert!(log.as_array().unwrap().len() >= 3, "the history from before the rename is there: {log}");
+
+    // Made under a name that isn't its title's: saved under the title's, and
+    // both outputs say so. A name in use gets a free one.
+    let made = fx.ok(&["new", "Plans/api.md", "--title", "API design"]);
+    assert!(made.starts_with("Created document: Plans/api-design.md\n") && made.contains("Not Plans/api.md"), "{made}");
+    let made = fx.json(&["new", "Plans/", "--title", "API design"]);
+    assert_eq!((made["path"].as_str(), made["ok"].as_bool()), (Some("Plans/api-design-1.md"), Some(true)), "{made}");
+    assert_eq!(fx.docs_file("Plans/api-design.md"), "# API design\n");
 
     // pause / resume.
     assert_eq!(fx.json(&["sync", "pause"])["paused"], true);
@@ -365,10 +393,10 @@ fn every_docs_command_works_through_the_hub() {
     assert_eq!(missing.status.code(), Some(2));
     let err: serde_json::Value = serde_json::from_slice(&missing.stderr).unwrap();
     assert_eq!(err["error"]["kind"], "not_found");
-    assert_eq!(fx.code(&["read", "Plans/plan.md", "--section", "## Missing"]), 2);
+    assert_eq!(fx.code(&["read", "Plans/the-road-ahead.md", "--section", "## Missing"]), 2);
     assert_eq!(fx.code(&["read"]), 3);
     assert_eq!(fx.code(&["frobnicate"]), 3);
-    assert_eq!(fx.code(&["write", "Plans/plan.md"]), 3, "no content");
+    assert_eq!(fx.code(&["write", "Plans/the-road-ahead.md"]), 3, "no content");
     assert_eq!(fx.code(&["write", "Plans/nope.md", "--content", "x"]), 2);
     assert_eq!(fx.code(&["read", "../outside.md"]), 3);
 

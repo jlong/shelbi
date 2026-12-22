@@ -147,6 +147,15 @@ paths on every `cargo test`.
   twice a second), the slow note after 10 seconds, and a failure's step and
   reason over Back and Try Again. The desktop marks a waiting step with a
   ring; the TUI leaves it blank and spins the braille frames.
+- **A document's file is named after its title** (`docs-filename-follows-title`):
+  the hub renames it, so both clients only follow. The TUI's `n` asks for a
+  title; the desktop makes `Untitled.md` and the name typed over its row is its
+  title. The desktop's saves while typing (`SaveKind::Typing`) let the hub wait
+  for the title to rest before it renames the file; ⌘S, leaving the document and
+  the TUI's `$EDITOR` rename it at once (`SaveKind::Edited`). Both keep the
+  open document, the selection and the open folders on what moved
+  (`DocsTree::follow`), and open an old path (`docs:` link) where the document
+  is now.
 - **The document editor's keys** (`docs-contextstore-shortcuts`): the desktop
   edits a document in place (`views/doc_editor`, over
   `shelbi_app::markdown_edit`) and takes ContextStore's typed triggers and
