@@ -666,32 +666,32 @@ Umbrella **`tracker-matching-rules`** on the `task` workflow (branch `jlong/trac
 
 **Why GitHub first:** the repo-scan strategy needs no query compilation, so the first backend proves the model, the index changes, holding and explaining with the least new API surface, and it's the tracker this project runs on. Linear second keeps its legacy-compatibility proof in one focused child.
 
-- [ ] **tmr-model**: the rule model, no behavior change.
+- [x] **tmr-model**: the rule model, no behavior change.
   - `shelbi_core::matching`: `BoardRule`, `Condition`, `FieldCondition`, `Value`, shorthand `Deserialize` and shortest-form `Serialize`; `IssueTrackerConfig.rules` (omitted when empty; `is_default` unchanged for configs without it).
   - Validation for every `config lint` code that doesn't need the tracker; field availability per backend.
   - `effective_rules()` with the legacy Linear normalization (D10).
   - `evaluate`, `explain`, attribute resolution (D8), creation-field derivation and "creatable" (3.2), all over `IssueFacts` + `Resolution`.
   - Tests: YAML round trips of every 1.5 example (shorthand in, same shorthand out); legacy configs normalize to rules whose evaluation equals today's `matches_filters` on a truth table; a property test that `evaluate` equals a naive interpreter; D2 membership cases (no include rules; exclude wins regardless of order; disabled rules ignored).
-- [ ] **tmr-github-board**: rules on GitHub, repo-scan strategy (needs tmr-model).
+- [x] **tmr-github-board**: rules on GitHub, repo-scan strategy (needs tmr-model).
   - Node fields `author`, `milestone`, `issueType` (and `projectItems` when a rule uses `project`); the GitHub resolver (labels by `labels(query:)`, assignable users, milestones, projects, issue types) with `github-rules.json` cache keyed by the rules.
   - Scan cache `tracker-scan.json`; `board-index.json` rows gain `matched` and `held`; the index identity gains a rules fingerprint (a rules change re-evaluates from the scan cache, no API call; a scan cache from another repo or schema reads cold).
   - Deltas and reconcile evaluate; done history paging with the 4-page cap; holding (D14) from the assignment overlay, review slots and status category; `left` list; reaper and destructive poller paths treat unmatched as distinct from gone (D15).
   - `issue-joined-board` / `issue-left-board` / `board-rules changed` events; failing-closed exclude rules (D17).
   - Acceptance: with the user's rules on the `gh` stub, the index holds exactly the expected issues; relabelling an issue out of a rule removes it on the next delta; an active one is held and released on done; a rules edit republishes without a `gh` call; an idle board's `gh-requests.log` rate is unchanged from before (one point per quiet tick).
-- [ ] **tmr-why**: explain (needs tmr-github-board).
+- [x] **tmr-why**: explain (needs tmr-github-board).
   - `shelbi issue why` with every outcome in section 5, text and JSON; the issue pane line and expandable trace in both clients; `parity.md` rows.
   - Acceptance: each 3.x edge (held, excluded, out of scope, local, PR, unknown reference) has a test asserting its wording.
-- [ ] **tmr-cli**: `shelbi tracker rules …` and lint (needs tmr-github-board).
+- [x] **tmr-cli**: `shelbi tracker rules …` and lint (needs tmr-github-board).
   - Every subcommand in 4.5, writing through `yaml_edit` (comments preserved); `rules test` preview; tracker-backed lint codes with the offline downgrade; `doctor` additions.
   - Acceptance: `add`, `mv`, `off`, `cp`, `rm`, `rename` round-trip a hand-commented `project.yaml` without losing comments; `rules test` on the stub prints per-rule, total and overlap counts.
-- [ ] **tmr-create**: new issues match their rule (needs tmr-model; GitHub here, Linear in tmr-linear).
+- [x] **tmr-create**: new issues match their rule (needs tmr-model; GitHub here, Linear in tmr-linear).
   - `issue add --rule`, `--allow-unmatched`; derivation applied to the GitHub create (labels, assignee, milestone, type, project add when scoped); pre-flight refusal; post-create evaluation warning; `issue track` uses the same path; New Issue's rule picker and refusal message in both clients.
   - Acceptance: creating under each of the user's rules yields an issue that matches it; a rule with `author: sam` is skipped for the default and refused with `--rule`; a stub that drops the label produces the warning.
-- [ ] **tmr-linear**: rules on Linear (needs tmr-model, tmr-create).
+- [x] **tmr-linear**: rules on Linear (needs tmr-model, tmr-create).
   - Compiler to one `IssueFilter` (D13) including exclusions by De Morgan; the resolver generalized from `resolve_filters` (projects, labels incl. groups, members, cycles, states, milestones) and the `linear.json` cache keyed by rules; cold, closed, search, `poll_changes` use it; the delta evaluates; cycle rollover re-read; Linear creation derivation (today's create input for legacy configs, asserted).
   - `tracker linear connect` writes a rule instead of legacy fields; `tracker rules migrate`.
   - Acceptance: for every legacy config shape, the compiled filter is equivalent to today's `visible_filter` (FakeLinear returns the same issue set), and the create input is identical; the user's rules compile to one query (a FakeLinear call count of 1 per cold read).
-- [ ] **tmr-settings-desktop**: the Board rules card, rule builder, pickers, live preview, connect-flow presets (needs tmr-why, tmr-cli, tmr-linear).
+- [x] **tmr-settings-desktop**: the Board rules card, rule builder, pickers, live preview, connect-flow presets (needs tmr-why, tmr-cli, tmr-linear).
   - Shared state and summaries in `shelbi_app::settings::board_rules`; `TrackerService` operations for add, edit, reorder, toggle, duplicate, delete; Linear filter selects removed with first-save migration notice.
   - Acceptance: visual check light and dark of the list, builder, an exclude rule, a failing-closed rule; the registry smoke test passes; a desktop test drives add, reorder, disable, delete and asserts the YAML.
 - [x] **tmr-settings-tui**: the same in the TUI (can land beside tmr-settings-desktop; shares `board_rules`).
