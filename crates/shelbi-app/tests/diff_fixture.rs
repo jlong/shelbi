@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use shelbi_app::diff::backend::{answer, DiffBackend, DiffOp, DiffReply, DiffRequest, DiffTarget, HostBackend, TargetKind};
 use shelbi_app::diff::comments::{Anchor, Author, Comment, CommentOp};
-use shelbi_app::diff::git::{collect, HostGit, RawChangeset};
+use shelbi_app::diff::git::{collect, read_image, HostGit, RawChangeset};
+use shelbi_app::diff::image::{DiffImage, ImageFormat, ImageSetup, ImageSpec, MAX_IMAGE_BYTES};
 use shelbi_app::diff::model::{Changeset, CommitScope, Eol, FileDiff, FileStatus, LineKind, Side};
 use shelbi_app::diff::store::{DiffStore, ViewedOp};
 use shelbi_app::diff::{DiffOptions, DiffSession, Row};
@@ -527,6 +528,18 @@ fn a_far_daemons_answer_survives_the_wire() {
     let DiffReply::Blame(Ok(blame)) = ask(DiffOp::Blame { path: "a.txt".into(), rev: None }) else { panic!() };
     assert_eq!(blame.len(), 10);
 
+    // A picture's bytes, and why there are none.
+    let image = |path: &str, rev: Option<&str>| {
+        let DiffReply::Image(reply) = ask(DiffOp::Image(ImageSpec { path: path.into(), rev: rev.map(str::to_string) }))
+        else {
+            panic!()
+        };
+        reply.map(|bytes| bytes.0)
+    };
+    assert_eq!(image("a.txt", Some(&raw.head)).unwrap(), b"1\n2\n3\n4\n5\n6\n7\n8\n9\nten\n");
+    assert_eq!(image("a.txt", Some(&raw.base)).unwrap(), TEN);
+    assert!(image("../secret.png", None).unwrap_err().contains("isn't a path in the worktree"));
+
     // Comments live on the far machine, keyed by task.
     let DiffReply::Comments(Ok(doc)) = ask(DiffOp::ApplyComment(CommentOp::Add(comment("c1", "a.txt", 10, "ten")))) else {
         panic!()
@@ -661,7 +674,8 @@ fn session_on(repo: &Repo, store: &Path, kind: TargetKind, watch: Option<Duratio
         DiffStore::at(store),
         no_agent(),
     ));
-    let (options, woken) = options(watch);
+    let (mut options, woken) = options(watch);
+    options.target = target_of(kind);
     (DiffSession::open(move || Ok(backend), options), woken)
 }
 
@@ -1002,4 +1016,145 @@ fn an_open_prs_base_takes_over_from_the_workflows() {
     assert_eq!(paths(&s), ["mine.txt", "sibling.txt"]);
     let header = s.state().base_header();
     assert_eq!((header.is_default, header.note.as_str()), (true, "PR #42 base · default"));
+}
+
+/// A picture that's only a header: nothing here decodes one.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    b.extend(width.to_be_bytes());
+    b.extend(height.to_be_bytes());
+    // Not text in any encoding.
+    b.extend([0, 0xff, 0xfe, b'\r', b'\n', 0]);
+    b
+}
+
+fn spec(path: &str, rev: Option<&str>) -> ImageSpec {
+    ImageSpec { path: path.into(), rev: rev.map(str::to_string) }
+}
+
+#[test]
+fn a_changed_images_versions_are_read_whole() {
+    let repo = Repo::with_base(&[("art/a b.png", &png(1, 1))]);
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    repo.write("art/a b.png", png(2, 2));
+    let head = repo.commit("redraw");
+    repo.write("art/a b.png", png(3, 3));
+    let git = repo.runner();
+    assert_eq!(read_image(&git, &spec("art/a b.png", Some(&base))).unwrap(), png(1, 1));
+    assert_eq!(read_image(&git, &spec("art/a b.png", Some(&head))).unwrap(), png(2, 2));
+    assert_eq!(read_image(&git, &spec("art/a b.png", None)).unwrap(), png(3, 3));
+}
+
+#[test]
+fn an_image_read_stays_in_the_worktree_and_within_its_limit() {
+    let repo = Repo::with_base(&[("a.png", &png(1, 1))]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let git = repo.runner();
+    let why = |path: &str, rev: Option<&str>| read_image(&git, &spec(path, rev)).unwrap_err();
+    for path in ["../a.png", "/etc/hosts", "", "art/../../a.png", "a\0b"] {
+        assert!(why(path, None).contains("isn't a path in the worktree"), "{path:?}");
+    }
+    for rev in ["--output=x", "HEAD", "main", ""] {
+        assert!(why("a.png", Some(rev)).contains("isn't a commit id"), "{rev:?}");
+    }
+    assert!(!why("none.png", Some(&head)).is_empty());
+    assert!(!why("none.png", None).is_empty());
+    fs::create_dir(repo.path.join("dir.png")).unwrap();
+    assert!(!why("dir.png", None).is_empty());
+
+    repo.write("big.png", vec![0u8; MAX_IMAGE_BYTES + 1]);
+    assert!(why("big.png", None).contains("too large"));
+    let big = repo.commit("big");
+    assert!(why("big.png", Some(&big)).contains("too large"));
+}
+
+#[test]
+#[cfg(unix)]
+fn an_image_read_doesnt_follow_a_link_out_of_the_worktree() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("secret.png"), png(9, 9)).unwrap();
+    let repo = Repo::with_base(&[("a.png", &png(1, 1))]);
+    std::os::unix::fs::symlink(elsewhere.path().join("secret.png"), repo.path.join("link.png")).unwrap();
+    assert!(read_image(&repo.runner(), &spec("link.png", None)).is_err());
+}
+
+#[test]
+#[cfg(unix)] // over ssh: unsupported from a Windows hub
+fn an_image_reads_the_same_over_ssh() {
+    fake_ssh();
+    let repo = Repo::with_base(&[("it's a.png", &png(1, 1))]);
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    repo.write("it's a.png", png(2, 2));
+    repo.write("big.png", vec![0u8; MAX_IMAGE_BYTES + 1]);
+    let ssh = HostGit { host: Host::Ssh { host: "fixture-host".into() }, worktree: repo.path.to_string_lossy().into_owned() };
+    assert_eq!(read_image(&ssh, &spec("it's a.png", Some(&base))).unwrap(), png(1, 1));
+    assert_eq!(read_image(&ssh, &spec("it's a.png", None)).unwrap(), png(2, 2));
+    assert!(read_image(&ssh, &spec("big.png", None)).unwrap_err().contains("too large"));
+    assert!(!read_image(&ssh, &spec("none.png", None)).unwrap_err().is_empty());
+}
+
+#[test]
+fn a_session_shows_images_from_each_side_of_every_scope() {
+    let repo = Repo::with_base(&[("both.png", &png(10, 10)), ("gone.png", &png(11, 11))]);
+    repo.write("both.png", png(20, 20));
+    let sha = repo.commit("redraw");
+    repo.write("both.png", png(30, 30));
+    repo.write("new.png", png(31, 31));
+    fs::remove_file(repo.path.join("gone.png")).unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let setup =
+        || Some(ImageSetup { width: 800.0, row: 10.0, gap: 10.0, max_side: 1_000, formats: &[ImageFormat::Png] });
+    /// Each previewed file with its widths, before and after.
+    fn sides(s: &DiffSession) -> Vec<(String, Option<u32>, Option<u32>)> {
+        let state = s.state();
+        let width = |image: Option<&DiffImage>| image.map(|i| i.width);
+        let files = state.changeset().files.iter().enumerate();
+        let mut sides: Vec<_> = files
+            .filter_map(|(i, f)| {
+                let preview = state.image_preview(i as u32)?;
+                Some((f.path.clone(), width(preview.old.image()), width(preview.new.image())))
+            })
+            .collect();
+        sides.sort();
+        sides
+    }
+    let show = |kind: TargetKind, scope: CommitScope, expected: &[(&str, Option<u32>, Option<u32>)]| {
+        let (mut s, _) = session_on(&repo, store.path(), kind, None);
+        wait(&mut s, "the changeset", |s| !s.state().loading());
+        if scope != CommitScope::All {
+            let effects = s.state_mut().choose_scope(scope.clone());
+            s.carry_out(effects);
+            wait(&mut s, "the scope", |s| s.state().changeset().scope == scope);
+        }
+        s.state_mut().set_viewport(60);
+        s.set_images(setup());
+        wait(&mut s, "the images", |s| sides(s).len() == expected.len());
+        let expected: Vec<_> = expected.iter().map(|(p, a, b)| (p.to_string(), *a, *b)).collect();
+        assert_eq!(sides(&s), expected, "{kind:?} {scope:?}");
+        s
+    };
+    show(TargetKind::Review, CommitScope::All, &[("both.png", Some(10), Some(20))]);
+    show(TargetKind::Review, CommitScope::Commit(sha), &[("both.png", Some(10), Some(20))]);
+    let worktree = [("gone.png", Some(11), None), ("new.png", None, Some(31))];
+    show(
+        TargetKind::Workspace,
+        CommitScope::Uncommitted,
+        &[("both.png", Some(20), Some(30)), worktree[0], worktree[1]],
+    );
+    let mut s = show(
+        TargetKind::Workspace,
+        CommitScope::All,
+        &[("both.png", Some(10), Some(30)), worktree[0], worktree[1]],
+    );
+
+    // Edited again while it's on show, the picture follows.
+    repo.write("both.png", png(40, 40));
+    s.refresh();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sides(&s).first().map(|(_, _, new)| *new) != Some(Some(40)) {
+        assert!(Instant::now() < deadline, "the preview kept the old picture: {:?}", sides(&s));
+        s.poll();
+        s.set_images(setup());
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

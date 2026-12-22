@@ -67,6 +67,7 @@ pub enum PaletteStep {
 /// (the moves are all faster on their keys).
 const COMMANDS: &[DiffAction] = &[
     DiffAction::ToggleSplit,
+    DiffAction::ToggleImageMode,
     DiffAction::NextHunkFilter,
     DiffAction::ToggleBlame,
     DiffAction::ReplyOrRefresh,

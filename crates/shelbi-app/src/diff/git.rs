@@ -17,11 +17,13 @@
 //! - **One commit**: its first parent to it.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use shelbi_core::Host;
 
+use super::image::{too_large, ImageSpec, MAX_IMAGE_BYTES};
 use super::model::{Changeset, CommitInfo, CommitScope, FileDiff, FileStatus, Fnv};
 use super::parse::parse_patch;
 use super::TargetKind;
@@ -41,7 +43,14 @@ pub const MAX_COMMITS: usize = 500;
 pub trait GitRunner: Send + Sync {
     /// Run `git <args>` and return stdout (bytes that aren't UTF-8 read as
     /// U+FFFD) when the exit status is one of `ok`.
-    fn git(&self, args: &[String], ok: &[i32]) -> Result<String, String>;
+    fn git(&self, args: &[String], ok: &[i32]) -> Result<String, String> {
+        Ok(String::from_utf8_lossy(&self.git_bytes(args, ok)?).into_owned())
+    }
+    /// [`Self::git`], with stdout as it came.
+    fn git_bytes(&self, args: &[String], ok: &[i32]) -> Result<Vec<u8>, String>;
+    /// The worktree's file at `path`, when it's a file (not a link to one) of
+    /// at most `max` bytes.
+    fn read_file(&self, path: &str, max: usize) -> Result<Vec<u8>, String>;
     /// Run `git <args>` with `input` on its stdin, requiring success. Over the
     /// same path as [`Self::git`], so a patch's line breaks survive SSH.
     fn git_with_input(&self, args: &[String], input: &str) -> Result<String, String>;
@@ -55,8 +64,14 @@ pub struct HostGit {
     pub worktree: String,
 }
 
+/// Print the file `$1`, a byte past `$2` of it so too much shows. A link isn't
+/// followed out of the worktree.
+const READ_FILE: &str = r#"[ -f "$1" ] && [ ! -L "$1" ] || exit 3; exec head -c "$2" "$1""#;
+
+const NOT_A_FILE: &str = "it isn't in the worktree any more";
+
 impl GitRunner for HostGit {
-    fn git(&self, args: &[String], ok: &[i32]) -> Result<String, String> {
+    fn git_bytes(&self, args: &[String], ok: &[i32]) -> Result<Vec<u8>, String> {
         let mut argv: Vec<String> = vec!["git".into(), "-C".into(), self.worktree.clone()];
         argv.extend(pinned_config());
         argv.extend_from_slice(args);
@@ -64,13 +79,35 @@ impl GitRunner for HostGit {
             .map_err(|e| format!("git {}: {e}", args.first().map_or("", String::as_str)))?;
         let code = out.status.code();
         if code.is_some_and(|c| ok.contains(&c)) {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            return Ok(out.stdout);
         }
         Err(format!(
             "git {} failed: {}",
             args.first().map_or("", String::as_str),
             shelbi_ssh::describe_failure(&self.host, &out).trim()
         ))
+    }
+
+    fn read_file(&self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        let full = format!("{}/{path}", self.worktree);
+        if !self.host.is_ssh() {
+            let about = std::fs::symlink_metadata(&full).map_err(|_| NOT_A_FILE.to_string())?;
+            if !about.is_file() {
+                return Err(NOT_A_FILE.to_string());
+            }
+            if about.len() > max as u64 {
+                return Err(too_large(about.len() as usize));
+            }
+            return std::fs::read(&full).map_err(|e| e.to_string());
+        }
+        let argv = ["sh", "-c", READ_FILE, "sh", &full, &(max + 1).to_string()].map(str::to_string);
+        let out = shelbi_ssh::run_with_deadline(&self.host, &argv, GIT_DEADLINE).map_err(|e| e.to_string())?;
+        match out.status.code() {
+            Some(0) if out.stdout.len() > max => Err(format!("it's too large to show (over {} MB)", max / (1024 * 1024))),
+            Some(0) => Ok(out.stdout),
+            Some(3) => Err(NOT_A_FILE.to_string()),
+            _ => Err(shelbi_ssh::describe_failure(&self.host, &out).trim().to_string()),
+        }
     }
 
     fn git_with_input(&self, args: &[String], input: &str) -> Result<String, String> {
@@ -379,6 +416,38 @@ pub fn collect(
         }
     }
     Ok(raw)
+}
+
+/// Read one version of an image: `spec`'s blob as a checkout would write it (so
+/// Git LFS brings the picture and not its pointer), or the worktree's file.
+pub fn read_image(git: &dyn GitRunner, spec: &ImageSpec) -> Result<Vec<u8>, String> {
+    let ImageSpec { path, rev } = spec;
+    // From a client on another machine: nothing outside the worktree, and
+    // nothing git would take as an option.
+    let inside = !path.contains('\0')
+        && !path.is_empty()
+        && Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !inside {
+        return Err(format!("`{path}` isn't a path in the worktree"));
+    }
+    let bytes = match rev {
+        None => git.read_file(path, MAX_IMAGE_BYTES)?,
+        Some(rev) => {
+            if !is_commit_id(rev) {
+                return Err(format!("`{rev}` isn't a commit id"));
+            }
+            let object = format!("{rev}:{path}");
+            let size = capture(git, &["cat-file", "-s", &object])?;
+            match size.parse::<usize>() {
+                Ok(size) if size > MAX_IMAGE_BYTES => return Err(too_large(size)),
+                _ => git.git_bytes(&args(&["cat-file", "--filters", &object]), &[0])?,
+            }
+        }
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(too_large(bytes.len()));
+    }
+    Ok(bytes)
 }
 
 /// Who last changed one line.

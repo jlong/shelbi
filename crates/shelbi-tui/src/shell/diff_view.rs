@@ -10,6 +10,11 @@
 //! (search, a comment, a palette) takes everything. So `Ctrl-p` is the diff's
 //! file palette and Shelbi's own palette stays on `Ctrl-Space`; `Tab` is the hunk
 //! filter, not the panel focus toggle, and the panel stays on `Esc` and `Ctrl-h`.
+//!
+//! **Changed images** draw in the rows, through [`crate::kitty`], where the
+//! terminal has kitty graphics ([`DiffView::set_graphics`]): the view reserves
+//! their cells and the shell writes the escapes after the frame
+//! ([`DiffView::take_placements`]).
 
 mod paint;
 #[cfg(test)]
@@ -32,7 +37,8 @@ use shelbi_app::diff::{
 use shelbi_orchestrator::agent_send;
 use shelbi_state::keymap::{DisplayStyle, Key, KeyChord, Keymaps, Mods};
 
-use self::paint::{layout, paint, Colors, DiffLayout, Paint, NARROW_BELOW};
+use self::paint::{image_button, image_setup, layout, paint, Colors, DiffLayout, Paint, NARROW_BELOW};
+use crate::kitty::{damaged, Graphics, Placement};
 
 /// How long a review's diff waits for its worktree to be checked out, as View
 /// Diff's external tool does ([`shelbi_app::review::diff_load`]).
@@ -92,6 +98,11 @@ pub struct DiffView {
     /// Where the last frame put everything, for the mouse.
     last: Option<DiffLayout>,
     copy: Clipboard,
+    /// The terminal's kitty graphics, when it draws images. Without them a
+    /// changed image is a file row and a notice, and no escape is written.
+    graphics: Option<Graphics>,
+    /// Where the last frame drew changed images.
+    placements: Vec<Placement>,
 }
 
 /// The TUI's loop polls every frame, so nothing has to wake it.
@@ -113,7 +124,19 @@ impl DiffView {
             narrow: None,
             last: None,
             copy: super::copy_to_clipboard,
+            graphics: None,
+            placements: Vec::new(),
         }
+    }
+
+    /// Draw changed images with the terminal's `graphics`, or not (`None`).
+    pub(crate) fn set_graphics(&mut self, graphics: Option<Graphics>) {
+        self.graphics = graphics;
+    }
+
+    /// Where the last frame drew pictures.
+    pub(crate) fn take_placements(&mut self) -> Vec<Placement> {
+        std::mem::take(&mut self.placements)
     }
 
     /// Opens a review's diff: once its worktree holds the task's branch. A slot
@@ -306,10 +329,46 @@ impl DiffView {
                     if title && m.column < at.rows.x + 2 {
                         let effects = self.session.action(DiffAction::ToggleThread);
                         self.carry_out(effects);
+                    } else if self.on_image_button(row, at.rows, m) {
+                        let effects = self.session.action(DiffAction::ToggleImageMode);
+                        self.carry_out(effects);
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Whether a click on `row` is on a preview's mode button.
+    fn on_image_button(&self, row: usize, rows: Rect, m: MouseEvent) -> bool {
+        let state = self.session.state();
+        let Some(Row::Image { file, line: 0 }) = state.table().rows.get(row).copied() else { return false };
+        let area = Rect::new(rows.x, m.row, rows.width, 1);
+        let button = state.image_preview(file).and_then(|preview| image_button(&preview, area));
+        button.is_some_and(|button| contains(button, m.column, m.row))
+    }
+
+    /// The versions in view that turned out not to decode: say so in their
+    /// place.
+    fn drop_damaged_images(&mut self) {
+        let state = self.session.state();
+        let mut files: Vec<u32> = state
+            .visible_rows()
+            .iter()
+            .filter_map(|row| match row {
+                Row::Image { file, .. } => Some(*file),
+                _ => None,
+            })
+            .collect();
+        files.dedup();
+        let damaged: Vec<u64> = files
+            .into_iter()
+            .filter_map(|file| state.image_preview(file))
+            .flat_map(|preview| [preview.old, preview.new])
+            .filter_map(|version| version.image().filter(|image| damaged(image)).map(|image| image.id))
+            .collect();
+        for id in damaged {
+            self.session.state_mut().image_failed(id);
         }
     }
 
@@ -338,6 +397,8 @@ impl DiffView {
         }
         let at = layout(area, self.session.state().file_list_open(), has_header(self.session.state()));
         self.session.state_mut().set_viewport(usize::from(at.rows.height));
+        self.session.set_images(self.graphics.map(|graphics| image_setup(at.rows, graphics)));
+        self.drop_damaged_images();
         // The panel's frame and its margin.
         self.session.state_mut().set_pr_info_height(usize::from(area.height.saturating_sub(4)));
         self.keep_file_in_view(&at);
@@ -351,8 +412,12 @@ impl DiffView {
             focused,
             store_error: self.session.store_error(),
             empty: self.empty,
+            graphics: self.graphics,
         };
-        paint(&p, buf, area, &at, self.list_top)
+        let mut placements = Vec::new();
+        let cursor = paint(&p, buf, area, &at, self.list_top, &mut placements);
+        self.placements = placements;
+        cursor
     }
 
     /// Scroll the list so the current file shows, when the cursor moved it off.

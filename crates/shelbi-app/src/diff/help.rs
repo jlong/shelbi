@@ -66,6 +66,7 @@ pub const SECTIONS: &[(&str, &[DiffAction])] = &[
         "View",
         &[
             DiffAction::ToggleSplit,
+            DiffAction::ToggleImageMode,
             DiffAction::NextHunkFilter,
             DiffAction::PrevHunkFilter,
             DiffAction::ToggleBlame,

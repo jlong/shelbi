@@ -83,7 +83,7 @@ fn figures_lay_out_rows_and_a_caption_or_leave_the_placeholder() {
 #[test]
 fn a_picture_keeps_only_the_rows_nothing_was_drawn_over() {
     let area = Rect::new(0, 0, 20, 10);
-    let p = Placement { path: "a.png".into(), x: 2, y: 1, cols: 6, rows: 8, skip: 0, shown: 8 };
+    let p = Placement { source: Source::File("a.png".into()), x: 2, y: 1, cols: 6, rows: 8, skip: 0, shown: 8 };
     let fresh = || {
         let mut buf = Buffer::empty(area);
         reserve(&mut buf, p.rect());
@@ -128,7 +128,7 @@ fn images_are_sent_once_placed_by_id_moved_and_deleted() {
     let path = png(dir.path(), "a.png", 300, 100);
     let mut images = Images::inline_for_tests();
     images.enable(gfx());
-    let at = |y: u16, skip: u16, shown: u16| Placement { path: path.clone(), x: 4, y, cols: 30, rows: 5, skip, shown };
+    let at = |y: u16, skip: u16, shown: u16| Placement { source: Source::File(path.clone()), x: 4, y, cols: 30, rows: 5, skip, shown };
 
     // The first frame starts the decode and draws nothing yet.
     assert!(images.frame(&[at(3, 0, 5)]).is_empty());
@@ -186,9 +186,72 @@ fn an_image_that_wont_decode_falls_back_to_its_placeholder() {
     assert!(dims(&broken).is_some(), "the header reads");
     let mut images = Images::inline_for_tests();
     images.enable(gfx());
-    let p = Placement { path: broken.clone(), x: 0, y: 0, cols: 4, rows: 2, skip: 0, shown: 2 };
+    let p = Placement { source: Source::File(broken.clone()), x: 0, y: 0, cols: 4, rows: 2, skip: 0, shown: 2 };
     assert!(images.frame(std::slice::from_ref(&p)).is_empty());
     assert_eq!(images.poll(), (true, true), "landed, as a failure");
     assert!(images.frame(&[p]).is_empty(), "never sent");
     assert!(figure("a", &ImageSource::File(broken), 80, gfx()).is_none(), "laid out again as a placeholder");
+}
+
+/// A version of a changed image, in one color.
+fn version(w: u32, h: u32, color: [u8; 4]) -> DiffImage {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(color)))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    DiffImage::read(png).unwrap()
+}
+
+#[test]
+fn an_onion_skin_lays_the_new_version_over_the_old_at_half_strength() {
+    let (old, new) = (version(4, 2, [200, 0, 0, 255]), version(2, 4, [0, 0, 200, 255]));
+    let skin = onion(&old, &new, (100, 100)).unwrap();
+    assert_eq!(skin.dimensions(), (4, 4), "room for both");
+    let near = |at: (u32, u32), color: [u8; 4]| {
+        let got = skin.get_pixel(at.0, at.1).0;
+        assert!(got.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 2), "{at:?}: {got:?}, not {color:?}");
+    };
+    near((0, 0), [100, 0, 100, 255]);
+    near((3, 0), [200, 0, 0, 255]);
+    near((0, 3), [0, 0, 200, 128]);
+    near((3, 3), [0, 0, 0, 0]);
+    // Scaled down, both keep one scale.
+    let small = onion(&version(400, 200, [200, 0, 0, 255]), &version(200, 400, [0, 0, 200, 255]), (100, 100)).unwrap();
+    assert_eq!(small.dimensions(), (100, 100));
+    assert_eq!(small.get_pixel(75, 75).0[3], 0, "neither reaches the far corner");
+    assert_eq!(small.get_pixel(75, 25).0, [200, 0, 0, 255]);
+}
+
+#[test]
+fn a_changed_image_is_sent_from_memory_and_each_mode_is_its_own_picture() {
+    let (old, new) = (version(40, 40, [200, 0, 0, 255]), version(40, 40, [0, 0, 200, 255]));
+    let mut images = Images::inline_for_tests();
+    images.enable(gfx());
+    let at = |source: Source, x: u16| Placement { source, x, y: 1, cols: 4, rows: 2, skip: 0, shown: 2 };
+    let side = [at(Source::Version(old.clone()), 0), at(Source::Version(new.clone()), 10)];
+    images.frame(&side);
+    images.poll();
+    assert_eq!(text(&images.frame(&side)).matches("a=t").count(), 2);
+    let skin = [at(Source::Onion(old, new), 0)];
+    images.frame(&skin);
+    images.poll();
+    let out = text(&images.frame(&skin));
+    assert_eq!(out.matches("a=t").count(), 1);
+    assert_eq!(out.matches("a=d,d=i").count(), 0, "the two before it were taken down as the mode changed");
+}
+
+#[test]
+fn a_damaged_version_is_named_so_the_diff_can_say_so() {
+    // A header whose size reads, with no picture after it.
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend([0, 0, 0, 7, 0, 0, 0, 9]);
+    let broken = DiffImage::read(bytes).unwrap();
+    let good = version(7, 9, [1, 2, 3, 255]);
+    let mut images = Images::inline_for_tests();
+    images.enable(gfx());
+    let p = Placement { source: Source::Onion(good.clone(), broken.clone()), x: 0, y: 0, cols: 1, rows: 1, skip: 0, shown: 1 };
+    images.frame(std::slice::from_ref(&p));
+    assert_eq!(images.poll(), (true, true));
+    assert!(images.frame(&[p]).is_empty(), "never sent");
+    assert!(damaged(&broken) && !damaged(&good));
 }

@@ -1500,3 +1500,230 @@ mod base {
         assert_eq!(d.s.match_count(), 0);
     }
 }
+
+/// Changed images, their files already read.
+mod images {
+    use super::super::image::{DiffImage, ImageFormat, ImageMode, ImageSetup, ImageVersion, IMAGE_HEAD_ROWS};
+    use super::*;
+
+    const IMAGES: &str = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old
++new
+diff --git a/both.png b/both.png
+Binary files a/both.png and b/both.png differ
+diff --git a/new.png b/new.png
+new file mode 100644
+Binary files /dev/null and b/new.png differ
+diff --git a/z.rs b/z.rs
+--- a/z.rs
++++ b/z.rs
+@@ -1 +1 @@
+-was
++is
+";
+    const BOTH: usize = 1;
+    const NEW: usize = 2;
+
+    /// Ten pixels to a row, and room for a picture of 200 beside another.
+    fn setup() -> Option<ImageSetup> {
+        Some(ImageSetup { width: 410.0, row: 10.0, gap: 10.0, max_side: 4_000, formats: &[ImageFormat::Png] })
+    }
+
+    fn png(width: u32, height: u32) -> ImageVersion {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        b.extend(width.to_be_bytes());
+        b.extend(height.to_be_bytes());
+        ImageVersion::Image(DiffImage::read(b).unwrap())
+    }
+
+    fn driver() -> Driver {
+        let mut s = DiffState::new(Author::human("jlong"));
+        s.set_changeset(changeset(IMAGES));
+        s.set_viewport(40);
+        Driver { s, km: keymap() }
+    }
+
+    fn answer(d: &mut Driver, file: usize, versions: [ImageVersion; 2]) {
+        let f = d.s.changeset().files[file].clone();
+        d.s.set_images(&f.path, f.fingerprint, versions);
+    }
+
+    /// Previews on, both files' images read.
+    fn shown() -> Driver {
+        let mut d = driver();
+        d.s.set_image_setup(setup());
+        assert_eq!(d.s.wanted_images().len(), 2);
+        answer(&mut d, BOTH, [png(100, 50), png(100, 60)]);
+        answer(&mut d, NEW, [ImageVersion::Missing, png(20, 20)]);
+        d
+    }
+
+    fn image_rows(d: &Driver, of: usize) -> usize {
+        d.s.table().rows.iter().filter(|r| matches!(r, Row::Image { file, .. } if *file == of as u32)).count()
+    }
+
+    fn notice(d: &Driver, of: usize) -> Option<String> {
+        d.s.table().rows.iter().find_map(|r| match *r {
+            Row::Notice { file, kind } if file == of as u32 => Some(d.s.notice_text(file, kind)),
+            _ => None,
+        })
+    }
+
+    fn goto_image(d: &mut Driver, of: usize, line: u16) {
+        let row = d.s.table().rows.iter().position(|r| *r == Row::Image { file: of as u32, line }).unwrap();
+        d.s.click_row(row);
+    }
+
+    #[test]
+    fn a_client_that_draws_no_images_asks_for_none() {
+        let mut d = driver();
+        assert_eq!(d.s.wanted_images(), []);
+        assert_eq!(notice(&d, BOTH).unwrap(), "Binary file");
+        assert_eq!(d.s.changeset().files[BOTH].status, FileStatus::Modified);
+        d.press("shift-o");
+        assert_eq!(d.s.flash(), Some("This terminal doesn't show images"));
+        assert_eq!(d.s.image_mode(), ImageMode::SideBySide);
+    }
+
+    #[test]
+    fn a_preview_takes_the_notices_place_once_its_read() {
+        let mut d = driver();
+        d.s.set_image_setup(setup());
+        let wanted = d.s.wanted_images();
+        assert_eq!(wanted.iter().map(|w| w.path.as_str()).collect::<Vec<_>>(), ["both.png", "new.png"]);
+        assert_eq!(d.s.wanted_images(), [], "asked once");
+        assert_eq!(notice(&d, BOTH).unwrap(), "Binary file · loading the preview…");
+
+        answer(&mut d, BOTH, [png(100, 50), png(100, 60)]);
+        assert_eq!(notice(&d, BOTH), None);
+        assert_eq!(image_rows(&d, BOTH), usize::from(IMAGE_HEAD_ROWS) + 6);
+        let preview = d.s.image_preview(BOTH as u32).unwrap();
+        assert_eq!((preview.mode, preview.button), (ImageMode::SideBySide, Some(ImageMode::OnionSkin)));
+        assert!(d.s.image_preview(0).is_none(), "code has none");
+    }
+
+    #[test]
+    fn its_key_enter_and_o_all_switch_the_mode() {
+        let mut d = shown();
+        goto_image(&mut d, BOTH, 0);
+        let on = d.row();
+        for (key, now) in [
+            ("shift-o", ImageMode::OnionSkin),
+            ("enter", ImageMode::SideBySide),
+            ("o", ImageMode::OnionSkin),
+            ("shift-o", ImageMode::SideBySide),
+        ] {
+            assert_eq!(d.press(key), [], "{key}");
+            assert_eq!(d.s.image_mode(), now, "{key}");
+            let preview = d.s.image_preview(BOTH as u32).unwrap();
+            assert_eq!((preview.mode, preview.button), (now, Some(now.other())));
+            assert_eq!(d.row(), on, "{key}: the cursor stays on the button");
+            assert!(matches!(d.s.mode(), Mode::Normal), "{key}: no comment opens");
+        }
+    }
+
+    #[test]
+    fn an_added_image_has_one_version_and_no_button() {
+        let mut d = shown();
+        let preview = d.s.image_preview(NEW as u32).unwrap();
+        assert_eq!((preview.title(), preview.button), ("Image added", None));
+        assert_eq!(preview.label(super::super::model::Side::Old), "Before · not there yet");
+        goto_image(&mut d, NEW, 1);
+        d.press("shift-o");
+        assert_eq!(d.s.flash(), Some("There's only one version of this image to show"));
+        assert_eq!(d.s.image_mode(), ImageMode::SideBySide);
+        // An onion skin chosen elsewhere doesn't hide the side that's missing.
+        goto_image(&mut d, BOTH, 0);
+        d.press("shift-o");
+        assert_eq!(d.s.image_preview(NEW as u32).unwrap().mode, ImageMode::SideBySide);
+    }
+
+    #[test]
+    fn the_diff_still_navigates_through_a_preview() {
+        let mut d = shown();
+        d.press("g g ] h");
+        assert_eq!(d.text(), "old");
+        d.press("] h");
+        assert_eq!(d.row(), Row::Image { file: BOTH as u32, line: 0 });
+        d.press("] h");
+        assert_eq!(d.row(), Row::Image { file: NEW as u32, line: 0 });
+        d.press("] h");
+        assert_eq!(d.text(), "was");
+        d.press("h");
+        assert_eq!(d.s.current_file(), Some(NEW));
+        d.press("g g");
+        for _ in 0..d.s.table().len() {
+            d.press("j");
+        }
+        assert_eq!(d.s.cursor(), d.s.table().len() - 1, "every row can be stepped through");
+        // Folding a file folds its preview with it.
+        goto_image(&mut d, BOTH, 3);
+        d.press("z M");
+        assert_eq!(image_rows(&d, BOTH), 0);
+    }
+
+    #[test]
+    fn an_image_landing_above_leaves_the_cursors_line_alone() {
+        let mut d = driver();
+        d.s.set_image_setup(setup());
+        d.s.wanted_images();
+        d.goto_text("is");
+        answer(&mut d, BOTH, [png(100, 200), png(100, 200)]);
+        assert_eq!(d.text(), "is");
+        // And narrower room, which makes pictures shorter, does too.
+        d.s.set_image_setup(setup().map(|s| ImageSetup { width: 60.0, ..s }));
+        assert_eq!(d.text(), "is");
+        assert!(image_rows(&d, BOTH) < 2 + 20);
+    }
+
+    #[test]
+    fn what_cant_be_shown_says_why_and_a_refresh_tries_again() {
+        let mut d = driver();
+        d.s.set_image_setup(setup());
+        d.s.wanted_images();
+        answer(&mut d, NEW, [ImageVersion::Missing, ImageVersion::Failed("it's damaged".into())]);
+        let said = notice(&d, NEW).unwrap();
+        assert!(said.starts_with("Binary file · no preview: "), "{said}");
+        assert!(said.ends_with("it's damaged"), "{said}");
+        // One side that reads is still shown.
+        answer(&mut d, BOTH, [png(10, 10), ImageVersion::Failed("it's damaged".into())]);
+        let preview = d.s.image_preview(BOTH as u32).unwrap();
+        assert_eq!(preview.button, None);
+        assert_eq!(preview.label(super::super::model::Side::New), "After · can't be shown: it's damaged");
+
+        assert_eq!(d.s.wanted_images(), [], "not asked again on its own");
+        assert_eq!(d.press("r"), [DiffEffect::Refresh]);
+        // What the session does with a refresh that was asked for.
+        d.s.retry_images();
+        assert_eq!(d.s.wanted_images().len(), 2);
+    }
+
+    #[test]
+    fn a_picture_the_client_cant_decode_gives_way_to_the_other() {
+        let mut d = shown();
+        let id = d.s.image_preview(BOTH as u32).unwrap().new.image().unwrap().id;
+        d.s.image_failed(id);
+        let preview = d.s.image_preview(BOTH as u32).unwrap();
+        assert!(matches!(preview.new, ImageVersion::Failed(_)));
+        assert!(preview.old.image().is_some());
+        let id = d.s.image_preview(NEW as u32).unwrap().new.image().unwrap().id;
+        d.s.image_failed(id);
+        assert!(notice(&d, NEW).unwrap().contains("the file is damaged"));
+    }
+
+    #[test]
+    fn an_answer_for_a_change_that_moved_on_is_dropped() {
+        let mut d = driver();
+        d.s.set_image_setup(setup());
+        d.s.wanted_images();
+        let fingerprint = d.s.changeset().files[BOTH].fingerprint;
+        d.s.set_images("both.png", fingerprint ^ 1, [png(10, 10), png(10, 10)]);
+        assert!(d.s.image_preview(BOTH as u32).is_none());
+        d.s.set_images("elsewhere.png", fingerprint, [png(10, 10), png(10, 10)]);
+        assert!(d.s.image_preview(BOTH as u32).is_none());
+    }
+}

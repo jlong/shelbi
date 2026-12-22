@@ -1,6 +1,7 @@
 //! Markdown images drawn inline with the kitty graphics protocol, where the
 //! outer terminal speaks it (kitty, Ghostty, WezTerm): the Changelog's entries
-//! and the Documentation's pages. Everywhere else (and for an image that
+//! and the Documentation's pages, and the diff view's changed images, which
+//! are in memory rather than in files ([`Source`]). Everywhere else (and for an image that
 //! can't be drawn: a missing file, a remote window's entry, a web image) the
 //! renderers keep their placeholders exactly as before.
 //!
@@ -42,6 +43,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use shelbi_app::changelog::ImageSource;
+use shelbi_app::diff::image::{DiffImage, ONION_OPACITY};
 
 use crate::theme::palette;
 
@@ -160,6 +162,43 @@ pub(crate) fn dims(path: &Path) -> Option<(u32, u32)> {
     read
 }
 
+/// What a placement draws.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    File(PathBuf),
+    /// One version of a changed image.
+    Version(DiffImage),
+    /// A changed image as an onion skin: its old version, and the new one over
+    /// it at half strength, both from the top left.
+    Onion(DiffImage, DiffImage),
+}
+
+impl Source {
+    fn id(&self) -> SourceId {
+        match self {
+            Source::File(path) => SourceId::File(path.clone()),
+            Source::Version(image) => SourceId::Version(image.id),
+            Source::Onion(old, new) => SourceId::Onion(old.id, new.id),
+        }
+    }
+}
+
+/// Which picture a [`Source`] is, without holding on to its bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SourceId {
+    File(PathBuf),
+    Version(u64),
+    Onion(u64, u64),
+}
+
+/// The versions of changed images that couldn't be decoded, by id.
+static DAMAGED: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+
+/// Whether `image` turned out not to decode.
+pub(crate) fn damaged(image: &DiffImage) -> bool {
+    DAMAGED.get().and_then(|s| s.lock().ok().map(|s| s.contains(&image.id))).unwrap_or(false)
+}
+
 /// Shown images that couldn't be decoded: laid out again, they keep their
 /// placeholders.
 static UNDRAWABLE: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
@@ -185,7 +224,7 @@ pub(crate) fn visible(line: usize, rows: u16, scroll: usize, height: usize) -> O
 /// `shown` showing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placement {
-    pub path: PathBuf,
+    pub source: Source,
     pub x: u16,
     pub y: u16,
     pub cols: u16,
@@ -213,7 +252,7 @@ pub(crate) fn place(buf: &mut Buffer, fig: &Figure, top_line: usize, scroll: usi
     if cols == 0 {
         return None;
     }
-    let p = Placement { path: fig.path.clone(), x, y: vp.y + dy, cols: fig.cols, rows: fig.rows, skip, shown };
+    let p = Placement { source: Source::File(fig.path.clone()), x, y: vp.y + dy, cols: fig.cols, rows: fig.rows, skip, shown };
     reserve(buf, Rect::new(x, p.y, cols, shown));
     // A column narrower than the figure (a resize mid-layout) clips it.
     (cols == fig.cols).then_some(p)
@@ -360,9 +399,16 @@ pub(crate) fn wipe(out: &mut impl Write) {
 /// An image at the size a figure draws it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
-    path: PathBuf,
+    source: SourceId,
     cols: u16,
     rows: u16,
+}
+
+/// What couldn't be decoded: a file, or a version of a changed image.
+#[derive(Debug)]
+enum Undecodable {
+    File(PathBuf),
+    Version(u64),
 }
 
 /// A decoded image, scaled for its figure and encoded as base64 PNG.
@@ -388,8 +434,8 @@ pub(crate) struct Images {
     placed: HashMap<(u32, u32), Placed>,
     next_id: u32,
     wipes: u64,
-    tx: Sender<(Key, Option<Encoded>)>,
-    rx: Receiver<(Key, Option<Encoded>)>,
+    tx: Sender<(Key, Result<Encoded, Undecodable>)>,
+    rx: Receiver<(Key, Result<Encoded, Undecodable>)>,
     /// Decode off the UI thread (`false` in tests that want it inline).
     background: bool,
 }
@@ -446,15 +492,24 @@ impl Images {
         while let Ok((key, encoded)) = self.rx.try_recv() {
             landed = true;
             let entry = match encoded {
-                Some(image) => {
+                Ok(image) => {
                     let id = self.next_id;
                     self.next_id = self.next_id.wrapping_add(1).max(ID_BASE);
                     Entry::Ready { id, image: Arc::new(image), sent: false }
                 }
-                None => {
+                Err(which) => {
                     failed = true;
-                    if let Ok(mut set) = UNDRAWABLE.get_or_init(Default::default).lock() {
-                        set.insert(key.path.clone());
+                    match which {
+                        Undecodable::File(path) => {
+                            if let Ok(mut set) = UNDRAWABLE.get_or_init(Default::default).lock() {
+                                set.insert(path);
+                            }
+                        }
+                        Undecodable::Version(id) => {
+                            if let Ok(mut set) = DAMAGED.get_or_init(Default::default).lock() {
+                                set.insert(id);
+                            }
+                        }
                     }
                     Entry::Failed
                 }
@@ -481,16 +536,16 @@ impl Images {
         }
         let gfx = self.gfx.unwrap_or(Graphics { cell: DEFAULT_CELL });
         if self.entries.len() > CACHE_LIMIT {
-            let keep: Vec<Key> = wanted.iter().map(|p| Key { path: p.path.clone(), cols: p.cols, rows: p.rows }).collect();
+            let keep: Vec<Key> = wanted.iter().map(|p| Key { source: p.source.id(), cols: p.cols, rows: p.rows }).collect();
             self.entries.retain(|k, _| keep.contains(k));
         }
         let mut now: HashMap<(u32, u32), Placed> = HashMap::new();
         let mut uses: HashMap<u32, u32> = HashMap::new();
         for p in wanted {
-            let key = Key { path: p.path.clone(), cols: p.cols, rows: p.rows };
+            let key = Key { source: p.source.id(), cols: p.cols, rows: p.rows };
             if !self.entries.contains_key(&key) {
                 self.entries.insert(key.clone(), Entry::Loading);
-                self.load(key.clone(), gfx);
+                self.load(key.clone(), p.source.clone(), gfx);
             }
             let Some(Entry::Ready { id, image, sent }) = self.entries.get_mut(&key) else {
                 continue;
@@ -519,14 +574,14 @@ impl Images {
 
     /// Decode, scale and encode `key`'s image for cells of `gfx.cell`, off
     /// the UI thread; the result arrives through [`Images::poll`].
-    fn load(&self, key: Key, gfx: Graphics) {
+    fn load(&self, key: Key, source: Source, gfx: Graphics) {
         let tx = self.tx.clone();
         let target = (
             u32::from(key.cols) * u32::from(gfx.cell.0),
             u32::from(key.rows) * u32::from(gfx.cell.1),
         );
         let job = move || {
-            let encoded = encode(&key.path, target);
+            let encoded = encode(&source, target);
             let _ = tx.send((key, encoded));
         };
         if self.background {
@@ -542,20 +597,74 @@ impl Images {
     }
 }
 
-/// The image at `path` scaled down to `target` pixels (never up) and encoded
-/// as base64 PNG. GIFs give their first frame.
-fn encode(path: &Path, target: (u32, u32)) -> Option<Encoded> {
-    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
-    let img = if target.0 > 0 && target.1 > 0 && (img.width() > target.0 || img.height() > target.1) {
+/// `source` scaled down to `target` pixels (never up) and encoded as base64
+/// PNG. GIFs give their first frame.
+fn encode(source: &Source, target: (u32, u32)) -> Result<Encoded, Undecodable> {
+    let (img, which) = match source {
+        Source::File(path) => {
+            let which = Undecodable::File(path.clone());
+            let read = || image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok();
+            match read() {
+                Some(img) => (scaled(img, target).to_rgba8(), which),
+                None => return Err(which),
+            }
+        }
+        Source::Version(version) => {
+            (scaled(decode(version)?, target).to_rgba8(), Undecodable::Version(version.id))
+        }
+        Source::Onion(old, new) => (onion(old, new, target)?, Undecodable::Version(new.id)),
+    };
+    let px = img.dimensions();
+    let mut png = Vec::new();
+    match image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
+        Ok(()) => Ok(Encoded { png: base64(&png), px }),
+        Err(_) => Err(which),
+    }
+}
+
+/// `img`, no larger than `target` either way.
+fn scaled(img: image::DynamicImage, target: (u32, u32)) -> image::DynamicImage {
+    if target.0 > 0 && target.1 > 0 && (img.width() > target.0 || img.height() > target.1) {
         img.resize_exact(target.0.min(img.width()), target.1.min(img.height()), image::imageops::FilterType::Triangle)
     } else {
         img
+    }
+}
+
+/// A version of a changed image, the right way up (a phone's photo says how).
+fn decode(version: &DiffImage) -> Result<image::DynamicImage, Undecodable> {
+    use image::ImageDecoder;
+    let read = || {
+        let bytes = version.bytes()?;
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice())).with_guessed_format().ok()?;
+        let mut decoder = reader.into_decoder().ok()?;
+        let turned = decoder.orientation().ok()?;
+        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+        img.apply_orientation(turned);
+        Some(img)
     };
-    let mut png = Vec::new();
-    image::DynamicImage::ImageRgba8(img.to_rgba8())
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(Encoded { png: base64(&png), px: (img.width(), img.height()) })
+    read().ok_or(Undecodable::Version(version.id))
+}
+
+/// `new` over `old`, see-through, on a canvas that holds both, scaled down to
+/// `target`. Both keep one scale, so a version that grew sticks out.
+fn onion(old: &DiffImage, new: &DiffImage, target: (u32, u32)) -> Result<image::RgbaImage, Undecodable> {
+    let full = (old.width.max(new.width), old.height.max(new.height));
+    let shrink = |to: u32, from: u32| if to == 0 { 1.0 } else { (f64::from(to) / f64::from(from.max(1))).min(1.0) };
+    let (sx, sy) = (shrink(target.0, full.0), shrink(target.1, full.1));
+    let size = |w: u32, h: u32| {
+        (((f64::from(w) * sx).round() as u32).max(1), ((f64::from(h) * sy).round() as u32).max(1))
+    };
+    let layer = |version: &DiffImage| Ok(scaled(decode(version)?, size(version.width, version.height)).to_rgba8());
+    let (w, h) = size(full.0, full.1);
+    let mut canvas = image::RgbaImage::new(w, h);
+    image::imageops::overlay(&mut canvas, &layer(old)?, 0, 0);
+    let mut over = layer(new)?;
+    for pixel in over.pixels_mut() {
+        pixel.0[3] = (f32::from(pixel.0[3]) * ONION_OPACITY).round() as u8;
+    }
+    image::imageops::overlay(&mut canvas, &over, 0, 0);
+    Ok(canvas)
 }
 
 /// Standard base64 with padding.

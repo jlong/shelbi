@@ -315,7 +315,7 @@ fn poll_models(addr: &str, password: &str, dir: &Path, deadline: Instant) -> Opt
     let query = format!("location%5Bdirectory%5D={}", percent_encode(&dir.to_string_lossy()));
     let plugin_path = format!("/api/plugin?{query}");
     let model_path = format!("/api/model?{query}");
-    let auth = format!("Basic {}", base64(format!("opencode:{password}").as_bytes()));
+    let auth = format!("Basic {}", crate::base64::encode(format!("opencode:{password}").as_bytes()));
     let mut plugin_check = true;
     let mut plugins_ready = false;
     let mut stable: Option<(Vec<OpenCodeModel>, Instant)> = None;
@@ -506,23 +506,6 @@ fn percent_encode(text: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(TABLE[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// A password for one probe's server: never written anywhere, gone with it.
@@ -741,9 +724,9 @@ mod tests {
 
     #[test]
     fn basic_auth_and_query_encoding() {
-        assert_eq!(base64(b"opencode:pw"), "b3BlbmNvZGU6cHc=");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(crate::base64::encode(b"opencode:pw"), "b3BlbmNvZGU6cHc=");
+        assert_eq!(crate::base64::encode(b"ab"), "YWI=");
+        assert_eq!(crate::base64::encode(b"abc"), "YWJj");
         assert_eq!(percent_encode("/Users/a b/x"), "/Users/a%20b/x");
     }
 

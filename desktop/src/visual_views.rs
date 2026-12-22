@@ -697,6 +697,7 @@ pub fn run(out: PathBuf) -> ! {
         crate::views::diff_view::canned::SAMPLE_PATCH,
         Some(Ok(crate::views::diff_view::canned::sample_pr())),
         Default::default(),
+        Default::default(),
     );
     let (pr_view, window) = open(&mut cx, |cx| {
         cx.new(|cx| DiffView::new(target(TargetKind::Review), place.clone(), &pr_deps, cx))

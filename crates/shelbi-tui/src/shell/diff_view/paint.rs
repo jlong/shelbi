@@ -18,12 +18,17 @@ use shelbi_app::diff::draft::{CommentDraft, DraftTarget};
 use shelbi_app::diff::help::help_sections;
 use shelbi_app::diff::highlight::{SyntaxClass, SyntaxSpan};
 use shelbi_app::diff::palette::{DiffPalette, PaletteMode, PaletteTarget};
+use shelbi_app::diff::image::{ImageFormat, ImageRect, ImageSetup, IMAGE_HEAD_ROWS};
 use shelbi_app::diff::pr::review_title;
 use shelbi_app::diff::{
-    DiffLine, DiffState, FileDiff, FileStatus, LineKind, Mode, PrPart, PrSpan, PrTone, Row, ThreadPart,
+    DiffAction, DiffLine, DiffState, FileDiff, FileStatus, ImageMode, ImagePreview, LineKind, Mode, PrPart, PrSpan,
+    PrTone, Row, Side, ThreadPart,
 };
 use shelbi_state::keymap::{format_chord, DisplayStyle, GlobalAction, Keymaps};
 
+use crate::button::Button;
+use crate::kitty::{reserve, Graphics, Placement, Source};
+use crate::panel::truncate_right;
 use crate::overlay::{centered_rect, dialog_content, dialog_frame};
 use crate::theme::{diff_tints, fit_color, palette};
 
@@ -176,11 +181,20 @@ pub(super) struct Paint<'a> {
     pub store_error: Option<&'a str>,
     /// What an empty changeset says.
     pub empty: &'static str,
+    /// The terminal's graphics, when it draws images.
+    pub graphics: Option<Graphics>,
 }
 
 /// Draw the view. Returns where the terminal's cursor belongs, when something
-/// is taking text.
-pub(super) fn paint(p: &Paint<'_>, buf: &mut Buffer, area: Rect, at: &DiffLayout, list_top: usize) -> Option<(u16, u16)> {
+/// is taking text. Where changed images go is added to `images`.
+pub(super) fn paint(
+    p: &Paint<'_>,
+    buf: &mut Buffer,
+    area: Rect,
+    at: &DiffLayout,
+    list_top: usize,
+    images: &mut Vec<Placement>,
+) -> Option<(u16, u16)> {
     if area.width == 0 || area.height == 0 {
         return None;
     }
@@ -191,7 +205,7 @@ pub(super) fn paint(p: &Paint<'_>, buf: &mut Buffer, area: Rect, at: &DiffLayout
         paint_list(p, buf, list, at, list_top);
     }
     paint_frame(p, buf, at.main);
-    paint_rows(p, buf, at.rows);
+    paint_rows(p, buf, at.rows, images);
     let status_cursor = paint_status(p, buf, at.status);
     let overlay_cursor = match p.state.mode() {
         Mode::Help { scroll } => {
@@ -382,7 +396,7 @@ fn number_width(file: &FileDiff) -> usize {
         .max(MIN_DIGITS)
 }
 
-fn paint_rows(p: &Paint<'_>, buf: &mut Buffer, rows: Rect) {
+fn paint_rows(p: &Paint<'_>, buf: &mut Buffer, rows: Rect, images: &mut Vec<Placement>) {
     if rows.width == 0 || rows.height == 0 {
         return;
     }
@@ -414,6 +428,141 @@ fn paint_rows(p: &Paint<'_>, buf: &mut Buffer, rows: Rect) {
             selected: selection.is_some_and(|(a, b)| (a..=b).contains(&index)),
         };
         paint_row(p, buf, row, at);
+        if let Row::Image { file, line } = *row {
+            // The rows of a picture in view are one placement: its first adds
+            // it, and each after that shows one more of it.
+            let first = i == 0 || line == IMAGE_HEAD_ROWS;
+            paint_picture_row(p, buf, file, line, area, first, images);
+        }
+    }
+}
+
+// ---- Changed images --------------------------------------------------------
+
+/// The columns left clear before an image's labels and pictures, for the
+/// cursor, and after them.
+const IMAGE_MARGIN: u16 = 1;
+/// The columns between two pictures side by side.
+const IMAGE_GAP: u16 = 2;
+/// The formats [`crate::kitty`] decodes.
+const IMAGE_FORMATS: &[ImageFormat] = &[ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif];
+/// The longest side worth decoding: the pictures are drawn smaller anyway.
+const IMAGE_MAX_SIDE: u32 = 16_384;
+
+/// How previews are drawn in `rows` of a terminal with `graphics`.
+pub(super) fn image_setup(rows: Rect, graphics: Graphics) -> ImageSetup {
+    let (cell_w, cell_h) = (f32::from(graphics.cell.0), f32::from(graphics.cell.1));
+    ImageSetup {
+        width: f32::from(rows.width.saturating_sub(2 * IMAGE_MARGIN)) * cell_w,
+        row: cell_h,
+        gap: f32::from(IMAGE_GAP) * cell_w,
+        max_side: IMAGE_MAX_SIDE,
+        formats: IMAGE_FORMATS,
+    }
+}
+
+/// The mode button's columns in a preview's first row, when it has one. It
+/// comes first, so a narrow view cuts the words after it instead.
+pub(super) fn image_button(preview: &ImagePreview<'_>, row: Rect) -> Option<Rect> {
+    let label = preview.button?.label();
+    let x = row.x + IMAGE_MARGIN;
+    let width = (label.width() as u16 + 2).min(row.right().saturating_sub(x));
+    (width > 0).then(|| Rect::new(x, row.y, width, 1))
+}
+
+/// A preview's first two rows: the button and what's showing, then a label over
+/// each version. The picture's own rows are the cursor's line and no more.
+fn paint_image_row(p: &Paint<'_>, buf: &mut Buffer, file: u32, line: u16, at: RowAt) {
+    let Some(preview) = p.state.image_preview(file) else { return };
+    let base = row_base(p, None, at);
+    buf.set_style(at.area, base);
+    let muted = base.fg(p.colors.muted);
+    let y = at.area.y;
+    let right = at.area.right();
+    let mut put = |x: u16, end: u16, text: &str, style: Style| {
+        let room = usize::from(end.min(right).saturating_sub(x));
+        if room > 0 {
+            buf.set_stringn(x, y, truncate_right(text, room), room, style);
+        }
+    };
+    match line {
+        0 => {
+            let mut x = at.area.x + IMAGE_MARGIN;
+            if let (Some(button), Some(to)) = (image_button(&preview, at.area), preview.button) {
+                let (fill, style) = Button::secondary(to.label()).focused(at.cursor && p.focused).look();
+                put(button.x, button.right(), &format!(" {} ", to.label()), style.bg(fill));
+                x = button.right() + 1;
+                if let Some(chord) = p.keymaps.diff.first_chord_for(DiffAction::ToggleImageMode) {
+                    let key = format_chord(chord, p.style);
+                    put(x, right, &key, muted);
+                    x = x.saturating_add(key.width() as u16 + 2);
+                }
+            }
+            let title = match preview.button {
+                Some(_) => format!("Showing: {}", preview.title()),
+                None => preview.title().to_string(),
+            };
+            put(x, right, &title, muted);
+        }
+        1 => {
+            let first = at.area.x + IMAGE_MARGIN;
+            let second = first + columns(p, preview.layout.second).unwrap_or(0);
+            put(first, second.saturating_sub(1), &preview.label(Side::Old), base.fg(p.colors.del_fg));
+            put(second, right, &preview.label(Side::New), base.fg(p.colors.add_fg));
+        }
+        _ => {}
+    }
+}
+
+/// `width` pixels in columns, once the terminal's cells are known.
+fn columns(p: &Paint<'_>, width: f32) -> Option<u16> {
+    let cell = f32::from(p.graphics?.cell.0.max(1));
+    Some((width / cell).round() as u16)
+}
+
+/// One row of a preview's pictures: its cells kept for them, and the placement
+/// they're part of started (`first`) or carried on.
+fn paint_picture_row(
+    p: &Paint<'_>,
+    buf: &mut Buffer,
+    file: u32,
+    line: u16,
+    row: Rect,
+    first: bool,
+    images: &mut Vec<Placement>,
+) {
+    let (Some(line), Some(graphics), Some(preview)) =
+        (line.checked_sub(IMAGE_HEAD_ROWS), p.graphics, p.state.image_preview(file))
+    else {
+        return;
+    };
+    let layout = preview.layout;
+    let versions = [(&preview.old, layout.old), (&preview.new, layout.new)]
+        .into_iter()
+        .filter_map(|(version, rect)| Some((version.image().filter(|i| i.bytes().is_some())?, rect?)));
+    let pictures: Vec<(Source, ImageRect)> = match preview.mode {
+        ImageMode::SideBySide => versions.map(|(image, rect)| (Source::Version(image.clone()), rect)).collect(),
+        ImageMode::OnionSkin => match versions.collect::<Vec<_>>()[..] {
+            [(old, a), (new, b)] => {
+                let both = ImageRect { x: 0.0, width: a.width.max(b.width), height: a.height.max(b.height) };
+                vec![(Source::Onion(old.clone(), new.clone()), both)]
+            }
+            _ => Vec::new(),
+        },
+    };
+    for (source, rect) in pictures {
+        let x = row.x + IMAGE_MARGIN + columns(p, rect.x).unwrap_or(0);
+        let room = row.right().saturating_sub(x);
+        let rows = ((rect.height / f32::from(graphics.cell.1.max(1))).round() as u16).clamp(1, layout.rows);
+        if room == 0 || line >= rows {
+            continue;
+        }
+        let cols = columns(p, rect.width).unwrap_or(1).clamp(1, room);
+        reserve(buf, Rect::new(x, row.y, cols, 1));
+        match images.iter_mut().rev().find(|i| !first && i.x == x && i.source == source) {
+            Some(placement) => placement.shown += 1,
+            None => images.push(Placement { source, x, y: row.y, cols, rows, skip: line, shown: 1 }),
+        }
     }
 }
 
@@ -443,14 +592,14 @@ fn paint_row(p: &Paint<'_>, buf: &mut Buffer, row: &Row, at: RowAt) {
         Row::Split { file, hunk, old, new } => paint_split(p, buf, file, hunk, old, new, at),
         Row::Thread { thread, part, .. } => paint_thread(p, buf, thread, part, at),
         Row::Pr { part } => paint_pr_row(p, buf, part, at),
+        Row::Image { file, line } => paint_image_row(p, buf, file, line, at),
         Row::Notice { file, kind } => {
-            let Some(f) = state.file(file) else { return };
             let base = row_base(p, None, at);
             buf.set_style(at.area, base);
             buf.set_stringn(
                 at.area.x + 1,
                 at.area.y,
-                kind.text(f),
+                state.notice_text(file, kind),
                 usize::from(at.area.width.saturating_sub(1)),
                 base.fg(p.colors.muted).add_modifier(Modifier::ITALIC),
             );

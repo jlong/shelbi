@@ -11,7 +11,7 @@ use shelbi_app::diff::pr::{
 use shelbi_app::diff::store::{ViewedDoc, ViewedOp};
 use shelbi_app::diff::revert::{RevertClass, RevertPlan, RevertSpec};
 use shelbi_app::diff::{
-    AgentDelivery, BaseSource, BranchList, CommitInfo, CommitScope, DefaultBase, DiffBackend, Side,
+    AgentDelivery, BaseSource, BranchList, CommitInfo, CommitScope, DefaultBase, DiffBackend, ImageSpec, Side,
 };
 use shelbi_core::{IssuePr, PrState};
 
@@ -73,6 +73,42 @@ Binary files a/site/public/icon.png and b/site/public/icon.png differ
 /// The files asked to open, with their lines.
 pub type Opened = std::sync::Arc<Mutex<Vec<(String, Option<u32>)>>>;
 
+/// The bytes of the canned diff's images: path, whether it's the version after
+/// the change, and the file.
+pub type Files = std::sync::Arc<Vec<(String, bool, Vec<u8>)>>;
+
+/// A PNG drawn by `color`, from each pixel's place.
+pub fn png(width: u32, height: u32, color: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let picture = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(color(x, y)));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(picture)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("a PNG in memory");
+    out
+}
+
+/// [`SAMPLE_PATCH`]'s icon before and after: its disc moved and changed color.
+#[cfg(feature = "visual-check")]
+pub fn sample_files() -> Files {
+    let icon = |center: (i64, i64), radius: i64, disc: [u8; 4]| {
+        png(240, 180, move |x, y| {
+            let (dx, dy) = (i64::from(x) - center.0, i64::from(y) - center.1);
+            if dx * dx + dy * dy < radius * radius {
+                disc
+            } else if (x / 20 + y / 20) % 2 == 0 {
+                [238, 238, 242, 255]
+            } else {
+                [222, 222, 230, 255]
+            }
+        })
+    };
+    let path = "site/public/icon.png".to_string();
+    std::sync::Arc::new(vec![
+        (path.clone(), false, icon((90, 90), 60, [208, 72, 72, 255])),
+        (path, true, icon((140, 90), 70, [60, 110, 220, 255])),
+    ])
+}
+
 /// A pull request on [`SAMPLE_PATCH`]: a verdict each way, a failed check and a
 /// thread on `begin`.
 pub fn sample_pr() -> PrDetails {
@@ -129,6 +165,7 @@ pub struct Canned {
     comments: Mutex<CommentDoc>,
     viewed: Mutex<ViewedDoc>,
     pr: Option<Result<PrDetails, String>>,
+    files: Files,
 }
 
 impl Canned {
@@ -158,7 +195,13 @@ impl Canned {
             comments: Mutex::default(),
             viewed: Mutex::default(),
             pr: None,
+            files: Files::default(),
         }
+    }
+
+    pub fn with_files(mut self, files: Files) -> Self {
+        self.files = files;
+        self
     }
 
     /// With a pull request, or a GitHub that won't answer why.
@@ -199,6 +242,13 @@ impl DiffBackend for Canned {
                 uncommitted: false,
             })
             .collect())
+    }
+
+    /// A version is the one after the change when it's read at the head.
+    fn image(&self, spec: &ImageSpec) -> Result<Vec<u8>, String> {
+        let after = spec.rev.as_ref().is_none_or(|rev| *rev == self.raw.head);
+        let found = self.files.iter().find(|(path, new, _)| *path == spec.path && *new == after);
+        found.map(|(_, _, bytes)| bytes.clone()).ok_or_else(|| "it isn't in this repository".to_string())
     }
 
     fn comments(&self) -> Result<CommentDoc, String> {

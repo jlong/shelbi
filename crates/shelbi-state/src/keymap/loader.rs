@@ -2403,6 +2403,19 @@ projects:
     }
 
     #[test]
+    fn the_image_modes_key_gives_way_to_a_binding_already_there() {
+        let km = validate_keymaps_yaml("", None).0;
+        assert_eq!(km.diff.first_chord_for(DiffAction::ToggleImageMode), Some(&chord("O")));
+        let (km, diags) = validate_keymaps_yaml("defaults:\n  diff:\n    toggle_blame: O\n", None);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(km.diff.first_chord_for(DiffAction::ToggleBlame), Some(&chord("O")));
+        assert_eq!(km.diff.first_chord_for(DiffAction::ToggleImageMode), None);
+        // Named, it's the user's to place.
+        let (km, _) = validate_keymaps_yaml("defaults:\n  diff:\n    toggle_image_mode: 'g i'\n", None);
+        assert!(km.diff.first_chord_for(DiffAction::ToggleImageMode).is_some());
+    }
+
+    #[test]
     fn every_default_chord_parses_and_round_trips_canonical_form() {
         // Acceptance criterion: every chord in the embedded defaults
         // table must parse, and `parse(canonical(parse(s)?)?)? == parse(s)?`.

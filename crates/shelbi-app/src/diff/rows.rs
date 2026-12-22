@@ -185,6 +185,10 @@ pub enum Row {
     Thread { file: u32, thread: u32, part: ThreadPart },
     /// Why a file has no lines.
     Notice { file: u32, kind: NoticeKind },
+    /// A row of a changed image's preview ([`super::image`]): its button, its
+    /// labels, then the picture's own rows from
+    /// [`IMAGE_HEAD_ROWS`](super::image::IMAGE_HEAD_ROWS).
+    Image { file: u32, line: u16 },
     /// A row of the pull request's description block, above the first file.
     Pr { part: PrPart },
 }
@@ -200,7 +204,8 @@ impl Row {
             | Row::Line { file, .. }
             | Row::Split { file, .. }
             | Row::Thread { file, .. }
-            | Row::Notice { file, .. } => file,
+            | Row::Notice { file, .. }
+            | Row::Image { file, .. } => file,
         }
     }
 
@@ -339,6 +344,9 @@ pub struct RowInput<'a> {
     pub threads: &'a Threads,
     /// The description block's rows.
     pub pr: &'a [PrPart],
+    /// How many rows each file's image preview takes, by file index, for those
+    /// that have one.
+    pub images: &'a HashMap<u32, u16>,
 }
 
 /// The rows, and where each file's starts.
@@ -407,8 +415,10 @@ fn file_rows(input: &RowInput<'_>, f: u32, file: &FileDiff, table: &mut RowTable
     if folded {
         return;
     }
-    if let Some(kind) = notice(file) {
-        table.rows.push(Row::Notice { file: f, kind });
+    match (input.images.get(&f), notice(file)) {
+        (Some(rows), _) => table.rows.extend((0..*rows).map(|line| Row::Image { file: f, line })),
+        (None, Some(kind)) => table.rows.push(Row::Notice { file: f, kind }),
+        (None, None) => {}
     }
     if let Some(outdated) = input.threads.outdated.get(&f) {
         for thread in outdated {
@@ -520,7 +530,7 @@ mod tests {
     const PATCH: &str = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,4 @@ one\n ctx\n-let total = count + 1;\n+// a comment line\n+let total = amount + 1;\n end\n@@ -20 +20,2 @@ two\n base\n+added\ndiff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n";
 
     fn rows(cs: &Changeset, mode: ViewMode, filter: HunkFilter, folds: &Folds) -> RowTable {
-        build_rows(&RowInput { changeset: cs, mode, filter, folds, threads: &Threads::default(), pr: &[] })
+        build_rows(&RowInput { changeset: cs, mode, filter, folds, threads: &Threads::default(), pr: &[], images: &HashMap::new() })
     }
 
     #[test]
@@ -652,7 +662,7 @@ mod tests {
         let doc = CommentDoc { comments: vec![comment("a", 3, "let total = amount + 1;", 2), comment("b", 9, "was rewritten", 0)] };
         let places = place(&doc, &cs);
         let threads = Threads::new(&doc.comments, &places, HashSet::new(), true);
-        let t = build_rows(&RowInput { changeset: &cs, mode: ViewMode::Unified, filter: HunkFilter::All, folds: &Folds::default(), threads: &threads, pr: &[] });
+        let t = build_rows(&RowInput { changeset: &cs, mode: ViewMode::Unified, filter: HunkFilter::All, folds: &Folds::default(), threads: &threads, pr: &[], images: &HashMap::new() });
         let at = t.rows.iter().position(|r| *r == Row::Line { file: 0, hunk: 0, line: 3 }).unwrap();
         assert_eq!(t.rows[at + 1], Row::Thread { file: 0, thread: 0, part: ThreadPart::Head });
         assert_eq!(t.rows[at + 2], Row::Thread { file: 0, thread: 0, part: ThreadPart::Summary });
@@ -661,7 +671,7 @@ mod tests {
 
         let expanded: HashSet<String> = ["a".to_string()].into();
         let threads = Threads::new(&doc.comments, &places, expanded, false);
-        let t = build_rows(&RowInput { changeset: &cs, mode: ViewMode::Split, filter: HunkFilter::All, folds: &Folds::default(), threads: &threads, pr: &[] });
+        let t = build_rows(&RowInput { changeset: &cs, mode: ViewMode::Split, filter: HunkFilter::All, folds: &Folds::default(), threads: &threads, pr: &[], images: &HashMap::new() });
         let at = t.rows.iter().position(|r| matches!(r, Row::Split { new: Some(3), .. })).unwrap();
         assert_eq!(t.rows[at + 1], Row::Thread { file: 0, thread: 0, part: ThreadPart::Head });
         assert_eq!(t.rows[at + 2], Row::Thread { file: 0, thread: 0, part: ThreadPart::Reply(0) });
@@ -707,6 +717,7 @@ mod tests {
                 folds: &Folds::default(),
                 threads: &threads,
                 pr: &[],
+                images: &HashMap::new(),
             };
             build_rows(&input)
                 .rows
