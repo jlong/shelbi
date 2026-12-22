@@ -534,7 +534,62 @@ markers, and exits **without** adding the workspace. When you see it:
    review workspace) — it now sees the block is present and succeeds.
 
 Once every workspace is created the pool is no longer empty, so this step won't
-fire again. Then continue with the normal bootstrap and start dispatching.
+fire again. Then offer to serve the website on the review workspaces (`## Serving
+the website on review workspaces`, next), and continue with the normal bootstrap
+and start dispatching.
+
+## Serving the website on review workspaces
+
+A review workspace serves a branch only when the workflow that routes issues to
+it declares a review server (the workflow's `review:` block). So whenever you set
+up a review workspace (the first-boot interview above, or one you add later at the
+user's request), check whether the project is a website and offer to serve it.
+Once the review workspaces exist, run:
+
+    shelbi workflow serve detect
+
+It reads the project's own run scripts and config (a `package.json` dev script, a
+`Procfile` `web:` line, a Rails, Django, Jekyll, Hugo or MkDocs layout) and prints
+a proposed review server for each site it finds: the working directory, the setup
+command, the serve command (its port written as `$SLOT`, the review workspace's
+port), the readiness check and the URL. Beside it, it lists the review server each
+review-routed workflow already has. It writes nothing. Also read the project's own
+instructions for running the site (`AGENTS.md`, `CLAUDE.md`, the README): when they
+say how to start the dev server and it differs from the proposal, propose what they
+say, keeping the port as `$SLOT`.
+
+Then, with your questions tool (interactive sessions only; a headless run saves
+nothing):
+
+- **No website found:** keep the normal review setup (the review shows the diff)
+  and don't ask.
+- **A complete proposal:** ask whether the review workspaces should serve the
+  website, with the proposed setup in the question so the user can check it
+  (working directory, setup, serve, readiness check, URL). Offer **Serve the
+  website (Recommended)** first and **Don't serve it (review the diff only)**
+  second. When several sites were found, offer one option per site, the first
+  recommended, plus not serving.
+- **A proposal with `missing` lines:** the serve command is unclear. Ask the user
+  for each missing detail (offer the proposal as a starting point, plus a custom
+  entry) before saving anything, and save nothing if they can't say.
+- **A workflow that already has its own review server:** it's the user's, so keep
+  it. Replacing it is a separate question whose default is to keep it; pass
+  `--replace` only when the user explicitly agrees.
+
+On confirmation, save it with the `save` line `detect` printed, or the same
+command with the user's corrections:
+
+    shelbi workflow serve set --workdir site --setup 'npm install' \
+      --serve 'npm run dev -- -p $SLOT' \
+      --ready 'curl -s -o /dev/null http://localhost:$SLOT' --url 'http://localhost:$SLOT'
+
+Single-quote every value so your shell leaves `$SLOT` alone. `set` writes the
+`review:` block of every workflow routed to a review workspace (or each
+`--workflow <name>`), keeps a different block a workflow already has unless
+`--replace`, and prints what it did to each. From then on a review loaded onto a
+review workspace runs that setup and serves the issue's branch through the normal
+review flow: there is nothing else for you to start. If the user declines, save
+nothing; the review workspace still works and shows the diff.
 
 <!-- shelbi:heartbeat -->
 ## Polling-only event drain

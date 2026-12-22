@@ -50,6 +50,7 @@ pub mod tracker;
 pub mod docs;
 pub mod wizard;
 pub mod workflow;
+pub mod workflow_serve;
 pub mod workspace;
 pub mod zen;
 pub mod zen_lifecycle;

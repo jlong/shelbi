@@ -267,7 +267,10 @@ each serve their own subdirectory on the review slot's port without colliding.
 
 When a workflow declares no `review:` block, the Review agent does a
 **diff-only** review: it does not auto-detect a framework or boot a
-default-port server.
+default-port server. Instead, detection happens once, at setup:
+[`shelbi workflow serve detect`](/docs/cli/workflow#serve) proposes this block
+from the project's run scripts, and the orchestrator offers it to you when it
+sets up a review workspace.
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

@@ -16,7 +16,8 @@ workspaces, `dev` and a review slot named `review`. If a project's pool is
 empty, the orchestrator provisions it on
 first boot (asking how many dev and review workspaces and how to name them) and
 adds each slot with `shelbi workspace add <name>`, a review slot with
-`--tag review`. Beyond that you use these
+`--tag review`, then offers to serve a web project's site on the review slots
+([`shelbi workflow serve`](/docs/cli/workflow#serve)). Beyond that you use these
 commands to observe (what's idle or working, which agent is loaded where), grow
 or shrink the pool (`add` / `rm`), and intervene (stop a pane to release a stuck
 issue). A slot no longer selects a runner: runner/model resolution is owned by

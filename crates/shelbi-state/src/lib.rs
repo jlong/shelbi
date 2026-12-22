@@ -78,6 +78,7 @@ pub mod linear_statuses;
 pub mod pool_config;
 pub mod pr_status;
 pub mod review_bumps;
+pub mod review_serve_setup;
 pub mod project_properties;
 pub mod zen_flow;
 pub mod workflow_config;
