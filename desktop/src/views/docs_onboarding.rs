@@ -23,7 +23,17 @@
 //!   └──────────────────────────────────────────────────────┘
 //!   ──────────────────────────────────────────────────────────
 //!                                            [ Set up docs ]
+//!
+//!   Setting up your docs
+//!   ✓ Saved the project’s settings
+//!   ◌ Checking GitHub for docs/planning…
+//!   ○ Create the docs branch
 //! ```
+//!
+//! The last replaces either step while the docs are being set up, by this
+//! client or by the hub on its own; a failed setup says where and why, over
+//! Back and Try Again. [`steps`] draws its lines, here and in Settings ▸
+//! Documentation.
 //!
 //! A click on a card (its field included) chooses it; Return in a field
 //! presses Set up docs, Esc goes back to the intro. The config's read and
@@ -31,19 +41,23 @@
 //! view emits [`DocsSetupEvent::SetUp`], and the Documentation reads them
 //! and shows the tree with the README open.
 
+use std::time::Instant;
+
 use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, Focusable, Subscription, Window,
 };
 use gpui_kit::component::input::{Escape, InputEvent, InputState};
-use shelbi_app::docs::DocsReply;
 use shelbi_app::docs_onboarding::{
     self as model, DocsOnboarding, DocsSetupStep, CHOOSE_BODY, CHOOSE_TITLE, GET_STARTED, INTRO_BODY, INTRO_TITLE,
-    LOADING, SOURCES,
+    LOADING, SET_UP, SOURCES,
 };
-use shelbi_app::settings::docs::{Ask, DocsDone};
+use shelbi_app::docs_setup::{SetupProgress, BACK, TRY_AGAIN};
+use shelbi_app::settings::docs::Ask;
+use shelbi_app::settings::machine_check::StageState;
 use shelbi_app::settings::store::Store;
 use shelbi_core::DocsSource;
 
+use super::host_setup;
 use super::properties::input_field;
 use super::workflow_editor::error_line;
 use crate::assets::{heroicon, icons};
@@ -82,9 +96,6 @@ pub fn field_selector(source: DocsSource) -> &'static str {
 pub enum DocsSetupEvent {
     /// The hub has the docs set up: read them, the README open.
     SetUp,
-    /// The hub was already setting them up: read its status, which says how
-    /// that ends.
-    Waiting,
 }
 
 /// The first run's view. See the module docs.
@@ -185,13 +196,18 @@ impl DocsSetupView {
         self.state.hub_status(status)
     }
 
-    /// Whether the hub's setup shows in place of the first run
-    /// ([`DocsOnboarding::watching_setup`]).
-    pub fn watching_setup(&self, status: &shelbi_app::docs::DocsStatus) -> bool {
-        self.state.watching_setup(Some(status))
+    /// The hub's status couldn't be read.
+    pub fn hub_status_failed(&mut self) {
+        self.state.hub_status_failed();
     }
 
-    /// Set up docs.
+    /// Whether to read the hub's status now, for where its setup is
+    /// ([`DocsOnboarding::poll_due`]).
+    pub fn poll_due(&mut self, now: Instant) -> bool {
+        self.state.poll_due(now)
+    }
+
+    /// Set up docs, or a failed setup's Try Again.
     pub fn set_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.set_up() {
             self.run(window, cx);
@@ -211,15 +227,13 @@ impl DocsSetupView {
             for item in work {
                 let (store, ask) = (store.clone(), ask.clone());
                 let done = cx.background_executor().spawn(async move { item.run(store.as_ref(), &ask) }).await;
-                let set_up = matches!(&done, DocsDone::SetUp { reply: Some(DocsReply::Status(s)), .. } if s.set_up);
                 let alive = this
                     .update_in(cx, |this, window, cx| {
+                        let before = this.state.finished();
                         this.state.done(done);
                         this.sync_fields(window, cx);
-                        if set_up {
+                        if this.state.finished() && !before {
                             cx.emit(DocsSetupEvent::SetUp);
-                        } else if this.state.waiting() {
-                            cx.emit(DocsSetupEvent::Waiting);
                         }
                         cx.notify();
                     })
@@ -234,6 +248,38 @@ impl DocsSetupView {
     }
 }
 
+/// A setup's steps, each with its mark (the running one's spinner turns, a
+/// failed one's reason is under it), then the note that it's slow. Selectors:
+/// `docs-setup-step-<n>`, `docs-setup-reason` and `docs-setup-slow`.
+pub fn steps(progress: &SetupProgress, theme: &Theme) -> Div {
+    let rows = progress.steps().into_iter().enumerate().map(|(ix, step)| {
+        let detail = step.detail.map(|why| {
+            div()
+                .debug_selector(|| "docs-setup-reason".into())
+                .type_style(Type::Small)
+                .text_color(theme.muted)
+                .child(why)
+        });
+        let failed = step.state == StageState::Failed;
+        let text = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().when(failed, |d| d.text_color(theme.error)).child(step.text))
+            .children(detail);
+        host_setup::row(format!("docs-setup-step-{ix}"), step.state, text, theme)
+    });
+    let slow = progress.slow_note(Instant::now()).map(|note| {
+        div()
+            .debug_selector(|| "docs-setup-slow".into())
+            .pt(px(8.0))
+            .type_style(Type::Small)
+            .text_color(theme.muted)
+            .child(note)
+    });
+    div().flex().flex_col().gap(px(8.0)).w_full().children(rows).children(slow)
+}
+
 impl Render for DocsSetupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
@@ -245,10 +291,10 @@ impl DocsSetupView {
     /// The main area while the project has no docs.
     fn render_steps(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let intro = self.state.step() == DocsSetupStep::Intro;
-        let step = if intro {
-            self.render_intro(theme, cx).into_any_element()
-        } else {
-            self.render_choose(theme, window, cx).into_any_element()
+        let step = match self.state.step() {
+            DocsSetupStep::Intro => self.render_intro(theme, cx),
+            DocsSetupStep::Choose => self.render_choose(theme, window, cx),
+            DocsSetupStep::SettingUp => self.render_progress(theme, cx),
         };
         div()
             .id("docs-setup")
@@ -261,7 +307,7 @@ impl DocsSetupView {
             .when(intro, |d| d.pb(px(INSET * 2.0)))
             // Esc in a field goes back to the intro.
             .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                if this.state.step() == DocsSetupStep::Choose && !this.state.busy() {
+                if this.state.step() == DocsSetupStep::Choose {
                     this.back(cx);
                     cx.stop_propagation();
                 }
@@ -330,6 +376,39 @@ impl DocsSetupView {
             .child(start)
     }
 
+    /// The setup's steps, and a failed one's Back and Try Again.
+    fn render_progress(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let progress = self.state.progress();
+        let buttons = progress.failed().then(|| {
+            let back = style::button("docs-setup-back", BACK, ButtonKind::Secondary, ButtonSize::Large, false, theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx)));
+            let again = if self.state.can_set_up() {
+                style::button("docs-setup-retry", TRY_AGAIN, ButtonKind::Primary, ButtonSize::Large, false, theme)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.set_up(window, cx)))
+            } else {
+                style::disabled_button("docs-setup-retry", TRY_AGAIN, ButtonKind::Primary, ButtonSize::Large, theme)
+            };
+            div().flex().flex_row().w_full().justify_end().gap(px(12.0)).child(back).child(again)
+        });
+        div()
+            .debug_selector(|| "docs-setup-progress".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(24.0))
+            .w_full()
+            .max_w(px(INTRO_W))
+            .child(
+                div()
+                    .debug_selector(|| "docs-setup-title".into())
+                    .type_style(Type::Title)
+                    .text_color(theme.text_loud)
+                    .child(progress.title()),
+            )
+            .child(steps(progress, theme).type_style(Type::Base))
+            .children(buttons)
+    }
+
     /// Step 2: the question, the two choices and Set up docs.
     fn render_choose(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let st = &self.state;
@@ -353,10 +432,10 @@ impl DocsSetupView {
             .w_full()
             .children(SOURCES.map(|source| self.render_choice(source, theme, window, cx)));
         let button = if st.can_set_up() {
-            style::button("docs-setup-button", st.button_label(), ButtonKind::Primary, ButtonSize::Large, false, theme)
+            style::button("docs-setup-button", SET_UP, ButtonKind::Primary, ButtonSize::Large, false, theme)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.set_up(window, cx)))
         } else {
-            let label = if st.loaded() || st.busy() { st.button_label() } else { LOADING };
+            let label = if st.loaded() { SET_UP } else { LOADING };
             style::disabled_button("docs-setup-button", label, ButtonKind::Primary, ButtonSize::Large, theme)
         };
         let error = st.error().map(|e| {
@@ -395,7 +474,6 @@ impl DocsSetupView {
     fn render_choice(&self, source: DocsSource, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let st = &self.state;
         let picked = st.source() == source;
-        let busy = st.busy();
         let id = card_selector(source);
         let (input, focused) = input_field(
             self.input(source),
@@ -442,12 +520,9 @@ impl DocsSetupView {
             .border_1()
             .border_color(if picked { theme.check_fill } else { theme.divider })
             .bg(if picked { tint(theme.toolbar) } else { theme.toolbar.opacity(0.0) })
-            .when(busy, |d| d.opacity(0.6))
-            .when(!busy, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(if picked { tint(theme.background) } else { theme.toolbar }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose(source, cx)))
-            })
+            .cursor_pointer()
+            .hover(|s| s.bg(if picked { tint(theme.background) } else { theme.toolbar }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose(source, cx)))
             .child(div().flex().flex_none().items_center().h(px(18.0)).child(option_list::radio(
                 picked,
                 format!("{id}-dot").into(),

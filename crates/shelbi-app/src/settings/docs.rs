@@ -33,6 +33,12 @@
 //! `shelbi docs init` does). Existing projects get nothing until they opt
 //! in.
 //!
+//! While the docs are being set up, asked for here or not, the page shows the
+//! steps the Documentation pane does ([`DocsForm::progress`]), and where they
+//! failed with Try Again ([`DocsForm::press`]) and Back
+//! ([`DocsForm::dismiss_setup`]). The client calls [`DocsForm::tick`] while
+//! [`DocsForm::setting_up`] so the page keeps asking the hub where it is.
+//!
 //! The page's work (reads, saves, Sync now, Set up) is queued as
 //! [`DocsWork`] for the client to run off the UI thread and hand back with
 //! [`DocsForm::done`], tagged with the form's generation so a result for a
@@ -42,12 +48,14 @@
 //! [`DocsForm`] with the labels here.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use shelbi_core::docs::{DEFAULT_DOCS_BRANCH, DEFAULT_DOCS_PATH};
 use shelbi_core::{DocsConfig, DocsSource, DocsSyncMode};
 use shelbi_state::workflow_config::WorkflowConfig;
 
+use crate::docs_setup::SetupProgress;
 use crate::settings::orchestrator::SaveStatus;
 use crate::settings::store::{self, ConfigStore};
 use crate::settings::summary::display_path;
@@ -172,11 +180,11 @@ pub enum DocsWork {
     /// Read where the hub's sync stands.
     Status,
     /// Write the block.
-    Save(WorkflowConfig),
+    Save(Box<WorkflowConfig>),
     /// Commit, pull and push now.
     SyncNow,
-    /// Write the block (when it's given) and ask the hub to set the docs up.
-    SetUp(Option<WorkflowConfig>),
+    /// Ask the hub to set the docs up (the block is written).
+    SetUp,
 }
 
 /// Its outcome, handed back to [`DocsForm::done`].
@@ -186,12 +194,7 @@ pub enum DocsDone {
     Status(DocsReply),
     Saved(Result<WorkflowConfig, String>),
     Synced(DocsReply),
-    /// The block's write (when one was made), then the hub's answer (none
-    /// when the write failed).
-    SetUp {
-        saved: Option<Result<WorkflowConfig, String>>,
-        reply: Option<DocsReply>,
-    },
+    SetUp(DocsReply),
 }
 
 impl DocsWork {
@@ -202,14 +205,7 @@ impl DocsWork {
             DocsWork::Status => DocsDone::Status(ask(DocsRequest::Status)),
             DocsWork::Save(config) => DocsDone::Saved(save(store, &config)),
             DocsWork::SyncNow => DocsDone::Synced(ask(DocsRequest::Sync(SyncOp::Now))),
-            DocsWork::SetUp(config) => {
-                let saved = config.map(|c| save(store, &c));
-                let reply = match &saved {
-                    Some(Err(_)) => None,
-                    _ => Some(ask(DocsRequest::Init)),
-                };
-                DocsDone::SetUp { saved, reply }
-            }
+            DocsWork::SetUp => DocsDone::SetUp(ask(DocsRequest::Init)),
         }
     }
 }
@@ -312,8 +308,9 @@ pub struct DocsForm {
     /// The hub's answer: `None` until it's read; `Err` when it couldn't be.
     hub: Option<Result<DocsStatus, String>>,
     syncing: bool,
-    setting_up: bool,
-    /// Why the last Sync now or Set up failed.
+    /// The docs' setup: its steps while it runs, and where it failed.
+    progress: SetupProgress,
+    /// Why the last Sync now failed.
     sync_error: Option<String>,
     work: Vec<DocsWork>,
 }
@@ -341,7 +338,7 @@ impl DocsForm {
         if self.pending.is_none() {
             self.status = SaveStatus::Idle;
         }
-        if !self.syncing && !self.setting_up {
+        if !self.syncing {
             self.sync_error = None;
         }
         self.queue(DocsWork::Load);
@@ -381,7 +378,22 @@ impl DocsForm {
         }
         match done {
             DocsDone::Loaded(read) => self.load(read),
-            DocsDone::Status(reply) => self.hub = Some(status_of(reply)),
+            DocsDone::Status(reply) => self.hub_answered(status_of(reply)),
+            DocsDone::Saved(result) if self.progress.busy() => {
+                // Set up docs' save: the hub is next. A failed one is the
+                // setup's to show.
+                self.pending = None;
+                self.status = SaveStatus::Idle;
+                match result {
+                    Ok(config) => {
+                        self.config = Some(config);
+                        self.draft = None;
+                        self.progress.saved();
+                        self.work.push(DocsWork::SetUp);
+                    }
+                    Err(e) => self.progress.save_failed(&e),
+                }
+            }
             DocsDone::Saved(result) => {
                 self.saved_result(result);
                 // The hub starts (or restarts) the service on the new block.
@@ -394,28 +406,51 @@ impl DocsForm {
                     Err(e) => self.sync_error = Some(e),
                 }
             }
-            DocsDone::SetUp { saved, reply } => {
-                self.setting_up = false;
-                if let Some(result) = saved {
-                    self.saved_result(result);
-                }
-                match reply.map(status_of) {
-                    Some(Ok(s)) => {
-                        self.draft = None;
-                        if s.setting_up {
-                            // The hub had already begun. It says when it's
-                            // done, unless that was just now.
-                            self.queue(DocsWork::Status);
-                        }
-                        self.hub = Some(Ok(s));
-                    }
-                    Some(Err(e)) => self.sync_error = Some(e),
-                    // The write failed: its status says why.
-                    None => {}
+            DocsDone::SetUp(reply) => {
+                self.progress.replied(&reply);
+                if let DocsReply::Status(s) = reply {
+                    self.hub = Some(Ok(s));
                 }
             }
         }
         true
+    }
+
+    /// The hub's status landed.
+    fn hub_answered(&mut self, status: Result<DocsStatus, String>) {
+        match &status {
+            Ok(s) => {
+                self.progress.status(s, true);
+            }
+            Err(_) => {
+                self.progress.status_failed();
+                // One lost answer isn't the hub gone: the setup's own request
+                // says if it is.
+                if self.progress.busy() {
+                    return;
+                }
+            }
+        }
+        self.hub = Some(status);
+    }
+
+    /// While the docs are being set up: ask the hub where it is, when that's
+    /// due. Returns whether there's work to run.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if self.progress.poll_due(now) {
+            self.queue(DocsWork::Status);
+        }
+        self.work_due()
+    }
+
+    /// The docs' setup: its steps, while [`SetupProgress::shows`].
+    pub fn progress(&self) -> &SetupProgress {
+        &self.progress
+    }
+
+    /// Back on a failed setup: put it away. The choices stay.
+    pub fn dismiss_setup(&mut self) {
+        self.progress.dismiss();
     }
 
     // --- reading -----------------------------------------------------------------
@@ -475,11 +510,6 @@ impl DocsForm {
     /// Whether the hub has the docs set up.
     pub fn set_up(&self) -> bool {
         matches!(&self.hub, Some(Ok(s)) if s.set_up)
-    }
-
-    /// Whether the hub is setting the docs up now, asked to here or not.
-    pub fn hub_setting_up(&self) -> bool {
-        matches!(&self.hub, Some(Ok(s)) if s.setting_up)
     }
 
     /// Whether a change saves at once: the project has docs (a block, or
@@ -630,7 +660,7 @@ impl DocsForm {
             Ok(config) => {
                 self.pending = Some(next);
                 self.status = SaveStatus::Saving;
-                self.work.push(DocsWork::Save(config));
+                self.work.push(DocsWork::Save(Box::new(config)));
             }
             Err(e) => self.status = SaveStatus::Failed(sentence(&e.to_string())),
         }
@@ -707,13 +737,16 @@ impl DocsForm {
                     },
                     _ => None,
                 };
+                self.sync_error = None;
+                // The setup's save is the one that counts: committing the
+                // field may have queued one of its own.
+                self.work.retain(|w| !matches!(w, DocsWork::Save(_)));
+                self.progress.begin(write.is_some());
                 if write.is_some() {
                     self.pending = Some(block);
                     self.status = SaveStatus::Saving;
                 }
-                self.setting_up = true;
-                self.sync_error = None;
-                self.work.push(DocsWork::SetUp(write));
+                self.work.push(write.map_or(DocsWork::SetUp, |w| DocsWork::Save(Box::new(w))));
             }
         }
     }
@@ -726,16 +759,13 @@ impl DocsForm {
     /// Whether the docs are being set up: by Set up docs here, or by the hub
     /// already.
     pub fn setting_up(&self) -> bool {
-        self.setting_up || self.hub_setting_up()
+        self.progress.busy()
     }
 
-    /// Why the last Sync now or Set up failed.
+    /// Why the last Sync now failed. (A failed setup is
+    /// [`Self::progress`]'s.)
     pub fn sync_error(&self) -> Option<&str> {
-        let hub = match &self.hub {
-            Some(Ok(s)) if !self.setting_up => s.setup_error.as_deref(),
-            _ => None,
-        };
-        self.sync_error.as_deref().or(hub)
+        self.sync_error.as_deref()
     }
 
     /// The status row's text at `now`.
@@ -901,8 +931,45 @@ mod tests {
         assert!(form.setting_up() && !form.editable());
         assert_eq!(form.button(), (Button::SetUp, false));
         form.done(0, DocsDone::Status(DocsReply::Status(DocsStatus::setup_failed("no network"))));
-        assert!(!form.setting_up());
-        assert_eq!(form.sync_error(), Some("no network"));
+        assert!(!form.setting_up() && form.progress().failed());
+        assert_eq!(form.progress().steps().pop().unwrap().detail.as_deref(), Some("No network"));
+        assert_eq!(form.sync_error(), None, "said once");
+        form.dismiss_setup();
+        assert!(!form.progress().shows());
+    }
+
+    /// A failed setup is pressed again with an edit in its field: one save, of
+    /// what the field says now, then the hub.
+    #[test]
+    fn try_again_saves_an_edited_field_once() {
+        let lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = crate::settings::agents::fixture::Home::new("docs", "docs-again", lock);
+        let store = store::Disk::store("docs-again");
+        let inits = Arc::new(Mutex::new(0));
+        let count = inits.clone();
+        let ask: Ask = Arc::new(move |req| match req {
+            DocsRequest::Init => {
+                *count.lock().unwrap() += 1;
+                DocsReply::failed(FailureKind::Failed, "no network")
+            }
+            _ => DocsReply::Status(DocsStatus::not_set_up()),
+        });
+        let mut form = DocsForm::default();
+        form.visit();
+        drain(&mut form, store.as_ref(), &ask);
+        form.press();
+        drain(&mut form, store.as_ref(), &ask);
+        assert!(form.progress().failed() && form.live() && form.editable());
+
+        form.set_text("team-docs");
+        form.press();
+        assert!(matches!(form.work.as_slice(), [DocsWork::Save(_)]), "{:?}", form.work.len());
+        drain(&mut form, store.as_ref(), &ask);
+        assert_eq!(*inits.lock().unwrap(), 2);
+        assert_eq!(shelbi_state::load_project("docs-again").unwrap().docs.unwrap().branch.as_deref(), Some("team-docs"));
+        drop(home);
     }
 
     #[test]

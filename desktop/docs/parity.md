@@ -141,6 +141,12 @@ paths on every `cargo test`.
   background included (`theme.md`, "The focused region"). The TUI keeps its
   own cues, the focused pane's border and the sidebar's selection: its
   backgrounds are the user's terminal's, which it doesn't repaint.
+- **Setting the docs up** (`docs-setup-progress`): both clients draw
+  `shelbi_app::docs_setup::SetupProgress`, in the Documentation and in
+  Settings ▸ Documentation: the hub's own steps (`DocsStatus.setup`, asked for
+  twice a second), the slow note after 10 seconds, and a failure's step and
+  reason over Back and Try Again. The desktop marks a waiting step with a
+  ring; the TUI leaves it blank and spins the braille frames.
 - **The document editor's keys** (`docs-contextstore-shortcuts`): the desktop
   edits a document in place (`views/doc_editor`, over
   `shelbi_app::markdown_edit`) and takes ContextStore's typed triggers and

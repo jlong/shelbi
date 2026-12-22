@@ -18,22 +18,26 @@
 //! ([`shelbi_core::docs::check_branch`], [`shelbi_core::docs::check_path`]):
 //! an invalid value shows its error under its field, and while the chosen
 //! one's is invalid Set up docs is disabled. An empty field stands for its
-//! default. A failed setup shows why under the button and keeps every
-//! choice, so pressing it again retries.
+//! default.
 //!
-//! The hub may already be setting the docs up when it's asked to (its own clock
-//! saw the block first, or another client did): it answers so at once, and the
-//! setup here stays busy until a later status, handed over with
-//! [`DocsOnboarding::hub_status`], says how it ended.
+//! While a setup runs, its steps show in place of the form
+//! ([`DocsSetupStep::SettingUp`], [`crate::docs_setup`]): this client's own, or
+//! one the hub is running when the page opens. A client hands every status it
+//! reads to [`DocsOnboarding::hub_status`], and reads one whenever
+//! [`DocsOnboarding::poll_due`] says to. A failed setup says which step failed
+//! and why, with Try Again and Back (to the form, every choice kept).
 //!
-//! The read and the setup block, so each is [`DocsWork`] a client runs off
-//! its UI thread and hands back with [`DocsOnboarding::done`].
+//! The read, the save and the setup block, so each is [`DocsWork`] a client
+//! runs off its UI thread and hands back with [`DocsOnboarding::done`].
 
 use shelbi_core::docs::{check_branch, check_path, DEFAULT_DOCS_BRANCH};
 use shelbi_core::{DocsConfig, DocsSource};
 use shelbi_state::workflow_config::WorkflowConfig;
 
-use crate::docs::{DocsReply, DocsStatus};
+use std::time::Instant;
+
+use crate::docs::DocsStatus;
+use crate::docs_setup::{Outcome, SetupProgress};
 use crate::settings::docs::{filled, DocsDone, DocsWork};
 
 // ---------------------------------------------------------------------------
@@ -47,11 +51,7 @@ pub const GET_STARTED: &str = "Get started";
 pub const CHOOSE_TITLE: &str = "Where do you want to store your docs?";
 pub const CHOOSE_BODY: &str = "You can change this later in Settings ▸ Documentation.";
 pub const SET_UP: &str = "Set up docs";
-/// Set up docs while it runs.
-pub const SETTING_UP: &str = "Setting up…";
-pub const BACK: &str = "Back";
-/// In place of the first run while the hub is setting the docs up and this
-/// client didn't just ask it to ([`DocsOnboarding::watching_setup`]).
+/// In the sidebar, in place of the tree, while the docs are being set up.
 pub const SETTING_UP_DOCS: &str = "Setting up the docs…";
 /// Shown while the project's settings are still being read.
 pub const LOADING: &str = "Loading…";
@@ -98,11 +98,16 @@ pub enum DocsSetupStep {
     Intro,
     /// "Where do you want to store your docs?" with Set up docs.
     Choose,
+    /// "Setting up your docs": the steps, or where they failed with Try
+    /// Again and Back ([`DocsOnboarding::progress`]).
+    SettingUp,
 }
 
 /// The first run's state. See the module docs.
 #[derive(Debug, Clone)]
 pub struct DocsOnboarding {
+    /// [`DocsSetupStep::Intro`] or [`DocsSetupStep::Choose`]: what shows
+    /// when no setup does.
     step: DocsSetupStep,
     source: DocsSource,
     branch: String,
@@ -113,12 +118,9 @@ pub struct DocsOnboarding {
     /// The project's config, once read.
     config: Option<WorkflowConfig>,
     load_error: Option<String>,
-    /// Why the last Set up docs failed.
+    /// Why Set up docs couldn't begin.
     error: Option<String>,
-    busy: bool,
-    /// Set up docs found the hub already setting them up: a status says when
-    /// that ends.
-    waiting: bool,
+    progress: SetupProgress,
     finished: bool,
     work: Vec<DocsWork>,
 }
@@ -142,15 +144,23 @@ impl DocsOnboarding {
             config: None,
             load_error: None,
             error: None,
-            busy: false,
-            waiting: false,
+            progress: SetupProgress::default(),
             finished: false,
             work: vec![DocsWork::Load],
         }
     }
 
     pub fn step(&self) -> DocsSetupStep {
-        self.step
+        if self.progress.shows() {
+            DocsSetupStep::SettingUp
+        } else {
+            self.step
+        }
+    }
+
+    /// The setup's steps, while [`DocsSetupStep::SettingUp`] shows.
+    pub fn progress(&self) -> &SetupProgress {
+        &self.progress
     }
 
     /// The source chosen.
@@ -171,44 +181,36 @@ impl DocsOnboarding {
         self.config.is_some() || self.load_error.is_some()
     }
 
-    /// Set up docs is running.
+    /// A setup is running.
     pub fn busy(&self) -> bool {
-        self.busy
+        self.progress.busy()
     }
 
-    /// Set up docs waits for a setup the hub had already begun. The client
-    /// reads the hub's status (it may have ended just now) and hands every
-    /// status it reads to [`Self::hub_status`].
-    pub fn waiting(&self) -> bool {
-        self.waiting
+    /// Whether the client should read the hub's status now, for where its
+    /// setup is ([`SetupProgress::poll_due`]).
+    pub fn poll_due(&mut self, now: Instant) -> bool {
+        self.progress.poll_due(now)
     }
 
-    /// Whether the page shows [`SETTING_UP_DOCS`] instead of the first run:
-    /// the hub is setting the docs up, and nobody is in the middle of the
-    /// form (which has its own busy button).
-    pub fn watching_setup(&self, status: Option<&DocsStatus>) -> bool {
-        self.step == DocsSetupStep::Intro && status.is_some_and(|s| s.setting_up)
-    }
-
-    /// The hub's status was read. Ends a wait ([`Self::waiting`]), and shows
-    /// why a setup made elsewhere failed. `true` when the wait ended with the
-    /// docs set up.
+    /// The hub's status was read. `true` when it ends this client's setup with
+    /// the docs set up.
     pub fn hub_status(&mut self, status: &DocsStatus) -> bool {
-        if status.setting_up {
-            return false;
-        }
-        let why = status.setup_error.as_ref().map(|e| format!("Couldn’t set up the docs: {e}"));
-        if !self.waiting {
-            if !self.busy && !status.set_up && self.error.is_none() {
-                self.error = why;
-            }
-            return false;
-        }
-        self.waiting = false;
-        self.busy = false;
-        self.finished = status.set_up;
-        self.error = (!status.set_up).then(|| why.unwrap_or_else(|| NOT_SET_UP.to_string()));
-        self.finished
+        // Never over a form that is being filled in: the hub retries a failed
+        // setup on its own.
+        let follow = self.step != DocsSetupStep::Choose || self.progress.shows();
+        let outcome = self.progress.status(status, follow);
+        self.ended(outcome)
+    }
+
+    /// The hub's status couldn't be read.
+    pub fn hub_status_failed(&mut self) {
+        self.progress.status_failed();
+    }
+
+    fn ended(&mut self, outcome: Outcome) -> bool {
+        let mine = outcome == Outcome::SetUp { mine: true };
+        self.finished |= mine;
+        mine
     }
 
     /// The setup landed: the hub has the docs set up.
@@ -216,19 +218,10 @@ impl DocsOnboarding {
         self.finished
     }
 
-    /// Why the settings didn't read, or why the last setup failed: the line
-    /// under Set up docs.
+    /// Why the settings didn't read, or why the setup couldn't begin: the
+    /// line under Set up docs.
     pub fn error(&self) -> Option<&str> {
         self.load_error.as_deref().or(self.error.as_deref())
-    }
-
-    /// The button's label.
-    pub fn button_label(&self) -> &'static str {
-        if self.busy {
-            SETTING_UP
-        } else {
-            SET_UP
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -267,33 +260,17 @@ impl DocsOnboarding {
             DocsDone::Loaded(Err(e)) => {
                 self.load_error = Some(format!("Couldn’t read the project’s settings: {}", sentence(&e)));
             }
-            DocsDone::SetUp { saved, reply } => {
-                self.busy = false;
-                match saved {
-                    Some(Ok(config)) => self.config = Some(config),
-                    Some(Err(e)) => {
-                        self.error = Some(format!("Couldn’t save the project’s settings: {}", sentence(&e)));
-                        return;
-                    }
-                    None => {}
-                }
-                self.error = match reply {
-                    Some(DocsReply::Status(s)) if s.set_up => {
-                        self.finished = true;
-                        None
-                    }
-                    Some(DocsReply::Status(s)) if s.setting_up => {
-                        self.busy = true;
-                        self.waiting = true;
-                        None
-                    }
-                    Some(DocsReply::Status(_)) => Some(NOT_SET_UP.to_string()),
-                    Some(DocsReply::Failed(f)) => Some(sentence(&f.message)),
-                    Some(other) => Some(format!("The hub answered something else ({other:?}).")),
-                    None => None,
-                };
+            DocsDone::Saved(Ok(config)) => {
+                self.config = Some(config);
+                self.progress.saved();
+                self.work.push(DocsWork::SetUp);
             }
-            DocsDone::Status(_) | DocsDone::Saved(_) | DocsDone::Synced(_) => {}
+            DocsDone::Saved(Err(e)) => self.progress.save_failed(&e),
+            DocsDone::SetUp(reply) => {
+                let outcome = self.progress.replied(&reply);
+                self.ended(outcome);
+            }
+            DocsDone::Status(_) | DocsDone::Synced(_) => {}
         }
     }
 
@@ -302,22 +279,25 @@ impl DocsOnboarding {
 
     /// Get started: on to step 2.
     pub fn get_started(&mut self) {
-        if self.step == DocsSetupStep::Intro {
+        if self.step() == DocsSetupStep::Intro {
             self.step = DocsSetupStep::Choose;
         }
     }
 
-    /// Back to the intro (Esc on step 2), keeping the choices. Not while
-    /// the setup runs.
+    /// Back, keeping the choices: to the intro from step 2 (Esc), to step 2
+    /// from a failed setup. Not while the setup runs.
     pub fn back(&mut self) {
-        if !self.busy {
+        if self.progress.failed() {
+            self.progress.dismiss();
+            self.step = DocsSetupStep::Choose;
+        } else if !self.busy() {
             self.step = DocsSetupStep::Intro;
         }
     }
 
     /// Choose `source`.
     pub fn choose(&mut self, source: DocsSource) {
-        if self.busy || self.source == source {
+        if self.busy() || self.source == source {
             return;
         }
         self.source = source;
@@ -334,7 +314,7 @@ impl DocsOnboarding {
 
     /// `source`'s field changed.
     pub fn set_text(&mut self, source: DocsSource, text: &str) {
-        if self.busy {
+        if self.busy() {
             return;
         }
         match source {
@@ -358,12 +338,12 @@ impl DocsOnboarding {
         checked.err().map(|e| sentence(&e))
     }
 
-    /// Set up docs takes a press: the settings read, nothing running, and
-    /// the chosen field valid.
+    /// Set up docs (or a failed setup's Try Again) takes a press: the
+    /// settings read, nothing running, and the chosen field valid.
     pub fn can_set_up(&self) -> bool {
-        self.step == DocsSetupStep::Choose
+        self.step() != DocsSetupStep::Intro
             && self.config.is_some()
-            && !self.busy
+            && !self.busy()
             && self.field_error(self.source).is_none()
     }
 
@@ -384,16 +364,16 @@ impl DocsOnboarding {
         filled(block)
     }
 
-    /// Set up docs: queue the block's write (when the file's differs) and
-    /// the hub's setup. `false` when it takes no press now.
+    /// Set up docs, or Try Again: queue the block's write (when the file's
+    /// differs), which the hub's setup follows, or else that setup. `false`
+    /// when it takes no press now.
     pub fn set_up(&mut self) -> bool {
         if !self.can_set_up() {
             return false;
         }
         let block = self.block();
         if let Err(e) = block.validate() {
-            self.error = Some(sentence(&e.to_string()));
-            return false;
+            return self.refuse(&e.to_string());
         }
         let Some(config) = self.config.as_ref() else {
             return false;
@@ -403,21 +383,23 @@ impl DocsOnboarding {
         } else {
             match config.set_docs(Some(block)) {
                 Ok(c) => Some(c),
-                Err(e) => {
-                    self.error = Some(sentence(&e.to_string()));
-                    return false;
-                }
+                Err(e) => return self.refuse(&e.to_string()),
             }
         };
-        self.busy = true;
         self.error = None;
-        self.work.push(DocsWork::SetUp(write));
+        self.progress.begin(write.is_some());
+        self.work.push(write.map_or(DocsWork::SetUp, |w| DocsWork::Save(Box::new(w))));
         true
     }
-}
 
-/// Set up docs ended with no docs and no reason.
-const NOT_SET_UP: &str = "The hub didn’t set the docs up.";
+    /// The setup can't begin, for `why`: said under the form's button.
+    fn refuse(&mut self, why: &str) -> bool {
+        self.progress.dismiss();
+        self.step = DocsSetupStep::Choose;
+        self.error = Some(sentence(why));
+        false
+    }
+}
 
 /// `msg` as a sentence: its first letter capitalized.
 fn sentence(msg: &str) -> String {

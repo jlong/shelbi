@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use shelbi_docs::service::{ChangeSource, EventSink, ServiceSpec, SyncStatus, Timing, DocsService};
 use shelbi_docs::sync::pr::{PullRequest, PullRequests};
-use shelbi_docs::sync::{Layout, Setup};
+use shelbi_docs::sync::{Layout, Setup, SetupStep};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -181,6 +181,59 @@ fn a_fresh_project_gets_an_orphan_branch_with_starter_files_pushed() {
     let settings = fx.origin_file("docs/planning", ".contextstore/settings.yml").unwrap();
     assert!(settings.contains("name: Demo"), "{settings}");
     wait_for("synced", SYNC, || svc.status().status == SyncStatus::Synced);
+}
+
+/// What a report said: the steps, and which one is running.
+type Report = (Vec<SetupStep>, usize);
+
+/// Start `spec`'s service: what each report said, and how it ended.
+fn reported(spec: ServiceSpec) -> (Vec<Report>, Result<Setup, String>) {
+    let mut said: Vec<Report> = Vec::new();
+    let mut report = |steps: &[SetupStep], at: usize| said.push((steps.to_vec(), at));
+    let end = DocsService::start_reporting(spec, Arc::new(Recorder::default()), &mut report)
+        .map(|(_, setup)| setup)
+        .map_err(|e| e.to_string());
+    (said, end)
+}
+
+/// Every step is told as it begins, in order; an existing branch turns the
+/// rest of the plan into its checkout.
+#[test]
+fn a_setup_reports_each_step_as_it_begins() {
+    let check = |branch: &str| SetupStep::CheckRemote { branch: branch.into() };
+    let fx = Fixture::new();
+    let (said, end) = reported(fx.spec(fx.branch_layout(), true));
+    assert_eq!(end, Ok(Setup::Created));
+    let plan = vec![check("docs/planning"), SetupStep::CreateBranch, SetupStep::StarterFiles];
+    assert_eq!(said, (0..3).map(|at| (plan.clone(), at)).collect::<Vec<_>>());
+
+    // The branch is on origin now: another clone checks it out.
+    let there = Fixture::new();
+    there.git(&there.hub(), &["push", "-q", "origin", "main:docs/planning"]);
+    let (said, end) = reported(there.spec(there.branch_layout(), true));
+    assert_eq!(end, Ok(Setup::CheckedOut));
+    assert_eq!(said[0], (plan, 0));
+    let (steps, at) = said.last().unwrap();
+    assert_eq!(steps, &[check("docs/planning"), SetupStep::CheckOut { what: "docs/planning".into() }]);
+    assert_eq!(*at, 1);
+
+    let fx = Fixture::new();
+    let layout = Layout::folder(fx.hub(), fx.worktree(), "shelbi/docs", "docs", "main");
+    let (said, end) = reported(fx.spec(layout, true));
+    assert_eq!(end, Ok(Setup::CheckedOut));
+    let plan = vec![check("shelbi/docs"), check("main"), SetupStep::CheckOut { what: "docs/".into() }];
+    assert_eq!(said, (0..3).map(|at| (plan.clone(), at)).collect::<Vec<_>>());
+}
+
+/// A failure leaves the last report at the step it happened in.
+#[test]
+fn a_failed_setup_stops_at_its_step() {
+    let fx = Fixture::new();
+    std::fs::rename(fx.origin(), fx.root.join("away.git")).unwrap();
+    let (said, end) = reported(fx.spec(fx.branch_layout(), true));
+    assert!(end.unwrap_err().contains("git fetch"));
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].1, 0);
 }
 
 #[test]

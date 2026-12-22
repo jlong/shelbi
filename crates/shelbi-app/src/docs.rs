@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::far::{Reply, Request};
+use crate::settings::machine_check::StageState;
 use crate::source::ProjectLink;
 
 /// A request to a project's docs. Paths are relative to the docs' root.
@@ -261,6 +262,11 @@ pub struct DocsStatus {
     /// aren't. It tries again on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_error: Option<String>,
+    /// The setup's steps: while [`Self::setting_up`], where it is; with a
+    /// [`Self::setup_error`], where it stopped. Absent from an older hub's
+    /// answer, and for the moment before the first step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<DocsSetup>,
     pub state: SyncState,
     /// Held files.
     pub conflicts: Vec<String>,
@@ -286,6 +292,7 @@ impl DocsStatus {
             set_up: false,
             setting_up: false,
             setup_error: None,
+            setup: None,
             state: SyncState::Synced,
             conflicts: Vec::new(),
             paused: false,
@@ -314,6 +321,38 @@ impl DocsStatus {
             ..Self::not_set_up()
         }
     }
+
+    /// This answer with the setup's steps.
+    pub fn with_setup(self, setup: Option<DocsSetup>) -> Self {
+        Self { setup, ..self }
+    }
+}
+
+/// A setup's steps as the hub reports them, for [`DocsStatus::setup`]. The
+/// hub words them, so a client shows steps it doesn't know.
+/// [`crate::docs_setup`] is what the clients draw from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocsSetup {
+    /// In order: those done, then the one running and those after it, or
+    /// the one that failed (with none after it).
+    pub steps: Vec<DocsSetupLine>,
+    /// How long the running step had been running when this was answered. A
+    /// length, not a time: the hub's clock may be another machine's.
+    pub running_ms: u64,
+}
+
+/// One step of a [`DocsSetup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocsSetupLine {
+    /// What the step does, worded for its state ("Checking GitHub for
+    /// docs/planning…").
+    pub text: String,
+    pub state: StageState,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// How long the step runs before the hub stops it.
+    pub limit_secs: u64,
 }
 
 /// One folder or document of [`DocsReply::Tree`].
@@ -430,6 +469,10 @@ pub struct DocsConflict {
 pub struct DocsFailure {
     pub kind: FailureKind,
     pub message: String,
+    /// [`DocsRequest::Init`]'s failure: the setup's steps, the last the one
+    /// that failed. Absent from an older hub's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<DocsSetup>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +507,7 @@ impl DocsReply {
         DocsReply::Failed(DocsFailure {
             kind,
             message: message.into(),
+            setup: None,
         })
     }
 }
@@ -535,9 +579,22 @@ mod tests {
     #[test]
     fn the_setup_fields_are_optional_on_the_wire() {
         let plain = serde_json::to_string(&DocsStatus::not_set_up()).unwrap();
-        assert!(!plain.contains("setting_up") && !plain.contains("setup_error"), "{plain}");
+        assert!(!plain.contains("setting_up") && !plain.contains("\"setup"), "{plain}");
         assert_eq!(serde_json::from_str::<DocsStatus>(&plain).unwrap(), DocsStatus::not_set_up());
-        for status in [DocsStatus::in_setup(), DocsStatus::setup_failed("no network")] {
+        let setup = DocsSetup {
+            steps: vec![DocsSetupLine {
+                text: "Checking GitHub for docs/planning…".into(),
+                state: StageState::Running,
+                detail: None,
+                limit_secs: 120,
+            }],
+            running_ms: 1500,
+        };
+        for status in [
+            DocsStatus::in_setup(),
+            DocsStatus::in_setup().with_setup(Some(setup)),
+            DocsStatus::setup_failed("no network"),
+        ] {
             let json = serde_json::to_string(&status).unwrap();
             assert_eq!(serde_json::from_str::<DocsStatus>(&json).unwrap(), status);
             assert!(!status.set_up, "an older client reads it as not set up");

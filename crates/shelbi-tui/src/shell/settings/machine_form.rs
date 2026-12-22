@@ -430,7 +430,7 @@ pub(super) fn render(
 }
 
 /// The spinner's frame `elapsed` into a check.
-fn spinner(elapsed: Option<Duration>) -> char {
+pub(crate) fn spinner(elapsed: Option<Duration>) -> char {
     let tenths = elapsed.map_or(0, |e| e.as_millis() / 100) as usize;
     SPINNER[tenths % SPINNER.len()]
 }

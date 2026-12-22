@@ -23,12 +23,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use shelbi_app::docs::{
-    Author, EntryKind, FailureKind, NodeKind, SyncOp, SyncState, DocsCommit, DocsConflict, DocsEntry, DocsMatch,
-    DocsNode, DocsReply, DocsRequest, DocsStatus, DocsTask,
+    Author, DocsFailure, EntryKind, FailureKind, NodeKind, SyncOp, SyncState, DocsCommit, DocsConflict, DocsEntry, DocsMatch,
+    DocsNode, DocsReply, DocsRequest, DocsSetup, DocsSetupLine, DocsStatus, DocsTask,
 };
+use shelbi_app::settings::machine_check::StageState;
 use shelbi_core::{Project, DocsConfig, DocsSource, DocsSyncMode};
 use shelbi_docs::service::{ChangeSource, EventSink, OpError, ServiceSpec, StatusReport, SyncStatus, Timing, DocsService};
-use shelbi_docs::sync::Layout;
+use shelbi_docs::sync::{Layout, SetupStep, SyncError};
 
 /// How long docs whose project closed keeps running after its last
 /// request (an agent or the CLI may still be writing to it).
@@ -57,22 +58,106 @@ struct Slot {
     /// A thread is starting the service now, without holding the slot's lock:
     /// setting docs up fetches from the remote, which can take minutes.
     starting: Option<Starting>,
-    /// When the last start failed, and why.
-    failed: Option<(Instant, String)>,
+    /// The last start's failure.
+    failed: Option<SetupFailure>,
+}
+
+/// A start that failed.
+#[derive(Debug, Clone)]
+struct SetupFailure {
+    at: Instant,
+    why: String,
+    /// The steps it took, the last the one that failed; `None` when it wasn't
+    /// a setup, or failed before its first step.
+    setup: Option<DocsSetup>,
 }
 
 impl Slot {
     fn backing_off(&self) -> bool {
-        self.failed.as_ref().is_some_and(|(at, _)| at.elapsed() < START_BACKOFF)
+        self.failed.as_ref().is_some_and(|f| f.at.elapsed() < START_BACKOFF)
     }
 }
 
 /// What a start in progress is doing.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Starting {
     /// Setting the docs up (their worktree isn't there yet), not only opening
     /// them.
     creating: bool,
+    /// Where the setup is, once its first step has begun.
+    progress: Option<Progress>,
+}
+
+impl Starting {
+    fn setup(&self) -> Option<DocsSetup> {
+        self.progress.as_ref().map(Progress::running)
+    }
+}
+
+/// Where a setup is: its steps, and the one that is running.
+#[derive(Debug, Clone)]
+struct Progress {
+    /// What the remote is called ([`shelbi_state::git_host::origin_label`]).
+    remote: String,
+    steps: Vec<SetupStep>,
+    at: usize,
+    since: Instant,
+}
+
+impl Progress {
+    fn line(&self, i: usize, state: StageState) -> DocsSetupLine {
+        let step = &self.steps[i];
+        DocsSetupLine {
+            text: step_text(step, &self.remote, state),
+            state,
+            detail: None,
+            limit_secs: step.limit().as_secs(),
+        }
+    }
+
+    /// The steps with the current one running.
+    fn running(&self) -> DocsSetup {
+        let state = |i: usize| match i.cmp(&self.at) {
+            std::cmp::Ordering::Less => StageState::Passed,
+            std::cmp::Ordering::Equal => StageState::Running,
+            std::cmp::Ordering::Greater => StageState::Waiting,
+        };
+        DocsSetup {
+            steps: (0..self.steps.len()).map(|i| self.line(i, state(i))).collect(),
+            running_ms: self.since.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// The steps up to the current one, which failed for `error`.
+    fn failed(&self, error: &SyncError) -> DocsSetup {
+        let mut steps: Vec<_> = (0..self.at).map(|i| self.line(i, StageState::Passed)).collect();
+        let mut last = self.line(self.at, StageState::Failed);
+        if let (SetupStep::CheckRemote { branch }, true) = (&self.steps[self.at], error.is_offline()) {
+            last.text = format!("Couldn’t reach {} for {branch}", self.remote);
+        }
+        last.detail = Some(error.to_string());
+        steps.push(last);
+        DocsSetup { steps, running_ms: 0 }
+    }
+}
+
+/// `step` in words, for where it stands.
+fn step_text(step: &SetupStep, remote: &str, state: StageState) -> String {
+    // "Check", "Checking", "Checked", then the rest; a failure is "Couldn’t
+    // create" and the rest.
+    let (verb, rest) = match step {
+        SetupStep::CheckRemote { branch } => (["Check", "Checking", "Checked"], format!("{remote} for {branch}")),
+        SetupStep::CheckOut { what } => (["Check out", "Checking out", "Checked out"], what.clone()),
+        SetupStep::CreateBranch => (["Create", "Creating", "Created"], "the docs branch".into()),
+        SetupStep::StarterFiles => (["Add", "Adding", "Added"], "starter files".into()),
+    };
+    match state {
+        StageState::Waiting | StageState::Skipped => format!("{} {rest}", verb[0]),
+        StageState::Running => format!("{} {rest}…", verb[1]),
+        StageState::Passed | StageState::Attention => format!("{} {rest}", verb[2]),
+        StageState::Failed if matches!(step, SetupStep::CheckRemote { .. }) => format!("Couldn’t reach {rest}"),
+        StageState::Failed => format!("Couldn’t {} {rest}", verb[0].to_lowercase()),
+    }
 }
 
 struct Running {
@@ -256,12 +341,12 @@ enum Found {
     Running(Arc<DocsService>),
     /// The project has no docs.
     None,
-    /// Its service is still starting. `creating` when that is setting the
-    /// docs up.
-    Starting { creating: bool },
-    /// Only for [`Need::Status`]: the last setup failed, for this reason, too
-    /// recently to try again.
-    SetupFailed(String),
+    /// Its service is still starting: setting the docs up, or only opening
+    /// them.
+    Starting(Starting),
+    /// The start this caller asked for failed or, for [`Need::Status`], the
+    /// last setup did, too recently to try again.
+    Failed(SetupFailure),
 }
 
 /// What a caller wants of [`service`].
@@ -285,10 +370,10 @@ fn service(project: &str, need: Need) -> Result<Found, String> {
     let cell = cell(project);
     let mut slot = lock(&cell.slot);
     let asked = Instant::now();
-    while let Some(Starting { creating }) = slot.starting {
+    while let Some(starting) = &slot.starting {
         let waited = asked.elapsed();
-        if waited >= STARTING_WAIT || (creating && need == Need::Status) {
-            return Ok(Found::Starting { creating });
+        if waited >= STARTING_WAIT || (starting.creating && need == Need::Status) {
+            return Ok(Found::Starting(starting.clone()));
         }
         slot = cell.started.wait_timeout(slot, STARTING_WAIT - waited).unwrap_or_else(|p| p.into_inner()).0;
     }
@@ -309,17 +394,20 @@ fn service(project: &str, need: Need) -> Result<Found, String> {
     if creating && need == Need::Status && slot.backing_off() {
         // The end of a failed setup is announced, and clients answer that by
         // asking for the status: trying again here would never stop.
-        let why = slot.failed.as_ref().map(|(_, why)| why.clone()).unwrap_or_default();
-        return Ok(Found::SetupFailed(why));
+        if let Some(failed) = &slot.failed {
+            return Ok(Found::Failed(failed.clone()));
+        }
     }
     // The block changed (or nothing runs yet): start afresh.
-    slot.starting = Some(Starting { creating });
+    let starting = Starting { creating, progress: None };
+    slot.starting = Some(starting.clone());
     let start = Start {
         project: project.to_string(),
         config: Some(config),
         replaces: slot.running.take(),
         creating,
         cell: cell.clone(),
+        git_host: loaded.git_host(),
         over: false,
     };
     drop(slot);
@@ -328,13 +416,16 @@ fn service(project: &str, need: Need) -> Result<Found, String> {
             .name("shelbi-docs-setup".into())
             .spawn(move || {
                 if let Err(e) = start.run(spec) {
-                    tracing::warn!(error = %e, "docs: setup failed");
+                    tracing::warn!(error = %e.why, "docs: setup failed");
                 }
             })
             .map_err(|e| format!("couldn't start setting up the docs: {e}"))?;
-        return Ok(Found::Starting { creating });
+        return Ok(Found::Starting(starting));
     }
-    start.run(spec).map(Found::Running)
+    Ok(match start.run(spec) {
+        Ok(service) => Found::Running(service),
+        Err(failed) => Found::Failed(failed),
+    })
 }
 
 /// A start this thread took on (it set [`Slot::starting`]). Dropping it before
@@ -347,20 +438,33 @@ struct Start {
     replaces: Option<Running>,
     creating: bool,
     cell: Arc<Cell>,
+    /// The project's `git.host` setting, for what the remote is called.
+    git_host: Option<shelbi_core::GitHost>,
     /// The outcome is in the slot: another start may own it by now.
     over: bool,
 }
 
 impl Start {
-    fn run(mut self, spec: ServiceSpec) -> Result<Arc<DocsService>, String> {
+    fn run(mut self, spec: ServiceSpec) -> Result<Arc<DocsService>, SetupFailure> {
         drop(self.replaces.take());
         self.announce("setting-up");
         let sink = Arc::new(HubSink {
             project: self.project.clone(),
         });
-        let started = DocsService::start(spec, sink);
+        let remote = if self.creating {
+            shelbi_state::git_host::origin_label(self.git_host, &spec.layout.repo)
+        } else {
+            String::new()
+        };
+        let cell = self.cell.clone();
+        let started = DocsService::start_reporting(spec, sink, &mut |steps, at| {
+            if let Some(starting) = lock(&cell.slot).starting.as_mut() {
+                starting.progress =
+                    Some(Progress { remote: remote.clone(), steps: steps.to_vec(), at, since: Instant::now() });
+            }
+        });
         let mut slot = lock(&self.cell.slot);
-        slot.starting = None;
+        let progress = slot.starting.take().and_then(|s| s.progress);
         self.over = true;
         let result = match started {
             Ok((service, setup)) => {
@@ -375,8 +479,13 @@ impl Start {
                 Ok(service)
             }
             Err(e) => {
-                slot.failed = Some((Instant::now(), e.to_string()));
-                Err(e.to_string())
+                let failed = SetupFailure {
+                    at: Instant::now(),
+                    why: e.to_string(),
+                    setup: progress.map(|p| p.failed(&e)),
+                };
+                slot.failed = Some(failed.clone());
+                Err(failed)
             }
         };
         drop(slot);
@@ -385,9 +494,9 @@ impl Start {
         // hearing it reads it.
         match &result {
             Ok(service) => self.announce(&service.status().status.to_string()),
-            Err(why) => self.announce(&format!("error {why}")),
+            Err(failed) => self.announce(&format!("error {}", failed.why)),
         }
-        result.map_err(|why| format!("couldn't set up the docs: {why}"))
+        result
     }
 
     /// Tell the clients a setup began or ended, so one showing "setting up"
@@ -419,9 +528,12 @@ pub fn reconcile(open: &[String]) {
         if lock(&cell(project).slot).backing_off() {
             continue;
         }
-        if let Err(e) = service(project, Need::Docs) {
-            tracing::warn!(project = %project, error = %e, "docs: service didn't start");
-        }
+        let error = match service(project, Need::Docs) {
+            Ok(Found::Failed(failed)) => failed.why,
+            Ok(_) => continue,
+            Err(e) => e,
+        };
+        tracing::warn!(project = %project, %error, "docs: service didn't start");
     }
     let cells: Vec<(String, Arc<Cell>)> = lock(registry()).iter().map(|(p, c)| (p.clone(), c.clone())).collect();
     for (project, cell) in cells {
@@ -462,8 +574,17 @@ pub fn answer(project: &str, req: DocsRequest) -> DocsReply {
                 format!("project `{project}` has no docs yet; `shelbi docs init` sets them up"),
             )
         }
-        Ok(Found::Starting { creating }) => return starting_reply(&req, creating),
-        Ok(Found::SetupFailed(why)) => return DocsReply::Status(DocsStatus::setup_failed(why)),
+        Ok(Found::Starting(starting)) => return starting_reply(&req, &starting),
+        Ok(Found::Failed(failed)) if need == Need::Status => {
+            return DocsReply::Status(DocsStatus::setup_failed(failed.why).with_setup(failed.setup))
+        }
+        Ok(Found::Failed(failed)) => {
+            return DocsReply::Failed(DocsFailure {
+                kind: FailureKind::Failed,
+                message: format!("couldn't set up the docs: {}", failed.why),
+                setup: failed.setup,
+            })
+        }
         Err(e) => return DocsReply::failed(FailureKind::Failed, e),
     };
     let source_kind = shelbi_state::load_project(project)
@@ -476,10 +597,12 @@ pub fn answer(project: &str, req: DocsRequest) -> DocsReply {
 
 /// The answer to `req` while the docs' service starts: a status that says so,
 /// for the requests answered with one, else a failure that does.
-fn starting_reply(req: &DocsRequest, creating: bool) -> DocsReply {
+fn starting_reply(req: &DocsRequest, starting: &Starting) -> DocsReply {
     match req {
-        DocsRequest::Init | DocsRequest::Status | DocsRequest::Sync(_) => DocsReply::Status(DocsStatus::in_setup()),
-        _ if creating => DocsReply::failed(
+        DocsRequest::Init | DocsRequest::Status | DocsRequest::Sync(_) => {
+            DocsReply::Status(DocsStatus::in_setup().with_setup(starting.setup()))
+        }
+        _ if starting.creating => DocsReply::failed(
             FailureKind::NotSetUp,
             "the docs are still being set up; try again in a moment",
         ),
@@ -877,6 +1000,7 @@ pub fn status_reply(report: &StatusReport, source_kind: DocsSource) -> DocsStatu
         set_up: true,
         setting_up: false,
         setup_error: None,
+        setup: None,
         state: match &report.status {
             SyncStatus::Synced => SyncState::Synced,
             SyncStatus::Syncing => SyncState::Syncing,
@@ -1350,6 +1474,11 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn step_lines(status: &DocsStatus) -> Vec<(String, StageState)> {
+        status.setup.iter().flat_map(|p| &p.steps).map(|l| (l.text.clone(), l.state)).collect()
+    }
+
     /// While a setup waits on a slow remote, every other request hears that
     /// it's in progress instead of waiting on it, and the clients are told
     /// when it starts and ends.
@@ -1371,8 +1500,21 @@ pub(crate) mod tests {
         }
 
         let asked = Instant::now();
-        assert_eq!(status(), DocsStatus::in_setup());
+        let first = status();
         assert!(asked.elapsed() < STARTING_WAIT, "a status waited {:?}", asked.elapsed());
+        assert!(first.setting_up && !first.set_up, "{first:?}");
+        let running = status_until("the first step", |s| s.setup.is_some());
+        assert_eq!(
+            step_lines(&running),
+            [
+                ("Checking stand-in for docs/planning…", StageState::Running),
+                ("Create the docs branch", StageState::Waiting),
+                ("Add starter files", StageState::Waiting),
+            ]
+            .map(|(t, s)| (t.to_string(), s))
+        );
+        assert_eq!(running.setup.as_ref().unwrap().steps[0].limit_secs, 120, "when it stops by itself");
+        status_until("the step's time to count", |s| s.setup.as_ref().is_some_and(|p| p.running_ms > 0));
         let asked = Instant::now();
         match answer("demo", DocsRequest::Tree { path: None }) {
             DocsReply::Failed(f) => {
@@ -1381,7 +1523,10 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(answer("demo", DocsRequest::Init), DocsReply::Status(DocsStatus::in_setup()));
+        match answer("demo", DocsRequest::Init) {
+            DocsReply::Status(s) => assert!(s.setting_up && s.setup.is_some(), "{s:?}"),
+            other => panic!("{other:?}"),
+        }
         assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
         assert!(!setup.is_finished(), "the setup was running all along");
 
@@ -1416,12 +1561,22 @@ pub(crate) mod tests {
         let origin = fx.root.join("origin.git");
         std::fs::rename(&origin, fx.root.join("away.git")).unwrap();
 
-        assert_eq!(status(), DocsStatus::in_setup());
+        assert!(status().setting_up);
         fx.go();
         let failed = status_until("the setup to fail", |s| !s.setting_up);
         assert!(!failed.set_up);
         assert!(failed.setup_error.as_deref().is_some_and(|e| e.contains("git fetch failed")), "{failed:?}");
         assert_eq!(status(), failed, "asking again doesn't try again");
+        // The step it failed at, with git's reason; none of the later ones.
+        let setup = failed.setup.as_ref().expect("the steps");
+        assert_eq!(step_lines(&failed), [("Couldn’t reach stand-in for docs/planning".to_string(), StageState::Failed)]);
+        let why = setup.steps[0].detail.as_deref().unwrap();
+        assert!(why.contains("git fetch failed"), "{why}");
+        // The client that asked for the setup is told the same.
+        match answer("demo", DocsRequest::Init) {
+            DocsReply::Failed(f) => assert_eq!(f.setup.expect("the steps").steps[0].text, setup.steps[0].text),
+            other => panic!("{other:?}"),
+        }
 
         std::fs::rename(fx.root.join("away.git"), &origin).unwrap();
         match answer("demo", DocsRequest::Init) {

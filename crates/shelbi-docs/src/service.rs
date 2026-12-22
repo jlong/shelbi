@@ -28,7 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::sync::pr::{PullRequest, PullRequests};
-use crate::sync::{Engine, Layout, Pushed, Setup, SyncError};
+use crate::sync::{Engine, Layout, Pushed, Setup, SetupReport, SyncError};
 
 /// Who made a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,7 +252,18 @@ impl DocsService {
     /// Set the docs up (see [`Engine::setup`]) and start its thread and
     /// watcher.
     pub fn start(spec: ServiceSpec, sink: Arc<dyn EventSink>) -> Result<(Self, Setup), SyncError> {
-        let (engine, setup) = Engine::setup(spec.layout.clone(), &spec.name, &spec.conflicts_file, &spec.git_env)?;
+        Self::start_reporting(spec, sink, &mut |_, _| {})
+    }
+
+    /// [`Self::start`], telling `report` each step of a setup as it starts
+    /// (see [`Engine::setup_reporting`]).
+    pub fn start_reporting(
+        spec: ServiceSpec,
+        sink: Arc<dyn EventSink>,
+        report: SetupReport<'_>,
+    ) -> Result<(Self, Setup), SyncError> {
+        let (engine, setup) =
+            Engine::setup_reporting(spec.layout.clone(), &spec.name, &spec.conflicts_file, &spec.git_env, report)?;
         let root = spec.layout.docs_root();
         let has_conflicts = !engine.conflicts().is_empty();
         let shared = Arc::new(Shared {

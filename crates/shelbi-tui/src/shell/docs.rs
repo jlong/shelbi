@@ -211,6 +211,7 @@ pub(crate) struct DocsPage {
     setup_focus: setup::SetupItem,
     /// Where the first run's controls were drawn, for clicks.
     setup_hits: Vec<(Rect, setup::SetupItem)>,
+    setup_frame: SetupFrame,
 }
 
 impl DocsPage {
@@ -249,6 +250,7 @@ impl DocsPage {
             setup: DocsOnboarding::new(),
             setup_focus: setup::SetupItem::GetStarted,
             setup_hits: Vec::new(),
+            setup_frame: SetupFrame::default(),
         }
     }
 
@@ -324,6 +326,15 @@ impl DocsPage {
         if self.last_active.is_none_or(|t| now.duration_since(t) >= ACTIVE_EVERY) {
             self.mark_active(now);
         }
+    }
+
+    /// While the page shows a setup of the docs: ask the hub where it is, and
+    /// say whether the spinner moved on (redraw).
+    pub(crate) fn tick_setup(&mut self, now: Instant) -> bool {
+        if self.setup.poll_due(now) {
+            self.read_status();
+        }
+        self.setup_frame.advance(self.setup.progress(), now)
     }
 
     fn mark_active(&mut self, now: Instant) {
@@ -466,7 +477,10 @@ impl DocsPage {
                     self.run_setup();
                 }
             }
-            Msg::Status(DocsReply::Failed(f)) => self.error = Some(f.message),
+            Msg::Status(DocsReply::Failed(f)) => {
+                self.setup.hub_status_failed();
+                self.error = Some(f.message);
+            }
             Msg::Setup(done) => {
                 self.setup.done(*done);
                 if self.setup.finished() {
@@ -474,9 +488,9 @@ impl DocsPage {
                     self.pending_select = Some("README.md".into());
                     self.read_status();
                     self.read_tree();
-                } else if self.setup.waiting() {
-                    self.read_status();
                 }
+                // The settings are saved: the hub is asked next.
+                self.run_setup();
             }
             Msg::Status(_) => {}
             Msg::Tree(generation, reply) if generation == self.tree_gen => match reply {
@@ -1211,6 +1225,7 @@ mod conflict;
 
 #[path = "docs_setup.rs"]
 mod setup;
+pub(crate) use setup::{progress_lines, SetupFrame};
 
 #[cfg(test)]
 #[path = "docs_tests.rs"]

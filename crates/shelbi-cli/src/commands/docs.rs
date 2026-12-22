@@ -1958,6 +1958,7 @@ mod tests {
             set_up: true,
             setting_up: false,
             setup_error: None,
+            setup: None,
             state: shelbi_app::docs::SyncState::Conflict,
             conflicts: vec!["Plans/a.md".into()],
             paused: true,

@@ -135,6 +135,23 @@ pub fn url_is_github(url: &str) -> bool {
     host.contains("github") || gh_logged_in_hosts().iter().any(|h| h.eq_ignore_ascii_case(&host))
 }
 
+/// What to call `repo`'s `origin` in a sentence ("Checking GitHub for …"):
+/// GitHub when [`for_repo`] says it is that, GitLab for a host of that name,
+/// else the URL's host, and `origin` itself for a path on disk or no remote.
+pub fn origin_label(setting: Option<GitHost>, repo: &Path) -> String {
+    let host = match origin_url(repo) {
+        Origin::Url(url) if setting != Some(GitHost::Local) && url_is_github(&url) => return "GitHub".into(),
+        Origin::Url(url) => url_host(&url).map(str::to_string),
+        Origin::Missing | Origin::Unreadable => None,
+    };
+    match host {
+        _ if setting == Some(GitHost::Github) => "GitHub".into(),
+        Some(host) if host.to_ascii_lowercase().contains("gitlab") => "GitLab".into(),
+        Some(host) => host,
+        None => "origin".into(),
+    }
+}
+
 /// The host part of a git remote URL: `https://host/…`, `ssh://user@host:22/…`,
 /// or scp-like `user@host:path`. `None` for a local path or `file://`.
 fn url_host(url: &str) -> Option<&str> {
@@ -302,6 +319,22 @@ mod tests {
         );
         let bare = repo();
         assert!(for_repo(Some(GitHost::Github), bare.path()).on_github());
+    }
+
+    #[test]
+    fn origin_is_called_by_its_host() {
+        for (url, label) in [
+            ("git@github.com:owner/repo.git", "GitHub"),
+            ("git@gitlab.com:owner/repo.git", "GitLab"),
+            ("https://codeberg.org/owner/repo", "codeberg.org"),
+            ("ssh://me@server.lan:22/srv/repo.git", "server.lan"),
+            ("/srv/git/repo.git", "origin"),
+        ] {
+            let dir = repo();
+            git(dir.path(), &["remote", "add", "origin", url]);
+            assert_eq!(origin_label(None, dir.path()), label, "{url}");
+        }
+        assert_eq!(origin_label(None, repo().path()), "origin", "no remote");
     }
 
     #[test]

@@ -125,6 +125,9 @@ pub struct Git {
     env: Vec<(String, String)>,
     /// `-c` settings put before every command (an identity fallback).
     config: Vec<String>,
+    /// When every command from here on must be over, and how long that was
+    /// from the start ([`Self::within`]).
+    until: Option<(Instant, Duration)>,
 }
 
 impl Git {
@@ -134,6 +137,7 @@ impl Git {
             dir: dir.into(),
             env: Vec::new(),
             config: Vec::new(),
+            until: None,
         }
     }
 
@@ -149,6 +153,16 @@ impl Git {
             dir: dir.into(),
             env: self.env.clone(),
             config: self.config.clone(),
+            until: self.until,
+        }
+    }
+
+    /// The same runner with `total` for everything it runs from now on
+    /// together, on top of each command's own deadline.
+    pub fn within(&self, total: Duration) -> Self {
+        Self {
+            until: Some((Instant::now() + total, total)),
+            ..self.clone()
         }
     }
 
@@ -236,6 +250,15 @@ impl Git {
         input: Option<&[u8]>,
         deadline: Duration,
     ) -> Result<Raw, GitError> {
+        // What's left of a shared limit, when that is the shorter one. Past
+        // it, the error names the limit, not what was left for this command.
+        let (deadline, after) = match self.until {
+            Some((at, total)) => {
+                let left = at.saturating_duration_since(Instant::now());
+                if left < deadline { (left, total) } else { (deadline, deadline) }
+            }
+            None => (deadline, deadline),
+        };
         let mut cmd = crate::command::command("git");
         cmd.arg("-C").arg(&self.dir);
         cmd.args(["-c", "core.quotepath=off"]);
@@ -275,7 +298,7 @@ impl Git {
                     crate::command::stop(&mut child);
                     return Err(GitError::Timeout {
                         command: args.first().copied().unwrap_or("").to_string(),
-                        after: deadline,
+                        after,
                     });
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),

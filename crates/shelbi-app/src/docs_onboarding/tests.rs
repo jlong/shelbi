@@ -140,7 +140,8 @@ fn set_up_docs_writes_the_branch_block_and_asks_the_hub() {
     state.set_text(DocsSource::Branch, " team/docs ");
     assert!(state.set_up());
     assert!(state.busy());
-    assert_eq!(state.button_label(), "Setting up…");
+    assert_eq!(state.step(), DocsSetupStep::SettingUp, "the steps show at once");
+    assert_eq!(state.progress().steps().len(), 1, "the save is the first");
     state.set_text(DocsSource::Branch, "ignored");
     assert_eq!(state.text(DocsSource::Branch), " team/docs ", "no edits while it runs");
     drain(&mut state, store.as_ref(), &ask);
@@ -188,15 +189,22 @@ fn a_failed_setup_shows_the_hubs_error_and_keeps_the_choices() {
     assert!(state.set_up());
     drain(&mut state, store.as_ref(), &ask);
     assert!(!state.finished() && !state.busy());
-    assert_eq!(state.error(), Some("Origin refused the push"));
-    assert_eq!((state.source(), state.text(DocsSource::Folder)), (DocsSource::Folder, "handbook"));
-    assert_eq!(state.step(), DocsSetupStep::Choose);
+    assert_eq!(state.step(), DocsSetupStep::SettingUp);
+    assert!(state.progress().failed());
+    let last = state.progress().steps().pop().unwrap();
+    assert_eq!(last.detail.as_deref(), Some("Origin refused the push"));
 
-    // Pressing again retries; the block is already written, so only the
-    // hub is asked.
+    // Back is the form, as it was filled in.
+    let mut back = state.clone();
+    back.back();
+    assert_eq!(back.step(), DocsSetupStep::Choose);
+    assert_eq!((back.source(), back.text(DocsSource::Folder)), (DocsSource::Folder, "handbook"));
+    assert!(back.can_set_up());
+
+    // Try Again: the block is already written, so only the hub is asked.
     *refuse.lock().unwrap() = None;
     assert!(state.set_up());
-    assert!(matches!(state.work.as_slice(), [DocsWork::SetUp(None)]));
+    assert!(matches!(state.work.as_slice(), [DocsWork::SetUp]));
     drain(&mut state, store.as_ref(), &ask);
     assert!(state.finished());
     assert_eq!(state.error(), None);
@@ -251,29 +259,37 @@ fn waiting() -> (crate::settings::agents::fixture::Home, DocsOnboarding) {
 #[test]
 fn a_setup_the_hub_had_begun_is_waited_for_not_failed() {
     let (_home, mut state) = waiting();
-    assert!(state.waiting() && state.busy() && !state.finished());
-    assert_eq!(state.error(), None);
-    assert!(!state.watching_setup(Some(&DocsStatus::in_setup())), "the form has its own busy button");
+    assert!(state.busy() && !state.finished());
     assert!(!state.hub_status(&DocsStatus::in_setup()));
     assert!(state.busy(), "still at it");
     let mut done = DocsStatus::not_set_up();
     done.set_up = true;
     assert!(state.hub_status(&done));
-    assert!(state.finished() && !state.busy() && !state.waiting());
+    assert!(state.finished() && !state.busy());
 }
 
 #[test]
 fn a_waited_for_setup_that_fails_says_why_and_can_be_retried() {
     let (_home, mut state) = waiting();
     assert!(!state.hub_status(&DocsStatus::setup_failed("git fetch took longer than 120s")));
-    assert_eq!(state.error(), Some("Couldn’t set up the docs: git fetch took longer than 120s"));
+    let last = state.progress().steps().pop().unwrap();
+    assert_eq!(last.detail.as_deref(), Some("Git fetch took longer than 120s"));
     assert!(state.can_set_up() && !state.finished());
 }
 
 #[test]
-fn a_page_opened_during_a_setup_watches_it() {
-    let state = DocsOnboarding::new();
-    assert!(state.watching_setup(Some(&DocsStatus::in_setup())));
-    assert!(!state.watching_setup(Some(&DocsStatus::not_set_up())));
-    assert!(!state.watching_setup(None));
+fn a_page_opened_during_a_setup_follows_it_but_a_form_being_filled_in_stays() {
+    let mut state = DocsOnboarding::new();
+    let mut form = state.clone();
+    state.hub_status(&DocsStatus::not_set_up());
+    assert_eq!(state.step(), DocsSetupStep::Intro);
+    state.hub_status(&DocsStatus::in_setup());
+    assert_eq!(state.step(), DocsSetupStep::SettingUp);
+    state.hub_status(&DocsStatus::setup_failed("no network"));
+    assert!(state.progress().failed(), "and shows how it ended");
+    assert!(!state.can_set_up(), "Try Again waits for the project's settings");
+
+    form.get_started();
+    form.hub_status(&DocsStatus::in_setup());
+    assert_eq!(form.step(), DocsSetupStep::Choose);
 }

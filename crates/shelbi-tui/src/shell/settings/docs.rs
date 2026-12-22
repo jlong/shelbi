@@ -21,14 +21,19 @@
 //! ↑/↓ move between the rows. Enter or ←/→ on a source picks it; Enter on
 //! the Branch / Folder field types in it (Enter saves it, Esc puts it
 //! back); Enter or Space toggles Auto-sync; Enter on the button runs Sync
-//! now (or Set up docs); `r` reads the page again. The page's reads, saves,
+//! now (or Set up docs); `r` reads the page again. While the docs are being
+//! set up the steps show in place of the status, as in the Documentation, and
+//! a failed setup has Back and Try Again. The page's reads, saves,
 //! Sync now and Set up run off the UI thread
 //! ([`DocsPage::take_docs_work`]).
+
+use std::time::Instant;
 
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use shelbi_app::docs_setup::{BACK, TRY_AGAIN};
 use shelbi_app::settings::general::LineInput;
 use shelbi_app::settings::orchestrator::SaveStatus;
 use shelbi_app::settings::docs::{self as wk, Tone, DocsDone, DocsForm, DocsWork};
@@ -36,6 +41,7 @@ use shelbi_app::settings::SettingsPage;
 use shelbi_core::DocsSource;
 
 use super::workflows::Nav;
+use super::super::docs::{progress_lines, SetupFrame};
 use super::{field_rows, wrapped, Hit, Row};
 use crate::panel;
 use crate::textbox::Textbox;
@@ -47,6 +53,9 @@ pub(crate) enum Item {
     Source(DocsSource),
     Location,
     AutoSync,
+    /// A failed setup's Back.
+    SetupBack,
+    /// Sync now, Set up docs, or a failed setup's Try Again.
     Button,
 }
 
@@ -58,6 +67,7 @@ pub(crate) struct DocsPage {
     form: DocsForm,
     cursor: usize,
     typing: Option<LineInput>,
+    frame: SetupFrame,
 }
 
 impl DocsPage {
@@ -76,7 +86,11 @@ impl DocsPage {
             return Vec::new();
         }
         let mut items: Vec<Item> = wk::SOURCES.into_iter().map(Item::Source).collect();
-        items.extend([Item::Location, Item::AutoSync, Item::Button]);
+        items.extend([Item::Location, Item::AutoSync]);
+        if self.form.progress().failed() {
+            items.push(Item::SetupBack);
+        }
+        items.push(Item::Button);
         items
     }
 
@@ -126,9 +140,28 @@ impl DocsPage {
         if self.project.as_deref() != Some(project) {
             return false;
         }
+        // Back comes and goes above the button: the cursor stays on its row.
+        let on = self.items().get(self.cursor).copied();
         let taken = self.form.done(generation, done);
-        self.clamp_cursor();
+        self.follow(on);
         taken
+    }
+
+    /// Put the cursor on `item`, or the button when it's gone.
+    fn follow(&mut self, item: Option<Item>) {
+        let items = self.items();
+        let at = |item: Item| items.iter().position(|i| *i == item);
+        if let Some(i) = item.and_then(|i| at(i).or_else(|| at(Item::Button))) {
+            self.cursor = i;
+        }
+        self.clamp_cursor();
+    }
+
+    /// While the docs are being set up: ask the hub where it is, when due.
+    /// Whether the spinner moved on, and whether there's work to run.
+    pub(crate) fn tick(&mut self, now: Instant) -> (bool, bool) {
+        let work = self.project.is_some() && self.form.tick(now);
+        (self.frame.advance(self.form.progress(), now), work)
     }
 
     /// Another project is shown: everything goes.
@@ -243,9 +276,10 @@ impl DocsPage {
                 }
             }
             Item::AutoSync => self.form.toggle_auto(),
+            Item::SetupBack => self.form.dismiss_setup(),
             Item::Button => self.form.press(),
         }
-        self.clamp_cursor();
+        self.follow(Some(item));
     }
 
     // --- drawing -----------------------------------------------------------------
@@ -349,6 +383,36 @@ impl DocsPage {
         wrapped(&mut rows, &format!("    {}", wk::AUTO_SYNC_HELP), width, muted);
         rows.push(Row::blank());
 
+        // The setup's steps, while there is one.
+        if f.progress().shows() {
+            let progress = f.progress();
+            rows.push(Row::text(Line::from(Span::styled(progress.title(), bold))));
+            rows.extend(progress_lines(progress, Instant::now(), width).into_iter().map(Row::text));
+            if progress.failed() {
+                let (_, enabled) = f.button();
+                let mut x = 0;
+                let (mut spans, mut targets) = (Vec::new(), Vec::new());
+                for (item, label, enabled) in [(Item::SetupBack, BACK, true), (Item::Button, TRY_AGAIN, enabled)] {
+                    let text = format!("[ {label} ]");
+                    let w = panel::display_width(&text) as u16;
+                    let mut style = Style::default().fg(if enabled { palette().cyan } else { palette().muted });
+                    if on(item) {
+                        style = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+                    }
+                    targets.extend(at(item).map(|i| (x, w, Hit::Action(i))));
+                    spans.extend([Span::styled(text, style), Span::raw("  ")]);
+                    x += w + 2;
+                }
+                rows.push(Row::blank());
+                rows.push(Row {
+                    targets,
+                    focus: on(Item::SetupBack) || on(Item::Button),
+                    ..Row::text(Line::from(spans))
+                });
+            }
+            return rows;
+        }
+
         // Status, and its button on the same line.
         let line = f.status_line(Utc::now());
         let tone = match line.tone {
@@ -395,5 +459,77 @@ impl DocsPage {
             wrapped(&mut rows, &msg, width, style);
         }
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shelbi_app::docs::{DocsReply, DocsSetup, DocsSetupLine, DocsStatus, FailureKind};
+    use shelbi_app::docs_setup::{FAILED_TITLE, POLL, TITLE};
+    use shelbi_app::settings::machine_check::StageState;
+
+    use super::*;
+
+    fn text(page: &DocsPage) -> String {
+        page.rows(80, true, true).iter().map(|r| format!("{}\n", r.line)).collect()
+    }
+
+    /// Hand the page's work to `answer`, until there's none.
+    fn run(page: &mut DocsPage, mut answer: impl FnMut(&DocsWork) -> Option<DocsDone>) {
+        while let Some((project, generation, work)) = page.take_docs_work() {
+            for w in &work {
+                if let Some(done) = answer(w) {
+                    assert!(page.docs_done(&project, generation, done));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_setup_shows_its_steps_then_why_it_failed_with_back_and_try_again() {
+        let lock = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = shelbi_app::settings::agents::fixture::Home::new("tui-settings-docs", "proj", lock);
+        let store = shelbi_app::settings::store::Disk::store("proj");
+        let mut page = DocsPage::default();
+        page.visit(Some("proj"));
+        run(&mut page, |w| match w {
+            DocsWork::Load => Some(DocsDone::Loaded(store.workflows())),
+            _ => Some(DocsDone::Status(DocsReply::Status(DocsStatus::not_set_up()))),
+        });
+        page.cursor = page.items().iter().position(|i| *i == Item::Button).unwrap();
+        page.activate(page.cursor);
+        assert!(text(&page).contains(TITLE), "{}", text(&page));
+
+        let line = |text: &str, state| DocsSetupLine { text: text.into(), state, detail: None, limit_secs: 120 };
+        let running = DocsStatus::in_setup().with_setup(Some(DocsSetup {
+            steps: vec![line("Checking GitHub for docs/planning…", StageState::Running)],
+            running_ms: 15_000,
+        }));
+        // The hub holds the setup's own answer back while it works.
+        run(&mut page, |w| match w {
+            DocsWork::Save(config) => Some(DocsDone::Saved(Ok(config.as_ref().clone()))),
+            DocsWork::SetUp => None,
+            _ => Some(DocsDone::Status(DocsReply::Status(running.clone()))),
+        });
+        assert!(page.tick(Instant::now() + POLL).1, "the hub is asked where it is");
+        run(&mut page, |_| Some(DocsDone::Status(DocsReply::Status(running.clone()))));
+        let shown = text(&page);
+        assert!(shown.contains("Checking GitHub for docs/planning…"), "{shown}");
+        assert!(shown.contains("It stops by itself after 2 minutes."), "{shown}");
+        assert!(!page.items().contains(&Item::SetupBack));
+
+        let generation = page.form().generation();
+        let failed = DocsReply::failed(FailureKind::Failed, "git fetch took longer than 120s");
+        assert!(page.docs_done("proj", generation, DocsDone::SetUp(failed)));
+        let shown = text(&page);
+        assert!(shown.contains(FAILED_TITLE) && shown.contains("it fetch took longer than 120s"), "{shown}");
+        assert!(shown.contains("[ Back ]  [ Try Again ]"), "{shown}");
+        assert_eq!(page.items()[page.cursor], Item::Button, "Try Again is under the keys");
+        page.step(false);
+        page.activate(page.cursor);
+        assert!(!text(&page).contains(FAILED_TITLE), "Back puts it away");
+        assert_eq!(page.items()[page.cursor], Item::Button);
     }
 }

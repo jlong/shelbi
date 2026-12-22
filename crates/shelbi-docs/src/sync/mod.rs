@@ -25,8 +25,9 @@ pub mod pr;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::git::{split_z, Git, GitError, NETWORK_DEADLINE};
+use crate::git::{split_z, Git, GitError, LOCAL_DEADLINE, NETWORK_DEADLINE};
 use conflicts::{Conflict, ConflictStore};
 
 /// The remote every docs sync with.
@@ -196,6 +197,35 @@ pub enum Setup {
     Created,
 }
 
+/// One step of a setup, as [`Engine::setup_reporting`] tells them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupStep {
+    /// Looking for `branch` on [`REMOTE`].
+    CheckRemote { branch: String },
+    /// Checking out what's there already: the docs' branch, or their folder
+    /// (`docs/`).
+    CheckOut { what: String },
+    /// Making the docs' branch, which neither the remote nor the repo has.
+    CreateBranch,
+    /// Writing and committing a new branch's first files.
+    StarterFiles,
+}
+
+impl SetupStep {
+    /// The longest the step runs before it's stopped and the setup fails.
+    pub fn limit(&self) -> Duration {
+        match self {
+            SetupStep::CheckRemote { .. } => NETWORK_DEADLINE,
+            SetupStep::CheckOut { .. } | SetupStep::CreateBranch | SetupStep::StarterFiles => LOCAL_DEADLINE,
+        }
+    }
+}
+
+/// Hears a setup's steps as it goes: every step there is, as far as is known
+/// now, and the index of the one that is starting. Those before it are done.
+/// Those after it can change: what the remote has decides them.
+pub type SetupReport<'a> = &'a mut dyn FnMut(&[SetupStep], usize);
+
 /// A commit the sync made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
@@ -251,6 +281,18 @@ impl Engine {
         conflicts_file: &Path,
         env: &[(String, String)],
     ) -> Result<(Self, Setup), SyncError> {
+        Self::setup_reporting(layout, name, conflicts_file, env, &mut |_, _| {})
+    }
+
+    /// [`Self::setup`], telling `report` each step as it starts. A worktree
+    /// that is already there has none.
+    pub fn setup_reporting(
+        layout: Layout,
+        name: &str,
+        conflicts_file: &Path,
+        env: &[(String, String)],
+        report: SetupReport<'_>,
+    ) -> Result<(Self, Setup), SyncError> {
         let repo_git = Git::new(&layout.repo).with_env(env);
         let outcome = if is_worktree(&layout.worktree) {
             Setup::Existing
@@ -260,8 +302,8 @@ impl Engine {
                 std::fs::create_dir_all(parent).map_err(|e| io("creating the docs' folder", e))?;
             }
             match &layout.folder {
-                None => setup_branch(&repo_git, &layout, name, env)?,
-                Some(folder) => setup_folder(&repo_git, &layout, folder)?,
+                None => setup_branch(&repo_git, &layout, name, env, report)?,
+                Some(folder) => setup_folder(&repo_git, &layout, folder, report)?,
             }
         };
         let engine = Self::open(layout, conflicts_file, env)?;
@@ -809,56 +851,85 @@ fn worktree_str(layout: &Layout) -> String {
     layout.worktree.to_string_lossy().into_owned()
 }
 
-/// Check out an existing branch (from origin, else local) into the
-/// worktree; `false` when neither has it.
-fn check_out_existing(git: &Git, layout: &Layout, on_origin: bool) -> Result<bool, SyncError> {
-    let branch = &layout.branch;
-    let wt = worktree_str(layout);
-    let local = ref_exists(git, &format!("refs/heads/{branch}"))?;
-    if local {
-        git.ok(&["worktree", "add", "-q", &wt, branch])?;
-        return Ok(true);
-    }
-    if on_origin {
-        git.ok(&["worktree", "add", "-q", "--no-track", "-b", branch, &wt, &Layout::remote_ref(branch)])?;
-        return Ok(true);
-    }
-    Ok(false)
+/// Whether the repo itself has `branch`.
+fn has_local(git: &Git, branch: &str) -> Result<bool, SyncError> {
+    ref_exists(git, &format!("refs/heads/{branch}"))
 }
 
-fn setup_branch(git: &Git, layout: &Layout, name: &str, env: &[(String, String)]) -> Result<Setup, SyncError> {
+/// Check the docs' existing branch out into the worktree: the repo's own when
+/// it has one (`local`), else a new one from origin's.
+fn check_out_existing(git: &Git, layout: &Layout, local: bool) -> Result<(), SyncError> {
+    let branch = &layout.branch;
+    let wt = worktree_str(layout);
+    if local {
+        git.ok(&["worktree", "add", "-q", &wt, branch])?;
+    } else {
+        git.ok(&["worktree", "add", "-q", "--no-track", "-b", branch, &wt, &Layout::remote_ref(branch)])?;
+    }
+    Ok(())
+}
+
+fn setup_branch(
+    git: &Git,
+    layout: &Layout,
+    name: &str,
+    env: &[(String, String)],
+    report: SetupReport<'_>,
+) -> Result<Setup, SyncError> {
+    let check = SetupStep::CheckRemote { branch: layout.branch.clone() };
+    let steps = [check.clone(), SetupStep::CreateBranch, SetupStep::StarterFiles];
+    report(&steps, 0);
     let on_origin = fetch_branch(git, &layout.branch)?;
-    if check_out_existing(git, layout, on_origin)? {
+    let local = has_local(git, &layout.branch)?;
+    if local || on_origin {
+        let check_out = SetupStep::CheckOut { what: layout.branch.clone() };
+        let git = git.within(check_out.limit());
+        report(&[check, check_out], 1);
+        check_out_existing(&git, layout, local)?;
         return Ok(Setup::CheckedOut);
     }
     // No such branch anywhere: an orphan with starter files. The worktree
     // starts detached with nothing checked out (so a large repo isn't
     // materialized only to be emptied), then HEAD is pointed at the unborn
     // branch with an empty index, which leaves the empty folder alone.
+    report(&steps, 1);
+    let create_git = git.within(steps[1].limit());
     let wt = worktree_str(layout);
-    if ref_exists(git, "HEAD")? {
-        git.ok(&["worktree", "add", "-q", "--detach", "--no-checkout", &wt])?;
-        let wt_git = git.at(&layout.worktree);
+    if ref_exists(&create_git, "HEAD")? {
+        create_git.ok(&["worktree", "add", "-q", "--detach", "--no-checkout", &wt])?;
+        let wt_git = create_git.at(&layout.worktree);
         wt_git.ok(&["symbolic-ref", "HEAD", &format!("refs/heads/{}", layout.branch)])?;
         wt_git.ok(&["read-tree", "--empty"])?;
     } else {
-        git.ok(&["worktree", "add", "-q", "--orphan", "-b", &layout.branch, &wt])?;
+        create_git.ok(&["worktree", "add", "-q", "--orphan", "-b", &layout.branch, &wt])?;
     }
+    report(&steps, 2);
     match layout.content {
         Content::Docs => write_starter_files(&layout.worktree, name)?,
         Content::Changelog => write_changelog_starter_files(&layout.worktree, name)?,
     }
-    let mut wt_git = Git::new(&layout.worktree).with_env(env);
+    let mut wt_git = Git::new(&layout.worktree).with_env(env).within(steps[2].limit());
     wt_git.ensure_identity();
     wt_git.ok(&["add", "-A", "--", "."])?;
     wt_git.ok(&["commit", "-q", "--no-verify", "-m", layout.content.create_message()])?;
     Ok(Setup::Created)
 }
 
-fn setup_folder(git: &Git, layout: &Layout, folder: &FolderMode) -> Result<Setup, SyncError> {
+fn setup_folder(git: &Git, layout: &Layout, folder: &FolderMode, report: SetupReport<'_>) -> Result<Setup, SyncError> {
+    let steps = [
+        SetupStep::CheckRemote { branch: layout.branch.clone() },
+        SetupStep::CheckRemote { branch: folder.base.clone() },
+        SetupStep::CheckOut { what: format!("{}/", folder.path) },
+    ];
+    report(&steps, 0);
     let on_origin = fetch_branch(git, &layout.branch)?;
+    report(&steps, 1);
     let base_on_origin = fetch_branch(git, &folder.base)?;
-    if check_out_existing(git, layout, on_origin)? {
+    report(&steps, 2);
+    let git = git.within(steps[2].limit());
+    let local = has_local(&git, &layout.branch)?;
+    if local || on_origin {
+        check_out_existing(&git, layout, local)?;
         return Ok(Setup::CheckedOut);
     }
     let start = if base_on_origin {

@@ -21,6 +21,10 @@ pub(crate) struct FakeDocs {
     pub set_up: bool,
     /// The hub is still setting them up (with `set_up` false).
     pub setting_up: bool,
+    /// Where that setup is.
+    pub setup: Option<shelbi_app::docs::DocsSetup>,
+    /// What the next Init fails with.
+    pub refuse_init: Option<shelbi_app::docs::DocsFailure>,
     /// Held documents' sides (`ours` is `docs`' text).
     pub conflicts: BTreeMap<String, DocsConflict>,
     /// The docs' root folder the status names.
@@ -43,6 +47,8 @@ impl FakeDocs {
             asked: Vec::new(),
             set_up: true,
             setting_up: false,
+            setup: None,
+            refuse_init: None,
             conflicts: BTreeMap::new(),
             root: "/tmp/docs".into(),
         }
@@ -65,7 +71,7 @@ impl FakeDocs {
 
     fn status(&self) -> DocsStatus {
         if self.setting_up {
-            return DocsStatus::in_setup();
+            return DocsStatus::in_setup().with_setup(self.setup.clone());
         }
         if !self.set_up {
             return DocsStatus::not_set_up();
@@ -74,6 +80,7 @@ impl FakeDocs {
             set_up: true,
             setting_up: false,
             setup_error: None,
+            setup: None,
             state: if self.conflicts.is_empty() { SyncState::Synced } else { SyncState::Conflict },
             conflicts: self.conflicts.keys().cloned().collect(),
             paused: false,
@@ -116,6 +123,9 @@ impl FakeDocs {
         let missing = |p: &str| DocsReply::failed(FailureKind::NotFound, format!("no `{p}`"));
         match req {
             DocsRequest::Init => {
+                if let Some(refused) = self.refuse_init.take() {
+                    return DocsReply::Failed(refused);
+                }
                 self.set_up = true;
                 DocsReply::Status(self.status())
             }
@@ -498,11 +508,26 @@ fn a_docs_change_reads_the_tree_and_the_open_document_again() {
     assert!(page.doc_content().unwrap().contains("Edited by an agent."));
 }
 
-/// Opened (or come back to) while the hub sets the docs up: the page says so
-/// and takes nothing but Esc, then reads the tree once the hub is done.
+/// The hub on its first step, `ms` into it.
+fn checking(ms: u64) -> shelbi_app::docs::DocsSetup {
+    use shelbi_app::settings::machine_check::StageState;
+    let line = |text: &str, state| shelbi_app::docs::DocsSetupLine { text: text.into(), state, detail: None, limit_secs: 120 };
+    shelbi_app::docs::DocsSetup {
+        steps: vec![
+            line("Checking GitHub for docs/planning…", StageState::Running),
+            line("Create the docs branch", StageState::Waiting),
+        ],
+        running_ms: ms,
+    }
+}
+
+/// Opened (or come back to) while the hub sets the docs up: the page shows
+/// its steps and takes nothing but Esc, then reads the tree once the hub is
+/// done.
 #[test]
 fn a_setup_already_running_shows_until_the_docs_are_there() {
     use shelbi_app::docs_onboarding::{DocsSetupStep, INTRO_TITLE, SETTING_UP_DOCS};
+    use shelbi_app::docs_setup::{POLL, TITLE};
     let lock = crate::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -511,22 +536,31 @@ fn a_setup_already_running_shows_until_the_docs_are_there() {
     {
         let mut docs = docs.lock().unwrap();
         (docs.set_up, docs.setting_up) = (false, true);
+        docs.setup = Some(checking(12_000));
     }
     let mut page = DocsPage::new("proj", shelbi_app::settings::store::Disk::store("proj"), ask_of(&docs));
     page.open();
     settle(&mut page);
     assert_eq!(page.status_line(chrono::Utc::now()).to_string(), "● Setting up");
     let screen = drawn(&mut page, 100, 40, true);
-    assert!(screen.contains(SETTING_UP_DOCS) && !screen.contains(INTRO_TITLE), "{screen}");
+    assert!(screen.contains(TITLE) && !screen.contains(INTRO_TITLE), "{screen}");
+    assert!(screen.contains("Checking GitHub for docs/planning…") && screen.contains("  Create the docs branch"), "{screen}");
+    assert!(screen.contains("taking longer than usual. It stops by itself after 2"), "{screen}");
     assert!(drawn(&mut page, 40, 20, false).contains(SETTING_UP_DOCS));
     page.handle_tree_key(key(KeyCode::Enter));
-    assert_eq!(page.setup_state().step(), DocsSetupStep::Intro, "nothing to press meanwhile");
+    assert_eq!(page.setup_state().step(), DocsSetupStep::SettingUp, "nothing to press meanwhile");
+    // The spinner turns, and the hub is asked for its next step.
+    let now = Instant::now();
+    assert!(page.tick_setup(now + POLL) && page.tick_setup(now + POLL + Duration::from_millis(100)));
+    settle(&mut page);
+    assert!(asked(&docs).iter().filter(|r| **r == DocsRequest::Status).count() >= 2);
 
+    // Done: the next ask finds the docs, with no word from the hub needed.
     {
         let mut docs = docs.lock().unwrap();
         (docs.set_up, docs.setting_up) = (true, false);
     }
-    page.status_changed("synced");
+    page.tick_setup(now + POLL * 4);
     settle(&mut page);
     assert!(drawn(&mut page, 40, 20, false).contains("Plans"));
 }
@@ -588,6 +622,74 @@ fn a_project_without_docs_walks_the_first_run_and_sets_them_up() {
     assert_eq!((block.source, block.path.as_deref()), (DocsSource::Folder, Some("handbook")));
     assert_eq!(titles(&page), ["Plans", "Research", "Shelbi docs"]);
     assert_eq!(page.doc_path(), Some("README.md"), "the README opens");
+}
+
+/// A failed setup names the step and the reason over Back and Try Again; Back
+/// keeps the choices, and Try Again sets the docs up.
+#[test]
+fn a_failed_setup_says_where_and_offers_back_and_try_again() {
+    use super::setup::SetupItem;
+    use shelbi_app::docs_onboarding::DocsSetupStep;
+    use shelbi_app::docs_setup::FAILED_TITLE;
+    use shelbi_app::settings::machine_check::StageState;
+    use shelbi_core::DocsSource;
+    let lock = crate::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = shelbi_app::settings::agents::fixture::Home::new("tui-docs-failed", "proj", lock);
+    let docs = Arc::new(Mutex::new(FakeDocs::sample()));
+    let refuse = || {
+        let mut setup = checking(0);
+        setup.steps.truncate(1);
+        setup.steps[0].text = "Couldn’t reach GitHub for docs/planning".into();
+        setup.steps[0].state = StageState::Failed;
+        setup.steps[0].detail = Some("git fetch took longer than 120s".into());
+        let mut docs = docs.lock().unwrap();
+        docs.set_up = false;
+        docs.refuse_init = Some(shelbi_app::docs::DocsFailure {
+            kind: FailureKind::Failed,
+            message: "git fetch took longer than 120s".into(),
+            setup: Some(setup),
+        });
+    };
+    refuse();
+    let mut page = DocsPage::new("proj", shelbi_app::settings::store::Disk::store("proj"), ask_of(&docs));
+    page.open();
+    settle(&mut page);
+    page.handle_tree_key(key(KeyCode::Enter));
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(ch(' '));
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(key(KeyCode::Enter));
+    settle(&mut page);
+    let screen = drawn(&mut page, 100, 40, true);
+    for said in [
+        FAILED_TITLE,
+        "✓ Saved the project’s settings",
+        "✗ Couldn’t reach GitHub for docs/planning",
+        "  git fetch took longer than 120s",
+        "Back",
+        "Try Again",
+    ] {
+        assert!(screen.contains(said), "{said}:\n{screen}");
+    }
+    assert_eq!(page.setup_focus(), SetupItem::TryAgain);
+
+    // Esc is Back, as is the button.
+    page.handle_tree_key(key(KeyCode::Esc));
+    assert_eq!((page.setup_state().step(), page.setup_state().source()), (DocsSetupStep::Choose, DocsSource::Folder));
+    refuse();
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(key(KeyCode::Enter));
+    settle(&mut page);
+    assert!(page.setup_state().progress().failed(), "{:?}", page.setup_focus());
+    page.handle_tree_key(key(KeyCode::Enter));
+    settle(&mut page);
+    assert!(page.setup_state().finished());
+    assert_eq!(page.doc_path(), Some("README.md"));
 }
 
 #[test]
