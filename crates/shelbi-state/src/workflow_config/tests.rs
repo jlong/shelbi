@@ -652,6 +652,63 @@ statuses:
 }
 
 #[test]
+fn produces_round_trips_and_a_conflicting_edge_is_refused() {
+    let home = Home::new();
+    let task_before = home.read("task.yaml");
+    assert!(!task_before.contains("produces:"), "{task_before}");
+
+    // A hand-written key survives a save that edits something else, and so
+    // does the comment beside it.
+    let plan = "\
+name: plan
+description: Write a plan.
+produces: result   # the plan goes in the docs
+statuses:
+  - { id: backlog, owner: user }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: done, owner: user }
+";
+    home.write("plan.yaml", plan);
+    let cfg = load();
+    assert_eq!(cfg.workflow("plan").unwrap().produces, Some(Produces::Result));
+    assert!(save(&cfg).written.is_empty());
+    save(&cfg.set_description("plan", Some("Write it down.")).unwrap());
+    assert_eq!(home.read("plan.yaml"), plan.replace("Write a plan.", "Write it down."));
+
+    // `produces: changes` is kept too: it isn't the same as no key.
+    save(&load().set_produces("plan", Some(Produces::Changes)).unwrap());
+    assert!(home.read("plan.yaml").contains("produces: changes"), "{}", home.read("plan.yaml"));
+    assert_eq!(load().workflow("plan").unwrap().produces, Some(Produces::Changes));
+    save(&load().set_produces("plan", None).unwrap());
+    assert!(!home.read("plan.yaml").contains("produces"), "{}", home.read("plan.yaml"));
+
+    // The shipped workflow pushes and merges, so it can't be a result, and a
+    // result can't gain an edge that pushes.
+    let refused = load().set_produces("task", Some(Produces::Result)).unwrap_err().to_string();
+    assert!(refused.contains("`in-progress -> review`") && refused.contains("`push_branch`"), "{refused}");
+    let push = Transition {
+        from: "in-progress".into(),
+        to: "done".into(),
+        actions: vec![shelbi_core::TransitionAction::Merge],
+        target: None,
+        run: Vec::new(),
+        ready: None,
+        ready_timeout: None,
+        url: None,
+    };
+    let result = load().set_produces("plan", Some(Produces::Result)).unwrap();
+    let refused = result.add_transition("plan", push).unwrap_err().to_string();
+    assert!(refused.contains("`in-progress -> done`") && refused.contains("`merge`"), "{refused}");
+
+    // On a workflow with nothing to conflict, one line and nothing else.
+    save(&load().set_produces("task", Some(Produces::Changes)).unwrap());
+    let said = home.read("task.yaml");
+    assert_eq!(said.replace("produces: changes\n", ""), task_before);
+    save(&load().set_produces("task", None).unwrap());
+    assert_eq!(home.read("task.yaml"), task_before);
+}
+
+#[test]
 fn the_orchestrator_awareness_saves_to_the_project_yaml_alone() {
     let home = Home::new();
     let cfg = load();

@@ -49,8 +49,8 @@
 //!   `add_transition` / `update_transition` / `move_transition` /
 //!   `delete_transition` (a [`Transition`] carries the details: `target`,
 //!   `run`, `ready`, `ready_timeout`, `url`), `set_git`,
-//!   `set_required_params`, `set_review` (`None` is a diff-only review), and
-//!   `update_workflow` for anything else. [`agents`](WorkflowConfig::agents)
+//!   `set_required_params`, `set_review` (`None` is a diff-only review),
+//!   `set_produces`, and `update_workflow` for anything else. [`agents`](WorkflowConfig::agents)
 //!   feeds the agent picker.
 //! - **Save / Discard.** [`is_dirty`](WorkflowConfig::is_dirty), then
 //!   [`save`](WorkflowConfig::save) (which returns the reloaded model and
@@ -95,7 +95,7 @@ use std::sync::Arc;
 use yaml_serde::Value;
 use shelbi_core::{
     default_project_statuses, AwarenessMode, ConfigMode, RunnerKind, default_workflow, validate_workflow_name, GitConfig, Owner,
-    NavConfig, NavView, ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, ChangelogConfig, Workflow,
+    NavConfig, NavView, ProjectStatus, ProjectStatuses, Produces, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, ChangelogConfig, Workflow,
     WorkflowStatus,
 };
 
@@ -862,6 +862,7 @@ impl WorkflowConfig {
         let workflow = Workflow {
             name: name.to_string(),
             description: non_empty(description),
+            produces: None,
             statuses,
             initial_status: None,
             transitions: None,
@@ -1256,6 +1257,16 @@ impl WorkflowConfig {
     pub fn set_tracked(&self, workflow: &str, tracked: bool) -> Result<Self> {
         self.edit(workflow, |w| {
             w.tracked = tracked;
+            Ok(())
+        })
+    }
+
+    /// What the workflow's issues hand off; `None` leaves it to the
+    /// transitions ([`Workflow::inferred_produces`]). Refused as a result
+    /// while a transition pushes, opens a PR, merges or restacks.
+    pub fn set_produces(&self, workflow: &str, produces: Option<Produces>) -> Result<Self> {
+        self.edit(workflow, |w| {
+            w.produces = produces;
             Ok(())
         })
     }

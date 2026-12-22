@@ -2873,6 +2873,18 @@ impl Settings {
         })
     }
 
+    /// Scroll the editor's form until `selector` is near its top, so what
+    /// opens under it (a menu, a row's details) is in the window too.
+    fn raise(&mut self, selector: &'static str) {
+        let target = self.bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).top();
+        let top = self.bounds("workflow-form").expect("the Form shows").top();
+        self.edit(|e, _, cx| {
+            e.offscreen_scroll_to(f32::from(target - top) - 40.0);
+            cx.notify();
+        });
+        self.settle();
+    }
+
     fn edit(&mut self, f: impl FnOnce(&mut WorkflowEditor, &mut Window, &mut Context<WorkflowEditor>)) {
         let editor = self.editor().expect("the editor is open");
         self.update(|_, window, cx| editor.update(cx, |e, cx| f(e, window, cx)));
@@ -3073,6 +3085,7 @@ fn statuses_and_transitions_edit_from_their_controls(cx: &mut TestAppContext) {
     s.click("workflow-status-delete-todo");
 
     // An action added from a row's +, another moved earlier and removed.
+    s.raise("workflow-add-action-0");
     s.click("workflow-add-action-0");
     assert!(s.drawn("workflow-add-action-menu"));
     s.click("workflow-add-action-0-merge");
@@ -3104,6 +3117,7 @@ fn details_and_lower_sections_show_their_errors_inline(cx: &mut TestAppContext) 
     let mut s = Settings::open_editor(cx, "task");
 
     // Details open under the row: Target branch and URL, no Run fields.
+    s.raise("workflow-add-action-0");
     s.click("workflow-transition-details-0");
     assert!(s.drawn("workflow-details") && s.drawn("workflow-details-target") && s.drawn("workflow-details-url"));
     assert!(!s.drawn("workflow-script-timeout"), "Run script holds those");
@@ -3780,6 +3794,7 @@ fn run_script_is_an_action_whose_commands_save_to_run(cx: &mut TestAppContext) {
         })
     };
     // In Progress → Review has none: + offers it after the git actions.
+    s.raise("workflow-add-action-0");
     assert!(!s.drawn("workflow-script-0"));
     s.click("workflow-add-action-0");
     s.click("workflow-add-action-0-run-script");
@@ -6555,6 +6570,37 @@ fn the_keybindings_fit_a_narrow_window(cx: &mut TestAppContext) {
 }
 
 // ---- Track in the tracker (`tpw-ui`, `Plans/tracker-per-workflow.md` D3) ----
+
+// ---- Produces (`result-workflow-field`) --------------------------------------
+
+#[gpui::test]
+fn the_produces_options_save_the_key_and_show_a_refusal(cx: &mut TestAppContext) {
+    use shelbi_core::Produces;
+    let home = Home::with_project("ed-produces", "alpha");
+    let before = home.read("subtask.yaml");
+    let mut s = Settings::open_editor(cx, "subtask");
+    assert!(s.drawn("workflow-produces-options-0-dot") && !s.drawn("workflow-produces-options-1-dot"));
+
+    // Its edges push and merge: Result is refused, and nothing changes.
+    s.click("workflow-produces-options-1");
+    let error = s.error_at(Field::Produces).expect("refused at the field");
+    assert!(error.contains("`produces: result`"), "{error}");
+    assert!(s.drawn("workflow-produces-options-0-dot") && !s.dirty());
+
+    // Without those edges it reads as a result, and picking the picked option
+    // writes that down.
+    while !s.draft().transitions.unwrap_or_default().is_empty() && s.draft().inferred_produces() == Produces::Changes {
+        let at = s.draft().transitions.unwrap().iter().position(|t| t.actions.iter().any(|a| a.needs_branch())).unwrap();
+        s.edit(move |e, window, cx| e.make(Change::RemoveTransition(at), window, cx));
+    }
+    assert!(s.drawn("workflow-produces-options-1-dot"));
+    s.click("workflow-produces-options-1");
+    assert_eq!(s.draft().produces, Some(Produces::Result));
+    s.click("workflow-editor-save");
+    s.saved();
+    assert_eq!(on_disk("subtask").produces, Some(Produces::Result));
+    assert_ne!(home.read("subtask.yaml"), before);
+}
 
 #[gpui::test]
 fn the_track_switch_hides_without_a_tracker(cx: &mut TestAppContext) {

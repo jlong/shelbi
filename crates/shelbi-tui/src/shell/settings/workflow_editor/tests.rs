@@ -746,6 +746,37 @@ fn renders_without_panicking_at_tiny_sizes() {
 
 mod builder;
 
+/// Produces: a picker under the identity row. Choosing Result writes
+/// `produces: result`; a workflow with an edge that pushes refuses it there.
+#[test]
+fn the_produces_picker_saves_the_key_and_shows_a_refusal() {
+    let home = Home::new("ed-produces");
+    let research = "name: research\nstatuses:\n  - { id: in-progress, owner: agent, agent: developer }\n  \
+                    - { id: done, owner: user }\ntransitions:\n  - { from: in-progress, to: done }\n";
+    std::fs::write(home.workflows().join("research.yaml"), research).unwrap();
+    let mut ed = editor("research");
+    let text = rows_text(&ed);
+    assert!(text.contains("Produces") && text.contains("Issues hand off a written result."), "{text}");
+    assert!(text.contains("The workflow file doesn’t say."), "{text}");
+    go(&mut ed, Item::Produces);
+    press(&mut ed, key(KeyCode::Enter));
+    pick(&mut ed, "Result");
+    assert!(!rows_text(&ed).contains("The workflow file doesn’t say."));
+    press(&mut ed, ctrl('s'));
+    drain(&mut ed);
+    assert_eq!(on_disk("research").produces, Some(shelbi_core::Produces::Result));
+
+    let mut ed = editor("task");
+    assert!(rows_text(&ed).contains("Issues change the project’s files."));
+    go(&mut ed, Item::Produces);
+    press(&mut ed, key(KeyCode::Enter));
+    pick(&mut ed, "Result");
+    // The message wraps, so its words are read past the line breaks.
+    let text = rows_text(&ed).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("`produces: result` hands off no branch"), "{text}");
+    assert!(!ed.state().unwrap().is_dirty());
+}
+
 /// Track in Linear (`Plans/tracker-per-workflow.md` [D3]): a checkbox on a
 /// project with a tracker only, named for it; Enter flips it and Save writes
 /// `tracked: false` (and removes the key when it's back on).

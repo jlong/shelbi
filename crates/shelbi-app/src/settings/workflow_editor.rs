@@ -41,6 +41,12 @@
 //!   the Actions row (`run` runs after the git actions). The row shows it
 //!   while the transition sets any of the three ([`EditorState::has_script`]),
 //!   the add menu offers it otherwise; Remove clears all three.
+//! - **Produces** is `produces:`, what the workflow's issues hand off. A
+//!   file without the key shows what its transitions say, with a note when
+//!   that is a result ([`EditorState::produces_note`]): choosing Result then
+//!   writes it down. Changes is the default, so choosing it writes a key
+//!   only where the file would read as a result without one. Result on a
+//!   workflow with an edge that needs a branch is refused, naming the edge.
 //! - **Track in Linear** (or GitHub) is `tracked:` (`Plans/tracker-per-workflow.md`
 //!   [D3]): on is the default and no key, off writes `tracked: false`. It
 //!   shows only on a project with a tracker. It decides where *new* issues on
@@ -52,7 +58,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use shelbi_core::{
-    GitConfig, IssueTrackerBackend, MergeStrategy, Owner, ProjectStatus, ReviewServe, StatusCategory, Transition,
+    GitConfig, IssueTrackerBackend, MergeStrategy, Owner, Produces, ProjectStatus, ReviewServe, StatusCategory, Transition,
     TransitionAction, Workflow, WorkflowStatus,
 };
 use shelbi_state::workflow_config::{ConfigError, Saved, WorkflowConfig};
@@ -175,6 +181,27 @@ pub fn strategy_label(strategy: MergeStrategy) -> &'static str {
     }
 }
 
+/// What a workflow's issues can hand off, as the Produces field offers them.
+pub const PRODUCES: [Produces; 2] = [Produces::Changes, Produces::Result];
+/// The note under Produces for a file that doesn't say, when its transitions
+/// read as a result.
+pub const PRODUCES_INFERRED: &str =
+    "The workflow file doesn’t say. No transition uses a branch, so it reads as Result. Choose one to save it.";
+
+pub fn produces_label(produces: Produces) -> &'static str {
+    match produces {
+        Produces::Changes => "Changes",
+        Produces::Result => "Result",
+    }
+}
+
+pub fn produces_help(produces: Produces) -> &'static str {
+    match produces {
+        Produces::Changes => "Issues change the project’s files.",
+        Produces::Result => "Issues hand off a written result. No branch, commit, PR, or merge.",
+    }
+}
+
 pub fn owner_label(owner: Owner) -> &'static str {
     match owner {
         Owner::User => "User",
@@ -220,6 +247,7 @@ pub enum Field {
     Name,
     Description,
     InitialStatus,
+    Produces,
     /// A status's row.
     Status(String),
     /// The Statuses header (Add status).
@@ -444,6 +472,8 @@ fn prefix_template(prefix: &str) -> String {
 pub enum Change {
     Description(String),
     InitialStatus(String),
+    /// What the workflow's issues hand off (`produces:`).
+    Produces(Produces),
     /// Add catalog status `id` at the end.
     AddStatus(String),
     RemoveStatus(String),
@@ -489,6 +519,7 @@ impl Change {
         match self {
             Change::Description(_) => Field::Description,
             Change::InitialStatus(_) => Field::InitialStatus,
+            Change::Produces(_) => Field::Produces,
             Change::AddStatus(_) | Change::SetDefault => Field::Statuses,
             Change::RemoveStatus(id)
             | Change::MoveStatus { id, .. }
@@ -898,6 +929,31 @@ impl EditorState {
         w.resolved_initial_status().and_then(|id| w.status(id))
     }
 
+    /// What the workflow's issues hand off: the draft's `produces:`, else
+    /// what its transitions say.
+    pub fn produces(&self) -> Produces {
+        self.workflow().produced()
+    }
+
+    /// The note under Produces: the draft has no `produces:` and reads as a
+    /// result from its transitions alone, where one more action would change
+    /// what the workflow is.
+    pub fn produces_note(&self) -> Option<&'static str> {
+        let w = self.workflow();
+        (w.produces.is_none() && w.inferred_produces() == Produces::Result).then_some(PRODUCES_INFERRED)
+    }
+
+    /// The `produces:` key choosing `produces` writes. Changes is the
+    /// default, so it needs one only where the workflow would read as a result
+    /// without it, or where the file already has it.
+    fn produces_key(&self, produces: Produces) -> Option<Produces> {
+        let saved = self.base.workflow(&self.name).and_then(|w| w.produces);
+        let default = produces == Produces::Changes
+            && self.workflow().inferred_produces() == Produces::Changes
+            && saved != Some(Produces::Changes);
+        (!default).then_some(produces)
+    }
+
     pub fn status(&self, id: &str) -> Option<&WorkflowStatus> {
         self.workflow().status(id)
     }
@@ -1139,6 +1195,7 @@ impl EditorState {
         let made = match change {
             Change::Description(text) => c.set_description(w, Some(text)),
             Change::InitialStatus(id) => c.set_initial_status(w, Some(id)),
+            Change::Produces(produces) => c.set_produces(w, self.produces_key(*produces)),
             Change::AddStatus(id) => c.add_workflow_status(w, id, None),
             Change::RemoveStatus(id) => c.remove_workflow_status(w, id),
             Change::MoveStatus { id, index } => c.move_workflow_status(w, id, *index),

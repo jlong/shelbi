@@ -15,8 +15,9 @@
 //! (`tui-workflow-editor-builder`).
 //!
 //! **The Form** scrolls under it, one focusable row per control, in the
-//! desktop's sections: Workflow (Name, Description, Initial status, and on a
-//! project with a tracker the `[x] Track in Linear` checkbox, its note and
+//! desktop's sections: Workflow (Name, Description, Initial status, Produces
+//! (what its issues hand off: changes or a result), and on a project with a
+//! tracker the `[x] Track in Linear` checkbox, its note and
 //! Move these N issues);
 //! Statuses (each status with its owner, agent and workspace tags; Add
 //! status; Manage project statuses); Transitions (each `from → to`, its
@@ -65,10 +66,10 @@ use ratatui::{
 use shelbi_app::settings::store::Local;
 use shelbi_app::settings::workflow_editor::{
     action_label, open_issues, owner_label, run_delete, run_duplicate, run_move, run_save, strategy_label,
-    track_help, track_label, zen_custom_help, Change, EditorState, Field, GitForm, Leave, Mode, MoveJob,
+    produces_help, produces_label, track_help, track_label, zen_custom_help, Change, EditorState, Field, GitForm, Leave, Mode, MoveJob,
     MoveOutcome, MoveTo, OpenIssue, ProjectGit, ReviewMode, SaveJob, SaveOutcome, TextForm,
     ACTIONS, ADD_COMMAND, ALL_STATUSES_ADDED, DESCRIPTION_PLACEHOLDER, DETAILS_TARGET, DETAILS_URL,
-    GIT_HELP, PARAMS_HELP, REVIEW_FIELDS, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
+    GIT_HELP, PARAMS_HELP, PRODUCES, REVIEW_FIELDS, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
     STRATEGIES, TAGS_PLACEHOLDER, TRANSITIONS_HELP, ZEN_PROJECT_HELP,
 };
 use shelbi_app::settings::workflows::Target;
@@ -131,6 +132,7 @@ pub(crate) enum Item {
     Actions,
     Text(Text),
     InitialStatus,
+    Produces,
     /// The Track in Linear checkbox (a project with a tracker only).
     Tracked,
     /// Its note's Move these N issues.
@@ -202,9 +204,11 @@ impl Item {
     fn section(&self) -> Section {
         match self {
             Item::Back | Item::View | Item::Save | Item::Discard | Item::Actions => Section::Header,
-            Item::Text(Text::Name | Text::Description) | Item::InitialStatus | Item::Tracked | Item::MoveIssues => {
-                Section::Workflow
-            }
+            Item::Text(Text::Name | Text::Description)
+            | Item::InitialStatus
+            | Item::Produces
+            | Item::Tracked
+            | Item::MoveIssues => Section::Workflow,
             Item::Text(Text::Tags(_)) | Item::Status(_) | Item::AddStatus | Item::ManageStatuses => Section::Statuses,
             Item::Transition(_)
             | Item::Action(..)
@@ -247,6 +251,7 @@ impl Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pick {
     InitialStatus,
+    Produces,
     AddStatus,
     Owner(String),
     Agent(String),
@@ -747,7 +752,7 @@ impl WorkflowEditorPage {
             self.builder_items(&mut out);
             return out;
         }
-        out.extend([Item::Text(Text::Name), Item::Text(Text::Description), Item::InitialStatus]);
+        out.extend([Item::Text(Text::Name), Item::Text(Text::Description), Item::InitialStatus, Item::Produces]);
         if state.tracker().is_some() {
             out.push(Item::Tracked);
             if state.move_label().is_some() {
@@ -819,6 +824,7 @@ impl WorkflowEditorPage {
             Item::Actions => Act::Actions,
             Item::Text(t) => Act::Type(t.clone()),
             Item::InitialStatus => Act::Pick(Pick::InitialStatus),
+            Item::Produces => Act::Pick(Pick::Produces),
             Item::Tracked => Act::Change(Change::Tracked(!self.state.as_ref().is_some_and(EditorState::tracked))),
             Item::MoveIssues => Act::MoveIssues,
             Item::Status(id) => Act::StatusMenu(id.clone()),
@@ -1059,6 +1065,14 @@ impl WorkflowEditorPage {
                     .map(|(id, name)| Self::choice(name, current(at.as_deref() == Some(id)), Act::Change(Change::InitialStatus(id.clone()))))
                     .collect();
                 ("Initial status".into(), choices)
+            }
+            Pick::Produces => {
+                let at = state.produces();
+                let choices = PRODUCES
+                    .into_iter()
+                    .map(|p| Choice { help: Some(produces_help(p).into()), ..Self::choice(produces_label(p), current(p == at), Act::Change(Change::Produces(p))) })
+                    .collect();
+                ("Produces".into(), choices)
             }
             Pick::AddStatus => {
                 let addable = state.addable_statuses();
@@ -2078,6 +2092,13 @@ impl WorkflowEditorPage {
         field_errors(&mut rows, Field::Name);
         field_errors(&mut rows, Field::Description);
         field_errors(&mut rows, Field::InitialStatus);
+        let produces = state.produces();
+        picker(&mut rows, "Produces", produces_label(produces), Item::Produces);
+        wrapped(&mut rows, produces_help(produces), width, muted);
+        if let Some(note) = state.produces_note() {
+            wrapped(&mut rows, note, width, muted);
+        }
+        field_errors(&mut rows, Field::Produces);
         // Track in Linear (a project with a tracker only): the checkbox, what
         // it means, and the note on issues living in the other place.
         if let Some(tracker) = state.tracker() {

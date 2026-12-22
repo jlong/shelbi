@@ -40,8 +40,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use yaml_serde::Value;
 use shelbi_core::{
-    validate_project_name, Column, ProjectStatuses, StatusCategory, LOCAL_PROJECT_FIELDS,
-    SHARED_PROJECT_FIELDS,
+    validate_project_name, Column, Produces, ProjectStatuses, StatusCategory, Workflow,
+    LOCAL_PROJECT_FIELDS, SHARED_PROJECT_FIELDS,
 };
 
 use super::config_surfaces::{live_entries, locate_key, InventoryEntry, Location, SurfaceFormat};
@@ -2673,6 +2673,61 @@ fn sniff_workflow(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFindi
         sniff_zen_checks_msrv(entry, text, zen, out);
         sniff_zen_cargo_test_no_fail_fast(entry, text, zen, out);
     }
+
+    sniff_workflow_produces(entry, text, out);
+}
+
+/// A workflow that hands off no branch only by inference (it has a
+/// `transitions:` block, and no edge in it pushes, opens a PR, merges or
+/// restacks).
+const WORKFLOW_PRODUCES_UNDECLARED_CODE: &str = "WORKFLOW_PRODUCES_UNDECLARED";
+/// A workflow with neither `transitions:` nor `produces:`.
+const WORKFLOW_TRANSITIONS_MISSING_CODE: &str = "WORKFLOW_TRANSITIONS_MISSING";
+
+/// Sniff a workflow that leaves what its issues hand off to be guessed: no
+/// `produces:`, and either transitions that use no branch or no transitions at
+/// all. Files that name their git actions already say enough, so they get no
+/// finding.
+///
+/// Reads the file through [`Workflow`] so the rule is the loader's own
+/// ([`Workflow::inferred_produces`]). A file it can't read is the lint's
+/// problem.
+fn sniff_workflow_produces(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    let Ok(workflow) = yaml_serde::from_str::<Workflow>(text) else {
+        return;
+    };
+    if workflow.produces.is_some() {
+        return;
+    }
+    let name = &workflow.name;
+    if workflow.transitions.is_none() {
+        out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            WORKFLOW_TRANSITIONS_MISSING_CODE,
+            &format!(
+                "workflow `{name}` has no `transitions:` and no `produces:`, so a handoff needs commits and \
+                 pushes them, but opens no PR, and accepting the issue merges nothing"
+            ),
+            "Declare `transitions:` with the actions its edges should run (the shipped `task` workflow has \
+             in-progress to review: [push_branch, open_pr], and review to done: [push_branch, merge]), or \
+             add `produces: result` if its issues hand off a written result and no branch.",
+            locate_key(text, "name"),
+        ));
+    } else if workflow.inferred_produces() == Produces::Result {
+        out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            WORKFLOW_PRODUCES_UNDECLARED_CODE,
+            &format!(
+                "workflow `{name}` hands off no branch only because none of its transitions uses one; adding \
+                 a single `push_branch` would change what it is"
+            ),
+            "Add `produces: result` and keep `transitions:` (an older Shelbi ignores the key and reads \
+             them). If its issues do change the project's files, add `produces: changes` instead.",
+            locate_key(text, "transitions"),
+        ));
+    }
 }
 
 fn sniff_workflow_status(
@@ -5003,6 +5058,16 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "A legacy named `owner:` conflicts with an explicit `agent:`; which agent \
              should own the status is a decision, not a mechanical rewrite."
         }
+        WORKFLOW_PRODUCES_UNDECLARED_CODE => {
+            "Saying `produces: result` changes when a handoff is accepted, and only you know \
+             whether these issues are meant to hand off a result or the workflow is missing \
+             its git actions."
+        }
+        WORKFLOW_TRANSITIONS_MISSING_CODE => {
+            "Which edges should push, open a PR and merge (or whether the workflow hands off \
+             a result and needs none of them) depends on how you use it, and each answer \
+             changes what a handoff does."
+        }
         "REVIEW_INSTRUCTIONS_SERVER_CENTRIC" => {
             "These are prose instructions a project may have forked and customized, so \
              the medium-agnostic wording can't be merged in mechanically without risking \
@@ -5642,6 +5707,56 @@ mod tests {
     }
 
     // ---- workflow --------------------------------------------------------
+
+    /// The two findings on what a workflow hands off: each on its own shape,
+    /// neither once the file says, and neither on a workflow that names its
+    /// git actions.
+    #[test]
+    fn a_workflow_that_leaves_its_handoff_to_be_guessed_needs_judgment() {
+        let e = entry("project.demo.workflow.research", "project:demo", SurfaceFormat::Yaml);
+        let sniff = |rest: &str| {
+            let text = format!(
+                "name: research\n{rest}statuses:\n- id: in-progress\n  owner: agent\n  agent: developer\n\
+                 - id: review\n  owner: user\n- id: done\n  owner: user\n"
+            );
+            let mut out = Vec::new();
+            sniff_workflow(&e, &text, &mut out);
+            out
+        };
+        const BOOKKEEPING: &str = "transitions:\n- { from: review, to: done, actions: [delete_branch] }\n";
+        const PUSHES: &str = "transitions:\n- { from: in-progress, to: review, actions: [push_branch] }\n";
+
+        let inferred = sniff(BOOKKEEPING);
+        assert_eq!(codes(&inferred), [WORKFLOW_PRODUCES_UNDECLARED_CODE]);
+        let missing = sniff("");
+        assert_eq!(codes(&missing), [WORKFLOW_TRANSITIONS_MISSING_CODE]);
+        for f in inferred.iter().chain(&missing) {
+            assert_eq!(f.classification, Classification::NeedsJudgment);
+            assert!(f.message.contains("`research`"), "{}", f.message);
+            assert!(f.proposed_fix.contains("`produces: result`"), "{}", f.proposed_fix);
+            assert_eq!(f.rationale, needs_judgment_rationale(&f.code));
+            assert_ne!(f.rationale, needs_judgment_rationale("no such code"), "{} says why", f.code);
+        }
+
+        assert!(sniff(PUSHES).is_empty(), "its actions say it");
+        for said in ["produces: result\n", "produces: changes\n"] {
+            assert!(sniff(said).is_empty(), "{said}");
+            assert!(sniff(&format!("{said}{BOOKKEEPING}")).is_empty(), "{said}");
+        }
+    }
+
+    #[test]
+    fn shipped_workflows_leave_no_handoff_finding() {
+        let e = entry("project.demo.workflow.task", "project:demo", SurfaceFormat::Yaml);
+        for text in [
+            shelbi_core::scaffold::task_workflow_yaml().unwrap(),
+            shelbi_core::scaffold::subtask_workflow_yaml().unwrap(),
+        ] {
+            let mut out = Vec::new();
+            sniff_workflow(&e, &text, &mut out);
+            assert!(out.is_empty(), "{:?}", codes(&out));
+        }
+    }
 
     #[test]
     fn workflow_bare_owner_is_auto_heal_and_named_conflict_is_judgment() {

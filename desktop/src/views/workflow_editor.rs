@@ -13,8 +13,8 @@
 //! **The Form** (`Plans/desktop-settings-redesign.md`, "Workflow editor"):
 //! the Settings scaffold inside, a centered column 960 wide (wider than a
 //! page, for its tables) with no title (the titlebar holds the name), its
-//! sections 40 apart. Details (Name, Description, Initial status, a card of
-//! inline rows; on a project with a tracker, a Track in Linear switch whose
+//! sections 40 apart. Details (Name, Description, Initial status, Produces as
+//! an option list, a card of rows; on a project with a tracker, a Track in Linear switch whose
 //! row a note follows while open issues on the workflow live in the other
 //! place, with Move these N issues); Statuses, on the Settings table (a drag handle, the
 //! status, its Owner and Agent as quiet Selects, its Workspace tags as a
@@ -81,10 +81,10 @@ use super::workflow_builder::ActionGhost;
 use super::workflow_builder_state::BuilderState;
 use super::workflow_editor_state::{
     action_label, open_issues, owner_label, run_delete, run_duplicate, run_move, run_save, strategy_label,
-    track_help, track_label, zen_custom_help, Change, OpenIssue,
+    produces_help, produces_label, track_help, track_label, zen_custom_help, Change, OpenIssue,
     DetailsForm, EditorState, Field, GitForm, Leave, Mode, ReviewForm, ReviewMode, SaveJob, SaveOutcome, ScriptForm,
     TextForm, ACTIONS, ADD_COMMAND, ALL_STATUSES_ADDED, DESCRIPTION_PLACEHOLDER, DETAILS_TARGET, DETAILS_URL,
-    PARAMS_HELP, REVIEW_FIELDS, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
+    PARAMS_HELP, PRODUCES, REVIEW_FIELDS, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
     SCRIPT_TIMEOUT_UNIT, STRATEGIES, TAGS_PLACEHOLDER, TRANSITIONS_HELP, ZEN_PROJECT_HELP,
 };
 use super::workflow_graph::Pt;
@@ -280,6 +280,7 @@ pub struct WorkflowEditor {
     statuses_table: Entity<TableState>,
     transitions_table: Entity<TableState>,
     /// The option lists' keyboard focus (Review mode, Zen settings).
+    produces_focus: FocusHandle,
     review_focus: FocusHandle,
     zen_focus: FocusHandle,
     /// The Track in Linear switch's row.
@@ -438,6 +439,7 @@ impl WorkflowEditor {
             selects_shown: None,
             statuses_table,
             transitions_table,
+            produces_focus: cx.focus_handle(),
             review_focus: cx.focus_handle(),
             zen_focus: cx.focus_handle(),
             track_focus: cx.focus_handle(),
@@ -1382,7 +1384,7 @@ impl WorkflowEditor {
     }
 
     /// Scroll the form `y` points down from its top.
-    #[cfg(feature = "visual-check")]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn offscreen_scroll_to(&mut self, y: f32) {
         self.scroll.set_offset(gpui::point(px(0.0), px(-y)));
     }
@@ -2089,7 +2091,7 @@ impl WorkflowEditor {
         form_column(div().id("workflow-form").debug_selector(|| "workflow-form".into()), Some(&self.scroll), sections)
     }
 
-    /// Details: Name, Description and Initial status.
+    /// Details: Name, Description, Initial status and Produces.
     fn render_details(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
         let name_error = state.error_at(&Field::Name);
@@ -2112,8 +2114,31 @@ impl WorkflowEditor {
                         .control(self.initial_select.clone())
                         .error(state.error_at(&Field::InitialStatus)),
                 )
+                .child(self.render_produces(theme, cx))
                 .children(self.render_track(theme, window, cx)),
         )
+    }
+
+    /// Produces: what the workflow's issues hand off, with a note while the
+    /// file leaves it to the transitions. Picking the picked one counts then:
+    /// it writes the key.
+    fn render_produces(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.as_ref().expect("loaded");
+        let this = cx.entity().downgrade();
+        let options = option_list(
+            "workflow-produces-options",
+            PRODUCES.iter().map(|&p| OptionItem::new(produces_label(p)).description(produces_help(p))).collect(),
+            PRODUCES.iter().position(|&p| p == state.produces()).unwrap_or(0),
+            theme,
+        )
+        .focus(&self.produces_focus)
+        .on_select(move |ix, window, cx| {
+            let _ = this.update(cx, |this, cx| this.change(Change::Produces(PRODUCES[ix]), window, cx));
+        });
+        row_stacked("workflow-produces", "Produces", theme)
+            .when_some(state.produces_note(), |row, note| row.description(note))
+            .control(options)
+            .error(state.error_at(&Field::Produces))
     }
 
     /// Track in Linear (a project with a tracker only): the switch's row,

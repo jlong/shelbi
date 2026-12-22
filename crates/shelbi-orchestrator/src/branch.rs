@@ -230,6 +230,7 @@ mod tests {
         Workflow {
             name: "app".into(),
             description: None,
+            produces: None,
             statuses: vec![shelbi_core::WorkflowStatus {
                 id: "todo".into(),
                 name: "Todo".into(),

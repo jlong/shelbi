@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use shelbi_app::settings::workflow_editor::*;
 use shelbi_app::settings::workflows::fixture::{self, STATUSES};
-use shelbi_core::{MergeStrategy, Owner, Transition, TransitionAction, Workflow};
+use shelbi_core::{MergeStrategy, Owner, Produces, Transition, TransitionAction, Workflow};
 use shelbi_state::workflow_config::WorkflowConfig;
 
 const PROJECT: &str = "my-project";
@@ -644,6 +644,53 @@ fn the_track_switch_shows_only_with_a_tracker() {
     assert_eq!(state.track_note(), None);
     assert_eq!(state.move_label(), None);
     assert!(state.begin_move().is_none());
+}
+
+#[test]
+fn produces_shows_what_the_file_means_and_writes_what_is_chosen() {
+    let home = Home::new("ed-produces");
+    let task_before = home.read("task.yaml");
+
+    // A workflow with git actions produces changes, says nothing about it,
+    // and choosing Changes writes nothing.
+    let mut state = editor("task");
+    assert_eq!((state.produces(), state.produces_note()), (Produces::Changes, None));
+    assert!(state.change(Change::Produces(Produces::Changes)));
+    assert!(!state.is_dirty());
+    // It can't be a result while an edge pushes: the refusal names the edge.
+    assert!(!state.change(Change::Produces(Produces::Result)));
+    let error = state.error_at(&Field::Produces).unwrap().to_string();
+    assert!(error.contains("`in-progress -> review`") && error.contains("`push_branch`"), "{error}");
+    assert_eq!(state.produces(), Produces::Changes);
+    assert_eq!(home.read("task.yaml"), task_before);
+
+    // One that uses no branch reads as a result, with a note; choosing Result
+    // writes it down.
+    let research = "name: research\nstatuses:\n  - { id: in-progress, owner: agent, agent: developer }\n  \
+                    - { id: done, owner: user }\ntransitions:\n  - { from: in-progress, to: done }\n";
+    std::fs::write(home.workflows().join("research.yaml"), research).unwrap();
+    let mut state = editor("research");
+    assert_eq!((state.produces(), state.produces_note()), (Produces::Result, Some(PRODUCES_INFERRED)));
+    assert!(state.change(Change::Produces(Produces::Result)));
+    assert!(state.is_dirty() && state.produces_note().is_none());
+    save(&mut state, vec![]);
+    assert_eq!(on_disk("research").produces, Some(Produces::Result));
+
+    // Now that it's said, an edge can't quietly change it.
+    assert!(!state.change(Change::AddAction { index: 0, action: TransitionAction::PushBranch }));
+    assert!(state.error_at(&Field::Transition(0)).unwrap().contains("`push_branch`"));
+
+    // Back to Changes needs the key, as the transitions alone say Result.
+    assert!(state.change(Change::Produces(Produces::Changes)));
+    save(&mut state, vec![]);
+    assert_eq!(on_disk("research").produces, Some(Produces::Changes));
+    assert!(state.change(Change::AddAction { index: 0, action: TransitionAction::PushBranch }));
+
+    // A file that says `changes` keeps saying it: there and back is no edit.
+    let mut state = editor("research");
+    state.change(Change::Produces(Produces::Result));
+    state.change(Change::Produces(Produces::Changes));
+    assert!(!state.is_dirty());
 }
 
 #[test]

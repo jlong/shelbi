@@ -542,6 +542,12 @@ paths on every `cargo test`.
   asks Reload or Keep editing on an on-disk conflict (the desktop points at
   Discard), and asks before a project switch. See
   [`status/tui-workflow-editor-form.md`](status/tui-workflow-editor-form.md).
+- **Produces** (`result-workflow-field`): both clients show what a workflow's
+  issues hand off (`produces:`: Changes or Result) under Initial status, with
+  the same help, the same note while the file leaves it to the transitions, and
+  the same refusal naming an edge that needs a branch. The desktop draws an
+  option list, the TUI a picker. Choosing what is already picked writes the key
+  in both while the note shows.
 - **Run script** (`workflow-run-script-action`): both clients show a
   transition's `run` / `ready` / `ready_timeout` as a Run script action
   last in its Actions (the desktop's chip, the TUI's numbered row), offer it
