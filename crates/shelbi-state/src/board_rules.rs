@@ -16,6 +16,8 @@
 //!   matching once work has started on it, and report what matched, what is
 //!   held, what is off the board, and which exclude rules were ignored as
 //!   broken ([`apply_rules`]);
+//! - **settings**: the workflow and agent rules the rules give each issue
+//!   ([`RulesRead::settings`]), which [`crate::issue_rules`] answers from;
 //! - GitHub's **name check** cache (`<project_dir>/github-rules.json`): which
 //!   names the rules use that the repository doesn't have
 //!   ([`GithubRulesCache`]). Evaluation never waits on it: GitHub facts carry
@@ -30,9 +32,9 @@ use serde::{Deserialize, Serialize};
 
 use shelbi_core::matching::{
     evaluate, explain, rule_names, BoardRule, BrokenProblem, BrokenRef, Field, HeldBy, IssueFacts,
-    IssueWhy, Resolution, WhyOutcome,
+    IssueWhy, ResolvedAttrs, Resolution, WhyOutcome,
 };
-use shelbi_core::{Result, StatusCategory};
+use shelbi_core::{Column, Result, StatusCategory};
 
 use crate::IssueFile;
 
@@ -44,7 +46,10 @@ pub const GITHUB_RULES_FILE: &str = "github-rules.json";
 
 /// The scan cache's on-disk shape version. A file with another version reads
 /// as absent, so the next tick reads the board cold and rewrites it.
-pub const TRACKER_SCAN_SCHEMA_VERSION: u32 = 1;
+///
+/// 2: [`IssueFacts::native`] and [`ScanRow::entering`], without which a rule's
+/// workflow can't be applied.
+pub const TRACKER_SCAN_SCHEMA_VERSION: u32 = 2;
 
 /// The name-check cache's on-disk shape version.
 pub const GITHUB_RULES_SCHEMA_VERSION: u32 = 1;
@@ -65,6 +70,12 @@ pub struct ScanRow {
     pub issue: IssueFile,
     pub number: i64,
     pub facts: IssueFacts,
+    /// The issue has no status of its own yet (a GitHub issue with no
+    /// `shelbi:status/*` label), so its column is where the project's default
+    /// workflow starts. A rule that gives it another workflow moves it to where
+    /// that one starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entering: bool,
 }
 
 /// Every open issue in the tracker's scope, as the last board read saw it
@@ -257,9 +268,12 @@ pub fn write_tracker_scan(project: &str, scan: &TrackerScan) -> Result<()> {
 /// daemon can tell the rules changed since the last publish. FNV-1a over the
 /// rules' JSON: stable across processes and builds (unlike `DefaultHasher`).
 /// An empty list has a fingerprint too, so removing every rule is a change.
+///
+/// `r2` boards carry each issue's settings ([`RulesRead::settings`]); one an
+/// older build published reads as another rule list and is published again.
 pub fn rules_fingerprint(rules: &[BoardRule]) -> String {
     let json = serde_json::to_string(rules).unwrap_or_default();
-    format!("r1:{:016x}", fnv1a(json.as_bytes()))
+    format!("r2:{:016x}", fnv1a(json.as_bytes()))
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -331,6 +345,10 @@ pub struct RulesRead {
     pub resolution: Resolution,
     /// The facts of every issue on the board (matched or held).
     pub facts: BTreeMap<String, IssueFacts>,
+    /// The workflow and agent rules the rules give each issue on the board
+    /// (plan D6, D8), for the issues they give any. A held issue keeps the ones
+    /// it had when it last matched.
+    pub settings: BTreeMap<String, ResolvedAttrs>,
     /// How the board was read (repo scan or search), for the index; `None`
     /// from a backend with one way to read.
     pub strategy: Option<StrategyRead>,
@@ -353,6 +371,9 @@ pub struct BoardMembership {
     pub held: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub facts: BTreeMap<String, IssueFacts>,
+    /// See [`RulesRead::settings`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, ResolvedAttrs>,
 }
 
 impl BoardMembership {
@@ -366,8 +387,13 @@ impl BoardMembership {
             IssueWhy::new(id.clone(), WhyOutcome::Local)
         } else {
             let facts = self.facts.get(id)?;
-            let trace = explain(&self.rules, facts, &self.resolution);
+            let mut trace = explain(&self.rules, facts, &self.resolution);
             let held = self.held.contains(id).then(|| held_by(tf, status_name));
+            if held.is_some() {
+                // It matches nothing now: say what it is being worked under.
+                trace.attrs = self.settings.get(id).cloned().unwrap_or_default();
+            }
+            trace.keep_own_workflow(&self.rules, facts, own_workflow(tf));
             IssueWhy::evaluated(id.clone(), trace, held)
         };
         why.id = Some(id.clone());
@@ -375,6 +401,12 @@ impl BoardMembership {
         why.title = Some(tf.task.title.clone());
         Some(why)
     }
+}
+
+/// The workflow `tf` has whatever the rules say, for the explanation of an
+/// issue that keeps its own.
+pub(crate) fn own_workflow(tf: &IssueFile) -> &str {
+    tf.task.workflow.as_deref().unwrap_or("project default")
 }
 
 /// What keeps a held issue on the board: the workspace working on it, else
@@ -406,6 +438,12 @@ pub struct RulesBoard {
 /// its status is in the active or handoff category (in progress, review, a
 /// later gate). One still in backlog or ready leaves at once. An issue that
 /// never was on the board isn't pulled on just because it is in progress.
+///
+/// Each kept issue is settled on the way ([`settle`]): what the rules set for
+/// it goes into [`RulesRead::settings`], and a rule's workflow onto the card. A
+/// **held** issue keeps the settings it had when it last matched, from the
+/// index still on disk: work under way doesn't change workflow or ownership
+/// rules because a label did.
 pub fn apply_rules(
     project: &str,
     rules: &[BoardRule],
@@ -415,6 +453,7 @@ pub fn apply_rules(
 ) -> RulesBoard {
     let was_on: BTreeSet<&str> = previous.iter().map(|f| f.task.id.as_str()).collect();
     let mut started = WorkStarted::new(project);
+    let mut published = None;
     let mut out = RulesBoard {
         rules: RulesRead {
             fingerprint: rules_fingerprint(rules),
@@ -425,9 +464,20 @@ pub fn apply_rules(
         },
         ..RulesBoard::default()
     };
-    for row in rows {
+    for mut row in rows {
         let id = row.issue.task.id.clone();
         let result = evaluate(rules, &row.facts, res);
+        let mut attrs = result.attrs;
+        if !result.on_board && was_on.contains(id.as_str()) {
+            let published = published.get_or_insert_with(|| crate::issue_rules::published_any(project));
+            attrs = published.as_ref().and_then(|p| p.settings.get(&id)).cloned().unwrap_or_default();
+            if !row.facts.native {
+                attrs.workflow = None;
+            }
+        }
+        if out.rules.active {
+            settle(project, &mut row, &attrs);
+        }
         let keep = if result.on_board {
             if !result.included_by.is_empty() {
                 out.rules.matched.insert(id.clone(), result.included_by);
@@ -443,6 +493,9 @@ pub fn apply_rules(
         if keep {
             if out.rules.active {
                 out.rules.facts.insert(id.clone(), row.facts);
+                if !attrs.is_empty() {
+                    out.rules.settings.insert(id.clone(), attrs);
+                }
             }
             out.numbers.push((id, row.number));
             out.board.push(row.issue);
@@ -450,6 +503,31 @@ pub fn apply_rules(
     }
     out.rules.ignored = rule_notices(rules, res);
     out
+}
+
+/// Put what the rules give an issue onto its card: the workflow, for an issue
+/// that has no Shelbi metadata of its own (plan D6), and with it the status
+/// that workflow starts at when the issue has none yet. Always assigns, so a
+/// card settled under earlier rules doesn't keep their workflow.
+pub(crate) fn settle(project: &str, row: &mut ScanRow, attrs: &ResolvedAttrs) {
+    if !row.facts.native {
+        return;
+    }
+    row.issue.task.workflow = attrs.workflow.as_ref().map(|w| w.value.clone());
+    if let (true, Some(workflow)) = (row.entering, &row.issue.task.workflow) {
+        row.issue.task.column = initial_status(project, workflow);
+    }
+}
+
+/// Where an issue on `workflow` starts. A workflow that can't be read falls
+/// back to the built-in default, so a config gap never starts one in a ready
+/// status.
+pub(crate) fn initial_status(project: &str, workflow: &str) -> Column {
+    crate::load_workflow(project, workflow)
+        .unwrap_or_else(|_| shelbi_core::default_workflow())
+        .resolved_initial_status()
+        .map(Column::from_status_id)
+        .unwrap_or_else(Column::backlog)
 }
 
 /// The ids in `issues` that work has started on (a workspace is assigned, or
@@ -802,6 +880,7 @@ mod tests {
             issue: crate::test_support::issue_file("a", "todo"),
             number: 1,
             facts: IssueFacts { projects: vec![FactRef::new("owner/3", "Roadmap")], ..IssueFacts::default() },
+            entering: false,
         };
         let res = github_resolution(&rules, None, None, &[row]);
         assert_eq!(res.ids(Field::Project, "roadmap"), Some(&["owner/3".to_string()][..]));

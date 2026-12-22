@@ -2705,6 +2705,7 @@ pub(crate) mod tests {
                 display_name: Some("Demo".into()),
                 workspaces: vec!["alpha".into(), "bravo".into()],
                 ownership: shelbi_state::OwnershipGate::Unrestricted,
+                start_rules: Default::default(),
                 remote_search: false,
                 tracker: Default::default(),
                 connection: None,

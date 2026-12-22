@@ -590,6 +590,18 @@ pub struct IssueFacts {
     pub priority: Option<Priority>,
     #[serde(default)]
     pub cycle: Option<CycleFact>,
+    /// The issue was made in the tracker and carries no Shelbi metadata. Not
+    /// something a condition tests: a rule's `workflow` applies only to these
+    /// (plan D6). Off when unknown, so a rule never overrides a workflow it
+    /// can't see.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
+    /// Fields the read that produced these facts couldn't see (GitHub Projects
+    /// membership on its REST fallback): empty here means "not read", not
+    /// "none". They match nothing, but a rule that depends on one and requires
+    /// review holds the issue back ([`ResolvedAttrs::review_unknown`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Field>,
 }
 
 impl IssueFacts {

@@ -1075,8 +1075,9 @@ impl IssueCard {
     }
 
     /// Whether the board offers to start this card: always on a filesystem
-    /// board, and on a remote tracker only when it's assigned to the user
-    /// (starting someone else's takes the explicit `issue start --take`).
+    /// board, and on a remote tracker only when it's assigned to the user, or
+    /// is one that starting assigns to them (starting someone else's takes the
+    /// explicit `issue start --take`).
     pub fn startable(&self) -> bool {
         start_refusal(&self.id, self.tracker_owner.as_ref()).is_none()
     }
@@ -1288,11 +1289,12 @@ impl BoardReason {
 
 /// Why a board won't start issue `id` with this tracker owner: it is someone
 /// else's, or unassigned, on a remote tracker (starting it takes the explicit
-/// `issue start --take` claim). `None` when it's the user's, or the board has
-/// no ownership (filesystem). Shared by both clients' Start affordances.
+/// `issue start --take` claim). `None` when it's the user's, when starting it
+/// assigns it to them, or when the board has no ownership (filesystem). Shared by both clients' Start affordances.
 pub fn start_refusal(id: &str, owner: Option<&TrackerOwner>) -> Option<String> {
     let owner = owner.filter(|o| !o.is_mine())?;
     let whose = match owner {
+        TrackerOwner::ClaimOnStart => return None,
         TrackerOwner::Unassigned => "unassigned on the tracker".to_string(),
         TrackerOwner::Unknown(_) => "not known to be yours (your tracker login is unresolved)"
             .to_string(),
@@ -1301,6 +1303,17 @@ pub fn start_refusal(id: &str, owner: Option<&TrackerOwner>) -> Option<String> {
     Some(format!(
         "{id} is {whose}; run `shelbi issue start {id} --take` to claim and start it"
     ))
+}
+
+/// What a detail says beside whose issue `id` is: that starting it assigns it
+/// to the user, or that it isn't theirs and how to claim it. `None` for the
+/// user's own.
+pub fn owner_note(id: &str, owner: &TrackerOwner) -> Option<String> {
+    match owner {
+        TrackerOwner::Me => None,
+        TrackerOwner::ClaimOnStart => Some("starting it assigns it to you".to_string()),
+        _ => Some(format!("not yours: `shelbi issue start {id} --take` claims it")),
+    }
 }
 
 impl TaskDetailModel {
@@ -2873,7 +2886,7 @@ mod tests {
         board[0].tracker_assignees = vec!["octocat".into()];
         board[1].tracker_assignees = vec!["alice".into()];
         let mut input = board_input(board);
-        input.ownership = shelbi_state::OwnershipGate::RequireAssignee("octocat".into());
+        input.start_policy = shelbi_state::OwnershipGate::RequireAssignee("octocat".into()).into();
         let model = IssuesModel::build(&input, &BoardFilters::default());
         let card = |id| model.card(id).unwrap();
         assert_eq!(card("mine").tracker_owner, Some(TrackerOwner::Me));
@@ -3115,9 +3128,12 @@ mod tests {
         let facts = |assignees: &[&str], labels: &[&str]| IssueFacts {
             assignees: assignees.iter().map(|a| FactRef::new(*a, *a)).collect(),
             labels: labels.iter().map(|l| FactRef::new(*l, *l)).collect(),
+            // Made on GitHub, so a rule's workflow applies to it.
+            native: true,
             ..IssueFacts::default()
         };
         let membership = shelbi_state::board_rules::BoardMembership {
+            settings: Default::default(),
             rules,
             resolution: res,
             matched: Default::default(),

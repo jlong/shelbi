@@ -1160,6 +1160,10 @@ pub struct IssueTrackerConfig {
 /// Both are plain booleans whose absent value is the behavior Shelbi had before
 /// they existed, so a project that never set them behaves exactly as before.
 /// The filesystem board has no tracker and is unaffected by either.
+///
+/// These are the project's; a board rule can override either for the issues it
+/// matches. Don't decide about an issue from these alone: ask
+/// `shelbi_state::StartPolicy`, which knows what each one is under.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRules {
     /// "Require review before work starts": Zen never promotes

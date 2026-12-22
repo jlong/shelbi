@@ -820,3 +820,6 @@ fn the_orchestrator_template_reacts_to_every_membership_line() {
         assert!(template.contains(line), "the orchestrator template has no reaction rule for {line}");
     }
 }
+
+#[path = "rule_settings_tests.rs"]
+mod rule_settings_tests;

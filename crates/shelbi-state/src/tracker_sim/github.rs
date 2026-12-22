@@ -561,6 +561,20 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
                 w.touched.insert(n);
                 Ok(out)
             }
+            ("POST", Some("issues"), Some(n), Some("assignees")) => {
+                let issue = w.issue_mut(n).expect("assigned issue exists");
+                let mut assignees = issue["assignees"].as_array().cloned().unwrap_or_default();
+                for (_, login) in f.iter().filter(|(k, _)| k == "assignees[]") {
+                    if !assignees.iter().any(|a| a["login"] == login.as_str()) {
+                        assignees.push(json!({ "login": login }));
+                    }
+                }
+                issue["assignees"] = json!(assignees);
+                issue["updated_at"] = json!(at);
+                let out = issue.to_string();
+                w.touched.insert(n);
+                Ok(out)
+            }
             ("POST", Some("issues"), Some(n), Some("comments")) => {
                 let id = w.comments.values().map(Vec::len).sum::<usize>() as i64 + 100;
                 let body = f.iter().find(|(k, _)| k == "body").map(|(_, v)| v.clone()).unwrap_or_default();

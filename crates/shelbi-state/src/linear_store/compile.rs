@@ -321,6 +321,8 @@ pub(crate) fn linear_facts(issue: &LinearIssue) -> IssueFacts {
         status: Some(FactRef::new(issue.state.id.clone(), issue.state.name.clone())),
         issue_type: None,
         priority: Priority::from_linear_number(issue.priority as u8),
+        native: issue.shelbi_attachment().is_none(),
+        unread: Vec::new(),
         cycle: issue.cycle.as_ref().map(|c| CycleFact { id: c.id.clone(), number: c.number as u32 }),
     }
 }

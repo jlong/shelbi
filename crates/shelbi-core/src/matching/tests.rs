@@ -527,7 +527,7 @@ fn each_attribute_comes_from_the_first_matching_rule_that_sets_it() {
 ",
     );
     let res = resolve_all(&rules);
-    let facts = IssueFacts { assignees: vec![me()], labels: vec![r("bug"), r("needs-triage")], ..IssueFacts::default() };
+    let facts = IssueFacts { assignees: vec![me()], labels: vec![r("bug"), r("needs-triage")], native: true, ..IssueFacts::default() };
     let m = evaluate(&rules, &facts, &res);
     assert_eq!(m.attrs.workflow, Some(Sourced { value: "bugfix".into(), rule: "Bugs".into() }));
     assert_eq!(m.attrs.require_review, Some(Sourced { value: true, rule: "Triage".into() }));
@@ -543,6 +543,63 @@ fn each_attribute_comes_from_the_first_matching_rule_that_sets_it() {
     assert_eq!(m.attrs, ResolvedAttrs::default());
     assert_eq!(m.attrs.agent_rules(project), project);
     assert_eq!(explain(&rules, &facts, &res).attrs, evaluate(&rules, &facts, &res).attrs);
+}
+
+#[test]
+fn a_rules_workflow_applies_only_to_an_issue_with_no_shelbi_metadata() {
+    let rules = rules_of("
+- name: Bugs
+  match: { label: bug }
+  workflow: bugfix
+  agent_rules: { require_review: true }
+");
+    let res = resolve_all(&rules);
+    let native = IssueFacts { labels: vec![r("bug")], native: true, ..IssueFacts::default() };
+    let known = IssueFacts { native: false, ..native.clone() };
+    assert_eq!(evaluate(&rules, &native, &res).attrs.workflow.map(|w| w.value).as_deref(), Some("bugfix"));
+    // It keeps its own workflow; the agent rules still follow the rule.
+    let attrs = evaluate(&rules, &known, &res).attrs;
+    assert_eq!(attrs.workflow, None);
+    assert_eq!(attrs.require_review, Some(Sourced { value: true, rule: "Bugs".into() }));
+
+    let mut trace = explain(&rules, &known, &res);
+    trace.keep_own_workflow(&rules, &known, "task");
+    assert_eq!(attrs_line(&trace).unwrap(), "Workflow: task (its own) · Review before start: on (from Bugs)");
+    let mut trace = explain(&rules, &native, &res);
+    trace.keep_own_workflow(&rules, &native, "task");
+    assert_eq!(attrs_line(&trace).unwrap(), "Workflow: bugfix (from Bugs) · Review before start: on (from Bugs)");
+}
+
+#[test]
+fn a_rule_that_requires_review_but_cant_be_read_holds_the_issue_back() {
+    let rules = rules_of("
+- name: Bugs
+  match: { label: bug }
+- name: Roadmap
+  match: { project: Roadmap, label: { none: [chore] } }
+  agent_rules: { require_review: true }
+");
+    let project = crate::model::AgentRules::default();
+    let bug = IssueFacts { labels: vec![r("bug")], ..IssueFacts::default() };
+    let review = |facts: &IssueFacts, res: &Resolution| evaluate(&rules, facts, res).attrs.agent_rules(project).require_review;
+
+    // Projects can't be read at all: the rule might match.
+    let mut no_scope = resolve_all(&rules);
+    no_scope.insert_needs_scope(Field::Project, "Roadmap", "read:project");
+    assert!(review(&bug, &no_scope));
+    // A condition that can be read and fails settles it.
+    let chore = IssueFacts { labels: vec![r("bug"), r("chore")], ..IssueFacts::default() };
+    assert!(!review(&chore, &no_scope));
+
+    // Projects are readable, but this read didn't see them.
+    let res = resolve_all(&rules);
+    assert!(!review(&bug, &res), "in no project: the rule doesn't match");
+    assert!(review(&IssueFacts { unread: vec![Field::Project], ..bug.clone() }, &res));
+
+    // An earlier matching rule that settles review wins, as it would anyway.
+    let mut first = rules.clone();
+    first[0].agent_rules.require_review = Some(false);
+    assert!(!evaluate(&first, &bug, &no_scope).attrs.agent_rules(project).require_review);
 }
 
 // --- explain (D19) -----------------------------------------------------------------
@@ -895,6 +952,8 @@ fn gen_facts(rng: &mut Rng) -> IssueFacts {
         } else {
             None
         },
+        native: rng.chance(50),
+        unread: Vec::new(),
     }
 }
 

@@ -554,10 +554,10 @@ fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Result<Vec<Aut
     // teammate's card reaching review is theirs to load, not this hub's (the
     // shared ownership gate, index-only so the tick adds no tracker request).
     // A local issue on a tracker project is always the user's.
-    let ownership = shelbi_state::ownership::gate_from_index(project_name, &project.issue_tracker)?;
+    let policy = shelbi_state::StartPolicy::from_index(project_name, &project.issue_tracker)?;
     let eligible: Vec<IssueFile> = review_tasks
         .into_iter()
-        .filter(|tf| ownership.for_issue(tf).allows(&tf.tracker_assignees))
+        .filter(|tf| policy.is_mine(tf))
         .filter(|tf| {
             let workflow = shelbi_state::load_task_workflow(project_name, &project, &tf.task)
                 .unwrap_or_else(|_| shelbi_core::default_workflow());
@@ -1062,6 +1062,7 @@ pub fn dispatch_active_gate(project_name: &str, task_id: &str) -> Result<Dispatc
     // Ownership gate: on a shared remote tracker a teammate's card can sit in
     // a gate too; only the user's own issues are dispatched. Never takes.
     shelbi_state::ownership::ensure_owned_for_dispatch(
+        project_name,
         &project.issue_tracker,
         store.as_ref(),
         &tf,

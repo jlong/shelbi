@@ -767,10 +767,9 @@ fn properties(
     // Tracker ownership, on a remote tracker only: whose the issue is, and for
     // one that isn't the user's, how to claim it (Start isn't offered).
     if let Some(owner) = &d.tracker_owner {
-        let text = if owner.is_mine() {
-            "Me".to_string()
-        } else {
-            format!("{}  ·  not yours: `shelbi issue start {} --take` claims it", owner.label(), d.id)
+        let text = match shelbi_app::view::owner_note(&d.id, owner) {
+            None => "Me".to_string(),
+            Some(note) => format!("{}  ·  {note}", owner.label()),
         };
         rows = rows.child(property_at(layout, theme, "owner", "Owner", text_value(layout, theme).child(text)));
     }

@@ -869,16 +869,15 @@ fn list(
     // `github`, or `local` for an issue kept off the tracker) and an Owner
     // column (`me`, `@login`, `unassigned`) so a shared board shows where each
     // issue lives and whose work it is; a filesystem board has no ownership
-    // and lists exactly as before. The gate reads the login from the board
-    // index, with no API call.
+    // and lists exactly as before. The policy reads the login and each issue's
+    // agent rules from the board index, with no API call.
     let tracker = project_yaml
         .as_ref()
         .is_some_and(|p| p.issue_tracker.backend.is_remote());
-    let ownership = project_yaml
+    let policy = project_yaml
         .as_ref()
-        .and_then(|p| shelbi_state::ownership::gate_from_index(project, &p.issue_tracker).ok())
-        .unwrap_or(shelbi_state::OwnershipGate::Unrestricted);
-    let rules = project_yaml.as_ref().map(|p| p.issue_tracker.agent_rules).unwrap_or_default();
+        .and_then(|p| shelbi_state::StartPolicy::from_index(project, &p.issue_tracker).ok())
+        .unwrap_or_else(|| shelbi_state::OwnershipGate::Unrestricted.into());
     let board_col = |tf: &shelbi_state::IssueFile| -> String {
         if tracker {
             format!("{:<7} ", board_label(&tf.home))
@@ -886,16 +885,12 @@ fn list(
             String::new()
         }
     };
-    // An unassigned issue that starting would claim (the `assigned_only` agent
+    // An unassigned issue that starting would claim (its `assigned_only` agent
     // rule is off) reads `claim on start`, so the column still says which
     // issues Shelbi may start. A local issue has no tracker owner (it is
     // always the user's), so its cell is blank.
     let owner_col = |tf: &shelbi_state::IssueFile| -> String {
-        let gate = ownership.for_issue(tf);
-        if gate.claims_on_start(&rules, &tf.tracker_assignees) {
-            return format!("{:<16} ", OWNER_CLAIM_ON_START);
-        }
-        match gate.owner(&tf.tracker_assignees) {
+        match policy.owner(tf) {
             Some(o) => format!("{:<16} ", o.label()),
             None if tracker => format!("{:<16} ", ""),
             None => String::new(),
@@ -1053,10 +1048,6 @@ fn board_label(home: &shelbi_state::IssueHome) -> String {
         .unwrap_or_else(|| "local".to_string())
 }
 
-/// `issue list`'s owner column for an unassigned issue that starting would
-/// claim (`issue_tracker.agent_rules.assigned_only` off).
-const OWNER_CLAIM_ON_START: &str = "claim on start";
-
 fn show(project: &str, id: &str) -> Result<()> {
     // Render the issue fetched through the store, not the local task file: a
     // `github` backend never writes that file, so reading it would fail on a
@@ -1085,23 +1076,24 @@ fn show(project: &str, id: &str) -> Result<()> {
     // A local issue (kept off the tracker) has no tracker owner: it is always
     // the user's, and resolving the login for it would cost a lookup for
     // nothing.
-    let project_gate = if tf.home.is_local() {
-        shelbi_state::OwnershipGate::Unrestricted
+    let policy = if tf.home.is_local() {
+        shelbi_state::OwnershipGate::Unrestricted.into()
     } else {
-        shelbi_state::ownership::dispatch_gate(&project_yaml.issue_tracker, store.as_ref())
+        shelbi_state::StartPolicy::for_dispatch(project, &project_yaml.issue_tracker, store.as_ref())
     };
-    let gate = project_gate.for_issue(&tf);
-    if let Some(owner) = gate.owner(&tf.tracker_assignees) {
+    if let Some(owner) = policy.owner(&tf) {
         if !text.ends_with('\n') {
             println!();
         }
         if owner.is_mine() {
             println!("→ owner: me");
-        } else if gate.claims_on_start(&project_yaml.issue_tracker.agent_rules, &tf.tracker_assignees) {
-            println!(
-                "→ owner: unassigned (starting it assigns it to you: the project's \"Only work on \
-                 issues assigned to me\" rule is off)"
-            );
+        } else if owner == shelbi_state::TrackerOwner::ClaimOnStart {
+            use shelbi_state::issue_rules::RuleSource;
+            let whose = match policy.rules.for_issue(&tf).assigned_only_from {
+                RuleSource::BoardRule(rule) => format!("the board rule `{rule}` turns \"Only work on issues assigned to me\" off"),
+                _ => "the project's \"Only work on issues assigned to me\" rule is off".to_string(),
+            };
+            println!("→ owner: unassigned (starting it assigns it to you: {whose})");
         } else {
             println!(
                 "→ owner: {} (not yours: Shelbi won't start it; `shelbi issue start {id} --take` \

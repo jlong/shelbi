@@ -695,7 +695,7 @@ fn the_assigned_only_rule_gates_starting_linear_issues() {
     };
     let start = |id: &str, assigned_only| {
         let tf = store.get(id).unwrap().unwrap();
-        crate::ownership::ensure_owned_for_dispatch(&cfg(assigned_only), &store, &tf, false)
+        crate::ownership::ensure_owned_for_dispatch("p", &cfg(assigned_only), &store, &tf, false)
     };
     // On (the default): an unassigned issue is refused, naming the rule.
     let err = start("eng-3", true).unwrap_err();

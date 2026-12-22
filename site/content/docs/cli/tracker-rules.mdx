@@ -135,17 +135,14 @@ The rest say what kind of rule it is and where it goes:
 | `--any` | off | Match when any one of the flags matches. |
 | `--off` | off | Adds it turned off. |
 | `--first`, `--before <RULE>`, `--after <RULE>` | last | Where it goes in the list. |
-| `--workflow <WORKFLOW>` | none | The rule's [workflow](/docs/configuration/project#rule-workflow-and-agent-rules). Not for an exclude rule. |
-| `--require-review`, `--no-require-review` | project's | The rule's `require_review`. Not for an exclude rule. |
-| `--assigned-only`, `--no-assigned-only` | project's | The rule's `assigned_only`. Not for an exclude rule. |
+| `--workflow <WORKFLOW>` | none | The [workflow](/docs/configuration/project#rule-workflow-and-agent-rules) for the rule's issues that have none of their own. Not for an exclude rule. |
+| `--require-review`, `--no-require-review` | project's | Whether a person has to move the rule's issues out of the backlog before an agent works on them. Not for an exclude rule. |
+| `--assigned-only`, `--no-assigned-only` | project's | Whether only issues assigned to you can be started. Not for an exclude rule. |
 
-<Callout type="warning" title="Workflow and agent rules on a rule are saved, but not applied yet">
-
-Nothing acts on `--workflow`, `--require-review` or `--assigned-only` today. To
-hold agents back, use the project's own
-[agent rules](/docs/configuration/project#issue_tracker-agent-rules).
-
-</Callout>
+When several rules match an issue, each of the last three comes from the first rule
+in the list that sets it. The
+[project configuration](/docs/configuration/project#rule-workflow-and-agent-rules)
+has the details.
 
 `--tracker-project` names a project in the tracker. `--project` is always the
 Shelbi project.

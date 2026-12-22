@@ -5794,8 +5794,8 @@ fn maybe_dispatch_parked_active_gates(project: &Project) {
     // The shared ownership gate, index-only so the tick adds no tracker
     // request: a teammate's card parked in a gate on a shared remote tracker is
     // skipped quietly here rather than failing (and logging) every tick.
-    let ownership = shelbi_state::ownership::gate_from_index(&project.name, &project.issue_tracker)
-        .unwrap_or(shelbi_state::OwnershipGate::FailClosed);
+    let policy = shelbi_state::StartPolicy::from_index(&project.name, &project.issue_tracker)
+        .unwrap_or_else(|_| shelbi_state::OwnershipGate::FailClosed.into());
 
     for tf in board {
         let status_id = tf.task.column.as_str();
@@ -5805,7 +5805,7 @@ fn maybe_dispatch_parked_active_gates(project: &Project) {
             continue;
         }
         // A local issue on a tracker project is always the user's.
-        if !ownership.for_issue(&tf).allows(&tf.tracker_assignees) {
+        if !policy.is_mine(&tf) {
             continue;
         }
         // An operator-parked task stays down — dispatching it is the churn loop
@@ -9535,6 +9535,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
     fn seed_stale_index(name: &str) {
         let fetched_at = chrono::Utc::now().to_rfc3339();
         let idx = shelbi_state::BoardIndex {
+            settings: Default::default(),
             board: vec![idx_issue("t", "review", Some("alpha"))],
             numbers: std::collections::BTreeMap::new(),
             last_cold_read: Some(fetched_at.clone()),

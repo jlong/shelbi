@@ -589,7 +589,7 @@ and [Linear](/docs/concepts/linear) for the concepts and the full behavior.
 | `linear` | [LinearConnection](#linear-connection) | when `backend: linear` | none | Linear team and its board rules. |
 | `refresh_secs` | integer | no | `30` (`60` for `linear`) | How often (seconds) the hub daemon re-reads a **remote** board and rewrites `board-index.json`. `0` or absent folds to the default. Ignored for `file_system`, whose local read is free. |
 | `budget` | [Budget](#issue_tracker-budget) | no | all defaults | Rate-limit governor thresholds for a remote backend. |
-| `agent_rules` | [AgentRules](#issue_tracker-agent-rules) | no | today's behavior | How agents treat the tracker's issues: whether Zen may promote them, and whether only issues assigned to you can be started. |
+| `agent_rules` | [AgentRules](#issue_tracker-agent-rules) | no | today's behavior | How agents treat the tracker's issues: whether Zen may promote them, and whether only issues assigned to you can be started. A [board rule](#rule-workflow-and-agent-rules) can override either for its own issues. |
 
 A project connects to **one** external tracker. At most one of the `github:`,
 `jira:` and `linear:` blocks may be present, and with an external backend
@@ -692,11 +692,13 @@ Each rule has these keys. Any other key is an error.
 | `match` | [condition](#conditions) | no | every issue | Which issues the rule matches. |
 | `exclude` | boolean | no | `false` | `true` makes it an exclude rule: what it matches is never on the board. |
 | `enabled` | boolean | no | `true` | `false` keeps the rule in the list and matches nothing. |
-| `workflow` | string | no | project default | A [workflow](/docs/configuration/workflow) for the rule's issues. [Not applied yet](#rule-workflow-and-agent-rules). Include rules only. |
-| `agent_rules` | object | no | project's | `require_review` and `assigned_only` for the rule's issues. [Not applied yet](#rule-workflow-and-agent-rules). Include rules only. |
+| `workflow` | string | no | project default | A [workflow](/docs/configuration/workflow) for the rule's issues that have none of their own. See [Rule workflow and agent rules](#rule-workflow-and-agent-rules). Include rules only. |
+| `agent_rules` | object | no | project's | `require_review` and `assigned_only` for the rule's issues. See [Rule workflow and agent rules](#rule-workflow-and-agent-rules). Include rules only. |
 
 The order of the list never changes which issues are on the board. It decides which
-rule a new issue is created under: the first one it can meet.
+rule a new issue is created under (the first one it can meet), and which rule's
+[workflow and agent rules](#rule-workflow-and-agent-rules) an issue gets when
+several match.
 
 #### Conditions
 
@@ -764,18 +766,8 @@ is an error.
 
 #### Rule workflow and agent rules
 
-<Callout type="warning" title="Saved and shown, but not applied yet">
-
-Shelbi accepts `workflow` and `agent_rules` on a rule, and `shelbi issue why` and
-the issue pane show them, but nothing acts on them yet. An issue keeps the
-project's default workflow, and Zen Mode and `shelbi issue start` follow the
-project-wide [agent rules](#issue_tracker-agent-rules). Don't rely on a rule's
-`require_review: true` to keep agents off its issues: set it for the project.
-
-</Callout>
-
-When several rules match an issue, each setting comes from the first matching rule
-in the list that has it:
+An include rule can set a workflow and override the project's
+[agent rules](#issue_tracker-agent-rules) for the issues it matches:
 
 ```yaml
 issue_tracker:
@@ -791,6 +783,33 @@ issue_tracker:
           require_review: true
           assigned_only: false
 ```
+
+**Which rule wins.** When several rules match an issue, each setting comes from the
+first matching rule in the list that has it. A setting no matching rule has is the
+project's.
+
+**`workflow`** is for issues made in the tracker. An issue that Shelbi created, or
+whose workflow someone has set, keeps its own. The first time Shelbi writes its own
+metadata to an issue (a branch, for example), it records the workflow too, and later
+edits to the rule don't change that issue. A rule never moves an issue between the
+tracker and Shelbi's own board, even when its workflow has `tracked: false`.
+
+**`agent_rules`** work as they do for the project, in either direction.
+`require_review: true` keeps Zen from starting the rule's issues, and `false` lets it
+where the project asks for a review. `assigned_only: false` lets an unassigned issue
+be started, which assigns it to you, and `true` stops that.
+
+**Work under way keeps its settings.** An issue that stops matching after work has
+started stays on the board, with the workflow and agent rules it had when it last
+matched.
+
+**After you edit the rules**, the new settings apply at the next board refresh. Until
+then Zen starts none of the tracker's issues. The same goes for an issue Shelbi can't
+settle, for example when a rule that asks for a review names a label that can't be
+looked up.
+
+`shelbi issue why <id>` shows what an issue ended up with, and which rule each setting
+came from.
 
 #### The older Linear filters
 

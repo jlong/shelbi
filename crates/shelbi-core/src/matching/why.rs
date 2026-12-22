@@ -200,6 +200,10 @@ pub struct IssueWhy {
     /// weren't evaluated (local, pull request, out of scope, unresolved).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<MatchTrace>,
+    /// Something else worth knowing, as a sentence (a rule's workflow that
+    /// keeps its issues on Shelbi's board doesn't move this one there).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl IssueWhy {
@@ -215,6 +219,7 @@ impl IssueWhy {
             reason: outcome.reason(),
             outcome,
             trace: None,
+            note: None,
         }
     }
 
@@ -267,6 +272,9 @@ impl IssueWhy {
                 out.push_str(&format!("  {attrs}\n"));
             }
         }
+        if let Some(note) = &self.note {
+            out.push_str(&format!("  {note}\n"));
+        }
         out
     }
 }
@@ -280,8 +288,12 @@ pub fn attrs_line(trace: &MatchTrace) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(w) = &a.workflow {
         parts.push(format!("Workflow: {} (from {})", w.value, w.rule));
+    } else if let Some(own) = &trace.own_workflow {
+        parts.push(format!("Workflow: {own} (its own)"));
     }
-    if let Some(r) = &a.require_review {
+    if let Some(rule) = &a.review_unknown {
+        parts.push(format!("Review before start: on (Shelbi can't tell whether {rule} matches)"));
+    } else if let Some(r) = &a.require_review {
         parts.push(format!("Review before start: {} (from {})", on_off(r.value), r.rule));
     }
     if let Some(r) = &a.assigned_only {

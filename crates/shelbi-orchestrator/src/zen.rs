@@ -15534,7 +15534,7 @@ printf 'target:%s\\n' \"$CARGO_TARGET_DIR\"";
 /// only backlog issues assigned to the authenticated user are mechanically
 /// eligible; an unresolved login fails closed; the filesystem board is
 /// unrestricted.
-pub use shelbi_state::OwnershipGate;
+pub use shelbi_state::{OwnershipGate, StartPolicy};
 
 /// Backlog task ids that are mechanically eligible for Zen auto-promotion,
 /// sorted by priority (lower number = higher priority). See module docs for
@@ -15550,24 +15550,21 @@ pub fn mechanically_eligible(project: &Project) -> Result<Vec<String>> {
     // reads instead of the live full sweep.
     let tasks = board_from_caches(project)?;
     let demoted = shelbi_state::zen_demoted_task_ids(&project.name)?;
-    let ownership = resolve_ownership_gate(project)?;
-    Ok(mechanically_eligible_with(
-        &tasks,
-        &demoted,
-        &ownership,
-        &project.issue_tracker.agent_rules,
-    ))
+    let policy = resolve_start_policy(project)?;
+    Ok(mechanically_eligible_with(&tasks, &demoted, &policy))
 }
 
-/// Build the ownership gate for `project`'s Zen scan.
+/// Build the start policy for `project`'s Zen scan: whose issues they are, and
+/// the agent rules each one is under.
 ///
-/// The login comes from the daemon-owned board index with no extra API call
-/// ([`shelbi_state::ownership::gate_from_index`]), so the heartbeat-cadence scan
-/// adds no GitHub request per tick. A remote backend whose login we can't
-/// resolve fails closed, so Zen never promotes an issue it can't attribute.
-fn resolve_ownership_gate(project: &Project) -> Result<OwnershipGate> {
-    let gate = shelbi_state::ownership::gate_from_index(&project.name, &project.issue_tracker)?;
-    if gate == OwnershipGate::FailClosed {
+/// Both come from the daemon-owned board index with no extra API call
+/// ([`StartPolicy::from_index`]), so the heartbeat-cadence scan adds no tracker
+/// request per tick. A remote backend whose login we can't resolve fails
+/// closed, so Zen never promotes an issue it can't attribute; nor does it
+/// promote one whose board rules haven't been applied yet.
+fn resolve_start_policy(project: &Project) -> Result<StartPolicy> {
+    let policy = StartPolicy::from_index(&project.name, &project.issue_tracker)?;
+    if policy.gate == OwnershipGate::FailClosed {
         // Say why: the board index carries no authenticated login yet (the
         // daemon hasn't published one, or the token has no identity), so we
         // cannot tell which backlog issues the user owns.
@@ -15578,7 +15575,7 @@ fn resolve_ownership_gate(project: &Project) -> Result<OwnershipGate> {
              republishes the index with a viewer login)"
         );
     }
-    Ok(gate)
+    Ok(policy)
 }
 
 /// The whole board — open plus terminal history — assembled from the open index
@@ -15629,13 +15626,13 @@ pub fn mechanically_eligible_from(
     demoted: &std::collections::HashSet<String>,
     ownership: &OwnershipGate,
 ) -> Vec<String> {
-    mechanically_eligible_with(tasks, demoted, ownership, &shelbi_core::AgentRules::default())
+    mechanically_eligible_with(tasks, demoted, &ownership.clone().into())
 }
 
-/// [`mechanically_eligible_from`] under the project's agent rules
-/// (`issue_tracker.agent_rules`). For an issue that lives on a remote tracker
-/// (its gate, [`OwnershipGate::for_issue`], is anything but
-/// [`OwnershipGate::Unrestricted`]):
+/// [`mechanically_eligible_from`] under each issue's own agent rules: the
+/// project's `issue_tracker.agent_rules`, with what the board rules it matches
+/// change ([`StartPolicy::zen_may_promote`]). For an issue that lives on a
+/// remote tracker:
 ///
 /// - `require_review` on: it is never eligible. Every tracker issue waits in
 ///   backlog for a human to move it to a ready status (which still
@@ -15649,17 +15646,8 @@ pub fn mechanically_eligible_from(
 pub fn mechanically_eligible_with(
     tasks: &[shelbi_state::IssueFile],
     demoted: &std::collections::HashSet<String>,
-    ownership: &OwnershipGate,
-    rules: &shelbi_core::AgentRules,
+    policy: &StartPolicy,
 ) -> Vec<String> {
-    // Whether this one issue may be promoted under the ownership rules.
-    let owned = |tf: &shelbi_state::IssueFile| {
-        let gate = ownership.for_issue(tf);
-        if *gate == OwnershipGate::Unrestricted {
-            return true;
-        }
-        !rules.require_review && gate.startable(rules, &tf.tracker_assignees)
-    };
     let columns: std::collections::HashMap<String, Column> = tasks
         .iter()
         .map(|tf| (tf.task.id.clone(), tf.task.column.clone()))
@@ -15678,12 +15666,12 @@ pub fn mechanically_eligible_with(
         .filter(|tf| !zen_disabled(&tf.task))
         .filter(|tf| !demoted.contains(&tf.task.id))
         .filter(|tf| !file_overlaps_in_flight(&tf.body, &in_flight_bodies))
-        // Ownership gate: of the issues on an external tracker, only backlog
+        // Start policy: of the issues on an external tracker, only backlog
         // issues assigned to the authenticated user survive (plus unassigned
         // ones with the `assigned_only` rule off; none with `require_review`
         // on, nor when that login is unresolved — `FailClosed`). No-op on the
         // filesystem backend and for a local issue.
-        .filter(|tf| owned(tf))
+        .filter(|tf| policy.zen_may_promote(tf))
         .map(|tf| &tf.task)
         .collect();
 
@@ -16005,6 +15993,10 @@ mod scan_tests {
         shelbi_core::AgentRules { require_review, assigned_only }
     }
 
+    fn under(gate: &OwnershipGate, rules: shelbi_core::AgentRules) -> StartPolicy {
+        StartPolicy { gate: gate.clone(), rules: shelbi_state::StartRules::project_only(rules) }
+    }
+
     fn mixed_backlog() -> Vec<IssueFile> {
         vec![
             tf_assigned(task("mine", Column::backlog(), 0, &[]), "", &["octocat"]),
@@ -16020,27 +16012,25 @@ mod scan_tests {
             let got = mechanically_eligible_with(
                 &mixed_backlog(),
                 &HashSet::new(),
-                &gate,
-                &rules(true, assigned_only),
+                &under(&gate, rules(true, assigned_only)),
             );
             assert!(got.is_empty(), "a human promotes each one: {got:?}");
         }
         // Off, today's behavior.
-        let got = mechanically_eligible_with(&mixed_backlog(), &HashSet::new(), &gate, &rules(false, true));
+        let got = mechanically_eligible_with(&mixed_backlog(), &HashSet::new(), &under(&gate, rules(false, true)));
         assert_eq!(got, vec!["mine"]);
     }
 
     #[test]
     fn assigned_only_off_adds_unassigned_issues_but_never_a_teammates() {
         let gate = OwnershipGate::RequireAssignee("octocat".into());
-        let got = mechanically_eligible_with(&mixed_backlog(), &HashSet::new(), &gate, &rules(false, false));
+        let got = mechanically_eligible_with(&mixed_backlog(), &HashSet::new(), &under(&gate, rules(false, false)));
         assert_eq!(got, vec!["mine", "nobody"]);
         // An unknown login still fails closed: nobody to claim it for.
         let got = mechanically_eligible_with(
             &mixed_backlog(),
             &HashSet::new(),
-            &OwnershipGate::FailClosed,
-            &rules(false, false),
+            &under(&OwnershipGate::FailClosed, rules(false, false)),
         );
         assert!(got.is_empty(), "{got:?}");
     }
@@ -16098,7 +16088,7 @@ mod scan_tests {
         let got = mechanically_eligible_from(&board, &HashSet::new(), &gate);
         assert_eq!(got, vec!["mine", "local"], "the local issue and my tracker issue");
         // `require_review` holds back every tracker issue, never a local one.
-        let got = mechanically_eligible_with(&board, &HashSet::new(), &gate, &rules(true, true));
+        let got = mechanically_eligible_with(&board, &HashSet::new(), &under(&gate, rules(true, true)));
         assert_eq!(got, vec!["local"]);
         // An unresolved login fails the tracker issues closed, not local work.
         let got = mechanically_eligible_from(&board, &HashSet::new(), &OwnershipGate::FailClosed);
@@ -16111,8 +16101,7 @@ mod scan_tests {
             let got = mechanically_eligible_with(
                 &mixed_backlog(),
                 &HashSet::new(),
-                &OwnershipGate::Unrestricted,
-                &rules(review, assigned),
+                &under(&OwnershipGate::Unrestricted, rules(review, assigned)),
             );
             assert_eq!(got, vec!["mine", "theirs", "nobody"]);
         }

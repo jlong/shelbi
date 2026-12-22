@@ -3273,7 +3273,8 @@ fn card_meta_line(
 
     // On a shared remote tracker, a card that isn't the user's leads with
     // whose it is (`@alice`, `unassigned`), first so truncation never hides
-    // it: Shelbi won't start it without an explicit `issue start --take`.
+    // it: Shelbi won't start it without an explicit `issue start --take`. One
+    // that starting assigns to them reads `claim on start`.
     if let Some(owner) = owner.filter(|o| !o.is_mine()) {
         let mark = truncate(&owner.label(), max_text);
         used += mark.chars().count();
@@ -3700,10 +3701,9 @@ pub(crate) fn popover_header(
             spans.push(Span::raw("me"));
         } else {
             spans.push(Span::styled(owner.label(), Style::default().fg(palette().ansi_yellow)));
-            spans.push(Span::styled(
-                format!("   not yours: `shelbi issue start {} --take` claims it", task.id),
-                Style::default().fg(palette().ansi_dark_gray),
-            ));
+        }
+        if let Some(note) = shelbi_app::view::owner_note(&task.id, owner) {
+            spans.push(Span::styled(format!("   {note}"), Style::default().fg(palette().ansi_dark_gray)));
         }
         lines.push(Line::from(spans));
     }
@@ -4105,6 +4105,7 @@ mod tests {
             display_name: None,
             workspaces: Vec::new(),
             ownership: OwnershipGate::Unrestricted,
+            start_rules: Default::default(),
             remote_search: true,
             tracker: Default::default(),
             connection: None,
@@ -7592,6 +7593,9 @@ transitions:
         let line =
             card_meta_line(&task, Some(&TrackerOwner::Unassigned), &shelbi_state::IssueHome::Local, &workflows, "default", false, 40);
         assert_eq!(line_text(&line), "unassigned");
+        let line =
+            card_meta_line(&task, Some(&TrackerOwner::ClaimOnStart), &shelbi_state::IssueHome::Local, &workflows, "default", false, 40);
+        assert_eq!(line_text(&line), "claim on start");
         let line = card_meta_line(&task, Some(&TrackerOwner::Me), &shelbi_state::IssueHome::Local, &workflows, "default", false, 40);
         assert_eq!(line_text(&line), "");
     }

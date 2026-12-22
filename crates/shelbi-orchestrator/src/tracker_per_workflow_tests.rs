@@ -158,7 +158,7 @@ fn read_board() -> Vec<IssueFile> {
 fn dispatch_gate(id: &str) -> Result<shelbi_state::ownership::Claim, String> {
     let s = store();
     let tf = s.get(id).unwrap().unwrap();
-    shelbi_state::ownership::ensure_owned_for_dispatch(&project().issue_tracker, s.as_ref(), &tf, false)
+    shelbi_state::ownership::ensure_owned_for_dispatch(P, &project().issue_tracker, s.as_ref(), &tf, false)
 }
 
 /// The workflow editor's Move these N issues, each through the daemon's

@@ -25,7 +25,7 @@ use shelbi_core::{
     default_project_statuses, default_workflow, Issue, IssuePr, ProjectStatuses, StatusCategory, Workflow,
     DEFAULT_WORKFLOW_NAME,
 };
-use shelbi_state::{IssueFile, KanbanColumnOverride, OwnershipGate, StaleHistory};
+use shelbi_state::{IssueFile, KanbanColumnOverride, OwnershipGate, StaleHistory, StartPolicy, StartRules};
 
 use crate::view::ColumnDef;
 
@@ -739,6 +739,13 @@ pub struct BoardProject {
     /// fallback [`read_open_board`] uses when the gate can't be read.
     #[serde(default = "crate::wire::fail_closed")]
     pub ownership: OwnershipGate,
+    /// The agent rules each issue is under: the project's, with what the board
+    /// rules change ([`shelbi_state::issue_rules`]). With
+    /// [`ownership`](Self::ownership), what says which cards can be started. A
+    /// far machine too old to send them reads as the default rules: only the
+    /// user's own.
+    #[serde(default, skip_serializing_if = "is_default_rules")]
+    pub start_rules: StartRules,
     /// The tracker can search its issues remotely (a GitHub or Linear board),
     /// so the board's text search asks it ([`crate::board_search`]).
     #[serde(default)]
@@ -758,6 +765,10 @@ pub struct BoardProject {
     /// with no rules to meet, and from a far machine too old to send them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_issue: Option<shelbi_core::matching::NewIssueOptions>,
+}
+
+fn is_default_rules(rules: &StartRules) -> bool {
+    *rules == StartRules::default()
 }
 
 /// How the open-board read went.
@@ -832,6 +843,7 @@ pub fn read_open_board(project: &str) -> BoardRead {
             // From the board index, no API call: a render never spends budget.
             ownership: shelbi_state::ownership::gate_from_index(project, &p.issue_tracker)
                 .unwrap_or(OwnershipGate::FailClosed),
+            start_rules: StartRules::read(project, &p.issue_tracker),
             remote_search: matches!(
                 p.issue_tracker.backend,
                 shelbi_core::IssueTrackerBackend::Github | shelbi_core::IssueTrackerBackend::Linear
@@ -1187,10 +1199,10 @@ pub struct BoardInput {
     pub banner: Option<String>,
     /// The last read error, if the latest read failed.
     pub error: Option<String>,
-    /// The project's tracker-ownership gate (see
-    /// [`BoardProject::ownership`]). A card's own owner is
+    /// Which issues the user may start ([`BoardProject::ownership`] and
+    /// [`BoardProject::start_rules`]). A card's own owner is
     /// [`BoardInput::tracker_owner`]: an issue kept local has none.
-    pub ownership: OwnershipGate,
+    pub start_policy: StartPolicy,
     /// See [`BoardProject::remote_search`].
     pub remote_search: bool,
     /// See [`BoardProject::tracker`].
@@ -1224,7 +1236,7 @@ impl Default for BoardInput {
             loading: true,
             banner: None,
             error: None,
-            ownership: OwnershipGate::Unrestricted,
+            start_policy: OwnershipGate::Unrestricted.into(),
             remote_search: false,
             tracker: shelbi_core::IssueTrackerBackend::FileSystem,
             connection: None,
@@ -1237,12 +1249,12 @@ impl Default for BoardInput {
 }
 
 impl BoardInput {
-    /// Whose issue `tf` is on the tracker: the project's gate narrowed to the
-    /// issue ([`OwnershipGate::for_issue`]), so a filesystem board's cards and
-    /// a tracker project's local ones have no owner (they are always the
-    /// user's, and always startable).
+    /// Whose issue `tf` is on the tracker, and whether starting it would claim
+    /// it ([`StartPolicy::owner`]). A filesystem board's cards and a tracker
+    /// project's local ones have no owner (they are always the user's, and
+    /// always startable).
     pub fn tracker_owner(&self, tf: &IssueFile) -> Option<shelbi_state::TrackerOwner> {
-        self.ownership.for_issue(tf).owner(&tf.tracker_assignees)
+        self.start_policy.owner(tf)
     }
 
     /// Fold an open-board read. A failed workflow or `statuses.yaml` load
@@ -1255,7 +1267,7 @@ impl BoardInput {
                 self.default_workflow_name = p.default_workflow_name;
                 self.display_name = p.display_name;
                 self.workspaces = p.workspaces;
-                self.ownership = p.ownership;
+                self.start_policy = StartPolicy { gate: p.ownership, rules: p.start_rules };
                 self.remote_search = p.remote_search;
                 self.tracker = p.tracker;
                 self.connection = p.connection;
@@ -1265,7 +1277,7 @@ impl BoardInput {
                 self.default_workflow_name = DEFAULT_WORKFLOW_NAME.to_string();
                 self.display_name = None;
                 self.workspaces = Vec::new();
-                self.ownership = OwnershipGate::Unrestricted;
+                self.start_policy = OwnershipGate::Unrestricted.into();
                 self.remote_search = false;
                 self.tracker = shelbi_core::IssueTrackerBackend::FileSystem;
                 self.connection = None;

@@ -1622,6 +1622,7 @@ impl IssueStore for GitHubStore {
                 body_changed = true;
             }
         }
+        let sets_workflow = fields.workflow.is_some();
         if let Some(workflow) = fields.workflow {
             if meta.workflow != workflow {
                 meta.workflow = workflow;
@@ -1659,6 +1660,9 @@ impl IssueStore for GitHubStore {
             }
         }
         if body_changed {
+            if !sets_workflow {
+                self.keep_rule_workflow(&gh, &mut meta);
+            }
             params.push(("body", build_body(&prose, &meta)));
         }
         if params.is_empty() {
@@ -1770,7 +1774,8 @@ impl IssueStore for GitHubStore {
             )));
         };
         let body_raw = gh.body.clone().unwrap_or_default();
-        let (prose, meta) = split_shelbi_meta_for_write(id, &body_raw)?;
+        let (prose, mut meta) = split_shelbi_meta_for_write(id, &body_raw)?;
+        self.keep_rule_workflow(&gh, &mut meta);
         let feedback = crate::format_review_feedback_section(reason, date);
         let new_prose = format!("{}{}", prose, feedback);
         let body = build_body(&new_prose, &meta);
@@ -1910,8 +1915,9 @@ impl IssueStore for GitHubStore {
 impl GitHubStore {
     /// The workflow name a [`StatusMove`] (and the move event it feeds) should
     /// record for `gh`: its explicit `workflow:` when the metadata block sets
-    /// one, otherwise the project's configured `default_workflow:`, falling back
-    /// to the canonical [`DEFAULT_WORKFLOW_NAME`] only when the project config is
+    /// one, else the one a board rule gives it
+    /// ([`GitHubStore::rule_workflow`]), otherwise the project's configured
+    /// `default_workflow:`, falling back to the canonical [`DEFAULT_WORKFLOW_NAME`] only when the project config is
     /// unavailable or names no default.
     ///
     /// Mirrors the filesystem backend's `resolved_task_workflow_name_for_project`
@@ -1923,11 +1929,33 @@ impl GitHubStore {
     /// move itself already succeeded and the canonical default keeps the event
     /// well-formed — matching every other workflow-resolution call site.
     fn move_workflow_name(&self, gh: &GhIssue) -> String {
-        match gh.explicit_workflow() {
-            Some(explicit) => explicit,
-            None => crate::load_project(&self.project)
-                .map(|p| p.default_workflow_name().to_string())
-                .unwrap_or_else(|_| DEFAULT_WORKFLOW_NAME.to_string()),
+        gh.explicit_workflow()
+            .or_else(|| self.rule_workflow(gh))
+            .unwrap_or_else(|| self.default_workflow_name())
+    }
+
+    fn default_workflow_name(&self) -> String {
+        crate::load_project(&self.project)
+            .map(|p| p.default_workflow_name().to_string())
+            .unwrap_or_else(|_| DEFAULT_WORKFLOW_NAME.to_string())
+    }
+
+    /// The workflow a board rule gives `gh`: only an issue made on GitHub that
+    /// carries no Shelbi metadata takes one (plan D6), and it is the one the
+    /// published board shows. No API call, and nothing read with no rules.
+    fn rule_workflow(&self, gh: &GhIssue) -> Option<String> {
+        if self.rules.is_empty() || !gh.is_native() {
+            return None;
+        }
+        crate::issue_rules::published_workflow(&self.project, &self.scan_identity(), &self.rules, &gh.resolved_id())
+    }
+
+    /// Write the workflow a board rule gives `gh` into the metadata about to be
+    /// written: from here on the issue has Shelbi metadata, so it is on its own
+    /// workflow, and that must be the one it is already being worked under.
+    fn keep_rule_workflow(&self, gh: &GhIssue, meta: &mut ShelbiMeta) {
+        if meta.workflow.is_none() {
+            meta.workflow = self.rule_workflow(gh);
         }
     }
 
@@ -1948,12 +1976,7 @@ impl GitHubStore {
     /// [`shelbi_core::default_workflow`] (whose initial status is `backlog`), so
     /// a config gap can never resurrect the pre-promoting `todo`.
     fn initial_status_column(&self, gh: &GhIssue) -> Column {
-        let name = self.move_workflow_name(gh);
-        crate::load_workflow(&self.project, &name)
-            .unwrap_or_else(|_| shelbi_core::default_workflow())
-            .resolved_initial_status()
-            .map(Column::from_status_id)
-            .unwrap_or_else(Column::backlog)
+        crate::board_rules::initial_status(&self.project, &self.move_workflow_name(gh))
     }
 
     /// [`GhIssue::into_issue_file`] with the unlabeled-open fallback resolved
@@ -1965,6 +1988,21 @@ impl GitHubStore {
     /// closed one.
     fn to_issue_file(&self, gh: GhIssue) -> IssueFile {
         let column = gh.column(|| self.initial_status_column(&gh));
+        let from_rule = self.rule_workflow(&gh);
+        let mut tf = gh.into_issue_file(column, &self.repo);
+        tf.task.workflow = tf.task.workflow.or(from_rule);
+        tf
+    }
+
+    /// [`GitHubStore::to_issue_file`] before the board rules have a say: what a
+    /// scan evaluates them on. A column the issue doesn't have yet is the
+    /// project's default workflow's start, so which rules match never depends
+    /// on what they matched last time.
+    fn unruled_issue_file(&self, gh: GhIssue) -> IssueFile {
+        let column = gh.column(|| {
+            let name = gh.explicit_workflow().unwrap_or_else(|| self.default_workflow_name());
+            crate::board_rules::initial_status(&self.project, &name)
+        });
         gh.into_issue_file(column, &self.repo)
     }
 
@@ -2956,6 +2994,7 @@ impl GitHubStore {
         let body_raw = gh.body.clone().unwrap_or_default();
         let (prose, mut meta) = split_shelbi_meta_for_write(id, &body_raw)?;
         meta.priority = Some(priority);
+        self.keep_rule_workflow(&gh, &mut meta);
         let body = build_body(&prose, &meta);
         let out = self.api_send(
             "PATCH",
@@ -4727,10 +4766,11 @@ impl GitHubStore {
     fn scan_row(&self, gh: GhIssue) -> crate::board_rules::ScanRow {
         let number = gh.number;
         let mut facts = gh.rule_facts(&self.repo);
-        let issue = self.to_issue_file(gh);
+        let entering = !gh.is_closed() && gh.status_label().is_none();
+        let issue = self.unruled_issue_file(gh);
         let status = issue.task.column.to_string();
         facts.status = Some(shelbi_core::matching::FactRef::new(crate::board_rules::github_id(&status), status));
-        crate::board_rules::ScanRow { issue, number, facts }
+        crate::board_rules::ScanRow { issue, number, facts, entering }
     }
 
     /// The REST list in `state` as scan rows (no project membership: REST
@@ -4739,7 +4779,20 @@ impl GitHubStore {
         let path = format!("repos/{}/issues", self.repo);
         let state_arg = format!("state={state}");
         let issues = self.api_issues(&path, &["-f", &state_arg, "-f", "per_page=100"])?;
-        Ok(issues.into_iter().filter(|gh| !gh.is_pull_request()).map(|gh| self.scan_row(gh)).collect())
+        let unread = if crate::board_rules::rules_use_projects(&self.rules) {
+            vec![shelbi_core::matching::Field::Project]
+        } else {
+            Vec::new()
+        };
+        Ok(issues
+            .into_iter()
+            .filter(|gh| !gh.is_pull_request())
+            .map(|gh| {
+                let mut row = self.scan_row(gh);
+                row.facts.unread = unread.clone();
+                row
+            })
+            .collect())
     }
 
     /// The rows the rules put on the board (no holding: history and other
@@ -4752,7 +4805,11 @@ impl GitHubStore {
     ) -> Vec<crate::board_rules::ScanRow> {
         let res = crate::board_rules::github_resolution(&self.rules, viewer, check, &rows);
         rows.into_iter()
-            .filter(|r| shelbi_core::matching::evaluate(&self.rules, &r.facts, &res).on_board)
+            .filter_map(|mut r| {
+                let result = shelbi_core::matching::evaluate(&self.rules, &r.facts, &res);
+                crate::board_rules::settle(&self.project, &mut r, &result.attrs);
+                result.on_board.then_some(r)
+            })
             .collect()
     }
 
@@ -6227,6 +6284,7 @@ impl GhIssue {
                 .as_ref()
                 .map(|ps| ps.iter().map(|p| p.fact(repo)).collect())
                 .unwrap_or_default(),
+            native: self.is_native(),
             milestone: self
                 .milestone
                 .as_ref()
@@ -6245,6 +6303,18 @@ impl GhIssue {
     /// returns both; a PR carries a `pull_request` object).
     fn is_pull_request(&self) -> bool {
         self.pull_request.is_some()
+    }
+
+    /// True when Shelbi has written nothing onto this issue that makes it its
+    /// own: no `shelbi:id/*` anchor (every issue Shelbi creates has one) and no
+    /// metadata block. A block that doesn't parse counts as metadata, so a
+    /// board rule never overrides a workflow that is there but unreadable. A
+    /// status label alone doesn't count: moving a card writes only that.
+    fn is_native(&self) -> bool {
+        let scan = scan_meta_block(self.body.as_deref().unwrap_or_default());
+        scan.last_complete.is_none()
+            && !scan.saw_unterminated
+            && !self.labels.iter().any(|l| l.name.starts_with(ID_LABEL_PREFIX))
     }
 
     /// True when GitHub reports the issue closed — the signal the incremental
@@ -7913,7 +7983,7 @@ pub(crate) mod tests {
     fn gate_for(issue: &'static str, login: &'static str, take: bool) -> (std::result::Result<crate::ownership::Claim, String>, Vec<String>) {
         let (store, calls) = ownership_store(issue, login, CLAIMED);
         let tf = store.get("t").unwrap().expect("issue t");
-        let out = crate::ownership::ensure_owned_for_dispatch(&ownership_cfg(), &store, &tf, take);
+        let out = crate::ownership::ensure_owned_for_dispatch("gp", &ownership_cfg(), &store, &tf, take);
         let calls = calls.lock().unwrap().clone();
         (out, calls)
     }
@@ -7963,7 +8033,7 @@ pub(crate) mod tests {
         let (store, calls) = ownership_store(issue, "octocat", CLAIMED);
         let tf = store.get("t").unwrap().expect("issue t");
         let cfg = shelbi_core::IssueTrackerConfig { agent_rules: rules, ..ownership_cfg() };
-        let out = crate::ownership::ensure_owned_for_dispatch(&cfg, &store, &tf, false);
+        let out = crate::ownership::ensure_owned_for_dispatch("gp", &cfg, &store, &tf, false);
         let calls = calls.lock().unwrap().clone();
         (out, calls)
     }
@@ -8016,7 +8086,7 @@ pub(crate) mod tests {
         let (store, _calls) = ownership_store(NOBODYS, "octocat", NOBODYS);
         let tf = store.get("t").unwrap().unwrap();
         let err =
-            crate::ownership::ensure_owned_for_dispatch(&ownership_cfg(), &store, &tf, true)
+            crate::ownership::ensure_owned_for_dispatch("gp", &ownership_cfg(), &store, &tf, true)
                 .unwrap_err();
         assert!(err.contains("did not assign `t` to @octocat"), "{err}");
     }
@@ -8087,9 +8157,17 @@ pub(crate) mod tests {
         let card = |id: &str, assignees: &[&str]| {
             let mut tf = idx_issue(id, "todo", "2026-01-01T00:00:00Z");
             tf.tracker_assignees = assignees.iter().map(|s| s.to_string()).collect();
+            // As every store stamps what it read from the tracker.
+            tf.home = crate::IssueHome::Tracker {
+                backend: shelbi_core::IssueTrackerBackend::Github,
+                identifier: None,
+                url: None,
+                rank: None,
+            };
             tf
         };
         let index = crate::BoardIndex {
+            settings: Default::default(),
             board: vec![card("mine", &["octocat"]), card("theirs", &["alice", "bob"]), card("nobody", &[])],
             numbers: std::collections::BTreeMap::new(),
             fetched_at: chrono::Utc::now().to_rfc3339(),
@@ -11007,6 +11085,7 @@ pub(crate) mod tests {
                 issue: f.clone(),
                 number: i as i64 + 1,
                 facts: Default::default(),
+                entering: false,
             })
             .collect();
         crate::board_rules::write_tracker_scan(

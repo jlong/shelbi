@@ -573,6 +573,7 @@ mod tests {
                 display_name: None,
                 workspaces: Vec::new(),
                 ownership: shelbi_state::OwnershipGate::Unrestricted,
+                start_rules: Default::default(),
                 remote_search: false,
                 tracker: shelbi_core::IssueTrackerBackend::Linear,
                 connection: None,
@@ -640,6 +641,7 @@ mod tests {
         use shelbi_core::matching::{BoardRule, Condition, Field, FieldCondition, IssueFacts, FactRef, Resolution, Value};
         let rule = BoardRule::include("My work", Condition::field(FieldCondition::any_of(Field::Assignee, [Value::Me])));
         shelbi_state::board_rules::BoardMembership {
+            settings: Default::default(),
             rules: vec![rule],
             resolution: Resolution { me: Some("ada".into()), ..Resolution::default() },
             facts: [(mine.to_string(), IssueFacts { assignees: vec![FactRef::new("ada", "ada")], ..IssueFacts::default() })]

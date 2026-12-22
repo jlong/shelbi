@@ -2707,7 +2707,8 @@ fn reorder_target(
 /// `IssuesModel::show_workflow_badges`). The assignee isn't on the card, as
 /// in Figma: the detail and the workspace filter carry it. On a shared remote
 /// tracker a card that isn't the user's leads with whose it is (`@alice`,
-/// `unassigned`), since Shelbi won't start it without an explicit take.
+/// `unassigned`), since Shelbi won't start it without an explicit take; one
+/// that starting assigns to the user reads `claim on start`.
 fn card_meta(card: &IssueCard, theme: &Theme) -> impl IntoElement {
     let owner = card
         .tracker_owner
@@ -4262,6 +4263,7 @@ mod tests {
         let (view, mut cx) = open_board_sized(cx, tasks.clone(), Some(gpui::size(px(1160.0), px(1024.0))));
         let mut ruled = read(tasks);
         ruled.membership = Some(shelbi_state::board_rules::BoardMembership {
+            settings: Default::default(),
             rules: vec![BoardRule::include("My work", Condition::field(FieldCondition::any_of(Field::Assignee, [Value::Me])))],
             resolution: Resolution { me: Some("ada".into()), ..Resolution::default() },
             facts: [("A".to_string(), IssueFacts { assignees: vec![FactRef::new("ada", "ada")], ..IssueFacts::default() })]

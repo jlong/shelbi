@@ -56,6 +56,7 @@ pub mod occupancy;
 pub mod opencode_sessions;
 pub mod orchestrator_setup;
 pub mod ownership;
+pub mod issue_rules;
 pub mod questions;
 pub mod runner_state;
 pub use migration::{
@@ -164,6 +165,7 @@ pub use issue_move::{
 pub use migrated_leftovers::{archive_local_issues, heal_migrated_leftovers, leftover_ids, ArchivedLeftovers};
 pub use split_store::{issue_is_local, issue_matches_search, moved_away, new_issue_tracked, SplitStore};
 pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded};
+pub use issue_rules::{StartPolicy, StartRules};
 pub use ownership::{OwnershipGate, TrackerOwner};
 pub use project_paths::ProjectPaths;
 pub use supervision_status::{

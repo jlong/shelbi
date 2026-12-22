@@ -98,7 +98,7 @@ fn matched_names_the_rules_and_traces_each_condition() {
 
 #[test]
 fn several_matching_rules_are_listed_in_order_with_the_attributes_they_give() {
-    let facts = IssueFacts { labels: vec![r("needs-triage"), r("bug"), r("from-support")], ..IssueFacts::default() };
+    let facts = IssueFacts { labels: vec![r("needs-triage"), r("bug"), r("from-support")], native: true, ..IssueFacts::default() };
     let why = why_for(&facts, None);
     assert_eq!(why.reason, "on the board through Triage, Bugs from support");
     assert!(why.text().contains("  Workflow: review (from Triage)\n"), "{}", why.text());

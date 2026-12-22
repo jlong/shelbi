@@ -14,14 +14,17 @@
 //!    closed issue, one that joined since the last read, a pull request
 //!    number, or a reference that names nothing.
 //!
-//! Whether an issue is **held** comes from the published index: holding
-//! depends on the board as last published (plan §3.1, U4).
+//! Whether an issue is **held**, and the settings it keeps while it is, come
+//! from the published index: both depend on the board as last published (plan
+//! §3.1, U4).
 
 use shelbi_core::matching::{explain, HeldBy, IssueWhy, WhyOutcome};
 use shelbi_core::{IssueTrackerBackend, IssueTrackerConfig, Result};
 
 use crate::board_index::{github_board_repo, read_board_index, BoardIndex};
-use crate::board_rules::{github_resolution, held_by, read_github_rules_cache, read_tracker_scan, ScanRow};
+use crate::board_rules::{
+    github_resolution, held_by, own_workflow, read_github_rules_cache, read_tracker_scan, settle, ScanRow,
+};
 use crate::issue_store::{WhySubject, WhyTarget};
 use crate::IssueFile;
 
@@ -35,9 +38,13 @@ pub fn issue_why(project: &str, reference: &str) -> Result<IssueWhy> {
 
 /// [`issue_why`] for a caller that holds the tracker config.
 pub fn issue_why_with(project: &str, cfg: &IssueTrackerConfig, reference: &str) -> Result<IssueWhy> {
+    let with_note = |mut why: IssueWhy| {
+        why.note = stays_in_tracker(project, cfg.backend, &why);
+        why
+    };
     match cfg.backend {
-        IssueTrackerBackend::Github => github_why(project, cfg, reference),
-        IssueTrackerBackend::Linear => linear_why(project, cfg, reference),
+        IssueTrackerBackend::Github => github_why(project, cfg, reference).map(with_note),
+        IssueTrackerBackend::Linear => linear_why(project, cfg, reference).map(with_note),
         IssueTrackerBackend::FileSystem | IssueTrackerBackend::Jira => Ok(local_why(project, reference)
             .unwrap_or_else(|| {
                 IssueWhy::new(
@@ -46,6 +53,20 @@ pub fn issue_why_with(project: &str, cfg: &IssueTrackerConfig, reference: &str) 
                 )
             })),
     }
+}
+
+/// What to add when a rule puts the issue on a workflow that keeps its own
+/// issues on Shelbi's board: rules never move an issue between the two (plan
+/// §3.7), so this one stays where it is.
+fn stays_in_tracker(project: &str, backend: IssueTrackerBackend, why: &IssueWhy) -> Option<String> {
+    let workflow = &why.trace.as_ref()?.attrs.workflow.as_ref()?.value;
+    let tracked = crate::load_workflow(project, workflow).ok()?.tracked;
+    (!tracked).then(|| {
+        format!(
+            "It stays in {}: {workflow} keeps new issues on Shelbi's board, but a board rule never moves one.",
+            crate::issue_move::tracker_title(backend)
+        )
+    })
 }
 
 /// The answer for a local issue (`tasks/<id>.md`), or `None` when `id` isn't
@@ -178,7 +199,7 @@ fn github_why(project: &str, cfg: &IssueTrackerConfig, reference: &str) -> Resul
             Found { row, closed: false }
         })
         .or_else(|| index.as_ref().and_then(|i| index_row(i, &target)));
-    let found = match found {
+    let mut found = match found {
         Some(f) => f,
         None => {
             let store = crate::issue_store::raw_issue_store_for(project)?;
@@ -211,12 +232,17 @@ fn github_why(project: &str, cfg: &IssueTrackerConfig, reference: &str) -> Resul
     let check = read_github_rules_cache(project)
         .filter(|c| c.schema_version == crate::board_rules::GITHUB_RULES_SCHEMA_VERSION && c.repo == repo);
     let res = github_resolution(&gh.rules, viewer.as_deref(), check.as_ref(), &scan);
-    let trace = explain(&gh.rules, &found.row.facts, &res);
+    let mut trace = explain(&gh.rules, &found.row.facts, &res);
     let id = found.row.issue.task.id.clone();
-    let held: Option<HeldBy> = index
-        .as_ref()
-        .filter(|i| !found.closed && i.held.contains(&id))
-        .map(|_| held_by(&found.row.issue, &status_name(project, &found.row.issue)));
+    let holding = index.as_ref().filter(|i| !found.closed && !trace.on_board && i.held.contains(&id));
+    if let Some(index) = holding {
+        // It matches nothing now: say what it is being worked under.
+        trace.attrs = index.settings.get(&id).cloned().unwrap_or_default();
+    }
+    settle(project, &mut found.row, &trace.attrs);
+    trace.keep_own_workflow(&gh.rules, &found.row.facts, own_workflow(&found.row.issue));
+    let held: Option<HeldBy> =
+        holding.map(|_| held_by(&found.row.issue, &status_name(project, &found.row.issue)));
     let mut why = IssueWhy::evaluated(reference, trace, held);
     if found.closed {
         why = why.closed();
@@ -238,7 +264,7 @@ fn index_row(index: &BoardIndex, target: &GhRef) -> Option<Found> {
     let issue = index.board.iter().find(|f| f.task.id == id)?.clone();
     let facts = index.facts.get(&id)?.clone();
     let number = *index.numbers.get(&id)?;
-    Some(Found { row: ScanRow { issue, number, facts }, closed: false })
+    Some(Found { row: ScanRow { issue, number, facts, entering: false }, closed: false })
 }
 
 fn linear_why(project: &str, cfg: &IssueTrackerConfig, reference: &str) -> Result<IssueWhy> {

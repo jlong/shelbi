@@ -256,6 +256,12 @@ pub struct BoardIndex {
     /// id. Empty with no rules.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub facts: std::collections::BTreeMap<String, shelbi_core::matching::IssueFacts>,
+    /// The workflow and agent rules the board rules give each issue on the
+    /// board, for the issues they give any
+    /// ([`crate::board_rules::RulesRead::settings`]). Read through
+    /// [`crate::issue_rules`], never on its own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settings: std::collections::BTreeMap<String, shelbi_core::matching::ResolvedAttrs>,
     /// How the board was read cold: the repo scan, or (past
     /// [`crate::github_search::SEARCH_THRESHOLD`] open issues) a search for
     /// the rules' issues, with whether the search hit its result cap. `None`
@@ -326,6 +332,7 @@ impl BoardIndex {
             rules: Vec::new(),
             rules_resolution: None,
             facts: Default::default(),
+            settings: Default::default(),
             read_strategy: None,
         }
     }
@@ -343,6 +350,7 @@ impl BoardIndex {
             matched: self.matched.clone(),
             held: self.held.clone(),
             facts: self.facts.clone(),
+            settings: self.settings.clone(),
         })
     }
 
@@ -1600,6 +1608,7 @@ mod tests {
     fn index_aged(board: Vec<IssueFile>, secs_ago: i64, stale: bool) -> BoardIndex {
         let fetched_at = (Utc::now() - chrono::Duration::seconds(secs_ago)).to_rfc3339();
         BoardIndex {
+            settings: Default::default(),
             board,
             numbers: std::collections::BTreeMap::new(),
             last_cold_read: Some(fetched_at.clone()),

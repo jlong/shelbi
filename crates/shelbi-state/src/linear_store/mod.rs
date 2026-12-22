@@ -320,13 +320,14 @@ impl LinearStore {
             }
         };
         let id = shelbi_id(&issue, &meta);
+        let workflow = meta.workflow.or_else(|| self.rule_workflow(ctx, &issue, &id));
         let task = Issue {
             id,
             title: issue.title.clone(),
             column: column_for_state(&issue.state, ctx.catalog.as_ref()),
             priority,
             assigned_to: None,
-            workflow: meta.workflow,
+            workflow,
             branch: meta.branch,
             pr: meta.pr,
             depends_on: meta.depends_on,
@@ -349,6 +350,16 @@ impl LinearStore {
             number: issue.number_i64(),
             sort: issue.sort_order,
         }
+    }
+
+    /// The workflow a board rule gives `issue`: only an issue made in Linear
+    /// that carries no Shelbi metadata takes one (plan D6), and it is the one
+    /// the published board shows. Nothing is read with no rules.
+    fn rule_workflow(&self, ctx: &Ctx, issue: &LinearIssue, id: &str) -> Option<String> {
+        if ctx.board.rules.is_empty() || issue.shelbi_attachment().is_some() {
+            return None;
+        }
+        crate::issue_rules::published_workflow(&self.project, &self.identity(), &ctx.board.rules, id)
     }
 
     /// Map a set of issues, ranking each within its status by `sortOrder`.
@@ -511,7 +522,12 @@ impl LinearStore {
     ) -> (Vec<IssueFile>, Vec<(String, i64)>, RulesRead) {
         let scan = scanned
             .iter()
-            .map(|(row, facts)| ScanRow { issue: fold(row.tf.clone(), assignments), number: row.number, facts: facts.clone() })
+            .map(|(row, facts)| ScanRow {
+                issue: fold(row.tf.clone(), assignments),
+                number: row.number,
+                facts: facts.clone(),
+                entering: false,
+            })
             .collect();
         let applied = crate::board_rules::apply_rules(
             &self.project,
@@ -520,11 +536,15 @@ impl LinearStore {
             scan,
             previous,
         );
-        let keep: std::collections::BTreeSet<&str> = applied.board.iter().map(|tf| tf.task.id.as_str()).collect();
+        // The kept issues, on the workflow the rules settled them on.
+        let keep: BTreeMap<&str, &Option<String>> =
+            applied.board.iter().map(|tf| (tf.task.id.as_str(), &tf.task.workflow)).collect();
         let mut rows: Vec<Row> = scanned
             .into_iter()
-            .map(|(row, _)| row)
-            .filter(|row| keep.contains(row.tf.task.id.as_str()))
+            .filter_map(|(mut row, _)| {
+                row.tf.task.workflow = keep.get(row.tf.task.id.as_str()).map(|w| (*w).clone())?;
+                Some(row)
+            })
             .collect();
         rank(&mut rows);
         for row in rows.iter().filter(|r| !r.uuid.is_empty()) {
@@ -533,12 +553,12 @@ impl LinearStore {
         {
             let mut cache = lock(facts_cache());
             for (id, facts) in &applied.rules.facts {
-                if keep.contains(id.as_str()) {
+                if keep.contains_key(id.as_str()) {
                     cache.insert((ctx.board.team_id.clone(), id.clone()), facts.clone());
                 }
             }
         }
-        lock(board_memo()).insert(self.project.clone(), keep.iter().map(|id| id.to_string()).collect());
+        lock(board_memo()).insert(self.project.clone(), keep.keys().map(|id| id.to_string()).collect());
         lock(rules_memo()).insert(
             self.project.clone(),
             (
@@ -1253,6 +1273,7 @@ impl IssueStore for LinearStore {
         if let Some(v) = prefers_machine {
             meta.prefers_machine = v;
         }
+        let sets_workflow = workflow.is_some();
         if let Some(v) = workflow {
             meta.workflow = v;
         }
@@ -1269,6 +1290,12 @@ impl IssueStore for LinearStore {
         // A Linear-authored issue has no attachment yet: its first write
         // records the id it is known by.
         let meta_changed = meta != before || issue.shelbi_attachment().is_none() && meta != LinearMeta::default();
+
+        // From here on the issue has Shelbi metadata, so it is on its own
+        // workflow: record the one a board rule put it on.
+        if meta_changed && !sets_workflow && meta.workflow.is_none() {
+            meta.workflow = self.rule_workflow(&ctx, &issue, id);
+        }
 
         let mut input = serde_json::Map::new();
         if let Some(t) = title.filter(|t| *t != issue.title) {
@@ -1289,6 +1316,11 @@ impl IssueStore for LinearStore {
         }
         if meta_changed {
             self.write_meta(&ctx, &mut issue, id, &meta)?;
+            // The next board pass may evaluate the facts it has for the issue
+            // rather than read it again.
+            if let Some(facts) = lock(facts_cache()).get_mut(&(ctx.board.team_id.clone(), id.to_string())) {
+                facts.native = false;
+            }
         }
         let row = self.single_row(&ctx, issue);
         self.publish(&row)?;

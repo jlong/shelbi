@@ -157,6 +157,7 @@ mod tests {
                 display_name: None,
                 workspaces: Vec::new(),
                 ownership: OwnershipGate::Unrestricted,
+                start_rules: Default::default(),
                 remote_search: false,
                 tracker,
                 connection: None,

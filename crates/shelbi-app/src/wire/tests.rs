@@ -182,6 +182,7 @@ fn board_read_round_trips() {
             display_name: Some("Shelbi".into()),
             workspaces: vec!["alpha".into(), "beta".into()],
             ownership: OwnershipGate::RequireAssignee("jlong".into()),
+            start_rules: Default::default(),
             remote_search: true,
             tracker: shelbi_core::IssueTrackerBackend::Github,
             connection: None,

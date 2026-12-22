@@ -742,6 +742,14 @@ fn stamp_rules(
         .filter(|(id, _)| !rules.rules.is_empty() && on.contains(id.as_str()))
         .map(|(id, f)| (id.clone(), f.clone()))
         .collect();
+    // What the rules set for each issue: the settings every start decision
+    // reads ([`shelbi_state::issue_rules`]).
+    index.settings = rules
+        .settings
+        .iter()
+        .filter(|(id, _)| on.contains(id.as_str()))
+        .map(|(id, s)| (id.clone(), s.clone()))
+        .collect();
     let retention = chrono::Duration::from_std(board_index::LEFT_RETENTION).unwrap_or_default();
     let mut kept = fresh.map(|f| f.left.clone()).unwrap_or_default();
     kept.retain(|id, at| {

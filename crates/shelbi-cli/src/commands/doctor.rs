@@ -663,6 +663,7 @@ mod tests {
                 issue: shelbi_state::test_support::issue_file(&format!("i{n}"), "todo"),
                 number: n,
                 facts: Default::default(),
+                entering: false,
             })
             .collect();
         br::write_tracker_scan("proj", &br::TrackerScan::new("github.com/owner/repo", false, rows)).unwrap();
@@ -687,6 +688,7 @@ mod tests {
                 issue: shelbi_state::test_support::issue_file(&format!("i{n}"), "todo"),
                 number: n,
                 facts: Default::default(),
+                entering: false,
             })
             .collect();
         br::write_tracker_scan("proj", &br::TrackerScan::new("github.com/owner/repo", false, big)).unwrap();

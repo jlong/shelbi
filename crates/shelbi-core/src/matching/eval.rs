@@ -1,16 +1,16 @@
 //! Membership (plan D2), attribute resolution (plan D8) and the per-condition
 //! explanation behind `shelbi issue why` (plan §5).
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::{
     broken_references, BoardRule, BrokenRef, Condition, CycleRef, Field, FieldCondition,
-    IssueFacts, Priority, Resolution, Value,
+    IssueFacts, Lookup, Priority, Resolution, Value,
 };
 use crate::model::AgentRules;
 
 /// An attribute value and the rule that supplied it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sourced<T> {
     pub value: T,
     pub rule: String,
@@ -19,43 +19,65 @@ pub struct Sourced<T> {
 /// The attributes the matching rules give an issue (plan D8). For each one
 /// separately, the first enabled include rule in list order that matches the
 /// issue and sets it supplies it; `None` means the project default applies.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+///
+/// `workflow` is only ever given to an issue that carries no Shelbi metadata
+/// ([`IssueFacts::native`], plan D6): one Shelbi created, or whose workflow
+/// someone set, keeps its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedAttrs {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<Sourced<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_review: Option<Sourced<bool>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_only: Option<Sourced<bool>>,
+    /// A rule that requires review and would come first, but whose conditions
+    /// can't be read for this issue (a project without `read:project`, an
+    /// ambiguous name). Whether it matches is unknown, so the issue is treated
+    /// as needing review ([`agent_rules`](Self::agent_rules)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_unknown: Option<String>,
 }
 
 impl ResolvedAttrs {
-    /// The project's agent rules with the rules' overrides applied.
+    /// No rule sets anything for the issue: the project's settings apply.
+    pub fn is_empty(&self) -> bool {
+        *self == ResolvedAttrs::default()
+    }
+
+    /// The project's agent rules with the rules' overrides applied. Review is
+    /// required when it can't be told whether a rule requires it.
     pub fn agent_rules(&self, project: AgentRules) -> AgentRules {
         AgentRules {
-            require_review: self.require_review.as_ref().map_or(project.require_review, |s| s.value),
+            require_review: self.review_unknown.is_some()
+                || self.require_review.as_ref().map_or(project.require_review, |s| s.value),
             assigned_only: self.assigned_only.as_ref().map_or(project.assigned_only, |s| s.value),
         }
     }
 
-    fn resolve<'a>(matched: impl Iterator<Item = &'a BoardRule>) -> Self {
+    fn resolve(rules: &[BoardRule], facts: &IssueFacts, res: &Resolution) -> Self {
         let mut attrs = ResolvedAttrs::default();
-        for rule in matched {
-            let src = |value| Sourced { value, rule: rule.name.clone() };
-            if attrs.workflow.is_none() {
-                attrs.workflow = rule.workflow.clone().map(src);
+        for rule in rules.iter().filter(|r| r.is_active_include()) {
+            let sets = &rule.agent_rules;
+            if !condition_matches(&rule.matcher, facts, res) {
+                if sets.require_review == Some(true)
+                    && attrs.require_review.is_none()
+                    && attrs.review_unknown.is_none()
+                    && could_match(&rule.matcher, facts, res)
+                {
+                    attrs.review_unknown = Some(rule.name.clone());
+                }
+                continue;
+            }
+            let from = |value: bool| Sourced { value, rule: rule.name.clone() };
+            if attrs.workflow.is_none() && facts.native {
+                attrs.workflow = rule.workflow.clone().map(|value| Sourced { value, rule: rule.name.clone() });
             }
             if attrs.require_review.is_none() {
-                attrs.require_review = rule.agent_rules.require_review.map(|v| Sourced {
-                    value: v,
-                    rule: rule.name.clone(),
-                });
+                attrs.require_review = sets.require_review.map(from);
             }
             if attrs.assigned_only.is_none() {
-                attrs.assigned_only = rule.agent_rules.assigned_only.map(|v| Sourced {
-                    value: v,
-                    rule: rule.name.clone(),
-                });
+                attrs.assigned_only = sets.assigned_only.map(from);
             }
         }
         attrs
@@ -112,7 +134,7 @@ pub fn evaluate(rules: &[BoardRule], facts: &IssueFacts, res: &Resolution) -> Ma
         included_by: included.iter().map(|r| r.name.clone()).collect(),
         excluded_by,
         ignored,
-        attrs: ResolvedAttrs::resolve(included.into_iter()),
+        attrs: ResolvedAttrs::resolve(rules, facts, res),
     }
 }
 
@@ -122,6 +144,35 @@ pub(super) fn condition_matches(c: &Condition, facts: &IssueFacts, res: &Resolut
         Condition::Any(items) => items.iter().any(|i| condition_matches(i, facts, res)),
         Condition::Fields(fields) => fields.iter().all(|fc| field_matches(fc, facts, res)),
     }
+}
+
+/// Whether the condition matches, or might: a field condition on something the
+/// tracker can't be asked about, or this read didn't see, counts as a match. Conditions have no
+/// generic negation (plan D4), so this is an upper bound on
+/// [`condition_matches`].
+fn could_match(c: &Condition, facts: &IssueFacts, res: &Resolution) -> bool {
+    match c {
+        Condition::All(items) => items.iter().all(|i| could_match(i, facts, res)),
+        Condition::Any(items) => items.iter().any(|i| could_match(i, facts, res)),
+        Condition::Fields(fields) => {
+            fields.iter().all(|fc| {
+                facts.unread.contains(&fc.field) || unreadable(fc, res) || field_matches(fc, facts, res)
+            })
+        }
+    }
+}
+
+/// Whether a value of `fc` can't be read, as opposed to naming nothing. A name
+/// the tracker answered "no such thing" for is a real answer: no issue has it.
+fn unreadable(fc: &FieldCondition, res: &Resolution) -> bool {
+    fc.values().any(|v| match v {
+        Value::Me => res.me.is_none(),
+        Value::Name(name) => match res.lookup(fc.field, name) {
+            Some(Lookup::NeedsScope(_) | Lookup::Ambiguous(_)) => true,
+            Some(Lookup::Found(_)) | None => false,
+        },
+        _ => false,
+    })
 }
 
 fn field_matches(fc: &FieldCondition, facts: &IssueFacts, res: &Resolution) -> bool {
@@ -332,6 +383,24 @@ pub struct MatchTrace {
     pub no_include_rules: bool,
     pub rules: Vec<RuleTrace>,
     pub attrs: ResolvedAttrs,
+    /// The issue's own workflow, when a matching rule sets one and the issue
+    /// keeps its own ([`keep_own_workflow`](Self::keep_own_workflow)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_workflow: Option<String>,
+}
+
+impl MatchTrace {
+    /// Record that the issue is on `workflow` whatever the rules say, so the
+    /// explanation tells the reader why a matching rule's workflow didn't
+    /// apply (plan D6). Nothing to say for a [`native`](IssueFacts::native)
+    /// issue, or when no matching rule sets a workflow.
+    pub fn keep_own_workflow(&mut self, rules: &[BoardRule], facts: &IssueFacts, workflow: &str) {
+        let overridden = rules
+            .iter()
+            .zip(&self.rules)
+            .any(|(r, t)| r.workflow.is_some() && !t.exclude && t.outcome == RuleOutcome::Matched);
+        self.own_workflow = (overridden && !facts.native).then(|| workflow.to_string());
+    }
 }
 
 /// Explain [`evaluate`]'s verdict: each rule with each condition's outcome
@@ -354,18 +423,13 @@ pub fn explain(rules: &[BoardRule], facts: &IssueFacts, res: &Resolution) -> Mat
         traces.push(RuleTrace { name: rule.name.clone(), exclude: rule.exclude, outcome, condition, broken });
     }
     let has_include = rules.iter().any(BoardRule::is_active_include);
-    let included = rules
-        .iter()
-        .zip(&traces)
-        .filter(|(r, t)| !r.exclude && t.outcome == RuleOutcome::Matched)
-        .map(|(r, _)| r);
-    let attrs = ResolvedAttrs::resolve(included.clone());
-    let any_included = included.count() > 0;
+    let any_included = traces.iter().any(|t| !t.exclude && t.outcome == RuleOutcome::Matched);
     let any_excluded = traces.iter().any(|t| t.exclude && t.outcome == RuleOutcome::Matched);
     MatchTrace {
         on_board: (!has_include || any_included) && !any_excluded,
         no_include_rules: !has_include,
         rules: traces,
-        attrs,
+        attrs: ResolvedAttrs::resolve(rules, facts, res),
+        own_workflow: None,
     }
 }
