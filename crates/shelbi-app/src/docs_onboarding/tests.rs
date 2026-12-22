@@ -233,3 +233,47 @@ fn an_unreadable_config_says_so_and_blocks_setup() {
     assert_eq!(state.error(), Some("Couldn’t read the project’s settings: No daemon"));
     assert!(!state.can_set_up());
 }
+
+/// On Choose with Set up docs pressed, and the hub answering that it's
+/// already setting the docs up.
+fn waiting() -> (crate::settings::agents::fixture::Home, DocsOnboarding) {
+    let home = home("docs-onb-wait");
+    let ask: Ask = Arc::new(|_| DocsReply::Status(DocsStatus::in_setup()));
+    let store = store::Disk::store("docs-onb-wait");
+    let mut state = DocsOnboarding::new();
+    drain(&mut state, store.as_ref(), &ask);
+    state.get_started();
+    assert!(state.set_up());
+    drain(&mut state, store.as_ref(), &ask);
+    (home, state)
+}
+
+#[test]
+fn a_setup_the_hub_had_begun_is_waited_for_not_failed() {
+    let (_home, mut state) = waiting();
+    assert!(state.waiting() && state.busy() && !state.finished());
+    assert_eq!(state.error(), None);
+    assert!(!state.watching_setup(Some(&DocsStatus::in_setup())), "the form has its own busy button");
+    assert!(!state.hub_status(&DocsStatus::in_setup()));
+    assert!(state.busy(), "still at it");
+    let mut done = DocsStatus::not_set_up();
+    done.set_up = true;
+    assert!(state.hub_status(&done));
+    assert!(state.finished() && !state.busy() && !state.waiting());
+}
+
+#[test]
+fn a_waited_for_setup_that_fails_says_why_and_can_be_retried() {
+    let (_home, mut state) = waiting();
+    assert!(!state.hub_status(&DocsStatus::setup_failed("git fetch took longer than 120s")));
+    assert_eq!(state.error(), Some("Couldn’t set up the docs: git fetch took longer than 120s"));
+    assert!(state.can_set_up() && !state.finished());
+}
+
+#[test]
+fn a_page_opened_during_a_setup_watches_it() {
+    let state = DocsOnboarding::new();
+    assert!(state.watching_setup(Some(&DocsStatus::in_setup())));
+    assert!(!state.watching_setup(Some(&DocsStatus::not_set_up())));
+    assert!(!state.watching_setup(None));
+}

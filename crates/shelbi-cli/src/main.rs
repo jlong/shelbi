@@ -600,6 +600,10 @@ fn keep_stdio_out_of_children() {
 fn main() -> Result<()> {
     #[cfg(windows)]
     keep_stdio_out_of_children();
+    // Before any thread starts, so all of them, and every tool this process
+    // runs (the hub's git, ssh and gh), begin with no signal blocked, whatever
+    // started it.
+    shelbi_core::platform::unblock_signals();
     // The clock the startup phases in `tui.log` are measured against.
     shelbi_tui::startup::mark_launch();
     // ssh running Shelbi as its askpass program: exactly `shelbi "<prompt>"`,

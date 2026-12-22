@@ -21,6 +21,11 @@
 //! default. A failed setup shows why under the button and keeps every
 //! choice, so pressing it again retries.
 //!
+//! The hub may already be setting the docs up when it's asked to (its own clock
+//! saw the block first, or another client did): it answers so at once, and the
+//! setup here stays busy until a later status, handed over with
+//! [`DocsOnboarding::hub_status`], says how it ended.
+//!
 //! The read and the setup block, so each is [`DocsWork`] a client runs off
 //! its UI thread and hands back with [`DocsOnboarding::done`].
 
@@ -28,7 +33,7 @@ use shelbi_core::docs::{check_branch, check_path, DEFAULT_DOCS_BRANCH};
 use shelbi_core::{DocsConfig, DocsSource};
 use shelbi_state::workflow_config::WorkflowConfig;
 
-use crate::docs::DocsReply;
+use crate::docs::{DocsReply, DocsStatus};
 use crate::settings::docs::{filled, DocsDone, DocsWork};
 
 // ---------------------------------------------------------------------------
@@ -45,6 +50,9 @@ pub const SET_UP: &str = "Set up docs";
 /// Set up docs while it runs.
 pub const SETTING_UP: &str = "Setting up…";
 pub const BACK: &str = "Back";
+/// In place of the first run while the hub is setting the docs up and this
+/// client didn't just ask it to ([`DocsOnboarding::watching_setup`]).
+pub const SETTING_UP_DOCS: &str = "Setting up the docs…";
 /// Shown while the project's settings are still being read.
 pub const LOADING: &str = "Loading…";
 
@@ -108,6 +116,9 @@ pub struct DocsOnboarding {
     /// Why the last Set up docs failed.
     error: Option<String>,
     busy: bool,
+    /// Set up docs found the hub already setting them up: a status says when
+    /// that ends.
+    waiting: bool,
     finished: bool,
     work: Vec<DocsWork>,
 }
@@ -132,6 +143,7 @@ impl DocsOnboarding {
             load_error: None,
             error: None,
             busy: false,
+            waiting: false,
             finished: false,
             work: vec![DocsWork::Load],
         }
@@ -162,6 +174,41 @@ impl DocsOnboarding {
     /// Set up docs is running.
     pub fn busy(&self) -> bool {
         self.busy
+    }
+
+    /// Set up docs waits for a setup the hub had already begun. The client
+    /// reads the hub's status (it may have ended just now) and hands every
+    /// status it reads to [`Self::hub_status`].
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// Whether the page shows [`SETTING_UP_DOCS`] instead of the first run:
+    /// the hub is setting the docs up, and nobody is in the middle of the
+    /// form (which has its own busy button).
+    pub fn watching_setup(&self, status: Option<&DocsStatus>) -> bool {
+        self.step == DocsSetupStep::Intro && status.is_some_and(|s| s.setting_up)
+    }
+
+    /// The hub's status was read. Ends a wait ([`Self::waiting`]), and shows
+    /// why a setup made elsewhere failed. `true` when the wait ended with the
+    /// docs set up.
+    pub fn hub_status(&mut self, status: &DocsStatus) -> bool {
+        if status.setting_up {
+            return false;
+        }
+        let why = status.setup_error.as_ref().map(|e| format!("Couldn’t set up the docs: {e}"));
+        if !self.waiting {
+            if !self.busy && !status.set_up && self.error.is_none() {
+                self.error = why;
+            }
+            return false;
+        }
+        self.waiting = false;
+        self.busy = false;
+        self.finished = status.set_up;
+        self.error = (!status.set_up).then(|| why.unwrap_or_else(|| NOT_SET_UP.to_string()));
+        self.finished
     }
 
     /// The setup landed: the hub has the docs set up.
@@ -235,7 +282,12 @@ impl DocsOnboarding {
                         self.finished = true;
                         None
                     }
-                    Some(DocsReply::Status(_)) => Some("The hub didn’t set the docs up.".to_string()),
+                    Some(DocsReply::Status(s)) if s.setting_up => {
+                        self.busy = true;
+                        self.waiting = true;
+                        None
+                    }
+                    Some(DocsReply::Status(_)) => Some(NOT_SET_UP.to_string()),
                     Some(DocsReply::Failed(f)) => Some(sentence(&f.message)),
                     Some(other) => Some(format!("The hub answered something else ({other:?}).")),
                     None => None,
@@ -363,6 +415,9 @@ impl DocsOnboarding {
         true
     }
 }
+
+/// Set up docs ended with no docs and no reason.
+const NOT_SET_UP: &str = "The hub didn’t set the docs up.";
 
 /// `msg` as a sentence: its first letter capitalized.
 fn sentence(msg: &str) -> String {

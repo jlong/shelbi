@@ -42,7 +42,7 @@ pub enum ChangeWake {
     /// board change.
     Docs { paths: Vec<String> },
     /// The project's docs sync status is now `status` (`synced`, `syncing`,
-    /// `pending`, `offline`, `conflict`, `error <detail>`).
+    /// `pending`, `offline`, `conflict`, `error <detail>`, `setting-up`).
     DocsStatus { status: String },
 }
 

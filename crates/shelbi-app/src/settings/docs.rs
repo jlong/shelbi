@@ -402,6 +402,11 @@ impl DocsForm {
                 match reply.map(status_of) {
                     Some(Ok(s)) => {
                         self.draft = None;
+                        if s.setting_up {
+                            // The hub had already begun. It says when it's
+                            // done, unless that was just now.
+                            self.queue(DocsWork::Status);
+                        }
                         self.hub = Some(Ok(s));
                     }
                     Some(Err(e)) => self.sync_error = Some(e),
@@ -472,6 +477,11 @@ impl DocsForm {
         matches!(&self.hub, Some(Ok(s)) if s.set_up)
     }
 
+    /// Whether the hub is setting the docs up now, asked to here or not.
+    pub fn hub_setting_up(&self) -> bool {
+        matches!(&self.hub, Some(Ok(s)) if s.setting_up)
+    }
+
     /// Whether a change saves at once: the project has docs (a block, or
     /// one the hub has set up). Before, changes are the setup's draft.
     pub fn live(&self) -> bool {
@@ -481,7 +491,7 @@ impl DocsForm {
     /// Whether the controls take a change: the config read, and no save or
     /// setup in flight.
     pub fn editable(&self) -> bool {
-        self.config.is_some() && self.pending.is_none() && !self.setting_up
+        self.config.is_some() && self.pending.is_none() && !self.setting_up()
     }
 
     /// Whether a save is in flight.
@@ -664,7 +674,7 @@ impl DocsForm {
         if self.set_up() {
             (Button::SyncNow, !self.syncing)
         } else {
-            let ready = self.config.is_some() && !self.setting_up && self.pending.is_none() && self.hub.is_some();
+            let ready = self.config.is_some() && !self.setting_up() && self.pending.is_none() && self.hub.is_some();
             (Button::SetUp, ready && !matches!(self.hub, Some(Err(_))))
         }
     }
@@ -713,21 +723,26 @@ impl DocsForm {
         self.syncing
     }
 
-    /// Whether Set up docs are running.
+    /// Whether the docs are being set up: by Set up docs here, or by the hub
+    /// already.
     pub fn setting_up(&self) -> bool {
-        self.setting_up
+        self.setting_up || self.hub_setting_up()
     }
 
     /// Why the last Sync now or Set up failed.
     pub fn sync_error(&self) -> Option<&str> {
-        self.sync_error.as_deref()
+        let hub = match &self.hub {
+            Some(Ok(s)) if !self.setting_up => s.setup_error.as_deref(),
+            _ => None,
+        };
+        self.sync_error.as_deref().or(hub)
     }
 
     /// The status row's text at `now`.
     pub fn status_line(&self, now: DateTime<Utc>) -> StatusLine {
         let line = |tone, text: &str| StatusLine { tone, text: text.to_string() };
-        if self.setting_up {
-            return line(Tone::Busy, "Setting up…");
+        if self.setting_up() {
+            return line(Tone::Busy, SETTING_UP);
         }
         if self.syncing {
             return line(Tone::Busy, "Syncing…");
@@ -874,6 +889,20 @@ mod tests {
         assert_eq!(form.button(), (Button::SetUp, false), "nothing to set up through a hub out of reach");
         form.done(0, DocsDone::Status(DocsReply::Status(DocsStatus::not_set_up())));
         assert!(form.status_line(now()).text.starts_with("Not set up"));
+    }
+
+    /// A setup the hub began itself reads as one here, and one that failed
+    /// says why.
+    #[test]
+    fn a_setup_on_the_hub_shows_as_running_then_why_it_failed() {
+        let mut form = DocsForm::default();
+        form.done(0, DocsDone::Status(DocsReply::Status(DocsStatus::in_setup())));
+        assert_eq!(form.status_line(now()), StatusLine { tone: Tone::Busy, text: SETTING_UP.into() });
+        assert!(form.setting_up() && !form.editable());
+        assert_eq!(form.button(), (Button::SetUp, false));
+        form.done(0, DocsDone::Status(DocsReply::Status(DocsStatus::setup_failed("no network"))));
+        assert!(!form.setting_up());
+        assert_eq!(form.sync_error(), Some("no network"));
     }
 
     #[test]

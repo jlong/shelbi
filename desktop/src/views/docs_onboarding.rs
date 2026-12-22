@@ -82,6 +82,9 @@ pub fn field_selector(source: DocsSource) -> &'static str {
 pub enum DocsSetupEvent {
     /// The hub has the docs set up: read them, the README open.
     SetUp,
+    /// The hub was already setting them up: read its status, which says how
+    /// that ends.
+    Waiting,
 }
 
 /// The first run's view. See the module docs.
@@ -176,6 +179,18 @@ impl DocsSetupView {
         cx.notify();
     }
 
+    /// The hub's status was read ([`DocsOnboarding::hub_status`]).
+    pub fn hub_status(&mut self, status: &shelbi_app::docs::DocsStatus, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        self.state.hub_status(status)
+    }
+
+    /// Whether the hub's setup shows in place of the first run
+    /// ([`DocsOnboarding::watching_setup`]).
+    pub fn watching_setup(&self, status: &shelbi_app::docs::DocsStatus) -> bool {
+        self.state.watching_setup(Some(status))
+    }
+
     /// Set up docs.
     pub fn set_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.set_up() {
@@ -203,6 +218,8 @@ impl DocsSetupView {
                         this.sync_fields(window, cx);
                         if set_up {
                             cx.emit(DocsSetupEvent::SetUp);
+                        } else if this.state.waiting() {
+                            cx.emit(DocsSetupEvent::Waiting);
                         }
                         cx.notify();
                     })

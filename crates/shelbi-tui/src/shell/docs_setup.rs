@@ -61,6 +61,12 @@ impl DocsPage {
         self.status.as_ref().is_some_and(|s| !s.set_up)
     }
 
+    /// Whether the page says the hub is setting the docs up, in place of the
+    /// first run.
+    fn watching_setup(&self) -> bool {
+        self.setup.watching_setup(self.status.as_ref())
+    }
+
     /// Run the first run's waiting work (its config read, its setup).
     pub(super) fn run_setup(&mut self) {
         for work in self.setup.take_work() {
@@ -141,6 +147,10 @@ impl DocsPage {
     /// A key while the first run shows.
     pub(super) fn handle_setup_key(&mut self, k: KeyEvent) -> DocsStep {
         self.settle_setup_focus();
+        if self.watching_setup() {
+            // Nothing to press while the hub sets them up.
+            return if k.code == KeyCode::Esc { DocsStep::Back } else { DocsStep::Stay };
+        }
         if self.setup.step() == DocsSetupStep::Intro {
             match k.code {
                 KeyCode::Enter | KeyCode::Char(' ') => self.press_setup(SetupItem::GetStarted),
@@ -215,6 +225,12 @@ impl DocsPage {
             return;
         }
         self.settle_setup_focus();
+        if self.watching_setup() {
+            let col = column(area, INTRO_W);
+            let text = Span::styled(model::SETTING_UP_DOCS, Style::default().fg(palette().muted));
+            draw_rows(buf, col, &[(centered(vec![text], col.width as usize), None)]);
+            return;
+        }
         match self.setup.step() {
             DocsSetupStep::Intro => self.render_setup_intro(buf, area),
             DocsSetupStep::Choose => self.render_setup_choose(buf, area),

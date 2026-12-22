@@ -113,27 +113,25 @@ fn parse_list(json: &str) -> Option<PullRequest> {
 fn gh(mut command: std::process::Command, dir: &Path, args: &[&str]) -> Result<String, String> {
     use std::io::Read;
     use std::process::Stdio;
-    let mut child = command
+    command
         .args(args)
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| match e.kind() {
-            // Also what a working directory that's gone fails with.
-            std::io::ErrorKind::NotFound if dir.is_dir() => "couldn't find `gh`, the GitHub CLI".to_string(),
-            _ => format!("couldn't run gh: {e}"),
-        })?;
+        .stderr(Stdio::piped());
+    let mut child = crate::command::spawn(&mut command).map_err(|e| match e.kind() {
+        // Also what a working directory that's gone fails with.
+        std::io::ErrorKind::NotFound if dir.is_dir() => "couldn't find `gh`, the GitHub CLI".to_string(),
+        _ => format!("couldn't run gh: {e}"),
+    })?;
     let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if started.elapsed() > GH_DEADLINE => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::command::stop(&mut child);
                 return Err(format!("gh {} took longer than {}s", args[..2].join(" "), GH_DEADLINE.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),

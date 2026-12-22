@@ -249,8 +249,18 @@ impl std::fmt::Display for SyncState {
 /// A docs' sync, for [`DocsReply::Status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocsStatus {
-    /// Whether the project has docs yet. The rest is meaningless when not.
+    /// Whether the project has docs yet. The rest is meaningless when not,
+    /// except [`Self::setting_up`] and [`Self::setup_error`].
     pub set_up: bool,
+    /// The hub is setting the docs up now (`set_up` is false until it's
+    /// done). It announces the end as a status change. Absent from an older
+    /// hub's answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setting_up: bool,
+    /// Why the hub's last try at setting the docs up failed, while they
+    /// aren't. It tries again on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_error: Option<String>,
     pub state: SyncState,
     /// Held files.
     pub conflicts: Vec<String>,
@@ -274,6 +284,8 @@ impl DocsStatus {
     pub fn not_set_up() -> Self {
         Self {
             set_up: false,
+            setting_up: false,
+            setup_error: None,
             state: SyncState::Synced,
             conflicts: Vec::new(),
             paused: false,
@@ -283,6 +295,23 @@ impl DocsStatus {
             root: String::new(),
             last_synced: None,
             pull_request: None,
+        }
+    }
+
+    /// The answer while the hub sets the docs up.
+    pub fn in_setup() -> Self {
+        Self {
+            setting_up: true,
+            state: SyncState::Syncing,
+            ..Self::not_set_up()
+        }
+    }
+
+    /// The answer once a setup failed, for `why`.
+    pub fn setup_failed(why: impl Into<String>) -> Self {
+        Self {
+            setup_error: Some(why.into()),
+            ..Self::not_set_up()
         }
     }
 }
@@ -410,7 +439,8 @@ pub enum FailureKind {
     Exists,
     /// The file is held for a conflict, or the request needs one that isn't.
     Conflict,
-    /// The project has no docs yet (`shelbi docs init` sets them up).
+    /// The project has no docs yet (`shelbi docs init` sets them up), or
+    /// they're still being set up (the message says which).
     NotSetUp,
     Failed,
 }
@@ -497,6 +527,21 @@ mod tests {
         assert_eq!(FailureKind::Invalid.exit_code(), 3);
         assert_eq!(FailureKind::Conflict.exit_code(), 4);
         assert_eq!(FailureKind::Failed.exit_code(), 1);
+    }
+
+    /// A hub and a client of different versions still understand each other's
+    /// status: the setup's fields are left out unless they say something, and
+    /// their absence reads as "no setup running".
+    #[test]
+    fn the_setup_fields_are_optional_on_the_wire() {
+        let plain = serde_json::to_string(&DocsStatus::not_set_up()).unwrap();
+        assert!(!plain.contains("setting_up") && !plain.contains("setup_error"), "{plain}");
+        assert_eq!(serde_json::from_str::<DocsStatus>(&plain).unwrap(), DocsStatus::not_set_up());
+        for status in [DocsStatus::in_setup(), DocsStatus::setup_failed("no network")] {
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(serde_json::from_str::<DocsStatus>(&json).unwrap(), status);
+            assert!(!status.set_up, "an older client reads it as not set up");
+        }
     }
 
     #[test]

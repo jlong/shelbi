@@ -32,6 +32,10 @@ tempfile = "3"
 # The hub's docs service watches the worktree for edits made outside it.
 notify = "8"
 
+[target.'cfg(unix)'.dependencies]
+# The signal mask and process group of the tools the sync runs.
+libc = { workspace = true }
+
 [dev-dependencies]
 static_assertions = "1.1"
 # Canonicalizes test tempdirs without Windows' `\\?\` prefix, which git rejects.

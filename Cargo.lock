@@ -2319,6 +2319,7 @@ dependencies = [
  "diff-match-patch-rs",
  "dunce",
  "ignore",
+ "libc",
  "notify",
  "regex",
  "serde",

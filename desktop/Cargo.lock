@@ -6352,6 +6352,7 @@ dependencies = [
  "comrak",
  "diff-match-patch-rs",
  "ignore",
+ "libc",
  "notify",
  "regex",
  "serde",
