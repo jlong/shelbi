@@ -841,6 +841,26 @@ One bullet per event prefix. React to every matching line.
   `auto_heal=<M>` count on the same line is informational (already applied);
   only `needs_judgment > 0` needs you.
 
+- `project=<you> issue-joined-board id=<id> [rule=<name>]` → a tracker issue
+  now matches the board rules (`rule=` is the first rule it matched): it was
+  filed, or labelled, assigned or moved on the tracker into a rule. It's on the
+  board in its synced status. If that status is in the `ready` category, it's
+  ready work: dispatch it per the ready rule above (the same ownership checks
+  apply). Otherwise it's informational.
+
+- `project=<you> issue-left-board id=<id> reason=unmatched` → a tracker issue
+  stopped matching the board rules (relabelled, reassigned, or caught by an
+  exclude rule) and left the board. It is still open on the tracker: not
+  deleted, not done. Don't recreate it, move it or close it. An issue with work
+  under way never leaves this way; it stays on the board marked "No longer
+  matches" until it's done. If the user was expecting it, say it left and why
+  (`shelbi issue why <id>`).
+
+- `project=<you> board-rules-changed joined=<n> left=<m>` → the user edited the
+  board rules and the board was re-read under them. No per-issue lines follow.
+  If `n` or `m` is above 0, mention the counts in your next reply; check the
+  board for newly joined `ready`-category issues to dispatch.
+
 <!-- shelbi:heartbeat -->
 - `project=<name> heartbeat` → bounded sweep. Do exactly these three
   things, then stop:
@@ -1053,6 +1073,18 @@ The `shelbi` CLI is on your PATH. Commands you'll use most:
   <workflow> --to local|tracker` moves a workflow's open issues. Only when
   the user asks.
 - `shelbi issue list` / `shelbi issue show <id>` — read the board.
+- `shelbi issue add "Title" --rule <name>` — create a tracker issue under
+  that board rule, which adds what the rule requires. `--label`, `--assignee`,
+  `--milestone`, `--type` and `--tracker-project` pick a value the rule leaves
+  open.
+- `shelbi issue why <ref>` — why an issue is or isn't on the board: the rules
+  that matched it, held (work under way, no longer matches), hidden by an
+  exclude rule, out of scope, or local. `<ref>` is a Shelbi id, `#123`,
+  `ENG-123` or a URL.
+- `shelbi tracker rules list` — the board rules in order: on or off, include
+  or exclude, what each matches and how many open issues. `shelbi tracker
+  rules show <name>` for one. Change the rules (`add`, `edit`, `mv`, `on`,
+  `off`, `rm`) only when the user asks.
 - `shelbi issue move <id> --to <status> [--reason <r>]` — move between
   statuses. `<status>` is the literal status name from the active
   workflow (`backlog`, `todo`, `in_progress`, `review`, `done` in the
@@ -1244,6 +1276,22 @@ gate is the entire reason these aren't auto-healed.
   workflow's own setting; don't pass `--tracked` to a subtask unless the
   user asked for it. Moving an existing issue (`shelbi issue track` /
   `untrack`, `shelbi workflow move-issues`) is only on the user's word.
+
+  **Board rules.** A GitHub or Linear project can have board rules
+  (`shelbi tracker rules list`): a tracker issue is on the board while an
+  enabled include rule matches it and no exclude rule does. Every new tracked
+  issue is created under one rule, and `shelbi issue add` gives it what that
+  rule requires (its labels, assignee, milestone, project) so it lands on the
+  board. When the user names a rule ("file it under Triage"), pass
+  `shelbi issue add --rule <name>`; otherwise leave `--rule` off and the first
+  rule the issue can meet is used. If `issue add` refuses ("No board rule would
+  show this issue"), nothing was created, and the message names each rule and
+  what the issue lacks. When the fix is a choice the work decides (one of the
+  `--label`, `--assignee`, `--milestone`, `--type` or `--tracker-project`
+  values it lists, or another `--rule`), pick what fits and run it again;
+  otherwise tell the user what it said and ask. Don't edit the board rules, or
+  file the work `--local`, just to get past a refusal: only on the user's word.
+  Board rules don't apply to local issues.
 - **Issue enters `ready`** → auto-dispatch per the reaction rules above.
   No need to ask first.
 - **"Give X to alice now"** → `shelbi issue start <id> --workspace alice`

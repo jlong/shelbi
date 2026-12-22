@@ -446,6 +446,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_tracker_ownership_dispatch(entry, &text, out);
         sniff_claim_on_start_dispatch(entry, &text, out);
         sniff_orchestrator_local_issues(entry, &text, out);
+        sniff_orchestrator_board_rules(entry, &text, out);
         sniff_orchestrator_zen_carveouts(entry, &text, out);
         sniff_orchestrator_changelog(entry, &text, out);
         sniff_orchestrator_docs(entry, &text, out);
@@ -1628,6 +1629,141 @@ fn sniff_orchestrator_local_issues(entry: &InventoryEntry, text: &str, out: &mut
          templates.",
         locate_line_containing(text, "shelbi issue add"),
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator guidance on board rules (`issue_tracker.<tracker>.rules`
+// decide which tracker issues are on the board; `Plans/tracker-matching-rules.md`)
+
+/// Code for an orchestrator copy that predates board rules.
+pub(crate) const ORCH_BOARD_RULES_CODE: &str = "ORCH_BOARD_RULES_GUIDANCE_MISSING";
+
+/// What the shipped guidance carries; a copy containing it is current.
+pub(crate) const ORCH_BOARD_RULES_MARKER: &str = "issue add --rule";
+
+/// Flag orchestrator instructions that don't know about board rules. Without
+/// the guidance the orchestrator never names a rule when the user asks for
+/// one, takes an `issue add` refusal for a failure to report (or works around
+/// it by filing the work local), has no reaction to `issue-joined-board` /
+/// `issue-left-board` / `board-rules-changed`, and may recreate an issue that
+/// only stopped matching.
+///
+/// The fix spans user-forkable prose (the new-work rule, the reaction rules
+/// and the command reference), so it routes to
+/// [`Classification::NeedsJudgment`]. Only copies that teach `shelbi issue
+/// add` are in scope; a copy carrying the marker never fires, so the sniff is
+/// idempotent.
+fn sniff_orchestrator_board_rules(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if text.contains(ORCH_BOARD_RULES_MARKER) || !text.contains("shelbi issue add") {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_BOARD_RULES_CODE,
+        "orchestrator instructions don't know about board rules (which tracker issues are on \
+         the board), so a new tracker issue is never filed under the rule the user names, an \
+         `issue add` refusal isn't acted on, and the `issue-joined-board` / `issue-left-board` / \
+         `board-rules-changed` events have no reaction rule",
+        "Under `## How to decide`, after the New work request rule's local-or-tracked paragraph, \
+         add a **Board rules** paragraph: a tracker issue is on the board while an enabled \
+         include rule matches it and no exclude rule does (`shelbi tracker rules list`); every \
+         new tracked issue is created under one rule, and `shelbi issue add` gives it what the \
+         rule requires; when the user names a rule, pass `shelbi issue add --rule <name>`, \
+         otherwise leave `--rule` off; if `issue add` refuses (\"No board rule would show this \
+         issue\"), nothing was created: when the fix is a choice the work decides (a `--label`, \
+         `--assignee`, `--milestone`, `--type` or `--tracker-project` value it lists, or another \
+         `--rule`), pick what fits and run it again, otherwise tell the user and ask; don't edit \
+         the board rules or file the work `--local` to get past a refusal unless the user says \
+         to; board rules don't apply to local issues. In `## Reaction rules`, add: \
+         `issue-joined-board id=<id> [rule=<name>]` (on the board in its synced status; in a \
+         `ready`-category status it's ready work to dispatch per the ready rule, otherwise \
+         informational); `issue-left-board id=<id> reason=unmatched` (still open on the \
+         tracker, not deleted or done: don't recreate, move or close it; work under way is held \
+         on the board instead; explain with `shelbi issue why <id>` if the user expected it); \
+         `board-rules-changed joined=<n> left=<m>` (the rules were edited and the board re-read; \
+         mention non-zero counts and dispatch newly joined ready work). In `## Tool surface`, \
+         list `shelbi issue add \"Title\" --rule <name>`, `shelbi issue why <ref>` and `shelbi \
+         tracker rules list` (changing rules only when the user asks). Mirror the shipped \
+         default template.",
+        locate_line_containing(text, "shelbi issue add"),
+    ));
+}
+
+/// Each passage the board-rules guidance added to the shipped orchestrator
+/// template, as `(anchor, added)`: the text added right after `anchor`.
+/// Cutting them rebuilds the template as it shipped before board rules,
+/// which the tests run the sniffer against.
+#[cfg(test)]
+const BOARD_RULES_TEMPLATE_EDITS: [(&str, &str); 3] = [
+    (r#"  `untrack`, `shelbi workflow move-issues`) is only on the user's word.
+"#, r#"
+  **Board rules.** A GitHub or Linear project can have board rules
+  (`shelbi tracker rules list`): a tracker issue is on the board while an
+  enabled include rule matches it and no exclude rule does. Every new tracked
+  issue is created under one rule, and `shelbi issue add` gives it what that
+  rule requires (its labels, assignee, milestone, project) so it lands on the
+  board. When the user names a rule ("file it under Triage"), pass
+  `shelbi issue add --rule <name>`; otherwise leave `--rule` off and the first
+  rule the issue can meet is used. If `issue add` refuses ("No board rule would
+  show this issue"), nothing was created, and the message names each rule and
+  what the issue lacks. When the fix is a choice the work decides (one of the
+  `--label`, `--assignee`, `--milestone`, `--type` or `--tracker-project`
+  values it lists, or another `--rule`), pick what fits and run it again;
+  otherwise tell the user what it said and ask. Don't edit the board rules, or
+  file the work `--local`, just to get past a refusal: only on the user's word.
+  Board rules don't apply to local issues.
+"#),
+    (r#"  only `needs_judgment > 0` needs you.
+"#, r#"
+- `project=<you> issue-joined-board id=<id> [rule=<name>]` → a tracker issue
+  now matches the board rules (`rule=` is the first rule it matched): it was
+  filed, or labelled, assigned or moved on the tracker into a rule. It's on the
+  board in its synced status. If that status is in the `ready` category, it's
+  ready work: dispatch it per the ready rule above (the same ownership checks
+  apply). Otherwise it's informational.
+
+- `project=<you> issue-left-board id=<id> reason=unmatched` → a tracker issue
+  stopped matching the board rules (relabelled, reassigned, or caught by an
+  exclude rule) and left the board. It is still open on the tracker: not
+  deleted, not done. Don't recreate it, move it or close it. An issue with work
+  under way never leaves this way; it stays on the board marked "No longer
+  matches" until it's done. If the user was expecting it, say it left and why
+  (`shelbi issue why <id>`).
+
+- `project=<you> board-rules-changed joined=<n> left=<m>` → the user edited the
+  board rules and the board was re-read under them. No per-issue lines follow.
+  If `n` or `m` is above 0, mention the counts in your next reply; check the
+  board for newly joined `ready`-category issues to dispatch.
+"#),
+    (r#"- `shelbi issue list` / `shelbi issue show <id>` — read the board.
+"#, r#"- `shelbi issue add "Title" --rule <name>` — create a tracker issue under
+  that board rule, which adds what the rule requires. `--label`, `--assignee`,
+  `--milestone`, `--type` and `--tracker-project` pick a value the rule leaves
+  open.
+- `shelbi issue why <ref>` — why an issue is or isn't on the board: the rules
+  that matched it, held (work under way, no longer matches), hidden by an
+  exclude rule, out of scope, or local. `<ref>` is a Shelbi id, `#123`,
+  `ENG-123` or a URL.
+- `shelbi tracker rules list` — the board rules in order: on or off, include
+  or exclude, what each matches and how many open issues. `shelbi tracker
+  rules show <name>` for one. Change the rules (`add`, `edit`, `mv`, `on`,
+  `off`, `rm`) only when the user asks.
+"#),
+];
+
+/// The shipped orchestrator template as it stood before the board-rules
+/// guidance.
+#[cfg(test)]
+pub(crate) fn pre_board_rules_template() -> String {
+    BOARD_RULES_TEMPLATE_EDITS.iter().fold(
+        shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(),
+        |acc, (anchor, added)| {
+            let after = format!("{anchor}{added}");
+            assert!(acc.contains(&after), "shipped template lacks: {after}");
+            acc.replacen(&after, anchor, 1)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4771,6 +4907,12 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              mechanically without risking local edits; the orchestrator refreshes its own copy \
              instead."
         }
+        ORCH_BOARD_RULES_CODE => {
+            "These are prose instructions a project may have forked and customized (the \
+             new-work rule, the reaction rules and the command reference), so the board-rules \
+             guidance can't be merged in mechanically without risking local edits; the \
+             orchestrator refreshes its own copy instead."
+        }
         ORCH_LOCAL_ISSUES_CODE => {
             "These are prose instructions a project may have forked and customized (the \
              new-work rule, the ownership paragraph, the command reference and `zenmode.md`), so \
@@ -6731,6 +6873,92 @@ My own rule: keep bodies short.
         let mut out = Vec::new();
         sniff_orchestrator_local_issues(&orch_entry(), "# Orchestrator\n", &mut out);
         assert!(out.is_empty());
+    }
+
+    // ---- orchestrator board-rules guidance --------------------------------
+
+    #[test]
+    fn board_rules_sniffer_fires_on_the_old_template_and_not_the_new_one() {
+        let old = pre_board_rules_template();
+        assert!(!old.contains(ORCH_BOARD_RULES_MARKER));
+        assert!(old.contains("shelbi issue add"), "the old template is in scope");
+        let mut out = Vec::new();
+        sniff_orchestrator_board_rules(&orch_entry(), &old, &mut out);
+        assert_eq!(codes(&out), vec![ORCH_BOARD_RULES_CODE]);
+        assert_eq!(out[0].classification, Classification::NeedsJudgment);
+        // The finding names every edit.
+        let fix = out[0].proposed_fix.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "issue add --rule <name>",
+            "No board rule would show this issue",
+            "issue-joined-board",
+            "issue-left-board",
+            "board-rules-changed",
+            "shelbi issue why",
+            "tracker rules list",
+        ] {
+            assert!(fix.contains(needle), "proposed fix doesn't name {needle:?}: {fix}");
+        }
+        assert_ne!(
+            needs_judgment_rationale(ORCH_BOARD_RULES_CODE),
+            needs_judgment_rationale("NO_SUCH_CODE"),
+            "the code has its own rationale"
+        );
+
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        assert!(shipped.contains(ORCH_BOARD_RULES_MARKER));
+        let mut out = Vec::new();
+        sniff_orchestrator_board_rules(&orch_entry(), shipped, &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
+
+        // Out of scope without `shelbi issue add`.
+        let mut out = Vec::new();
+        sniff_orchestrator_board_rules(&orch_entry(), "# Orchestrator\n", &mut out);
+        assert!(out.is_empty());
+    }
+
+    /// The full orchestrator pass over the pre-board-rules template raises
+    /// the finding, and over the shipped template doesn't: the sniffer is
+    /// wired in, and nothing else in the pass is upset by the new prose.
+    #[test]
+    fn board_rules_finding_comes_from_the_orchestrator_pass() {
+        let dir = std::env::temp_dir().join(format!("shelbi-board-rules-sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instructions.md");
+        let fires = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let mut e = orch_entry();
+            e.canonical_path = path.clone();
+            let mut out = Vec::new();
+            sniff_entry(&e, &mut out);
+            find(&out, ORCH_BOARD_RULES_CODE).is_some()
+        };
+        assert!(fires(&pre_board_rules_template()));
+        assert!(!fires(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every passage the board-rules guidance added sits outside the
+    /// heartbeat / awareness marker blocks, and the template's blocks stay
+    /// balanced: each variant reads the same guidance.
+    #[test]
+    fn board_rules_guidance_is_shared_by_both_awareness_variants() {
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        for marker in ["shelbi:heartbeat", "shelbi:awareness"] {
+            let open = shipped.matches(&format!("<!-- {marker}")).count();
+            let close = shipped.matches(&format!("<!-- /{marker} -->")).count();
+            assert_eq!(open, close, "{marker} blocks are balanced");
+        }
+        for (anchor, added) in BOARD_RULES_TEMPLATE_EDITS {
+            assert!(!added.contains("<!--"), "an added passage carries no marker");
+            let at = shipped.find(&format!("{anchor}{added}")).expect("the passage is shipped");
+            let before = &shipped[..at];
+            for marker in ["shelbi:heartbeat", "shelbi:awareness"] {
+                let opened = before.matches(&format!("<!-- {marker}")).count();
+                let closed = before.matches(&format!("<!-- /{marker} -->")).count();
+                assert_eq!(opened, closed, "passage after {anchor:?} sits inside a {marker} block");
+            }
+        }
     }
 
     /// The shipped zen mode file carries the matching sentence the finding

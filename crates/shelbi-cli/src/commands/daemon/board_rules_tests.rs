@@ -805,3 +805,18 @@ fn a_small_repo_never_searches() {
     assert_eq!(rig.strategy().open_count, Some(7));
     assert!(!rig.events().contains("board-strategy"), "scan to scan is no change");
 }
+
+/// The orchestrator's shipped instructions carry a reaction rule for each
+/// membership line this module writes, spelled as the emitter spells it (the
+/// tests above pin the emitter's side), so the orchestrator reads them.
+#[test]
+fn the_orchestrator_template_reacts_to_every_membership_line() {
+    let template = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+    for line in [
+        "- `project=<you> issue-joined-board id=<id> [rule=<name>]`",
+        "- `project=<you> issue-left-board id=<id> reason=unmatched`",
+        "- `project=<you> board-rules-changed joined=<n> left=<m>`",
+    ] {
+        assert!(template.contains(line), "the orchestrator template has no reaction rule for {line}");
+    }
+}
