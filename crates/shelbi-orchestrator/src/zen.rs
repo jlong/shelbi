@@ -6096,6 +6096,40 @@ esac
     }
 
     #[test]
+    fn pr_create_publishes_a_behind_branch_whose_rebase_could_not_be_signed() {
+        // The probe leaves such a branch where it was, so the tip `pr-create`
+        // is handed predates the base. Only the integration commit goes out.
+        let _lock = crate::test_lock::acquire();
+        let (base, origin, worktree) = setup_repo(true);
+        let task_head = task_branch_head(&worktree);
+        let handoff_base = origin_main_sha(&origin);
+        run_git(&worktree, &["checkout", "-q", "--detach"]);
+        advance_origin_main_with_base_fix(base.path(), &origin);
+        run_git(&worktree, &["config", "commit.gpgsign", "true"]);
+        run_git(&worktree, &["config", "gpg.format", "ssh"]);
+        run_git(&worktree, &["config", "user.signingkey", "/nonexistent/shelbi-test-key.pub"]);
+
+        let stub = tempfile::tempdir().unwrap();
+        install_gh_stub(stub.path(), &origin, Some(1250), None);
+        override_gh_pr_base_oid(stub.path(), &handoff_base);
+        let _env = EnvGuard::install(stub.path());
+        let project = project(base.path());
+        let policy = RebasePolicy::RebaseOntoDefault;
+        let report = probe_in_workflow(&project, None, &task(), TASK_BRANCH, policy).unwrap();
+        assert_eq!(report.head_sha, task_head);
+        assert_ne!(report.base_sha, handoff_base, "the base must have moved");
+
+        let identity = report_identity(&report);
+        let pr = pr_create_at_head(&project, PROJECT_NAME, &task(), "body", &identity).unwrap();
+        assert_eq!(pr, 1250);
+        assert_eq!(remote_head(&origin), identity.integration_sha);
+        assert_eq!(task_branch_head(&worktree), task_head);
+        // It carries the base's newer work as well as the branch's.
+        let landed = git_stdout(&worktree, &["ls-tree", "--name-only", &identity.integration_sha]);
+        assert!(landed.contains("base-fix.txt") && landed.contains("task.txt"), "{landed}");
+    }
+
+    #[test]
     fn foreign_push_is_refused_without_the_published_head_flag() {
         // The recorded tip widens nothing: a push after the probe to a commit
         // the probe never saw is still a concurrent update.
@@ -8015,7 +8049,9 @@ pub struct ProbeReport {
     /// correct integration exists, so there is nothing to publish or land.
     pub integration_sha: Option<String>,
     /// The branch tip every fact in this report was computed against,
-    /// captured *after* the optional rebase. The orchestrator hands it
+    /// captured *after* the optional rebase. Stays the pre-rebase tip when the
+    /// rebase conflicted, or when the machine couldn't sign the rebased
+    /// commits (see [`unsigned_trial_rebase`]). The orchestrator hands it
     /// back to `shelbi zen pr-create`, `ci-watch`, and `pr-merge` together with
     /// the repository and base fields above. Publication, CI, and merge all
     /// compare their snapshots with that original identity. A branch, base,
@@ -8222,6 +8258,7 @@ pub fn probe_in_workflow(
             project,
             workflow,
             task,
+            &machine.name,
             &host,
             &repository_anchor,
             &shared_cargo_target,
@@ -8265,6 +8302,7 @@ fn probe_isolated_task_ref(
     project: &Project,
     workflow: Option<&Workflow>,
     task: &Issue,
+    machine_name: &str,
     host: &Host,
     repository_anchor: &std::path::Path,
     shared_cargo_target: &std::path::Path,
@@ -8331,12 +8369,18 @@ fn probe_isolated_task_ref(
                     conflicts: true,
                     files,
                 },
-                RebaseOutcome::Skipped { reason } => {
-                    return Err(Error::Other(format!(
-                        "could not rebase task branch `{branch}` in its isolated Zen probe: \
-                         {reason}; refusing to report unverified probe results"
-                    )));
-                }
+                RebaseOutcome::Skipped { reason } => unsigned_trial_rebase(
+                    machine_name,
+                    host,
+                    repository_anchor,
+                    probe_worktree,
+                    branch,
+                    task,
+                    initial_head,
+                    base_branch,
+                    &base_sha,
+                    &reason,
+                )?,
             }
         }
     };
@@ -8486,6 +8530,88 @@ fn probe_isolated_task_ref(
         // Filled in by `probe_in_workflow`, which resolved the hosting.
         on_github: true,
     })
+}
+
+/// Answer for a rebase that failed because `machine_name` couldn't sign its
+/// commits: replay the branch unsigned in a scratch worktree, only to learn
+/// whether it conflicts.
+///
+/// The unsigned commits are thrown away. The probe carries on with the branch
+/// as it is, whose tip predates the base, so the durable ref keeps its signed
+/// commits and nothing unsigned can be pushed or merged from it. That is sound
+/// only while the three-way integration of that tip is the tree the rebase
+/// produces. The two can differ (a commit that already landed under another
+/// SHA replays away, but can conflict in a merge), and then the probe needs
+/// the real rebase and says what to fix.
+#[allow(clippy::too_many_arguments)]
+fn unsigned_trial_rebase(
+    machine_name: &str,
+    host: &Host,
+    repository_anchor: &std::path::Path,
+    probe_worktree: &std::path::Path,
+    branch: &str,
+    task: &Issue,
+    initial_head: &str,
+    base_branch: &str,
+    base_sha: &str,
+    reason: &str,
+) -> Result<ConflictProbe> {
+    let failed = |detail: &str| {
+        Error::Other(format!(
+            "could not rebase task branch `{branch}` in its isolated Zen probe on machine \
+             `{machine_name}`: {reason}{detail}; refusing to report unverified probe results"
+        ))
+    };
+    if !signs_commits(host, probe_worktree)?
+        || probe_head_sha(host, probe_worktree, "HEAD^{commit}")? != initial_head
+    {
+        return Err(failed(""));
+    }
+    // Signing is the cause only if the same rebase gets further without it.
+    let trial = trial_rebase(host, repository_anchor, initial_head, base_sha)
+        .map_err(|e| failed(&format!(" (and without commit signing: {e})")))?;
+    let rebased_tree = match trial {
+        TrialRebase::Conflict(files) => {
+            return Ok(ConflictProbe {
+                conflicts: true,
+                files,
+            })
+        }
+        TrialRebase::Clean { tree } => tree,
+    };
+    if integration_tree_or_conflict(host, probe_worktree, base_sha, initial_head)?.as_ref()
+        != Some(&rebased_tree)
+    {
+        return Err(Error::Other(format!(
+            "commit signing failed on machine `{machine_name}` while rebasing task branch \
+             `{branch}` onto `{base_branch}`: {reason}. This branch can't be checked without \
+             that rebase, because merging it as it is gives a different result. Make the \
+             signing key usable in a non-interactive `ssh` session on `{machine_name}` (an SSH \
+             key has to be in the agent `SSH_AUTH_SOCK` names there; signing ignores \
+             `IdentityAgent` in `~/.ssh/config`), or rebase the branch by hand on that machine. \
+             Then re-run `shelbi zen probe {}`",
+            task.id
+        )));
+    }
+    tracing::warn!(
+        machine = machine_name,
+        task = %task.id,
+        branch,
+        reason,
+        "commit signing failed; probed the branch without rewriting it",
+    );
+    Ok(ConflictProbe::default())
+}
+
+/// Whether git signs the commits it makes in `worktree`.
+fn signs_commits(host: &Host, worktree: &std::path::Path) -> Result<bool> {
+    let wt = worktree.to_string_lossy();
+    let out = probe_run(
+        host,
+        ["git", "-C", &wt, "config", "--type=bool", "--get", "commit.gpgsign"],
+    )
+    .map_err(Error::Io)?;
+    Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
 fn require_squash_strategy(strategy: &str) -> Result<()> {
@@ -11381,6 +11507,31 @@ fn probe_rebase_would_conflict(
     head: &str,
     base: &str,
 ) -> Result<ConflictProbe> {
+    Ok(match trial_rebase(host, repository_anchor, head, base)? {
+        TrialRebase::Clean { .. } => ConflictProbe::default(),
+        TrialRebase::Conflict(files) => ConflictProbe {
+            conflicts: true,
+            files,
+        },
+    })
+}
+
+/// How a rebase that lands nowhere came out.
+enum TrialRebase {
+    /// Every commit replayed; `tree` is what the rebased tip holds.
+    Clean { tree: String },
+    /// A commit didn't apply; the conflicting paths.
+    Conflict(Vec<String>),
+}
+
+/// Rebase `head` onto `base` in a scratch worktree that is always removed. Its
+/// commits are unsigned, since none of them outlives this call.
+fn trial_rebase(
+    host: &Host,
+    repository_anchor: &std::path::Path,
+    head: &str,
+    base: &str,
+) -> Result<TrialRebase> {
     let anchor = repository_anchor.to_string_lossy().into_owned();
 
     // A branch that already contains the base tip cannot diverge from it: a
@@ -11401,28 +11552,25 @@ fn probe_rebase_would_conflict(
     )
     .map_err(Error::Io)?;
     if ancestor.status.success() {
-        return Ok(ConflictProbe::default());
+        let tree = probe_head_sha(host, repository_anchor, &format!("{head}^{{tree}}"))?;
+        return Ok(TrialRebase::Clean { tree });
     }
 
     let scratch = unique_probe_worktree_path(repository_anchor, "rebase-divergence");
     add_probe_worktree(host, repository_anchor, &scratch, head)?;
-    let detect = probe_rebase_would_conflict_in(host, &scratch, base);
+    let trial = trial_rebase_in(host, &scratch, base);
     let cleanup = remove_probe_worktree(host, repository_anchor, &scratch);
-    match (detect, cleanup) {
-        (Ok(probe), Ok(())) => Ok(probe),
-        (Err(detect_err), _) => Err(detect_err),
+    match (trial, cleanup) {
+        (Ok(trial), Ok(())) => Ok(trial),
+        (Err(trial_err), _) => Err(trial_err),
         (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
     }
 }
 
 /// Run and evaluate the detached rebase inside an already-added scratch
-/// worktree. Split out so [`probe_rebase_would_conflict`] can always remove the
-/// worktree afterward regardless of the rebase outcome.
-fn probe_rebase_would_conflict_in(
-    host: &Host,
-    scratch: &std::path::Path,
-    base: &str,
-) -> Result<ConflictProbe> {
+/// worktree. Split out so [`trial_rebase`] can always remove the worktree
+/// afterward regardless of the rebase outcome.
+fn trial_rebase_in(host: &Host, scratch: &std::path::Path, base: &str) -> Result<TrialRebase> {
     let wt = scratch.to_string_lossy().into_owned();
     // `--no-update-refs` so a user's `rebase.updateRefs=true` never rewrites a
     // sibling ref that happens to point into this detached history.
@@ -11434,12 +11582,14 @@ fn probe_rebase_would_conflict_in(
             wt.as_str(),
             "rebase",
             "--no-update-refs",
+            "--no-gpg-sign",
             base,
         ],
     )
     .map_err(Error::Io)?;
     if out.status.success() {
-        return Ok(ConflictProbe::default());
+        let tree = probe_head_sha(host, scratch, "HEAD^{tree}")?;
+        return Ok(TrialRebase::Clean { tree });
     }
 
     // Capture the unmerged paths before aborting — `git rebase --abort` forgets
@@ -11472,15 +11622,12 @@ fn probe_rebase_would_conflict_in(
         // empty-commit stop). Surface it rather than mislabel it a conflict or,
         // worse, swallow it and imply the branch integrates cleanly.
         return Err(Error::Command {
-            cmd: format!("git -C {wt} rebase --no-update-refs {base}"),
+            cmd: format!("git -C {wt} rebase --no-update-refs --no-gpg-sign {base}"),
             status: out.status.to_string(),
             stderr,
         });
     }
-    Ok(ConflictProbe {
-        conflicts: true,
-        files,
-    })
+    Ok(TrialRebase::Conflict(files))
 }
 
 // ---------------------------------------------------------------------------
@@ -13307,14 +13454,129 @@ mod probe_tests {
         }
     }
 
+    /// Turn commit signing on with a key that can't be loaded, the way a
+    /// machine looks when its key is only in an agent this session can't reach.
+    fn sign_with_an_unusable_key(repo: &std::path::Path) {
+        run_git(repo, &["config", "commit.gpgsign", "true"]);
+        run_git(repo, &["config", "gpg.format", "ssh"]);
+        let key = repo.join(".git/no-such-key.pub");
+        run_git(repo, &["config", "user.signingkey", key.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn probe_checks_a_behind_branch_when_commits_cannot_be_signed() {
+        let _lock = crate::test_lock::acquire();
+        let _home = ProbeHomeGuard::install();
+        let (base, origin, wt) = setup_origin_and_worktree();
+        run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
+        std::fs::write(wt.join("work.txt"), "task work\n").unwrap();
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-q", "-m", "task work"]);
+        let task_head = branch_sha(&wt, "shelbi/task1");
+        detach_for_handoff(&wt, "shelbi/task1");
+        advance_origin_main(base.path(), &origin, "unrelated merge", |r| {
+            std::fs::write(r.join("other.txt"), "other\n").unwrap();
+        });
+        sign_with_an_unusable_key(&wt);
+
+        // The check sees the branch's work on top of the moved base.
+        let project = probe_project(base.path(), &["test -f work.txt && test -f other.txt"]);
+        let task = probe_task("shelbi/task1");
+        for policy in [RebasePolicy::RebaseOntoDefault, RebasePolicy::AsIs] {
+            if policy == RebasePolicy::AsIs {
+                // AsIs never fetches; give the local base the moved tip.
+                run_git(&wt, &["fetch", "-q", "origin", "main:main"]);
+            }
+            let report = probe_in_workflow(&project, None, &task, "shelbi/task1", policy)
+                .unwrap_or_else(|e| panic!("{policy:?} probe failed: {e}"));
+            assert!(!report.rebase_conflict.conflicts, "{policy:?}");
+            assert!(!report.merge_conflict.conflicts, "{policy:?}");
+            assert_eq!(report.local_checks[0].exit_code, 0, "{policy:?}");
+            assert_eq!(report.diff_size.files, 1, "{policy:?}");
+            // The unsigned trial commits must not replace the branch's own.
+            assert_eq!(report.head_sha, task_head, "{policy:?}");
+            assert_eq!(branch_sha(&wt, "shelbi/task1"), task_head, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn probe_finds_a_rebase_conflict_past_a_commit_it_cannot_sign() {
+        let _lock = crate::test_lock::acquire();
+        let _home = ProbeHomeGuard::install();
+        let (base, origin, wt) = setup_origin_and_worktree();
+        // The first commit replays cleanly, so signing it is what stops the
+        // rebase. The conflict is in the second.
+        run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
+        std::fs::write(wt.join("work.txt"), "task work\n").unwrap();
+        run_git(&wt, &["add", "-A"]);
+        run_git(&wt, &["commit", "-q", "-m", "task work"]);
+        std::fs::write(wt.join("seed.txt"), "task side\n").unwrap();
+        run_git(&wt, &["commit", "-q", "-am", "task edits seed"]);
+        let task_head = branch_sha(&wt, "shelbi/task1");
+        detach_for_handoff(&wt, "shelbi/task1");
+        advance_origin_main(base.path(), &origin, "main edits seed", |r| {
+            std::fs::write(r.join("seed.txt"), "main side\n").unwrap();
+        });
+        sign_with_an_unusable_key(&wt);
+
+        let report = probe_in_workflow(
+            &probe_project(base.path(), &["true"]),
+            None,
+            &probe_task("shelbi/task1"),
+            "shelbi/task1",
+            RebasePolicy::RebaseOntoDefault,
+        )
+        .unwrap();
+        assert!(report.rebase_conflict.conflicts);
+        assert_eq!(report.rebase_conflict.files, ["seed.txt"]);
+        assert!(report.local_checks.is_empty());
+        assert_eq!(branch_sha(&wt, "shelbi/task1"), task_head);
+    }
+
+    #[test]
+    fn probe_names_the_machine_and_the_fix_when_it_needs_a_signed_rebase() {
+        let _lock = crate::test_lock::acquire();
+        let _home = ProbeHomeGuard::install();
+        let (base, origin, wt) = setup_origin_and_worktree();
+        // The branch's first commit already landed under another SHA. A rebase
+        // drops it and applies the second cleanly; a merge of the unrebased
+        // tip conflicts. Only the real rebase can answer for this branch.
+        run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
+        std::fs::write(wt.join("seed.txt"), "first\n").unwrap();
+        run_git(&wt, &["commit", "-q", "-am", "first"]);
+        std::fs::write(wt.join("seed.txt"), "second\n").unwrap();
+        run_git(&wt, &["commit", "-q", "-am", "second"]);
+        let task_head = branch_sha(&wt, "shelbi/task1");
+        detach_for_handoff(&wt, "shelbi/task1");
+        advance_origin_main(base.path(), &origin, "first landed", |r| {
+            std::fs::write(r.join("seed.txt"), "first\n").unwrap();
+        });
+        sign_with_an_unusable_key(&wt);
+
+        let msg = probe_in_workflow(
+            &probe_project(base.path(), &["true"]),
+            None,
+            &probe_task("shelbi/task1"),
+            "shelbi/task1",
+            RebasePolicy::RebaseOntoDefault,
+        )
+        .expect_err("the unrebased tip can't stand in for the rebase")
+        .to_string();
+        assert!(msg.contains("commit signing failed on machine `hub`"), "{msg}");
+        assert!(msg.contains("SSH_AUTH_SOCK"), "{msg}");
+        assert!(msg.contains("shelbi zen probe"), "{msg}");
+        assert_eq!(branch_sha(&wt, "shelbi/task1"), task_head);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn probe_surfaces_non_conflict_rebase_failure_as_an_error() {
         let _lock = crate::test_lock::acquire();
         let _home = ProbeHomeGuard::install();
-        // Regression (zen-probe-false-rebase-conflict): the rebase fails
-        // because commit signing can't run, not because of a conflict. The
-        // probe must name that reason, not report `conflicts: true` with no
-        // files.
+        // Regression (zen-probe-false-rebase-conflict): a rebase that fails for
+        // a reason other than a conflict is an error naming the machine, not
+        // `conflicts: true` with no files. A hook refuses this one, so signing
+        // must not get the blame even though it is on and broken.
         let (base, origin, wt) = setup_origin_and_worktree();
         run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
         std::fs::write(wt.join("work.txt"), "task work\n").unwrap();
@@ -13324,22 +13586,24 @@ mod probe_tests {
         advance_origin_main(base.path(), &origin, "unrelated merge", |r| {
             std::fs::write(r.join("other.txt"), "other\n").unwrap();
         });
-        run_git(&wt, &["config", "commit.gpgsign", "true"]);
-        run_git(&wt, &["config", "gpg.format", "openpgp"]);
-        run_git(&wt, &["config", "gpg.program", "false"]);
+        sign_with_an_unusable_key(&wt);
+        shelbi_state::test_support::write_executable(
+            wt.join(".git/hooks/pre-rebase"),
+            "#!/bin/sh\nexit 1\n",
+        );
 
-        let project = probe_project(base.path(), &["true"]);
-        let task = probe_task("shelbi/task1");
-        let err = probe_in_workflow(
-            &project,
+        let msg = probe_in_workflow(
+            &probe_project(base.path(), &["true"]),
             None,
-            &task,
+            &probe_task("shelbi/task1"),
             "shelbi/task1",
             RebasePolicy::RebaseOntoDefault,
         )
-        .expect_err("a signing failure must not produce a report");
-        let msg = err.to_string();
-        assert!(msg.contains("rebase_failed:"), "unexpected error: {msg}");
+        .expect_err("a refused rebase must not produce a report")
+        .to_string();
+        assert!(msg.contains("could not rebase task branch"), "{msg}");
+        assert!(msg.contains("on machine `hub`"), "{msg}");
+        assert!(!msg.contains("commit signing failed"), "{msg}");
     }
 
     #[test]

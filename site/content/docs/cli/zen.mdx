@@ -157,6 +157,13 @@ commit that actually lands, so a candidate that would revert work on the base
 shows it there. When the three-way merge conflicts, `merge_conflict` names the
 files and `integration_sha` is `null`: there is nothing to publish or land.
 
+If your repository signs commits and the workspace's machine can't sign (an SSH
+key that isn't in the agent a non-interactive `ssh` command sees, for example),
+the probe replays the branch unsigned to look for conflicts, then throws those
+commits away. The task branch keeps its own commits, and `head_sha` stays at its
+current tip. When only a real rebase can give the right result, the probe fails
+and names the machine, the signing error, and the fix.
+
 The probe fails closed (exit 3 with a JSON error naming the reason) instead of
 reporting a candidate it can't vouch for: a branch whose history carries merge
 commits and doesn't rebase cleanly onto the base, a candidate that would
