@@ -109,19 +109,19 @@ fn assert_far_untouched(m: &Machines, projects: &BTreeMap<PathBuf, Vec<u8>>) {
 fn works_on_the_hubs_docs(tag: &str, registered: bool) {
     let m = machines(tag, registered, BLOCK).with_daemon();
     let far = files(&m.root.join("far/projects"));
-    on_hub(&m, &["new", "Plans/plan.md", "--title", "The Plan", "--content", "## Goals\n\n- [ ] Ship it"]);
+    on_hub(&m, &["new", "Plans/", "--title", "The Plan", "--content", "## Goals\n\n- [ ] Ship it"]);
 
     // Reads.
-    assert_eq!(ok(&docs(&m, &["read", "Plans/plan.md"])), "# The Plan\n\n## Goals\n\n- [ ] Ship it\n");
-    assert_eq!(ok(&docs(&m, &["search", "ship"])), "Plans/plan.md:5: - [ ] Ship it\n");
-    assert_eq!(ok(&docs(&m, &["ls", "Plans"])), "plan.md\n");
-    assert!(ok(&docs(&m, &["tree", "--documents"])).contains("plan.md"));
-    assert_eq!(ok(&docs(&m, &["tasks", "Plans/plan.md"])), "[ ] Ship it\n");
+    assert_eq!(ok(&docs(&m, &["read", "Plans/the-plan.md"])), "# The Plan\n\n## Goals\n\n- [ ] Ship it\n");
+    assert_eq!(ok(&docs(&m, &["search", "ship"])), "Plans/the-plan.md:5: - [ ] Ship it\n");
+    assert_eq!(ok(&docs(&m, &["ls", "Plans"])), "the-plan.md\n");
+    assert!(ok(&docs(&m, &["tree", "--documents"])).contains("the-plan.md"));
+    assert_eq!(ok(&docs(&m, &["tasks", "Plans/the-plan.md"])), "[ ] Ship it\n");
 
     // Writes, read back on the hub.
-    ok(&docs(&m, &["append", "Plans/plan.md", "--section", "## Goals", "--content", "- [ ] As built"]));
-    ok(&docs(&m, &["check", "Plans/plan.md", "ship"]));
-    assert_eq!(on_hub(&m, &["tasks", "Plans/plan.md"]), "[x] Ship it\n[ ] As built\n");
+    ok(&docs(&m, &["append", "Plans/the-plan.md", "--section", "## Goals", "--content", "- [ ] As built"]));
+    ok(&docs(&m, &["check", "Plans/the-plan.md", "ship"]));
+    assert_eq!(on_hub(&m, &["tasks", "Plans/the-plan.md"]), "[x] Ship it\n[ ] As built\n");
     // A document longer than the hub reads as one line, with what a line can't
     // hold as it is.
     let long = format!("naïve \"quoted\"\n{}", "0123456789 abcdef\n".repeat(8_000));
@@ -131,19 +131,23 @@ fn works_on_the_hubs_docs(tag: &str, registered: bool) {
     let editor = m.root.join("bin/editor");
     shelbi_state::test_support::write_executable(&editor, "#!/bin/sh\nprintf '# Edited\\n' > \"$1\"\n");
     ok(&m.worker(&["docs", "edit", "Plans/long.md"]).env("EDITOR", &editor).output().unwrap());
-    assert_eq!(on_hub(&m, &["read", "Plans/long.md"]), "# Edited\n");
+    // The new title renamed it on the hub, and the far side hears where to.
+    assert_eq!(on_hub(&m, &["read", "Plans/edited.md"]), "# Edited\n");
+    let old = docs(&m, &["read", "Plans/long.md"]);
+    assert_eq!(old.status.code(), Some(2));
+    assert!(text(&old.stderr).contains("Plans/edited.md"), "{}", text(&old.stderr));
 
     // The hub commits and syncs them.
     let status: serde_json::Value = serde_json::from_str(&ok(&docs(&m, &["sync", "now", "--agent"]))).unwrap();
     assert_eq!(status["state"], "synced", "{status}");
     let origin = m.root.join("origin.git");
-    assert!(git(&m, &origin, &["show", "docs/planning:Plans/plan.md"]).contains("- [ ] As built"));
-    assert!(ok(&docs(&m, &["log", "Plans/plan.md"])).contains("Test"));
+    assert!(git(&m, &origin, &["show", "docs/planning:Plans/the-plan.md"]).contains("- [ ] As built"));
+    assert!(ok(&docs(&m, &["log", "Plans/the-plan.md"])).contains("Test"));
 
     // Failures keep their exit codes.
     let missing = docs(&m, &["read", "Plans/none.md"]);
     assert_eq!(missing.status.code(), Some(2), "{}", text(&missing.stderr));
-    assert_eq!(docs(&m, &["new", "Plans/plan.md"]).status.code(), Some(3));
+    assert_eq!(docs(&m, &["new", "Plans/the-plan.md"]).status.code(), Some(3));
 
     assert_far_untouched(&m, &far);
 }

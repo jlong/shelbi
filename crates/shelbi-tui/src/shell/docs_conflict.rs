@@ -126,12 +126,17 @@ impl DocsPage {
         };
         view.applying = false;
         match reply {
-            DocsReply::Done => {
+            DocsReply::Done | DocsReply::Saved { .. } => {
                 self.conflict = None;
                 self.note = Some(format!("Resolved {path}"));
                 self.read_status();
                 if self.doc_path() == Some(path.as_str()) {
                     self.read_doc(&path);
+                }
+                if let DocsReply::Saved { path: now, .. } = reply {
+                    // Settled on another title, which names the file.
+                    self.follow(&path, &now);
+                    self.note = Some(format!("Resolved {path}, now {now}"));
                 }
             }
             DocsReply::Failed(f) => view.error = Some(f.message),

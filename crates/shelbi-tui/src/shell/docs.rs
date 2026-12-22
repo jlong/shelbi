@@ -45,6 +45,10 @@
 //! through the hub when the editor exits, unless the document changed
 //! elsewhere meanwhile (the copy is kept then, as `shelbi docs edit` does).
 //! The hub commits the save.
+//!
+//! A document's file is named after its title: `n` asks for a title, and an
+//! edit that changes the title (here or anywhere) renames the file. The open
+//! document and the selection go with it ([`DocsPage::follow`]).
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -61,7 +65,8 @@ use ratatui::{
 use shelbi_app::docs_onboarding::DocsOnboarding;
 use shelbi_app::settings::docs::{Ask, DocsDone};
 use shelbi_app::settings::store::Store;
-use shelbi_app::docs::{Author, NodeKind, SyncOp, SyncState, DocsReply, DocsRequest, DocsStatus};
+use shelbi_app::docs::{Author, DocsReply, DocsRequest, DocsStatus, NodeKind, SaveKind, SyncOp, SyncState};
+use shelbi_app::docs_sub::DocsMove;
 use shelbi_app::docs_tree::{join, parent_of, DocsTree};
 
 use crate::panel::{display_width, truncate_right, BACK_BLOCK_H, PAD};
@@ -116,7 +121,7 @@ impl Prompt {
     fn label(&self) -> String {
         let place = |folder: &str| if folder.is_empty() { "the top level".to_string() } else { folder.to_string() };
         match &self.kind {
-            PromptKind::NewDoc { folder } => format!("New document in {}", place(folder)),
+            PromptKind::NewDoc { folder } => format!("Document title, in {}", place(folder)),
             PromptKind::NewFolder { folder } => format!("New folder in {}", place(folder)),
             PromptKind::Rename { .. } => "Rename to".to_string(),
             PromptKind::Move { .. } => "Move to folder (empty: top level)".to_string(),
@@ -148,7 +153,10 @@ enum Msg {
     /// to select (and open, when it's a document) once the tree reloads.
     Op { what: String, reply: DocsReply, select: Option<String> },
     /// An edit came back from the hub: saved, unchanged elsewhere or not.
-    Saved { edit: DocsEdit, outcome: Result<(), String> },
+    /// `Ok` is where it was saved.
+    Saved { edit: DocsEdit, outcome: Result<String, String> },
+    /// A new document's request came back.
+    Created { title: String, reply: DocsReply },
     /// The first run's config read or setup landed.
     Setup(Box<DocsDone>),
 }
@@ -294,9 +302,34 @@ impl DocsPage {
         }
     }
 
-    /// The hub says `paths` changed (empty: anything may have): read the
-    /// tree again, and the open document when it's one of them.
-    pub(crate) fn changed(&mut self, paths: &[String]) {
+    /// The document at `from` is at `to` now: stay on it, where it was
+    /// scrolled to, and keep it selected.
+    pub(super) fn follow(&mut self, from: &str, to: &str) {
+        let moves = [DocsMove { from: from.into(), to: to.into() }];
+        self.follow_all(&moves);
+    }
+
+    fn follow_all(&mut self, moves: &[DocsMove]) {
+        use shelbi_app::docs_tree_edit::followed;
+        self.tree.follow(moves);
+        for path in [&mut self.pending_select, &mut self.edit_when_loaded].into_iter().flatten() {
+            if let Some(now) = followed(path, moves) {
+                *path = now;
+            }
+        }
+        if let Some(now) = self.doc_path().and_then(|p| followed(p, moves)) {
+            if let Some(doc) = self.doc.as_mut() {
+                doc.path = now.clone();
+            }
+            self.read_doc(&now);
+        }
+    }
+
+    /// The hub says `paths` changed (empty: anything may have), `moves` among
+    /// them to other paths: read the tree again, and the open document when
+    /// it's one of them.
+    pub(crate) fn changed(&mut self, paths: &[String], moves: &[DocsMove]) {
+        self.follow_all(moves);
         self.read_tree();
         let inspected = self.conflict.as_ref().filter(|c| !c.applying).map(|c| c.path.clone());
         if let Some(path) = inspected {
@@ -317,7 +350,7 @@ impl DocsPage {
     pub(crate) fn status_changed(&mut self, status: &str) {
         self.read_status();
         if self.sync_watch.finished(status) {
-            self.changed(&[]);
+            self.changed(&[], &[]);
         }
     }
 
@@ -519,6 +552,15 @@ impl DocsPage {
                         doc.content = Some(content);
                         doc.error = None;
                     }
+                    // An old path (a link in an issue): show it where it is.
+                    DocsReply::Failed(f) if f.moved_to.is_some() => {
+                        let now = f.moved_to.unwrap_or_default();
+                        if self.pending_select.is_none() && !self.tree.select_path(&now) {
+                            self.pending_select = Some(now.clone());
+                        }
+                        self.follow(&path, &now);
+                        return;
+                    }
                     DocsReply::Failed(f) => doc.error = Some(f.message),
                     _ => {}
                 }
@@ -542,12 +584,26 @@ impl DocsPage {
                     self.read_status();
                 }
             },
+            Msg::Created { title, reply } => match shelbi_app::docs_tree_edit::created_at(reply) {
+                Ok(path) => {
+                    self.note = None;
+                    self.pending_select = Some(path);
+                    self.read_tree();
+                    self.read_status();
+                }
+                Err(why) => self.note = Some(format!("Creating {title} failed: {why}")),
+            },
             Msg::Saved { edit, outcome } => {
                 match outcome {
-                    Ok(()) => {
-                        self.note = Some(format!("Saved {}", edit.path));
+                    Ok(path) => {
+                        self.note = Some(format!("Saved {path}"));
                         remove_edit_copy(&edit);
                         self.read_status();
+                        if path != edit.path {
+                            self.note = Some(format!("Saved as {path}, for its title"));
+                            self.follow(&edit.path, &path);
+                            self.read_tree();
+                        }
                     }
                     Err(message) => self.note = Some(message),
                 }
@@ -561,7 +617,8 @@ impl DocsPage {
     // ---- actions -----------------------------------------------------------
 
     /// Open `path` and select it in the tree (the palette's docs result, a
-    /// `docs:` link): now when the tree is in, else once it lands.
+    /// `docs:` link): now when the tree is in, else once it lands. A path the
+    /// document had before leads to where it is now.
     pub(crate) fn reveal(&mut self, path: &str) {
         if !self.tree.select_path(path) {
             self.pending_select = Some(path.to_string());
@@ -657,14 +714,9 @@ impl DocsPage {
                 if text.is_empty() {
                     return;
                 }
-                let path = join(&folder, &with_md(&text));
-                let req = DocsRequest::New {
-                    path: path.clone(),
-                    content: None,
-                    title: None,
-                    by: Author::Person,
-                };
-                self.run_op(format!("Creating {path}"), req, Some(path));
+                self.note = Some(format!("Creating {text}…"));
+                let req = shelbi_app::docs_tree_edit::new_titled(&folder, &text, Author::Person);
+                self.spawn(req, move |reply| Msg::Created { title: text, reply });
             }
             PromptKind::NewFolder { folder } => {
                 if text.is_empty() {
@@ -1151,12 +1203,20 @@ impl DocsPage {
     }
 }
 
-/// Save an edited copy: unless the hub's text moved on since it went out.
-fn save_edit(ask: &Ask, edit: &DocsEdit, edited: String) -> Result<(), String> {
-    let now = match ask(DocsRequest::Read {
-        path: edit.path.clone(),
-        section: None,
-    }) {
+/// Save an edited copy, unless the hub's text moved on since it went out.
+/// Answers where the document is: at its new title's name, or where a rename
+/// made meanwhile had put it.
+fn save_edit(ask: &Ask, edit: &DocsEdit, edited: String) -> Result<String, String> {
+    let read = |path: &str| ask(DocsRequest::Read { path: path.to_string(), section: None });
+    let mut path = edit.path.clone();
+    let mut reply = read(&path);
+    if let DocsReply::Failed(f) = &reply {
+        if let Some(to) = f.moved_to.clone() {
+            reply = read(&to);
+            path = to;
+        }
+    }
+    let now = match reply {
         DocsReply::Doc { content, .. } => content,
         DocsReply::Failed(f) => return Err(format!("Couldn't save {}: {}", edit.path, f.message)),
         other => return Err(format!("Couldn't save {}: the hub answered {other:?}", edit.path)),
@@ -1169,12 +1229,14 @@ fn save_edit(ask: &Ask, edit: &DocsEdit, edited: String) -> Result<(), String> {
         ));
     }
     match ask(DocsRequest::Write {
-        path: edit.path.clone(),
+        path: path.clone(),
         content: edited,
         section: None,
         by: Author::Person,
+        save: SaveKind::Edited,
     }) {
-        DocsReply::Done => Ok(()),
+        DocsReply::Done => Ok(path),
+        DocsReply::Saved { path, .. } => Ok(path),
         DocsReply::Failed(f) => Err(format!("Couldn't save {}: {}", edit.path, f.message)),
         other => Err(format!("Couldn't save {}: the hub answered {other:?}", edit.path)),
     }

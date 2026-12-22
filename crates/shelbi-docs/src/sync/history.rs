@@ -74,7 +74,7 @@ impl Engine {
         if self.head()?.is_none() {
             return Ok(Vec::new());
         }
-        let spec = self.pathspec(path);
+        let spec = self.pathspec(path.map(|p| self.committed_name(p)));
         let max = format!("--max-count={}", limit.max(1));
         let follow = path.is_some_and(|p| p.ends_with(".md"));
         let mut args = vec![

@@ -32,8 +32,8 @@ by default), in which case your edits ride a rolling pull request.
 ## When to write to them
 
 - **A plan or design doc goes in the docs, never in a repo file.** Don't add
-  `PLAN.md`, `docs/design-*.md`, `notes/` or similar to the code tree; write
-  `Plans/<name>.md` in the docs instead. (A project whose docs are a repo folder
+  `PLAN.md`, `docs/design-*.md`, `notes/` or similar to the code tree; run
+  `shelbi docs new Plans/ --title "<title>"` instead. (A project whose docs are a repo folder
   is the one exception, and the docs command still does the writing.)
 - **When a decision is made** (by you, or the user answering your question),
   record it in the doc it belongs to, with the reason.
@@ -52,11 +52,17 @@ messages carry those.
 - **Paths are relative to the docs' root**: `Plans/auth.md`, not a file
   system path. A path ending in `.md` is a document; any other path is a
   folder.
+- **The title names the file.** "API design" is saved as `api-design.md`, and
+  changing a document's H1 renames its file. Commands print the path a document
+  has: use that one, in links and in what you run next. Links to it from other
+  docs are updated for you. A command given the old path fails and says where
+  the document is now.
 - **Edit sections, not whole documents**, when you change part of a doc:
   `--section "## Heading"` (the heading as written) keeps everyone else's
   edits to the rest of it.
 - **Use `--agent`** when you parse the output: JSON, no color. Errors come back
-  as `{"error": {"kind", "message"}}` on stderr.
+  as `{"error": {"kind", "message"}}` on stderr (with `moved_to` when the
+  document has another path now).
 - **No docs yet?** If a command says the project has no docs, tell the user (or
   mention it in your handoff) rather than writing the doc into the repo.
   Setting docs up is the user's call.
@@ -87,8 +93,8 @@ shelbi docs log Plans/auth.md -n 5            # who changed it, and when
 ### Write
 
 ```sh
-# A new plan. The H1 comes from --title (or the file name).
-shelbi docs new Plans/auth.md --title "Auth" --content "## Context
+# A new plan, named after its title: this prints "Created document: Plans/auth.md".
+shelbi docs new Plans/ --title "Auth" --content "## Context
 
 Why we're doing this.
 
@@ -99,7 +105,7 @@ Why we're doing this.
 - [ ] Session expiry"
 
 # Long content: pipe it in.
-cat draft.md | shelbi docs new Plans/auth.md
+cat draft.md | shelbi docs new Plans/ --title "Auth"
 
 # Replace one section's body (its heading stays).
 shelbi docs write Plans/auth.md --section "## Design" --content "Use short-lived tokens."
@@ -108,7 +114,8 @@ shelbi docs write Plans/auth.md --section "## Design" --content "Use short-lived
 shelbi docs append Plans/auth.md --section "## Decisions" \
   --content "- Tokens expire after 15 minutes (agreed with the user, 2026-11-27)."
 
-# Replace the whole text (frontmatter and H1 kept unless the content has its own).
+# Replace the whole text (frontmatter and H1 kept unless the content has its own;
+# a new H1 renames the file, and the command prints the new path).
 cat auth.md | shelbi docs write Plans/auth.md
 
 shelbi docs new Research                      # a folder
@@ -117,8 +124,9 @@ shelbi docs mv Plans/a.md Plans/b.md          # rename
 shelbi docs rm Plans/old.md                   # stays in the history
 ```
 
-`new` refuses a path that exists, and `write` needs one that does: read first,
-then pick the command.
+`new` never writes over a document: a title whose name is taken gets a free one
+(`auth-1.md`), so search first and extend the doc that is there. `write` needs a
+document that exists.
 
 ### Task lists
 

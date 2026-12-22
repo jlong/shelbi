@@ -29,6 +29,8 @@ pub(crate) struct FakeDocs {
     pub conflicts: BTreeMap<String, DocsConflict>,
     /// The docs' root folder the status names.
     pub root: String,
+    /// Where the documents renamed since went, by the path they had.
+    pub moved: BTreeMap<String, String>,
 }
 
 impl FakeDocs {
@@ -51,6 +53,7 @@ impl FakeDocs {
             refuse_init: None,
             conflicts: BTreeMap::new(),
             root: "/tmp/docs".into(),
+            moved: BTreeMap::new(),
         }
     }
 
@@ -120,7 +123,14 @@ impl FakeDocs {
 
     fn answer(&mut self, req: DocsRequest) -> DocsReply {
         self.asked.push(req.clone());
-        let missing = |p: &str| DocsReply::failed(FailureKind::NotFound, format!("no `{p}`"));
+        let moved = self.moved.clone();
+        let missing = |p: &str| {
+            let mut reply = DocsReply::failed(FailureKind::NotFound, format!("no `{p}`"));
+            if let DocsReply::Failed(f) = &mut reply {
+                f.moved_to = moved.get(p).cloned();
+            }
+            reply
+        };
         match req {
             DocsRequest::Init => {
                 if let Some(refused) = self.refuse_init.take() {
@@ -138,8 +148,22 @@ impl FakeDocs {
                 None => missing(&path),
             },
             DocsRequest::Write { path, content, .. } => {
-                self.docs.insert(path, content);
-                DocsReply::Done
+                // Named after its title, as the hub does.
+                let title = content.lines().find_map(|l| l.strip_prefix("# ").map(slug)).unwrap_or_default();
+                let at = join(parent_of(&path).unwrap_or_default(), &format!("{title}.md"));
+                if self.docs.get(&path).is_some_and(|was| was.lines().next() == content.lines().next()) {
+                    self.docs.insert(path, content);
+                    return DocsReply::Done;
+                }
+                self.docs.remove(&path);
+                self.docs.insert(at.clone(), content);
+                self.moved.insert(path, at.clone());
+                DocsReply::Saved { path: at, why: None }
+            }
+            DocsRequest::New { path, title: Some(title), .. } if path.is_empty() || path.ends_with('/') => {
+                let path = format!("{path}{}.md", slug(&title));
+                self.docs.insert(path.clone(), format!("# {title}\n"));
+                DocsReply::Saved { path, why: None }
             }
             DocsRequest::New { path, .. } if path.ends_with(".md") => {
                 let title = path.rsplit('/').next().unwrap().trim_end_matches(".md").to_string();
@@ -198,6 +222,10 @@ impl FakeDocs {
             other => DocsReply::failed(FailureKind::Failed, format!("the fake doesn't do {other:?}")),
         }
     }
+}
+
+fn slug(title: &str) -> String {
+    title.to_lowercase().replace(' ', "-")
 }
 
 fn node(path: &str, name: &str, title: &str, kind: NodeKind, children: Vec<DocsNode>) -> DocsNode {
@@ -327,14 +355,17 @@ fn n_and_capital_n_make_a_document_and_a_folder_in_the_selected_folder() {
     page.tree.select_path("Plans/awareness.md");
     page.handle_tree_key(ch('n'));
     assert!(page.typing());
-    typed(&mut page, "roadmap");
+    typed(&mut page, "Our roadmap");
     page.handle_tree_key(key(KeyCode::Enter));
     settle(&mut page);
-    assert!(asked(&docs).iter().any(|r| matches!(r, DocsRequest::New { path, .. } if path == "Plans/roadmap.md")));
+    // Asked for by title: the hub names the file.
+    assert!(asked(&docs).iter().any(
+        |r| matches!(r, DocsRequest::New { path, title: Some(t), .. } if path == "Plans/" && t == "Our roadmap")
+    ));
     // The new document is selected and open.
-    assert_eq!(page.tree.selected_path(), Some("Plans/roadmap.md"));
+    assert_eq!(page.tree.selected_path(), Some("Plans/our-roadmap.md"));
     settle(&mut page);
-    assert_eq!(page.doc_path(), Some("Plans/roadmap.md"));
+    assert_eq!(page.doc_path(), Some("Plans/our-roadmap.md"));
 
     page.tree.select_path("Research");
     page.handle_tree_key(ch('N'));
@@ -448,10 +479,67 @@ fn e_edits_a_copy_and_the_save_goes_through_the_hub() {
         content: "# OpenCode integration\n\nRewritten.\n".into(),
         section: None,
         by: Author::Person,
+        save: SaveKind::Edited,
     }));
     assert_eq!(page.note(), Some("Saved Plans/opencode.md"));
     assert_eq!(page.doc_content(), Some("# OpenCode integration\n\nRewritten.\n"));
     assert!(!file.exists(), "the copy is cleaned up");
+}
+
+#[test]
+fn an_edited_title_renames_the_file_and_the_page_stays_on_it() {
+    let (docs, mut page) = opened();
+    page.tree.select_path("Plans/opencode.md");
+    page.handle_tree_key(ch('e'));
+    settle(&mut page);
+    let edit = page.take_edit().expect("an edit for the editor");
+    std::fs::write(&edit.file, "# OpenCode support\n\nRewritten.\n").unwrap();
+    page.finish_edit(edit, Ok(()));
+    settle(&mut page);
+    settle(&mut page);
+    assert_eq!(page.note(), Some("Saved as Plans/opencode-support.md, for its title"));
+    assert_eq!(page.doc_path(), Some("Plans/opencode-support.md"));
+    assert_eq!(page.doc_content(), Some("# OpenCode support\n\nRewritten.\n"));
+    assert_eq!(page.tree.selected_path(), Some("Plans/opencode-support.md"));
+    assert!(!docs.lock().unwrap().docs.contains_key("Plans/opencode.md"));
+
+    // A link to the old path (an issue's) leads to it too.
+    page.open_doc("README.md");
+    settle(&mut page);
+    page.reveal("Plans/opencode.md");
+    settle(&mut page);
+    settle(&mut page);
+    assert_eq!(page.doc_path(), Some("Plans/opencode-support.md"));
+    assert_eq!(page.doc_content(), Some("# OpenCode support\n\nRewritten.\n"));
+}
+
+/// Renamed elsewhere (an agent's new title, the desktop's) while it is open,
+/// and while it is out in the editor.
+#[test]
+fn a_document_renamed_elsewhere_stays_open_and_its_edit_follows_it() {
+    let (docs, mut page) = opened();
+    page.tree.select_path("Plans/opencode.md");
+    page.handle_tree_key(ch('e'));
+    settle(&mut page);
+    let edit = page.take_edit().expect("an edit for the editor");
+    {
+        let mut docs = docs.lock().unwrap();
+        let text = docs.docs.remove("Plans/opencode.md").unwrap();
+        docs.docs.insert("Plans/agents.md".into(), text);
+        docs.moved.insert("Plans/opencode.md".into(), "Plans/agents.md".into());
+    }
+    let moves = [DocsMove { from: "Plans/opencode.md".into(), to: "Plans/agents.md".into() }];
+    page.changed(&["Plans/agents.md".into(), "Plans/opencode.md".into()], &moves);
+    settle(&mut page);
+    assert_eq!(page.doc_path(), Some("Plans/agents.md"));
+    assert_eq!(page.tree.selected_path(), Some("Plans/agents.md"));
+    assert!(page.doc_content().is_some());
+
+    std::fs::write(&edit.file, "# OpenCode integration\n\nFrom the editor.\n").unwrap();
+    page.finish_edit(edit, Ok(()));
+    settle(&mut page);
+    assert_eq!(docs.lock().unwrap().docs["Plans/agents.md"], "# OpenCode integration\n\nFrom the editor.\n");
+    assert!(!docs.lock().unwrap().docs.contains_key("Plans/opencode.md"));
 }
 
 #[test]
@@ -499,11 +587,11 @@ fn a_docs_change_reads_the_tree_and_the_open_document_again() {
         w.docs.insert("Added.md".into(), "# Added\n".into());
     }
     // Some other document: the tree, not the open one.
-    page.changed(&["Added.md".to_string()]);
+    page.changed(&["Added.md".to_string()], &[]);
     settle(&mut page);
     assert!(titles(&page).contains(&"Added".to_string()));
     assert!(!page.doc_content().unwrap().contains("agent"));
-    page.changed(&["README.md".to_string()]);
+    page.changed(&["README.md".to_string()], &[]);
     settle(&mut page);
     assert!(page.doc_content().unwrap().contains("Edited by an agent."));
 }
@@ -650,6 +738,7 @@ fn a_failed_setup_says_where_and_offers_back_and_try_again() {
             kind: FailureKind::Failed,
             message: "git fetch took longer than 120s".into(),
             setup: Some(setup),
+            moved_to: None,
         });
     };
     refuse();
@@ -876,7 +965,7 @@ fn a_refused_apply_keeps_the_inspector_with_the_reason() {
     let shown = drawn(&mut page, 120, 30, true);
     assert!(shown.contains("changed since its conflict was read"), "{shown}");
     // The hub's change re-reads the sides.
-    page.changed(&["Plans/opencode.md".to_string()]);
+    page.changed(&["Plans/opencode.md".to_string()], &[]);
     settle(&mut page);
     assert!(page.inspector().unwrap().conflict().ours.as_deref().unwrap().contains("New."));
 }

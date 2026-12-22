@@ -8,7 +8,8 @@
 //! Paths are docs-relative with `/` separators, `""` the root, as the hub
 //! answers them ([`crate::docs::DocsNode::path`]).
 
-use crate::docs::{NodeKind, DocsNode};
+use crate::docs::{Author, DocsNode, DocsReply, DocsRequest, NodeKind};
+use crate::docs_sub::DocsMove;
 
 /// The name a new document starts with (the title a rename then replaces).
 pub const NEW_DOCUMENT: &str = "Untitled";
@@ -244,6 +245,57 @@ pub fn moved(path: &str, from: &str, to: &str) -> String {
     }
 }
 
+/// Where the document at `path` is after `moves` (a hub's announcement), when
+/// one of them took it somewhere else. What keeps an open document open, and
+/// a selected one selected, when its new title renames its file.
+pub fn followed(path: &str, moves: &[DocsMove]) -> Option<String> {
+    let now = moves.iter().fold(path.to_string(), |at, m| moved(&at, &m.from, &m.to));
+    (now != path).then_some(now)
+}
+
+/// The request for a new document titled `title` in `folder` (`""` the root):
+/// the hub names its file after the title and answers where it is
+/// ([`created_at`]).
+pub fn new_titled(folder: &str, title: &str, by: Author) -> DocsRequest {
+    let folder = folder.trim_matches('/');
+    DocsRequest::New {
+        path: if folder.is_empty() { String::new() } else { format!("{folder}/") },
+        content: None,
+        title: Some(typed_title(title)),
+        by,
+    }
+}
+
+/// The title typed for a new document. One typed as a file name loses its
+/// `.md`.
+pub fn typed_title(typed: &str) -> String {
+    split_ext(typed.trim()).0.to_string()
+}
+
+/// `content`, a document just made, titled `title`: its H1 replaced (the first
+/// line that isn't blank), or one put at the top.
+pub fn retitled(content: &str, title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = content.trim_start();
+    let rest = match body.strip_prefix("# ") {
+        Some(_) => body.split_once('\n').map_or("", |(_, rest)| rest),
+        None if body.is_empty() => "",
+        None => return format!("# {title}\n\n{body}"),
+    };
+    format!("# {title}\n{rest}")
+}
+
+/// Where [`new_titled`]'s document is, or why there's none.
+pub fn created_at(reply: DocsReply) -> Result<String, String> {
+    match reply {
+        DocsReply::Saved { path, .. } => Ok(path),
+        DocsReply::Failed(f) => Err(f.message),
+        // An older hub made (or had) the folder, and no document.
+        DocsReply::Done => Err("this project's hub is too old to name a document after its title; update its Shelbi".into()),
+        other => Err(format!("the hub answered something else: {other:?}")),
+    }
+}
+
 /// How many documents `nodes` hold, folders' included.
 pub fn document_count(nodes: &[DocsNode]) -> usize {
     nodes
@@ -362,5 +414,34 @@ mod tests {
         assert_eq!(moved("Plansx/a.md", "Plans", "Docs"), "Plansx/a.md");
         assert_eq!(document_count(&docs()), 4);
         assert_eq!(first_level_folders(&docs()), vec!["Plans", "Research"]);
+    }
+
+    #[test]
+    fn a_path_follows_the_moves_that_took_it() {
+        let m = |from: &str, to: &str| DocsMove { from: from.into(), to: to.into() };
+        let moves = [m("Plans/a.md", "Plans/b.md"), m("Plans", "Archive")];
+        assert_eq!(followed("Plans/a.md", &moves).as_deref(), Some("Archive/b.md"));
+        assert_eq!(followed("Plans/c.md", &moves).as_deref(), Some("Archive/c.md"));
+        assert_eq!(followed("README.md", &moves), None);
+    }
+
+    #[test]
+    fn a_new_documents_title_replaces_its_first() {
+        assert_eq!(retitled("# Untitled\n", " API  design "), "# API design\n");
+        assert_eq!(retitled("# Untitled\n\nBody.\n", "A"), "# A\n\nBody.\n");
+        assert_eq!(retitled("Body.\n", "A"), "# A\n\nBody.\n");
+        assert_eq!(retitled("", "A"), "# A\n");
+    }
+
+    #[test]
+    fn a_new_document_is_asked_for_by_title() {
+        let ask = |folder: &str, title: &str| match new_titled(folder, title, Author::Person) {
+            DocsRequest::New { path, title, .. } => (path, title.unwrap()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ask("Plans", " API design "), ("Plans/".to_string(), "API design".to_string()));
+        assert_eq!(ask("", "roadmap.md"), (String::new(), "roadmap".to_string()));
+        assert_eq!(created_at(DocsReply::Saved { path: "a.md".into(), why: None }).as_deref(), Ok("a.md"));
+        assert!(created_at(DocsReply::Done).unwrap_err().contains("too old"));
     }
 }

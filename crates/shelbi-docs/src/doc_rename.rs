@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::fs::paths::{sanitize_file_name_with_style, unique_document_filename, NameStyle};
-use crate::fs::settings::{FileNameStyle, SpaceSettings};
+use crate::fs::settings::{load_space_settings, FileNameStyle, SpaceSettings};
 use crate::fs::FsError;
 
 /// The built-in "never rename these files" list, used until a space saves its
@@ -76,8 +76,24 @@ impl Policy {
         }
     }
 
+    /// The policy of the docs at `root`, from their settings on disk; the
+    /// defaults when they have none. Settings that don't parse turn renaming
+    /// off: they may say so, and a wrong rename is worse than none.
+    ///
+    /// Shelbi addition.
+    pub fn load(root: &Path) -> Self {
+        match load_space_settings(root) {
+            Ok(settings) => Self::from_settings(Some(&settings), false),
+            Err(FsError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self {
+                enabled: false,
+                ..Self::default()
+            },
+        }
+    }
+
     /// Whether `path`'s file name is on the never-rename list.
-    fn is_ignored(&self, path: &Path) -> bool {
+    pub fn is_ignored(&self, path: &Path) -> bool {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
@@ -108,15 +124,47 @@ pub fn target_path(markdown: &str, current: &Path, policy: &Policy) -> Option<Pa
     if !policy.enabled || policy.is_ignored(current) {
         return None;
     }
-    let title = heading(markdown)?;
-    let base = sanitize_file_name_with_style(&title, policy.style);
-    if base.is_empty() {
+    let folder = current.parent()?;
+    let base = file_stem_for(&heading(markdown)?, policy.style);
+    // Names that differ only in case are one file on macOS and Windows, and
+    // git there doesn't see the rename: other machines would keep the old
+    // name. The name already says the title.
+    let named = current.file_name()?.to_string_lossy();
+    if named.to_lowercase() == format!("{base}.md").to_lowercase() {
         return None;
     }
-    let folder = current.parent()?;
     let stem = unique_document_filename(&base, folder, Some(current));
     let target = folder.join(format!("{stem}.md"));
     (target != current).then_some(target)
+}
+
+/// The longest file name stem a title makes, in bytes. File systems refuse
+/// names past 255, and a heading can be a whole sentence.
+const MAX_STEM: usize = 120;
+
+/// The file name (without `.md`) for `title`, before looking at which names
+/// are taken.
+pub fn file_stem_for(title: &str, style: NameStyle) -> String {
+    let base = sanitize_file_name_with_style(title, style);
+    if base.len() <= MAX_STEM {
+        return base;
+    }
+    let mut end = MAX_STEM;
+    while !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    // At a word's end when there is one.
+    let cut = base[..end].rfind(['-', ' ']).filter(|&at| at > 0).unwrap_or(end);
+    base[..cut].trim_end_matches(['-', ' ']).to_string()
+}
+
+/// A free path in `folder` for a new document titled `title`, whatever the
+/// policy says about renaming: the caller has no other name for it.
+///
+/// Shelbi addition.
+pub fn path_for_title(title: &str, folder: &Path, policy: &Policy) -> PathBuf {
+    let stem = unique_document_filename(&file_stem_for(title, policy.style), folder, None);
+    folder.join(format!("{stem}.md"))
 }
 
 /// Rename the document at `current` after the H1 in `markdown`, if the policy
@@ -140,22 +188,36 @@ pub fn rename_to_heading(
     Ok(target)
 }
 
-/// The document's H1, skipping a leading frontmatter block.
+/// The document's H1, skipping a leading frontmatter block and fenced code.
 ///
 /// Only a leading `---` opens frontmatter; a `---` later in the document is a
 /// horizontal rule, and treating it as a delimiter would swallow the body.
-fn heading(markdown: &str) -> Option<String> {
-    let mut lines = markdown.lines().peekable();
-    if lines.peek().map(|l| l.trim()) == Some("---") {
-        lines.next();
-        for line in lines.by_ref() {
-            if line.trim() == "---" {
-                break;
-            }
-        }
-    }
-    for line in lines {
+///
+/// Shelbi change: a `# ` line in a fenced code block is a shell comment, not a
+/// title, so a document without an H1 isn't renamed after one.
+pub fn heading(markdown: &str) -> Option<String> {
+    let mut in_frontmatter = false;
+    let mut fence: Option<(char, usize)> = None;
+    for (n, line) in markdown.lines().enumerate() {
         let trimmed = line.trim();
+        if in_frontmatter {
+            in_frontmatter = trimmed != "---";
+            continue;
+        }
+        if n == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if let Some(open) = fence {
+            if closes_fence(trimmed, open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = opens_fence(trimmed) {
+            fence = Some(open);
+            continue;
+        }
         if let Some(title) = trimmed.strip_prefix("# ") {
             let title = title.trim();
             if !title.is_empty() {
@@ -164,6 +226,19 @@ fn heading(markdown: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The fence `line` opens: its character and how many of them.
+pub(crate) fn opens_fence(line: &str) -> Option<(char, usize)> {
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let count = line.chars().take_while(|c| *c == mark).count();
+    // An info string can't hold backticks: that is inline code.
+    (count >= 3 && (mark == '~' || !line[count..].contains('`'))).then_some((mark, count))
+}
+
+/// Whether `line` closes the fence `open`.
+pub(crate) fn closes_fence(line: &str, (mark, count): (char, usize)) -> bool {
+    line.chars().all(|c| c == mark) && line.chars().count() >= count
 }
 
 #[cfg(test)]
@@ -408,5 +483,57 @@ mod tests {
         let policy = Policy::from_settings(Some(&settings), false);
         let kept = rename_to_heading("# New Name\n", &current, &policy).unwrap();
         assert_eq!(kept, current);
+    }
+
+    #[test]
+    fn a_comment_in_a_code_block_is_not_a_title() {
+        let dir = TempDir::new("fence");
+        let current = dir.write("setup.md", "");
+        let policy = Policy::default();
+        assert_eq!(target_path("Run:\n\n```sh\n# install it\nmake\n```\n", &current, &policy), None);
+        assert_eq!(target_path("~~~\n```\n# still code\n~~~\n", &current, &policy), None);
+        assert_eq!(
+            target_path("```sh\n# no\n```\n\n# Real Title\n", &current, &policy),
+            Some(dir.join("real-title.md"))
+        );
+    }
+
+    #[test]
+    fn a_name_that_differs_only_in_case_stays() {
+        let dir = TempDir::new("caseonly");
+        let current = dir.write("API-Design.md", "");
+        assert_eq!(target_path("# API design\n", &current, &Policy::default()), None);
+    }
+
+    #[test]
+    fn a_name_taken_in_another_case_is_taken() {
+        // They would be one file on a Mac that pulls both.
+        let dir = TempDir::new("casetaken");
+        dir.write("My-Notes.md", "someone else");
+        let current = dir.write("old.md", "");
+        assert_eq!(
+            target_path("# My notes\n", &current, &Policy::default()),
+            Some(dir.join("my-notes-1.md"))
+        );
+        assert_eq!(path_for_title("My notes", &dir.0, &Policy::default()), dir.join("my-notes-1.md"));
+    }
+
+    #[test]
+    fn a_long_title_makes_a_name_a_file_system_takes() {
+        let title = "word ".repeat(100);
+        let stem = file_stem_for(&title, NameStyle::KebabCase);
+        assert!(stem.len() <= MAX_STEM && stem.ends_with("-word"), "{stem}");
+        assert!(file_stem_for(&"é".repeat(300), NameStyle::KebabCase).len() <= MAX_STEM);
+    }
+
+    #[test]
+    fn settings_that_do_not_parse_turn_renaming_off() {
+        let dir = TempDir::new("badsettings");
+        assert!(Policy::load(&dir.0).enabled, "no settings: the defaults");
+        std::fs::create_dir_all(dir.join(".contextstore")).unwrap();
+        dir.write(".contextstore/settings.yml", "name: Demo\nsyncFileNameWithHeading: false\n");
+        assert!(!Policy::load(&dir.0).enabled);
+        dir.write(".contextstore/settings.yml", "name: [\n");
+        assert!(!Policy::load(&dir.0).enabled);
     }
 }

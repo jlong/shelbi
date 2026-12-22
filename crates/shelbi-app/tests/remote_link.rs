@@ -181,7 +181,7 @@ fn a_reopened_docs_stream_says_it_reconnected() {
     sub.write_all(b"{\"change\":\"docs\",\"project\":\"demo\",\"paths\":[\"a.md\"],\"source\":\"pull\"}\n").unwrap();
     assert_eq!(
         wakes.recv_timeout(WAIT).unwrap(),
-        DocsWake::Changed { paths: vec!["a.md".into()], source: "pull".into() },
+        DocsWake::Changed { paths: vec!["a.md".into()], source: "pull".into(), moves: Vec::new() },
         "the first open sends no wake of its own"
     );
 

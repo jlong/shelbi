@@ -39,8 +39,8 @@ pub enum ChangeWake {
     Reload { reason: String },
     /// Documents of the project's docs changed (docs-relative `paths`): a
     /// client showing the Documentation reads its tree and open document again. Not a
-    /// board change.
-    Docs { paths: Vec<String> },
+    /// board change. `moves` are the ones that are somewhere else now.
+    Docs { paths: Vec<String>, moves: Vec<shelbi_state::DocsMove> },
     /// The project's docs sync status is now `status` (`synced`, `syncing`,
     /// `pending`, `offline`, `conflict`, `error <detail>`, `setting-up`).
     DocsStatus { status: String },
@@ -277,7 +277,7 @@ fn wake_for(line: &[u8], project: &str) -> Option<ChangeWake> {
     match change {
         ChangeNotification::Board { .. } => Some(ChangeWake::Board),
         ChangeNotification::Workspace { workspace, .. } => Some(ChangeWake::Workspace(workspace)),
-        ChangeNotification::Docs { paths, .. } => Some(ChangeWake::Docs { paths }),
+        ChangeNotification::Docs { paths, moves, .. } => Some(ChangeWake::Docs { paths, moves }),
         ChangeNotification::DocsStatus { status, .. } => Some(ChangeWake::DocsStatus { status }),
         _ => None,
     }
@@ -343,7 +343,7 @@ mod tests {
     fn docs_changes_wake_the_docs_not_the_board() {
         let docs = br#"{"change":"docs","project":"demo","paths":["Plans/a.md"],"source":"agent"}"#;
         let wake = wake_for(docs, "demo").unwrap();
-        assert_eq!(wake, ChangeWake::Docs { paths: vec!["Plans/a.md".into()] });
+        assert_eq!(wake, ChangeWake::Docs { paths: vec!["Plans/a.md".into()], moves: Vec::new() });
         assert!(wake.is_docs());
         let status = br#"{"change":"docs-status","project":"demo","status":"syncing"}"#;
         assert_eq!(wake_for(status, "demo"), Some(ChangeWake::DocsStatus { status: "syncing".into() }));

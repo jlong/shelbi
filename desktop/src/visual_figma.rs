@@ -3198,6 +3198,7 @@ impl Run {
                 let wake = shelbi_app::docs_sub::DocsWake::Changed {
                     paths: vec!["Plans/opencode-integration.md".into()],
                     source: "agent".into(),
+                    moves: Vec::new(),
                 };
                 docs.update(cx, |v, cx| v.woke(vec![wake], window, cx));
             })

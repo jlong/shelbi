@@ -98,6 +98,7 @@ fn a_failure_names_the_step_and_the_reason() {
         kind: FailureKind::Failed,
         message: "couldn't set up the docs: git fetch took longer than 120s".into(),
         setup: Some(failed_at_github()),
+        moved_to: None,
     });
     assert_eq!(p.replied(&reply), Outcome::Failed);
     assert!(p.failed() && !p.busy());

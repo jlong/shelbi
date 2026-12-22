@@ -26,6 +26,7 @@
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, Hsla, ScrollHandle, SharedString, Window};
 use shelbi_app::docs::{Author, DocsReply, DocsRequest};
 use shelbi_app::docs_conflict::{context_shown, hidden_label, notice, Hunk, Inspector, Side, DOC_NOTICE};
+use shelbi_app::docs_sub::DocsMove;
 use shelbi_app::docs_tree_edit as edit;
 
 use super::DocsView;
@@ -154,8 +155,13 @@ impl DocsView {
             };
             pane.applying = false;
             match reply {
-                DocsReply::Done => {
+                DocsReply::Done | DocsReply::Saved { .. } => {
                     this.conflict = None;
+                    if let DocsReply::Saved { path: now, .. } = reply {
+                        // Settled on another title, which names the file.
+                        this.follow_moves(&[DocsMove { from: path.clone(), to: now }], window, cx);
+                        this.read_tree(window, cx);
+                    }
                     this.read_status(window, cx);
                     if this.open.as_deref() == Some(path.as_str()) {
                         this.read_doc(window, cx);

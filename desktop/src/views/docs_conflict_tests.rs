@@ -124,6 +124,7 @@ fn a_refused_apply_says_why_and_a_change_reads_the_sides_again(cx: &mut TestAppC
     let wake = DocsWake::Changed {
         paths: vec![DOC.into()],
         source: "local".into(),
+        moves: Vec::new(),
     };
     t.update(|v, window, cx| v.woke(vec![wake], window, cx));
     let ours = t.read(|v| v.inspector().unwrap().conflict().ours.clone()).unwrap();

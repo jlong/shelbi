@@ -68,9 +68,38 @@ The docs are the same folder a ContextStore space is, so either one opens them:
 
 Folders sort by the order saved in the settings, then by name. Documents sort
 with the pinned ones first (one named after its folder, then `README.md`, then
-`index.md` or `overview.md`) and the rest by name. Renaming a document's title
-renames its file when the docs' settings say so, except for `README.md`,
-`AGENTS.md`, `CLAUDE.md` and `index.md`.
+`index.md` or `overview.md`) and the rest by name.
+
+### Names follow titles
+
+A document's file is named after its title: "API design" is `api-design.md`.
+Create one by its title, in either app or with
+`shelbi docs new Plans/ --title "API design"`, and Shelbi picks the name, adding
+a number when it's taken. Change the title later, and the file is renamed to
+match. While you type a new title in the desktop app, the rename waits until you
+pause.
+
+- **Links keep working.** Links to the document from the other docs are updated
+  with it. An old path, in an issue say, still leads to the document in the
+  apps, and `shelbi docs` says where it is now. Its history follows it
+  (`shelbi docs log`).
+- **Existing documents keep their names** until their title changes. Updating
+  Shelbi renames nothing.
+- **Edits made outside Shelbi rename nothing**: neither an edit to a file in the
+  docs' folder, nor a change that arrives with a sync.
+- **Two machines** can give one document different titles before they sync. It
+  then keeps the name that was pushed first, and the texts are merged like any
+  other edit.
+- `README.md`, `AGENTS.md`, `CLAUDE.md` and `index.md` are never renamed, nor is
+  a document with no title.
+
+Three settings in the docs' `.contextstore/settings.yml` change this:
+
+| Setting | Meaning |
+| --- | --- |
+| `syncFileNameWithHeading` | `false` keeps a file's name when its title changes. `true` by default. |
+| `fileNameStyle` | How a title is spelled as a file name: `kebabCase` (the default), `camelCase` or `original`. |
+| `renameIgnoredFiles` | File names that are never renamed, in place of the four above. |
 
 ## Sync
 
@@ -113,8 +142,8 @@ main area.
 
 Open it with **Documentation** in the sidebar (📖). The arrow keys (or `j`, `k`, `h`,
 `l`) move through the tree and open and close folders, `Enter` opens a
-document, `/` filters, and `Esc` goes back to the sidebar. `n` makes a document
-and `N` a folder in the selected folder, `r` renames, `m` moves to another
+document, `/` filters, and `Esc` goes back to the sidebar. `n` asks for a title
+and makes a document, and `N` makes a folder, in the selected folder, `r` renames, `m` moves to another
 folder, and `d` deletes after you confirm with `y`.
 
 A document shows as rendered Markdown in the main area, where the arrow keys,
@@ -128,7 +157,8 @@ your copy is.
 
 Open it with **Documentation** in the sidebar, or press `⌘D` (`Ctrl+Shift+D` on Linux) from anywhere in the window. The tree works like an editor's file
 tree: click or press `Enter` to open, rename in place, drag to move or reorder,
-and right-click for New Document, New Folder, Rename, Move and Delete. A
+and right-click for New Document, New Folder, Rename, Move and Delete. The name
+you type for a new document is its title. A
 document opens for editing in place and saves as you type (`⌘S` saves at
 once). If it changes elsewhere while you have unsaved edits, a bar asks whether
 to reload it or keep yours; with no unsaved edits it simply updates.
@@ -151,7 +181,7 @@ on Claude Code, Codex and OpenCode alike, the **`shelbi-docs` skill**: what the
 docs are, when to read it, when to write it, and the `shelbi docs` commands. The
 shipped agent preamble adds a short `## Documentation` section that points at it, and
 the orchestrator's instructions add one rule: **plans go in the docs**, made
-with `shelbi docs new Plans/<name>.md`, never as a file in the repo.
+with `shelbi docs new Plans/ --title "<title>"`, never as a file in the repo.
 
 In practice:
 

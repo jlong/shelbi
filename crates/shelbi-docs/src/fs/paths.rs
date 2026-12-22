@@ -272,19 +272,20 @@ pub fn sanitize_file_name_with_style(name: &str, style: NameStyle) -> String {
 /// optional `exclude` URL is treated as "already mine" — useful when
 /// renaming.
 pub fn unique_document_filename(base: &str, folder: &Path, exclude: Option<&Path>) -> String {
-    let candidate = folder.join(format!("{base}.md"));
-    if !candidate.exists() || exclude.map(|e| e == candidate).unwrap_or(false) {
+    // Shelbi change: names compare without case, whatever this file system
+    // does. `API.md` and `api.md` are one file on a Mac that pulls both.
+    let taken: std::collections::HashSet<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| exclude != Some(e.path().as_path()))
+        .map(|e| e.file_name().to_string_lossy().to_lowercase())
+        .collect();
+    let free = |stem: &str| !taken.contains(&format!("{stem}.md").to_lowercase());
+    if free(base) {
         return base.to_string();
     }
-    let mut counter = 1usize;
-    loop {
-        let trial_name = format!("{base}-{counter}");
-        let trial = folder.join(format!("{trial_name}.md"));
-        if !trial.exists() || exclude.map(|e| e == trial).unwrap_or(false) {
-            return trial_name;
-        }
-        counter += 1;
-    }
+    (1usize..).map(|n| format!("{base}-{n}")).find(|stem| free(stem)).unwrap_or_default()
 }
 
 /// Public-API wrapper around the crate-private `atomic_write` helper

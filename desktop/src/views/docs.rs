@@ -67,8 +67,8 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use shelbi_app::settings::store::Store;
 use shelbi_app::settings::docs::{self as wk, Ask, Tone};
 use shelbi_app::source::ProjectHandle;
-use shelbi_app::docs::{Author, NodeKind, SyncOp, DocsReply, DocsRequest, DocsStatus};
-use shelbi_app::docs_sub::{DocsWake, SyncWatch};
+use shelbi_app::docs::{Author, DocsFailure, DocsReply, DocsRequest, DocsStatus, FailureKind, NodeKind, SaveKind, SyncOp};
+use shelbi_app::docs_sub::{DocsMove, DocsWake, SyncWatch};
 use shelbi_app::docs_tree::{TreeRow, DocsTree};
 use shelbi_app::docs_tree_edit::{self as edit, DropAt};
 
@@ -151,6 +151,8 @@ struct Rename {
     path: String,
     input: Entity<InputState>,
     error: Option<String>,
+    /// A document just made: what's typed is its title, which names its file.
+    titles: bool,
     _sub: Subscription,
 }
 
@@ -533,8 +535,9 @@ impl DocsView {
         let mut log = false;
         for wake in wakes {
             match wake {
-                DocsWake::Changed { paths, source } => {
+                DocsWake::Changed { paths, source, moves } => {
                     tree = true;
+                    self.follow_moves(&moves, window, cx);
                     self.conflict_changed(&paths, window, cx);
                     if self.open.as_ref().is_some_and(|open| paths.iter().any(|p| p == open)) {
                         doc = true;
@@ -675,11 +678,8 @@ impl DocsView {
             }
             match self.open.clone() {
                 Some(open) if self.tree.select_path(&open) => self.read_doc(window, cx),
-                Some(open) => {
-                    self.notice = Some(format!("There's no {open} in these docs."));
-                    self.close_doc();
-                }
-                None => {}
+                // Below: where it is, or that it's gone.
+                _ => {}
             }
         } else if let Some(path) = self.pending_select.take().or(selected) {
             self.tree.select_path(&path);
@@ -695,14 +695,70 @@ impl DocsView {
         if let Some(path) = self.rename_when_shown.take() {
             if self.tree.select_path(&path) {
                 self.begin_rename(&path, window, cx);
+                let titles = self.tree.node(&path).is_some_and(|n| n.kind == NodeKind::Document);
+                if let Some(rename) = self.rename.as_mut() {
+                    rename.titles = titles;
+                }
             }
         }
-        // The open document went away (removed elsewhere).
-        if self.open.as_ref().is_some_and(|p| self.tree.node(p).is_none()) {
-            self.close_doc();
-            cx.emit(DocsEvent::Remember);
+        // The open document isn't where it was: removed elsewhere, or renamed.
+        if let Some(path) = self.open.clone().filter(|p| self.tree.node(p).is_none()) {
+            self.find_open(path, first, window, cx);
         }
         cx.notify();
+    }
+
+    /// The tree doesn't show the open document at `path`: ask the hub where
+    /// it is and go with it, or close it when it's gone.
+    fn find_open(&mut self, path: String, say: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let req = DocsRequest::Read {
+            path: path.clone(),
+            section: None,
+        };
+        self.request(req, window, cx, move |this, reply, window, cx| {
+            if this.open.as_deref() != Some(path.as_str()) {
+                return;
+            }
+            let DocsReply::Failed(f) = reply else {
+                return;
+            };
+            if let Some(now) = f.moved_to {
+                this.follow_moves(&[DocsMove { from: path, to: now.clone() }], window, cx);
+                this.select_after_reload(now);
+            } else if f.kind == FailureKind::NotFound {
+                if say {
+                    this.notice = Some(format!("There's no {path} in these docs."));
+                }
+                this.close_doc();
+                cx.emit(DocsEvent::Remember);
+            }
+        });
+    }
+
+    /// Documents and folders are somewhere else now: the selection, the open
+    /// folders and the open document go with them. The editor stays, with its
+    /// text, caret and undo, and saves to the new path.
+    pub(super) fn follow_moves(&mut self, moves: &[DocsMove], window: &mut Window, cx: &mut Context<Self>) {
+        if moves.is_empty() {
+            return;
+        }
+        self.tree.follow(moves);
+        for path in [&mut self.pending_select, &mut self.rename_when_shown].into_iter().flatten() {
+            if let Some(now) = edit::followed(path, moves) {
+                *path = now;
+            }
+        }
+        if let Some(now) = self.open.as_deref().and_then(|p| edit::followed(p, moves)) {
+            if let Some(pane) = self.pane.as_mut() {
+                pane.path = now.clone();
+                pane.sync.moved_to(now.clone());
+                pane.title_typed = false;
+            }
+            self.open = Some(now);
+            self.apply_image_base(cx);
+            self.read_doc(window, cx);
+        }
+        cx.emit(DocsEvent::Remember);
     }
 
     fn read_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -719,6 +775,9 @@ impl DocsView {
             }
             match reply {
                 DocsReply::Doc { content, .. } => this.take_doc(path, content, window, cx),
+                DocsReply::Failed(DocsFailure { moved_to: Some(now), .. }) => {
+                    this.follow_moves(&[DocsMove { from: path, to: now }], window, cx)
+                }
                 DocsReply::Failed(f) => this.doc = Some(Err(f.message)),
                 other => this.doc = Some(Err(format!("the hub answered {other:?}"))),
             }
@@ -810,8 +869,9 @@ impl DocsView {
         cx.notify();
     }
 
-    /// Make a document (or a folder) in the selected folder and rename it
-    /// in place once the tree shows it.
+    /// Make a document (or a folder) in the selected folder and name it in
+    /// place once the tree shows it: a folder by its name, a document by its
+    /// title ([`Self::title_new`]).
     pub fn create(&mut self, kind: NodeKind, window: &mut Window, cx: &mut Context<Self>) {
         let folder = match &self.menu {
             Some(Menu { path: None, .. }) => String::new(),
@@ -862,6 +922,7 @@ impl DocsView {
             path: path.to_string(),
             input,
             error: None,
+            titles: false,
             _sub: sub,
         });
         cx.notify();
@@ -873,12 +934,22 @@ impl DocsView {
             return;
         };
         let typed = rename.input.read(cx).value().to_string();
-        let path = rename.path.clone();
+        let (path, titles) = (rename.path.clone(), rename.titles);
         let Some(node) = self.tree.node(&path) else {
             self.rename = None;
             cx.notify();
             return;
         };
+        if titles && !typed.trim().is_empty() {
+            let title = edit::typed_title(&typed);
+            let same = title == edit::rename_draft(node);
+            self.end_rename(window, cx);
+            if !same {
+                self.title_new(&path, title, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         match edit::rename_target(node, &typed) {
             Err(why) => {
                 if let Some(r) = self.rename.as_mut() {
@@ -892,6 +963,48 @@ impl DocsView {
             }
         }
         cx.notify();
+    }
+
+    /// Title the document just made at `path`. The hub names its file after
+    /// the title; where the docs don't work that way (their setting is off,
+    /// or the hub is older), the file takes the name as it was typed.
+    fn title_new(&mut self, path: &str, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        let from = path.to_string();
+        let read = DocsRequest::Read {
+            path: from.clone(),
+            section: None,
+        };
+        self.request(read, window, cx, move |this, reply, window, cx| {
+            let content = match reply {
+                DocsReply::Doc { content, .. } => content,
+                DocsReply::Failed(f) => {
+                    this.notice = Some(f.message);
+                    return;
+                }
+                _ => return,
+            };
+            let req = DocsRequest::Write {
+                path: from.clone(),
+                content: edit::retitled(&content, &title),
+                section: None,
+                by: Author::Person,
+                save: SaveKind::Edited,
+            };
+            this.edit(req, window, cx, move |this, reply, window, cx| match reply {
+                DocsReply::Saved { path: now, .. } => this.follow_moves(&[DocsMove { from, to: now }], window, cx),
+                DocsReply::Done => {
+                    let to = this.tree.node(&from).and_then(|n| {
+                        let same = title.eq_ignore_ascii_case(&edit::rename_draft(n));
+                        edit::rename_target(n, &title).ok().flatten().filter(|_| !same)
+                    });
+                    match to {
+                        Some(to) => this.move_path(&from, &to, window, cx),
+                        None => this.read_doc(window, cx),
+                    }
+                }
+                _ => {}
+            });
+        });
     }
 
     /// Close the rename (Esc keeps the old name).
@@ -915,26 +1028,8 @@ impl DocsView {
             if matches!(reply, DocsReply::Failed(_)) {
                 return;
             }
-            let expanded: Vec<String> = this.expanded().iter().map(|p| edit::moved(p, &from, &to)).collect();
-            this.tree.set_expanded(expanded);
-            if let Some(selected) = this.tree.selected_path().map(|p| edit::moved(p, &from, &to)) {
-                this.rename_when_shown = None;
-                this.select_after_reload(selected);
-            }
-            if let Some(open) = this.open.clone() {
-                let now = edit::moved(&open, &from, &to);
-                if now != open {
-                    // The editor stays (with its caret and undo); its saves
-                    // go to the new path.
-                    if let Some(pane) = this.pane.as_mut().filter(|p| p.path == open) {
-                        pane.path = now.clone();
-                        pane.sync.moved_to(now.clone());
-                    }
-                    this.open = Some(now);
-                    this.read_doc(window, cx);
-                }
-            }
-            cx.emit(DocsEvent::Remember);
+            this.rename_when_shown = None;
+            this.follow_moves(&[DocsMove { from, to }], window, cx);
         });
     }
 
@@ -1052,15 +1147,8 @@ impl DocsView {
                 };
                 self.edit(req, window, cx, move |this, reply, window, cx| {
                     if !matches!(reply, DocsReply::Failed(_)) {
-                        if let Some(open) = this.open.clone() {
-                            let now = edit::moved(&open, &from, &to);
-                            if now != open {
-                                this.open = Some(now);
-                                this.read_doc(window, cx);
-                            }
-                        }
-                        this.select_after_reload(to.clone());
-                        cx.emit(DocsEvent::Remember);
+                        this.follow_moves(&[DocsMove { from, to: to.clone() }], window, cx);
+                        this.select_after_reload(to);
                     }
                     then_order(this, reply, window, cx);
                 });
@@ -2165,7 +2253,7 @@ pub(crate) mod fake {
     use std::sync::{Arc, Mutex};
 
     use shelbi_app::settings::docs::Ask;
-    use shelbi_app::docs::{NodeKind, SyncState, DocsCommit, DocsNode, DocsReply, DocsRequest, DocsStatus};
+    use shelbi_app::docs::{NodeKind, SaveKind, SyncState, DocsCommit, DocsNode, DocsReply, DocsRequest, DocsStatus};
     use shelbi_app::docs_tree_edit as edit;
 
     /// A hub over a flat list of entries (`Plans/a.md`, `Plans`), answering
@@ -2185,6 +2273,13 @@ pub(crate) mod fake {
         pub refuse_writes: Option<String>,
         /// Held documents' sides (`ours` is the entry's text).
         pub conflicts: BTreeMap<String, shelbi_app::docs::DocsConflict>,
+        /// Where renamed documents went, by the path they had.
+        pub moved: BTreeMap<String, String>,
+        /// The docs' setting is off (or the hub is older): titles name no
+        /// files.
+        pub keeps_names: bool,
+        /// Documents whose typed title hasn't named their file yet.
+        pub settling: std::collections::BTreeSet<String>,
         pub asked: Vec<DocsRequest>,
         trashed: Vec<Vec<(String, Entry)>>,
     }
@@ -2264,6 +2359,15 @@ pub(crate) mod fake {
             folders
         }
 
+        /// Rename the document at `path` after `title`, as the hub does.
+        pub(crate) fn name_after(&mut self, path: &str, title: &str) -> String {
+            let to = shelbi_app::docs_tree::join(edit::folder_of(path), &format!("{}.md", title.to_lowercase().replace(' ', "-")));
+            let entry = self.entries.remove(path).expect("the document");
+            self.entries.insert(to.clone(), entry);
+            self.moved.insert(path.to_string(), to.clone());
+            to
+        }
+
         fn under(&self, path: &str) -> Vec<String> {
             self.entries
                 .keys()
@@ -2287,9 +2391,16 @@ pub(crate) mod fake {
                 DocsRequest::Tree { .. } => DocsReply::Tree(self.nodes("")),
                 DocsRequest::Read { path, .. } => match self.entries.get(&path) {
                     Some((false, _, text)) => DocsReply::Doc { path, content: text.clone() },
-                    _ => DocsReply::failed(shelbi_app::docs::FailureKind::NotFound, path),
+                    _ => {
+                        let moved_to = self.moved.get(&path).cloned();
+                        let mut reply = DocsReply::failed(shelbi_app::docs::FailureKind::NotFound, path);
+                        if let DocsReply::Failed(f) = &mut reply {
+                            f.moved_to = moved_to;
+                        }
+                        reply
+                    }
                 },
-                DocsRequest::Write { path, content, .. } => {
+                DocsRequest::Write { path, content, save, .. } => {
                     if let Some(why) = self.refuse_writes.clone() {
                         return DocsReply::failed(shelbi_app::docs::FailureKind::Conflict, why);
                     }
@@ -2298,8 +2409,18 @@ pub(crate) mod fake {
                         .find_map(|l| l.strip_prefix("# "))
                         .map(str::to_string)
                         .unwrap_or_else(|| edit::name_of(&path).trim_end_matches(".md").to_string());
-                    self.entries.insert(path, (false, title, content));
-                    DocsReply::Done
+                    let asked = path;
+                    let path = self.moved.get(&asked).cloned().unwrap_or_else(|| asked.clone());
+                    let was = self.entries.insert(path.clone(), (false, title.clone(), content));
+                    // A finished edit's new title names the file.
+                    let retitled = was.is_none_or(|(_, before, _)| before != title);
+                    if self.keeps_names || save != SaveKind::Edited || !(retitled || self.settling.remove(&path)) {
+                        if retitled {
+                            self.settling.insert(path.clone());
+                        }
+                        return if path == asked { DocsReply::Done } else { DocsReply::Saved { path, why: None } };
+                    }
+                    DocsReply::Saved { path: self.name_after(&path, &title), why: None }
                 }
                 DocsRequest::Log { path, limit } => DocsReply::Log(
                     path.and_then(|p| self.commits.get(&p).cloned())
@@ -2636,10 +2757,36 @@ pub(crate) mod tests {
         }));
         assert_eq!(t.read(|v| v.renaming().map(str::to_string)).as_deref(), Some("Plans/Untitled.md"));
         assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some("Plans/Untitled.md"));
+        // What's typed is its title, and the hub names the file after it.
+        t.cx.simulate_input("API design");
+        t.keys("enter");
+        assert_eq!(t.hub.lock().unwrap().entries["Plans/api-design.md"].2, "# API design\n");
+        assert!(!t.hub.lock().unwrap().entries.contains_key("Plans/Untitled.md"));
+        assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some("Plans/api-design.md"));
+        assert_eq!(t.selected().as_deref(), Some("Plans/api-design.md"));
+        let editor = t.read(|v| v.doc_editor()).unwrap();
+        assert_eq!(editor.read_with(&t.cx, |e, _| e.text().to_string()), "# API design\n");
+        assert!(t.asked().iter().all(|r| !matches!(r, DocsRequest::Move { .. })));
         // ⇧⌘N: a folder.
-        t.keys("escape");
         t.keys(if cfg!(target_os = "macos") { "cmd-shift-n" } else { "ctrl-shift-n" });
         assert!(t.asked().iter().any(|r| matches!(r, DocsRequest::New { path, .. } if path == "Plans/New Folder")));
+    }
+
+    /// Docs whose files aren't named after titles: the file takes the name
+    /// as it was typed.
+    #[gpui::test]
+    fn a_new_document_is_named_as_typed_where_titles_name_no_files(cx: &mut TestAppContext) {
+        let mut hub = FakeHub::sample();
+        hub.keeps_names = true;
+        let mut t = T::open(cx, hub);
+        t.update(|v, window, cx| {
+            v.tree.select_path("Plans/opencode-integration.md");
+            v.create(NodeKind::Document, window, cx);
+        });
+        t.cx.simulate_input("API design");
+        t.keys("enter");
+        assert_eq!(t.hub.lock().unwrap().entries["Plans/API design.md"].2, "# API design\n");
+        assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some("Plans/API design.md"));
     }
 
     #[gpui::test]
@@ -2920,7 +3067,7 @@ pub(crate) mod tests {
         t.asked();
         t.update(|v, window, cx| {
             let paths = vec!["Plans/new.md".into(), "README.md".into()];
-            v.woke(vec![DocsWake::Changed { paths, source: "agent".into() }], window, cx)
+            v.woke(vec![DocsWake::Changed { paths, source: "agent".into(), moves: Vec::new() }], window, cx)
         });
         assert!(t.titles().contains(&"From an agent".to_string()));
         let asked = t.asked();

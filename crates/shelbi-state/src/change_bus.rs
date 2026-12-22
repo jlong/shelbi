@@ -69,6 +69,10 @@ pub enum ChangeNotification {
         project: String,
         paths: Vec<String>,
         source: String,
+        /// The documents and folders among them that were renamed or moved,
+        /// so a client with one open follows it. Absent from an older hub's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        moves: Vec<DocsMove>,
     },
     /// `project`'s docs sync status is now `status` (`synced`, `syncing`,
     /// `pending`, `offline`, `conflict`, `error <detail>`, or `setting-up`
@@ -80,6 +84,14 @@ pub enum ChangeNotification {
     /// project opens its Documentation there.
     #[serde(alias = "wiki-open")]
     DocsOpen { project: String, path: Option<String> },
+}
+
+/// A document or folder of a project's docs that is at `to` now,
+/// docs-relative.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocsMove {
+    pub from: String,
+    pub to: String,
 }
 
 impl ChangeNotification {
@@ -215,9 +227,21 @@ mod tests {
     #[test]
     fn docs_changes_read_under_their_old_wiki_names() {
         let read = |line: &str| serde_json::from_str::<ChangeNotification>(line).unwrap();
-        let changed = ChangeNotification::Docs { project: "p".into(), paths: vec!["a.md".into()], source: "agent".into() };
+        let changed = ChangeNotification::Docs {
+            project: "p".into(),
+            paths: vec!["a.md".into()],
+            source: "agent".into(),
+            moves: Vec::new(),
+        };
         assert_eq!(changed.to_line().trim(), r#"{"change":"docs","project":"p","paths":["a.md"],"source":"agent"}"#);
         assert_eq!(read(r#"{"change":"wiki","project":"p","paths":["a.md"],"source":"agent"}"#), changed);
+        let moved = ChangeNotification::Docs {
+            project: "p".into(),
+            paths: vec!["a.md".into(), "b.md".into()],
+            source: "agent".into(),
+            moves: vec![DocsMove { from: "a.md".into(), to: "b.md".into() }],
+        };
+        assert_eq!(read(moved.to_line().trim()), moved);
         assert_eq!(
             read(r#"{"change":"wiki-status","project":"p","status":"synced"}"#),
             ChangeNotification::DocsStatus { project: "p".into(), status: "synced".into() }

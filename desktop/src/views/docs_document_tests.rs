@@ -7,9 +7,9 @@
 use std::time::Duration;
 
 use gpui::TestAppContext;
-use shelbi_app::docs::{Author, DocsCommit, DocsRequest};
+use shelbi_app::docs::{Author, DocsCommit, DocsRequest, SaveKind};
 use shelbi_app::docs_document::SAVE_AFTER;
-use shelbi_app::docs_sub::DocsWake;
+use shelbi_app::docs_sub::{DocsMove, DocsWake};
 
 use super::doc::{DocAction, DocMenu, BODY_LINE_HEIGHT};
 use crate::elements::terminal::metrics::DEFAULT_FONT_SIZE;
@@ -75,6 +75,7 @@ impl T {
         let wake = DocsWake::Changed {
             paths: vec![DOC.into()],
             source: source.into(),
+            moves: Vec::new(),
         };
         self.update(|v, window, cx| v.woke(vec![wake], window, cx));
     }
@@ -130,6 +131,83 @@ fn a_new_title_relabels_the_tree(cx: &mut TestAppContext) {
     assert!(t.titles().contains(&"Live Awareness v2".to_string()), "{:?}", t.titles());
 }
 
+/// Typing a title renames nothing until it's finished; then the file has the
+/// title's name, and the same editor goes on saving to it.
+#[gpui::test]
+fn a_finished_title_renames_the_file_under_the_open_editor(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.open_doc();
+    let editor = t.read(|v| v.doc_editor()).unwrap();
+    t.cx.update(|window, cx| editor.update(cx, |e, cx| e.focus_at(false, window, cx)));
+    t.frame();
+    t.cx.simulate_input("Live ");
+    t.pause();
+    assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some(DOC), "still being typed");
+    let saves: Vec<SaveKind> = t.asked().into_iter().filter_map(|r| match r {
+        DocsRequest::Write { save, .. } => Some(save),
+        _ => None,
+    }).collect();
+    assert_eq!(saves, [SaveKind::Typing]);
+
+    // ⌘S: it's finished, though there's no new text to save.
+    const NOW: &str = "Plans/live-awareness-v2.md";
+    t.keys(&crate::keys::test_keys::text_spec("cmd-s"));
+    assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some(NOW));
+    assert!(t.drawn(&format!("docs-row-{NOW}")));
+    assert!(!t.hub.lock().unwrap().entries.contains_key(DOC));
+
+    t.type_at_end(" More.");
+    t.pause();
+    assert_eq!(t.read(|v| v.doc_editor()).unwrap().entity_id(), editor.entity_id(), "the editor stays");
+    assert_eq!(t.hub_text(NOW), "# Live Awareness v2\n\nBody of Plans/awareness-v2.md. More.\n");
+    assert!(!t.hub.lock().unwrap().entries.contains_key(DOC));
+    assert!(!t.read(|v| v.changed_elsewhere()));
+}
+
+/// The hub renames the document (its typed title settled, or an agent gave it
+/// another) while there's text it doesn't have yet.
+#[gpui::test]
+fn a_rename_elsewhere_keeps_what_is_being_typed(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.open_doc();
+    let editor = t.read(|v| v.doc_editor()).unwrap();
+    t.type_at_end("Draft.");
+    let now = t.hub.lock().unwrap().name_after(DOC, "Agents");
+    let wake = DocsWake::Changed {
+        paths: vec![DOC.into(), now.clone()],
+        source: "agent".into(),
+        moves: vec![DocsMove { from: DOC.into(), to: now.clone() }],
+    };
+    t.update(|v, window, cx| v.woke(vec![wake], window, cx));
+    assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some(now.as_str()));
+    assert_eq!(t.read(|v| v.doc_editor()).unwrap().entity_id(), editor.entity_id());
+    assert!(t.text().ends_with("Draft.\n"));
+    t.pause();
+    assert!(t.hub_text(&now).ends_with("Draft.\n"));
+    assert!(!t.hub.lock().unwrap().entries.contains_key(DOC));
+}
+
+/// The hub's announcement never came (its stream was down), or the path is an
+/// old one from a link: the hub is asked, and the document is shown.
+#[gpui::test]
+fn an_old_path_leads_to_the_document(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.open_doc();
+    let now = t.hub.lock().unwrap().name_after(DOC, "Agents");
+    t.update(|v, window, cx| v.woke(vec![DocsWake::Reconnected], window, cx));
+    assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some(now.as_str()));
+
+    t.update(|v, window, cx| v.open_at("README.md", window, cx));
+    t.update(|v, window, cx| v.open_at(DOC, window, cx));
+    assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some(now.as_str()));
+    assert_eq!(t.selected().as_deref(), Some(now.as_str()));
+
+    // One that's gone closes.
+    t.hub.lock().unwrap().entries.remove(&now);
+    t.update(|v, window, cx| v.woke(vec![DocsWake::Reconnected], window, cx));
+    assert_eq!(t.read(|v| v.open_path().map(str::to_string)), None);
+}
+
 #[gpui::test]
 fn opening_another_document_saves_the_one_left(cx: &mut TestAppContext) {
     let mut t = T::open(cx, FakeHub::sample());
@@ -168,6 +246,7 @@ fn our_own_saves_echo_leaves_the_editor_alone(cx: &mut TestAppContext) {
     let wake = DocsWake::Changed {
         paths: vec![DOC.into()],
         source: "local".into(),
+        moves: Vec::new(),
     };
     t.update(|v, window, cx| v.woke(vec![wake], window, cx));
     assert!(t.text().ends_with("One. Two.\n"));
@@ -397,6 +476,8 @@ const LEVELS: &str = "# One\n\nBody.\n\n## Two\n\nBody.\n\n### Three\n\nBody.\n\
 impl T {
     /// Open `DOC` holding `text`.
     fn open_doc_with(&mut self, text: &str) {
+        // `DOC` keeps its name, whatever title a test types.
+        self.hub.lock().unwrap().keeps_names = true;
         self.hub.lock().unwrap().entries.get_mut(DOC).unwrap().2 = text.to_string();
         self.open_doc();
         assert_eq!(self.text(), text);

@@ -18,6 +18,9 @@
 //! [`DocsRequest::Write`]) once it pauses for
 //! [`shelbi_app::docs_document::SAVE_AFTER`], at once on ⌘S
 //! or when the editor loses the keys; the hub commits it on its own clock.
+//! A new title names the file: at once on ⌘S or when the editor loses the
+//! keys, and while typing once the title has rested a moment (the hub's
+//! clock). The editor stays where it is and saves to the new path.
 //! [`DocSync`] keeps the hub's side: when the hub announces a change to the
 //! open document it is read again, our own save's echo changes nothing, a
 //! clean document takes the change in place, and a dirty one shows the
@@ -36,7 +39,8 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, MouseButton, MouseDownEvent,
     ScrollHandle, SharedString, Subscription, Window,
 };
-use shelbi_app::docs::{Author, DocsCommit, DocsReply, DocsRequest};
+use shelbi_app::docs::{Author, DocsCommit, DocsReply, DocsRequest, SaveKind};
+use shelbi_app::docs_sub::DocsMove;
 use shelbi_app::docs_document::{DocSync, ImageBase, Read, Updated, Who};
 use shelbi_app::docs_tree_edit as edit;
 
@@ -87,6 +91,10 @@ pub(super) struct DocPane {
     pub(super) path: String,
     pub(super) editor: Entity<DocEditor>,
     pub(super) sync: DocSync,
+    /// Its title was typed over, and its file may not have the new name yet.
+    pub(super) title_typed: bool,
+    /// Open it in the user's editor once the save on its way has landed.
+    open_when_saved: bool,
     scroll: ScrollHandle,
     _sub: Subscription,
 }
@@ -153,8 +161,30 @@ impl DocsView {
             return;
         }
         if self.tree.node(path).is_none() {
-            self.notice = Some(format!("There's no {path} in these docs."));
-            cx.notify();
+            // An old path (an issue's link): the hub knows where it went.
+            let path = path.to_string();
+            let req = DocsRequest::Read {
+                path: path.clone(),
+                section: None,
+            };
+            self.request(req, window, cx, move |this, reply, window, cx| {
+                let now = match reply {
+                    DocsReply::Doc { path, .. } => Some(path),
+                    DocsReply::Failed(f) => f.moved_to,
+                    _ => None,
+                };
+                let Some(now) = now else {
+                    this.notice = Some(format!("There's no {path} in these docs."));
+                    return;
+                };
+                if this.tree.node(&now).is_some() {
+                    this.reveal(&now, window, cx);
+                } else {
+                    this.select_after_reload(now.clone());
+                    this.open_doc(&now, window, cx);
+                    this.read_tree(window, cx);
+                }
+            });
             return;
         }
         self.reveal(path, window, cx);
@@ -188,6 +218,8 @@ impl DocsView {
         let sub = cx.subscribe_in(&editor, window, |this, _, ev: &DocEvent, window, cx| this.doc_event(ev, window, cx));
         self.pane = Some(DocPane {
             sync: DocSync::new(path.clone(), text),
+            title_typed: false,
+            open_when_saved: false,
             path,
             editor,
             scroll,
@@ -233,6 +265,7 @@ impl DocsView {
                 if let Some(pane) = self.pane.as_mut() {
                     let text = pane.editor.read(cx).text().to_string();
                     pane.sync.edited(&text, Instant::now());
+                    pane.title_typed |= title_of(&text) != title_of(pane.sync.base());
                 }
                 self.schedule_save(window, cx);
             }
@@ -258,21 +291,33 @@ impl DocsView {
         let wait = due.saturating_duration_since(Instant::now());
         self.save_timer = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(wait).await;
-            this.update_in(cx, |this, window, cx| this.flush_save(window, cx)).ok();
+            this.update_in(cx, |this, window, cx| this.save(SaveKind::Typing, window, cx)).ok();
         }));
     }
 
     /// Save whatever is typed now (unless a save is on its way, or the
-    /// changed-elsewhere bar waits).
+    /// changed-elsewhere bar waits). The edit is finished: a new title names
+    /// the file at once.
     pub fn flush_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save(SaveKind::Edited, window, cx);
+    }
+
+    /// Save what's typed. In the middle of typing ([`SaveKind::Typing`]) the
+    /// hub waits for a new title to settle before it renames the file.
+    fn save(&mut self, save: SaveKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.pane.as_mut() else {
             return;
         };
         let text = pane.editor.read(cx).text().to_string();
-        let Some(content) = pane.sync.take_save(&text, Instant::now(), true) else {
+        let mut content = pane.sync.take_save(&text, Instant::now(), true);
+        if save == SaveKind::Edited && std::mem::take(&mut pane.title_typed) && content.is_none() {
+            content = pane.sync.finish(&text);
+        }
+        let Some(content) = content else {
             return;
         };
         self.save_timer = None;
+        let editor = pane.editor.entity_id();
         let path = pane.path.clone();
         let retitled = title_of(&content) != self.tree.node(&path).map(|n| n.title.as_str());
         let req = DocsRequest::Write {
@@ -280,14 +325,21 @@ impl DocsView {
             content,
             section: None,
             by: Author::Person,
+            save,
         };
         self.request(req, window, cx, move |this, reply, window, cx| {
-            let Some(pane) = this.pane.as_mut().filter(|p| p.path == path) else {
+            if let DocsReply::Saved { path: now, .. } = &reply {
+                // Named after its title, or renamed elsewhere meanwhile.
+                this.follow_moves(&[DocsMove { from: path, to: now.clone() }], window, cx);
+                this.read_tree(window, cx);
+            }
+            // The same editor, wherever its document is by now.
+            let Some(pane) = this.pane.as_mut().filter(|p| p.editor.entity_id() == editor) else {
                 return;
             };
-            let ok = matches!(reply, DocsReply::Done);
+            let ok = matches!(reply, DocsReply::Done | DocsReply::Saved { .. });
             pane.sync.saved(match reply {
-                DocsReply::Done => Ok(()),
+                DocsReply::Done | DocsReply::Saved { .. } => Ok(()),
                 DocsReply::Failed(f) => Err(f.message),
                 other => Err(format!("the hub answered {other:?}")),
             });
@@ -301,9 +353,24 @@ impl DocsView {
                     this.read_tree(window, cx);
                 }
             }
+            if this.pane.as_mut().is_some_and(|p| std::mem::take(&mut p.open_when_saved)) {
+                this.open_externally();
+            }
             // Typing went on while it was on its way.
             this.schedule_save(window, cx);
         });
+    }
+
+    /// Open the document's file in the user's editor.
+    fn open_externally(&mut self) {
+        let Some(path) = self.open.clone() else {
+            return;
+        };
+        if let Some(abs) = self.local_path(&path) {
+            if let Err(e) = external_edit::open_file(&abs) {
+                self.notice = Some(format!("Couldn't open {path}: {e}"));
+            }
+        }
     }
 
     /// The bar's Reload: the hub's text, ours dropped.
@@ -386,13 +453,13 @@ impl DocsView {
         match action {
             DocAction::OpenInEditor => {
                 self.doc_menu = None;
-                // What's typed goes to the file first; the editor's saves
-                // come back through the hub's watcher.
+                // What's typed goes to the file first, which a new title
+                // renames; the editor's saves come back through the hub's
+                // watcher.
                 self.flush_save(window, cx);
-                if let Some(abs) = self.local_path(&path) {
-                    if let Err(e) = external_edit::open_file(&abs) {
-                        self.notice = Some(format!("Couldn't open {path}: {e}"));
-                    }
+                match self.pane.as_mut().filter(|p| p.sync.is_saving()) {
+                    Some(pane) => pane.open_when_saved = true,
+                    None => self.open_externally(),
                 }
             }
             DocAction::CopyPath => {

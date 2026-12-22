@@ -7,9 +7,13 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use shelbi_docs::service::{ChangeSource, EventSink, ServiceSpec, SyncStatus, Timing, DocsService};
+use shelbi_docs::service::{ChangeSource, DocsService, EventSink, Save, ServiceSpec, SyncStatus, Timing};
 use shelbi_docs::sync::pr::{PullRequest, PullRequests};
+use shelbi_docs::sync::renames::Move;
 use shelbi_docs::sync::{Layout, Setup, SetupStep};
+
+#[path = "sync/names.rs"]
+mod names;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -126,17 +130,20 @@ fn fast() -> Timing {
         active_lease: Duration::from_secs(60),
         coalesce: Duration::from_millis(50),
         rescan: Duration::from_millis(500),
+        title_settles: Duration::from_millis(600),
     }
 }
 
 #[derive(Default)]
 struct Recorder {
     changes: Mutex<Vec<(Vec<String>, ChangeSource)>>,
+    moves: Mutex<Vec<(Move, ChangeSource)>>,
     statuses: Mutex<Vec<SyncStatus>>,
 }
 
 impl EventSink for Recorder {
-    fn changed(&self, paths: &[String], source: ChangeSource) {
+    fn changed(&self, paths: &[String], moves: &[Move], source: ChangeSource) {
+        self.moves.lock().unwrap().extend(moves.iter().map(|m| (m.clone(), source)));
         self.changes.lock().unwrap().push((paths.to_vec(), source));
     }
     fn status(&self, status: &SyncStatus) {
@@ -274,10 +281,10 @@ fn a_change_is_committed_after_the_last_write_with_a_generated_message_and_pushe
     wait_for("the docs on origin", SYNC, || fx.origin_file("docs/planning", "README.md").is_some());
 
     // Two writes in a burst land in one commit, made only after the last.
-    svc.write("Plans/a.md", "# A\n", ChangeSource::Agent).unwrap();
+    svc.write("Plans/a.md", "# A\n", Save::Replace, ChangeSource::Agent).unwrap();
     std::thread::sleep(Duration::from_millis(150));
-    svc.write("Plans/a.md", "# A\n\nMore.\n", ChangeSource::Agent).unwrap();
-    svc.write("README.md", "# Demo\n\nEdited.\n", ChangeSource::Local).unwrap();
+    svc.write("Plans/a.md", "# A\n\nMore.\n", Save::Replace, ChangeSource::Agent).unwrap();
+    svc.write("README.md", "# Demo\n\nEdited.\n", Save::Replace, ChangeSource::Local).unwrap();
     assert!(
         sink.changes.lock().unwrap().iter().any(|(p, s)| p == &vec!["Plans/a.md".to_string()] && *s == ChangeSource::Agent),
         "each write is announced at once with its source"
@@ -343,7 +350,7 @@ fn the_pull_clock_runs_faster_while_a_client_shows_the_docs() {
 fn diverge_setup(fx: &Fixture, doc: &str) -> (DocsService, Arc<Recorder>, PathBuf) {
     let sink = Arc::new(Recorder::default());
     let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), sink.clone()).unwrap();
-    svc.write("Plan.md", doc, ChangeSource::Local).unwrap();
+    svc.write("Plan.md", doc, Save::Replace, ChangeSource::Local).unwrap();
     assert_eq!(svc.sync_now(SYNC).status, SyncStatus::Synced);
     let other = fx.elsewhere("other", "docs/planning");
     (svc, sink, other)
@@ -385,7 +392,7 @@ fn an_unresolvable_edit_is_held_reported_and_resolved() {
     let fx = Fixture::new();
     let (svc, _sink, other) = diverge_setup(&fx, TWO_SECTIONS);
 
-    svc.write("Plan.md", &TWO_SECTIONS.replace("Alpha text.", "Ours."), ChangeSource::Local).unwrap();
+    svc.write("Plan.md", &TWO_SECTIONS.replace("Alpha text.", "Ours."), Save::Replace, ChangeSource::Local).unwrap();
     let theirs = TWO_SECTIONS.replace("Alpha text.", "Theirs.");
     push_from(&fx, &other, "Plan.md", &theirs);
 
@@ -402,7 +409,7 @@ fn an_unresolvable_edit_is_held_reported_and_resolved() {
     assert!(held.base.unwrap().contains("Alpha text."));
 
     // Other files keep syncing; the held one stays out of commits.
-    svc.write("Other.md", "# Other\n", ChangeSource::Local).unwrap();
+    svc.write("Other.md", "# Other\n", Save::Replace, ChangeSource::Local).unwrap();
     let status = svc.sync_now(SYNC);
     assert_eq!(status.status, SyncStatus::Conflict);
     assert_eq!(fx.origin_file("docs/planning", "Other.md").unwrap(), "# Other\n");
@@ -428,7 +435,7 @@ fn an_unresolvable_edit_is_held_reported_and_resolved() {
 fn held_setup(fx: &Fixture) -> (DocsService, Arc<Recorder>, String, String) {
     let (svc, sink, other) = diverge_setup(fx, TWO_SECTIONS);
     let ours = TWO_SECTIONS.replace("Alpha text.", "Ours.");
-    svc.write("Plan.md", &ours, ChangeSource::Local).unwrap();
+    svc.write("Plan.md", &ours, Save::Replace, ChangeSource::Local).unwrap();
     let theirs = TWO_SECTIONS.replace("Alpha text.", "Theirs.");
     push_from(fx, &other, "Plan.md", &theirs);
     assert_eq!(svc.sync_now(SYNC).status, SyncStatus::Conflict);
@@ -483,7 +490,7 @@ fn an_edit_while_held_is_ours_and_a_refused_resolution_keeps_the_hold() {
     let (svc, _sink, ours, theirs) = held_setup(&fx);
     // Ours is the file as it is now, not as it was when the pull found it.
     let edited = ours.replace("Beta text.", "Beta, edited while held.");
-    svc.write("Plan.md", &edited, ChangeSource::Local).unwrap();
+    svc.write("Plan.md", &edited, Save::Replace, ChangeSource::Local).unwrap();
     assert_eq!(svc.conflict("Plan.md").unwrap().ours.as_deref(), Some(edited.as_str()));
 
     let refused = svc.resolve_with("Plan.md", ChangeSource::Local, |_| {
@@ -504,7 +511,7 @@ fn an_unreachable_remote_reads_offline() {
     let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), Arc::new(Recorder::default())).unwrap();
     assert_eq!(svc.sync_now(SYNC).status, SyncStatus::Synced);
     std::fs::rename(fx.origin(), fx.root.join("gone.git")).unwrap();
-    svc.write("a.md", "# A\n", ChangeSource::Local).unwrap();
+    svc.write("a.md", "# A\n", Save::Replace, ChangeSource::Local).unwrap();
     assert_eq!(svc.sync_now(SYNC).status, SyncStatus::Offline);
     std::fs::rename(fx.root.join("gone.git"), fx.origin()).unwrap();
     assert_eq!(svc.sync_now(SYNC).status, SyncStatus::Synced);
@@ -550,7 +557,7 @@ fn folder_mode_commits_to_the_rolling_branch_and_keeps_one_pr() {
 
     // A stray file outside the folder is never committed.
     std::fs::write(fx.worktree().join("stray.txt"), "no\n").unwrap();
-    svc.write("guide.md", "# Guide\n", ChangeSource::Local).unwrap();
+    svc.write("guide.md", "# Guide\n", Save::Replace, ChangeSource::Local).unwrap();
     wait_for("the edit on the rolling branch", SYNC, || fx.origin_file("shelbi/wiki-docs", "docs/guide.md").is_some());
     assert_eq!(fx.origin_log("shelbi/wiki-docs")[0], "Add guide.md");
     assert!(fx.origin_file("shelbi/wiki-docs", "stray.txt").is_none());
@@ -558,7 +565,7 @@ fn folder_mode_commits_to_the_rolling_branch_and_keeps_one_pr() {
     wait_for("the PR", SYNC, || svc.status().pull_request.is_some());
 
     // A second edit rides the same PR.
-    svc.write("intro.md", "# Intro\n\nHello again.\n", ChangeSource::Local).unwrap();
+    svc.write("intro.md", "# Intro\n\nHello again.\n", Save::Replace, ChangeSource::Local).unwrap();
     wait_for("the second edit", SYNC, || {
         fx.origin_file("shelbi/wiki-docs", "docs/intro.md").as_deref() == Some("# Intro\n\nHello again.\n")
     });
@@ -587,8 +594,8 @@ fn push_main(fx: &Fixture, dir: &Path, path: &str, content: &str) {
 fn writes_refuse_paths_outside_the_docs() {
     let fx = Fixture::new();
     let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), Arc::new(Recorder::default())).unwrap();
-    assert!(svc.write("../escape.md", "x", ChangeSource::Local).is_err());
-    assert!(svc.write(".git/config", "x", ChangeSource::Local).is_err());
+    assert!(svc.write("../escape.md", "x", Save::Replace, ChangeSource::Local).is_err());
+    assert!(svc.write(".git/config", "x", Save::Replace, ChangeSource::Local).is_err());
     assert!(!fx.root.join("home/projects/demo/escape.md").exists());
 }
 
@@ -603,8 +610,8 @@ fn diff_and_log_answer_docs_relative_paths_in_folder_mode() {
     let (svc, _) = DocsService::start(spec, Arc::new(Recorder::default())).unwrap();
     assert_eq!(svc.diff(None).unwrap(), "");
 
-    svc.write("intro.md", "# Intro\n\nChanged.\n", ChangeSource::Local).unwrap();
-    svc.write("Guides/new.md", "# New\n", ChangeSource::Local).unwrap();
+    svc.write("intro.md", "# Intro\n\nChanged.\n", Save::Replace, ChangeSource::Local).unwrap();
+    svc.write("Guides/new.md", "# New\n", Save::Replace, ChangeSource::Local).unwrap();
     std::fs::write(fx.worktree().join("stray.txt"), "outside the docs\n").unwrap();
     let diff = svc.diff(None).unwrap();
     assert!(diff.contains("a/intro.md") && diff.contains("+Changed."), "{diff}");
@@ -631,18 +638,18 @@ fn diff_and_log_answer_docs_relative_paths_in_folder_mode() {
 fn log_says_who_made_each_commits_changes() {
     let fx = Fixture::new();
     let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), Arc::new(Recorder::default())).unwrap();
-    svc.write("plan.md", "# Plan\n", ChangeSource::Agent).unwrap();
+    svc.write("plan.md", "# Plan\n", Save::Replace, ChangeSource::Agent).unwrap();
     let _ = svc.sync_now(SYNC);
     assert_eq!(svc.log(Some("plan.md"), 1).unwrap()[0].by, vec!["agent".to_string()]);
 
-    svc.write("plan.md", "# Plan\n\nMine.\n", ChangeSource::Local).unwrap();
+    svc.write("plan.md", "# Plan\n\nMine.\n", Save::Replace, ChangeSource::Local).unwrap();
     let _ = svc.sync_now(SYNC);
     let last = &svc.log(Some("plan.md"), 1).unwrap()[0];
     assert_eq!(last.by, vec!["person".to_string()]);
     assert!(!last.subject.contains("Shelbi-By"), "the trailer stays out of the subject: {last:?}");
 
-    svc.write("plan.md", "# Plan\n\nBoth.\n", ChangeSource::Local).unwrap();
-    svc.write("plan.md", "# Plan\n\nBoth, then.\n", ChangeSource::Agent).unwrap();
+    svc.write("plan.md", "# Plan\n\nBoth.\n", Save::Replace, ChangeSource::Local).unwrap();
+    svc.write("plan.md", "# Plan\n\nBoth, then.\n", Save::Replace, ChangeSource::Agent).unwrap();
     let _ = svc.sync_now(SYNC);
     let mut by = svc.log(Some("plan.md"), 1).unwrap()[0].by.clone();
     by.sort();
@@ -655,8 +662,8 @@ fn log_says_who_made_each_commits_changes() {
 fn a_trashed_folder_is_put_back_by_its_token() {
     let fx = Fixture::new();
     let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), Arc::new(Recorder::default())).unwrap();
-    svc.write("Plans/a.md", "# A\n", ChangeSource::Local).unwrap();
-    svc.write("Plans/Deep/b.md", "# B\n", ChangeSource::Local).unwrap();
+    svc.write("Plans/a.md", "# A\n", Save::Replace, ChangeSource::Local).unwrap();
+    svc.write("Plans/Deep/b.md", "# B\n", Save::Replace, ChangeSource::Local).unwrap();
     svc.create_folder("Plans/Empty", ChangeSource::Local).unwrap();
     let token = svc.trash("Plans", ChangeSource::Local).unwrap();
     assert!(svc.read("Plans/a.md").is_err());
@@ -668,9 +675,9 @@ fn a_trashed_folder_is_put_back_by_its_token() {
     assert!(svc.untrash(&token, ChangeSource::Local).is_err(), "an undo runs once");
 
     let token = svc.trash("Plans/a.md", ChangeSource::Local).unwrap();
-    svc.write("Plans/a.md", "# Someone else's\n", ChangeSource::Local).unwrap();
+    svc.write("Plans/a.md", "# A\n\nSomeone else's.\n", Save::Replace, ChangeSource::Local).unwrap();
     assert!(svc.untrash(&token, ChangeSource::Local).is_err());
-    assert_eq!(svc.read("Plans/a.md").unwrap(), "# Someone else's\n");
+    assert_eq!(svc.read("Plans/a.md").unwrap(), "# A\n\nSomeone else's.\n");
 }
 
 /// A folder order lands in `folderOrder`, keeping the settings' other keys.
@@ -772,9 +779,9 @@ mod over_ssh {
         let mut fx = Fixture::new();
         let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), Arc::new(Recorder::default())).unwrap();
         fx.set_origin(&fx.root.join("out-of-reach.git").display().to_string());
-        svc.write("Plans/kept.md", "# Kept\n\nWritten offline.\n", ChangeSource::Agent).unwrap();
+        svc.write("Plans/kept.md", "# Kept\n\nWritten offline.\n", Save::Replace, ChangeSource::Agent).unwrap();
         assert_eq!(svc.sync_now(SYNC).status, SyncStatus::Offline);
-        svc.write("Plans/late.md", "# Late\n", ChangeSource::Local).unwrap();
+        svc.write("Plans/late.md", "# Late\n", Save::Replace, ChangeSource::Local).unwrap();
         drop(svc);
         assert_eq!(fx.origin_file("docs/planning", "README.md"), None, "never pushed");
 

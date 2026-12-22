@@ -169,7 +169,7 @@ impl Head {
 pub fn answer_hub(head: &Head, body: &[u8]) -> String {
     match answer(&head.project, body) {
         Ok(answer) => json!({"ok": true, "answer": answer}),
-        Err(Failure { kind, message }) => json!({"ok": false, "failure": DocsFailure { kind, message, setup: None }}),
+        Err(Failure { kind, message, moved_to }) => json!({"ok": false, "failure": DocsFailure { kind, message, setup: None, moved_to }}),
     }
     .to_string()
 }

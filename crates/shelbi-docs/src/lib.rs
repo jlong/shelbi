@@ -40,6 +40,7 @@ pub mod ignore;
 pub mod markdown;
 pub mod merge;
 pub mod model;
+pub mod relink;
 pub mod search;
 pub mod service;
 pub mod sync;

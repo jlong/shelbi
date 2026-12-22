@@ -16,6 +16,12 @@
 //!   a client shows the Documentation ([`DocsService::touch_active`]), every
 //!   [`Timing::pull_idle`] otherwise. Pulled changes are announced with
 //!   [`ChangeSource::Pull`].
+//! - **Names**: a document's file is named after its title
+//!   ([`crate::doc_rename`]). A write that changes the title renames the file,
+//!   points the other documents' links at it, and is announced with the move.
+//!   Only a write that comes through here does: a file edited outside Shelbi,
+//!   and one a pull brought in, keep the name they came with, since whoever
+//!   made the change has the file open under it.
 //! - **Status** ([`SyncStatus`]) is announced whenever it changes.
 //!
 //! Std threads only, matching the daemon.
@@ -27,8 +33,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::doc_rename::{self, Policy};
+use crate::relink;
 use crate::sync::pr::{PullRequest, PullRequests};
-use crate::sync::{Engine, Layout, Pushed, Setup, SetupReport, SyncError};
+use crate::sync::renames::Move;
+use crate::sync::{Content, Engine, Layout, Pushed, Setup, SetupReport, SyncError};
 
 /// Who made a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,8 +92,10 @@ impl std::fmt::Display for SyncStatus {
 
 /// Where the service announces changes and status.
 pub trait EventSink: Send + Sync {
-    /// `paths` (docs-relative) changed.
-    fn changed(&self, paths: &[String], source: ChangeSource);
+    /// `paths` (docs-relative) changed. `moves` are the documents and folders
+    /// among them that are somewhere else now, both of whose paths are in
+    /// `paths`.
+    fn changed(&self, paths: &[String], moves: &[Move], source: ChangeSource);
     /// The sync status is now `status`.
     fn status(&self, status: &SyncStatus);
 }
@@ -105,6 +116,9 @@ pub struct Timing {
     pub coalesce: Duration,
     /// A full rescan this often, in case the watcher missed something.
     pub rescan: Duration,
+    /// A title typed in an editor names the file once it has stayed the same
+    /// this long ([`Save::Typing`]).
+    pub title_settles: Duration,
 }
 
 impl Default for Timing {
@@ -116,6 +130,7 @@ impl Default for Timing {
             active_lease: Duration::from_secs(90),
             coalesce: Duration::from_millis(200),
             rescan: Duration::from_secs(15),
+            title_settles: Duration::from_secs(2),
         }
     }
 }
@@ -151,6 +166,41 @@ pub struct StatusReport {
     pub last_synced: Option<String>,
     /// Folder mode: the rolling PR, once one is open.
     pub pull_request: Option<PullRequest>,
+}
+
+/// Who is writing a whole document, for [`DocsService::write`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Save {
+    /// Someone giving a path and its text.
+    #[default]
+    Replace,
+    /// An editor saving back a document it opened. If the document has been
+    /// renamed since, the save goes where it is now.
+    Edited,
+    /// [`Self::Edited`], from an editor that saves while its user types: a
+    /// title that's changing names the file once it settles
+    /// ([`Timing::title_settles`]), not on every save.
+    Typing,
+}
+
+/// Where a write left its document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    /// Docs-relative.
+    pub path: String,
+    /// Why that isn't the path the write named, when it isn't.
+    pub why: Option<String>,
+}
+
+/// A document whose title is being typed.
+struct Retitle {
+    /// The title its file was last named for (or left alone with).
+    from: Option<String>,
+    /// The title as last saved.
+    now: Option<String>,
+    /// When that names the file; `None` while there is no title.
+    due: Option<Instant>,
+    source: ChangeSource,
 }
 
 /// Why docs operation failed.
@@ -242,6 +292,8 @@ struct Sched {
     cycles: u64,
     /// A sync is running (it started before any request now waiting).
     running: bool,
+    /// Titles being typed, by document.
+    retitles: HashMap<String, Retitle>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -290,6 +342,7 @@ impl DocsService {
                 pull_request: None,
                 cycles: 0,
                 running: false,
+                retitles: HashMap::new(),
             }),
             wake: Condvar::new(),
             trash: Mutex::new(Trash::default()),
@@ -346,19 +399,38 @@ impl DocsService {
     /// The uncommitted change under docs-relative `path` (the whole docs
     /// when `None`), as a unified diff.
     pub fn diff(&self, path: Option<&str>) -> Result<String, OpError> {
+        let engine = lock(&self.shared.engine);
         if let Some(p) = path {
-            self.resolve_path(p)?;
+            self.refuse_moved(&engine, p)?;
         }
-        Ok(lock(&self.shared.engine).diff(path)?)
+        Ok(engine.diff(path)?)
     }
 
     /// The commits that touched `path` (the whole docs when `None`), newest
     /// first, at most `limit`.
     pub fn log(&self, path: Option<&str>, limit: usize) -> Result<Vec<crate::sync::history::CommitInfo>, OpError> {
+        let engine = lock(&self.shared.engine);
         if let Some(p) = path {
-            self.resolve_path(p)?;
+            self.refuse_moved(&engine, p)?;
         }
-        Ok(lock(&self.shared.engine).log(path, limit)?)
+        Ok(engine.log(path, limit)?)
+    }
+
+    /// Where the document or folder that was at docs-relative `path` is now;
+    /// `None` when it's still there, was deleted, or never was.
+    pub fn moved_to(&self, path: &str) -> Option<String> {
+        self.resolve_path(path).ok()?;
+        lock(&self.shared.engine).moved_to(path)
+    }
+
+    /// Refuse a `path` whose document is at another one now, so the answer
+    /// isn't about a file that's gone.
+    fn refuse_moved(&self, engine: &Engine, path: &str) -> Result<(), OpError> {
+        self.resolve_path(path)?;
+        match engine.moved_to(path) {
+            Some(_) => Err(OpError::NotFound(path.to_string())),
+            None => Ok(()),
+        }
     }
 
     /// A client shows the Documentation: pull on the faster clock for a while.
@@ -413,7 +485,7 @@ impl DocsService {
 
     /// Resolve a held file with `content` (`None` deletes it), commit it,
     /// and sync.
-    pub fn resolve(&self, path: &str, content: Option<&str>) -> Result<(), OpError> {
+    pub fn resolve(&self, path: &str, content: Option<&str>) -> Result<Saved, OpError> {
         let content = content.map(str::to_string);
         self.resolve_with(path, ChangeSource::Local, move |_| Ok(content))
     }
@@ -421,41 +493,48 @@ impl DocsService {
     /// Resolve a held file with what `decide` makes of its sides (as
     /// [`Self::conflict`] reads them), under the same lock as the pull, so
     /// no newer side lands between the read and the commit. `source` says
-    /// who settled it.
+    /// who settled it. A title settled another way than the remote's renames
+    /// the file, as any new title does.
     pub fn resolve_with(
         &self,
         path: &str,
         source: ChangeSource,
         decide: impl FnOnce(&crate::sync::conflicts::Conflict) -> Result<Option<String>, OpError>,
-    ) -> Result<(), OpError> {
-        let changed = {
+    ) -> Result<Saved, OpError> {
+        let (mut changed, moves) = {
             let mut engine = lock(&self.shared.engine);
             let conflict = self
                 .live_conflict(&engine, path)
                 .ok_or_else(|| OpError::Conflict(format!("`{path}` isn't in conflict")))?;
             let content = decide(&conflict)?;
-            let by = match source {
-                ChangeSource::Agent => vec!["agent"],
-                _ => vec!["person"],
-            };
-            engine.resolve(path, content.as_deref(), &by).map_err(|e| match e {
+            engine.resolve(path, content.as_deref(), &[by_word(source)]).map_err(|e| match e {
                 SyncError::Setup(m) => OpError::Invalid(m),
                 other => OpError::from(other),
             })?;
-            self.shared.rescan_locked()
+            // Theirs is what the file was named for; a title settled another
+            // way names it anew.
+            let theirs = conflict.theirs.as_deref().and_then(doc_rename::heading);
+            let moved = content.and_then(|c| self.shared.retitle(&mut engine, path, theirs.as_deref(), &c));
+            if moved.is_some() {
+                self.shared.note_by(source);
+            }
+            (self.shared.rescan_locked(), moved.into_iter().collect::<Vec<_>>())
         };
         // The resolved file is news even when its text didn't change here
         // (ours kept whole): its hold is gone.
-        let mut changed = changed;
         if !changed.iter().any(|p| p == path) {
             changed.push(path.to_string());
         }
-        // Committed already: announced, but nothing for the commit clock.
-        self.shared.sink.changed(&changed, source);
+        // Committed already: announced, but nothing for the commit clock. (A
+        // rename it led to is committed by the sync asked for below.)
+        self.shared.sink.changed(&changed, &moves, source);
         let mut s = lock(&self.shared.sched);
         s.sync_requested = true;
         self.shared.wake.notify_all();
-        Ok(())
+        Ok(match moves.into_iter().next() {
+            Some(moved) => Saved { path: moved.to, why: Some(NAMED_AFTER_TITLE.to_string()) },
+            None => Saved { path: path.to_string(), why: None },
+        })
     }
 
     /// The absolute path of docs-relative `path`, refusing anything outside
@@ -470,50 +549,113 @@ impl DocsService {
         read_existing(&abs, path)
     }
 
-    /// Replace (or create) a document with `content`.
-    pub fn write(&self, path: &str, content: &str, source: ChangeSource) -> Result<(), OpError> {
+    /// Replace (or create) a document with `content`, and name its file after
+    /// its title when that changed, or when the document is new.
+    pub fn write(&self, path: &str, content: &str, save: Save, source: ChangeSource) -> Result<Saved, OpError> {
         let abs = self.resolve_path(path)?;
         if abs.is_dir() {
             return Err(OpError::Invalid(format!("`{path}` is a folder")));
         }
-        self.mutate(source, || write_file(&abs, content))
+        let path = slashed(&self.shared.root, &abs);
+        self.shared.mutate(source, |engine| {
+            if abs.exists() {
+                return self.shared.save(engine, &path, content, save, source);
+            }
+            if let Some(now) = engine.moved_to(&path) {
+                return match save {
+                    Save::Replace => Err(OpError::NotFound(path.clone())),
+                    Save::Edited | Save::Typing => {
+                        let (mut saved, moves) = self.shared.save(engine, &now, content, save, source)?;
+                        saved.why.get_or_insert(format!("`{path}` was renamed"));
+                        Ok((saved, moves))
+                    }
+                };
+            }
+            // A new document at a path of the writer's choosing. An editor's
+            // stays where the editor has it.
+            let named = match save {
+                Save::Replace => self.shared.named(&path, content),
+                Save::Edited | Save::Typing => None,
+            };
+            match named {
+                None => {
+                    engine.forget_moves_from(&path);
+                    write_file(&abs, content)?;
+                    Ok((Saved { path: path.clone(), why: None }, Vec::new()))
+                }
+                // Written twice under the same wrong name, it would be two
+                // documents: point at the first.
+                Some(Named { wanted, free, .. }) if wanted != free => Err(OpError::Exists(format!(
+                    "{wanted} (`{path}` would be saved there, for its title; write to that path, or change the title)"
+                ))),
+                Some(named) => self.shared.create_named(engine, &path, named, content),
+            }
+        })
     }
 
     /// Rewrite an existing document: `f` gets its content and answers the
     /// new content. Read and write happen under the writer's lock, so two
-    /// section edits to one document never lose each other.
+    /// section edits to one document never lose each other. The file is
+    /// renamed when `f` changed the title.
     pub fn update(
         &self,
         path: &str,
         source: ChangeSource,
         f: impl FnOnce(&str) -> Result<String, OpError>,
-    ) -> Result<(), OpError> {
+    ) -> Result<Saved, OpError> {
         let abs = self.resolve_path(path)?;
-        self.mutate(source, || {
-            let current = read_existing(&abs, path)?;
-            let next = f(&current)?;
-            if next != current {
-                write_file(&abs, &next)?;
-            }
-            Ok(())
+        let path = slashed(&self.shared.root, &abs);
+        self.shared.mutate(source, |engine| {
+            let next = f(&read_existing(&abs, &path)?)?;
+            self.shared.save(engine, &path, &next, Save::Replace, source)
         })
     }
 
-    /// Create a document that doesn't exist yet.
-    pub fn create_document(&self, path: &str, content: &str, source: ChangeSource) -> Result<(), OpError> {
+    /// Create a document at `path`. With a title of its own it is saved under
+    /// the title's name, in the same folder; `path`'s name is used when it
+    /// says the same, is one the docs never rename, or the docs don't name
+    /// files after titles. An existing document is never written over: a
+    /// title's name that is taken gets a number, a `path` that is taken is
+    /// refused.
+    pub fn create_document(&self, path: &str, content: &str, titled: bool, source: ChangeSource) -> Result<Saved, OpError> {
         let abs = self.resolve_path(path)?;
-        self.mutate(source, || {
-            if abs.exists() {
-                return Err(OpError::Exists(path.to_string()));
+        let path = slashed(&self.shared.root, &abs);
+        self.shared.mutate(source, |engine| {
+            if let Some(named) = titled.then(|| self.shared.named(&path, content)).flatten() {
+                return self.shared.create_named(engine, &path, named, content);
             }
-            write_file(&abs, content)
+            if abs.exists() {
+                return Err(OpError::Exists(path.clone()));
+            }
+            engine.forget_moves_from(&path);
+            write_file(&abs, content)?;
+            Ok((Saved { path: path.clone(), why: None }, Vec::new()))
+        })
+    }
+
+    /// Create a document in `folder` (made when it isn't there), named after
+    /// `title`, whether or not the docs rename files for theirs.
+    pub fn create_titled(&self, folder: &str, title: &str, content: &str, source: ChangeSource) -> Result<Saved, OpError> {
+        let abs = self.resolve_path(folder)?;
+        if abs.is_file() {
+            return Err(OpError::Invalid(format!("`{folder}` isn't a folder")));
+        }
+        self.shared.mutate(source, |engine| {
+            let policy = Policy::load(&self.shared.root);
+            let free = doc_rename::path_for_title(title, &abs, &policy);
+            let free = slashed(&self.shared.root, &free);
+            let wanted = sibling(&free, &format!("{}.md", doc_rename::file_stem_for(title, policy.style)));
+            write_file(&self.shared.root.join(&free), content)?;
+            engine.forget_moves_from(&free);
+            let why = (wanted != free).then(|| format!("`{wanted}` is taken"));
+            Ok((Saved { path: free, why }, Vec::new()))
         })
     }
 
     /// Create a folder (and its parents).
     pub fn create_folder(&self, path: &str, source: ChangeSource) -> Result<(), OpError> {
         let abs = self.resolve_path(path)?;
-        self.mutate(source, || {
+        self.shared.mutate_files(source, || {
             if abs.is_file() {
                 return Err(OpError::Exists(path.to_string()));
             }
@@ -522,11 +664,12 @@ impl DocsService {
     }
 
     /// Move or rename a document or folder. A destination that is an
-    /// existing folder receives the source inside it.
+    /// existing folder receives the source inside it. The name is the one
+    /// asked for, whatever the document's title.
     pub fn rename(&self, from: &str, to: &str, source: ChangeSource) -> Result<(), OpError> {
         let src = self.resolve_path(from)?;
         let dst = self.destination(&src, to)?;
-        self.mutate(source, || {
+        self.shared.mutate(source, |engine| {
             if !src.exists() {
                 return Err(OpError::NotFound(from.to_string()));
             }
@@ -539,7 +682,17 @@ impl DocsService {
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| OpError::Failed(e.to_string()))?;
             }
-            std::fs::rename(&src, &dst).map_err(|e| OpError::Failed(format!("moving `{from}`: {e}")))
+            std::fs::rename(&src, &dst).map_err(|e| OpError::Failed(format!("moving `{from}`: {e}")))?;
+            let moved = Move::new(slashed(&self.shared.root, &src), slashed(&self.shared.root, &dst));
+            engine.forget_moves_from(&moved.to);
+            if dst.is_file() {
+                engine.note_rename(&moved.from, &moved.to);
+            } else {
+                engine.note_move(moved.clone());
+            }
+            // It has the name it was just given.
+            lock(&self.shared.sched).retitles.remove(&moved.from);
+            Ok(((), vec![moved]))
         })
     }
 
@@ -547,7 +700,7 @@ impl DocsService {
     pub fn copy(&self, from: &str, to: &str, source: ChangeSource) -> Result<(), OpError> {
         let src = self.resolve_path(from)?;
         let dst = self.destination(&src, to)?;
-        self.mutate(source, || {
+        self.shared.mutate_files(source, || {
             if !src.exists() {
                 return Err(OpError::NotFound(from.to_string()));
             }
@@ -568,7 +721,7 @@ impl DocsService {
         if abs == self.shared.root {
             return Err(OpError::Invalid("can't remove the docs' root folder".into()));
         }
-        self.mutate(source, || {
+        self.shared.mutate_files(source, || {
             let result = if abs.is_dir() {
                 std::fs::remove_dir_all(&abs)
             } else {
@@ -591,7 +744,7 @@ impl DocsService {
             return Err(OpError::Invalid("can't remove the docs' root folder".into()));
         }
         let mut kept = None;
-        self.mutate(source, || {
+        self.shared.mutate_files(source, || {
             let item = collect_trashed(&abs, path)?;
             let result = if abs.is_dir() {
                 std::fs::remove_dir_all(&abs)
@@ -630,7 +783,7 @@ impl DocsService {
         };
         let abs = self.resolve_path(&item.path)?;
         let path = item.path.clone();
-        self.mutate(source, || {
+        self.shared.mutate_files(source, || {
             if abs.exists() {
                 return Err(OpError::Exists(item.path.clone()));
             }
@@ -653,7 +806,7 @@ impl DocsService {
             return Err(OpError::Invalid("a folder order lists names, not paths".into()));
         }
         let root = self.shared.root.clone();
-        self.mutate(source, || {
+        self.shared.mutate_files(source, || {
             let mut settings = match load_space_settings(&root) {
                 Ok(s) => s,
                 Err(crate::fs::FsError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -681,25 +834,6 @@ impl DocsService {
         }
         Ok(dst)
     }
-
-    /// Run one change to the files under the writer's lock, then announce
-    /// whatever it changed and arm the commit.
-    fn mutate(&self, source: ChangeSource, op: impl FnOnce() -> Result<(), OpError>) -> Result<(), OpError> {
-        let changed = {
-            let _engine = lock(&self.shared.engine);
-            op()?;
-            let changed = self.shared.rescan_locked();
-            // Note who made it before the engine is free again: a cycle
-            // already waiting on the lock may commit this change before
-            // `announce` runs, and must credit it.
-            if !changed.is_empty() {
-                self.shared.note_by(source);
-            }
-            changed
-        };
-        self.shared.announce(changed, source);
-        Ok(())
-    }
 }
 
 impl Drop for DocsService {
@@ -715,7 +849,227 @@ impl Drop for DocsService {
     }
 }
 
+/// A name a document's title gives it, docs-relative, when it isn't the one
+/// asked for.
+struct Named {
+    /// The title's own name.
+    wanted: String,
+    /// That, or with a number when it's taken.
+    free: String,
+}
+
 impl Shared {
+    /// Run one change to the files under the writer's lock, then announce
+    /// whatever it changed and arm the commit. `op` answers what it moved,
+    /// too.
+    fn mutate<T>(
+        &self,
+        source: ChangeSource,
+        op: impl FnOnce(&mut Engine) -> Result<(T, Vec<Move>), OpError>,
+    ) -> Result<T, OpError> {
+        let (out, changed, moves) = {
+            let mut engine = lock(&self.engine);
+            let (out, moves) = op(&mut engine)?;
+            let changed = self.rescan_locked();
+            // Note who made it before the engine is free again: a cycle
+            // already waiting on the lock may commit this change before
+            // `announce` runs, and must credit it.
+            if !changed.is_empty() {
+                self.note_by(source);
+            }
+            (out, changed, moves)
+        };
+        self.announce(changed, &moves, source);
+        Ok(out)
+    }
+
+    /// [`Self::mutate`] for a change that moves nothing.
+    fn mutate_files<T>(&self, source: ChangeSource, op: impl FnOnce() -> Result<T, OpError>) -> Result<T, OpError> {
+        self.mutate(source, |_| Ok((op()?, Vec::new())))
+    }
+
+    /// Whether the document at docs-relative `path` is one whose title names
+    /// its file: not a changelog's entry (named by date), nor anything in the
+    /// docs' own settings.
+    fn is_titled(&self, path: &str) -> bool {
+        self.layout.content == Content::Docs && path.ends_with(".md") && !path.split('/').any(|part| part.starts_with('.'))
+    }
+
+    /// The name the title in `content` gives a new document asked for at
+    /// `path`; `None` to use `path`.
+    fn named(&self, path: &str, content: &str) -> Option<Named> {
+        if !self.is_titled(path) {
+            return None;
+        }
+        let policy = Policy::load(&self.root);
+        let free = slashed(&self.root, &doc_rename::target_path(content, &self.root.join(path), &policy)?);
+        let title = doc_rename::heading(content)?;
+        let wanted = sibling(path, &format!("{}.md", doc_rename::file_stem_for(&title, policy.style)));
+        Some(Named { wanted, free })
+    }
+
+    /// Write a new document asked for at `path` under the name its title
+    /// gives it.
+    fn create_named(
+        &self,
+        engine: &mut Engine,
+        path: &str,
+        named: Named,
+        content: &str,
+    ) -> Result<(Saved, Vec<Move>), OpError> {
+        write_file(&self.root.join(&named.free), content)?;
+        engine.forget_moves_from(&named.free);
+        // Whoever asked for `path` may come back for it.
+        if !self.root.join(path).exists() {
+            engine.note_move(Move::new(path, &named.free));
+        }
+        let why = match named.wanted == named.free {
+            true => NAMED_AFTER_TITLE.to_string(),
+            false => format!("{NAMED_AFTER_TITLE}, and `{}` is taken", named.wanted),
+        };
+        let saved = Saved {
+            path: named.free,
+            why: Some(why),
+        };
+        Ok((saved, Vec::new()))
+    }
+
+    /// Write the existing document at `path`, and rename its file when its
+    /// title changed: now, or once it settles while it's being typed.
+    fn save(
+        &self,
+        engine: &mut Engine,
+        path: &str,
+        content: &str,
+        save: Save,
+        source: ChangeSource,
+    ) -> Result<(Saved, Vec<Move>), OpError> {
+        let abs = self.root.join(path);
+        // Not text: nothing to compare with.
+        let current = std::fs::read_to_string(&abs).ok();
+        if current.as_deref() != Some(content) {
+            write_file(&abs, content)?;
+        }
+        let stay = |why| Saved { path: path.to_string(), why };
+        if !self.is_titled(path) {
+            return Ok((stay(None), Vec::new()));
+        }
+        let before = current.as_deref().and_then(doc_rename::heading);
+        let now = doc_rename::heading(content);
+        if save == Save::Typing {
+            self.note_typing(path, before, now, source);
+            return Ok((stay(None), Vec::new()));
+        }
+        let typed = lock(&self.sched).retitles.remove(path);
+        let from = typed.map_or(before, |t| t.from);
+        Ok(match self.retitle(engine, path, from.as_deref(), content) {
+            Some(moved) => (
+                Saved {
+                    path: moved.to.clone(),
+                    why: Some(NAMED_AFTER_TITLE.to_string()),
+                },
+                vec![moved],
+            ),
+            None => (stay(None), Vec::new()),
+        })
+    }
+
+    /// Start, or push back, the clock on a title being typed.
+    fn note_typing(&self, path: &str, before: Option<String>, now: Option<String>, source: ChangeSource) {
+        let mut s = lock(&self.sched);
+        let due = now.is_some().then(|| Instant::now() + self.timing.title_settles);
+        match s.retitles.get_mut(path) {
+            // Back to what it was: nothing to rename.
+            Some(typing) if typing.from == now => {
+                s.retitles.remove(path);
+            }
+            Some(typing) => {
+                if typing.now != now {
+                    typing.now = now;
+                    typing.due = due;
+                }
+                typing.source = source;
+            }
+            None if before != now => {
+                let typing = Retitle {
+                    from: before,
+                    now,
+                    due,
+                    source,
+                };
+                s.retitles.insert(path.to_string(), typing);
+            }
+            None => return,
+        }
+        self.wake.notify_all();
+    }
+
+    /// Name the files whose typed titles have settled (all of them when the
+    /// service is stopping).
+    fn settle_titles(&self, stopping: bool) {
+        let now = Instant::now();
+        let settled: Vec<(String, Retitle)> = {
+            let mut s = lock(&self.sched);
+            let paths: Vec<String> = s
+                .retitles
+                .iter()
+                .filter(|(_, t)| t.due.is_some_and(|d| stopping || d <= now))
+                .map(|(p, _)| p.clone())
+                .collect();
+            paths.into_iter().filter_map(|p| s.retitles.remove_entry(&p)).collect()
+        };
+        for (path, typed) in settled {
+            // A document that's gone since has no name to change.
+            let _ = self.mutate(typed.source, |engine| {
+                let content = read_existing(&self.root.join(&path), &path)?;
+                let moved = self.retitle(engine, &path, typed.from.as_deref(), &content);
+                Ok(((), moved.into_iter().collect()))
+            });
+        }
+    }
+
+    /// Rename the document at `path` after the title in `content`, when that
+    /// isn't `from`, the title it had, and point the other documents' links
+    /// at it. A held file keeps its name: its conflict is known by it.
+    fn retitle(&self, engine: &mut Engine, path: &str, from: Option<&str>, content: &str) -> Option<Move> {
+        let title = doc_rename::heading(content)?;
+        if Some(title.as_str()) == from || !self.is_titled(path) || engine.conflicts().iter().any(|c| c.path == path) {
+            return None;
+        }
+        let abs = self.root.join(path);
+        // The write is made either way; a file that can't be renamed keeps
+        // its name until the title changes again.
+        let target = doc_rename::rename_to_heading(content, &abs, &Policy::load(&self.root)).ok()?;
+        if target == abs {
+            return None;
+        }
+        let moved = Move::new(path, slashed(&self.root, &target));
+        engine.forget_moves_from(&moved.to);
+        engine.note_rename(&moved.from, &moved.to);
+        self.relink(engine, &moved);
+        Some(moved)
+    }
+
+    /// Point the other documents' links at a renamed one.
+    fn relink(&self, engine: &Engine, moved: &Move) {
+        let docs = relink::documents(&self.root);
+        let rename = relink::Rename {
+            from: &moved.from,
+            to: &moved.to,
+            unique: relink::is_unique(&docs, &moved.from),
+        };
+        for doc in &docs {
+            if engine.conflicts().iter().any(|c| c.path == *doc) {
+                continue;
+            }
+            let abs = self.root.join(doc);
+            let next = std::fs::read_to_string(&abs).ok().and_then(|c| relink::retarget(&c, doc, rename));
+            if let Some(next) = next {
+                let _ = write_file(&abs, &next);
+            }
+        }
+    }
+
     /// Rescan the root and answer the paths that differ from the snapshot,
     /// updating it. The caller holds the engine lock, so no write or merge
     /// is half done.
@@ -739,7 +1093,7 @@ impl Shared {
     }
 
     /// Announce `changed` and, for a change made here, arm the commit.
-    fn announce(&self, changed: Vec<String>, source: ChangeSource) {
+    fn announce(&self, changed: Vec<String>, moves: &[Move], source: ChangeSource) {
         if changed.is_empty() {
             return;
         }
@@ -759,7 +1113,7 @@ impl Shared {
             }
             self.wake.notify_all();
         }
-        self.sink.changed(&changed, source);
+        self.sink.changed(&changed, moves, source);
     }
 
     /// Remember who made a change, for the next commit's trailer. Called
@@ -769,10 +1123,7 @@ impl Shared {
         if source == ChangeSource::Pull {
             return;
         }
-        lock(&self.sched).by.insert(match source {
-            ChangeSource::Agent => "agent",
-            _ => "person",
-        });
+        lock(&self.sched).by.insert(by_word(source));
     }
 
     /// Who made the changes waiting to be committed, forgotten as the
@@ -837,10 +1188,17 @@ impl Shared {
             let (integrated, changed) = {
                 let mut engine = lock(&self.engine);
                 let integrated = engine.integrate(fetched)?;
+                // A title being typed goes with its document.
+                let mut s = lock(&self.sched);
+                for moved in &integrated.moves {
+                    if let Some(typing) = s.retitles.remove(&moved.from) {
+                        s.retitles.insert(moved.to.clone(), typing);
+                    }
+                }
+                drop(s);
                 (integrated, self.rescan_locked())
             };
-            let _ = integrated;
-            self.announce(changed, ChangeSource::Pull);
+            self.announce(changed, &integrated.moves, ChangeSource::Pull);
             match remote.push() {
                 Ok(p) => {
                     pushed = p;
@@ -898,7 +1256,13 @@ fn run(shared: &Shared) {
                 }
                 changed
             };
-            shared.announce(changed, ChangeSource::Local);
+            shared.announce(changed, &[], ChangeSource::Local);
+            continue;
+        }
+        let title_due = s.retitles.values().filter_map(|t| t.due).min();
+        if title_due.is_some_and(|d| now >= d) {
+            drop(s);
+            shared.settle_titles(false);
             continue;
         }
         let clocked = shared.auto && !s.paused;
@@ -921,7 +1285,7 @@ fn run(shared: &Shared) {
             shared.cycle(mark);
             continue;
         }
-        let next = [watch_due, Some(rescan_due), commit_due, pull_due]
+        let next = [watch_due, Some(rescan_due), title_due, commit_due, pull_due]
             .into_iter()
             .flatten()
             .min()
@@ -929,6 +1293,7 @@ fn run(shared: &Shared) {
         let wait = next.saturating_duration_since(now).max(Duration::from_millis(5));
         let _ = shared.wake.wait_timeout(s, wait);
     }
+    shared.settle_titles(true);
     // Stopping: commit what's pending so nothing waits on a hub that's gone.
     // The push is the next start's.
     if shared.auto {
@@ -1007,6 +1372,30 @@ fn scan(root: &Path) -> HashMap<String, u64> {
         }
     }
     out
+}
+
+/// Why a document isn't at the path it was asked for.
+const NAMED_AFTER_TITLE: &str = "a document's file is named after its title";
+
+/// `source` as a commit's trailer names it.
+fn by_word(source: ChangeSource) -> &'static str {
+    match source {
+        ChangeSource::Agent => "agent",
+        _ => "person",
+    }
+}
+
+/// An absolute path under `root`, docs-relative.
+fn slashed(root: &Path, abs: &Path) -> String {
+    crate::fs::paths::rel_to_slash(abs.strip_prefix(root).unwrap_or(abs))
+}
+
+/// The file `name` in the folder of docs-relative `path`.
+fn sibling(path: &str, name: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{name}"),
+        None => name.to_string(),
+    }
 }
 
 fn resolve(root: &Path, path: &str) -> Result<PathBuf, OpError> {

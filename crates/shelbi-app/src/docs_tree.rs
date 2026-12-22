@@ -67,6 +67,18 @@ impl DocsTree {
         &self.nodes
     }
 
+    /// The hub says these documents and folders are somewhere else now: the
+    /// selection and what's expanded go with them, for the nodes that say so
+    /// ([`Self::set_nodes`]) to find.
+    pub fn follow(&mut self, moves: &[crate::docs_sub::DocsMove]) {
+        use crate::docs_tree_edit::followed;
+        if let Some(now) = self.selected.as_deref().and_then(|p| followed(p, moves)) {
+            self.selected = Some(now);
+        }
+        let expanded = std::mem::take(&mut self.expanded);
+        self.expanded = expanded.into_iter().map(|p| followed(&p, moves).unwrap_or(p)).collect();
+    }
+
     /// Take a freshly read tree. The selection stays on its path when it's
     /// still there, else on the row now where it was; open folders stay
     /// open.
