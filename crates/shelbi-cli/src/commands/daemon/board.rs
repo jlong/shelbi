@@ -342,28 +342,51 @@ fn refresh_with_store(
     // never un-throttles the cadence a reader judges freshness against.
     let interval_secs = interval_secs.or_else(|| previous.as_ref().and_then(|p| p.interval_secs));
 
+    // The board rules as the previous publish applied them, and as the store
+    // applies them now (`Plans/tracker-matching-rules.md`). A difference is a
+    // rules edit: re-evaluate what the store already holds (GitHub's scan
+    // cache) and republish, with no tracker call and no watermark advance.
+    let prev_fingerprint = previous.as_ref().and_then(|p| p.rules_fingerprint.clone());
+    let prev_fetched_at = previous.as_ref().map(|p| p.fetched_at.clone());
+    let fingerprint = store.rules_fingerprint();
+    let rules_edited = previous.is_some() && fingerprint.is_some() && prev_fingerprint != fingerprint;
+
     // The `prev_board` slice is the merge base: the board the store folds an
     // incremental delta onto, and the base of the three-way merge below. Owned
     // (not borrowed from `previous`) so it can move into the locked closure.
     let prev_board: Vec<shelbi_state::IssueFile> =
         previous.map(|p| p.board).unwrap_or_default();
 
+    let republished = if rules_edited {
+        store.republish(&prev_board).map_err(|e| anyhow!(e))?
+    } else {
+        None
+    };
+    let republish = republished.is_some();
+
     // Stamp `fetched_at` *before* the read so the next tick's `since` never skips
     // an update that lands while this read is in flight (see
     // `BoardIndex::fresh_at`). The read itself runs with **no lock held** — a
     // daemon stalled inside this network call must never block a concurrent
     // `shelbi issue move`, which takes the board-index lock, publishes and exits
-    // while we wait here.
-    let fetched_at = Utc::now().to_rfc3339();
-    let read = store.refresh_board(since, &prev_board).map_err(|e| anyhow!(e))?;
+    // while we wait here. A republish read nothing, so it keeps the previous
+    // watermark: the next delta still covers everything since the last read.
+    let (read, fetched_at) = match republished {
+        Some(read) => (read, prev_fetched_at.unwrap_or_else(|| Utc::now().to_rfc3339())),
+        None => {
+            let fetched_at = Utc::now().to_rfc3339();
+            (store.refresh_board(since, &prev_board).map_err(|e| anyhow!(e))?, fetched_at)
+        }
+    };
 
     // Which read actually ran decides how we reconcile against the current index.
     // A cold read (`since` is None) and the REST fallback both return the *whole*
     // open board rather than a delta folded onto `prev_board`, so they are
     // authoritative and publish wholesale; a true incremental delta embeds the
     // `prev_board` base and must be three-way merged so a CLI write-through that
-    // landed mid-read survives.
-    let authoritative = since.is_none() || read.rest_fallback;
+    // landed mid-read survives. A republish is merged the same way: it read
+    // nothing, so a write-through since the last read must survive it.
+    let authoritative = !republish && (since.is_none() || read.rest_fallback);
     // Both full-read paths (cold read and REST fallback) give an authoritative
     // whole-open-board view that reconciles deletions, so either refreshes the
     // cold-read schedule; a true incremental delta carries the previous timestamp
@@ -407,7 +430,16 @@ fn refresh_with_store(
     // as re-read *under* the lock (`fresh`) rather than against the pre-call copy,
     // so a write-through that landed while the read was in flight is not lost. The
     // events append happens after the guard drops (below), never inside it.
-    let changed = board_index::update_board_index(project, move |fresh| {
+    // Per-issue join/leave lines are worth writing only between two publishes
+    // under the same rules; a rules edit writes one summary line instead, and
+    // the first publish under rules (no fingerprint before) writes none.
+    let membership_events = match (&prev_fingerprint, &fingerprint) {
+        (Some(before), Some(now)) if before == now => MembershipEvents::PerIssue,
+        (Some(_), Some(_)) => MembershipEvents::Summary,
+        _ => MembershipEvents::None,
+    };
+
+    let (changed, membership) = board_index::update_board_index(project, move |fresh| {
         let ours: &[shelbi_state::IssueFile] =
             fresh.as_ref().map(|f| f.board.as_slice()).unwrap_or(&[]);
         let published_board = if authoritative {
@@ -449,9 +481,23 @@ fn refresh_with_store(
         // readers derive their staleness threshold from the interval the daemon is
         // actually ticking at, not the project's configured cadence.
         index.interval_secs = interval_secs;
-        Ok((index, changed))
+        if republish {
+            // Nothing was read: keep the last read's budget and read path.
+            if let Some(f) = fresh.as_ref() {
+                index.remaining = f.remaining;
+                index.reset = f.reset;
+                index.rest_fallback = f.rest_fallback;
+            }
+        }
+        // Board rules: stamp what they did, and what joined or left.
+        let membership = match read.rules.as_ref() {
+            Some(rules) => stamp_rules(&mut index, fresh.as_ref(), ours, rules, Utc::now()),
+            None => Membership::default(),
+        };
+        Ok((index, (changed, membership)))
     })
     .map_err(|e| anyhow!(e))?;
+    emit_membership(project, membership_events, &membership);
 
     if changed > 0 {
         emit_board_refreshed(project, &fetched_at_return, changed, remaining_return, budget_label);
@@ -623,6 +669,169 @@ impl BudgetLabel {
 /// two budgets distinct. Best-effort: a failed events append is logged, never
 /// propagated — the index file is the durable artifact, the event is the
 /// orchestrator's nudge.
+/// Which join/leave lines a publish writes (`Plans/tracker-matching-rules.md`
+/// §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MembershipEvents {
+    /// One line per issue that joined or left the board.
+    PerIssue,
+    /// The rules changed: one `board-rules-changed` summary line.
+    Summary,
+    /// The first publish under rules: nothing to compare against.
+    None,
+}
+
+/// What a publish changed about who is on the board, by the rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Membership {
+    /// Whether the rules are configured at all (no rules, no lines).
+    active: bool,
+    /// Issues that joined, with the first rule that matched them (none when
+    /// the board has only exclude rules).
+    joined: Vec<(String, Option<String>)>,
+    /// Issues that left because they stopped matching (still open).
+    left: Vec<String>,
+    /// The read strategy, when this publish changed it (repo scan to search
+    /// or back): one `board-strategy` line.
+    strategy_change: Option<shelbi_state::board_rules::StrategyRead>,
+}
+
+/// Stamp the rules' outcome on the index being published, and work out who
+/// joined and who left relative to `ours` (the board on disk before this
+/// publish). Only ids on the published board keep `matched`/`held` entries; an
+/// issue that left unmatched is recorded in [`BoardIndex::left`] for
+/// [`board_index::LEFT_RETENTION`] so no reader takes it for deleted (plan D15).
+fn stamp_rules(
+    index: &mut BoardIndex,
+    fresh: Option<&BoardIndex>,
+    ours: &[shelbi_state::IssueFile],
+    rules: &shelbi_state::board_rules::RulesRead,
+    now: DateTime<Utc>,
+) -> Membership {
+    use std::collections::BTreeSet;
+    let on: BTreeSet<&str> = index.board.iter().map(|f| f.task.id.as_str()).collect();
+    let before: BTreeSet<&str> = ours.iter().map(|f| f.task.id.as_str()).collect();
+    let left: Vec<String> = before
+        .iter()
+        .filter(|id| !on.contains(*id) && rules.unmatched.contains(**id))
+        .map(|id| id.to_string())
+        .collect();
+    let joined: Vec<(String, Option<String>)> = on
+        .iter()
+        .filter(|id| !before.contains(*id))
+        .map(|id| (id.to_string(), rules.matched.get(*id).and_then(|m| m.first().cloned())))
+        .collect();
+
+    index.rules_fingerprint = Some(rules.fingerprint.clone());
+    index.matched = rules
+        .matched
+        .iter()
+        .filter(|(id, _)| on.contains(id.as_str()))
+        .map(|(id, m)| (id.clone(), m.clone()))
+        .collect();
+    index.held = rules.held.iter().filter(|id| on.contains(id.as_str())).cloned().collect();
+    index.rule_notices = rules.ignored.clone();
+    // What explains a board issue with no API call (`shelbi issue why`, the
+    // issue pane's trace): the rules as applied, their resolution, and the
+    // facts of each issue on the board. Nothing with no rules.
+    index.rules = rules.rules.clone();
+    index.rules_resolution = (!rules.rules.is_empty()).then(|| rules.resolution.clone());
+    index.facts = rules
+        .facts
+        .iter()
+        .filter(|(id, _)| !rules.rules.is_empty() && on.contains(id.as_str()))
+        .map(|(id, f)| (id.clone(), f.clone()))
+        .collect();
+    // What the rules set for each issue: the settings every start decision
+    // reads ([`shelbi_state::issue_rules`]).
+    index.settings = rules
+        .settings
+        .iter()
+        .filter(|(id, _)| on.contains(id.as_str()))
+        .map(|(id, s)| (id.clone(), s.clone()))
+        .collect();
+    let retention = chrono::Duration::from_std(board_index::LEFT_RETENTION).unwrap_or_default();
+    let mut kept = fresh.map(|f| f.left.clone()).unwrap_or_default();
+    kept.retain(|id, at| {
+        !on.contains(id.as_str())
+            && DateTime::parse_from_rfc3339(at).is_ok_and(|at| now.signed_duration_since(at) < retention)
+    });
+    for id in &left {
+        kept.insert(id.clone(), now.to_rfc3339());
+    }
+    index.left = kept;
+    // How the board was read. A change of strategy (the repository crossed
+    // the search threshold) is worth one line; an index from before search
+    // pushdown read by the scan.
+    let before = fresh.and_then(|f| f.read_strategy.as_ref()).map(|s| s.strategy).unwrap_or_default();
+    let strategy_change = rules.strategy.clone().filter(|s| s.strategy != before);
+    index.read_strategy = rules.strategy.clone();
+    Membership { active: rules.active, joined, left, strategy_change }
+}
+
+/// Write the join/leave lines for one publish: per issue between publishes
+/// under the same rules, one summary after a rules edit, none on the first
+/// publish under rules or with no rules. Best-effort, like every events line.
+fn emit_membership(project: &str, events: MembershipEvents, membership: &Membership) {
+    if let Some(strategy) = &membership.strategy_change {
+        let line = board_strategy_line(project, strategy);
+        if let Err(e) = shelbi_state::append_external_event(&line) {
+            tracing::debug!(project, error = %e, "shelbi daemon: failed to append a board-strategy event");
+        }
+    }
+    if !membership.active {
+        return;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    match events {
+        MembershipEvents::None => {}
+        MembershipEvents::Summary => {
+            // A rules edit that moved nobody is still worth one line: the
+            // orchestrator learns the board's definition changed.
+            lines.push(format!(
+                "project={project} board-rules-changed joined={} left={}",
+                membership.joined.len(),
+                membership.left.len()
+            ));
+        }
+        MembershipEvents::PerIssue => {
+            for (id, rule) in &membership.joined {
+                let mut line = format!("project={project} issue-joined-board id={id}");
+                if let Some(rule) = rule {
+                    line.push_str(&format!(" rule={}", shelbi_state::quote_event_text(rule, 80)));
+                }
+                lines.push(line);
+            }
+            for id in &membership.left {
+                lines.push(format!("project={project} issue-left-board id={id} reason=unmatched"));
+            }
+        }
+    }
+    for line in lines {
+        if let Err(e) = shelbi_state::append_external_event(&line) {
+            tracing::debug!(project, error = %e, "shelbi daemon: failed to append a board membership event");
+        }
+    }
+}
+
+/// The `board-strategy` line for a change of read strategy
+/// (`Plans/tracker-matching-rules.md` §2.2): `strategy=search
+/// open_issues=1500 searches=1 [capped=1340]`, or `strategy=scan
+/// open_issues=800`.
+fn board_strategy_line(project: &str, s: &shelbi_state::board_rules::StrategyRead) -> String {
+    let mut line = format!("project={project} board-strategy strategy={}", s.strategy.as_str());
+    if let Some(n) = s.open_count {
+        line.push_str(&format!(" open_issues={n}"));
+    }
+    if s.strategy == shelbi_state::board_rules::Strategy::Search {
+        line.push_str(&format!(" searches={}", s.searches));
+        if let Some(cap) = s.capped.iter().map(|c| c.matches).max() {
+            line.push_str(&format!(" capped={cap}"));
+        }
+    }
+    line
+}
+
 fn emit_board_refreshed(
     project: &str,
     fetched_at: &str,
@@ -903,6 +1112,10 @@ fn open_project_names() -> Vec<String> {
 }
 
 #[cfg(test)]
+#[path = "board_rules_tests.rs"]
+mod board_rules_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use shelbi_core::{Column, Issue, Result as CoreResult};
@@ -1053,6 +1266,7 @@ mod tests {
                 rest_fallback: false,
                 reopened: self.reopened.clone(),
                 viewer_login: self.viewer_login.clone(),
+                rules: None,
             })
         }
         fn list_in_status(&self, status: &Column) -> CoreResult<Vec<IssueFile>> {
@@ -2051,6 +2265,7 @@ issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n"
                 rest_fallback: self.rest_fallback,
                 reopened: Vec::new(),
                 viewer_login: None,
+                rules: None,
             })
         }
         fn list_in_status(&self, status: &Column) -> CoreResult<Vec<IssueFile>> {

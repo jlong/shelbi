@@ -2154,6 +2154,7 @@ mod tests {
             backend: shelbi_core::IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "shelbi-test/offline-only".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };
@@ -2253,6 +2254,7 @@ mod tests {
             backend: shelbi_core::IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "shelbi-test/offline-only".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };

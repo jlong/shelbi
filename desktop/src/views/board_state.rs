@@ -452,6 +452,9 @@ pub struct BoardState {
     /// the focus ring; Enter opens its picker, and closing the picker comes
     /// back to it.
     pane_focus: Option<Property>,
+    /// The pane's Board property shows its per-rule trace (Why), until the
+    /// pane shows another task.
+    why_open: bool,
     pending: BTreeMap<String, Pending>,
     /// A daemon refusal or failure, shown on the card until dismissed or the
     /// card's next action.
@@ -505,6 +508,7 @@ impl BoardState {
             pane: None,
             closed: None,
             pane_focus: None,
+            why_open: false,
             pending: BTreeMap::new(),
             notices: BTreeMap::new(),
             edits,
@@ -826,6 +830,7 @@ impl BoardState {
         }
         if self.pane.as_deref() != Some(id) {
             self.pane_focus = None;
+            self.why_open = false;
         }
         self.pane = Some(id.to_string());
         self.closed = None;
@@ -852,6 +857,16 @@ impl BoardState {
         }
         self.pane_focus = None;
         self.mode = Mode::Board;
+    }
+
+    /// Whether the pane's Board property shows its per-rule trace.
+    pub fn why_open(&self) -> bool {
+        self.why_open
+    }
+
+    /// Show or hide the pane's per-rule trace (the Board property's Why).
+    pub fn toggle_why(&mut self) {
+        self.why_open = !self.why_open;
     }
 
     /// The task whose pane closed since the last call, by any path (Close,
@@ -1925,6 +1940,12 @@ impl BoardState {
         (self.input.workflows.clone(), self.input.default_workflow_name.clone())
     }
 
+    /// The board rules a new tracker issue meets, as the last board read
+    /// gave them ([`shelbi_app::board::BoardProject::new_issue`]).
+    pub fn new_task_rules(&self) -> Option<shelbi_core::matching::NewIssueOptions> {
+        self.input.new_issue.clone()
+    }
+
     /// Edit `id`'s body (`e`, More > Edit description, the palette's Edit):
     /// the pane shows it and its body editor takes the keys. There is no
     /// Save: the draft saves itself (`issue_edit`), and the editor shows the
@@ -2684,9 +2705,11 @@ pub(crate) mod tests {
                 display_name: Some("Demo".into()),
                 workspaces: vec!["alpha".into(), "bravo".into()],
                 ownership: shelbi_state::OwnershipGate::Unrestricted,
+                start_rules: Default::default(),
                 remote_search: false,
                 tracker: Default::default(),
                 connection: None,
+                new_issue: None,
             }),
             state_snapshot: None,
             workflows: Ok(vec![shelbi_core::default_workflow()]),
@@ -2696,6 +2719,7 @@ pub(crate) mod tests {
                 base_tasks: tasks,
             },
             estimates: None,
+            membership: None,
         }
     }
 
@@ -3576,6 +3600,7 @@ pub(crate) mod tests {
                 workflow: None,
                 status: None,
                 top: false,
+                rule_ask: Default::default(),
             })
             .unwrap();
         assert_eq!(job.expected, None, "an add has no prior state");

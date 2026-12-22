@@ -35,6 +35,7 @@ use shelbi_core::{AgentDefaults, ConfigMode, RunnerKind};
 
 use crate::linear_setup::{Filter, LinearAnswer, LinearRequest};
 use crate::new_project::{FolderCheck, IssuesChoice, NewProject, Problem, Tracker};
+use crate::tracker_connect::starter::StarterKind;
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 use shelbi_state::orchestrator_setup::RunnerSetupError;
 
@@ -117,6 +118,11 @@ pub enum Field {
     /// Page 3's board choice, and its GitHub repo field.
     Tracker,
     Repo,
+    /// The board rule a GitHub board starts with
+    /// ([`crate::tracker_connect::starter`]), and its label. (Linear's
+    /// filter pickers are its own.)
+    Starter,
+    StarterLabel,
     /// Page 3's Linear fields: the key (while there's no working key), the
     /// team picker and the optional filter pickers. A picker's
     /// [`Step::Menu`] lists [`IssuesChoice::linear`]'s rows; the choice goes
@@ -532,7 +538,12 @@ impl Form {
             Page::Issues => {
                 let mut f = vec![Field::Tracker];
                 match self.issues.tracker() {
-                    Tracker::Github => f.push(Field::Repo),
+                    Tracker::Github => {
+                        f.extend([Field::Repo, Field::Starter]);
+                        if self.issues.starter().kind() == StarterKind::Labelled {
+                            f.push(Field::StarterLabel);
+                        }
+                    }
                     Tracker::Linear => {
                         let linear = self.issues.linear();
                         if linear.needs_key() {
@@ -750,6 +761,24 @@ impl Form {
                     self.issues.set_repo(repo);
                     Step::Continue
                 }
+                Field::Starter => match chord.code {
+                    Key::Char(' ') | Key::Right | Key::Down | Key::Left | Key::Up if bare => {
+                        self.issues.starter_mut().step(!matches!(chord.code, Key::Left | Key::Up));
+                        self.chose_issues = true;
+                        self.error = None;
+                        Step::Continue
+                    }
+                    _ => Step::Continue,
+                },
+                Field::StarterLabel => {
+                    let mut label = self.issues.starter().label().to_string();
+                    edit_text(&mut label, &mut self.error, chord);
+                    if label != self.issues.starter().label() {
+                        self.issues.starter_mut().set_label(&label);
+                        self.chose_issues = true;
+                    }
+                    Step::Continue
+                }
                 Field::Harness | Field::Model => match chord.code {
                     Key::Char(' ') if bare => self.click(self.focus),
                     Key::Left | Key::Up if bare => {
@@ -816,10 +845,21 @@ impl Form {
                 }
                 Step::Continue
             }
-            Field::Name | Field::Root | Field::Repo | Field::LinearKey => {
+            Field::Name | Field::Root | Field::Repo | Field::Starter | Field::StarterLabel | Field::LinearKey => {
                 self.error = None;
                 Step::Continue
             }
+        }
+    }
+
+    /// Pick the board rule a GitHub board starts with; the label option goes
+    /// on to its label.
+    pub fn select_starter(&mut self, kind: StarterKind) {
+        if self.page == Page::Issues && self.issues.tracker() == Tracker::Github {
+            self.issues.starter_mut().select(kind);
+            self.chose_issues = true;
+            self.error = None;
+            self.focus = if kind == StarterKind::Labelled { Field::StarterLabel } else { Field::Starter };
         }
     }
 
@@ -1220,7 +1260,18 @@ mod tests {
         assert_eq!(f.defaults().runner, RunnerKind::Codex, "the detected install");
         f.primary();
         assert_eq!(f.issues().tracker(), Tracker::Github, "a GitHub origin");
-        assert_eq!(f.fields(), [Field::Tracker, Field::Repo, Field::Back, Field::Primary]);
+        assert_eq!(f.fields(), [Field::Tracker, Field::Repo, Field::Starter, Field::Back, Field::Primary]);
+        // Labelled needs its label before Continue checks the repo.
+        f.select_starter(StarterKind::Labelled);
+        assert_eq!(f.focus(), Field::StarterLabel);
+        assert_eq!(f.handle_key(key(Key::Enter)), Step::Continue);
+        assert_eq!(f.error(), Some(crate::tracker_connect::starter::LABEL_REQUIRED));
+        f.handle_key(ch('x'));
+        assert_eq!(f.error(), None);
+        assert_eq!(f.issues().config().github.unwrap().rules[0].name, "Labelled x");
+        f.select_starter(StarterKind::Mine);
+        f.handle_key(key(Key::Left));
+        assert_eq!(f.issues().starter().kind(), StarterKind::Everything);
         assert_eq!(f.handle_key(key(Key::Enter)), Step::Preflight("acme/app".into()));
         assert_eq!(f.page(), Page::Issues, "it waits for the preflight");
         f.preflight_failed("acme/app", "gh is not signed in");

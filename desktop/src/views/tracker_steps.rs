@@ -2,7 +2,8 @@
 //! the Add Project wizard's Issues step (`views/add_project.rs`) share, over
 //! one [`TrackerFlow`] each: the chooser (a row per tracker with its
 //! Connect, and in the wizard File system's Use), Add API key or Sign in to
-//! GitHub, Choose your GitHub / Linear project, and the agent rules. Figma
+//! GitHub, Choose your GitHub / Linear project, the board rule it starts
+//! with, and the agent rules. Figma
 //! "Issue tracker · Connection flow" 2753:11686.
 //!
 //! A host view implements [`FlowHost`]: it holds the flow and its [`FlowUi`]
@@ -17,12 +18,14 @@ use shelbi_app::linear_setup::{KeyState, Loadable, LOADING, VERIFY};
 use shelbi_app::new_project::Tracker;
 use shelbi_app::tracker_connect::flow::{self as copy, Card, CardState, Step, TrackerFlow};
 use shelbi_app::tracker_connect::rules_copy;
+use shelbi_app::tracker_connect::starter::{self, StarterKind};
 
 use super::harness_picker::picker_button;
 use super::linear_fields::{self, LinearUi, Pick};
 use super::workflow_editor::dropdown;
 use crate::assets::{heroicon, icons};
 use crate::elements::controls;
+use crate::elements::option_list::{option_list, OptionItem};
 use crate::elements::terminal::metrics::PRIMARY_FAMILY as MONO_FAMILY;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
@@ -41,11 +44,13 @@ const CHOOSER_DROP: f32 = 17.0;
 /// The Add API key step's help line's width (its frame's 420pt).
 const KEY_HELP_W: f32 = 420.0;
 
-/// A GitHub picker.
+/// A picker of the flow's own (Linear's are [`linear_fields`]').
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GithubPick {
     Owner,
     Repo,
+    /// The starter board rule's label, whichever the tracker.
+    Label,
 }
 
 impl GithubPick {
@@ -53,6 +58,7 @@ impl GithubPick {
         match self {
             GithubPick::Owner => "tracker-github-owner",
             GithubPick::Repo => "tracker-github-repo",
+            GithubPick::Label => "tracker-starter-label",
         }
     }
 
@@ -60,6 +66,7 @@ impl GithubPick {
         match self {
             GithubPick::Owner => "tracker-github-owner-menu",
             GithubPick::Repo => "tracker-github-repo-menu",
+            GithubPick::Label => "tracker-starter-label-menu",
         }
     }
 
@@ -67,11 +74,12 @@ impl GithubPick {
         match self {
             GithubPick::Owner => gh::OWNER_LABEL,
             GithubPick::Repo => gh::REPO_LABEL,
+            GithubPick::Label => starter::LABEL_FIELD,
         }
     }
 }
 
-/// What a click in the GitHub step asks for.
+/// What a click in the GitHub step (or the board rule step's label) asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GithubMsg {
     Owner(String),
@@ -79,6 +87,8 @@ pub(super) enum GithubMsg {
     ChangeAccount,
     CancelChangeAccount,
     Retry,
+    Label(String),
+    RetryLabels,
 }
 
 /// The host's half of the flow's controls: the Add API key field and the
@@ -87,6 +97,9 @@ pub struct FlowUi {
     pub linear_ui: LinearUi,
     pub github_menu: Option<GithubPick>,
     pub github_anchor: style::Anchor,
+    /// The board rule step's options, which ↑ / ↓ move while they have the
+    /// keyboard.
+    pub starter_focus: gpui::FocusHandle,
 }
 
 impl FlowUi {
@@ -95,6 +108,7 @@ impl FlowUi {
             linear_ui: LinearUi::with_placeholder(copy::API_KEY_PLACEHOLDER, window, cx),
             github_menu: None,
             github_anchor: Default::default(),
+            starter_focus: cx.focus_handle(),
         }
     }
 
@@ -159,13 +173,15 @@ pub(super) fn linear_menu<V: FlowHost>(this: &mut V, pick: Option<Pick>, cx: &mu
 /// A click in the GitHub step.
 pub(super) fn github_msg<V: FlowHost>(this: &mut V, msg: GithubMsg, window: &mut Window, cx: &mut Context<V>) {
     this.flow_ui_mut().github_menu = None;
-    let github = this.flow_mut().github_mut();
+    let flow = this.flow_mut();
     match msg {
-        GithubMsg::Owner(owner) => github.select_owner(&owner),
-        GithubMsg::Repo(repo) => github.select_repo(&repo),
-        GithubMsg::ChangeAccount => github.change_account(),
-        GithubMsg::CancelChangeAccount => github.cancel_change_account(),
-        GithubMsg::Retry => github.retry(),
+        GithubMsg::Owner(owner) => flow.github_mut().select_owner(&owner),
+        GithubMsg::Repo(repo) => flow.github_mut().select_repo(&repo),
+        GithubMsg::ChangeAccount => flow.github_mut().change_account(),
+        GithubMsg::CancelChangeAccount => flow.github_mut().cancel_change_account(),
+        GithubMsg::Retry => flow.github_mut().retry(),
+        GithubMsg::Label(label) => flow.select_starter_label(&label),
+        GithubMsg::RetryLabels => flow.retry_starter_labels(),
     }
     this.flow_changed(window, cx);
 }
@@ -443,6 +459,7 @@ pub(super) fn github_picker<V: FlowHost>(host: &V,
                             let msg = match pick {
                                 GithubPick::Owner => GithubMsg::Owner(value.clone()),
                                 GithubPick::Repo => GithubMsg::Repo(value.clone()),
+                                GithubPick::Label => GithubMsg::Label(value.clone()),
                             };
                             github_msg(this, msg, window, cx);
                         }))
@@ -664,6 +681,83 @@ pub(super) fn chooser<V: FlowHost>(host: &V, theme: &Theme, cx: &mut Context<V>)
         .children(cards)
 }
 
+/// A starter option's id.
+pub(super) fn starter_id(kind: StarterKind) -> &'static str {
+    match kind {
+        StarterKind::Everything => "tracker-starter-everything",
+        StarterKind::Mine => "tracker-starter-mine",
+        StarterKind::Labelled => "tracker-starter-labelled",
+    }
+}
+
+/// Which issues belong on this board? The three starting board rules, each
+/// with how many open issues it holds once that's read, and the label's
+/// picker under them while Labelled is the pick.
+pub(super) fn board_issues_step<V: FlowHost>(host: &V, theme: &Theme, cx: &mut Context<V>) -> Div {
+    let flow = host.flow();
+    let options = StarterKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let option = OptionItem::new(flow.starter_title(kind)).id(starter_id(kind));
+            match flow.starter_count(kind) {
+                Some(1) => option.description("1 open issue"),
+                Some(n) => option.description(format!("{n} open issues")),
+                None => option,
+            }
+        })
+        .collect();
+    let picked = flow.starter().kind();
+    let selected = StarterKind::ALL.iter().position(|k| *k == picked).unwrap_or(0);
+    let this = cx.entity().downgrade();
+    let list = option_list("tracker-starter", options, selected, theme)
+        .focus(&host.flow_ui().starter_focus)
+        .on_select(move |ix, window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.flow_mut().select_starter(StarterKind::ALL[ix]);
+                this.flow_changed(window, cx);
+            });
+        });
+    let label = (picked == StarterKind::Labelled).then(|| {
+        let labels = flow.starter_labels();
+        let shown = match (&labels, flow.starter().label()) {
+            (_, label) if !label.is_empty() => label.to_string(),
+            (Loadable::Loaded(rows), _) if rows.is_empty() => starter::NO_LABELS.to_string(),
+            (Loadable::Loaded(_), _) => starter::CHOOSE_LABEL.to_string(),
+            (Loadable::Failed(_), _) => "Couldn't load".to_string(),
+            _ => LOADING.to_string(),
+        };
+        let picker = github_picker(host, GithubPick::Label, labels.loaded().cloned(), flow.starter().label(), shown, theme, cx);
+        labeled(starter::LABEL_FIELD, picker, theme).children(labels.error().map(|e| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(error_line("tracker-starter-label-error", e.to_string(), theme))
+                .child(div().flex().child(
+                    style::button("tracker-starter-retry", copy::RETRY, ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                        .role(Role::Button)
+                        .aria_label(copy::RETRY)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            github_msg(this, GithubMsg::RetryLabels, window, cx)
+                        })),
+                ))
+        }))
+    });
+    let group = div()
+        .id("tracker-starter-group")
+        .debug_selector(|| "tracker-starter".into())
+        .role(Role::RadioGroup)
+        .aria_label(starter::HEADING)
+        .w_full()
+        .child(list);
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .w_full()
+        .child(div().flex().flex_col().gap(px(16.0)).w(px(FIELDS_W)).child(group).children(label))
+}
+
 /// How should agents handle issues created in <Tracker>? The two rules.
 pub(super) fn rules_step<V: FlowHost>(host: &V, theme: &Theme, cx: &mut Context<V>) -> Div {
     let rules = host.flow().rules();
@@ -727,6 +821,7 @@ pub(super) fn content<V: FlowHost>(host: &V, theme: &Theme, window: &Window, cx:
                 ),
             )
         }
+        Step::BoardIssues => board_issues_step(host, theme, cx),
         Step::AgentRules => rules_step(host, theme, cx),
         Step::ReviewImport | Step::Importing => return None,
     })

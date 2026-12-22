@@ -310,6 +310,8 @@ impl TrackerConnectView {
             if key_step(&self.flow) {
                 let focus = self.ui.linear_ui.key_input.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
+            } else if self.shown == Step::BoardIssues {
+                window.focus(&self.ui.starter_focus, cx);
             } else {
                 window.focus(&self.focus, cx);
             }
@@ -731,7 +733,7 @@ impl TrackerConnectView {
         match self.flow.step() {
             Step::ReviewImport => self.review_step(theme, cx),
             Step::Importing => self.importing(theme, cx),
-            Step::Chooser | Step::Authorize | Step::ChooseProject | Step::AgentRules => div(),
+            Step::Chooser | Step::Authorize | Step::ChooseProject | Step::BoardIssues | Step::AgentRules => div(),
         }
     }
 
@@ -858,6 +860,7 @@ mod tests {
     use shelbi_core::{GithubConnection, IssueTrackerBackend, IssueTrackerConfig};
 
     use super::*;
+    use shelbi_app::tracker_connect::starter::{self, StarterKind};
 
     struct Rig {
         cx: VisualTestContext,
@@ -883,6 +886,7 @@ mod tests {
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
             local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+            rules: Arc::new(shelbi_app::settings::board_rules::fixture::answer),
         }
     }
 
@@ -972,7 +976,7 @@ mod tests {
     fn github(repo: &str) -> IssueTrackerConfig {
         IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: repo.into() }),
+            github: Some(GithubConnection::for_repo(repo)),
             ..IssueTrackerConfig::default()
         }
     }
@@ -1005,7 +1009,11 @@ mod tests {
         r.pick_repo();
         assert!(!r.drawn("tracker-error"));
         r.keys("enter");
+        assert_eq!(r.flow(|f| f.step()), Step::BoardIssues);
+        r.keys("enter");
         assert_eq!(r.flow(|f| f.step()), Step::AgentRules);
+        r.click("tracker-back");
+        assert_eq!(r.flow(|f| f.step()), Step::BoardIssues);
         r.click("tracker-back");
         assert_eq!(r.flow(|f| f.step()), Step::ChooseProject);
         // Back again: the chooser, GitHub still Connected, with Continue.
@@ -1019,17 +1027,48 @@ mod tests {
         assert_eq!(r.flow(|f| (f.step(), f.repo().to_string())), (Step::ChooseProject, "acme/app".to_string()));
         r.keys("enter");
         r.keys("enter");
+        r.keys("enter");
         assert_eq!(r.flow(|f| (f.step(), f.primary_label())), (Step::ReviewImport, Some("Import 64 issues".to_string())));
         // Import writes the connection, through the service, once.
         r.keys("enter");
         assert_eq!(r.flow(|f| f.step()), Step::Importing);
         assert_eq!(
             asked.lock().unwrap().as_slice(),
-            [ConnectTracker::new(TrackerChoice::Github { repo: "acme/app".into() }, false).with_rules(shelbi_app::tracker_connect::flow::DEFAULT_RULES)]
+            [ConnectTracker::new(TrackerChoice::github("acme/app"), false).with_rules(shelbi_app::tracker_connect::flow::DEFAULT_RULES)]
         );
         assert!(r.flow(|f| f.finished().is_some()));
         assert!(r.drawn("tracker-progress-connection") && r.drawn("tracker-close"));
         assert_eq!(r.flow(|f| f.primary_label()).as_deref(), Some(copy::VIEW_BOARD));
+    }
+
+    /// Which issues belong on this board?: the arrows and clicks pick, the
+    /// label comes from the repository's, and the connection has the rule.
+    #[gpui::test]
+    fn the_board_starts_with_the_rule_picked(cx: &mut TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut r = local(cx, recording(asked.clone()), IssueTrackerConfig::default());
+        r.connect("tracker-connect-github");
+        r.pick_repo();
+        r.keys("enter");
+        assert_eq!(r.flow(|f| (f.step(), f.heading())), (Step::BoardIssues, starter::HEADING.to_string()));
+        assert!(r.drawn("tracker-starter-everything-dot"), "everything, as before rules");
+        assert_eq!(r.flow(|f| (f.starter_count(StarterKind::Everything), f.starter_count(StarterKind::Mine))), (Some(64), Some(48)));
+        assert!(!r.drawn("tracker-starter-label"));
+        r.keys("down");
+        assert!(r.drawn("tracker-starter-mine-dot"), "the arrows pick");
+        r.click("tracker-starter-labelled");
+        r.keys("enter");
+        assert_eq!(r.flow(|f| (f.step(), f.error())), (Step::BoardIssues, Some(starter::LABEL_REQUIRED.into())));
+        r.click("tracker-starter-label");
+        r.click("tracker-starter-label-0");
+        assert_eq!(r.flow(|f| (f.starter_title(StarterKind::Labelled), f.starter_count(StarterKind::Labelled))), ("Labelled bug".into(), Some(12)));
+        r.keys("enter");
+        r.keys("enter");
+        assert_eq!(r.flow(|f| (f.step(), f.primary_label())), (Step::ReviewImport, Some("Import 12 issues".into())));
+        r.keys("enter");
+        let asked = asked.lock().unwrap().clone();
+        let TrackerChoice::Github { repo, rules } = &asked[0].choice else { panic!("{asked:?}") };
+        assert_eq!((repo.as_str(), rules.len(), rules[0].name.as_str()), ("acme/app", 1, "Labelled bug"));
     }
 
     #[gpui::test]
@@ -1139,7 +1178,7 @@ mod tests {
         assert!(r.drawn("tracker-connect-linear-project"));
         assert_eq!(r.flow(|f| f.linear().filter(shelbi_app::linear_setup::Filter::Project).map(str::to_string)), None);
         r.keys("enter");
-        assert_eq!(r.flow(|f| f.step()), Step::AgentRules, "the preflight passed");
+        assert_eq!(r.flow(|f| f.step()), Step::BoardIssues, "the preflight passed");
 
         // Back keeps the choice; Change account opens Add API key, and its
         // Back returns to Choose project.
@@ -1177,13 +1216,12 @@ mod tests {
 
     #[gpui::test]
     fn a_failed_preview_shows_why_and_retry_reads_it_again(cx: &mut TestAppContext) {
-        let reads = Arc::new(Mutex::new(0));
+        // Down until the review has shown the failure.
+        let down = Arc::new(Mutex::new(true));
         let mut service = recording(Arc::default());
-        let counter = reads.clone();
+        let failing = down.clone();
         service.preview = Arc::new(move |choice| {
-            let mut n = counter.lock().unwrap();
-            *n += 1;
-            if *n == 1 {
+            if *failing.lock().unwrap() {
                 Err("gh: API rate limit exceeded".into())
             } else {
                 shelbi_app::tracker_connect::fixture::answer(choice)
@@ -1193,13 +1231,15 @@ mod tests {
         r.connect("tracker-connect-github");
         r.pick_repo();
         r.keys("enter");
+        assert!(r.drawn("tracker-starter-everything-dot"), "a failed count leaves the options without one");
+        r.keys("enter");
         r.keys("enter");
         assert_eq!(r.flow(|f| f.step()), Step::ReviewImport);
         assert!(r.drawn("tracker-import-error") && r.drawn("tracker-import-retry"));
         assert!(!r.drawn("tracker-import-summary"));
         assert_eq!(r.flow(|f| f.primary_label()).as_deref(), Some(copy::IMPORT), "no count to put in the button");
+        *down.lock().unwrap() = false;
         r.click("tracker-import-retry");
-        assert_eq!(*reads.lock().unwrap(), 2);
         assert!(!r.drawn("tracker-import-error") && r.drawn("tracker-import-summary"));
         assert_eq!(r.flow(|f| f.primary_label()).as_deref(), Some("Import 64 issues"));
     }
@@ -1208,8 +1248,9 @@ mod tests {
     fn to_review(r: &mut Rig) {
         r.connect("tracker-connect-github");
         r.pick_repo();
-        r.keys("enter");
-        r.keys("enter");
+        for _ in 0..3 {
+            r.keys("enter");
+        }
         assert_eq!(r.flow(|f| f.step()), Step::ReviewImport);
     }
 
@@ -1230,7 +1271,7 @@ mod tests {
         assert!(!r.drawn("tracker-import-issue-0"), "the card takes the first issues' room");
         assert_eq!(r.flow(|f| f.subheading()), "Import from acme/app.");
         r.keys("enter");
-        assert_eq!(*moves.lock().unwrap(), vec![TrackerChoice::Github { repo: "acme/app".into() }]);
+        assert_eq!(*moves.lock().unwrap(), vec![TrackerChoice::github("acme/app")]);
         let reqs = asked.lock().unwrap().clone();
         assert_eq!(reqs.len(), 1);
         assert!(!reqs[0].force, "after the move nothing is left behind");
@@ -1323,7 +1364,8 @@ mod tests {
         r.connect("tracker-connect-github");
         r.pick_repo();
         r.keys("enter");
-        assert_eq!(r.flow(|f| f.step()), Step::AgentRules, "the far daemon's preflight passed");
+        assert_eq!(r.flow(|f| f.step()), Step::BoardIssues, "the far daemon's preflight passed");
+        r.keys("enter");
         r.keys("enter");
         assert_eq!(r.flow(|f| f.step()), Step::ReviewImport);
         // The far board's two issues: the move card, on.
@@ -1339,7 +1381,7 @@ mod tests {
         ] {
             assert!(asked.contains(&shelbi_app::far::Request::Github(want.clone())), "{want:?} went to the far daemon: {asked:?}");
         }
-        let choice = TrackerChoice::Github { repo: "acme/app".into() };
+        let choice = TrackerChoice::github("acme/app");
         for want in [
             shelbi_app::far::Request::ImportPreview(choice.clone()),
             shelbi_app::far::Request::LocalIssues,

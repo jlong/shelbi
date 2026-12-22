@@ -1,0 +1,14 @@
+{
+  "data": {
+    "team": {
+      "cycles": {
+        "nodes": [
+          { "id": "cycle-7", "number": 7, "endsAt": "2026-11-03T00:00:00.000Z", "isActive": false, "isNext": false, "isPrevious": true },
+          { "id": "cycle-8", "number": 8, "endsAt": "2099-11-17T00:00:00.000Z", "isActive": true, "isNext": false, "isPrevious": false },
+          { "id": "cycle-9", "number": 9, "endsAt": "2099-12-01T00:00:00.000Z", "isActive": false, "isNext": true, "isPrevious": false }
+        ],
+        "pageInfo": { "hasNextPage": false, "endCursor": "cycles-end" }
+      }
+    }
+  }
+}

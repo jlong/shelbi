@@ -29,6 +29,7 @@
 //! Every IO step goes through [`ConnectEnv`], so tests run the whole
 //! operation with canned answers.
 
+use shelbi_core::matching::{broken_references, BoardRule, BrokenProblem};
 use shelbi_app::tracker_connect::{
     ConnectError, ConnectTracker, Connected, ImportPreview, MoveFailed, Moved, MovedIssue, PreviewIssue, StatusSync,
     TrackerChoice,
@@ -57,6 +58,10 @@ pub trait ConnectEnv {
     /// mapping its workflows onto them, writing nothing: why the connection
     /// must be refused (a workflow status no team status can take), if so.
     fn plan_statuses(&mut self, project: &str, filters: &ResolvedLinearFilters) -> Result<(), String>;
+    /// Whether the tracker has every name `new`'s board rules use; the error
+    /// says which it doesn't. A check that can't run passes: the board says
+    /// what it couldn't resolve.
+    fn check_rule_names(&mut self, project: &str, new: &IssueTrackerConfig) -> Result<(), String>;
     /// Sync the Linear team's workflow states into `project`'s status
     /// catalog, and map its workflows onto them.
     fn sync_statuses(&mut self, project: &str, filters: &ResolvedLinearFilters) -> StatusSync;
@@ -78,7 +83,8 @@ impl ConnectEnv for LiveEnv {
 
     fn already_moved(&mut self, project: &str, current: &IssueTrackerConfig, new: &IssueTrackerConfig) -> Result<usize, String> {
         let from = shelbi_state::raw_issue_store(project, current).map_err(|e| e.to_string())?;
-        let to = shelbi_state::raw_issue_store(project, new).map_err(|e| e.to_string())?;
+        // Every issue there counts, whichever the rules put on the board.
+        let to = shelbi_state::raw_issue_store(project, &without_rules(new)).map_err(|e| e.to_string())?;
         let plan = shelbi_state::plan_issue_migration(from.as_ref(), to.as_ref()).map_err(|e| e.to_string())?;
         Ok(plan.already_present.len())
     }
@@ -95,9 +101,57 @@ impl ConnectEnv for LiveEnv {
         plan_linear_statuses(project, filters)
     }
 
+    fn check_rule_names(&mut self, project: &str, new: &IssueTrackerConfig) -> Result<(), String> {
+        check_rule_names(project, new)
+    }
+
     fn sync_statuses(&mut self, project: &str, filters: &ResolvedLinearFilters) -> StatusSync {
         sync_linear_statuses(project, filters)
     }
+}
+
+/// Whether the tracker has every name `new`'s board rules use. Only a name it
+/// surely lacks refuses; a check that can't run passes, and the board says
+/// what it couldn't resolve.
+fn check_rule_names(project: &str, new: &IssueTrackerConfig) -> Result<(), String> {
+    let rules = new_rules(new);
+    let Ok(res) = crate::board_rules_settings::resolve_for_save(project, new, rules) else { return Ok(()) };
+    for rule in rules {
+        let unknown = broken_references(rule, &res)
+            .into_iter()
+            .find(|b| matches!(b.problem, BrokenProblem::Unknown | BrokenProblem::Ambiguous(_)));
+        if let Some(broken) = unknown {
+            return Err(format!(
+                "board rule `{}` {} on {}; pick another, or create it there first",
+                rule.name,
+                broken.describe(),
+                board_name(new)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `cfg`'s board rules (its GitHub or Linear block's).
+fn new_rules(cfg: &IssueTrackerConfig) -> &[BoardRule] {
+    match cfg.backend {
+        IssueTrackerBackend::Github => cfg.github.as_ref().map(|g| g.rules.as_slice()).unwrap_or_default(),
+        IssueTrackerBackend::Linear => cfg.linear.as_ref().map(|l| l.rules.as_slice()).unwrap_or_default(),
+        IssueTrackerBackend::FileSystem | IssueTrackerBackend::Jira => &[],
+    }
+}
+
+/// `cfg` reading everything in its repository or team: what tells an issue
+/// that is already there from one that isn't on the board.
+fn without_rules(cfg: &IssueTrackerConfig) -> IssueTrackerConfig {
+    let mut cfg = cfg.clone();
+    if let Some(gh) = cfg.github.as_mut() {
+        gh.rules.clear();
+    }
+    if let Some(conn) = cfg.linear.as_mut() {
+        *conn = LinearConnection::for_team(conn.team.clone());
+    }
+    cfg
 }
 
 /// Whether `project`'s workflows map onto the statuses of the Linear team
@@ -145,6 +199,10 @@ pub fn local_service(project: &str) -> shelbi_app::settings::tracker::TrackerSer
             let project = project.to_string();
             move |choice| move_issues(&project, &choice)
         }),
+        rules: std::sync::Arc::new({
+            let project = project.to_string();
+            move |req| crate::board_rules_settings::answer(&project, req)
+        }),
     }
 }
 
@@ -175,6 +233,9 @@ pub fn move_issues(project: &str, choice: &TrackerChoice) -> Result<Moved, MoveF
     new.validate().map_err(|e| MoveFailed::before_start(e.to_string()))?;
     let unreadable = |e: shelbi_core::Error| MoveFailed::before_start(format!("couldn't read the issues to move: {e}"));
     let from = shelbi_state::raw_issue_store(project, &current).map_err(unreadable)?;
+    // A starter rule naming a label the tracker lacks would be refused by the
+    // connection: refuse it before any issue moves.
+    check_rule_names(project, &new).map_err(MoveFailed::before_start)?;
     let (to, targets): (Box<dyn shelbi_state::IssueStore>, _) = match choice {
         TrackerChoice::Linear(conn) => {
             // The move is the first write of a connection: a team the
@@ -193,20 +254,27 @@ pub fn move_issues(project: &str, choice: &TrackerChoice) -> Result<Moved, MoveF
         TrackerChoice::Github { .. } => (shelbi_state::raw_issue_store(project, &new).map_err(unreadable)?, None),
         TrackerChoice::FileSystem => return Err(MoveFailed::before_start("the local board is where they are")),
     };
-    move_between(project, from.as_ref(), to.as_ref(), targets.as_deref(), new.backend, &|d| std::thread::sleep(d))
+    // What's there already is matched over the whole repository or team: a
+    // move that stopped can resume under another starter rule.
+    let there = shelbi_state::raw_issue_store(project, &without_rules(&new)).map_err(unreadable)?;
+    let sleep = |d| std::thread::sleep(d);
+    move_between(project, from.as_ref(), there.as_ref(), to.as_ref(), targets.as_deref(), new.backend, &sleep)
 }
 
-/// [`move_issues`] between two stores: plan, then create each card with its
-/// comments, reporting what made it when a write fails.
+/// [`move_issues`] between two stores: plan against `there` (the target,
+/// whatever its board rules), then create each card in `to` with its
+/// comments, reporting what made it when a write fails. `to`'s board rules
+/// give each card what puts it on the board (a label, an assignee).
 fn move_between(
     project: &str,
     from: &dyn shelbi_state::IssueStore,
+    there: &dyn shelbi_state::IssueStore,
     to: &dyn shelbi_state::IssueStore,
     targets: Option<&[(shelbi_core::Column, shelbi_core::StatusCategory)]>,
     target: IssueTrackerBackend,
     sleep: &dyn Fn(std::time::Duration),
 ) -> Result<Moved, MoveFailed> {
-    let mut plan = shelbi_state::plan_project_migration(project, from, to, targets)
+    let mut plan = shelbi_state::plan_project_migration(project, from, there, targets)
         .map_err(|e| MoveFailed::before_start(format!("couldn't read the issues to move: {e}")))?;
     // Issues on workflows that keep their issues on Shelbi's board stay
     // there (D10): a move takes only the tracked workflows' issues.
@@ -258,7 +326,7 @@ fn move_between(
 /// `gh` or the project's Linear key. Nothing is written.
 pub fn import_preview(project: &str, choice: &TrackerChoice) -> Result<ImportPreview, String> {
     match choice {
-        TrackerChoice::Github { repo } => crate::project_create::github::import_preview(repo),
+        TrackerChoice::Github { repo, rules } => crate::project_create::github::import_preview(repo, rules),
         TrackerChoice::Linear(conn) => linear_import_preview(project, conn),
         TrackerChoice::FileSystem => Err("The local board has nothing to import.".into()),
     }
@@ -267,9 +335,9 @@ pub fn import_preview(project: &str, choice: &TrackerChoice) -> Result<ImportPre
 fn linear_import_preview(project: &str, conn: &LinearConnection) -> Result<ImportPreview, String> {
     let fail = |e: linear_client::LinearError| format!("Couldn't read the Linear issues: {e}");
     let client = linear_client::LinearClient::for_project(Some(project)).map_err(fail)?.caller("import-preview");
-    let filters = linear_client::resolve_filters(&client, conn).map_err(fail)?;
-    let viewer = client.viewer().map_err(fail)?;
-    let counts = shelbi_state::linear_store::preview::import_counts(&client, &filters, &viewer.id).map_err(fail)?;
+    let board = linear_client::resolve_board_rules(&client, conn).map_err(fail)?;
+    let viewer = board.resolution.me.clone().unwrap_or_default();
+    let counts = shelbi_state::linear_store::preview::import_counts(&client, &board, &viewer).map_err(fail)?;
     Ok(ImportPreview {
         open: counts.open,
         mine: counts.mine,
@@ -443,7 +511,7 @@ pub fn apply_tracker_connection_with(
 
     let (summary, resolved) = match &req.choice {
         TrackerChoice::FileSystem => ("the local file system".to_string(), None),
-        TrackerChoice::Github { repo } => {
+        TrackerChoice::Github { repo, .. } => {
             env.github_preflight(repo.trim()).map_err(ConnectError::Preflight)?;
             (format!("GitHub {}", repo.trim()), None)
         }
@@ -453,6 +521,35 @@ pub fn apply_tracker_connection_with(
             (format!("Linear {}", linear::summary(&resolved)), Some(resolved))
         }
     };
+
+    // Board rules the connection starts with name things the tracker has:
+    // an unknown label would start an empty board. Rules the project already
+    // had aren't this connection's to refuse.
+    let mut summary = summary;
+    if !new_rules(&new).is_empty() && new_rules(&new) != new_rules(&current) {
+        env.check_rule_names(project, &new).map_err(ConnectError::Preflight)?;
+        for rule in new_rules(&new) {
+            summary.push_str(&format!(" · {}", rule.name));
+        }
+    }
+
+    // Linear's project / label / assignee filters are written as the one
+    // board rule they mean (the user's decision U8): the same board, in the
+    // form the rest of Shelbi reads. The preflight above checked them as given.
+    let mut new = new;
+    let mut resolved = resolved;
+    if let Some(conn) = new.linear.as_mut().filter(|c| c.has_legacy_filters()) {
+        *conn = conn.with_filters_as_rules();
+        if let Some(r) = resolved.as_mut() {
+            // The rules hold those names now; the cache is the team's.
+            r.project_id = None;
+            r.project_name = None;
+            r.label_id = None;
+            r.label_name = None;
+            r.assignee_id = None;
+            r.assignee_name = None;
+        }
+    }
 
     let file = shelbi_state::tracker_config::write_issue_tracker(project, &new)
         .map_err(|e| ConnectError::Failed(e.to_string()))?;
@@ -498,6 +595,9 @@ mod tests {
         counted: Vec<IssueTrackerBackend>,
         planned: Vec<String>,
         synced: Vec<String>,
+        /// What `check_rule_names` refuses with, and the rules it checked.
+        unknown_name: Option<String>,
+        named: Vec<String>,
     }
 
     impl ConnectEnv for FakeEnv {
@@ -531,6 +631,10 @@ mod tests {
             self.planned.push(filters.team_id.clone());
             self.unmappable.clone().map_or(Ok(()), Err)
         }
+        fn check_rule_names(&mut self, _project: &str, new: &IssueTrackerConfig) -> Result<(), String> {
+            self.named.extend(new_rules(new).iter().map(|r| r.name.clone()));
+            self.unknown_name.clone().map_or(Ok(()), Err)
+        }
         fn sync_statuses(&mut self, _project: &str, filters: &ResolvedLinearFilters) -> StatusSync {
             self.synced.push(filters.team_id.clone());
             StatusSync::Synced("7 states".into())
@@ -557,6 +661,45 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
 
     fn linear(team: &str) -> ConnectTracker {
         ConnectTracker::new(TrackerChoice::Linear(LinearConnection::for_team(team)), false)
+    }
+
+    #[test]
+    fn a_starter_rule_is_checked_then_written_and_kept_on_a_reconnect() {
+        use shelbi_app::tracker_connect::starter::{Starter, StarterKind};
+        let _home = crate::test_lock::isolated_home();
+        register("");
+        let mut starter = Starter::default();
+        starter.set_label("shelbi");
+        let req = ConnectTracker::new(starter.github("acme/app"), false);
+
+        // A label the repository lacks is refused before anything is written.
+        let mut env = FakeEnv { unknown_name: Some("no label `shelbi`".into()), ..FakeEnv::default() };
+        let err = apply_tracker_connection_with(&mut env, "app", &req).unwrap_err();
+        assert_eq!(err, ConnectError::Preflight("no label `shelbi`".into()));
+        assert_eq!(shelbi_state::load_project("app").unwrap().issue_tracker, IssueTrackerConfig::default());
+
+        let mut env = FakeEnv::default();
+        let done = apply_tracker_connection_with(&mut env, "app", &req).unwrap();
+        assert_eq!(done.summary, "GitHub acme/app · Labelled shelbi");
+        assert_eq!(env.named, ["Labelled shelbi"]);
+        let rules = || shelbi_state::load_project("app").unwrap().issue_tracker.github.unwrap().rules;
+        assert_eq!(rules().len(), 1);
+
+        // The same repository again (Settings' Save): its rules stay, and
+        // aren't this connection's to check.
+        let mut env = FakeEnv::default();
+        apply_tracker_connection_with(&mut env, "app", &ConnectTracker::new(TrackerChoice::github("acme/app"), false)).unwrap();
+        assert!(env.named.is_empty());
+        assert_eq!(rules().len(), 1);
+
+        // Linear's starter writes one rule and no older filter fields.
+        starter.select(StarterKind::Mine);
+        let conn = LinearConnection { project: Some("Shelbi".into()), ..LinearConnection::for_team("ENG") };
+        let mut env = FakeEnv::default();
+        apply_tracker_connection_with(&mut env, "app", &ConnectTracker::new(starter.linear(&conn), true)).unwrap();
+        let written = shelbi_state::load_project("app").unwrap().issue_tracker.linear.unwrap();
+        assert!(!written.has_legacy_filters(), "{written:?}");
+        assert_eq!(written.rules[0].name, "Assigned to me in Shelbi");
     }
 
     #[test]
@@ -671,7 +814,7 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
 
         let slept = std::cell::Cell::new(0);
         let sleep = |_: std::time::Duration| slept.set(slept.get() + 1);
-        let moved = move_between("app", &from, &to, None, IssueTrackerBackend::Github, &sleep).unwrap();
+        let moved = move_between("app", &from, &to, &to, None, IssueTrackerBackend::Github, &sleep).unwrap();
         let mut ids: Vec<_> = moved.moved.iter().map(|i| i.id.as_str()).collect();
         ids.sort();
         assert_eq!((ids, moved.already, moved.comments), (vec!["add-tests", "fix-login"], 0, 1));
@@ -681,7 +824,7 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
         assert_eq!(to.list().unwrap().len(), 2);
 
         // Moving again is safe: what's there is skipped, nothing doubles.
-        let again = move_between("app", &from, &to, None, IssueTrackerBackend::Github, &sleep).unwrap();
+        let again = move_between("app", &from, &to, &to, None, IssueTrackerBackend::Github, &sleep).unwrap();
         assert_eq!((again.moved.len(), again.already, again.total()), (0, 2, 2));
         assert_eq!(to.list().unwrap().len(), 2);
         assert_eq!(to.list_comments("fix-login").unwrap().len(), 1);
@@ -710,7 +853,7 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
         assert_eq!((count.moving, count.staying), (1, 1));
         assert_eq!(LiveEnv.issue_count("app", &shelbi_core::IssueTrackerConfig::default()).unwrap(), 1, "the switch's guard counts only what moves");
 
-        let moved = move_between("app", &from, &to, None, IssueTrackerBackend::Github, &|_| {}).unwrap();
+        let moved = move_between("app", &from, &to, &to, None, IssueTrackerBackend::Github, &|_| {}).unwrap();
         let ids: Vec<_> = moved.moved.iter().map(|i| i.id.as_str()).collect();
         assert_eq!((ids, moved.staying), (vec!["ship-it"], 1));
         assert!(to.get("try-idea").unwrap().is_none(), "the local workflow's issue stays");
@@ -781,7 +924,7 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
     fn switching_means_another_backend_repo_or_team() {
         let gh = |repo: &str| IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: repo.into() }),
+            github: Some(GithubConnection::for_repo(repo)),
             ..IssueTrackerConfig::default()
         };
         let lin = |team: &str| TrackerChoice::Linear(LinearConnection::for_team(team)).config(&IssueTrackerConfig::default());

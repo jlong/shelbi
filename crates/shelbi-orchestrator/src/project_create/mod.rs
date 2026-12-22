@@ -386,7 +386,8 @@ fn finish_linear(project: &str, conn: &shelbi_core::LinearConnection, out: &mut 
             return;
         }
     };
-    out.note(&format!("✓ Linear: {}", linear::summary(&resolved)));
+    let rules: String = conn.rules.iter().map(|r| format!(" · {}", r.name)).collect();
+    out.note(&format!("✓ Linear: {}{rules}", linear::summary(&resolved)));
     match crate::tracker_connect::sync_linear_statuses(project, &resolved) {
         StatusSync::Synced(what) => out.note(&format!("✓ Linear statuses: {what}")),
         StatusSync::Failed(why) => out.warn(&format!("warning: Linear statuses weren't synced: {why}")),

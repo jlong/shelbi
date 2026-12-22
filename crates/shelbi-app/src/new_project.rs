@@ -34,6 +34,7 @@ use shelbi_core::{
 };
 
 use crate::linear_setup::{LinearAnswer, LinearChoice, LinearRequest};
+use crate::tracker_connect::starter::{self, Starter};
 
 /// The flow's steps, in the order every front end shows them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -408,6 +409,9 @@ pub struct IssuesChoice {
     verified: Option<String>,
     /// Why the last preflight (or the repo's spelling) failed.
     error: Option<String>,
+    /// The board rule a new connection starts with (Settings), or a new
+    /// project's GitHub board does.
+    starter: Starter,
 }
 
 impl Default for IssuesChoice {
@@ -425,6 +429,7 @@ impl IssuesChoice {
             verified: None,
             error: None,
             linear: LinearChoice::default(),
+            starter: Starter::default(),
         }
     }
 
@@ -443,6 +448,18 @@ impl IssuesChoice {
 
     pub fn repo(&self) -> &str {
         &self.repo
+    }
+
+    /// The board rule the connection starts with.
+    pub fn starter(&self) -> &Starter {
+        &self.starter
+    }
+
+    /// The starter, to pick an option or type its label. Edits clear a
+    /// refused Continue's reason.
+    pub fn starter_mut(&mut self) -> &mut Starter {
+        self.error = None;
+        &mut self.starter
     }
 
     /// Why Continue was refused: the GitHub repo's, or the Linear
@@ -528,7 +545,7 @@ impl IssuesChoice {
     pub fn ready(&self) -> bool {
         match self.tracker {
             Tracker::FileSystem => true,
-            Tracker::Github => self.verified(),
+            Tracker::Github => self.verified() && self.starter.ready(),
             Tracker::Linear => self.linear.ready(),
         }
     }
@@ -537,7 +554,14 @@ impl IssuesChoice {
     /// typed hasn't passed. A blank or misspelled repo fails here, without
     /// a check.
     pub fn preflight_due(&mut self) -> Option<String> {
-        if self.tracker != Tracker::Github || self.verified() {
+        if self.tracker != Tracker::Github {
+            return None;
+        }
+        if !self.starter.ready() {
+            self.error = Some(starter::LABEL_REQUIRED.into());
+            return None;
+        }
+        if self.verified() {
             return None;
         }
         match github_config(&self.repo) {
@@ -571,7 +595,10 @@ impl IssuesChoice {
     pub fn config(&self) -> IssueTrackerConfig {
         match self.tracker {
             Tracker::FileSystem => IssueTrackerConfig::default(),
-            Tracker::Github => github_config(&self.repo).unwrap_or_default(),
+            Tracker::Github => match github_config(&self.repo) {
+                Ok(cfg) => self.starter.github(&self.repo).config(&cfg),
+                Err(_) => IssueTrackerConfig::default(),
+            },
             Tracker::Linear => {
                 let cfg = self.linear.config();
                 if cfg.validate().is_ok() {
@@ -595,7 +622,7 @@ pub fn github_config(repo: &str) -> Result<IssueTrackerConfig, String> {
     }
     let cfg = IssueTrackerConfig {
         backend: IssueTrackerBackend::Github,
-        github: Some(GithubConnection { repo: repo.to_string() }),
+        github: Some(GithubConnection::for_repo(repo.to_string())),
         ..IssueTrackerConfig::default()
     };
     cfg.validate().map_err(|e| e.to_string())?;

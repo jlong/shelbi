@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use shelbi_state::IssueStore;
 use shelbi_core::{Column, Issue, IssueTrackerBackend};
-use shelbi_proto::control::{AddSpec, EditSpec, IssueHomeTarget, MutationKind, SubOp};
+use shelbi_proto::control::{AddSpec, EditSpec, FieldPick, IssueHomeTarget, MutationKind, RuleAsk, SubOp};
 
 use super::{mutate_client, require_project};
 use shelbi_state::awareness;
@@ -47,6 +47,22 @@ pub enum IssueCmd {
     /// Print an issue's frontmatter + body, plus the resolved status of each
     /// `depends_on` entry.
     Show { id: String },
+    /// Explain why an issue is, or isn't, on the board: which board rule put
+    /// it there, which exclude rule hides it, or that it is held, out of
+    /// scope, local or a pull request, with each rule's conditions checked
+    /// against the issue's values. An issue on the board, or kept off it by
+    /// the rules, is explained with no tracker request; anything else costs
+    /// one.
+    Why {
+        /// A Shelbi id, `#123` or `123`, `owner/repo#123`, `ENG-123`, or an
+        /// issue or pull request URL.
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// How to print: `text`, or `json` (the outcome, its reason and the
+        /// per-rule trace).
+        #[arg(long, value_enum, default_value_t = WhyFormat::Text)]
+        format: WhyFormat,
+    },
     /// Edit an issue's dependency list.
     Depends(DependsArgs),
     /// Move an issue to another status. An issue's position is a status id, so
@@ -181,7 +197,11 @@ pub enum IssueCmd {
     /// Move a local issue into the project's tracker (GitHub, Linear),
     /// keeping its id, branch, status and comments. Refused while a
     /// workspace is working on it.
-    Track { id: String },
+    Track {
+        id: String,
+        #[command(flatten)]
+        rule: RuleArgs,
+    },
     /// Move a tracker issue onto Shelbi's own board, keeping its id, branch,
     /// status and comments. The tracker copy is canceled (closed as not
     /// planned on GitHub) with a comment saying so, and hidden from the
@@ -264,6 +284,49 @@ pub struct AddArgs {
     /// server's URL; a URL with a scheme or host is refused.
     #[arg(long = "review-path", value_name = "PATH")]
     pub review_path: Option<String>,
+    #[command(flatten)]
+    pub rule: RuleArgs,
+}
+
+/// How a new tracker issue meets the project's board rules
+/// (`issue_tracker.<tracker>.rules`). A tracker issue no enabled rule would
+/// show on the board is refused, with what's missing and how to fix it.
+#[derive(Debug, Default, ClapArgs)]
+pub struct RuleArgs {
+    /// Create it under this board rule, applying what the rule needs
+    /// (labels, assignee, project, ...). Without it, the first rule the
+    /// issue can meet is used.
+    #[arg(long = "rule", value_name = "NAME")]
+    pub rule: Option<String>,
+    /// A tracker label to set. Repeat for several.
+    #[arg(long = "label", value_name = "NAME")]
+    pub labels: Vec<String>,
+    /// Who to assign it to in the tracker: a login, `me`, or `unassigned`.
+    #[arg(long = "assignee", value_name = "WHO")]
+    pub assignee: Option<String>,
+    /// The tracker project to add it to (a GitHub Project's title). Repeat
+    /// for several. Not the Shelbi project, which is `--project`.
+    #[arg(long = "tracker-project", value_name = "NAME")]
+    pub tracker_projects: Vec<String>,
+    /// The tracker milestone to set.
+    #[arg(long = "milestone", value_name = "NAME")]
+    pub milestone: Option<String>,
+    /// The tracker issue type to set (GitHub issue types).
+    #[arg(long = "type", value_name = "NAME")]
+    pub issue_type: Option<String>,
+}
+
+impl RuleArgs {
+    /// The rule and picks as the daemon's add takes them.
+    pub fn ask(self) -> RuleAsk {
+        let pick = |field: &str, value: String| FieldPick { field: field.to_string(), value };
+        let mut picks: Vec<FieldPick> = self.labels.into_iter().map(|v| pick("label", v)).collect();
+        picks.extend(self.assignee.map(|v| pick("assignee", v)));
+        picks.extend(self.tracker_projects.into_iter().map(|v| pick("project", v)));
+        picks.extend(self.milestone.map(|v| pick("milestone", v)));
+        picks.extend(self.issue_type.map(|v| pick("type", v)));
+        RuleAsk { rule: self.rule, picks }
+    }
 }
 
 #[derive(Debug, ClapArgs)]
@@ -395,7 +458,9 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
     // kept running across an upgrade) produce undiagnosable io errors —
     // refuse up front. Read-only views still work, with a warning.
     match &cmd {
-        IssueCmd::List { .. } | IssueCmd::Show { .. } => super::hub_version::warn_on_mismatch(),
+        IssueCmd::List { .. } | IssueCmd::Show { .. } | IssueCmd::Why { .. } => {
+            super::hub_version::warn_on_mismatch()
+        }
         _ => super::hub_version::ensure_daemon_matches_for_mutation()?,
     }
     match cmd {
@@ -407,6 +472,7 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
             format,
         } => list(&project, status.as_deref(), ready, workflow.as_deref(), format),
         IssueCmd::Show { id } => show(&project, &id),
+        IssueCmd::Why { reference, format } => why(&project, &reference, format),
         IssueCmd::Depends(args) => depends(&project, args),
         IssueCmd::Move {
             id,
@@ -468,8 +534,8 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
         IssueCmd::Prio(args) => prio(&project, args),
         IssueCmd::Edit(args) => edit(&project, args),
         IssueCmd::Rm { id } => rm(&project, &id),
-        IssueCmd::Track { id } => move_home(&project, &id, IssueHomeTarget::Tracker),
-        IssueCmd::Untrack { id } => move_home(&project, &id, IssueHomeTarget::Local),
+        IssueCmd::Track { id, rule } => move_home(&project, &id, IssueHomeTarget::Tracker, rule.ask()),
+        IssueCmd::Untrack { id } => move_home(&project, &id, IssueHomeTarget::Local, RuleAsk::default()),
         IssueCmd::Comment { id, text } => comment(&project, &id, &text),
     }
 }
@@ -648,6 +714,7 @@ fn add(project: &str, args: AddArgs) -> Result<()> {
         },
         reason: None,
         review_path: args.review_path,
+        rule_ask: args.rule.ask(),
     };
     mutate_client::run_mutation(project, "", MutationKind::Add(Box::new(spec)))
 }
@@ -695,6 +762,29 @@ fn read_piped_stdin() -> Result<Option<String>> {
 /// snapshot doesn't fork a second copy of the render code.
 pub(crate) fn print_board(project: &str) -> Result<()> {
     list(project, None, false, None, ListFormat::Text)
+}
+
+/// How `issue why` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WhyFormat {
+    /// The outcome, its reason and each rule's conditions.
+    Text,
+    /// The same as one JSON object.
+    Json,
+}
+
+/// `shelbi issue why`: the answer in `format`.
+fn why(project: &str, reference: &str, format: WhyFormat) -> Result<()> {
+    let answer = shelbi_state::issue_why::issue_why(project, reference).map_err(|e| anyhow!(e))?;
+    print!("{}", render_why(&answer, format)?);
+    Ok(())
+}
+
+pub(crate) fn render_why(answer: &shelbi_core::matching::IssueWhy, format: WhyFormat) -> Result<String> {
+    Ok(match format {
+        WhyFormat::Text => answer.text(),
+        WhyFormat::Json => format!("{}\n", serde_json::to_string_pretty(answer)?),
+    })
 }
 
 /// How `issue list` prints.
@@ -780,16 +870,15 @@ fn list(
     // `github`, or `local` for an issue kept off the tracker) and an Owner
     // column (`me`, `@login`, `unassigned`) so a shared board shows where each
     // issue lives and whose work it is; a filesystem board has no ownership
-    // and lists exactly as before. The gate reads the login from the board
-    // index, with no API call.
+    // and lists exactly as before. The policy reads the login and each issue's
+    // agent rules from the board index, with no API call.
     let tracker = project_yaml
         .as_ref()
         .is_some_and(|p| p.issue_tracker.backend.is_remote());
-    let ownership = project_yaml
+    let policy = project_yaml
         .as_ref()
-        .and_then(|p| shelbi_state::ownership::gate_from_index(project, &p.issue_tracker).ok())
-        .unwrap_or(shelbi_state::OwnershipGate::Unrestricted);
-    let rules = project_yaml.as_ref().map(|p| p.issue_tracker.agent_rules).unwrap_or_default();
+        .and_then(|p| shelbi_state::StartPolicy::from_index(project, &p.issue_tracker).ok())
+        .unwrap_or_else(|| shelbi_state::OwnershipGate::Unrestricted.into());
     let board_col = |tf: &shelbi_state::IssueFile| -> String {
         if tracker {
             format!("{:<7} ", board_label(&tf.home))
@@ -797,16 +886,12 @@ fn list(
             String::new()
         }
     };
-    // An unassigned issue that starting would claim (the `assigned_only` agent
+    // An unassigned issue that starting would claim (its `assigned_only` agent
     // rule is off) reads `claim on start`, so the column still says which
     // issues Shelbi may start. A local issue has no tracker owner (it is
     // always the user's), so its cell is blank.
     let owner_col = |tf: &shelbi_state::IssueFile| -> String {
-        let gate = ownership.for_issue(tf);
-        if gate.claims_on_start(&rules, &tf.tracker_assignees) {
-            return format!("{:<16} ", OWNER_CLAIM_ON_START);
-        }
-        match gate.owner(&tf.tracker_assignees) {
+        match policy.owner(tf) {
             Some(o) => format!("{:<16} ", o.label()),
             None if tracker => format!("{:<16} ", ""),
             None => String::new(),
@@ -964,10 +1049,6 @@ fn board_label(home: &shelbi_state::IssueHome) -> String {
         .unwrap_or_else(|| "local".to_string())
 }
 
-/// `issue list`'s owner column for an unassigned issue that starting would
-/// claim (`issue_tracker.agent_rules.assigned_only` off).
-const OWNER_CLAIM_ON_START: &str = "claim on start";
-
 fn show(project: &str, id: &str) -> Result<()> {
     // Render the issue fetched through the store, not the local task file: a
     // `github` backend never writes that file, so reading it would fail on a
@@ -996,23 +1077,24 @@ fn show(project: &str, id: &str) -> Result<()> {
     // A local issue (kept off the tracker) has no tracker owner: it is always
     // the user's, and resolving the login for it would cost a lookup for
     // nothing.
-    let project_gate = if tf.home.is_local() {
-        shelbi_state::OwnershipGate::Unrestricted
+    let policy = if tf.home.is_local() {
+        shelbi_state::OwnershipGate::Unrestricted.into()
     } else {
-        shelbi_state::ownership::dispatch_gate(&project_yaml.issue_tracker, store.as_ref())
+        shelbi_state::StartPolicy::for_dispatch(project, &project_yaml.issue_tracker, store.as_ref())
     };
-    let gate = project_gate.for_issue(&tf);
-    if let Some(owner) = gate.owner(&tf.tracker_assignees) {
+    if let Some(owner) = policy.owner(&tf) {
         if !text.ends_with('\n') {
             println!();
         }
         if owner.is_mine() {
             println!("→ owner: me");
-        } else if gate.claims_on_start(&project_yaml.issue_tracker.agent_rules, &tf.tracker_assignees) {
-            println!(
-                "→ owner: unassigned (starting it assigns it to you: the project's \"Only work on \
-                 issues assigned to me\" rule is off)"
-            );
+        } else if owner == shelbi_state::TrackerOwner::ClaimOnStart {
+            use shelbi_state::issue_rules::RuleSource;
+            let whose = match policy.rules.for_issue(&tf).assigned_only_from {
+                RuleSource::BoardRule(rule) => format!("the board rule `{rule}` turns \"Only work on issues assigned to me\" off"),
+                _ => "the project's \"Only work on issues assigned to me\" rule is off".to_string(),
+            };
+            println!("→ owner: unassigned (starting it assigns it to you: {whose})");
         } else {
             println!(
                 "→ owner: {} (not yours: Shelbi won't start it; `shelbi issue start {id} --take` \
@@ -1506,8 +1588,8 @@ fn rm(project: &str, id: &str) -> Result<()> {
 /// `shelbi issue track` / `untrack`: through the daemon, the same move the
 /// board's Move to Linear / Make local sends ([`shelbi_orchestrator::mutate`]'s
 /// `move-home`).
-fn move_home(project: &str, id: &str, to: IssueHomeTarget) -> Result<()> {
-    mutate_client::run_mutation(project, id, MutationKind::MoveHome { to })
+fn move_home(project: &str, id: &str, to: IssueHomeTarget, rule_ask: RuleAsk) -> Result<()> {
+    mutate_client::run_mutation(project, id, MutationKind::MoveHome { to, rule_ask })
 }
 
 #[cfg(test)]
@@ -1571,6 +1653,7 @@ mod tests {
             local: false,
             tracked: false,
             review_path: None,
+            rule: RuleArgs::default(),
         }
     }
 

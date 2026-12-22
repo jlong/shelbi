@@ -1,13 +1,15 @@
 //! What a first import of a Linear connection would bring in (Connect to an
 //! Issue tracker's Review your first import): the board's open issues, whose
 //! they are, and the closed ones it leaves out. Lean reads (identifier, title
-//! and assignee only) over the same filters the board uses.
+//! and assignee only) over the same filter the board uses (the board rules,
+//! compiled).
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::mapping::{terminal_filter, visible_filter, with};
-use crate::linear_client::{LinearClient, LinearError, LinearRequest, LinearResult, ResolvedLinearFilters};
+use super::compile::{rules_expr, scope_filter};
+use super::mapping::{terminal_filter, with};
+use crate::linear_client::{LinearBoardRules, LinearClient, LinearError, LinearRequest, LinearResult};
 
 /// Closed issues are counted a page at a time up to this many pages
 /// (`CLOSED_PAGE` each); past it the count is a floor.
@@ -60,13 +62,12 @@ const CLOSED_QUERY: &str = "query ImportPreviewClosed($filter: IssueFilter, $fir
      issues(filter: $filter, first: $first, after: $after) { \
      nodes { id } pageInfo { hasNextPage endCursor } } }";
 
-/// Count what `filters`' board would import, `viewer_id`'s being "mine".
-pub fn import_counts(
-    client: &LinearClient,
-    filters: &ResolvedLinearFilters,
-    viewer_id: &str,
-) -> LinearResult<ImportCounts> {
-    let open_filter = with(visible_filter(filters), terminal_filter(false));
+/// Count what `board`'s rules would import, `viewer_id`'s being "mine".
+pub fn import_counts(client: &LinearClient, board: &LinearBoardRules, viewer_id: &str) -> LinearResult<ImportCounts> {
+    let Some(visible) = scope_filter(&board.team_id, &rules_expr(&board.rules, &board.resolution)) else {
+        return Ok(ImportCounts::default());
+    };
+    let open_filter = with(visible.clone(), terminal_filter(false));
     let open: Vec<Lean> = client.paginate("ImportPreviewOpen", OPEN_QUERY, json!({ "filter": open_filter }), &["issues"])?;
     let mut counts = ImportCounts { open: open.len(), ..ImportCounts::default() };
     for issue in &open {
@@ -78,7 +79,7 @@ pub fn import_counts(
     }
     counts.first = open.into_iter().take(FIRST).map(|i| (i.identifier, i.title)).collect();
 
-    let closed_filter = with(visible_filter(filters), terminal_filter(true));
+    let closed_filter = with(visible, terminal_filter(true));
     let mut after: Option<String> = None;
     for page in 0..CLOSED_PAGES {
         let vars = json!({ "filter": closed_filter, "first": CLOSED_PAGE, "after": after });
@@ -102,22 +103,58 @@ pub fn import_counts(
     Ok(counts)
 }
 
+/// One open issue in the team, for Settings' rules preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeIssue {
+    pub id: String,
+    /// `ENG-12`.
+    pub reference: String,
+    pub title: String,
+    pub facts: shelbi_core::matching::IssueFacts,
+}
+
+/// The team's open issues, newest first, at most `cap` (one page of up to
+/// 250), with their facts: what Settings' rule builder previews a draft over
+/// (the evaluator runs locally, so every draft costs this one read). The
+/// flag says there were more than `cap`.
+pub fn scope_issues(client: &LinearClient, team_id: &str, cap: u32) -> LinearResult<(Vec<ScopeIssue>, bool)> {
+    use crate::linear_client::IssueQuery;
+    let Some(scope) = scope_filter(team_id, &super::compile::Expr::True) else {
+        return Ok((Vec::new(), false));
+    };
+    let filter = with(scope, terminal_filter(false));
+    let page = client.issues_page(&IssueQuery::new(filter), cap, None)?;
+    let more = page.page_info.has_next_page;
+    let issues = page
+        .nodes
+        .into_iter()
+        .filter(|i| i.archived_at.is_none())
+        .map(|i| ScopeIssue {
+            facts: super::compile::linear_facts(&i),
+            id: i.id.clone(),
+            reference: i.identifier.clone(),
+            title: i.title.clone(),
+        })
+        .collect();
+    Ok((issues, more))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::linear_client::FakeLinear;
 
-    fn filters() -> ResolvedLinearFilters {
-        ResolvedLinearFilters {
+    fn filters() -> LinearBoardRules {
+        let conn = shelbi_core::LinearConnection { project: Some("P".into()), ..shelbi_core::LinearConnection::for_team("ENG") };
+        let mut resolution = shelbi_core::matching::Resolution::default();
+        resolution.insert(shelbi_core::matching::Field::Project, "P", ["proj-1"]);
+        LinearBoardRules {
             team_id: "team-1".into(),
             team_key: "ENG".into(),
             team_name: "Engineering".into(),
-            project_id: Some("proj-1".into()),
-            project_name: None,
-            label_id: None,
-            label_name: None,
-            assignee_id: None,
-            assignee_name: None,
+            rules: conn.effective_rules(),
+            resolution,
+            refresh_after: None,
         }
     }
 
@@ -151,8 +188,9 @@ mod tests {
         let open = &fake.calls_for("ImportPreviewOpen")[0];
         let filter = &open.variables["filter"];
         assert_eq!(filter["team"]["id"]["eq"], "team-1");
-        assert_eq!(filter["project"]["id"]["eq"], "proj-1");
+        assert_eq!(filter["and"][0]["project"]["id"]["in"], json!(["proj-1"]));
         assert_eq!(filter["state"]["type"]["nin"], json!(["completed", "canceled", "duplicate"]));
+        assert!(filter.get("project").is_none());
         let closed = fake.calls_for("ImportPreviewClosed");
         assert_eq!(closed[1].variables["after"], "c1");
         assert_eq!(closed[0].variables["filter"]["state"]["type"]["in"], json!(["completed", "canceled", "duplicate"]));

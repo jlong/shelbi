@@ -26,6 +26,8 @@
 //!    before it's written (`gh` signed in, the repository visible, Issues on,
 //!    push access). Continue moves on once the repository as picked now has
 //!    passed ([`GithubChoice::ready`]).
+//! 4. [`GithubRequest::Labels`] for the repository, once the host shows the
+//!    labels a board rule can start with ([`GithubChoice::want_labels`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +67,8 @@ pub enum GithubRequest {
     /// The full check before a GitHub connection is written
     /// (`project_create::issues::preflight_github`).
     Preflight { repo: String },
+    /// `repo`'s labels, Shelbi's own (`shelbi:*`) left out.
+    Labels { repo: String },
 }
 
 /// Why the account read failed, as far as signing in is concerned.
@@ -97,6 +101,7 @@ pub enum GithubAnswer {
     Repos { owner: String, result: Result<Vec<String>, String> },
     /// `repo` passed, or failed with the fix to show.
     Preflight { repo: String, result: Result<(), String> },
+    Labels { repo: String, result: Result<Vec<String>, String> },
 }
 
 /// What's known about the GitHub CLI's sign-in.
@@ -128,6 +133,8 @@ pub struct GithubChoice {
     owner: String,
     /// One owner's repositories.
     repos: Option<(String, Loadable<Vec<String>>)>,
+    /// One repository's labels, once asked for ([`Self::want_labels`]).
+    labels: Option<(String, Loadable<Vec<String>>)>,
     repo: String,
     preflight: Option<Preflight>,
     /// The repository that last passed the preflight.
@@ -212,6 +219,23 @@ impl GithubChoice {
     pub fn repos(&self) -> Loadable<Vec<String>> {
         match &self.repos {
             Some((owner, list)) if *owner == self.owner && !self.owner.is_empty() => list.clone(),
+            _ => Loadable::Idle,
+        }
+    }
+
+    /// Read the picked repository's labels (again, after a failure).
+    pub fn want_labels(&mut self) {
+        let repo = self.repo.trim();
+        let have = self.labels.as_ref().is_some_and(|(r, l)| r == repo && l.error().is_none());
+        if !have && !repo.is_empty() {
+            self.labels = Some((repo.to_string(), Loadable::Idle));
+        }
+    }
+
+    /// The picked repository's labels; [`Loadable::Idle`] until asked for.
+    pub fn labels(&self) -> Loadable<Vec<String>> {
+        match &self.labels {
+            Some((repo, list)) if repo == self.repo.trim() => list.clone(),
             _ => Loadable::Idle,
         }
     }
@@ -319,6 +343,10 @@ impl GithubChoice {
             self.preflight = Some(Preflight::Running(repo.clone()));
             return Some(GithubRequest::Preflight { repo });
         }
+        if let Some((repo, list @ Loadable::Idle)) = &mut self.labels {
+            *list = Loadable::Loading;
+            return Some(GithubRequest::Labels { repo: repo.clone() });
+        }
         None
     }
 
@@ -372,6 +400,14 @@ impl GithubChoice {
                     };
                 }
             }
+            GithubAnswer::Labels { repo, result } => {
+                if let Some((_, list)) = self.labels.as_mut().filter(|(r, _)| *r == repo) {
+                    *list = match result {
+                        Ok(labels) => Loadable::Loaded(labels),
+                        Err(why) => Loadable::Failed(why),
+                    };
+                }
+            }
             GithubAnswer::Preflight { repo, result } => {
                 if !matches!(&self.preflight, Some(Preflight::Running(r)) if *r == repo) {
                     return;
@@ -410,6 +446,8 @@ pub mod fixture {
 
     pub const LOGIN: &str = "octocat";
     pub const ORG: &str = "acme";
+    /// Every repository's labels.
+    pub const LABELS: [&str; 3] = ["bug", "docs", "shelbi"];
 
     /// The answer to `request` with `gh` signed in.
     pub fn answer(request: GithubRequest) -> GithubAnswer {
@@ -426,6 +464,9 @@ pub mod fixture {
                 GithubAnswer::Repos { owner, result }
             }
             GithubRequest::Preflight { repo } => GithubAnswer::Preflight { repo, result: Ok(()) },
+            GithubRequest::Labels { repo } => {
+                GithubAnswer::Labels { repo, result: Ok(LABELS.map(str::to_string).to_vec()) }
+            }
         }
     }
 
@@ -585,6 +626,25 @@ mod tests {
         assert_eq!(c.repos().error(), Some("timeout"));
         c.retry();
         assert_eq!(c.due(), Some(GithubRequest::Repos { owner: "octocat".into() }));
+    }
+
+    #[test]
+    fn labels_are_read_once_asked_for_and_follow_the_repository() {
+        let mut c = GithubChoice::with_repo("acme/app");
+        settle(&mut c, fixture::answer);
+        assert_eq!(c.labels(), Loadable::Idle, "not until a host shows them");
+        c.want_labels();
+        assert_eq!(c.due(), Some(GithubRequest::Labels { repo: "acme/app".into() }));
+        assert!(c.labels().is_loading());
+        c.answer(GithubAnswer::Labels { repo: "acme/app".into(), result: Err("timeout".into()) });
+        assert_eq!(c.labels().error(), Some("timeout"));
+        c.want_labels();
+        settle(&mut c, fixture::answer);
+        assert_eq!(c.labels().loaded().unwrap().len(), 3, "asked again after a failure");
+        c.want_labels();
+        assert_eq!(c.due(), None, "read once");
+        c.select_repo("acme/site");
+        assert_eq!(c.labels(), Loadable::Idle, "another repository's labels are its own");
     }
 
     #[test]

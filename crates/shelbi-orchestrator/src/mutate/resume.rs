@@ -75,6 +75,7 @@ pub(crate) fn resume(
     // The same ownership gate as `start`: on a remote tracker, resume only an
     // issue assigned to the user (or claim it first on an explicit `--take`).
     let claim = shelbi_state::ownership::ensure_owned_for_dispatch(
+        project,
         &project_yaml.issue_tracker,
         store.as_ref(),
         &tf,

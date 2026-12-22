@@ -85,11 +85,12 @@ pub fn choose_issue_tracker_interactive<P: GhProbe + ?Sized>(
     }
 }
 
-/// A `linear` board config on `conn`.
+/// A `linear` board config on `conn`, its project, label and assignee
+/// written as the board rule they mean.
 pub fn linear_config(conn: LinearConnection) -> IssueTrackerConfig {
     IssueTrackerConfig {
         backend: IssueTrackerBackend::Linear,
-        linear: Some(conn),
+        linear: Some(conn.with_filters_as_rules()),
         ..IssueTrackerConfig::default()
     }
 }

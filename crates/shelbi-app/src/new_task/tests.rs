@@ -170,6 +170,7 @@ fn the_create_request_carries_every_field_as_one_add_issue() {
             workflow: Some("research".into()),
             status: Some("todo".into()),
             top: true,
+            rule_ask: Default::default(),
         }
     );
     assert!(req.write_up);
@@ -183,6 +184,7 @@ fn the_create_request_carries_every_field_as_one_add_issue() {
             workflow: Some("research".into()),
             status: Some("todo".into()),
             top: true,
+            rule_ask: Default::default(),
         }
     );
 
@@ -199,6 +201,7 @@ fn the_create_request_carries_every_field_as_one_add_issue() {
             workflow: None,
             status: Some("backlog".into()),
             top: false,
+            rule_ask: Default::default(),
         }
     );
     assert!(!req.write_up);
@@ -232,7 +235,8 @@ fn keys_walk_the_controls_open_pickers_and_cancel() {
         f.key(Key::Tab);
         seen.push(f.focus());
     }
-    assert_eq!(seen[..8], Field::ALL, "Tab walks in visual order");
+    let order: Vec<Field> = Field::ALL.into_iter().filter(|f| *f != Field::Rule).collect();
+    assert_eq!(seen[..8], order[..], "Tab walks in visual order, no Board rule without rules");
     assert_eq!(seen[8], Field::Title, "and wraps");
     f.key(Key::BackTab);
     assert_eq!(f.focus(), Field::Create);
@@ -381,4 +385,195 @@ fn a_failed_add_is_an_error_and_sends_nothing() {
     .unwrap_err();
     assert!(err.contains("daemon down"), "{err}");
     assert!(messenger.sent.borrow().is_empty());
+}
+
+// ---- board rules (Plans/tracker-matching-rules.md U7) ---------------------
+
+/// The user's rules on GitHub, as the board read offers them: "My work"
+/// (needs project Shelbi or Desktop), "Triage", "Bugs from support", and
+/// "From Sam", which no creator can hold.
+fn board_rules() -> NewIssueOptions {
+    let rules: Vec<shelbi_core::matching::BoardRule> = serde_json::from_str(
+        r#"[
+          {"name": "My work", "match": {"assignee": "me", "project": ["Shelbi", "Desktop"], "label": {"none": ["wontfix"]}}},
+          {"name": "Triage", "match": {"assignee": "unassigned", "label": "needs-triage"}},
+          {"name": "Bugs from support", "match": {"label": {"all": ["bug", "from-support"]}}},
+          {"name": "From Sam", "match": {"author": "sam"}}
+        ]"#,
+    )
+    .unwrap();
+    let mut res = shelbi_core::matching::Resolution { me: Some("ada".into()), ..Default::default() };
+    for (field, name) in shelbi_core::matching::rule_names(&rules) {
+        res.insert(field, &name, [name.to_lowercase()]);
+    }
+    shelbi_core::matching::new_issue_options(&rules, &res, shelbi_core::IssueTrackerBackend::Github)
+}
+
+/// The workflows (all tracked, the default) with `rules`.
+fn tracked_form(rules: NewIssueOptions) -> NewTaskForm {
+    NewTaskForm::new(&workflows(), "task").with_rules(Some(rules))
+}
+
+#[test]
+fn the_rule_picker_offers_each_rule_and_its_either_or_and_needs_a_pick() {
+    let mut f = tracked_form(board_rules());
+    f.set_title("Board rules in Settings");
+    let m = f.model();
+    assert_eq!(m.rule.as_deref(), Some(RULE_PLACEHOLDER), "My work needs a choice: nothing preselected");
+    assert!(m.rule_needed);
+    let rows: Vec<&str> = m.rules.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(
+        rows,
+        vec!["My work \u{b7} project Shelbi", "My work \u{b7} project Desktop", "Triage", "Bugs from support"]
+    );
+    assert_eq!(
+        m.rule_note.as_deref(),
+        Some("\u{201c}My work\u{201d} needs project Shelbi or project Desktop. Pick one.")
+    );
+    assert!(!m.can_create, "blocked until a choice is made");
+    // Create Task sends the keyboard to the picker instead.
+    assert_eq!(f.key(Key::CmdEnter), Action::Stay);
+    assert_eq!(f.focus(), Field::Rule);
+
+    f.choose(Menu::Rule, 1);
+    let m = f.model();
+    assert_eq!(m.rule.as_deref(), Some("My work \u{b7} project Desktop"));
+    assert!(!m.rule_needed);
+    assert_eq!(m.rule_note.as_deref(), Some("New issues get: assigned to you \u{b7} not label wontfix \u{b7} project Desktop"));
+    assert!(m.can_create);
+    let req = created(f.key(Key::CmdEnter));
+    let CommandKind::AddIssue { rule_ask, .. } = &req.command else { panic!() };
+    assert_eq!(
+        rule_ask,
+        &RuleAsk {
+            rule: Some("My work".into()),
+            picks: vec![FieldPick { field: "project".into(), value: "Desktop".into() }],
+        }
+    );
+    assert_eq!(req.handoff, None);
+}
+
+#[test]
+fn a_default_rule_with_no_choice_is_preselected_and_prefilled() {
+    let mut rules = board_rules();
+    rules.rules.remove(0);
+    let mut f = tracked_form(rules);
+    f.set_title("Triage me");
+    let m = f.model();
+    assert_eq!(m.rule.as_deref(), Some("Triage"));
+    assert_eq!(m.rule_note.as_deref(), Some("New issues get: unassigned \u{b7} label needs-triage"));
+    assert!(m.can_create);
+    let req = created(f.key(Key::CmdEnter));
+    let CommandKind::AddIssue { rule_ask, .. } = &req.command else { panic!() };
+    assert_eq!(rule_ask.rule.as_deref(), Some("Triage"));
+    assert!(rule_ask.picks.is_empty());
+}
+
+#[test]
+fn the_rule_picker_shows_only_for_a_tracked_workflow_with_rules() {
+    // A local workflow (`tracked: false`): no picker, nothing asked.
+    let mut wfs = workflows();
+    wfs[0].tracked = false;
+    let mut f = NewTaskForm::new(&wfs, "task").with_rules(Some(board_rules()));
+    assert_eq!(f.model().rule, None);
+    assert!(!Field::ALL.is_empty() && !f.tab_order().contains(&Field::Rule));
+    f.set_title("Local");
+    let req = created(f.key(Key::CmdEnter));
+    let CommandKind::AddIssue { rule_ask, .. } = &req.command else { panic!() };
+    assert!(rule_ask.is_empty());
+    // No rules: no picker either.
+    let f = tracked_form(NewIssueOptions::default());
+    assert_eq!(f.model().rule, None);
+    // Tracked with rules: in the tab order after Priority.
+    let mut f = tracked_form(board_rules());
+    f.set_focus(Field::Priority);
+    f.key(Key::Tab);
+    assert_eq!(f.focus(), Field::Rule);
+}
+
+#[test]
+fn no_rule_that_can_hold_a_new_issue_blocks_create_with_the_reason() {
+    let mut rules = board_rules();
+    rules.rules.drain(..3);
+    let mut f = tracked_form(rules);
+    f.set_title("Nope");
+    let m = f.model();
+    assert!(m.rules.is_empty());
+    assert_eq!(
+        m.rule_note.as_deref(),
+        Some("No board rule can hold a new issue: \u{201c}From Sam\u{201d} needs author `sam`. Change the rules in Settings \u{25b8} Issues.")
+    );
+    assert!(!m.can_create);
+    f.toggle_write_up();
+    assert!(!f.model().can_create, "the Orchestrator can't either");
+}
+
+#[test]
+fn with_the_write_up_on_the_orchestrator_fills_in_an_unpicked_choice() {
+    let mut f = tracked_form(board_rules());
+    f.set_title("Board rules in Settings");
+    f.set_description("Let me edit them.");
+    f.toggle_write_up();
+    let m = f.model();
+    assert!(m.can_create, "the Orchestrator settles it");
+    assert_eq!(
+        m.rule_note.as_deref(),
+        Some("\u{201c}My work\u{201d} needs project Shelbi or project Desktop. Pick one, or the Orchestrator will.")
+    );
+    let req = created(f.key(Key::CmdEnter));
+    let text = req.handoff.clone().expect("handed to the Orchestrator");
+    assert!(text.contains("Title: \u{201c}Board rules in Settings\u{201d}"), "{text}");
+    assert!(text.contains("Let me edit them."), "{text}");
+    assert!(text.contains("`shelbi issue add --rule \"My work\" --status backlog \"<title>\"`"), "{text}");
+    assert!(
+        text.contains(
+            "The rule also needs one of: project Shelbi (`--tracker-project Shelbi`), project Desktop (`--tracker-project Desktop`)"
+        ),
+        "{text}"
+    );
+
+    // The hand-off is the create: no add, the Orchestrator asked.
+    let messenger = Recorder::answering(Ok(()));
+    let out = create("alpha", &req, |_| panic!("no add"), &messenger).unwrap();
+    assert!(out.handed_off);
+    assert_eq!(out.id, None);
+    assert_eq!(messenger.sent.borrow()[0].1, text);
+    assert_eq!(
+        out.message(),
+        "Asked the Orchestrator to create and write up \u{201c}Board rules in Settings\u{201d} under the board rules"
+    );
+    // Not running: nothing created, and the dialog says what to do instead.
+    let err = create("alpha", &req, |_| panic!("no add"), &Recorder::answering(Err(HandoffError::NotRunning)))
+        .unwrap_err();
+    assert!(err.contains("Pick a Board rule option"), "{err}");
+
+    // Picked: an ordinary create, then the ordinary write-up.
+    let mut f = tracked_form(board_rules());
+    f.set_title("Picked");
+    f.toggle_write_up();
+    f.choose(Menu::Rule, 0);
+    let req = created(f.key(Key::CmdEnter));
+    assert_eq!(req.handoff, None);
+    assert!(req.write_up);
+}
+
+#[test]
+fn a_rule_needing_a_value_the_dialog_cant_offer_needs_the_write_up() {
+    let rules: Vec<shelbi_core::matching::BoardRule> =
+        serde_json::from_str(r#"[{"name": "Planned", "match": {"milestone": "any"}}]"#).unwrap();
+    let options = shelbi_core::matching::new_issue_options(
+        &rules,
+        &shelbi_core::matching::Resolution::default(),
+        shelbi_core::IssueTrackerBackend::Github,
+    );
+    let mut f = tracked_form(options);
+    f.set_title("Plan");
+    let m = f.model();
+    assert_eq!(m.rule.as_deref(), Some("Planned"));
+    assert!(!m.can_create);
+    assert!(m.rule_note.as_deref().unwrap().contains("also needs some milestone"), "{:?}", m.rule_note);
+    f.toggle_write_up();
+    assert!(f.model().can_create);
+    let req = created(f.key(Key::CmdEnter));
+    assert!(req.handoff.unwrap().contains("some milestone (`--milestone <name>`)"));
 }

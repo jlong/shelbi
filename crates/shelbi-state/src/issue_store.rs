@@ -102,14 +102,12 @@ pub(crate) fn build_store(
         IssueTrackerBackend::Github => {
             // `validate()` above guarantees a well-formed `github.repo`, so the
             // unwrap is unreachable — kept as a typed error rather than a panic.
-            let repo = cfg
-                .github
-                .as_ref()
-                .map(|g| g.repo.clone())
-                .ok_or_else(|| {
-                    Error::InvalidIssueTracker("issue_tracker.github.repo is required".into())
-                })?;
-            Ok(Box::new(crate::GitHubStore::new(project, repo)))
+            let gh = cfg.github.as_ref().ok_or_else(|| {
+                Error::InvalidIssueTracker("issue_tracker.github.repo is required".into())
+            })?;
+            // The board rules decide which open issues the board read publishes
+            // (`Plans/tracker-matching-rules.md`); none means every open issue.
+            Ok(Box::new(crate::GitHubStore::new(project, gh.repo.clone()).with_rules(gh.rules.clone())))
         }
         IssueTrackerBackend::Linear => {
             // `validate()` above guarantees a `linear` block with a team.
@@ -197,6 +195,53 @@ pub struct NewIssue {
     /// setting). Only a [`crate::SplitStore`] reads it: a single store has
     /// one place to put the issue.
     pub tracked: Option<bool>,
+    /// A tracker issue planned under the board rules
+    /// (`Plans/tracker-matching-rules.md` §3.2, U7): the rule and field values
+    /// asked for. The store refuses a create no rule would show. `None` (a
+    /// migration, an import) takes the default rule's fields when one can hold
+    /// the issue, else the tracker's defaults, and never refuses.
+    pub rule_ask: Option<RuleAsk>,
+}
+
+/// What a new tracker issue asks of the board rules. See
+/// [`shelbi_core::matching::plan_new_issue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleAsk {
+    /// The rule to create under; `None` for the default one.
+    pub rule: Option<String>,
+    /// Field values asked for (`--label bug`).
+    pub picks: Vec<shelbi_core::matching::Pick>,
+    /// How a refusal says how to fix it (flags, or the dialog's words).
+    pub style: shelbi_core::matching::HintStyle,
+}
+
+impl RuleAsk {
+    /// The default rule, nothing asked for, refusals naming CLI flags.
+    pub fn cli() -> Self {
+        RuleAsk { rule: None, picks: Vec::new(), style: shelbi_core::matching::HintStyle::Cli }
+    }
+}
+
+/// A created issue, as [`IssueStore::add_with_assignees`] reports it.
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub issue: Issue,
+    /// The tracker assignees the backend recorded on the new issue (empty for
+    /// a backend with no assignee concept).
+    pub tracker_assignees: Vec<String>,
+    /// Lines to show beside the result: the board rule it was created under
+    /// and what that rule added.
+    pub notes: Vec<String>,
+    /// Lines to warn with: the create stands, but something didn't take (the
+    /// tracker dropped a label the rule needs, so it isn't on the board).
+    pub warnings: Vec<String>,
+}
+
+impl Added {
+    /// A plain create: no assignees, nothing to say.
+    pub fn plain(issue: Issue) -> Self {
+        Added { issue, tracker_assignees: Vec::new(), notes: Vec::new(), warnings: Vec::new() }
+    }
 }
 
 impl NewIssue {
@@ -223,6 +268,7 @@ impl NewIssue {
             params: BTreeMap::new(),
             priority: None,
             tracked: None,
+            rule_ask: None,
         }
     }
 }
@@ -479,6 +525,35 @@ pub struct BoardRead {
     /// filesystem board, the process cache); the daemon then carries the previous
     /// index's login forward rather than clearing it.
     pub viewer_login: Option<String>,
+    /// What the project's board rules did to this read (`Plans/tracker-matching-rules.md`):
+    /// which rules matched each issue, which issues are held, which open ones
+    /// the rules keep off the board, and which exclude rules were ignored as
+    /// broken. `None` for a backend that doesn't apply rules here (the
+    /// filesystem board, the process cache, Linear's own filters for now).
+    pub rules: Option<crate::board_rules::RulesRead>,
+}
+
+/// Which tracker issue [`IssueStore::why_subject`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyTarget<'a> {
+    /// The tracker's number (`#123` on GitHub).
+    Number(i64),
+    /// A Shelbi id.
+    Id(&'a str),
+}
+
+/// What [`IssueStore::why_subject`] found.
+#[derive(Debug, Clone)]
+pub enum WhySubject {
+    /// An issue: the card, its number and its facts, and whether it is closed.
+    Issue {
+        row: Box<crate::board_rules::ScanRow>,
+        closed: bool,
+    },
+    /// The number names a pull request.
+    PullRequest,
+    /// No such issue.
+    Missing,
 }
 
 /// One lazily-fetched page of the terminal `done`/`canceled` history
@@ -680,7 +755,35 @@ pub trait IssueStore {
             reopened: Vec::new(),
             // No tracker identity to resolve on a non-GitHub backend.
             viewer_login: None,
+            rules: None,
         })
+    }
+
+    /// The fingerprint of the board rules this store applies
+    /// ([`crate::board_rules::rules_fingerprint`]), or `None` when it applies
+    /// none. The daemon compares it with the published index's to notice a
+    /// rules edit.
+    fn rules_fingerprint(&self) -> Option<String> {
+        None
+    }
+
+    /// Rebuild the board from what the store already holds, with no backend
+    /// call: the answer to a rules edit. `previous` is the published board
+    /// (an issue that stops matching is held only if it was on it). `None`
+    /// when the store holds nothing to rebuild from; the daemon then reads.
+    fn republish(&self, previous: &[IssueFile]) -> Result<Option<BoardRead>> {
+        let _ = previous;
+        Ok(None)
+    }
+
+    /// One tracker issue, read fresh, as board rules see it: what
+    /// `shelbi issue why` falls back to for an issue that is neither on the
+    /// published board nor in the scan cache (a closed one, one that joined
+    /// since the last read). One request. `None` when this backend can't
+    /// answer it (no rule facts yet: the filesystem board, Linear for now).
+    fn why_subject(&self, target: WhyTarget<'_>) -> Result<Option<WhySubject>> {
+        let _ = target;
+        Ok(None)
     }
 
     /// Fetch a freshly-read copy of several issues by id in as few backend round
@@ -748,10 +851,12 @@ pub trait IssueStore {
 
     /// [`IssueStore::add`], also returning the tracker assignees the backend
     /// recorded on the new issue, so a create can warn when it didn't end up
-    /// assigned to the user (see [`crate::ownership::creation_warning`]). The
-    /// default is an empty list, right for a backend with no assignee concept.
-    fn add_with_assignees(&self, spec: NewIssue) -> Result<(Issue, Vec<String>)> {
-        Ok((self.add(spec)?, Vec::new()))
+    /// assigned to the user (see [`crate::ownership::creation_warning`]), and
+    /// what a create under the board rules has to say ([`Added`]). The
+    /// default reports nothing beyond the issue, right for a backend with no
+    /// assignee concept.
+    fn add_with_assignees(&self, spec: NewIssue) -> Result<Added> {
+        Ok(Added::plain(self.add(spec)?))
     }
 
     /// The authenticated tracker login, for the ownership gate
@@ -1824,6 +1929,7 @@ mod tests {
             backend: IssueTrackerBackend::FileSystem,
             github: Some(GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };
@@ -1848,6 +1954,7 @@ mod tests {
             backend: IssueTrackerBackend::Github,
             github: Some(GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };

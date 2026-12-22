@@ -140,6 +140,7 @@ pub(crate) fn start(
     // user (or claim it first on an explicit `--take`). Checked before the
     // branch cut so a refused start leaves no trace.
     let claim = shelbi_state::ownership::ensure_owned_for_dispatch(
+        project,
         &project_yaml.issue_tracker,
         store.as_ref(),
         &tf,

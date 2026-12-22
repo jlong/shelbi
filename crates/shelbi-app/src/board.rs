@@ -25,7 +25,7 @@ use shelbi_core::{
     default_project_statuses, default_workflow, Issue, IssuePr, ProjectStatuses, StatusCategory, Workflow,
     DEFAULT_WORKFLOW_NAME,
 };
-use shelbi_state::{IssueFile, KanbanColumnOverride, OwnershipGate, StaleHistory};
+use shelbi_state::{IssueFile, KanbanColumnOverride, OwnershipGate, StaleHistory, StartPolicy, StartRules};
 
 use crate::view::ColumnDef;
 
@@ -739,6 +739,13 @@ pub struct BoardProject {
     /// fallback [`read_open_board`] uses when the gate can't be read.
     #[serde(default = "crate::wire::fail_closed")]
     pub ownership: OwnershipGate,
+    /// The agent rules each issue is under: the project's, with what the board
+    /// rules change ([`shelbi_state::issue_rules`]). With
+    /// [`ownership`](Self::ownership), what says which cards can be started. A
+    /// far machine too old to send them reads as the default rules: only the
+    /// user's own.
+    #[serde(default, skip_serializing_if = "is_default_rules")]
+    pub start_rules: StartRules,
     /// The tracker can search its issues remotely (a GitHub or Linear board),
     /// so the board's text search asks it ([`crate::board_search`]).
     #[serde(default)]
@@ -753,6 +760,15 @@ pub struct BoardProject {
     /// `None` on the local board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The board rules as the New task dialog offers them (which rule a new
+    /// tracker issue goes under, what it gets, the choices it needs). `None`
+    /// with no rules to meet, and from a far machine too old to send them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_issue: Option<shelbi_core::matching::NewIssueOptions>,
+}
+
+fn is_default_rules(rules: &StartRules) -> bool {
+    *rules == StartRules::default()
 }
 
 /// How the open-board read went.
@@ -805,6 +821,11 @@ pub struct BoardRead {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimates: Option<Vec<shelbi_state::awareness::Estimate>>,
+    /// What the board rules made of the board, from the index: why each
+    /// issue is on it, for the issue pane ([`BoardInput::board_reason`]).
+    /// `None` with no rules, and from a far machine that doesn't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<shelbi_state::board_rules::BoardMembership>,
 }
 
 /// Read the open board for `project`: the project YAML, its state, workflows,
@@ -822,12 +843,14 @@ pub fn read_open_board(project: &str) -> BoardRead {
             // From the board index, no API call: a render never spends budget.
             ownership: shelbi_state::ownership::gate_from_index(project, &p.issue_tracker)
                 .unwrap_or(OwnershipGate::FailClosed),
+            start_rules: StartRules::read(project, &p.issue_tracker),
             remote_search: matches!(
                 p.issue_tracker.backend,
                 shelbi_core::IssueTrackerBackend::Github | shelbi_core::IssueTrackerBackend::Linear
             ),
             tracker: p.issue_tracker.backend,
             connection: crate::tracker_connect::source_name(&p.issue_tracker),
+            new_issue: shelbi_state::board_rules::new_issue_options(project, &p.issue_tracker),
             workspaces: p.workspaces.into_iter().map(|w| w.name).collect(),
         });
     let state_snapshot = shelbi_state::read_state(project).ok();
@@ -835,12 +858,14 @@ pub fn read_open_board(project: &str) -> BoardRead {
         shelbi_state::list_workflows(project).map_err(|e| format!("workflow load failed: {e}"));
     let project_statuses = shelbi_state::load_project_statuses(project)
         .map_err(|e| format!("statuses.yaml load failed: {e}"));
+    let mut membership = None;
     let board = match shelbi_state::issue_store_for(project) {
         Err(e) => BoardOutcome::Failed(format!("refresh failed: {e}")),
         Ok(_store) => match shelbi_state::read_board_report(project) {
             Err(e) => BoardOutcome::Failed(format!("refresh failed: {e}")),
             Ok(report) => {
                 let banner = report.freshness.banner();
+                membership = report.membership;
                 match report.state {
                     shelbi_state::BoardState::Cold => BoardOutcome::Cold { banner },
                     state => {
@@ -862,6 +887,7 @@ pub fn read_open_board(project: &str) -> BoardRead {
         project_statuses,
         board,
         estimates,
+        membership,
     }
 }
 
@@ -1173,10 +1199,10 @@ pub struct BoardInput {
     pub banner: Option<String>,
     /// The last read error, if the latest read failed.
     pub error: Option<String>,
-    /// The project's tracker-ownership gate (see
-    /// [`BoardProject::ownership`]). A card's own owner is
+    /// Which issues the user may start ([`BoardProject::ownership`] and
+    /// [`BoardProject::start_rules`]). A card's own owner is
     /// [`BoardInput::tracker_owner`]: an issue kept local has none.
-    pub ownership: OwnershipGate,
+    pub start_policy: StartPolicy,
     /// See [`BoardProject::remote_search`].
     pub remote_search: bool,
     /// See [`BoardProject::tracker`].
@@ -1189,6 +1215,10 @@ pub struct BoardInput {
     pub search_hits: Vec<IssueFile>,
     /// The active issues' estimates, as last read ([`BoardRead::estimates`]).
     pub estimates: Vec<shelbi_state::awareness::Estimate>,
+    /// See [`BoardProject::new_issue`].
+    pub new_issue: Option<shelbi_core::matching::NewIssueOptions>,
+    /// What the board rules made of the open board ([`BoardRead::membership`]).
+    pub membership: Option<shelbi_state::board_rules::BoardMembership>,
 }
 
 impl Default for BoardInput {
@@ -1206,23 +1236,25 @@ impl Default for BoardInput {
             loading: true,
             banner: None,
             error: None,
-            ownership: OwnershipGate::Unrestricted,
+            start_policy: OwnershipGate::Unrestricted.into(),
             remote_search: false,
             tracker: shelbi_core::IssueTrackerBackend::FileSystem,
             connection: None,
             search_hits: Vec::new(),
             estimates: Vec::new(),
+            new_issue: None,
+            membership: None,
         }
     }
 }
 
 impl BoardInput {
-    /// Whose issue `tf` is on the tracker: the project's gate narrowed to the
-    /// issue ([`OwnershipGate::for_issue`]), so a filesystem board's cards and
-    /// a tracker project's local ones have no owner (they are always the
-    /// user's, and always startable).
+    /// Whose issue `tf` is on the tracker, and whether starting it would claim
+    /// it ([`StartPolicy::owner`]). A filesystem board's cards and a tracker
+    /// project's local ones have no owner (they are always the user's, and
+    /// always startable).
     pub fn tracker_owner(&self, tf: &IssueFile) -> Option<shelbi_state::TrackerOwner> {
-        self.ownership.for_issue(tf).owner(&tf.tracker_assignees)
+        self.start_policy.owner(tf)
     }
 
     /// Fold an open-board read. A failed workflow or `statuses.yaml` load
@@ -1235,19 +1267,21 @@ impl BoardInput {
                 self.default_workflow_name = p.default_workflow_name;
                 self.display_name = p.display_name;
                 self.workspaces = p.workspaces;
-                self.ownership = p.ownership;
+                self.start_policy = StartPolicy { gate: p.ownership, rules: p.start_rules };
                 self.remote_search = p.remote_search;
                 self.tracker = p.tracker;
                 self.connection = p.connection;
+                self.new_issue = p.new_issue;
             }
             None => {
                 self.default_workflow_name = DEFAULT_WORKFLOW_NAME.to_string();
                 self.display_name = None;
                 self.workspaces = Vec::new();
-                self.ownership = OwnershipGate::Unrestricted;
+                self.start_policy = OwnershipGate::Unrestricted.into();
                 self.remote_search = false;
                 self.tracker = shelbi_core::IssueTrackerBackend::FileSystem;
                 self.connection = None;
+                self.new_issue = None;
             }
         }
         self.workspace_filter = read
@@ -1281,17 +1315,41 @@ impl BoardInput {
             BoardOutcome::Cold { banner } => {
                 self.banner = banner;
                 self.loading = true;
+                self.membership = None;
             }
             BoardOutcome::Warm { banner, base_tasks } => {
                 self.banner = banner;
                 self.loading = false;
                 self.open = base_tasks;
+                self.membership = read.membership;
             }
         }
         if let Some(estimates) = read.estimates {
             self.estimates = estimates;
         }
         self.error = (!errors.is_empty()).then(|| errors.join("; "));
+    }
+
+    /// Why issue `id` is on the board (`Plans/tracker-matching-rules.md`
+    /// §5): the issue pane's line and the trace it expands to, from the board
+    /// index with no API call. `None` with no board rules, for an issue not on
+    /// the open board, and for one that joined after the last publish.
+    pub fn board_reason(&self, id: &str) -> Option<crate::view::BoardReason> {
+        let membership = self.membership.as_ref()?;
+        let tf = self.open.iter().find(|f| f.task.id == id)?;
+        let status = self.status_name(&tf.task);
+        membership.why(tf, &status).map(|why| crate::view::BoardReason::from_why(&why))
+    }
+
+    /// The status `task` is in, as its workflow names it ("In Progress").
+    fn status_name(&self, task: &shelbi_core::Issue) -> String {
+        let status_id = self.rules().resolved_status_id(task);
+        self.project_statuses
+            .statuses
+            .iter()
+            .find(|st| st.id == status_id)
+            .map(|st| st.name.clone())
+            .unwrap_or_else(|| task.column.default_status_name().to_string())
     }
 
     /// Issue `id`'s estimate, when it has one ([`crate::estimate`]).

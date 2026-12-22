@@ -24,6 +24,7 @@ mod agent_workspaces;
 pub mod awareness;
 mod awareness_variants;
 pub mod board_index;
+pub mod board_rules;
 pub mod change_bus;
 pub mod changelog;
 pub mod config_write;
@@ -43,6 +44,7 @@ pub use gh_retry::{
 #[cfg(any(test, feature = "test-support"))]
 pub use gh_retry::notify_retry_for_test;
 pub mod git_host;
+pub mod github_search;
 pub mod github_store;
 pub mod linear_store;
 mod hub_config;
@@ -55,6 +57,7 @@ pub mod occupancy;
 pub mod opencode_sessions;
 pub mod orchestrator_setup;
 pub mod ownership;
+pub mod issue_rules;
 pub mod questions;
 pub mod runner_state;
 pub use migration::{
@@ -70,6 +73,7 @@ pub mod issue_auth;
 pub mod issue_migrate;
 pub mod issue_move;
 pub mod issue_store;
+pub mod issue_why;
 pub mod split_store;
 pub mod migrated_leftovers;
 pub mod keymap;
@@ -157,15 +161,16 @@ pub use error_log::{
 pub use issue_store::{
     cached_tracker_store, is_terminal_column, issue_store_for, issue_store_for_project, raw_issue_store_for,
     raw_issue_store, resolve_issue_store, BoardRead, BoardState, ClosedPage, Cursor, FileSystemStore, IssueChange,
-    IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, StatusMove,
+    Added, IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, RuleAsk, StatusMove,
 };
 pub use issue_move::{
-    issue_workflow_tracked, local_issues_staying, move_issue_home, move_refusal, workflow_move_candidates, HomeTarget,
+    issue_workflow_tracked, local_issues_staying, move_issue_home, move_issue_home_with, move_refusal, workflow_move_candidates, HomeTarget,
     MovedHome,
 };
 pub use migrated_leftovers::{archive_local_issues, heal_migrated_leftovers, leftover_ids, ArchivedLeftovers};
 pub use split_store::{issue_is_local, issue_matches_search, moved_away, new_issue_tracked, SplitStore};
 pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded};
+pub use issue_rules::{StartPolicy, StartRules};
 pub use ownership::{OwnershipGate, TrackerOwner};
 pub use project_paths::ProjectPaths;
 pub use supervision_status::{

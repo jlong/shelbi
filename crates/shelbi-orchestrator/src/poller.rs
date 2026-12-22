@@ -6012,8 +6012,8 @@ fn maybe_dispatch_parked_active_gates(project: &Project) {
     // The shared ownership gate, index-only so the tick adds no tracker
     // request: a teammate's card parked in a gate on a shared remote tracker is
     // skipped quietly here rather than failing (and logging) every tick.
-    let ownership = shelbi_state::ownership::gate_from_index(&project.name, &project.issue_tracker)
-        .unwrap_or(shelbi_state::OwnershipGate::FailClosed);
+    let policy = shelbi_state::StartPolicy::from_index(&project.name, &project.issue_tracker)
+        .unwrap_or_else(|_| shelbi_state::OwnershipGate::FailClosed.into());
 
     for tf in board {
         let status_id = tf.task.column.as_str();
@@ -6023,7 +6023,7 @@ fn maybe_dispatch_parked_active_gates(project: &Project) {
             continue;
         }
         // A local issue on a tracker project is always the user's.
-        if !ownership.for_issue(&tf).allows(&tf.tracker_assignees) {
+        if !policy.is_mine(&tf) {
             continue;
         }
         // An operator-parked task stays down — dispatching it is the churn loop
@@ -9683,6 +9683,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             backend: IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };
@@ -9752,6 +9753,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
     fn seed_stale_index(name: &str) {
         let fetched_at = chrono::Utc::now().to_rfc3339();
         let idx = shelbi_state::BoardIndex {
+            settings: Default::default(),
             board: vec![idx_issue("t", "review", Some("alpha"))],
             numbers: std::collections::BTreeMap::new(),
             last_cold_read: Some(fetched_at.clone()),
@@ -9768,6 +9770,15 @@ Auto mode works better when it knows your environment. Takes about a minute.
             repo: Some(shelbi_state::github_board_repo("owner/repo")),
             schema_version: shelbi_state::BOARD_INDEX_SCHEMA_VERSION,
             viewer_login: None,
+            rules_fingerprint: None,
+            matched: Default::default(),
+            held: Default::default(),
+            left: Default::default(),
+            rule_notices: Vec::new(),
+            rules: Vec::new(),
+            rules_resolution: None,
+            facts: Default::default(),
+            read_strategy: None,
         };
         shelbi_state::write_board_index(name, &idx).unwrap();
     }
@@ -10325,6 +10336,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             backend: IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };

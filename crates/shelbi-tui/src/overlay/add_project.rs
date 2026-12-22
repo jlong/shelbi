@@ -63,6 +63,7 @@ use crate::theme::palette;
 // (`shelbi_app::overlay::add_project`).
 pub use shelbi_app::overlay::add_project::{Detected, Field, Page, Step};
 use shelbi_app::overlay::add_project as shared;
+use shelbi_app::tracker_connect::starter::{self, StarterKind};
 
 /// An open picker menu.
 type Menu = picker::Menu<Field>;
@@ -77,6 +78,8 @@ enum Hit {
     Mode(ConfigMode),
     /// Page 3's board rows.
     Tracker(Tracker),
+    /// Page 3's starter board rule rows (GitHub).
+    Starter(StarterKind),
 }
 
 /// The add-project form: the shared state machine, with the "Detected:" check
@@ -318,6 +321,11 @@ impl Form {
                 self.inner.select_mode(mode);
                 Step::Continue
             }
+            Some(Hit::Starter(kind)) => {
+                self.close_menus();
+                self.inner.select_starter(kind);
+                Step::Continue
+            }
             Some(Hit::Tracker(tracker)) => {
                 self.close_menus();
                 self.inner.select_tracker(tracker);
@@ -557,23 +565,23 @@ fn field_of(part: Part) -> Option<Field> {
 }
 
 /// Page 3: the boards, each a radio with its description, then the
-/// GitHub repo field when GitHub is chosen (and what a GitHub board writes,
-/// once the repo passed), or Linear's rows ([`linear_rows`]: with Linear
-/// chosen the boards drop their descriptions, for the room). Returns where
-/// each Linear picker's box starts.
+/// GitHub repo field and the board rule it starts with when GitHub is chosen
+/// (and what a GitHub board writes, once the repo passed), or Linear's rows
+/// ([`linear_rows`]). With a tracker chosen the boards drop their
+/// descriptions, for the room. Returns where each Linear picker's box starts.
 fn issues_rows(rows: &mut Rows, form: &Form, w: usize) -> Vec<(Field, usize)> {
     let focus = form.inner.focus();
     let issues = form.inner.issues();
     let linear = issues.tracker() == Tracker::Linear;
     for tracker in Tracker::ALL {
         let on = issues.tracker() == tracker;
-        let body = if linear { "" } else { tracker.body() };
+        let body = if issues.tracker() == Tracker::FileSystem { tracker.body() } else { "" };
         radio_rows(rows, on, focus == Field::Tracker, tracker.title(), body, Hit::Tracker(tracker), w);
     }
     if linear {
         rows.push((Line::raw(""), None));
         let choice = issues.linear();
-        let drawn = linear_rows::rows(choice, part_of(focus), !choice.preflighting(), false, w);
+        let drawn = linear_rows::rows(choice, part_of(focus), !choice.preflighting(), false, true, w);
         let start = rows.len();
         for (line, part) in drawn.lines {
             rows.push((line, part.and_then(field_of).map(Hit::Field)));
@@ -584,7 +592,19 @@ fn issues_rows(rows: &mut Rows, form: &Form, w: usize) -> Vec<(Field, usize)> {
         return drawn.boxes.into_iter().filter_map(|(p, at)| field_of(p).map(|f| (f, start + at))).collect();
     }
     if issues.tracker() == Tracker::Github {
+        rows.push((Line::raw(""), None));
         rows.push((field_line(np::GITHUB_REPO_LABEL, issues.repo(), focus == Field::Repo), Some(Hit::Field(Field::Repo))));
+        rows.push((Line::raw(""), None));
+        rows.push((help_line(starter::HEADING, w), None));
+        let picked = issues.starter();
+        for kind in StarterKind::ALL {
+            let title = picked.title(kind, issues.repo());
+            radio_rows(rows, picked.kind() == kind, focus == Field::Starter, &title, "", Hit::Starter(kind), w);
+        }
+        if picked.kind() == StarterKind::Labelled {
+            let on = focus == Field::StarterLabel;
+            rows.push((field_line(starter::LABEL_FIELD, picked.label(), on), Some(Hit::Field(Field::StarterLabel))));
+        }
         if issues.verified() {
             for line in wrap_text(&format!("✓ {}", np::GITHUB_DISCLOSURE), w) {
                 rows.push((Line::from(Span::styled(line, Style::default().fg(palette().ansi_green))), None));
@@ -1039,7 +1059,9 @@ mod tests {
             assert_eq!(f.page(), Page::Settings);
             let cfg = f.plan().unwrap().issue_tracker;
             assert_eq!(cfg.connection_blocks(), vec!["linear"]);
-            assert_eq!(cfg.linear.unwrap().label.as_deref(), Some("shelbi"));
+            let linear = cfg.linear.unwrap();
+            assert!(!linear.has_legacy_filters(), "one board rule, not the older filters: {linear:?}");
+            assert_eq!(linear.rules[0].name, "Labelled shelbi");
         });
     }
 

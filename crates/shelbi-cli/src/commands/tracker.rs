@@ -2,19 +2,21 @@
 //! issue tracker, independent of the board itself (`shelbi issue`).
 //!
 //! Today: `shelbi tracker linear login|connect|status|sync|teams|projects|labels|users`
-//! and `shelbi tracker disconnect`. The listing commands are how a user finds
-//! the values for a project's `issue_tracker.linear` filters (team, project,
-//! label, assignee); `connect` checks a connection and writes it (switching
+//! and `shelbi tracker disconnect`; `shelbi tracker rules ...` (board rules) lives in
+//! [`super::tracker_rules`]. The listing commands are how a user finds
+//! the team and the values its board rules use (project, label, assignee);
+//! `connect` checks a connection and writes it (switching
 //! from another tracker only when the old board is empty, or with `--force`);
 //! `disconnect` puts the project back on the local file-system board;
-//! `status` shows what a project's filters resolve to and how much rate-limit
-//! budget is left.
+//! `status` shows a project's team and board rules, the names Linear doesn't
+//! have, and how much rate-limit budget is left.
 
 use std::io::{BufRead, Write};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
+use shelbi_core::matching::{broken_references, describe_attrs, describe_condition, rule_kind, BoardRule};
 use shelbi_core::{IssueTrackerBackend, LinearConnection};
 use shelbi_state::linear_client::{
     self, LinearBudget, LinearClient, LinearError, LinearTeam, LINEAR_API_KEY_ENV,
@@ -31,7 +33,7 @@ const CALLER: &str = "cli";
 #[derive(Debug, Subcommand)]
 pub enum TrackerCmd {
     /// Linear: log in, check a project's connection, and list the teams,
-    /// projects, labels and users to use as filters.
+    /// projects, labels and users to use in board rules.
     #[command(after_long_help = LINEAR_HELP)]
     Linear {
         #[command(subcommand)]
@@ -46,6 +48,13 @@ pub enum TrackerCmd {
         /// Disconnect even though the tracker's board has issues.
         #[arg(long)]
         force: bool,
+    },
+    /// Board rules: which of the tracker's issues are on the board
+    /// (`list`, `show`, `add`, `edit`, `on`, `off`, `mv`, `rename`, `cp`, `rm`,
+    /// `test`).
+    Rules {
+        #[command(subcommand)]
+        cmd: super::tracker_rules::RulesCmd,
     },
 }
 
@@ -65,11 +74,13 @@ Getting started:
          backend: linear
          linear:
            team: ENG          # required: team key, name, or id
-           project: Shelbi    # optional: see `shelbi tracker linear projects`
-           label: shelbi      # optional: see `shelbi tracker linear labels`
-           assignee: me       # optional: me | email | user id
+           rules:             # optional: which issues are on the board
+             - name: Labelled shelbi, assigned to me
+               match: { label: { any: [shelbi] }, assignee: { any: [me] } }
 
-  5. shelbi tracker linear status           (check what the filters resolve to)
+     (connect writes --linear-project, --label and --assignee as one such
+     rule; `shelbi tracker rules --help` has the rest)
+  5. shelbi tracker linear status           (check the rules' names resolve)
   6. connect syncs the team's statuses and maps the workflows onto them.
      After a hand edit: shelbi tracker linear sync --rewrite-workflows
                                             (take the team's statuses, and see how
@@ -95,10 +106,11 @@ pub enum LinearCmd {
         key_stdin: bool,
     },
     /// Show the Linear connection: where the API key comes from, who it
-    /// belongs to, the project's filters and what they resolve to, and the
-    /// rate-limit budget left.
+    /// belongs to, the project's team and board rules with any name Linear
+    /// doesn't have, and the rate-limit budget left.
     Status {
-        /// Re-resolve the filters instead of using the cached ids.
+        /// Resolve the team and the rules' names again instead of using the
+        /// cached ids.
         #[arg(long)]
         refresh: bool,
         /// Print JSON instead of text.
@@ -125,8 +137,8 @@ pub enum LinearCmd {
         #[arg(long, requires = "rewrite_workflows", conflicts_with = "dry_run")]
         yes: bool,
     },
-    /// Connect the current project to Linear: a team (required) and optional
-    /// project, label and assignee filters.
+    /// Connect the current project to Linear: a team (required), and an
+    /// optional project, label and assignee, written as one board rule.
     ///
     /// The connection is checked first (the key works, every filter
     /// resolves, the key can create issues in the team), then written as the
@@ -194,6 +206,7 @@ pub fn run(project_opt: Option<String>, cmd: TrackerCmd, assume_yes: bool) -> Re
             run_linear(project_opt, cmd, interactive, &mut input, &mut out)
         }
         TrackerCmd::Disconnect { force } => disconnect(project_opt, force, interactive, &mut out),
+        TrackerCmd::Rules { cmd } => super::tracker_rules::run(project_opt, cmd),
     }
 }
 
@@ -286,6 +299,7 @@ fn connect(project_opt: Option<String>, args: ConnectArgs, interactive: bool, ou
             project: args.linear_project,
             label: args.label,
             assignee: args.assignee,
+            rules: Vec::new(),
         },
         None if interactive => {
             let seed = LinearConnection {
@@ -441,6 +455,21 @@ fn status(project_opt: Option<String>, refresh: bool, as_json: bool, out: &mut d
         }
         _ => None,
     };
+    // The board rules in effect (older filter fields read as the rule they
+    // mean), and what's wrong with each. A failed resolve still lists them.
+    let rules: Vec<BoardRule> = conn.as_ref().map(LinearConnection::effective_rules).unwrap_or_default();
+    let resolved_rules = match (&client, &conn, &name) {
+        (Ok(c), Some(conn), Some(name)) if conn.team_ref().is_some() && !rules.is_empty() => {
+            Some(linear_client::resolve_board_rules_cached(c, name, conn))
+        }
+        _ => None,
+    };
+    let problems = |rule: &BoardRule| -> Vec<String> {
+        match &resolved_rules {
+            Some(Ok(board)) => broken_references(rule, &board.resolution).iter().map(|b| b.describe()).collect(),
+            _ => Vec::new(),
+        }
+    };
     let budget = client.as_ref().ok().map(|c| c.budget());
 
     if as_json {
@@ -462,6 +491,24 @@ fn status(project_opt: Option<String>, refresh: bool, as_json: bool, out: &mut d
                 Some(Ok(r)) => json!(r),
                 Some(Err(e)) => json!({ "error": err_str(e) }),
                 None => json!(null),
+            },
+            "rules": rules
+                .iter()
+                .map(|r| {
+                    json!({
+                        "name": r.name,
+                        "enabled": r.enabled,
+                        "exclude": r.exclude,
+                        "match": r.matcher,
+                        "summary": describe_condition(&r.matcher),
+                        "attributes": describe_attrs(r),
+                        "problems": problems(r),
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "rules_error": match &resolved_rules {
+                Some(Err(e)) => json!(err_str(e)),
+                _ => json!(null),
             },
             "budget": budget,
         });
@@ -492,23 +539,42 @@ fn status(project_opt: Option<String>, refresh: bool, as_json: bool, out: &mut d
     match (&conn, &filters) {
         (Some(_), Some(Ok(r))) => {
             writeln!(out, "  team:      {} ({}) [{}]", r.team_key, r.team_name, r.team_id)?;
-            let line = |name: &Option<String>, id: &Option<String>| match (name, id) {
-                (Some(n), Some(i)) => format!("{n} [{i}]"),
-                _ => "any".to_string(),
-            };
-            writeln!(out, "  project:   {}", line(&r.project_name, &r.project_id))?;
-            writeln!(out, "  label:     {}", line(&r.label_name, &r.label_id))?;
-            writeln!(out, "  assignee:  {}", line(&r.assignee_name, &r.assignee_id))?;
+            print_rules(&rules, &problems, out)?;
+            if let Some(Err(e)) = &resolved_rules {
+                writeln!(out, "             the rules' names couldn't be checked: {e}")?;
+            }
         }
-        (Some(_), Some(Err(e))) => writeln!(out, "  filters:   error: {e}")?,
-        (Some(_), None) => writeln!(out, "  filters:   issue_tracker.linear.team is not set")?,
+        (Some(_), Some(Err(e))) => {
+            writeln!(out, "  team:      error: {e}")?;
+            print_rules(&rules, &problems, out)?;
+        }
+        (Some(_), None) => writeln!(out, "  team:      issue_tracker.linear.team is not set")?,
         (None, _) if name.is_some() => {
-            writeln!(out, "  filters:   none (no issue_tracker.linear block in the project config)")?
+            writeln!(out, "  team:      none (no issue_tracker.linear block in the project config)")?
         }
         (None, _) => {}
     }
     if let Some(b) = &budget {
         writeln!(out, "  budget:    {}", budget_line(b))?;
+    }
+    Ok(())
+}
+
+/// The board rules `status` shows, one to a line, with each name Linear
+/// doesn't have under its rule.
+fn print_rules(rules: &[BoardRule], problems: &dyn Fn(&BoardRule) -> Vec<String>, out: &mut dyn Write) -> Result<()> {
+    if rules.is_empty() {
+        writeln!(out, "  rules:     none (every open issue in the team is on the board)")?;
+    }
+    for (i, rule) in rules.iter().enumerate() {
+        let head = if i == 0 { "  rules:   " } else { "           " };
+        writeln!(out, "{head}  {}: {}, {}", rule.name, rule_kind(rule), describe_condition(&rule.matcher))?;
+        if let Some(attrs) = describe_attrs(rule) {
+            writeln!(out, "               gives its issues {attrs}")?;
+        }
+        for problem in problems(rule) {
+            writeln!(out, "               ! {problem}")?;
+        }
     }
     Ok(())
 }
@@ -777,7 +843,7 @@ project: Shelbi\n    label: bug\n    assignee: me\n";
     }
 
     #[test]
-    fn status_shows_key_viewer_resolved_filters_and_budget() {
+    fn status_shows_key_viewer_team_rules_and_budget() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = fresh_home();
         register(&home, "lin", LINEAR_TRACKER);
@@ -800,9 +866,8 @@ project: Shelbi\n    label: bug\n    assignee: me\n";
             "api key:   from the macOS keychain",
             "viewer:    ada <ada@example.com> [user-ada]",
             "team:      ENG (Engineering) [team-eng]",
-            "project:   Shelbi [proj-shelbi]",
-            "label:     Bug [label-bug]",
-            "assignee:  ada <ada@example.com> [user-ada]",
+            // Older filter fields read as the board rule they mean.
+            "rules:     Linear filters: include, ",
             "budget:    1499/1500 requests",
         ] {
             assert!(out.contains(want), "missing {want:?} in:\n{out}");
@@ -814,7 +879,43 @@ project: Shelbi\n    label: bug\n    assignee: me\n";
         assert_eq!(v["backend"], "linear");
         assert_eq!(v["resolved"]["label_id"], "label-bug");
         assert_eq!(v["filters"]["assignee"], "me");
+        assert_eq!((v["rules"][0]["name"].as_str(), v["rules"][0]["problems"].as_array().unwrap().len()), (Some("Linear filters"), 0));
         assert_eq!(v["budget"]["requests"]["remaining"], 1499);
+    }
+
+    #[test]
+    fn status_lists_the_board_rules_and_names_linear_doesnt_have() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        register(
+            &home,
+            "ruled",
+            "issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n    rules:\n\
+\x20     - name: My work\n        match: { assignee: { any: [me] } }\n        workflow: bugfix\n\
+\x20     - name: Private\n        exclude: true\n        match: { label: { any: [gone] } }\n",
+        );
+        let fake = FakeLinear::new();
+        let _guard = fake.install();
+
+        let out = run(Some("ruled"), LinearCmd::Status { refresh: false, json: false }, "").unwrap();
+        for want in [
+            "team:      ENG (Engineering) [team-eng]",
+            "rules:     My work: include, ",
+            "gives its issues workflow bugfix",
+            "Private: exclude, ",
+            "! names label `gone`, which doesn't exist",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in:\n{out}");
+        }
+        assert!(!out.contains(" any\n"), "the older filters' `any` lines are gone:\n{out}");
+        let out = run(Some("ruled"), LinearCmd::Status { refresh: false, json: true }, "").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["rules"][1]["exclude"], true);
+        assert!(v["rules"][1]["problems"][0].as_str().unwrap().contains("gone"), "{v}");
+
+        register(&home, "all", "issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n");
+        let out = run(Some("all"), LinearCmd::Status { refresh: false, json: false }, "").unwrap();
+        assert!(out.contains("rules:     none (every open issue in the team is on the board)"), "{out}");
     }
 
     #[test]
@@ -1014,15 +1115,21 @@ project: Shelbi\n    label: bug\n    assignee: me\n";
         assert!(out.contains("statuses: 7 statuses from the Linear team"), "{out}");
         let p = shelbi_state::load_project("app").unwrap();
         assert_eq!(p.issue_tracker.connection_blocks(), vec!["linear"]);
+        // The filters are written as the board rule they mean.
         let l = p.issue_tracker.linear.unwrap();
-        assert_eq!((l.team.as_str(), l.label.as_deref(), l.assignee.as_deref()), ("eng", Some("bug"), Some("me")));
+        assert_eq!(l.team, "eng");
+        assert!(!l.has_legacy_filters(), "{l:?}");
+        let legacy = LinearConnection { label: Some("bug".into()), assignee: Some("me".into()), ..LinearConnection::for_team("eng") };
+        assert_eq!(l.rules, legacy.with_filters_as_rules().rules);
+        assert_eq!(l.rules[0].name, "Labelled bug, assigned to me");
+        assert!(tracker_yaml(&home, "app").contains("rules:"));
         assert!(home.path.join("projects/app/linear.json").exists(), "filters cached");
 
         // An unknown filter is refused with the fix, nothing written.
         let args = ConnectArgs { label: Some("nope".into()), ..connect_args("eng") };
         let err = run(Some("app"), LinearCmd::Connect(args), "").unwrap_err().to_string();
         assert!(err.contains("No Linear label `nope`; available:") && err.contains("shelbi tracker linear labels"), "{err}");
-        assert_eq!(shelbi_state::load_project("app").unwrap().issue_tracker.linear.unwrap().label.as_deref(), Some("bug"));
+        assert_eq!(shelbi_state::load_project("app").unwrap().issue_tracker.linear.unwrap().rules, legacy.with_filters_as_rules().rules);
 
         // With --yes (not interactive) a team is required.
         let args = ConnectArgs { team: None, ..connect_args("") };
@@ -1059,9 +1166,10 @@ project: Shelbi\n    label: bug\n    assignee: me\n";
         assert!(err.contains("--linear-team ENG --apply"), "{err}");
         // The guard reads the team's issues (is anything moved already?) but
         // writes nothing. `t-1` has no title, so the migration can't read it:
-        // it still counts as left behind (the guard fails closed).
+        // it still counts as left behind (the guard fails closed). Resolving
+        // the board's rules reads the viewer too (a rule can name `me`).
         let ops: Vec<String> = fake.calls().into_iter().map(|c| c.operation).collect();
-        assert_eq!(ops, ["Teams", "Issues"], "refused after reading Linear, nothing written");
+        assert_eq!(ops, ["Teams", "Viewer", "Issues"], "refused after reading Linear, nothing written");
 
         let out = run(Some("local"), LinearCmd::Connect(ConnectArgs { force: true, ..connect_args("ENG") }), "").unwrap();
         assert!(out.contains("Connected local to Linear ENG (Engineering) (was file_system)."), "{out}");

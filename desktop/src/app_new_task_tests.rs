@@ -40,6 +40,7 @@ impl NewTask {
                 id: Some("write-docs".into()),
                 title: request.title().to_string(),
                 write_up: if request.write_up { write_up.clone() } else { WriteUp::NotAsked },
+                handed_off: request.handoff.is_some(),
             })
         });
         h.cx.update(|_, cx| cx.set_global(NewTaskGlobal(runner)));
@@ -192,6 +193,7 @@ fn create_task_makes_one_create_and_the_window_flashes_it(cx: &mut TestAppContex
             workflow: None,
             status: seen[0].command_status(),
             top: false,
+            rule_ask: Default::default(),
         }
     );
     assert!(!seen[0].write_up);
@@ -268,6 +270,96 @@ fn the_pickers_open_from_the_keyboard_and_pick(cx: &mut TestAppContext) {
     t.h.key("escape");
     assert!(t.dialog().is_some());
     assert_eq!(t.read(|d| d.form().menu()), None);
+}
+
+/// "My work" (assigned to me, in project Shelbi or Desktop) and "Triage",
+/// as the board read offers them.
+fn board_rules() -> shelbi_core::matching::NewIssueOptions {
+    use shelbi_core::matching::{new_issue_options, rule_names, BoardRule, Resolution};
+    let rules: Vec<BoardRule> = serde_json::from_str(
+        r#"[
+          {"name": "My work", "match": {"assignee": "me", "project": ["Shelbi", "Desktop"]}},
+          {"name": "Triage", "match": {"assignee": "unassigned", "label": "needs-triage"}}
+        ]"#,
+    )
+    .unwrap();
+    let mut res = Resolution { me: Some("ada".into()), ..Default::default() };
+    for (field, name) in rule_names(&rules) {
+        res.insert(field, &name, [name.to_lowercase()]);
+    }
+    new_issue_options(&rules, &res, shelbi_core::IssueTrackerBackend::Github)
+}
+
+impl NewTask {
+    /// The dialog, offering the board rules.
+    fn open_with_rules(&mut self) {
+        let dialog = self.open_dialog();
+        self.h.cx.update(|_, cx| dialog.update(cx, |d, cx| {
+            d.set_rules(Some(board_rules()));
+            cx.notify();
+        }));
+        self.h.draw();
+    }
+
+    fn rule_note(&mut self) -> String {
+        self.read(|d| d.form().model().rule_note.unwrap_or_default())
+    }
+}
+
+#[gpui::test]
+fn the_board_rule_picker_needs_a_choice_before_create(cx: &mut TestAppContext) {
+    let mut t = NewTask::open(cx, WriteUp::NotAsked);
+    t.open_with_rules();
+    t.type_title("Board rules");
+    let rule = t.h.cx.debug_bounds("new-task-rule").expect("the Board rule picker shows");
+    let priority = t.h.cx.debug_bounds("new-task-priority").unwrap();
+    let description = t.h.cx.debug_bounds("new-task-description").unwrap();
+    assert!(priority.bottom() < rule.top() && rule.bottom() < description.top(), "under the pickers");
+    assert!(t.h.cx.debug_bounds("new-task-rule-note").is_some());
+    assert_eq!(
+        t.rule_note(),
+        "\u{201c}My work\u{201d} needs project Shelbi or project Desktop. Pick one."
+    );
+    // Create Task is disabled until a choice is made.
+    t.h.click_selector("new-task-create");
+    t.h.cx.run_until_parked();
+    assert!(t.seen().is_empty(), "nothing created");
+
+    // Pick "My work · project Desktop" from its menu.
+    t.h.click_selector("new-task-rule");
+    t.h.draw();
+    assert!(t.h.cx.debug_bounds("new-task-rule-menu").is_some());
+    t.h.click_selector("new-task-rule-1");
+    t.h.draw();
+    assert_eq!(t.rule_note(), "New issues get: assigned to you \u{b7} project Desktop");
+    t.h.click_selector("new-task-create");
+    t.h.cx.run_until_parked();
+    let seen = t.seen();
+    assert_eq!(seen.len(), 1, "one create");
+    let CommandKind::AddIssue { rule_ask, .. } = &seen[0].command else { panic!() };
+    assert_eq!(rule_ask.rule.as_deref(), Some("My work"));
+    assert_eq!(rule_ask.picks.len(), 1);
+    assert_eq!((rule_ask.picks[0].field.as_str(), rule_ask.picks[0].value.as_str()), ("project", "Desktop"));
+    assert_eq!(seen[0].handoff, None);
+}
+
+#[gpui::test]
+fn with_the_write_up_on_the_orchestrator_settles_the_board_rule(cx: &mut TestAppContext) {
+    let mut t = NewTask::open(cx, WriteUp::Requested);
+    t.open_with_rules();
+    t.type_title("Board rules");
+    t.h.click_selector("new-task-write-up");
+    t.h.draw();
+    assert!(t.rule_note().ends_with("Pick one, or the Orchestrator will."), "{}", t.rule_note());
+    t.h.click_selector("new-task-create");
+    t.h.cx.run_until_parked();
+    let seen = t.seen();
+    assert_eq!(seen.len(), 1);
+    let handoff = seen[0].handoff.clone().expect("handed to the Orchestrator");
+    assert!(handoff.contains("shelbi issue add --rule \"My work\""), "{handoff}");
+    assert!(handoff.contains("`--tracker-project Desktop`"), "{handoff}");
+    let flashed = t.flashed().unwrap_or_default();
+    assert!(flashed.starts_with("Asked the Orchestrator to create"), "{flashed}");
 }
 
 #[gpui::test]

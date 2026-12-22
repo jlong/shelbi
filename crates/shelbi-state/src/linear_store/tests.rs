@@ -74,6 +74,7 @@ fn the_board_is_exactly_the_issues_matching_the_filters() {
         project: Some("Shelbi".into()),
         label: Some("shelbi".into()),
         assignee: Some("me".into()),
+        rules: Vec::new(),
     };
     let store = env.store(conn);
     let all = store.list().unwrap();
@@ -82,17 +83,32 @@ fn the_board_is_exactly_the_issues_matching_the_filters() {
     assert_eq!(ids(&store.list_open().unwrap()), ["eng-1"]);
     assert_eq!(ids(&store.list_closed().unwrap()), ["eng-6"]);
 
+    // The legacy filters are one rule, compiled into the team-scoped query.
     let call = sim.calls("Issues").into_iter().next().unwrap();
     let filter = call.var("filter");
     assert_eq!(filter["team"]["id"]["eq"], "team-eng");
-    assert_eq!(filter["project"]["id"]["eq"], "proj-shelbi");
-    assert_eq!(filter["labels"]["some"]["id"]["eq"], "label-shelbi");
-    assert_eq!(filter["assignee"]["id"]["eq"], "user-ada");
+    assert_eq!(term(filter, "project")["id"]["in"], json!(["proj-shelbi"]));
+    assert_eq!(term(filter, "labels")["some"]["id"]["in"], json!(["label-shelbi"]));
+    assert_eq!(term(filter, "assignee")["id"]["in"], json!(["user-ada"]));
     assert_eq!(call.var("includeArchived"), false);
 
-    // Outside the filters is absent, even by id.
+    // Outside the rules (and never on the board) is absent, even by id.
     assert!(store.get("eng-2").unwrap().is_none());
     assert!(store.get("eng-1").unwrap().is_some());
+}
+
+/// The condition on `key` in a compiled filter: a top-level key, or one
+/// ANDed in under `and`.
+fn term<'a>(filter: &'a Value, key: &str) -> &'a Value {
+    if let Some(v) = filter.get(key) {
+        return v;
+    }
+    filter["and"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|t| t.get(key))
+        .unwrap_or_else(|| panic!("no `{key}` in {filter}"))
 }
 
 /// The home every Linear read stamps on `ENG-<n>`.
@@ -186,14 +202,14 @@ fn search_is_linears_full_text_search_scoped_by_the_filters_and_pages_by_cursor(
     });
 
     let first = store.search_issues("  login ", 1).unwrap();
-    assert_eq!(first.total_count, 34, "33 open + 1 done, inside the team and project filters");
+    assert_eq!(first.total_count, 34, "33 open + 1 done, inside the team and the project rule");
     assert_eq!(first.issues.len(), crate::ISSUE_SEARCH_PAGE_SIZE as usize);
     assert_eq!(first.issues[0].task.title, "Login, shipped");
     assert_eq!(first.issues[0].task.column, Column::done(), "closed issues are found too");
     let call = sim.calls("SearchIssues").remove(0);
     assert_eq!(call.var("term"), "login");
     assert_eq!(call.var("filter")["team"]["id"]["eq"], "team-eng");
-    assert_eq!(call.var("filter")["project"]["id"]["eq"], "proj-shelbi");
+    assert_eq!(term(call.var("filter"), "project")["id"]["in"], json!(["proj-shelbi"]));
     assert!(call.var("after").is_null());
 
     // Page 2 resumes from page 1's cursor: one more request, no re-read.
@@ -329,6 +345,7 @@ fn add_applies_every_filter_and_shelbi_fields_survive_a_reread() {
         project: Some("Shelbi".into()),
         label: Some("shelbi".into()),
         assignee: Some("grace@example.com".into()),
+        rules: Vec::new(),
     };
     let store = env.store(conn);
     let mut s = spec("linear-store", Column::todo());
@@ -337,7 +354,8 @@ fn add_applies_every_filter_and_shelbi_fields_survive_a_reread() {
     s.depends_on = vec!["eng-9".into()];
     s.pr = Some(IssuePr::new(42, Some("https://github.com/o/r/pull/42".into())));
     s.params.insert("estimate".into(), yaml_serde::Value::from("2h"));
-    let (issue, assignees) = store.add_with_assignees(s).unwrap();
+    let added = store.add_with_assignees(s).unwrap();
+    let (issue, assignees) = (added.issue, added.tracker_assignees);
     assert_eq!(issue.id, "linear-store");
     assert_eq!(issue.column, Column::todo());
     assert_eq!(assignees, ["grace"]);
@@ -372,7 +390,7 @@ fn add_applies_every_filter_and_shelbi_fields_survive_a_reread() {
 fn add_assigns_the_viewer_without_an_assignee_filter_and_refuses_duplicates() {
     let env = env();
     let store = env.eng();
-    let (_, assignees) = store.add_with_assignees(spec("x", Column::backlog())).unwrap();
+    let assignees = store.add_with_assignees(spec("x", Column::backlog())).unwrap().tracker_assignees;
     assert_eq!(assignees, ["ada"]);
     let input = env.sim.calls("IssueCreate")[0].var("input").clone();
     assert_eq!(input["assigneeId"], "user-ada");
@@ -677,7 +695,7 @@ fn the_assigned_only_rule_gates_starting_linear_issues() {
     };
     let start = |id: &str, assigned_only| {
         let tf = store.get(id).unwrap().unwrap();
-        crate::ownership::ensure_owned_for_dispatch(&cfg(assigned_only), &store, &tf, false)
+        crate::ownership::ensure_owned_for_dispatch("p", &cfg(assigned_only), &store, &tf, false)
     };
     // On (the default): an unassigned issue is refused, naming the rule.
     let err = start("eng-3", true).unwrap_err();
@@ -830,6 +848,7 @@ fn the_index_identity_follows_the_filters() {
         project: Some("Shelbi".into()),
         label: Some("".into()),
         assignee: Some("me".into()),
+        rules: Vec::new(),
     });
     assert_eq!(b, "linear:eng/project:shelbi/assignee:me");
     let cfg = shelbi_core::IssueTrackerConfig {
@@ -912,4 +931,340 @@ fn a_file_system_board_migrates_onto_linear_and_a_rerun_is_a_no_op() {
     let replan = plan_issue_migration_mapped(&from, &to, Some(&targets), &|c: &Column| c.category()).unwrap();
     assert!(replan.is_empty());
     assert_eq!(replan.already_present.len(), 3);
+}
+
+// --- board rules ------------------------------------------------------------------
+
+/// Before board rules, the legacy filters read the board with this
+/// `IssueFilter` (`visible_filter` over the resolved ids).
+fn legacy_filter(project: Option<&str>, label: Option<&str>, assignee: Option<&str>) -> Value {
+    let mut f = json!({ "team": { "id": { "eq": "team-eng" } } });
+    if let Some(p) = project {
+        f["project"] = json!({ "id": { "eq": p } });
+    }
+    if let Some(l) = label {
+        f["labels"] = json!({ "some": { "id": { "eq": l } } });
+    }
+    if let Some(a) = assignee {
+        f["assignee"] = json!({ "id": { "eq": a } });
+    }
+    f
+}
+
+/// Every combination of project, labels and assignee, open, plus a closed
+/// issue and another team's.
+fn seed_mix(sim: &Sim) {
+    let projects = [json!(null), json!({ "id": "proj-shelbi" }), json!({ "id": "proj-mobile" })];
+    let labels = [
+        json!([]),
+        json!([{ "id": "label-shelbi" }]),
+        json!([{ "id": "label-bug" }]),
+        json!([{ "id": "label-shelbi" }, { "id": "label-bug" }]),
+    ];
+    let assignees = [user("user-ada"), user("user-grace"), json!(null)];
+    let mut n = 0.0;
+    for p in &projects {
+        for l in &labels {
+            for a in &assignees {
+                n += 1.0;
+                let extra = json!({ "project": p, "labels": { "nodes": l }, "assignee": a });
+                sim.seed(&format!("mix {n}"), "state-todo", n, extra);
+            }
+        }
+    }
+    sim.seed("closed", "state-done", 1.0, json!({ "project": { "id": "proj-shelbi" } }));
+    sim.seed("other team", "state-todo", 1.0, json!({ "team": { "id": "team-des" } }));
+}
+
+/// The open issues `filter` selects among the simulator's, by number.
+fn selected(sim: &Sim, filter: &Value) -> Vec<i64> {
+    let open = with(filter.as_object().unwrap().clone(), terminal_filter(false));
+    let mut numbers: Vec<i64> = sim
+        .w()
+        .issues
+        .iter()
+        .filter(|i| crate::tracker_sim::linear::eval(i, &open))
+        .map(|i| i["number"].as_i64().unwrap())
+        .collect();
+    numbers.sort();
+    numbers
+}
+
+/// A read's board, by number.
+fn sorted(read: &BoardRead) -> Vec<i64> {
+    let mut numbers: Vec<i64> = read.numbers.iter().map(|(_, n)| *n).collect();
+    numbers.sort();
+    numbers
+}
+
+/// The acceptance check for legacy configs (plan §2.3): every shape of
+/// `project` / `label` / `assignee` compiles to a filter that selects the
+/// same issues the old one did, in one query per cold read, written as rules
+/// or not; and a create sends exactly the fields it used to.
+#[test]
+fn legacy_filters_select_and_create_exactly_what_they_did_before_rules() {
+    let env = env();
+    let sim = &env.sim;
+    seed_mix(sim);
+    type Shape<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>, [Option<&'a str>; 3]);
+    let shapes: [Shape; 9] = [
+        (None, None, None, [None, None, None]),
+        (Some("Shelbi"), None, None, [Some("proj-shelbi"), None, None]),
+        (None, Some("shelbi"), None, [None, Some("label-shelbi"), None]),
+        (None, None, Some("me"), [None, None, Some("user-ada")]),
+        (None, None, Some("grace@example.com"), [None, None, Some("user-grace")]),
+        (Some("Shelbi"), Some("shelbi"), None, [Some("proj-shelbi"), Some("label-shelbi"), None]),
+        (Some("shelbi"), Some("Shelbi"), Some("Me"), [Some("proj-shelbi"), Some("label-shelbi"), Some("user-ada")]),
+        (Some("Mobile"), Some("Bug"), Some("grace@example.com"), [Some("proj-mobile"), Some("label-bug"), Some("user-grace")]),
+        (None, Some("bug"), Some("me"), [None, Some("label-bug"), Some("user-ada")]),
+    ];
+    for (k, (project, label, assignee, [p, l, a])) in shapes.into_iter().enumerate() {
+        let legacy = LinearConnection {
+            team: "ENG".into(),
+            project: project.map(Into::into),
+            label: label.map(Into::into),
+            assignee: assignee.map(Into::into),
+            rules: Vec::new(),
+        };
+        let migrated = legacy.with_legacy_as_rules().unwrap_or_else(|| legacy.clone());
+        let want = selected(sim, &legacy_filter(p, l, a));
+        assert!(!want.is_empty(), "shape {k} selects something");
+        for conn in [&legacy, &migrated] {
+            clear_linear_caches_for_test();
+            let store = env.store(conn.clone());
+            let before = sim.calls("Issues").len();
+            let read = store.refresh_board(None, &[]).unwrap();
+            assert_eq!(sim.calls("Issues").len() - before, 1, "shape {k}: one query per cold read");
+            assert_eq!(read.numbers.len(), read.board.len());
+            assert_eq!(sorted(&read), want, "shape {k}: {conn:?}");
+            assert!(read.rules.is_some_and(|r| r.ignored.is_empty()));
+        }
+
+        // A create sends the old fields: the project, the label, and the
+        // assignee (the key's owner when no assignee filter is set).
+        let store = env.store(legacy.clone());
+        let added = store.add_with_assignees(spec(&format!("made-{k}"), Column::todo())).unwrap();
+        assert!(added.warnings.is_empty(), "shape {k}: {:?}", added.warnings);
+        let input = sim.calls("IssueCreate").last().unwrap().var("input").clone();
+        let mut keys: Vec<&str> = input.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        let mut want_keys = vec!["assigneeId", "description", "id", "preserveSortOrderOnCreate", "sortOrder", "stateId", "teamId", "title"];
+        if p.is_some() {
+            want_keys.push("projectId");
+        }
+        if l.is_some() {
+            want_keys.push("labelIds");
+        }
+        want_keys.sort();
+        assert_eq!(keys, want_keys, "shape {k}");
+        assert_eq!(input["teamId"], "team-eng");
+        assert_eq!(input["projectId"].as_str(), p, "shape {k}");
+        assert_eq!(input["labelIds"], l.map(|l| json!([l])).unwrap_or(Value::Null), "shape {k}");
+        assert_eq!(input["assigneeId"], a.unwrap_or("user-ada"), "shape {k}");
+    }
+}
+
+/// A tiny deterministic generator (SplitMix64) for the property test.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())].clone()
+    }
+}
+
+/// The compiled filter selects exactly what the evaluator puts on the board,
+/// for random rule lists over every field Linear compiles: includes ORed,
+/// excludes subtracted, broken names, groups, unset and set values,
+/// priority ranges and cycles.
+#[test]
+fn the_compiled_filter_agrees_with_the_evaluator_on_random_rules() {
+    use shelbi_core::matching::{evaluate, BoardRule, Condition, CycleRef, Field, FieldCondition, Priority, Resolution, Value as V};
+
+    let env = env();
+    let sim = &env.sim;
+    let projects = [json!(null), json!({ "id": "proj-shelbi" }), json!({ "id": "proj-mobile" })];
+    let labels = [json!([]), json!([{ "id": "label-shelbi" }]), json!([{ "id": "label-bug" }, { "id": "label-shelbi" }])];
+    let assignees = [user("user-ada"), user("user-grace"), json!(null)];
+    let states = ["state-todo", "state-progress", "state-review"];
+    let cycles = [json!(null), json!({ "id": "cycle-8", "number": 8 }), json!({ "id": "cycle-9", "number": 9 })];
+    let mut seed_rng = Rng(7);
+    for n in 0..60 {
+        let extra = json!({
+            "project": seed_rng.pick(&projects),
+            "labels": { "nodes": seed_rng.pick(&labels) },
+            "assignee": seed_rng.pick(&assignees),
+            "priority": seed_rng.below(5),
+            "cycle": seed_rng.pick(&cycles),
+            "creator": seed_rng.pick(&assignees),
+        });
+        sim.seed(&format!("p{n}"), seed_rng.pick(&states), n as f64, extra);
+    }
+    let issues: Vec<Value> = sim.w().issues.clone();
+
+    let mut res = Resolution { me: Some("user-ada".into()), current_cycle: Some("cycle-8".into()), ..Resolution::default() };
+    res.insert(Field::Label, "shelbi", ["label-shelbi"]);
+    res.insert(Field::Label, "bug", ["label-bug"]);
+    res.insert(Field::Label, "group", ["label-bug", "label-shelbi"]);
+    res.insert(Field::Assignee, "grace", ["user-grace"]);
+    res.insert(Field::Author, "grace", ["user-grace"]);
+    res.insert(Field::Project, "shelbi", ["proj-shelbi"]);
+    res.insert(Field::Project, "mobile", ["proj-mobile"]);
+    res.insert(Field::Status, "todo", ["state-todo"]);
+    res.insert(Field::Status, "in-review", ["state-review"]);
+
+    let values = |field: Field| -> Vec<V> {
+        match field {
+            Field::Label => vec![V::name("shelbi"), V::name("bug"), V::name("group"), V::name("ghost"), V::NoneSet, V::AnySet],
+            Field::Assignee => vec![V::Me, V::Unassigned, V::Anyone, V::name("grace"), V::name("ghost")],
+            Field::Author => vec![V::Me, V::name("grace")],
+            Field::Project => vec![V::name("shelbi"), V::name("mobile"), V::NoneSet, V::AnySet],
+            Field::Status => vec![V::name("todo"), V::name("in-review")],
+            Field::Cycle => vec![V::Cycle(CycleRef::Current), V::Cycle(CycleRef::Number(9)), V::NoneSet, V::AnySet],
+            Field::Priority => vec![V::Priority(Priority::High), V::Priority(Priority::Low), V::NoneSet, V::AnySet],
+            _ => unreachable!(),
+        }
+    };
+    let fields = [Field::Label, Field::Assignee, Field::Author, Field::Project, Field::Status, Field::Cycle, Field::Priority];
+    let mut rng = Rng(42);
+    for case in 0..300 {
+        let mut rules = Vec::new();
+        for r in 0..1 + rng.below(3) {
+            let mut conds = Vec::new();
+            for _ in 0..1 + rng.below(2) {
+                let field = rng.pick(&fields);
+                let cond = match (field, rng.below(5)) {
+                    (Field::Priority, 3) => FieldCondition::priority_at_least(rng.pick(&Priority::ALL)),
+                    (Field::Priority, 4) => FieldCondition::priority_at_most(rng.pick(&Priority::ALL)),
+                    (_, 0) => FieldCondition::none_of(field, [rng.pick(&values(field))]),
+                    (Field::Label, 1) => FieldCondition::all_of(field, [rng.pick(&values(field)), rng.pick(&values(field))]),
+                    _ => FieldCondition::any_of(field, [rng.pick(&values(field)), rng.pick(&values(field))]),
+                };
+                conds.push(cond);
+            }
+            let matcher = Condition::Fields(conds);
+            let mut rule = if rng.below(4) == 0 {
+                BoardRule::exclude(format!("x{r}"), matcher)
+            } else {
+                BoardRule::include(format!("r{r}"), matcher)
+            };
+            rule.enabled = rng.below(8) != 0;
+            rules.push(rule);
+        }
+        let filter = compile::scope_filter("team-eng", &compile::rules_expr(&rules, &res)).map(Value::Object);
+        for issue in &issues {
+            let linear: LinearIssue = serde_json::from_value(issue.clone()).unwrap();
+            let want = evaluate(&rules, &compile::linear_facts(&linear), &res).on_board;
+            let got = filter.as_ref().is_some_and(|f| crate::tracker_sim::linear::eval(issue, f));
+            assert_eq!(got, want, "case {case}: {} under {rules:#?}\nfilter: {filter:?}", issue["identifier"]);
+        }
+    }
+}
+
+fn rules_conn(yaml: &str) -> LinearConnection {
+    yaml_serde::from_str(yaml).unwrap()
+}
+
+/// U4: an issue that stops matching stays on the board while work is under
+/// way (active or later), and leaves when it hasn't started; deltas run the
+/// evaluator, and a rules edit reads the board whole.
+#[test]
+fn a_delta_holds_started_work_that_stops_matching_and_a_rules_edit_reads_cold() {
+    let env = env();
+    let sim = &env.sim;
+    let bug = json!({ "labels": { "nodes": [{ "id": "label-bug" }] } });
+    let waiting = sim.seed("waiting", "state-todo", 1.0, bug.clone());
+    let started = sim.seed("started", "state-progress", 2.0, bug.clone());
+    sim.seed("feature", "state-todo", 3.0, json!({}));
+    let bugs = rules_conn("team: ENG\nrules:\n  - name: Bugs\n    match:\n      label: bug\n");
+    let store = env.store(bugs.clone());
+
+    let cold = store.refresh_board(None, &[]).unwrap();
+    assert_eq!(ids(&cold.board), ["eng-1", "eng-2"]);
+    let rules = cold.rules.as_ref().unwrap();
+    assert_eq!(rules.matched["eng-1"], ["Bugs"]);
+    let since = t0() + ChronoDuration::seconds(sim.w().clock);
+    let reads = sim.calls("Issues").len();
+
+    // Both lose the label: the unstarted one leaves, the started one is held.
+    for uuid in [&waiting, &started] {
+        sim.edit(uuid, |i| i["labels"] = json!({ "nodes": [] }));
+    }
+    let warm = store.refresh_board(Some(since), &cold.board).unwrap();
+    assert_eq!(sim.calls("Issues").len(), reads + 1, "one delta read");
+    assert_eq!(ids(&warm.board), ["eng-2"]);
+    let rules = warm.rules.as_ref().unwrap();
+    assert!(rules.held.contains("eng-2"));
+    assert!(rules.unmatched.contains("eng-1"));
+    // A held issue is still found by id.
+    assert!(store.get("eng-2").unwrap().is_some());
+
+    // A rules edit (now everything but bugs) reads the board whole: one
+    // query that also reads back the previous board's issues.
+    let edited = rules_conn("team: ENG\nrules:\n  - name: No bugs\n    exclude: true\n    match:\n      label: bug\n");
+    let store = env.store(edited);
+    let reads = sim.calls("Issues").len();
+    let read = store.refresh_board(Some(since), &warm.board).unwrap();
+    let calls = sim.calls("Issues");
+    assert_eq!(calls.len(), reads + 1);
+    assert_eq!(calls.last().unwrap().var("includeArchived"), false, "a cold read, not a delta");
+    let mut on = ids(&read.board);
+    on.sort();
+    assert_eq!(on, ["eng-1", "eng-2", "eng-3"]);
+}
+
+/// A create under a rule sets what the rule needs; one no rule would show is
+/// refused before anything is written.
+#[test]
+fn a_create_meets_the_rule_and_one_no_rule_shows_is_refused() {
+    let env = env();
+    let conn = rules_conn(
+        "team: ENG\nrules:\n  - name: Shelbi bugs\n    match:\n      project: Shelbi\n      label: bug\n      priority: high\n",
+    );
+    let store = env.store(conn);
+    let mut ask = spec("planned", Column::todo());
+    ask.rule_ask = Some(crate::RuleAsk::cli());
+    let added = store.add_with_assignees(ask).unwrap();
+    assert!(added.warnings.is_empty(), "{:?}", added.warnings);
+    let input = env.sim.calls("IssueCreate").last().unwrap().var("input").clone();
+    assert_eq!(input["projectId"], "proj-shelbi");
+    assert_eq!(input["labelIds"], json!(["label-bug"]));
+    assert_eq!(input["priority"], 2);
+    assert_eq!(input["assigneeId"], "user-ada", "no assignee condition: the viewer's");
+
+    let excluded = rules_conn(
+        "team: ENG\nrules:\n  - name: Mine\n    match:\n      assignee: me\n  - name: Not mine\n    exclude: true\n    match:\n      assignee: me\n",
+    );
+    let creates = env.sim.calls("IssueCreate").len();
+    let mut ask = spec("refused", Column::todo());
+    ask.rule_ask = Some(crate::RuleAsk::cli());
+    assert!(env.store(excluded).add(ask).is_err());
+    assert_eq!(env.sim.calls("IssueCreate").len(), creates, "nothing written");
+}
+
+/// A `cycle: current` rule compiles to the current cycle's id (the resolver
+/// re-reads it once the cycle ends: `linear_client::rules`).
+#[test]
+fn a_current_cycle_rule_selects_the_current_cycle() {
+    let env = env();
+    let sim = &env.sim;
+    sim.seed("this cycle", "state-todo", 1.0, json!({ "cycle": { "id": "cycle-8", "number": 8 } }));
+    sim.seed("next cycle", "state-todo", 2.0, json!({ "cycle": { "id": "cycle-9", "number": 9 } }));
+    sim.seed("no cycle", "state-todo", 3.0, json!({}));
+    let store = env.store(rules_conn("team: ENG\nrules:\n  - name: Now\n    match:\n      cycle: current\n"));
+    assert_eq!(ids(&store.refresh_board(None, &[]).unwrap().board), ["eng-1"]);
+    let filter = sim.calls("Issues").last().unwrap().var("filter").clone();
+    assert_eq!(term(&filter, "cycle")["id"]["eq"], "cycle-8");
 }

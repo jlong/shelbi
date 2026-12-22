@@ -42,6 +42,8 @@
 //!   and the poll intervals), with its validation and save.
 //! - [`tracker`]: the Issues page's form (where the project's issues live,
 //!   its connection's fields and agent rules, and Connect).
+//! - [`board_rules`]: the Issues page's Board rules (the rule list, the
+//!   rule builder's draft, its pickers' values and live preview).
 //! - [`docs`]: the Documentation page's form (where the project's docs live, its
 //!   auto-sync, and the hub's sync status with Sync now / Set up docs).
 //! - [`navigation`]: the Navigation page's toggles (`nav:`): which views the
@@ -64,6 +66,7 @@
 
 pub mod agent_editor;
 pub mod agents;
+pub mod board_rules;
 pub mod general;
 pub mod keybindings;
 pub mod machine_check;

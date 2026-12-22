@@ -1,7 +1,7 @@
 ---
 title: shelbi tracker
 order: 21.5
-summary: Connect a project to an external issue tracker (Linear today) or disconnect it, check the connection, and list the teams, projects, labels and users to use as filters.
+summary: Connect a project to an external issue tracker (Linear today) or disconnect it, check the connection, and list the teams, projects, labels and users to use in board rules.
 ---
 
 ```text
@@ -14,12 +14,16 @@ shelbi tracker linear teams [--json]
 shelbi tracker linear projects [--team <TEAM>] [--json]
 shelbi tracker linear labels [--team <TEAM>] [--json]
 shelbi tracker linear users [--team <TEAM>] [--json]
+shelbi tracker rules <COMMAND>
 ```
 
 `shelbi tracker` manages the connection to an external issue tracker, separate
-from the issues on the board (`shelbi issue`). Today it covers Linear. For a
-walkthrough of the whole integration (filters, statuses, ownership, migration
-and troubleshooting), see [Linear](/docs/concepts/linear).
+from the issues on the board (`shelbi issue`). This page covers connecting
+Linear. For a walkthrough of the whole integration (board rules, statuses,
+ownership, migration and troubleshooting), see [Linear](/docs/concepts/linear).
+
+`shelbi tracker rules` chooses which of a GitHub or Linear project's issues are
+on the board. It has [its own page](/docs/cli/tracker-rules).
 
 ## Getting started with Linear
 
@@ -34,23 +38,26 @@ and troubleshooting), see [Linear](/docs/concepts/linear).
    shelbi tracker linear connect --team ENG --label shelbi --assignee me
    ```
 
-   At a terminal you can leave out `--team` and pick the team and filters from
-   lists. `shelbi init` offers the same choices for a new project. Either way
-   the project config ends up with this block (see the
-   [`linear` connection](/docs/configuration/project#linear-connection)), which
-   you can also write by hand:
+   At a terminal you can leave out `--team` and pick from lists. `shelbi init`
+   offers the same choices for a new project. The project config gets this block
+   (see the [`linear` connection](/docs/configuration/project#linear-connection)),
+   which you can also write by hand. The label and assignee become a
+   [board rule](/docs/configuration/project#board-rules):
 
    ```yaml
    issue_tracker:
      backend: linear
      linear:
-       team: ENG          # required
-       project: Shelbi    # optional
-       label: shelbi      # optional
-       assignee: me       # optional
+       team: ENG
+       rules:
+         - name: Labelled shelbi, assigned to me
+           match:
+             label: shelbi
+             assignee: me
    ```
 
-5. Run `shelbi tracker linear status` to check what the filters resolve to.
+5. Run `shelbi tracker linear status` to check the connection, and
+   [`shelbi tracker rules`](/docs/cli/tracker-rules) to change which issues show.
 6. `connect` takes the team's statuses and maps your workflows onto them, so
    the project loads right away. If you wrote the config by hand, run
    `shelbi tracker linear sync --rewrite-workflows` to see how your workflows
@@ -76,13 +83,14 @@ sent only in the request's `Authorization` header.
 | Subcommand | What it does |
 | --- | --- |
 | `login` | Prompts for an API key (input hidden), checks it against Linear and stores it in the keychain. `--key-stdin` reads the key from stdin instead, for example `pbpaste \| shelbi tracker linear login --key-stdin`. |
-| `connect` | Checks a connection, then writes it as the project's tracker: see [Connecting and switching](#connecting-and-switching). `--team` is required with `-y` or without a terminal; `--linear-project` is the Linear project filter (`--project` picks the Shelbi project). |
-| `status` | Shows where the key comes from, who it belongs to, the project's filters and the ids they resolve to, and the rate-limit budget left. Resolved ids are cached in `~/.shelbi/projects/<name>/linear.json`; `--refresh` resolves them again. |
+| `connect` | Checks a connection, then writes it as the project's tracker: see [Connecting and switching](#connecting-and-switching). `--team` is required with `-y` or without a terminal; `--linear-project`, `--label` and `--assignee` are written as one board rule, named for what it matches, such as `Labelled shelbi, assigned to me` (`--project` picks the Shelbi project). |
+| `status` | Shows where the key comes from, who it belongs to, the team, its [board rules](/docs/cli/tracker-rules) with any name Linear doesn't have, and the rate-limit budget left. Resolved ids are cached in `~/.shelbi/projects/<name>/linear.json`; `--refresh` resolves them again. |
 | `sync` | Syncs the project's statuses from the team's workflow states and prints what changed (added, renamed, removed, reordered, category). `--dry-run` writes nothing. `--rewrite-workflows` also shows how each workflow maps onto the new statuses, as a diff; it writes nothing (statuses included) unless `--yes` is given. |
 | `teams` | Lists the teams the key can see. |
 | `projects` | Lists a team's projects. |
 | `labels` | Lists the labels usable on a team's issues: the team's own and the workspace's. Group labels are marked: they can't be put on an issue. |
 | `users` | Lists a team's members, with inactive users marked. |
+| [`rules`](/docs/cli/tracker-rules) | Lists and edits the board rules, on GitHub and Linear. This one is `shelbi tracker rules`, without `linear`. |
 
 `projects`, `labels` and `users` take the team from `--team` (key, name or id),
 or else from the current project's `issue_tracker.linear.team`. Every listing
@@ -97,7 +105,8 @@ whole `issue_tracker` block, so the other tracker's block is removed.
 Before anything is written, `connect` checks that:
 
 - an API key is configured and Linear accepts it;
-- the team, and each filter you set, matches exactly one Linear object;
+- the team, and the project, label and assignee you set, each match exactly one
+  Linear object;
 - the key's owner can create issues in the team. A guest must be a member of
   the team. Linear can't report a key's own permissions, so a read-only key
   passes this check and fails on its first write.
@@ -110,8 +119,8 @@ Switching boards (from GitHub, from a local board, or to another Linear team)
 is refused while the current board has issues, because they would stay behind,
 unseen by the project. Move them with `shelbi issue-store migrate --to <backend>`
 first (it previews; add `--apply` to move them), or pass `--force` to switch
-anyway. A filter change on the same team is
-not a switch.
+anyway. Changing the board rules, or connecting to the same team again, is not a
+switch.
 
 `shelbi tracker disconnect` puts the project back on the local file-system
 board. It asks first at a terminal (`-y` skips the question) and follows the
@@ -122,14 +131,13 @@ same rule for a board with issues.
 The desktop app and the TUI offer the same choice. When you add a project, the
 Issues step lists GitHub Issues, Linear and File system. In an existing
 project, **Settings > Issues** connects, switches or
-disconnects it, and edits the Linear filters. Choosing Linear shows whose API
+disconnects it, and edits its [board rules](/docs/cli/tracker-rules). Choosing Linear shows whose API
 key this machine uses (with Change key), or a field to paste one: Verify checks
 it with Linear and stores it in the keychain, as `shelbi tracker linear login`
-does. Then pick the team (required) and, optionally, a project, a label and an
-assignee from lists read from Linear. A line under the pickers says which
-issues the board will show and create. Nothing is written until you press
-Connect (or Save, for new filters on the same team), which runs the same checks
-as `connect`. When a switch is refused because the board has issues, the
+does. Then pick the team from a list read from Linear. A new project's Issues
+step also offers a project, a label and an assignee, to start with fewer issues
+on the board. Nothing is written until you press Connect, which runs the same
+checks as `connect`. When a switch is refused because the board has issues, the
 section shows how to migrate them and offers Switch anyway, the `--force`
 above.
 
@@ -163,12 +171,12 @@ every client and agent reads the board without spending budget.
 - **`board refreshed` lines** carry `linear_remaining=<n>`, the tighter
   bucket's remaining count.
 - [`shelbi status --full`](/docs/cli/status) prints a `## Linear` section (the
-  account, the filters, the board index age and last refresh, both buckets with
+  account, the team, the board index age and last refresh, both buckets with
   their reset times, and the request rate), and
   [`shelbi doctor`](/docs/cli/doctor) projects the request rate against the
   requests bucket.
 - **Board search** uses Linear's full-text search, scoped by the project's team
-  and filters, so it finds open and closed issues the board hasn't loaded.
+  and board rules, so it finds open and closed issues the board hasn't loaded.
 
 To move an existing board onto Linear (from the local board or from GitHub),
 use [`shelbi issue-store migrate --to linear`](/docs/cli/issue#issue-store-migrate),

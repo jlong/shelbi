@@ -880,6 +880,12 @@ impl IssuesView {
         self.state.new_task_workflows()
     }
 
+    /// The board rules the New task dialog offers (see
+    /// [`super::board_state::BoardState::new_task_rules`]).
+    pub fn new_task_rules(&self) -> Option<shelbi_core::matching::NewIssueOptions> {
+        self.state.new_task_rules()
+    }
+
     /// Watch for a tracker connection's import: the next read of the new
     /// tracker's board is it. The watch says so (the connection flow's
     /// Importing step follows it) and the board shows its toast.
@@ -2701,7 +2707,8 @@ fn reorder_target(
 /// `IssuesModel::show_workflow_badges`). The assignee isn't on the card, as
 /// in Figma: the detail and the workspace filter carry it. On a shared remote
 /// tracker a card that isn't the user's leads with whose it is (`@alice`,
-/// `unassigned`), since Shelbi won't start it without an explicit take.
+/// `unassigned`), since Shelbi won't start it without an explicit take; one
+/// that starting assigns to the user reads `claim on start`.
 fn card_meta(card: &IssueCard, theme: &Theme) -> impl IntoElement {
     let owner = card
         .tracker_owner
@@ -4238,6 +4245,52 @@ mod tests {
             Some(&CommandKind::PrioritizeIssue { id: "A".into(), position: 1 })
         );
         assert_eq!(view.read_with(&cx, |v, _| v.state.pane_focus()), Some(crate::views::board_state::Property::Priority));
+    }
+
+    #[gpui::test]
+    fn the_pane_says_why_the_issue_is_on_the_board_and_why_opens_the_rules(cx: &mut gpui::TestAppContext) {
+        use crate::views::board_state::tests::{issue, read};
+        use shelbi_core::matching::{BoardRule, Condition, FactRef, Field, FieldCondition, IssueFacts, Resolution, Value};
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut a = issue("A", "todo");
+        a.home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some("#1".into()),
+            url: None,
+            rank: None,
+        };
+        let tasks = vec![a, issue("B", "todo")];
+        let (view, mut cx) = open_board_sized(cx, tasks.clone(), Some(gpui::size(px(1160.0), px(1024.0))));
+        let mut ruled = read(tasks);
+        ruled.membership = Some(shelbi_state::board_rules::BoardMembership {
+            settings: Default::default(),
+            rules: vec![BoardRule::include("My work", Condition::field(FieldCondition::any_of(Field::Assignee, [Value::Me])))],
+            resolution: Resolution { me: Some("ada".into()), ..Resolution::default() },
+            facts: [("A".to_string(), IssueFacts { assignees: vec![FactRef::new("ada", "ada")], ..IssueFacts::default() })]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        view.update(&mut cx, |v, cx| {
+            v.state.apply_reads(Some(ruled), None);
+            v.open_task("A", cx);
+        });
+
+        assert!(drawn(&mut cx, "pane-board-reason"));
+        let line = view.update(&mut cx, |v, _| v.detail_model().and_then(|d| d.board_reason).unwrap().line);
+        assert_eq!(line, "On the board through My work");
+        assert!(!drawn(&mut cx, "pane-board-trace"), "the trace starts closed");
+        click(&mut cx, "pane-board-why");
+        assert!(drawn(&mut cx, "pane-board-trace"));
+        click(&mut cx, "pane-board-why");
+        assert!(!drawn(&mut cx, "pane-board-trace"));
+
+        // A local issue says so, with nothing to open.
+        click(&mut cx, "pane-board-why");
+        view.update(&mut cx, |v, cx| v.open_task("B", cx));
+        assert!(drawn(&mut cx, "pane-board-reason"));
+        assert!(!drawn(&mut cx, "pane-board-why"));
+        assert!(!view.read_with(&cx, |v, _| v.state.why_open()), "another task starts closed");
     }
 
     #[gpui::test]

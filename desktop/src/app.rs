@@ -5712,9 +5712,16 @@ impl ShelbiWindow {
             Ok(config) => (config.workflows().cloned().collect(), config.default_workflow().to_string()),
             Err(_) => (Vec::new(), shelbi_core::DEFAULT_WORKFLOW_NAME.to_string()),
         });
+        // The board rules come with the board's read; an unloaded board
+        // has none yet, and the create still checks them on the tracker.
+        let rules = self.issues.as_ref().and_then(|issues| issues.read(cx).new_task_rules());
         let restore = window.focused(cx);
         let link = self.project_handle.link.clone();
-        let dialog = cx.new(|cx| NewTaskDialog::new(link, &workflows, &default_workflow, window, cx));
+        let dialog = cx.new(|cx| {
+            let mut dialog = NewTaskDialog::new(link, &workflows, &default_workflow, window, cx);
+            dialog.set_rules(rules);
+            dialog
+        });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &NewTaskEvent, window, cx| {
             if let Some((_, _, Some(restore))) = this.new_task.take() {
                 window.focus(&restore, cx);

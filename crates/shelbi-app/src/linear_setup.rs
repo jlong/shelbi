@@ -524,6 +524,19 @@ impl LinearChoice {
         self.logging_in() || self.preflighting()
     }
 
+    /// Carry the board rules saved meanwhile (Settings' Board rules) into the
+    /// connection as picked, so saving the picked connection doesn't write
+    /// the old rules back.
+    pub fn keep_rules(&mut self, rules: &[shelbi_core::matching::BoardRule]) {
+        self.connection.rules = rules.to_vec();
+    }
+
+    /// The connection as written, after a Connect: its rules replace the
+    /// filters picked for it. The key, lists and team pick stay.
+    pub fn written(&mut self, connection: &LinearConnection) {
+        self.connection = connection.clone();
+    }
+
     /// The connection as picked, blanks dropped: what the config records.
     pub fn connection(&self) -> LinearConnection {
         let keep = |v: Option<&str>| v.map(str::to_string);
@@ -532,6 +545,7 @@ impl LinearChoice {
             project: keep(self.connection.project_ref()),
             label: keep(self.connection.label_ref()),
             assignee: keep(self.connection.assignee_ref()),
+            rules: self.connection.rules.clone(),
         }
     }
 
@@ -546,11 +560,12 @@ impl LinearChoice {
         self.ready().then(|| self.verified.as_ref().map(|(_, s)| s.as_str())).flatten()
     }
 
-    /// The board config this choice writes.
+    /// The board config this choice writes, its filters as the board rule
+    /// they mean ([`LinearConnection::with_filters_as_rules`]).
     pub fn config(&self) -> IssueTrackerConfig {
         IssueTrackerConfig {
             backend: IssueTrackerBackend::Linear,
-            linear: Some(self.connection()),
+            linear: Some(self.connection().with_filters_as_rules()),
             ..IssueTrackerConfig::default()
         }
     }
@@ -1042,7 +1057,7 @@ mod tests {
         c.answer(LinearAnswer::Preflight { connection: want.clone(), result: Ok("ENG (Engineering)".into()) });
         assert!(c.ready());
         assert_eq!(c.summary(), Some("ENG (Engineering)"));
-        assert_eq!(c.config().linear, Some(want.clone()));
+        assert_eq!(c.config().linear, Some(want.with_filters_as_rules()), "written as the rule it means");
         c.config().validate().unwrap();
 
         c.select_filter(Filter::Label, None);

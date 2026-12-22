@@ -109,6 +109,7 @@ fn typing_fills_the_title_and_ctrl_return_creates_one_request() {
             workflow: None,
             status: Some("backlog".into()),
             top: false,
+            rule_ask: Default::default(),
         }
     );
     assert!(!req.write_up);
@@ -194,4 +195,54 @@ fn a_narrow_terminal_stacks_the_pickers() {
     let w = find(&buf, model::WORKFLOW_LABEL).unwrap();
     let s = find(&buf, model::STATUS_LABEL).unwrap();
     assert!(s.1 > w.1, "stacked: {w:?} {s:?}");
+}
+
+/// The user's "My work" rule (assigned to me, in project Shelbi or Desktop)
+/// and "Triage", as the board read offers them.
+fn board_rules() -> shelbi_core::matching::NewIssueOptions {
+    use shelbi_core::matching::{new_issue_options, rule_names, BoardRule, Resolution};
+    let rules: Vec<BoardRule> = serde_json::from_str(
+        r#"[
+          {"name": "My work", "match": {"assignee": "me", "project": ["Shelbi", "Desktop"]}},
+          {"name": "Triage", "match": {"assignee": "unassigned", "label": "needs-triage"}}
+        ]"#,
+    )
+    .unwrap();
+    let mut res = Resolution { me: Some("ada".into()), ..Default::default() };
+    for (field, name) in rule_names(&rules) {
+        res.insert(field, &name, [name.to_lowercase()]);
+    }
+    new_issue_options(&rules, &res, shelbi_core::IssueTrackerBackend::Github)
+}
+
+#[test]
+fn the_board_rule_picker_needs_a_choice_before_create() {
+    let mut d = NewTaskDialog::with_rules("alpha", &[task_workflow()], "task", Some(board_rules()));
+    typed(&mut d, "Board rules");
+    let (buf, _) = render(&mut d, 120, 50);
+    let label = find(&buf, &format!("{} *", model::RULE_LABEL)).expect("the required Board rule label");
+    let priority = find(&buf, model::PRIORITY_LABEL).unwrap();
+    let description = find(&buf, model::DESCRIPTION_LABEL).unwrap();
+    assert!(priority.1 < label.1 && label.1 < description.1, "under the pickers, over Description");
+    assert!(find(&buf, model::RULE_PLACEHOLDER).is_some());
+    assert!(find(&buf, "\u{201c}My work\u{201d} needs project Shelbi or project Desktop. Pick one.").is_some());
+
+    // Create Task sends the keyboard to the picker instead.
+    assert_eq!(d.key(KeyChord::new(Code::Enter, Mods::CONTROL)), Step::Stay);
+    assert_eq!(d.form().focus(), Field::Rule);
+
+    // Click the picker, then "My work · project Desktop".
+    let (x, y) = find(&buf, model::RULE_PLACEHOLDER).unwrap();
+    d.handle_click(x, y);
+    assert_eq!(d.form().menu().map(|(m, _)| m), Some(Menu::Rule));
+    let (buf, _) = render(&mut d, 120, 50);
+    let (x, y) = find(&buf, "My work \u{b7} project Desktop").expect("the option row");
+    d.handle_click(x, y);
+    let (buf, _) = render(&mut d, 120, 50);
+    assert!(find(&buf, "New issues get: assigned to you \u{b7} project Desktop").is_some());
+    assert!(find(&buf, &format!("{} *", model::RULE_LABEL)).is_none(), "no longer required");
+    let req = created(d.key(KeyChord::new(Code::Enter, Mods::CONTROL)));
+    let CommandKind::AddIssue { rule_ask, .. } = &req.command else { panic!() };
+    assert_eq!(rule_ask.rule.as_deref(), Some("My work"));
+    assert_eq!(rule_ask.picks[0].value, "Desktop");
 }

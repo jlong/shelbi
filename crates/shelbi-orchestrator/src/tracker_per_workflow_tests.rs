@@ -107,6 +107,7 @@ fn add(title: &str, status: Column, workflow: Option<&str>, tracked: Option<bool
             tracked,
             reason: None,
             review_path: None,
+            rule_ask: Default::default(),
         })),
     );
     let after = ids(&store().list().unwrap());
@@ -157,7 +158,7 @@ fn read_board() -> Vec<IssueFile> {
 fn dispatch_gate(id: &str) -> Result<shelbi_state::ownership::Claim, String> {
     let s = store();
     let tf = s.get(id).unwrap().unwrap();
-    shelbi_state::ownership::ensure_owned_for_dispatch(&project().issue_tracker, s.as_ref(), &tf, false)
+    shelbi_state::ownership::ensure_owned_for_dispatch(P, &project().issue_tracker, s.as_ref(), &tf, false)
 }
 
 /// The workflow editor's Move these N issues, each through the daemon's
@@ -178,7 +179,7 @@ fn bulk_move(workflow: &str, to: IssueHomeTarget) -> shelbi_app::settings::workf
         let shelbi_app::Mutation::MoveIssueHome { id, to, .. } = m else {
             return Err("not a move".to_string());
         };
-        run(id, MutationKind::MoveHome { to: *to }).map(|_| ()).map_err(|e| e.to_string())
+        run(id, MutationKind::MoveHome { to: *to, rule_ask: Default::default() }).map(|_| ()).map_err(|e| e.to_string())
     };
     run_move(&job, &send).unwrap()
 }
@@ -287,20 +288,20 @@ fn the_mixed_board(backend: IssueTrackerBackend, theirs: &str) {
     assert!(on_disk(&sub));
 
     // 6. One issue each way, keeping id, branch and status.
-    let out = ok(&local, MutationKind::MoveHome { to: IssueHomeTarget::Tracker });
+    let out = ok(&local, MutationKind::MoveHome { to: IssueHomeTarget::Tracker, rule_ask: Default::default() });
     assert!(out.contains(&format!("moved to {tracker_name}")), "{out}");
     let moved = get(&local);
     assert!(!moved.home.is_local());
     assert!(!on_disk(&local));
     assert_eq!(moved.task.column, Column::todo());
-    let out = ok(&forced_tracked, MutationKind::MoveHome { to: IssueHomeTarget::Local });
+    let out = ok(&forced_tracked, MutationKind::MoveHome { to: IssueHomeTarget::Local, rule_ask: Default::default() });
     assert!(out.contains("moved to Shelbi's board"), "{out}");
     assert!(on_disk(&forced_tracked));
     assert!(get(&forced_tracked).home.is_local());
     let copies = store().list().unwrap().into_iter().filter(|tf| tf.task.id == forced_tracked).count();
     assert_eq!(copies, 1, "the canceled tracker copy is hidden");
     // Moving a local issue that is already local is refused, not a no-op write.
-    assert!(run(&forced_tracked, MutationKind::MoveHome { to: IssueHomeTarget::Local }).is_err());
+    assert!(run(&forced_tracked, MutationKind::MoveHome { to: IssueHomeTarget::Local, rule_ask: Default::default() }).is_err());
 
     // 7. Bulk-move a workflow's issues: design-lab is local, so its issues in
     //    the tracker (the one just moved there) come back; then track them all.
@@ -397,6 +398,86 @@ fn a_mixed_board_on_github_end_to_end() {
     assert_eq!(closed, [&json!("Header glow")], "only the deleted issue is closed");
     assert!(w.unknown.is_empty(), "unhandled gh calls: {:#?}", w.unknown);
     drop(w);
+    shelbi_state::clear_test_gh_runner();
+}
+
+/// Board rules on a GitHub project (`Plans/tracker-matching-rules.md` U7): an
+/// add with nothing asked goes under the first rule a new issue can meet and
+/// gets what it needs; `--rule` names one; a rule nobody else can create
+/// under is refused with what's missing; `issue track` takes the same path.
+#[test]
+fn adds_and_tracks_on_github_meet_the_board_rules() {
+    use shelbi_proto::control::{FieldPick, RuleAsk};
+    let _home = crate::test_lock::isolated_home();
+    let world: GhShared = Arc::new(Mutex::new(Default::default()));
+    install_gh_world(world.clone());
+    write_project(
+        "issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n    rules:\n\
+         \x20     - name: Triage\n        match: { assignee: unassigned, label: needs-triage }\n\
+         \x20     - name: Bugs from support\n        match: { label: { all: [bug, from-support] } }\n\
+         \x20     - name: From Sam\n        match: { author: sam }\n",
+    );
+    let spec = |title: &str, rule_ask: RuleAsk, workflow: Option<&str>| {
+        MutationKind::Add(Box::new(AddSpec {
+            title: title.into(),
+            id: None,
+            status: "todo".into(),
+            body: None,
+            depends_on: Vec::new(),
+            prefers_machine: None,
+            workflow: workflow.map(str::to_string),
+            branch: None,
+            top: false,
+            tracked: None,
+            reason: None,
+            review_path: None,
+            rule_ask,
+        }))
+    };
+    let labels = |title: &str| -> Vec<String> {
+        let w = world.lock().unwrap();
+        let issue = w.issues.iter().find(|i| i["title"] == title).unwrap_or_else(|| panic!("{title} on GitHub"));
+        issue["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l["name"].as_str())
+            .filter(|n| !n.starts_with("shelbi:"))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // Nothing asked: the first rule a new issue can meet (Triage).
+    let out = ok("", spec("Look at this", RuleAsk::default(), None));
+    assert!(out.contains("On the board through rule \u{201c}Triage\u{201d}"), "{out}");
+    assert_eq!(labels("Look at this"), ["needs-triage"]);
+    assert_eq!(world.lock().unwrap().issues[0]["assignees"], json!([]));
+
+    // Named, with what it needs applied.
+    let ask = |rule: &str, picks: &[(&str, &str)]| RuleAsk {
+        rule: Some(rule.into()),
+        picks: picks.iter().map(|(f, v)| FieldPick { field: (*f).into(), value: (*v).into() }).collect(),
+    };
+    ok("", spec("Support bug", ask("Bugs from support", &[]), None));
+    assert_eq!(labels("Support bug"), ["bug", "from-support"]);
+
+    // Refused before anything is written, naming the rule and why.
+    let before = world.lock().unwrap().issues.len();
+    let err = run("", spec("Sam's", ask("From Sam", &[]), None)).unwrap_err().to_string();
+    assert!(err.contains("From Sam") && err.contains("author"), "{err}");
+    let err = run("", spec("Typo", ask("Bugz", &[("label", "bug")]), None)).unwrap_err().to_string();
+    assert!(err.contains("Bugz"), "{err}");
+    assert_eq!(world.lock().unwrap().issues.len(), before, "nothing created");
+
+    // A local issue moved into the tracker meets the rules the same way.
+    let local = add("Lab idea", Column::from_status_id("todo"), Some("design-lab"), None);
+    let out = ok(&local, MutationKind::MoveHome { to: IssueHomeTarget::Tracker, rule_ask: ask("Bugs from support", &[]) });
+    assert!(out.contains("Bugs from support"), "{out}");
+    assert_eq!(labels("Lab idea"), ["bug", "from-support"]);
+    let err = run(&local, MutationKind::MoveHome { to: IssueHomeTarget::Tracker, rule_ask: ask("From Sam", &[]) });
+    assert!(err.is_err(), "already tracked or refused");
+
+    assert!(world.lock().unwrap().unknown.is_empty(), "{:#?}", world.lock().unwrap().unknown);
     shelbi_state::clear_test_gh_runner();
 }
 

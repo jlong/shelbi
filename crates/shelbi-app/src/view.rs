@@ -1163,8 +1163,9 @@ impl IssueCard {
     }
 
     /// Whether the board offers to start this card: always on a filesystem
-    /// board, and on a remote tracker only when it's assigned to the user
-    /// (starting someone else's takes the explicit `issue start --take`).
+    /// board, and on a remote tracker only when it's assigned to the user, or
+    /// is one that starting assigns to them (starting someone else's takes the
+    /// explicit `issue start --take`).
     pub fn startable(&self) -> bool {
         start_refusal(&self.id, self.tracker_owner.as_ref()).is_none()
     }
@@ -1335,15 +1336,53 @@ pub struct TaskDetailModel {
     pub updated: String,
     /// The markdown body.
     pub body: String,
+    /// Why the issue is on the board ([`BoardInput::board_reason`]): the line
+    /// under the tracker identifier and the trace it expands to. `None` with
+    /// no board rules.
+    pub board_reason: Option<BoardReason>,
+}
+
+/// Why an issue is on the board (`Plans/tracker-matching-rules.md` §5): the
+/// issue pane's line, and the per-rule trace it expands to. Built from the
+/// board index with no API call ([`BoardInput::board_reason`]); the same
+/// words `shelbi issue why` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardReason {
+    /// "On the board through My work, Triage"; "Held: no longer matches,
+    /// kept while alpha is working on it"; "A local issue: board rules don't
+    /// apply".
+    pub line: String,
+    /// The issue no longer matches the rules and is kept while work is under
+    /// way (shown as a warning).
+    pub held: bool,
+    /// Each rule's conditions checked against the issue
+    /// ([`shelbi_core::matching::trace_rows`]); empty for a local issue.
+    pub rows: Vec<shelbi_core::matching::TraceRow>,
+    /// What the rules give the issue ("Workflow: bugfix (from Bugs from
+    /// support)"), when a rule sets something.
+    pub attrs: Option<String>,
+}
+
+impl BoardReason {
+    /// The pane's reason for `why`.
+    pub fn from_why(why: &shelbi_core::matching::IssueWhy) -> Self {
+        BoardReason {
+            line: why.outcome.pane_line(),
+            held: matches!(why.outcome, shelbi_core::matching::WhyOutcome::Held { .. }),
+            rows: why.trace.as_ref().map(shelbi_core::matching::trace_rows).unwrap_or_default(),
+            attrs: why.trace.as_ref().and_then(shelbi_core::matching::attrs_line),
+        }
+    }
 }
 
 /// Why a board won't start issue `id` with this tracker owner: it is someone
 /// else's, or unassigned, on a remote tracker (starting it takes the explicit
-/// `issue start --take` claim). `None` when it's the user's, or the board has
-/// no ownership (filesystem). Shared by both clients' Start affordances.
+/// `issue start --take` claim). `None` when it's the user's, when starting it
+/// assigns it to them, or when the board has no ownership (filesystem). Shared by both clients' Start affordances.
 pub fn start_refusal(id: &str, owner: Option<&TrackerOwner>) -> Option<String> {
     let owner = owner.filter(|o| !o.is_mine())?;
     let whose = match owner {
+        TrackerOwner::ClaimOnStart => return None,
         TrackerOwner::Unassigned => "unassigned on the tracker".to_string(),
         TrackerOwner::Unknown(_) => "not known to be yours (your tracker login is unresolved)"
             .to_string(),
@@ -1352,6 +1391,17 @@ pub fn start_refusal(id: &str, owner: Option<&TrackerOwner>) -> Option<String> {
     Some(format!(
         "{id} is {whose}; run `shelbi issue start {id} --take` to claim and start it"
     ))
+}
+
+/// What a detail says beside whose issue `id` is: that starting it assigns it
+/// to the user, or that it isn't theirs and how to claim it. `None` for the
+/// user's own.
+pub fn owner_note(id: &str, owner: &TrackerOwner) -> Option<String> {
+    match owner {
+        TrackerOwner::Me => None,
+        TrackerOwner::ClaimOnStart => Some("starting it assigns it to you".to_string()),
+        _ => Some(format!("not yours: `shelbi issue start {id} --take` claims it")),
+    }
 }
 
 impl TaskDetailModel {
@@ -1400,6 +1450,7 @@ impl TaskDetailModel {
             created: task.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             updated: task.updated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             body: tf.body.clone(),
+            board_reason: input.board_reason(&task.id),
         })
     }
 }
@@ -2230,6 +2281,20 @@ pub struct NewTaskModel {
     /// The Priority picker's value (`End of queue`) and its rows.
     pub priority: String,
     pub priorities: Vec<NewTaskOption>,
+    /// The Board rule picker's value, shown when the new issue goes to the
+    /// issue tracker and the project has board rules: the rule and the
+    /// either/or option picked ("My work · project Desktop"), or a prompt to
+    /// choose while one is needed. `None` hides the picker.
+    pub rule: Option<String>,
+    /// The Board rule picker's rows: each rule that can hold a new issue, once
+    /// per way to settle its either/or choices.
+    pub rules: Vec<NewTaskOption>,
+    /// The line under the Board rule picker: what the new issue gets, what
+    /// still needs picking, or why no rule can hold it.
+    pub rule_note: Option<String>,
+    /// The picker still needs a choice before Create Task (drawn as
+    /// required).
+    pub rule_needed: bool,
     /// The Markdown body.
     pub description: String,
     /// "Let Orchestrator write this up" is on.
@@ -2261,6 +2326,8 @@ pub enum NewTaskField {
     Workflow,
     Status,
     Priority,
+    /// The Board rule picker (only while it shows).
+    Rule,
     Description,
     WriteUp,
     Cancel,
@@ -2268,12 +2335,13 @@ pub enum NewTaskField {
 }
 
 impl NewTaskField {
-    /// Tab order.
-    pub const ALL: [NewTaskField; 8] = [
+    /// Tab order (the Board rule picker is skipped while it's hidden).
+    pub const ALL: [NewTaskField; 9] = [
         NewTaskField::Title,
         NewTaskField::Workflow,
         NewTaskField::Status,
         NewTaskField::Priority,
+        NewTaskField::Rule,
         NewTaskField::Description,
         NewTaskField::WriteUp,
         NewTaskField::Cancel,
@@ -2293,6 +2361,7 @@ pub enum NewTaskMenu {
     Workflow,
     Status,
     Priority,
+    Rule,
 }
 
 impl NewTaskMenu {
@@ -2302,6 +2371,7 @@ impl NewTaskMenu {
             NewTaskMenu::Workflow => NewTaskField::Workflow,
             NewTaskMenu::Status => NewTaskField::Status,
             NewTaskMenu::Priority => NewTaskField::Priority,
+            NewTaskMenu::Rule => NewTaskField::Rule,
         }
     }
 
@@ -2311,6 +2381,7 @@ impl NewTaskMenu {
             NewTaskField::Workflow => Some(NewTaskMenu::Workflow),
             NewTaskField::Status => Some(NewTaskMenu::Status),
             NewTaskField::Priority => Some(NewTaskMenu::Priority),
+            NewTaskField::Rule => Some(NewTaskMenu::Rule),
             _ => None,
         }
     }
@@ -2903,7 +2974,7 @@ mod tests {
         board[0].tracker_assignees = vec!["octocat".into()];
         board[1].tracker_assignees = vec!["alice".into()];
         let mut input = board_input(board);
-        input.ownership = shelbi_state::OwnershipGate::RequireAssignee("octocat".into());
+        input.start_policy = shelbi_state::OwnershipGate::RequireAssignee("octocat".into()).into();
         let model = IssuesModel::build(&input, &BoardFilters::default());
         let card = |id| model.card(id).unwrap();
         assert_eq!(card("mine").tracker_owner, Some(TrackerOwner::Me));
@@ -3115,6 +3186,91 @@ mod tests {
         assert!(TaskDetailModel::build(&input, "gone").is_none());
     }
 
+    /// A GitHub issue (`#n`) on a board read under board rules.
+    fn gh_issue(id: &str, column: &str, n: u32, assigned: Option<&str>) -> IssueFile {
+        let mut tf = issue_full(id, column, &[], assigned);
+        tf.home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some(format!("#{n}")),
+            url: None,
+            rank: None,
+        };
+        tf
+    }
+
+    #[test]
+    fn task_detail_says_why_the_issue_is_on_the_board() {
+        use shelbi_core::matching::{FactRef, IssueFacts, Resolution};
+        use shelbi_core::matching::{BoardRule, Condition, Field, FieldCondition, Value};
+        let cond = |field, value| Condition::field(FieldCondition::any_of(field, [value]));
+        let mut bugs = BoardRule::include("Bugs", cond(Field::Label, Value::name("bug")));
+        bugs.workflow = Some("bugfix".into());
+        let rules = vec![
+            BoardRule::include("My work", cond(Field::Assignee, Value::Me)),
+            bugs,
+            BoardRule::exclude("Private", cond(Field::Label, Value::name("private"))),
+        ];
+        let mut res = Resolution { me: Some("ada".into()), ..Resolution::default() };
+        res.insert(shelbi_core::matching::Field::Label, "bug", ["bug"]);
+        res.insert(shelbi_core::matching::Field::Label, "private", ["private"]);
+        let facts = |assignees: &[&str], labels: &[&str]| IssueFacts {
+            assignees: assignees.iter().map(|a| FactRef::new(*a, *a)).collect(),
+            labels: labels.iter().map(|l| FactRef::new(*l, *l)).collect(),
+            // Made on GitHub, so a rule's workflow applies to it.
+            native: true,
+            ..IssueFacts::default()
+        };
+        let membership = shelbi_state::board_rules::BoardMembership {
+            settings: Default::default(),
+            rules,
+            resolution: res,
+            matched: Default::default(),
+            held: ["held-c".to_string()].into_iter().collect(),
+            facts: [
+                ("mine-a".to_string(), facts(&["ada"], &["bug"])),
+                ("held-c".to_string(), facts(&["bob"], &[])),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut input = board_input(vec![
+            gh_issue("mine-a", "todo", 1, None),
+            gh_issue("held-c", "in-progress", 3, Some("alpha")),
+            gh_issue("late-d", "todo", 4, None),
+            issue("local-e", "backlog"),
+        ]);
+        input.membership = Some(membership);
+
+        let mine = TaskDetailModel::build(&input, "mine-a").unwrap().board_reason.unwrap();
+        assert_eq!(mine.line, "On the board through My work, Bugs");
+        assert!(!mine.held);
+        assert_eq!(mine.attrs.as_deref(), Some("Workflow: bugfix (from Bugs)"));
+        let heads: Vec<(String, &str)> = mine
+            .rows
+            .iter()
+            .filter_map(|r| r.rule.as_ref().map(|h| (h.label(), h.mark.glyph())))
+            .collect();
+        assert_eq!(
+            heads,
+            [("My work".to_string(), "✓"), ("Bugs".to_string(), "✓"), ("Private  exclude".to_string(), "·")]
+        );
+        assert_eq!(mine.rows[0].verdict(), "✓ (ada)");
+
+        let held = TaskDetailModel::build(&input, "held-c").unwrap().board_reason.unwrap();
+        assert_eq!(held.line, "Held: no longer matches, kept while alpha is working on it");
+        assert!(held.held);
+
+        // Joined since the publish: no facts, no line yet.
+        assert_eq!(TaskDetailModel::build(&input, "late-d").unwrap().board_reason, None);
+        let local = TaskDetailModel::build(&input, "local-e").unwrap().board_reason.unwrap();
+        assert_eq!(local.line, "A local issue: board rules don't apply");
+        assert!(local.rows.is_empty());
+
+        // No rules: no line.
+        input.membership = None;
+        assert_eq!(TaskDetailModel::build(&input, "mine-a").unwrap().board_reason, None);
+    }
+
     fn awareness_estimate(task_id: &str, mins: u64) -> shelbi_state::awareness::Estimate {
         let started_at: chrono::DateTime<chrono::Utc> = "2026-11-15T10:00:00Z".parse().unwrap();
         shelbi_state::awareness::Estimate {
@@ -3139,6 +3295,7 @@ mod tests {
                 base_tasks: input.open.clone(),
             },
             estimates: Some(vec![awareness_estimate("T-1", 120)]),
+            membership: None,
         };
         input.apply_open(read.clone());
         let est = TaskDetailModel::build(&input, "T-1").unwrap().estimate.unwrap();

@@ -190,9 +190,11 @@ mod tests {
                 display_name: None,
                 workspaces: Vec::new(),
                 ownership: OwnershipGate::Unrestricted,
+                start_rules: Default::default(),
                 remote_search: false,
                 tracker,
                 connection: None,
+                new_issue: None,
             }),
             state_snapshot: None,
             workflows: Ok(vec![default_workflow()]),
@@ -202,6 +204,7 @@ mod tests {
                 base_tasks: tasks,
             },
             estimates: None,
+            membership: None,
         });
         input
     }

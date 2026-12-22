@@ -70,10 +70,11 @@ remove it with [`shelbi guard`](/docs/cli/guard).
   labels on first use and stores a small metadata block in each issue's body.
 - **Linear** stores each card as a Linear issue in one team. The team is
   required; a project, a label and an assignee (`me`, or a teammate) are
-  optional filters that narrow the board, and every issue Shelbi creates gets
-  them too. Shelbi needs a Linear personal API key: when this machine has none,
+  optional and narrow the board to the issues that have them. They become the
+  project's first [board rule](/docs/configuration/project#board-rules), and you
+  can add more later. Shelbi needs a Linear personal API key: when this machine has none,
   the setup asks for one, checks it and stores it in the keychain (as
-  [`shelbi tracker linear login`](/docs/cli/tracker) does). The team and filters
+  [`shelbi tracker linear login`](/docs/cli/tracker) does). All four
   are picked from lists read from Linear, then preflighted: every one must
   resolve, and the key's owner must be able to create issues in the team. On a
   failure the setup shows the fix and lets you choose again or fall back to File
@@ -128,7 +129,7 @@ Running `init -y` again in a directory that already belongs to a project prints
 | `--issue-tracker <BACKEND>` | Issues | GitHub for a GitHub origin that passes the preflight, else `file_system` | `github`, `linear` or `file_system`. `github` and `linear` are preflighted before anything is written; a failure is a hard error naming the fix. |
 | `--github-repo <OWNER/REPO>` | Issues | detected origin repo | The repo for `--issue-tracker github`. Required when the origin remote is not a GitHub repo. |
 | `--linear-team <TEAM>` | Issues | none | The Linear team for `--issue-tracker linear` (key, name or id). Required with it. |
-| `--linear-project`, `--linear-label`, `--linear-assignee` | Issues | none | Optional Linear filters: only the issues in this project, with this label, or assigned to this person (`me`, an email or a user id). See [`shelbi tracker`](/docs/cli/tracker). |
+| `--linear-project`, `--linear-label`, `--linear-assignee` | Issues | none | Optional. Start the board with only the issues in this project, with this label, or assigned to this person (`me`, an email or a user id). Written as one [board rule](/docs/configuration/project#board-rules). See [`shelbi tracker`](/docs/cli/tracker). |
 | `--mode <MODE>` | Settings | the recommendation | `global` or `in-repo`. |
 | `--default-branch <BRANCH>` | | detected branch, then `main` | Override the detected default branch (also the branch a `git init` creates). `--branch` is an alias. |
 | `--github-url <URL>` | | detected origin | Override the detected origin URL; credentials are removed before it's written. `--remote` is an alias; pass an empty value to omit it. |

@@ -1251,6 +1251,43 @@ mod cli_tests {
         }
     }
 
+    /// The board-rule flags on `issue add` and `issue track` parse into the
+    /// rule and picks the daemon's add takes; `--tracker-project` is the
+    /// tracker's project, never the global `--project`.
+    #[test]
+    fn issue_add_and_track_parse_the_board_rule_flags() {
+        use commands::issue::IssueCmd;
+        use shelbi_proto::control::{FieldPick, RuleAsk};
+        let pick = |f: &str, v: &str| FieldPick { field: f.into(), value: v.into() };
+
+        let cli = Cli::parse_from([
+            "shelbi", "-p", "alpha", "issue", "add", "Title", "--rule", "My work", "--label", "bug", "--label",
+            "from-support", "--assignee", "me", "--tracker-project", "Desktop", "--milestone", "v1", "--type",
+            "Feature",
+        ]);
+        assert_eq!(cli.project.as_deref(), Some("alpha"));
+        let Some(Cmd::Issue { cmd: IssueCmd::Add(args) }) = cli.cmd else { panic!("expected Issue::Add") };
+        assert_eq!(
+            args.rule.ask(),
+            RuleAsk {
+                rule: Some("My work".into()),
+                picks: vec![
+                    pick("label", "bug"),
+                    pick("label", "from-support"),
+                    pick("assignee", "me"),
+                    pick("project", "Desktop"),
+                    pick("milestone", "v1"),
+                    pick("type", "Feature"),
+                ],
+            }
+        );
+
+        let cli = Cli::parse_from(["shelbi", "issue", "track", "t1", "--rule", "Triage"]);
+        let Some(Cmd::Issue { cmd: IssueCmd::Track { id, rule } }) = cli.cmd else { panic!("expected Issue::Track") };
+        assert_eq!(id, "t1");
+        assert_eq!(rule.ask(), RuleAsk { rule: Some("Triage".into()), picks: Vec::new() });
+    }
+
     /// `shelbi issue edit <id>` with no field flags parses into an `EditArgs`
     /// whose optional fields are all unset — the signal `edit` uses to fall
     /// back to `$EDITOR`. With field flags, the two-value `--sub`/`--sub-regex`
@@ -1341,6 +1378,53 @@ mod cli_tests {
 
         // Both the id and the text are required positionals.
         assert!(Cli::try_parse_from(["shelbi", "issue", "comment", "fix-login"]).is_err());
+    }
+
+    /// `shelbi tracker rules ...` parses every subcommand; the global
+    /// `--project` stays the Shelbi project (`--tracker-project` is the
+    /// tracker's), and `mv` needs exactly one place.
+    #[test]
+    fn tracker_rules_subcommands_parse() {
+        use commands::tracker::TrackerCmd;
+        use commands::tracker_rules::RulesCmd;
+
+        let cli = Cli::parse_from([
+            "shelbi", "-p", "app", "tracker", "rules", "add", "My work", "--assignee", "me", "--no-label", "wontfix",
+            "--all-labels", "bug,from-support", "--tracker-project", "Shelbi", "--require-review", "--after", "Triage",
+        ]);
+        assert_eq!(cli.project.as_deref(), Some("app"));
+        let Some(Cmd::Tracker { cmd: TrackerCmd::Rules { cmd: RulesCmd::Add(add) } }) = cli.cmd else {
+            panic!("not rules add");
+        };
+        assert_eq!(add.name, "My work");
+        assert_eq!(add.all_labels, ["bug", "from-support"]);
+        assert_eq!(add.tracker_project, ["Shelbi"]);
+        assert!(add.require_review && add.at.after.as_deref() == Some("Triage"));
+        assert!(Cli::try_parse_from(["shelbi", "tracker", "rules", "add", "x", "--first", "--after", "y"]).is_err());
+        let both = ["shelbi", "tracker", "rules", "add", "x", "--priority", "high", "--priority-at-least", "low"];
+        assert!(Cli::try_parse_from(both).is_err());
+
+        for args in [
+            vec!["list", "--format", "json"],
+            vec!["show", "Triage"],
+            vec!["edit", "Triage", "--from", "-"],
+            vec!["on", "Triage"],
+            vec!["off", "Triage"],
+            vec!["mv", "Triage", "--first"],
+            vec!["mv", "Triage", "--before", "My work"],
+            vec!["rename", "Triage", "Needs triage"],
+            vec!["cp", "Triage", "Triage 2"],
+            vec!["rm", "Triage"],
+            vec!["test"],
+            vec!["test", "Triage", "--file", "draft.yaml", "--limit", "3", "--refresh", "--format", "json"],
+        ] {
+            let full: Vec<&str> = ["shelbi", "tracker", "rules"].into_iter().chain(args.iter().copied()).collect();
+            Cli::try_parse_from(&full).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        assert!(Cli::try_parse_from(["shelbi", "tracker", "rules", "mv", "Triage"]).is_err(), "mv needs a place");
+        assert!(Cli::try_parse_from(["shelbi", "tracker", "rules", "mv", "Triage", "--first", "--last"]).is_err());
+        let cli = Cli::parse_from(["shelbi", "config", "lint", "--offline"]);
+        assert!(matches!(cli.cmd, Some(Cmd::Config { cmd: commands::config::ConfigCmd::Lint { offline: true, .. } })));
     }
 
     /// `shelbi tracker linear ...` parses its subcommands and flags.

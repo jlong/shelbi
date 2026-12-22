@@ -102,7 +102,7 @@ fn move_issues(project: &str, name: &str, to: MoveIssuesTo) -> Result<()> {
         let shelbi_app::Mutation::MoveIssueHome { id, to, .. } = m else {
             return Err("not a move".to_string());
         };
-        super::mutate_client::run_mutation(project, id, shelbi_proto::control::MutationKind::MoveHome { to: *to })
+        super::mutate_client::run_mutation(project, id, shelbi_proto::control::MutationKind::MoveHome { to: *to, rule_ask: Default::default() })
             .map_err(|e| e.to_string())
     };
     let mut report = run_move(&job, &send).map_err(|e| anyhow!(e))?;

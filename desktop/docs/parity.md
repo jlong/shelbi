@@ -481,8 +481,10 @@ paths on every `cargo test`.
 - **Settings ▸ Issues** (`settings-issues-page`): both clients draw the
   page over one form (`shelbi_app::settings::tracker::TrackerForm`): the
   three boards (Local board, GitHub Issues, Linear), the GitHub repo or the
-  Linear key, team and filters, the agent rules for an external tracker,
-  and Cancel / Connect (Switch anyway after a refusal). It sits between
+  Linear key and team, the board rule a new connection starts with
+  (everything, assigned to me, or a label; the desktop's guided flow asks it
+  on its own screen, with a count for each), the agent rules for an external
+  tracker, and Cancel / Connect (Switch anyway after a refusal). It sits between
   Agents and Documentation, so the project pages number Project ⌃5
   (Navigation ⌃6, right under it) through Issues ⌃9. Nothing is written until Connect; the page reads the
   project again on every visit and after a connection lands. The board's
@@ -913,7 +915,7 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `workflow` | not shown: raw `task.workflow` only feeds workflow-name resolution | not shown: not used anywhere | not shown |
 | `workflow_name` | equivalent `task_workflow_name()` badge (`kanban.rs` `card_meta_line`) | workflow badge on every card (`views/issues.rs` `card_meta`, `workflow_badge`) | ✓ |
 | `assignee` | not shown on card: `assigned_to` drives workspace filter and the footer "workspace" hint (`kanban.rs` `render_footer`) | not shown on card (the Figma card has no assignee): detail's workspace row (`views/task_detail.rs` `render`); assign picker mark | not shown |
-| `tracker_owner` | remote tracker only: a card that isn't the user's leads its meta line with `@login` / `unassigned` in yellow (`kanban.rs` `card_meta_line`); the TUI board has no Start to withhold | remote tracker only: a card that isn't the user's leads its meta line with `@login` / `unassigned` (`views/issues.rs` `card_meta`); `s` shows the `--take` hint instead of starting (`views/board_state.rs` `start`, via `IssueCard::start_refusal`) | not exercised: no remote tracker |
+| `tracker_owner` | remote tracker only: a card that isn't the user's leads its meta line with `@login` / `unassigned`, or `claim on start` when starting it assigns it to the user, in yellow (`kanban.rs` `card_meta_line`); the TUI board has no Start to withhold | remote tracker only: a card that isn't the user's leads its meta line with `@login` / `unassigned` / `claim on start` (`views/issues.rs` `card_meta`); `s` shows the `--take` hint instead of starting (`views/board_state.rs` `start`, via `IssueCard::start_refusal`) | not exercised: no remote tracker |
 | `home` | a tracked card's meta line shows the tracker's mark and identifier (`◆ ENG-482`, `● #123`) after any owner and before the workflow badge; a local card shows nothing (`kanban.rs` `card_meta_line`, via `view::tracker_tag`) | a tracked card's meta line shows the tracker's logo and identifier after any owner and before the workflow badge; a local card shows nothing (`views/issues.rs` `card_meta`, `tracker_tag`) | ✓ |
 | `priority` | not shown: ordering and reorder slots only | not shown: ordering only (sort in `board.rs`) | not shown |
 | `depends_on` | not shown on card (popover only) | "depends on / blocked by ids" meta line (`views/issues.rs` `card_meta`) | ✓ |
@@ -947,7 +949,7 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `category` | equivalent: status text colored by `column_color(task.column)` (`kanban.rs` `popover_header`) | Status property's status glyph (`views/task_detail.rs` `properties`) | ✓ |
 | `priority` | "priority:" on column row (`kanban.rs` `popover_header`) | not shown raw: the Priority property shows the task's 1-based place in its stored queue, "N in queue" (`shelbi_app::task_properties::queue_position`, `views/task_detail.rs` `properties`) | not shown |
 | `assignee` | "workspace: @ws" when set; footer workspace hint (`kanban.rs` `popover_header`, `render_task_popover_into`) | not a property (the Task pane frames dropped the Workspace row); More offers Open workspace only when set, and the assign picker marks it "(assigned)" (`board_state.rs` `pane_actions`, `issues.rs` `render_assign`) | not shown |
-| `tracker_owner` | equivalent `OwnershipGate::owner(tracker_assignees)`: "owner:" row, `me` or `@login` plus the `--take` hint, remote tracker only; not in the review popover (`kanban.rs` `popover_header`) | Owner property, `Me` or `@login` plus the `--take` hint, remote tracker only; leaves Start out of More when not the user's (`views/task_detail.rs` `properties`, `board_state.rs` `pane_actions`) | not exercised: no remote tracker |
+| `tracker_owner` | equivalent `StartPolicy::owner`: "owner:" row, `me` or `@login` plus `owner_note` (the `--take` hint, or that starting assigns it to the user), remote tracker only; not in the review popover (`kanban.rs` `popover_header`) | Owner property, `Me` or `@login` plus `owner_note`, remote tracker only; leaves Start out of More when not the user's (`views/task_detail.rs` `properties`, `board_state.rs` `pane_actions`) | not exercised: no remote tracker |
 | `branch` | equivalent but raw `task.branch` only, no templated base branch (`kanban.rs` `popover_header`) | Branch property in the mono face, resolved `card_branch`, selectable (More copies it); "Created when work starts" when none (`views/task_detail.rs` `properties`) | ✓ |
 | `workflow_name` | not shown | Header's `Workflow / id`, and the Workflow picker's value when no change is settling, capitalized (`views/task_detail.rs` `workflow_label`) | ✓ |
 | `depends_on` | deps row with "[status]" (`kanban.rs` `popover_header`) | Depends on property with "[status]", when any (`views/task_detail.rs` `properties`) | ✓ |
@@ -957,6 +959,15 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `created` | "created:" row (`kanban.rs` `popover_header`) | "Created Oct 26" under the body (`views/task_detail.rs` `short_date`) | ✓ |
 | `updated` | "updated:" on created row (`kanban.rs` `popover_header`) | "Updated Oct 28" beside it (`views/task_detail.rs` `short_date`) | ✓ |
 | `body` | markdown body, scrollable (`kanban.rs` `render_task_popover_into` via `markdown::render_note`) | the formatted body in the pane's scroll, edited in place WYSIWYG (`shelbi_app::markdown_edit` over the source; checkboxes click; "Write a description…" placeholder when empty); More / `e` put the keys in it (`views/task_detail.rs` `details`, `views/doc_editor`) | ✓ |
+| `board_reason` | equivalent `BoardInput::board_reason(id)`: "board:" row under the id, yellow while held; `w` (a fixed key, like `t`) opens each rule's conditions under it, aligned as `shelbi issue why` prints them; the footer offers it while there's a trace; only under board rules (`kanban.rs` `board_reason_lines`, `handlers/kanban.rs`) | Board property, in the warning color while held; its Why button opens the same aligned trace in the mono face; only under board rules (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+
+### `BoardReason`
+| Field | TUI | Desktop | Omarchy |
+|---|---|---|---|
+| `line` | the popover's "board:" row (`kanban.rs` `board_reason_lines`) | the Board property's text (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+| `held` | the row in yellow (`kanban.rs` `board_reason_lines`) | the text in the warning color (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+| `rows` | under the row while `w` has it open, via `shelbi_core::matching::render_rows`; `w` and its hint only when there are rows (`kanban.rs` `board_reason_lines`, `KanbanApp::toggle_popover_why`) | under the property while Why has it open, via `render_rows`; Why only when there are rows (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
+| `attrs` | a dim line under the open trace (`kanban.rs` `board_reason_lines`) | the open trace's last line (`views/task_detail.rs` `board_reason`) | not exercised: no tracker rules |
 
 ### `MachinesModel`
 | Field | TUI | Desktop | Omarchy |
@@ -1120,6 +1131,10 @@ The New task dialog (`new-task-dialog`), built by `shelbi_app::new_task::NewTask
 | `statuses` | the Status picker's rows, each with its glyph (`overlay/new_task.rs` `render_menu`) | the Status menu's rows, each with its glyph (`views/new_task.rs` `menu_row`) | ✓ |
 | `priority` | the Priority box's value (`overlay/new_task.rs` `pickers`) | the Priority button's label (`views/new_task.rs` `render_pickers`) | ✓ |
 | `priorities` | the Priority picker's rows (`overlay/new_task.rs` `render_menu`) | the Priority menu's rows (`views/new_task.rs` `menu_row`) | ✓ |
+| `rule` | the Board rule box's value across the row under the pickers, hidden when `None` (`overlay/new_task.rs` `rule_picker`) | the Board rule button's label under the pickers, hidden when `None` (`views/new_task.rs` `render_pickers`) | not exercised: no board rules on the test project |
+| `rules` | the Board rule picker's rows (`overlay/new_task.rs` `render_menu`) | the Board rule menu's rows (`views/new_task.rs` `menu_row`) | not exercised: no board rules on the test project |
+| `rule_note` | the line under the Board rule box, in yellow while a choice is needed (`overlay/new_task.rs` `rule_picker`) | the line under the Board rule button (`new-task-rule-note`), in the warning color while a choice is needed (`views/new_task.rs` `render_pickers`) | not exercised: no board rules on the test project |
+| `rule_needed` | `*` after the Board rule label (`overlay/new_task.rs` `rule_picker`) | a `*` after the Board rule label (`views/new_task.rs` `render_pickers`) | not exercised: no board rules on the test project |
 | `description` | the Description box's wrapped text, the placeholder while empty (`overlay/new_task.rs` `description_field`) | the Description box's text, the placeholder while empty (`views/new_task.rs` `render_description`) | ✓ |
 | `write_up` | `( ● )` / `( ○ )` on the write-up card (`overlay/new_task.rs` `write_up`) | the Switch on the write-up card (`views/new_task.rs` `render_write_up`, `controls::switch`) | ✓ |
 | `focus` | the lit box, label or button (`overlay/new_task.rs` `title_field`, `pickers`, `write_up`, `footer`) | the field with the keyboard, the focus ring on the rest once the keyboard is used (`views/new_task.rs` `sync_focus`, `ring`) | ✓ |

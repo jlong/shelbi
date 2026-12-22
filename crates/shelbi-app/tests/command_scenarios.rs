@@ -1502,6 +1502,10 @@ fn board_mutations_carry_the_project() {
                 workflow: Some(s("subtask")),
                 status: Some(s("todo")),
                 top: true,
+                rule_ask: shelbi_proto::control::RuleAsk {
+                    rule: Some(s("My work")),
+                    picks: vec![shelbi_proto::control::FieldPick { field: s("project"), value: s("Desktop") }],
+                },
             },
             Mutation::AddIssue {
                 project: s(PROJECT),
@@ -1510,6 +1514,10 @@ fn board_mutations_carry_the_project() {
                 workflow: Some(s("subtask")),
                 status: Some(s("todo")),
                 top: true,
+                rule_ask: shelbi_proto::control::RuleAsk {
+                    rule: Some(s("My work")),
+                    picks: vec![shelbi_proto::control::FieldPick { field: s("project"), value: s("Desktop") }],
+                },
             },
         ),
         (

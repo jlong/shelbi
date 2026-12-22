@@ -94,8 +94,17 @@ fn shown(list: &Loadable<Vec<PickOption>>, picked: Option<&PickOption>, empty: &
 
 /// The Linear rows for `choice`, `w` columns wide, `focus` lit. `editable`
 /// false greys the pickers (a connection running); `change_key` offers
-/// "Change key…" under a working key's account.
-pub(crate) fn rows(choice: &LinearChoice, focus: Option<Part>, editable: bool, change_key: bool, w: usize) -> Drawn {
+/// "Change key…" under a working key's account; `filters` shows the
+/// Project, Label and Assignee pickers (the add-project flow's; Settings
+/// leaves which issues show to its Board rules).
+pub(crate) fn rows(
+    choice: &LinearChoice,
+    focus: Option<Part>,
+    editable: bool,
+    change_key: bool,
+    filters: bool,
+    w: usize,
+) -> Drawn {
     let mut d = Drawn::default();
     let gray = Style::default().fg(palette().gray);
     // The account.
@@ -178,7 +187,7 @@ pub(crate) fn rows(choice: &LinearChoice, focus: Option<Part>, editable: bool, c
     }
 
     // The filters, once a team is picked.
-    if choice.team_option().is_some() {
+    if filters && choice.team_option().is_some() {
         for filter in Filter::ALL {
             let part = Part::Filter(filter);
             let list = choice.filter_options(filter);

@@ -24,6 +24,7 @@ pub fn github_config(repo: &str) -> Result<IssueTrackerConfig> {
         backend: IssueTrackerBackend::Github,
         github: Some(GithubConnection {
             repo: repo.trim().to_string(),
+            rules: Vec::new(),
         }),
         ..IssueTrackerConfig::default()
     };

@@ -233,7 +233,7 @@ impl SplitStore {
         crate::validate_depends_on(task, &known)
     }
 
-    fn add_tracked(&self, mut spec: NewIssue) -> Result<(Issue, Vec<String>)> {
+    fn add_tracked(&self, mut spec: NewIssue) -> Result<crate::Added> {
         if self.is_local(&spec.id) {
             return Err(Error::Other(format!(
                 "issue id `{}` already exists on Shelbi's board",
@@ -248,12 +248,12 @@ impl SplitStore {
         };
         let out = self.tracker.add_with_assignees(spec)?;
         if let Some(p) = position {
-            self.set_priority(&out.0.id, PrioMove::Set(p))?;
+            self.set_priority(&out.issue.id, PrioMove::Set(p))?;
         }
         Ok(out)
     }
 
-    fn add_local(&self, mut spec: NewIssue) -> Result<(Issue, Vec<String>)> {
+    fn add_local(&self, mut spec: NewIssue) -> Result<crate::Added> {
         if self.tracker.get(&spec.id)?.is_some() {
             return Err(Error::Other(format!(
                 "issue id `{}` already exists in the issue tracker",
@@ -267,7 +267,7 @@ impl SplitStore {
         if !ranked {
             // Nothing in the column is ranked: a plain local add, as on a
             // project with no tracker.
-            return Ok((self.local.add(spec)?, Vec::new()));
+            return Ok(crate::Added::plain(self.local.add(spec)?));
         }
         let position = spec.priority.take();
         let column = spec.column.clone();
@@ -279,7 +279,7 @@ impl SplitStore {
         if let Some(tf) = self.local.get(&issue.id)? {
             issue = tf.task;
         }
-        Ok((issue, Vec::new()))
+        Ok(crate::Added::plain(issue))
     }
 
     fn column_has_local(&self, status: &Column) -> Result<bool> {
@@ -624,10 +624,10 @@ impl IssueStore for SplitStore {
     }
 
     fn add(&self, spec: NewIssue) -> Result<Issue> {
-        Ok(self.add_with_assignees(spec)?.0)
+        Ok(self.add_with_assignees(spec)?.issue)
     }
 
-    fn add_with_assignees(&self, spec: NewIssue) -> Result<(Issue, Vec<String>)> {
+    fn add_with_assignees(&self, spec: NewIssue) -> Result<crate::Added> {
         shelbi_core::validate_task_id(&spec.id)?;
         let tracked = spec
             .tracked
