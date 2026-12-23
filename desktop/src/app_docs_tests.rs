@@ -178,12 +178,13 @@ fn the_first_run_asks_where_the_docs_live_then_sets_them_up(cx: &mut TestAppCont
     w.h.click_selector("docs-setup-get-started");
     w.settle();
     assert!(w.drawn("docs-setup-choose") && w.drawn("docs-setup-branch") && w.drawn("docs-setup-folder"));
+    assert!(w.drawn("docs-setup-state"));
     assert!(shelbi_state::load_project("alpha").unwrap().docs.is_none());
     assert!(!w.hub.lock().unwrap().asked.contains(&shelbi_app::docs::DocsRequest::Init));
 
     // A bad branch shows its error and holds the button.
     let onboarding = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).onboarding()).expect("the first run");
-    let branch = w.read(|_, cx| onboarding.read(cx).input(shelbi_core::DocsSource::Branch).clone());
+    let branch = w.read(|_, cx| onboarding.read(cx).input(shelbi_core::DocsSource::Branch).unwrap().clone());
     w.update(|_, window, cx| branch.update(cx, |s, cx| s.set_value("bad name".to_string(), window, cx)));
     // A value set in code sends no Change: type a character to send one.
     w.h.click_selector("docs-setup-branch-field");

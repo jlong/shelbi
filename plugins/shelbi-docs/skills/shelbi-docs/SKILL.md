@@ -16,7 +16,10 @@ pushes on its own, and tells the desktop app and the TUI, so a document you
 write shows up for everyone right away. Usually the docs live on an orphan
 branch of the project repo (`docs/planning` by default), checked out by the hub
 outside every workspace. They may instead be a folder of the main repo (`docs/`
-by default), in which case your edits ride a rolling pull request.
+by default), in which case your edits ride a rolling pull request, or a plain
+folder of Shelbi's own on the hub's machine (`source: state`), which has no
+history and no sync: `log`, `diff` and `sync now` fail there, and there is
+nothing to wait for after a write.
 
 ## When to read them
 
@@ -121,7 +124,7 @@ cat auth.md | shelbi docs write Plans/auth.md
 shelbi docs new Research                      # a folder
 shelbi docs mv Plans/auth.md Archive/         # into a folder that exists
 shelbi docs mv Plans/a.md Plans/b.md          # rename
-shelbi docs rm Plans/old.md                   # stays in the history
+shelbi docs rm Plans/old.md                   # stays in the history (gone for good with `source: state`)
 ```
 
 `new` never writes over a document: a title whose name is taken gets a free one

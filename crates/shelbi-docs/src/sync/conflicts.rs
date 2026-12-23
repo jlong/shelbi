@@ -58,6 +58,14 @@ impl ConflictStore {
         }
     }
 
+    /// A store holding nothing, whatever the file at `path` has.
+    pub fn empty(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            conflicts: Vec::new(),
+        }
+    }
+
     pub fn all(&self) -> &[Conflict] {
         &self.conflicts
     }

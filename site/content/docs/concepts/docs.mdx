@@ -21,10 +21,10 @@ A project's docs have one source, set by the `docs:` block of its
 
 ```yaml
 docs:
-  source: branch        # branch | folder
+  source: branch        # branch | folder | state
   branch: docs/planning # for source: branch
   path: docs            # for source: folder, relative to the repo root
-  sync: auto            # auto | manual
+  sync: auto            # auto | manual (not for source: state)
 ```
 
 - **`branch`** (the default): an orphan branch of the project repo,
@@ -38,6 +38,14 @@ docs:
   merged yet. Edits are committed to one rolling branch, `shelbi/wiki-docs`,
   and ride one pull request into the base branch that Shelbi keeps open and up
   to date. Merge it to land them; the next edit after that opens a new one.
+- **`state`**: a plain folder in Shelbi's project state,
+  `~/.shelbi/projects/<project>/docs-state/`, on the hub's machine only. The
+  project needs no Git repository. These docs have **no history and no sync**:
+  nothing is committed, pulled or pushed, a removed document is gone, and
+  backing the folder up is up to you.
+
+Changing the source moves no documents. The ones in the old place stay there, and
+come back when you change the source back.
 
 A project with no `docs:` block has no docs until you ask for one: open the
 Documentation in either app and confirm, or run `shelbi docs init`. It then gets
@@ -50,7 +58,8 @@ says when it will stop. If one fails, you see which one and why, with
 
 **Settings ▸ Documentation** in either app edits the block: the source, the branch or
 folder, and Auto-sync (`sync: auto` or `manual`). It shows where the sync
-stands, with Sync now. On a project with no docs yet, its choices are what
+stands, with Sync now. For docs in Shelbi's folder it shows where the folder is
+instead. On a project with no docs yet, its choices are what
 **Set up docs** creates; nothing is written until you press it.
 
 ## The format
@@ -102,6 +111,10 @@ Three settings in the docs' `.contextstore/settings.yml` change this:
 | `renameIgnoredFiles` | File names that are never renamed, in place of the four above. |
 
 ## Sync
+
+This section is about docs in Git. With `source: state` the hub still takes every
+write and watches the folder, but there is nothing to sync, so the apps show no
+sync status and `shelbi docs sync now` fails.
 
 The hub runs one sync per project, so it works the same whether an app is open
 or not, and the TUI, the desktop app, the CLI and every agent all see one
@@ -165,7 +178,8 @@ to reload it or keep yours; with no unsaved edits it simply updates.
 
 Above the document, the toolbar shows where it is in the docs, who changed it
 last (you, an agent, or a teammate's name) and when, and a **⋮** menu with
-**Open in Editor**, **Copy Path** and **Show History**.
+**Open in Editor**, **Copy Path** and **Show History** (not with
+`source: state`, which keeps no history).
 
 </Desktop>
 

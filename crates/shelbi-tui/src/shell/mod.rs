@@ -15860,6 +15860,26 @@ mod tests {
         press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the sync lands", |st| !st.settings.docs().form().syncing());
         assert!(asked.lock().unwrap().contains(&DocsRequest::Sync(SyncOp::Now)));
+
+        // Shelbi's folder: once the hub has the docs there, only the choices
+        // and where the folder is are left.
+        cursor_to(&mut st, Item::Source(DocsSource::Folder));
+        {
+            let mut s = status.lock().unwrap();
+            (s.source, s.root) = ("state".into(), "/srv/proj/docs-state".into());
+        }
+        press(&mut st, KeyCode::Right);
+        settle_agents(&mut st, "the source saves", |st| {
+            let f = st.settings.docs().form();
+            !f.saving() && f.state_folder().is_some()
+        });
+        assert_eq!(shelbi_state::load_project("proj").unwrap().docs.unwrap().source, DocsSource::State);
+        let text = capture_screen(&mut st, "settings-docs-state");
+        assert!(text.contains("(•) Shelbi's folder") && text.contains("/srv/proj/docs-state"), "{text}");
+        for gone in ["Auto-sync", "Synced", "Sync now", "handbook"] {
+            assert!(!text.contains(gone), "{gone:?} still shows:\n{text}");
+        }
+        assert_eq!(st.settings.docs().items(), DocsSource::ALL.map(Item::Source));
     }
 
     /// Move the Issues page's cursor onto `item`.

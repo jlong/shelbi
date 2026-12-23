@@ -148,6 +148,7 @@ shelbi docs search "PIX-\d+" --regex --folder Plans
 `diff` prints the change the hub hasn't committed yet, as a unified diff
 (usually empty, since it commits within seconds). `log` lists the commits that
 changed the docs, a folder or a document (following renames), 20 by default.
+Docs with `source: state` have no history, so both exit with `3`.
 
 ```sh
 shelbi docs log Plans/auth.md -n 5
@@ -227,7 +228,8 @@ shelbi docs cp Plans/template.md Plans/billing.md
 ### rm
 
 Removes a document or folder, or one section of a document with `--section`.
-Removed files stay in the docs' history (`shelbi docs log`).
+Removed files stay in the docs' history (`shelbi docs log`), except with
+`source: state`, which has none.
 
 ```sh
 shelbi docs rm Plans/old.md
@@ -263,6 +265,9 @@ Last synced:  2026-11-27T10:42:13-08:00
 `sync now` commits, pulls and pushes at once and waits for it. `sync pause`
 stops syncing on the clock until `sync resume`; changes are still kept.
 
+With `source: state` there is nothing to sync: `sync` prints the source and the
+folder, and `now`, `pause` and `resume` exit with `3`.
+
 ### resolve
 
 A document edited here and elsewhere in a way the merge can't combine is held:
@@ -296,7 +301,9 @@ Sets the project's docs up: writes the project YAML's `docs:` block, then has
 the hub create the docs. With no flags it's the orphan branch `docs/planning`
 (or what the block already says). `--branch` picks another orphan branch;
 `--source folder` uses a folder of the repo, `docs` unless `--path` names
-another (relative to the repo's root, inside it). `--branch` alone implies
+another (relative to the repo's root, inside it); `--source state` uses a plain
+folder Shelbi keeps on this machine, with no repo, history or sync, and takes
+neither `--branch` nor `--path`. `--branch` alone implies
 `--source branch` and `--path` alone `--source folder`. Flags left out keep
 what the block says, so running it again changes only what you pass. A branch
 git won't take, or a path outside the repo, is refused (exit 3) before
@@ -307,4 +314,5 @@ shelbi docs init                       # the orphan branch docs/planning
 shelbi docs init --branch docs         # another orphan branch
 shelbi docs init --source folder       # the repo's docs/ folder
 shelbi docs init --path handbook       # the repo's handbook/ folder
+shelbi docs init --source state        # Shelbi's own folder, no repo needed
 ```

@@ -3982,7 +3982,8 @@ impl Run {
     /// that answers with a fixed status: set up on its orphan branch and
     /// synced 2 minutes ago (`settings-docs`); a project with no docs yet
     /// (`settings-docs-setup`); a folder whose last sync failed, its pull
-    /// request open and a refused folder typed (`settings-docs-folder`).
+    /// request open and a refused folder typed (`settings-docs-folder`);
+    /// Shelbi's folder, with no sync (`settings-docs-state`).
     /// `SHELBI_VISUAL_ONLY=settings-docs` renders just these.
     fn settings_docs(&mut self) {
         use crate::views::settings_nav::SettingsPage;
@@ -3995,8 +3996,22 @@ impl Run {
             "settings-docs-setup-progress",
             "settings-docs-setup-failed",
             "settings-docs-folder",
+            "settings-docs-state",
         ] {
             let (block, status) = match screen {
+                "settings-docs-state" => (
+                    Some(DocsConfig {
+                        source: DocsSource::State,
+                        ..DocsConfig::default()
+                    }),
+                    DocsStatus {
+                        set_up: true,
+                        state: SyncState::Synced,
+                        source: "state".into(),
+                        root: "/Users/jlong/.shelbi/projects/shelbi/docs-state".into(),
+                        ..DocsStatus::not_set_up()
+                    },
+                ),
                 "settings-docs" => (
                     Some(DocsConfig {
                         source: DocsSource::Branch,

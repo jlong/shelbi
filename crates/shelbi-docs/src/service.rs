@@ -22,6 +22,9 @@
 //!   Only a write that comes through here does: a file edited outside Shelbi,
 //!   and one a pull brought in, keep the name they came with, since whoever
 //!   made the change has the file open under it.
+//! - **Without git** ([`Layout::plain`]): writes, the watcher and names work
+//!   the same; nothing is committed, pulled or pushed, there is no history,
+//!   and the status stays [`SyncStatus::Synced`].
 //! - **Status** ([`SyncStatus`]) is announced whenever it changes.
 //!
 //! Std threads only, matching the daemon.
@@ -248,7 +251,7 @@ struct Shared {
 
 /// The removals an undo can still restore, newest last, at most
 /// [`TRASH_KEEP`]. In memory only: a hub restart forgets them (the docs'
-/// history still has every committed version).
+/// history, for docs in git, still has every committed version).
 #[derive(Default)]
 struct Trash {
     next: u64,
@@ -317,6 +320,7 @@ impl DocsService {
         let (engine, setup) =
             Engine::setup_reporting(spec.layout.clone(), &spec.name, &spec.conflicts_file, &spec.git_env, report)?;
         let root = spec.layout.docs_root();
+        let git = spec.layout.is_git();
         let has_conflicts = !engine.conflicts().is_empty();
         let shared = Arc::new(Shared {
             root: root.clone(),
@@ -332,7 +336,7 @@ impl DocsService {
                 by: Default::default(),
                 watched_at: None,
                 last_rescan: Instant::now(),
-                sync_requested: setup == Setup::Created,
+                sync_requested: setup == Setup::Created && git,
                 paused: false,
                 last_pull: None,
                 active_until: None,
@@ -399,6 +403,7 @@ impl DocsService {
     /// The uncommitted change under docs-relative `path` (the whole docs
     /// when `None`), as a unified diff.
     pub fn diff(&self, path: Option<&str>) -> Result<String, OpError> {
+        self.needs_history()?;
         let engine = lock(&self.shared.engine);
         if let Some(p) = path {
             self.refuse_moved(&engine, p)?;
@@ -409,11 +414,25 @@ impl DocsService {
     /// The commits that touched `path` (the whole docs when `None`), newest
     /// first, at most `limit`.
     pub fn log(&self, path: Option<&str>, limit: usize) -> Result<Vec<crate::sync::history::CommitInfo>, OpError> {
+        self.needs_history()?;
         let engine = lock(&self.shared.engine);
         if let Some(p) = path {
             self.refuse_moved(&engine, p)?;
         }
         Ok(engine.log(path, limit)?)
+    }
+
+    /// Whether the docs live in git: without it there is no history, and
+    /// nothing to sync.
+    pub fn is_git(&self) -> bool {
+        self.shared.layout.is_git()
+    }
+
+    fn needs_history(&self) -> Result<(), OpError> {
+        if self.is_git() {
+            return Ok(());
+        }
+        Err(OpError::Invalid(NO_HISTORY.into()))
     }
 
     /// Where the document or folder that was at docs-relative `path` is now;
@@ -449,8 +468,11 @@ impl DocsService {
     }
 
     /// Sync now (commit, pull, push), even when paused or manual, and wait
-    /// up to `timeout` for it to finish.
+    /// up to `timeout` for it to finish. Nothing for docs outside git.
     pub fn sync_now(&self, timeout: Duration) -> StatusReport {
+        if !self.is_git() {
+            return self.status();
+        }
         {
             let mut s = lock(&self.shared.sched);
             // A sync already running may have read the files before the
@@ -715,7 +737,8 @@ impl DocsService {
     }
 
     /// Remove a document or folder. Nothing goes to the platform trash: the
-    /// docs' history keeps every committed version.
+    /// docs' history keeps every committed version (docs outside git keep
+    /// none).
     pub fn remove(&self, path: &str, source: ChangeSource) -> Result<(), OpError> {
         let abs = self.resolve_path(path)?;
         if abs == self.shared.root {
@@ -1097,7 +1120,7 @@ impl Shared {
         if changed.is_empty() {
             return;
         }
-        if source != ChangeSource::Pull {
+        if source != ChangeSource::Pull && self.layout.is_git() {
             // Who made it was noted under the engine lock (`note_by`).
             let mut s = lock(&self.sched);
             // A running cycle clears `dirty_at` when it ends if it still holds
@@ -1265,7 +1288,8 @@ fn run(shared: &Shared) {
             shared.settle_titles(false);
             continue;
         }
-        let clocked = shared.auto && !s.paused;
+        let git = shared.layout.is_git();
+        let clocked = shared.auto && !s.paused && git;
         let commit_due = s.dirty_at.filter(|_| clocked).map(|at| at + t.commit_delay);
         let interval = if s.active_until.is_some_and(|until| until > now) {
             t.pull_active
@@ -1277,7 +1301,7 @@ fn run(shared: &Shared) {
         } else {
             None
         };
-        if s.sync_requested || commit_due.is_some_and(|d| now >= d) || pull_due.is_some_and(|d| now >= d) {
+        if (s.sync_requested && git) || commit_due.is_some_and(|d| now >= d) || pull_due.is_some_and(|d| now >= d) {
             s.sync_requested = false;
             s.running = true;
             let mark = s.dirty_at;
@@ -1373,6 +1397,9 @@ fn scan(root: &Path) -> HashMap<String, u64> {
     }
     out
 }
+
+/// Why docs outside git answer no history.
+pub const NO_HISTORY: &str = "these docs have no history: they're kept in Shelbi's project state folder, not in git";
 
 /// Why a document isn't at the path it was asked for.
 const NAMED_AFTER_TITLE: &str = "a document's file is named after its title";

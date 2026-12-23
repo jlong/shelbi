@@ -456,6 +456,39 @@ fn init_writes_the_block_and_the_hub_sets_the_docs_up() {
     assert!(out.starts_with("The docs were already set up on the orphan branch team-docs."), "{out}");
 }
 
+/// `source: state` for a project whose folder is no git repository: the docs
+/// are set up and edited, with no history and no sync.
+#[test]
+fn state_docs_need_no_repo_and_have_no_history_or_sync() {
+    let mut fx = Fixture::new("state");
+    let yaml = fx.home.join("projects/demo.yaml");
+    let plain = fx.root.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    let text = text
+        .replace("docs:\n  source: branch\n  sync: manual\n", "")
+        .replace(&*fx.root.join("hub").to_string_lossy(), &plain.to_string_lossy());
+    std::fs::write(&yaml, text).unwrap();
+    fx.start_daemon();
+
+    assert_eq!(fx.code(&["init", "--source", "state", "--branch", "x"]), 3);
+    let out = fx.ok(&["init", "--source", "state"]);
+    assert!(out.starts_with("The docs are set up in Shelbi's project state folder."), "{out}");
+    assert!(std::fs::read_to_string(&yaml).unwrap().contains("docs:\n  source: state\n"));
+    let dir = fx.home.join("projects/demo/docs-state");
+    assert!(dir.join("README.md").is_file() && !dir.join(".git").exists());
+
+    fx.ok(&["new", "Plans/", "--title", "Auth", "--content", "Short-lived tokens."]);
+    assert!(std::fs::read_to_string(dir.join("Plans/auth.md")).unwrap().contains("Short-lived tokens."));
+    assert!(fx.ok(&["search", "tokens"]).contains("Plans/auth.md"));
+    let status = fx.ok(&["sync"]);
+    assert!(status.contains("no history or sync") && !status.contains("Status:"), "{status}");
+    for refused in [&["log"][..], &["diff"], &["sync", "now"], &["sync", "pause"]] {
+        assert_eq!(fx.code(refused), 3, "{refused:?}");
+    }
+    assert!(!plain.join(".git").exists());
+}
+
 mod common;
 use common::tmp_dir;
 

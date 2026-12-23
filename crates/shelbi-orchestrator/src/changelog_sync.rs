@@ -79,7 +79,7 @@ pub fn spec_for(project: &Project, config: &ChangelogConfig) -> Result<ServiceSp
         .worktree_branch()
         .ok_or_else(|| "a changelog in Shelbi's state folder has nothing to sync".to_string())?;
     if let Some(docs) = &project.docs {
-        if docs.worktree_branch() == branch {
+        if docs.worktree_branch() == Some(branch) {
             return Err(format!(
                 "the changelog can't use `{branch}`: the project's docs are on that branch; pick another"
             ));

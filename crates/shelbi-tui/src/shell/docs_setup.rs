@@ -153,7 +153,9 @@ impl DocsPage {
                 let mut items = Vec::new();
                 for source in SOURCES {
                     items.push(SetupItem::Choice(source));
-                    items.push(SetupItem::Field(source));
+                    if model::field_label(source).is_some() {
+                        items.push(SetupItem::Field(source));
+                    }
                 }
                 items.push(SetupItem::SetUp);
                 items
@@ -397,11 +399,14 @@ impl DocsPage {
                     Some(SetupItem::Choice(source)),
                 ));
             }
+            let Some(label) = model::field_label(source) else {
+                continue;
+            };
             let field_focused = self.setup_focus == SetupItem::Field(source);
             let error = self.setup.field_error(source);
             let fw = w.saturating_sub(4);
             rows.push((
-                indent(textbox::label(model::field_label(source), field_focused, false, fw)),
+                indent(textbox::label(label, field_focused, false, fw)),
                 Some(SetupItem::Field(source)),
             ));
             let text = self.setup.text(source).to_string();

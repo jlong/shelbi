@@ -12,6 +12,9 @@
 //! (`~/.shelbi/projects/<name>/docs/`) already exists; anything else gets
 //! one only from [`DocsRequest::Init`].
 //!
+//! Docs with `source: state` are a plain directory ([`state_docs_dir`]): the
+//! same service keeps them, with no git repository, history or sync.
+//!
 //! Every change and status the services report goes two places: a line on
 //! `events.log` (`docs_changed project=… paths=… source=…`,
 //! `docs_status project=… status=…`) and a push to subscribed clients on
@@ -84,7 +87,7 @@ impl Slot {
 /// What a start in progress is doing.
 #[derive(Debug, Clone)]
 struct Starting {
-    /// Setting the docs up (their worktree isn't there yet), not only opening
+    /// Setting the docs up (they aren't there yet), not only opening
     /// them.
     creating: bool,
     /// Where the setup is, once its first step has begun.
@@ -199,6 +202,14 @@ pub fn docs_dir(project: &str) -> Result<PathBuf, String> {
     Ok(moved_from_legacy(&dir, LEGACY_WORKTREE, "docs"))
 }
 
+/// The directory `source: state` docs live in: `<project dir>/docs-state/`.
+/// Not `docs/`, the git modes' worktree, so switching the source never mixes
+/// the two or finds the other's files in its way.
+pub fn state_docs_dir(project: &str) -> Result<PathBuf, String> {
+    let dir = shelbi_state::project_dir(project).map_err(|e| e.to_string())?;
+    Ok(dir.join("docs-state"))
+}
+
 fn conflicts_file(project: &str) -> Result<PathBuf, String> {
     let dir = shelbi_state::project_dir(project).map_err(|e| e.to_string())?;
     Ok(moved_from_legacy(&dir, LEGACY_CONFLICTS_FILE, "docs-conflicts.json"))
@@ -307,17 +318,20 @@ pub(crate) fn hub_checkout(project: &Project) -> Result<PathBuf, String> {
 /// The service spec for `project`'s docs as `config` describes it.
 pub fn spec_for(project: &Project, config: &DocsConfig) -> Result<ServiceSpec, String> {
     config.validate().map_err(|e| e.to_string())?;
-    let repo = hub_checkout(project)?;
-    let worktree = docs_dir(&project.name)?;
-    let layout = match (config.source, config.folder()) {
-        (DocsSource::Folder, Some(folder)) => {
-            Layout::folder(repo, worktree, config.worktree_branch(), folder, project.base_branch())
+    let layout = match config.worktree_branch() {
+        // No repository is needed, nor a local machine to have one on.
+        None => Layout::plain(state_docs_dir(&project.name)?),
+        Some(branch) => {
+            let (repo, worktree) = (hub_checkout(project)?, docs_dir(&project.name)?);
+            match config.folder() {
+                Some(folder) => Layout::folder(repo, worktree, branch, folder, project.base_branch()),
+                None => Layout::branch(repo, worktree, branch),
+            }
         }
-        _ => Layout::branch(repo, worktree, config.worktree_branch()),
     };
     let pull_requests: Option<Arc<dyn shelbi_docs::sync::pr::PullRequests>> = match config.source {
         DocsSource::Folder => Some(Arc::new(shelbi_docs::sync::pr::GhPullRequests::docs(shelbi_core::gh_cli::command))),
-        DocsSource::Branch => None,
+        DocsSource::Branch | DocsSource::State => None,
     };
     Ok(ServiceSpec {
         layout,
@@ -396,7 +410,7 @@ fn service(project: &str, need: Need) -> Result<Found, String> {
         }
     }
     let spec = spec_for(&loaded, &config)?;
-    let creating = !spec.layout.worktree.join(".git").exists();
+    let creating = !spec.layout.is_set_up();
     if creating && need == Need::Status && slot.backing_off() {
         // The end of a failed setup is announced, and clients answer that by
         // asking for the status: trying again here would never stop.
@@ -457,7 +471,7 @@ impl Start {
         let sink = Arc::new(HubSink {
             project: self.project.clone(),
         });
-        let remote = if self.creating {
+        let remote = if self.creating && spec.layout.is_git() {
             shelbi_state::git_host::origin_label(self.git_host, &spec.layout.repo)
         } else {
             String::new()
@@ -732,6 +746,8 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
             )
         }),
         DocsRequest::Open { path } => open(svc, project, path),
+        // A client showing the docs says so whatever their source.
+        DocsRequest::Sync(op) if op != SyncOp::Active && !svc.is_git() => Err(OpError::Invalid(NO_SYNC.into())),
         DocsRequest::Sync(op) => {
             match op {
                 SyncOp::Now => {
@@ -761,6 +777,9 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
         _ => op_failure(e),
     })
 }
+
+/// Why docs outside git refuse a sync.
+const NO_SYNC: &str = "there's nothing to sync: these docs are kept in Shelbi's project state folder, not in git";
 
 /// The failure for a document that isn't at `path` any more.
 fn moved_failure(path: &str, to: String) -> DocsReply {
@@ -1079,10 +1098,7 @@ pub fn status_reply(report: &StatusReport, source_kind: DocsSource) -> DocsStatu
         conflicts: report.conflicts.clone(),
         paused: report.paused,
         auto: report.auto,
-        source: match source_kind {
-            DocsSource::Branch => "branch".into(),
-            DocsSource::Folder => "folder".into(),
-        },
+        source: source_kind.as_str().into(),
         branch: report.branch.clone(),
         root: report.root.to_string_lossy().into_owned(),
         last_synced: report.last_synced.clone(),
@@ -1617,6 +1633,68 @@ pub(crate) mod tests {
         }
         assert_eq!(said.first().map(String::as_str), Some("setting-up"), "{said:?}");
         assert!(said.iter().any(|s| s != "setting-up"), "the end is announced too: {said:?}");
+        stop_all();
+    }
+
+    /// `source: state` docs need no repository, nor a machine with one: the
+    /// hub keeps them in the project's state folder and answers everything but
+    /// history and sync.
+    #[test]
+    fn state_docs_work_without_a_repo_and_refuse_history_and_sync() {
+        let _home = crate::test_lock::isolated_home();
+        let home = PathBuf::from(std::env::var_os("SHELBI_HOME").unwrap());
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::write(
+            home.join("projects/demo.yaml"),
+            "name: Demo\nrepo: /nowhere/at/all\ndefault_branch: main\n\
+             orchestrator:\n  runner: claude\n\
+             agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+             machines:\n  - name: far\n    kind: ssh\n    host: far.invalid\n    work_dir: /nowhere\n\
+             docs:\n  source: state\n",
+        )
+        .unwrap();
+        let ok = |req: DocsRequest| match answer("demo", req) {
+            DocsReply::Status(s) => s,
+            other => panic!("{other:?}"),
+        };
+        let s = ok(DocsRequest::Init);
+        assert!(s.set_up && !s.in_git(), "{s:?}");
+        assert_eq!((s.source.as_str(), s.branch.as_str(), s.state), ("state", "", SyncState::Synced));
+        let root = state_docs_dir("demo").unwrap();
+        assert_eq!(std::path::Path::new(&s.root), root);
+        assert!(root.ends_with("demo/docs-state") && root.join("README.md").is_file());
+        assert!(!docs_dir("demo").unwrap().exists(), "no worktree is made");
+
+        let new = DocsRequest::New {
+            path: "Plans/".into(),
+            title: Some("Auth".into()),
+            content: None,
+            by: shelbi_app::docs::Author::Agent,
+        };
+        match answer("demo", new) {
+            DocsReply::Saved { path, .. } => assert_eq!(path, "Plans/auth.md"),
+            other => panic!("{other:?}"),
+        }
+        assert!(root.join("Plans/auth.md").is_file());
+
+        for (req, why) in [
+            (DocsRequest::Log { path: None, limit: 5 }, "no history"),
+            (DocsRequest::Diff { path: None }, "no history"),
+            (DocsRequest::Sync(SyncOp::Now), "nothing to sync"),
+            (DocsRequest::Sync(SyncOp::Pause), "nothing to sync"),
+            (DocsRequest::Sync(SyncOp::Resume), "nothing to sync"),
+        ] {
+            match answer("demo", req.clone()) {
+                DocsReply::Failed(f) => {
+                    assert_eq!(f.kind, FailureKind::Invalid, "{req:?}");
+                    assert!(f.message.contains(why), "{req:?}: {}", f.message);
+                }
+                other => panic!("{req:?}: {other:?}"),
+            }
+        }
+        // A client showing the docs still gets the status.
+        assert!(ok(DocsRequest::Sync(SyncOp::Active)).set_up);
+        assert!(ok(DocsRequest::Status).set_up);
         stop_all();
     }
 

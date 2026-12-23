@@ -80,14 +80,17 @@ pub fn card_selector(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => "docs-setup-branch",
         DocsSource::Folder => "docs-setup-folder",
+        DocsSource::State => "docs-setup-state",
     }
 }
 
-/// A choice's field's selector (its error line is `{field}-error`).
-pub fn field_selector(source: DocsSource) -> &'static str {
+/// A choice's field's selector (its error line is `{field}-error`). `None`
+/// for one with no field.
+pub fn field_selector(source: DocsSource) -> Option<&'static str> {
     match source {
-        DocsSource::Branch => "docs-setup-branch-field",
-        DocsSource::Folder => "docs-setup-folder-field",
+        DocsSource::Branch => Some("docs-setup-branch-field"),
+        DocsSource::Folder => Some("docs-setup-folder-field"),
+        DocsSource::State => None,
     }
 }
 
@@ -116,7 +119,7 @@ impl DocsSetupView {
     pub fn new(store: Store, ask: Ask, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = DocsOnboarding::new();
         let mut subscriptions = Vec::new();
-        let fields = SOURCES.map(|source| {
+        let fields = [DocsSource::Branch, DocsSource::Folder].map(|source| {
             let text = state.text(source).to_string();
             let input = cx.new(|cx| {
                 let mut s = InputState::new(window, cx);
@@ -152,11 +155,12 @@ impl DocsSetupView {
         self.ask = ask;
     }
 
-    /// `source`'s field.
-    pub fn input(&self, source: DocsSource) -> &Entity<InputState> {
+    /// `source`'s field, when it has one.
+    pub fn input(&self, source: DocsSource) -> Option<&Entity<InputState>> {
         match source {
-            DocsSource::Branch => &self.fields[0],
-            DocsSource::Folder => &self.fields[1],
+            DocsSource::Branch => Some(&self.fields[0]),
+            DocsSource::Folder => Some(&self.fields[1]),
+            DocsSource::State => None,
         }
     }
 
@@ -165,7 +169,9 @@ impl DocsSetupView {
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for source in SOURCES {
             let text = self.state.text(source).to_string();
-            let input = self.input(source).clone();
+            let Some(input) = self.input(source).cloned() else {
+                continue;
+            };
             if input.read(cx).value() != text.as_str() {
                 input.update(cx, |s, cx| s.set_value(text, window, cx));
             }
@@ -175,8 +181,9 @@ impl DocsSetupView {
     pub fn get_started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.get_started();
         // The chosen field takes the keys, so Return sets up at once.
-        let focus = self.input(self.state.source()).read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        if let Some(focus) = self.input(self.state.source()).map(|i| i.read(cx).focus_handle(cx)) {
+            window.focus(&focus, cx);
+        }
         cx.notify();
     }
 
@@ -470,41 +477,12 @@ impl DocsSetupView {
     }
 
     /// A choice's card: the radio, the title, the line under it, and its
-    /// field with its error.
+    /// field (when it has one) with its error.
     fn render_choice(&self, source: DocsSource, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let st = &self.state;
         let picked = st.source() == source;
         let id = card_selector(source);
-        let (input, focused) = input_field(
-            self.input(source),
-            Some(model::placeholder(source).into()),
-            true,
-            window,
-            cx,
-        );
-        let error = st.field_error(source);
-        let field = if error.is_some() {
-            controls::invalid_field(input, focused, theme)
-        } else {
-            controls::field(input, focused, theme)
-        };
-        let field_id = field_selector(source);
-        let field_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
-            .pt(px(8.0))
-            .child(
-                div()
-                    .w(px(52.0))
-                    .flex_none()
-                    .type_style(Type::SmallMedium)
-                    .text_color(theme.foreground)
-                    .child(model::field_label(source)),
-            )
-            .child(field.w(px(controls::FIELD_W)).debug_selector(move || field_id.into()));
-        let error = error.map(|e| error_line(format!("{field_id}-error"), &e, theme).pl(px(64.0)));
+        let field = self.render_field(source, theme, window, cx).into_iter().flatten();
         let tint = |of: gpui::Hsla| theme.check_fill.opacity(of.a);
         div()
             .id(id)
@@ -537,9 +515,49 @@ impl DocsSetupView {
                     .gap(px(2.0))
                     .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(model::option_title(source)))
                     .child(div().type_style(Type::Small).text_color(theme.muted).child(model::option_body(source)))
-                    .child(field_row)
-                    .children(error),
+                    .children(field),
             )
             .into_any_element()
+    }
+
+    /// A choice's field with its label, and its error under it.
+    fn render_field(
+        &self,
+        source: DocsSource,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<AnyElement>> {
+        let (input, focused) = input_field(
+            self.input(source)?,
+            Some(model::placeholder(source).into()),
+            true,
+            window,
+            cx,
+        );
+        let error = self.state.field_error(source);
+        let field = if error.is_some() {
+            controls::invalid_field(input, focused, theme)
+        } else {
+            controls::field(input, focused, theme)
+        };
+        let field_id = field_selector(source)?;
+        let field_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .pt(px(8.0))
+            .child(
+                div()
+                    .w(px(52.0))
+                    .flex_none()
+                    .type_style(Type::SmallMedium)
+                    .text_color(theme.foreground)
+                    .child(model::field_label(source)?),
+            )
+            .child(field.w(px(controls::FIELD_W)).debug_selector(move || field_id.into()));
+        let error = error.map(|e| error_line(format!("{field_id}-error"), &e, theme).pl(px(64.0)));
+        Some([field_row.into_any_element()].into_iter().chain(error.map(|e| e.into_any_element())).collect())
     }
 }

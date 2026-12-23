@@ -629,7 +629,7 @@ fn a_setup_already_running_shows_until_the_docs_are_there() {
     let mut page = DocsPage::new("proj", shelbi_app::settings::store::Disk::store("proj"), ask_of(&docs));
     page.open();
     settle(&mut page);
-    assert_eq!(page.status_line(chrono::Utc::now()).to_string(), "● Setting up");
+    assert_eq!(page.status_line(chrono::Utc::now()).unwrap().to_string(), "● Setting up");
     let screen = drawn(&mut page, 100, 40, true);
     assert!(screen.contains(TITLE) && !screen.contains(INTRO_TITLE), "{screen}");
     assert!(screen.contains("Checking GitHub for docs/planning…") && screen.contains("  Create the docs branch"), "{screen}");
@@ -667,7 +667,7 @@ fn a_project_without_docs_walks_the_first_run_and_sets_them_up() {
     let mut page = DocsPage::new("proj", shelbi_app::settings::store::Disk::store("proj"), ask_of(&docs));
     page.open();
     settle(&mut page);
-    assert_eq!(page.status_line(chrono::Utc::now()).to_string(), "○ Not set up");
+    assert_eq!(page.status_line(chrono::Utc::now()).unwrap().to_string(), "○ Not set up");
     assert!(page.setup_state().loaded(), "the project's config read");
     assert!(drawn(&mut page, 100, 40, true).contains(INTRO_TITLE));
     assert!(drawn(&mut page, 40, 20, false).contains("Set them up in the main area."));
@@ -803,20 +803,64 @@ fn opening_a_project_without_docs_sets_nothing_up() {
 #[test]
 fn the_status_line_says_the_state_and_how_long_ago() {
     let (docs, mut page) = opened();
-    assert_eq!(page.status_line(chrono::Utc::now()).to_string(), "● Synced");
+    assert_eq!(page.status_line(chrono::Utc::now()).unwrap().to_string(), "● Synced");
     let now = chrono::Utc::now();
     let mut status = docs.lock().unwrap().status();
     status.last_synced = Some((now - chrono::Duration::minutes(2)).to_rfc3339());
     page.status = Some(status.clone());
-    assert_eq!(page.status_line(now).to_string(), "● Synced · 2m ago");
+    assert_eq!(page.status_line(now).unwrap().to_string(), "● Synced · 2m ago");
     status.state = SyncState::Conflict;
     status.conflicts = vec!["a.md".into()];
     page.status = Some(status.clone());
-    assert_eq!(page.status_line(now).to_string(), "● Conflict (1) · 2m ago");
+    assert_eq!(page.status_line(now).unwrap().to_string(), "● Conflict (1) · 2m ago");
     status.state = SyncState::Error("no network".into());
     status.last_synced = None;
     page.status = Some(status);
-    assert_eq!(page.status_line(now).to_string(), "● Error: no network");
+    assert_eq!(page.status_line(now).unwrap().to_string(), "● Error: no network");
+}
+
+/// Docs in Shelbi's folder don't sync, so the tree says nothing about it.
+#[test]
+fn docs_outside_git_have_no_status_line() {
+    let (docs, mut page) = opened();
+    assert!(drawn(&mut page, 40, 20, false).contains("● Synced"));
+    let mut status = docs.lock().unwrap().status();
+    status.source = "state".into();
+    page.status = Some(status);
+    assert_eq!(page.status_line(chrono::Utc::now()), None);
+    let screen = drawn(&mut page, 40, 20, false);
+    assert!(screen.contains("Plans") && !screen.contains("Synced"), "{screen}");
+}
+
+/// Shelbi's folder is a choice with no field: Down goes from it to the button.
+#[test]
+fn the_first_run_sets_up_docs_in_shelbis_folder() {
+    use super::setup::SetupItem;
+    use shelbi_core::DocsSource;
+    let lock = crate::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = shelbi_app::settings::agents::fixture::Home::new("tui-docs-state", "proj", lock);
+    let docs = Arc::new(Mutex::new(FakeDocs::sample()));
+    docs.lock().unwrap().set_up = false;
+    let mut page = DocsPage::new("proj", shelbi_app::settings::store::Disk::store("proj"), ask_of(&docs));
+    page.open();
+    settle(&mut page);
+    page.handle_tree_key(key(KeyCode::Enter));
+    assert!(drawn(&mut page, 100, 44, true).contains("( ) Shelbi’s folder for the project"));
+    for _ in 0..4 {
+        page.handle_tree_key(key(KeyCode::Down));
+    }
+    assert_eq!(page.setup_focus(), SetupItem::Choice(DocsSource::State));
+    page.handle_tree_key(ch(' '));
+    assert!(drawn(&mut page, 100, 44, true).contains("(●) Shelbi’s folder for the project"));
+    page.handle_tree_key(key(KeyCode::Down));
+    assert_eq!(page.setup_focus(), SetupItem::SetUp);
+    page.handle_tree_key(key(KeyCode::Enter));
+    settle(&mut page);
+    let block = shelbi_state::load_project("proj").unwrap().docs.expect("the docs: block");
+    assert_eq!((block.source, block.branch, block.path), (DocsSource::State, None, None));
+    assert_eq!(page.doc_path(), Some("README.md"));
 }
 
 #[test]

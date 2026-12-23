@@ -68,6 +68,9 @@ impl Engine {
     /// next commit is the rename alone.
     pub fn note_rename(&mut self, from: &str, to: &str) {
         self.note_move(Move::new(from, to));
+        if !self.layout.is_git() {
+            return;
+        }
         match self.renames.uncommitted.iter_mut().find(|m| m.to == from) {
             Some(earlier) => earlier.to = to.to_string(),
             None => self.renames.uncommitted.push(Move::new(from, to)),
@@ -126,7 +129,7 @@ impl Engine {
 
     /// What the commit that took `path` away renamed it to.
     fn renamed_in_history(&self, path: &str) -> Option<String> {
-        if !path.ends_with(".md") {
+        if !path.ends_with(".md") || !self.layout.is_git() {
             return None;
         }
         // Committed and not on disk: deleted, just not committed yet.

@@ -45,8 +45,11 @@ fn home(tag: &str) -> crate::settings::agents::fixture::Home {
 fn the_copy_matches_the_wireframe() {
     assert_eq!(INTRO_TITLE, "Your project’s docs");
     assert_eq!(CHOOSE_TITLE, "Where do you want to store your docs?");
-    assert_eq!(SOURCES.map(option_title), ["A separate branch in this repo", "A folder in the repo"]);
-    assert_eq!(SOURCES.map(field_label), ["Branch", "Folder"]);
+    assert_eq!(
+        SOURCES.map(option_title),
+        ["A separate branch in this repo", "A folder in the repo", "Shelbi’s folder for the project"]
+    );
+    assert_eq!(SOURCES.map(field_label), [Some("Branch"), Some("Folder"), None]);
     let state = DocsOnboarding::new();
     assert_eq!(state.text(DocsSource::Branch), "docs/planning");
     assert_eq!(state.text(DocsSource::Folder), "docs/");
@@ -70,6 +73,10 @@ fn the_steps_go_forward_and_back_keeping_the_choices() {
     assert_eq!(state.source(), DocsSource::Branch);
     state.step_source(-1);
     assert_eq!(state.source(), DocsSource::Branch, "the arrows stop at the ends");
+    for _ in 0..3 {
+        state.step_source(1);
+    }
+    assert_eq!(state.source(), DocsSource::State, "at both of them");
 }
 
 #[test]
@@ -171,6 +178,30 @@ fn set_up_docs_writes_the_folder_block() {
     assert_eq!(block.source, DocsSource::Folder);
     assert_eq!(block.path.as_deref(), Some("docs"), "the default `docs/` names the folder plainly");
     assert_eq!(block.branch, None);
+}
+
+/// Shelbi's folder has nothing to fill in, and a bad value typed for another
+/// choice doesn't hold it up.
+#[test]
+fn set_up_docs_writes_the_state_block() {
+    let _home = home("docs-onb-state");
+    let store = store::Disk::store("docs-onb-state");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let ask = hub(asked.clone(), Arc::new(Mutex::new(None)));
+
+    let mut state = DocsOnboarding::new();
+    drain(&mut state, store.as_ref(), &ask);
+    state.get_started();
+    state.set_text(DocsSource::Branch, "has space");
+    state.choose(DocsSource::State);
+    state.set_text(DocsSource::State, "ignored");
+    assert_eq!((state.text(DocsSource::State), state.field_error(DocsSource::State)), ("", None));
+    assert!(state.set_up());
+    drain(&mut state, store.as_ref(), &ask);
+    assert!(state.finished());
+    let block = shelbi_state::load_project("docs-onb-state").unwrap().docs.unwrap();
+    assert_eq!((block.source, block.branch, block.path), (DocsSource::State, None, None));
+    assert!(asked.lock().unwrap().contains(&DocsRequest::Init));
 }
 
 #[test]

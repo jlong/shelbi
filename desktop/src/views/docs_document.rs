@@ -31,7 +31,8 @@
 //! by you / an agent / <git author> · 2m ago" (the document's last commit,
 //! whose `Shelbi-By` trailer says who, or a change seen since), and ⋯ with
 //! Open in Editor (this machine's file, in the user's editor), Copy Path
-//! (the docs path `shelbi docs` takes) and Show History (its commits).
+//! (the docs path `shelbi docs` takes) and Show History (its commits; not for
+//! docs outside git, which have none).
 
 use std::time::Instant;
 
@@ -395,10 +396,16 @@ impl DocsView {
         cx.notify();
     }
 
+    /// Whether the docs live in git, which their history and sync come from
+    /// (until the hub's status says they don't).
+    pub(super) fn in_git(&self) -> bool {
+        !matches!(&self.status, Some(Ok(s)) if !s.in_git())
+    }
+
     /// Who last changed the open document: its last commit, unless a
     /// change seen since is newer.
     pub(super) fn read_updated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.open.clone() else {
+        let Some(path) = self.open.clone().filter(|_| self.in_git()) else {
             return;
         };
         let req = DocsRequest::Log {
@@ -707,8 +714,9 @@ impl DocsView {
         let panel = match menu {
             DocMenu::Actions => {
                 let items: Vec<AnyElement> = DocAction::ALL
-                    .iter()
-                    .map(|&action| {
+                    .into_iter()
+                    .filter(|&action| action != DocAction::ShowHistory || self.in_git())
+                    .map(|action| {
                         let id = SharedString::from(format!("docs-doc-menu-{}", action.slug()));
                         let base = match self.doc_action_refusal(action) {
                             Some(why) => style::disabled_menu_item(id, &theme).tooltip(style::tooltip(why)),

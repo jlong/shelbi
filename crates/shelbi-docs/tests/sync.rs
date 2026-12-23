@@ -798,3 +798,56 @@ mod over_ssh {
         assert!(fx.origin_file("docs/planning", "README.md").is_some());
     }
 }
+
+/// Docs in a plain directory: set up with starter files, written, renamed and
+/// watched as any docs are, with no git command, no history and nothing to
+/// sync. The directory is inside a repo here, which must stay untouched.
+#[test]
+fn a_plain_directory_keeps_docs_with_no_history_and_no_sync() {
+    let fx = Fixture::new();
+    let dir = fx.hub().join("state/docs-state");
+    let head = fx.git(&fx.hub(), &["rev-parse", "HEAD"]);
+    let spec = || fx.spec(Layout::plain(&dir), true);
+    // A hold left by docs that were in git before isn't these docs'.
+    let holds = fx.root.join("home/projects/demo/docs-conflicts.json");
+    std::fs::create_dir_all(holds.parent().unwrap()).unwrap();
+    let held = r#"{"conflicts":[{"path":"README.md","detected_at":"2026-11-27T00:00:00Z"}]}"#;
+    std::fs::write(&holds, held).unwrap();
+
+    let (said, end) = reported(spec());
+    assert_eq!(end, Ok(Setup::Created));
+    assert_eq!(said, vec![(vec![SetupStep::StarterFiles], 0)], "no remote to check, no branch to make");
+    let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
+    assert!(readme.starts_with("# Demo\n") && !readme.contains("in sync"), "{readme}");
+    assert!(dir.join(".contextstore/settings.yml").is_file());
+
+    let sink = Arc::new(Recorder::default());
+    let (svc, again) = DocsService::start(spec(), sink.clone()).unwrap();
+    assert_eq!(again, Setup::Existing);
+    assert!(!svc.is_git());
+    svc.write("Plans/first.md", "# First\n", Save::Replace, ChangeSource::Agent).unwrap();
+    let saved = svc.write("Plans/first.md", "# Second\n", Save::Replace, ChangeSource::Agent).unwrap();
+    assert_eq!(saved.path, "Plans/second.md", "a title names its file here too");
+    assert_eq!(svc.moved_to("Plans/first.md").as_deref(), Some("Plans/second.md"));
+    assert_eq!(svc.moved_to("Plans/never.md"), None);
+    std::fs::write(dir.join("Plans/outside.md"), "# Outside\n").unwrap();
+    wait_for("the watched edit", SYNC, || {
+        sink.changes.lock().unwrap().iter().any(|(p, _)| p.contains(&"Plans/outside.md".to_string()))
+    });
+
+    // Past the commit delay nothing is waiting, and every sync is a no-op.
+    std::thread::sleep(fast().commit_delay * 2);
+    svc.touch_active();
+    let status = svc.sync_now(SYNC);
+    assert_eq!((status.status, status.last_synced, status.conflicts), (SyncStatus::Synced, None, Vec::new()));
+    assert!(sink.statuses.lock().unwrap().iter().all(|s| *s == SyncStatus::Synced), "never pending");
+    for refused in [svc.diff(None).map(|_| ()), svc.log(Some("README.md"), 5).map(|_| ())] {
+        assert!(matches!(&refused, Err(shelbi_docs::service::OpError::Invalid(why)) if why.contains("no history")), "{refused:?}");
+    }
+
+    drop(svc);
+    assert!(!dir.join(".git").exists());
+    assert_eq!(fx.git(&fx.hub(), &["rev-parse", "HEAD"]), head, "nothing committed to the repo around it");
+    assert_eq!(fx.git(&fx.hub(), &["diff", "--cached", "--name-only"]), "", "nor staged");
+    assert_eq!(std::fs::read_to_string(&holds).unwrap(), held, "the other source's holds are left alone");
+}

@@ -318,7 +318,7 @@ fn the_toolbar_names_the_last_change_and_its_menu_copies_the_path_and_lists_the_
 
     t.click("docs-doc-more");
     assert_eq!(t.read(|v| v.doc_menu().cloned()), Some(DocMenu::Actions));
-    assert!(t.drawn("docs-doc-menu-open-in-editor"));
+    assert!(t.drawn("docs-doc-menu-open-in-editor") && t.drawn("docs-doc-menu-show-history"));
     t.click("docs-doc-menu-copy-path");
     assert_eq!(t.cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(DOC));
     assert_eq!(t.read(|v| v.doc_menu().cloned()), None);
@@ -330,6 +330,24 @@ fn the_toolbar_names_the_last_change_and_its_menu_copies_the_path_and_lists_the_
     assert_eq!(commits.len(), 2);
     assert!(t.drawn("docs-history"));
     assert!(t.asked().iter().any(|r| matches!(r, DocsRequest::Log { limit, .. } if *limit > 1)));
+}
+
+/// Docs in Shelbi's folder have no commits and no sync: the menu has no Show
+/// History, the hub isn't asked for a log, and there's no sync line.
+#[gpui::test]
+fn docs_outside_git_show_no_history_and_no_sync(cx: &mut TestAppContext) {
+    let mut hub = FakeHub::sample();
+    if let Some(status) = hub.status.as_mut() {
+        status.source = "state".into();
+    }
+    let mut t = T::open(cx, hub);
+    t.open_doc();
+    t.cx.run_until_parked();
+    t.click("docs-doc-more");
+    assert!(t.drawn("docs-doc-menu-open-in-editor") && t.drawn("docs-doc-menu-copy-path"));
+    assert!(!t.drawn("docs-doc-menu-show-history"));
+    assert!(!t.drawn("docs-footer") && !t.drawn("docs-sync-status"));
+    assert!(!t.asked().iter().any(|r| matches!(r, DocsRequest::Log { .. })), "{:?}", t.asked());
 }
 
 #[gpui::test]

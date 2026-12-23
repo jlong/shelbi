@@ -3,7 +3,7 @@
 //!
 //! ```yaml
 //! docs:
-//!   source: branch        # branch | folder
+//!   source: branch        # branch | folder | state
 //!   branch: docs/planning # source: branch
 //!   path: docs            # source: folder (relative to the repo root)
 //!   sync: auto            # auto | manual
@@ -15,6 +15,10 @@
 //! - **`folder`**: a folder of the main repo, [`DEFAULT_DOCS_PATH`] unless
 //!   set. Edits land on the rolling [`DOCS_EDIT_BRANCH`] (its own hub
 //!   worktree, at the same place), with one rolling PR.
+//! - **`state`**: a plain directory in Shelbi's project state,
+//!   `~/.shelbi/projects/<name>/docs-state/`, on the project's machine only.
+//!   It needs no git repository, and has no history and no sync: `branch`,
+//!   `path` and `sync` don't apply to it.
 //!
 //! A project with no block has no docs until one is asked for (the Documentation
 //! opened in a client, or `shelbi docs init`); it then gets `branch` mode.
@@ -58,19 +62,32 @@ pub struct DocsConfig {
 
 impl DocsConfig {
     /// The branch the docs' worktree has checked out: the orphan branch in
-    /// `branch` mode, the rolling [`DOCS_EDIT_BRANCH`] in `folder` mode.
-    pub fn worktree_branch(&self) -> &str {
+    /// `branch` mode, the rolling [`DOCS_EDIT_BRANCH`] in `folder` mode, none
+    /// in `state` mode (no worktree).
+    pub fn worktree_branch(&self) -> Option<&str> {
         match self.source {
-            DocsSource::Branch => self.branch.as_deref().unwrap_or(DEFAULT_DOCS_BRANCH),
-            DocsSource::Folder => DOCS_EDIT_BRANCH,
+            DocsSource::Branch => Some(self.branch.as_deref().unwrap_or(DEFAULT_DOCS_BRANCH)),
+            DocsSource::Folder => Some(DOCS_EDIT_BRANCH),
+            DocsSource::State => None,
+        }
+    }
+
+    /// Where the docs live, in words: "the orphan branch docs/planning",
+    /// "the repo folder docs/", "Shelbi's project state folder".
+    pub fn describe(&self) -> String {
+        match self.source {
+            DocsSource::Branch => format!("the orphan branch {}", self.branch.as_deref().unwrap_or(DEFAULT_DOCS_BRANCH)),
+            DocsSource::Folder => format!("the repo folder {}/", self.folder().unwrap_or(DEFAULT_DOCS_PATH)),
+            DocsSource::State => "Shelbi's project state folder".to_string(),
         }
     }
 
     /// The docs' folder inside the worktree: `None` in `branch` mode (the
-    /// whole worktree), the repo folder in `folder` mode.
+    /// whole worktree) and `state` mode (no worktree), the repo folder in
+    /// `folder` mode.
     pub fn folder(&self) -> Option<&str> {
         match self.source {
-            DocsSource::Branch => None,
+            DocsSource::Branch | DocsSource::State => None,
             DocsSource::Folder => Some(
                 self.path
                     .as_deref()
@@ -177,16 +194,25 @@ pub enum DocsSource {
     Branch,
     /// A folder of the main repo, edited through a rolling PR branch.
     Folder,
+    /// A plain directory in Shelbi's project state: no git, so no history
+    /// and no sync.
+    State,
 }
 
 impl DocsSource {
-    pub const ALL: [DocsSource; 2] = [DocsSource::Branch, DocsSource::Folder];
+    pub const ALL: [DocsSource; 3] = [DocsSource::Branch, DocsSource::Folder, DocsSource::State];
+
+    /// Whether the docs live in git, which their history and sync come from.
+    pub fn is_git(self) -> bool {
+        self != DocsSource::State
+    }
 
     /// Its word in the YAML.
     pub fn as_str(self) -> &'static str {
         match self {
             DocsSource::Branch => "branch",
             DocsSource::Folder => "folder",
+            DocsSource::State => "state",
         }
     }
 }
@@ -198,8 +224,10 @@ impl std::str::FromStr for DocsSource {
         match s.trim().to_ascii_lowercase().as_str() {
             "branch" => Ok(DocsSource::Branch),
             "folder" => Ok(DocsSource::Folder),
+            "state" => Ok(DocsSource::State),
             _ => Err(format!(
-                "unknown docs source `{s}`: use `branch` (an orphan branch of the repo) or `folder` (a folder of the repo)"
+                "unknown docs source `{s}`: use `branch` (an orphan branch of the repo), `folder` (a folder of the \
+                 repo) or `state` (Shelbi's project state folder, with no history or sync)"
             )),
         }
     }
@@ -263,7 +291,7 @@ mod tests {
         let cfg: DocsConfig = yaml_serde::from_str("{}").unwrap();
         assert_eq!(cfg.source, DocsSource::Branch);
         assert_eq!(cfg.sync, DocsSyncMode::Auto);
-        assert_eq!(cfg.worktree_branch(), "docs/planning");
+        assert_eq!(cfg.worktree_branch(), Some("docs/planning"));
         assert_eq!(cfg.folder(), None);
     }
 
@@ -272,16 +300,30 @@ mod tests {
         let cfg: DocsConfig = yaml_serde::from_str("source: folder\npath: /handbook/\nsync: manual\n").unwrap();
         assert_eq!(cfg.source, DocsSource::Folder);
         assert_eq!(cfg.sync, DocsSyncMode::Manual);
-        assert_eq!(cfg.worktree_branch(), DOCS_EDIT_BRANCH);
+        assert_eq!(cfg.worktree_branch(), Some(DOCS_EDIT_BRANCH));
         assert_eq!(cfg.folder(), Some("handbook"));
         let default: DocsConfig = yaml_serde::from_str("source: folder\n").unwrap();
         assert_eq!(default.folder(), Some("docs"));
     }
 
+    /// `state` mode has no branch or repo folder, whatever the block still
+    /// says for another source.
+    #[test]
+    fn state_mode_is_outside_git() {
+        let cfg: DocsConfig = yaml_serde::from_str("source: state\n").unwrap();
+        assert_eq!(cfg.source, DocsSource::State);
+        assert!(!cfg.source.is_git() && DocsSource::Branch.is_git() && DocsSource::Folder.is_git());
+        assert_eq!((cfg.worktree_branch(), cfg.folder()), (None, None));
+        assert_eq!(cfg.describe(), "Shelbi's project state folder");
+        let cfg: DocsConfig = yaml_serde::from_str("source: state\nbranch: docs\npath: handbook\n").unwrap();
+        assert_eq!((cfg.worktree_branch(), cfg.folder()), (None, None));
+        assert!(yaml_serde::to_string(&cfg).unwrap().starts_with("source: state\n"));
+    }
+
     #[test]
     fn a_named_branch_is_kept() {
         let cfg: DocsConfig = yaml_serde::from_str("branch: docs\n").unwrap();
-        assert_eq!(cfg.worktree_branch(), "docs");
+        assert_eq!(cfg.worktree_branch(), Some("docs"));
         let text = yaml_serde::to_string(&cfg).unwrap();
         assert!(!text.contains("path"), "{text}");
     }
@@ -304,7 +346,7 @@ mod tests {
     fn an_unknown_source_or_sync_names_the_choices() {
         let err = yaml_serde::from_str::<DocsConfig>("source: git\n").unwrap_err().to_string();
         assert!(err.contains("unknown docs source `git`"), "{err}");
-        assert!(err.contains("`branch`") && err.contains("`folder`"), "{err}");
+        assert!(err.contains("`branch`") && err.contains("`folder`") && err.contains("`state`"), "{err}");
         let err = yaml_serde::from_str::<DocsConfig>("sync: sometimes\n").unwrap_err().to_string();
         assert!(err.contains("unknown docs sync `sometimes`") && err.contains("`manual`"), "{err}");
         // The words read in any case.
