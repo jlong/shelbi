@@ -1,0 +1,43 @@
+## Shelbi workflow — full reference: https://shelbi.dev/docs/configuration/workflow
+## Statuses are reference-only (id + owner + optional agent); each status's
+## display name & category live in workflows/statuses.yaml. Commented blocks
+## below are optional: uncomment to enable.
+
+## An issue on this workflow hands off a written result instead of a branch:
+## https://shelbi.dev/docs/guides/understanding-workflows/research
+## The transitions run nothing. They are listed so that a Shelbi too old to
+## know `produces:` still treats the file the same way, so keep them.
+
+name: research
+description: 'Questions, investigations and plans: hands off a written result, with no branch, PR or merge.'
+produces: result
+statuses:
+- id: backlog
+  owner: user
+  agent: orchestrator
+- id: todo
+  owner: agent
+  agent: orchestrator
+- id: in-progress
+  owner: agent
+  agent: developer
+- id: review
+  owner: user
+- id: done
+  owner: user
+- id: canceled
+  owner: user
+transitions:
+- from: in-progress
+  to: review
+- from: review
+  to: done
+
+## Stable id a new task lands in. Defaults to the first status when unset.
+#initial_status: backlog
+
+## How long a task on this workflow should stay active when it is started
+## without `--estimate` (`45m`, `2h`, `1h30m`). Past it the hub tells the
+## orchestrator the task is overdue. Unset: no estimate.
+#default_estimate: 2h
+

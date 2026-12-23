@@ -1,0 +1,149 @@
+---
+title: Research
+order: 35
+summary: The shipped research workflow. An issue on it hands off a written result instead of a branch, so you can put questions, investigations, and plans on the board and review the answer with nothing to merge.
+---
+
+Not every issue ends in a pull request. "Why did signups drop on Tuesday?",
+"Which queue should we use?" and "Plan the billing rewrite" end in an answer.
+The **`research`** workflow is for those: the worker hands off a written
+result, you read it where a diff would be, and accepting it merges nothing.
+
+Every new project ships `workflows/research.yaml`, next to
+[`task` and `subtask`](/docs/guides/getting-started/workflows#shipped-workflows).
+A project created before Shelbi shipped it doesn't get the file on its own; see
+[Adding it to an existing project](#adding-it-to-an-existing-project).
+
+## The workflow
+
+```yaml
+# workflows/research.yaml
+name: research
+description: 'Questions, investigations and plans: hands off a written result, with no branch, PR or merge.'
+produces: result
+statuses:
+  - { id: backlog,     owner: user,  agent: orchestrator }
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review,      owner: user }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+transitions:
+  - { from: in-progress, to: review }
+  - { from: review,      to: done }
+```
+
+[`produces: result`](/docs/configuration/workflow#produces) is the line that
+matters. It changes three things:
+
+- **Starting the issue cuts no branch.** The workspace checks out your base
+  branch, freshly fetched, with no branch of its own. The worker can read the
+  code and run tools there.
+- **The handoff needs a result, and refuses changes.** The worker writes
+  `.shelbi/result.md` before its ready marker. If the workspace has commits or
+  changed files, the issue stays in progress and the worker is told why.
+  Nothing is deleted.
+- **Review opens a card, not a review workspace.** There is no server to boot
+  and no diff to read.
+
+The two transitions run nothing. They are listed for a Shelbi too old to know
+`produces:`, which reads the transitions instead. Keep them if teammates might
+be on an older version.
+
+## Asking for research
+
+Tell the orchestrator what you want to know. It sees the workflow and its
+description, so naming it is enough:
+
+```text
+Use the research workflow to find out why the nightly import got slower
+this month. I want a cause and a recommendation, not a fix.
+```
+
+Or create the issue yourself:
+
+```sh
+shelbi issue add "Why did the nightly import get slower?" \
+  --workflow research --status todo \
+  -d "Compare this month's runs with last month's. Name the cause, show the evidence, and recommend a fix. Don't change any code."
+```
+
+Say what a finished answer looks like. "Look into the import" gets you notes;
+"name the cause, show the evidence, recommend a fix" gets you something to
+accept or send back.
+
+## What you get back
+
+The first line of the result is its summary, and shows on the issue's row in
+the sidebar:
+
+```
+ READY FOR REVIEW
+ ▸ Why did the nightly import get slower?
+   ✓ The import re-reads every file since the 4 March change to `scan()`.
+```
+
+Open the row to read the whole result, its outcome (`succeeded`, `failed` or
+`partial`) and its links. Then:
+
+- **Accept** moves the issue to done.
+- **Send Back…** asks for a reason and returns it to the worker. Its next
+  answer is saved as another round, and the earlier ones stay readable.
+
+`shelbi issue result <id>` prints the same text in a terminal. If the issue
+lives in GitHub or Linear, the result is also posted there as a comment. See
+[the result](/docs/configuration/workflow#the-result) for the file format and
+[reviewing a result](/docs/configuration/workflow#reviewing-a-result) for the
+card.
+
+<Callout type="note" title="Long writing belongs in the docs">
+
+A plan or a design is worth keeping after the issue is done. Ask for it in the
+project's [docs](/docs/concepts/docs), and the result links to it:
+`docs:Plans/billing-rewrite.md`. You review the short result, and follow the
+link for the rest.
+
+</Callout>
+
+<Callout type="warning" title="A result is as public as its issue">
+
+On a public GitHub repository, the result comment is public too. To keep
+research on your own machine, add `tracked: false` to the workflow. Its issues
+then stay on Shelbi's own board. See
+[`tracked`](/docs/configuration/workflow#tracked).
+
+</Callout>
+
+## With Zen Mode on
+
+[Zen Mode](/docs/concepts/zen-mode) can accept research for you. It reads the
+whole result and anything it links to, checks it against what the issue asked
+for, and accepts it or sends it back. It never accepts a `failed` or `partial`
+result. To keep every result for yourself, say so under **Results** in the
+project's `zenmode.md`.
+
+## When the answer is "change the code"
+
+A research issue can't grow a branch halfway through. Accept the result, then
+file the work on `task` and point it at the answer:
+
+```sh
+shelbi issue add "Stop re-reading unchanged files in the nightly import" \
+  --workflow task --depends-on why-did-the-nightly-import-get-slower
+```
+
+## Adding it to an existing project
+
+Save the file above as `<config-root>/workflows/research.yaml`
+(`~/.shelbi/projects/<name>/workflows/`, or `<repo>/.shelbi/workflows/` for a
+project that keeps its settings in the repo). The orchestrator can do it for
+you: "Add the shipped research workflow to this project." If your project has
+no `canceled` status in
+[`statuses.yaml`](/docs/configuration/statuses), leave that line out.
+
+## See also
+
+- [Deployment](/docs/guides/understanding-workflows/deployment): the same
+  kind of handoff, for shipping a revision that already exists.
+- [Work with no branch](/docs/configuration/workflow#work-with-no-branch): the
+  reference for everything above.

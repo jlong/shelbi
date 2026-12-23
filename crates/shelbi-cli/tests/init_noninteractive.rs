@@ -716,10 +716,15 @@ fn yes_mode_picks_up_a_committed_config_and_fails_clearly_without_one() {
     assert!(created.status.success(), "stdout:\n{}\nstderr:\n{}", created.stdout, created.stderr);
     let clone_home = temp.path().join("clone-home");
     assert!(first.join(".shelbi/project.yaml").is_file(), "`--mode in-repo` wrote the committed half");
+    // The new project got `research`. The team doesn't use it, and a clone's
+    // pick-up isn't a new project, so it doesn't put it back.
+    let research = first.join(".shelbi/workflows/research.yaml");
+    fs::remove_file(&research).expect("a new project ships `research`");
     let picked = run_init(&first, &clone_home, &bin, &["init", "-y"]);
     assert!(picked.status.success(), "stdout:\n{}\nstderr:\n{}", picked.stdout, picked.stderr);
     assert!(picked.stdout.contains("picked up `teamproj`"), "stdout:\n{}", picked.stdout);
     assert!(clone_home.join("projects/teamproj/local.yaml").is_file());
+    assert!(!research.exists(), "stdout:\n{}", picked.stdout);
 
     // `--pick-up` with nothing committed says so and writes nothing.
     let repo = temp.path().join("bare");

@@ -1402,9 +1402,63 @@ pub fn subtask_workflow() -> Workflow {
     }
 }
 
+/// The shipped research workflow: a question, an investigation or a plan, whose
+/// issues hand off a written result (`produces: result`) with **no branch,
+/// commit, PR or merge**.
+///
+/// Its two forward edges are declared with nothing to run. `produces: result`
+/// needs no `transitions:`, but a Shelbi from before that key ignores it and
+/// reads the edges instead: a block where none pushes, opens a PR or merges
+/// means the same thing there ([`Workflow::inferred_produces`]), while a missing
+/// block would refuse the handoff for having no commits.
+///
+/// `review` names no agent and no tags, because a result opens as a card, not
+/// on a review workspace. It sets no `git:` block, so the workspace checks out
+/// the project's own base. Serialized to `workflows/research.yaml` when a
+/// project is created; see `Plans/standalone-project-workflows.md`.
+pub fn research_workflow() -> Workflow {
+    let status = |id: &str, name: &str, category, owner, agent: Option<&str>| Status {
+        id: id.into(),
+        name: name.into(),
+        category,
+        owner,
+        agent: agent.map(Into::into),
+        tags: Vec::new(),
+    };
+    Workflow {
+        name: crate::RESEARCH_WORKFLOW_NAME.to_string(),
+        description: Some(
+            "Questions, investigations and plans: hands off a written result, with no branch, PR or merge."
+                .to_string(),
+        ),
+        produces: Some(Produces::Result),
+        requires: Vec::new(),
+        statuses: vec![
+            status("backlog", "Backlog", StatusCategory::Backlog, Owner::User, Some("orchestrator")),
+            status("todo", "Todo", StatusCategory::Ready, Owner::Agent, Some("orchestrator")),
+            status("in-progress", "In Progress", StatusCategory::Active, Owner::Agent, Some("developer")),
+            status("review", "Review", StatusCategory::Handoff, Owner::User, None),
+            status("done", "Done", StatusCategory::Done, Owner::User, None),
+            status("canceled", "Canceled", StatusCategory::Archived, Owner::User, None),
+        ],
+        initial_status: None,
+        transitions: Some(vec![
+            transition("in-progress", "review", &[]),
+            transition("review", "done", &[]),
+        ]),
+        required_params: Vec::new(),
+        git: None,
+        zen: None,
+        review: None,
+        default_estimate: None,
+        tracked: true,
+    }
+}
+
 /// Build a [`Transition`] with just `from`/`to`/`actions` set — the shipped
 /// workflows declare no `target:`, `run:`, or `ready:` overrides, so this
-/// keeps [`task_workflow`] / [`subtask_workflow`] readable.
+/// keeps [`task_workflow`] / [`subtask_workflow`] / [`research_workflow`]
+/// readable.
 fn transition(from: &str, to: &str, actions: &[TransitionAction]) -> Transition {
     Transition {
         from: from.to_string(),

@@ -10,10 +10,11 @@ shelbi workflow <SUBCOMMAND> [OPTIONS]
 
 `shelbi workflow` manages the YAML files that declare the statuses an issue moves
 through, who owns each one, and which git side-effects fire on each transition.
-`shelbi init` ships two workflows: `task`, the review-gated default track
-(`Backlog → Todo → In Progress → Review → Done → Canceled`), and `subtask`, a
+`shelbi init` ships three workflows: `task`, the review-gated default track
+(`Backlog → Todo → In Progress → Review → Done → Canceled`), `subtask`, a
 piece of a parent task that squash-merges into the parent's branch with no PR or
-review. The project's `default_workflow:` (set to `task` at init) picks the one
+review, and [`research`](/docs/guides/understanding-workflows/research), which
+hands off a written result with no branch. The project's `default_workflow:` (set to `task` at init) picks the one
 new issues use. The legacy name `default` is an alias that resolves to `task`
 when the project has no `default.yaml`. These subcommands list and edit the
 shipped workflows alongside any custom ones you add.
@@ -23,7 +24,7 @@ Workflow files live at `<config-root>/workflows/<name>.yaml`. `<config-root>` is
 [global mode](/docs/concepts/config-modes), `<repo>/.shelbi/` in in-repo mode.
 A file's basename is its name; the in-file `name:` field must match. Most
 projects never touch this command. Reach for it when you want a second
-pipeline: a docs-only flow, a research track that never opens PRs, a
+pipeline: a docs-only flow, a [deployment](/docs/guides/understanding-workflows/deployment), a
 feature-stacking flow off a long-lived branch.
 
 Every subcommand accepts the global `-p / --project <PROJECT>` flag, omitted
@@ -43,6 +44,7 @@ column means the workflow is a file on disk. A multi-line description prints
 verbatim over several lines.
 
 ```text
+  research             6 statuses     Questions, investigations and plans: hands off a written result, with no branch, PR or merge.
   subtask              5 statuses     A piece of a parent task, squash-merged into the parent's branch with no PR or review.
   task                 6 statuses     Branch work with a review gate: the default track shipped with every project.
 ```
@@ -53,6 +55,7 @@ the tracker) or `local` (kept on Shelbi's board). See
 [`tracked`](/docs/configuration/workflow#tracked).
 
 ```text
+  research             6 statuses     tracked  Questions, investigations and plans: hands off a written result, with no branch, PR or merge.
   subtask              5 statuses     local    A piece of a parent task, squash-merged into the parent's branch with no PR or review.
   task                 6 statuses     tracked  Branch work with a review gate: the default track shipped with every project.
 ```

@@ -66,7 +66,7 @@ pub use model::{
     DEFAULT_DISK_LOW_FREE_GIB, DEFAULT_DISK_TARGET_CAP_GIB,
     DEFAULT_ISSUE_REFRESH_SECS, DEFAULT_LINEAR_REFRESH_SECS, DEFAULT_WORKFLOW_NAME, GIB, HEARTBEAT_DEFAULT, ISSUE_MOVED_KEY, ISSUE_MOVED_LOCAL, ISSUE_RANK_KEY, KNOWN_OPTIONAL_TASK_FIELDS,
     LOCAL_PROJECT_FIELDS,
-    MAX_TASK_ID_LEN, SHARED_PROJECT_FIELDS, SUBTASK_WORKFLOW_NAME, TASK_WORKFLOW_NAME,
+    MAX_TASK_ID_LEN, RESEARCH_WORKFLOW_NAME, SHARED_PROJECT_FIELDS, SUBTASK_WORKFLOW_NAME, TASK_WORKFLOW_NAME,
 };
 pub use opencode::{
     efforts_for_variants, opencode_fallback_dialog_signatures, opencode_orchestrator_session_id,
@@ -97,7 +97,7 @@ pub use shell::shell_escape;
 pub use statuses::{default_project_statuses, ProjectStatus, ProjectStatuses, TrackerName};
 pub use system_memory::{format_bytes_short, recommended_workspace_count, total_memory_bytes};
 pub use workflow::{
-    default_workflow, substitute_review_url, subtask_workflow, task_workflow, InlineIdentityField,
+    default_workflow, research_workflow, substitute_review_url, subtask_workflow, task_workflow, InlineIdentityField,
     Owner, Produces, Requirement, ResolvedReviewRecipe, ReviewServe, Status as WorkflowStatus, StatusCategory, Transition,
     TransitionAction, Workflow, WorkflowZenConfig,
 };

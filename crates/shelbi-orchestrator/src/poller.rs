@@ -4522,9 +4522,10 @@ fn verify_handoff_or_refuse(
     false
 }
 
-/// True when a ready handoff has no git work to do: the task's workflow produces
-/// no branch ([`Workflow::produces_no_branch`]) and the branch is confirmed to
-/// carry nothing over its base. Anything short of that answers `false`, which
+/// True when a ready handoff has no git work to do: the task's workflow says
+/// `produces: result`, so it was never cut a branch, or it produces no branch
+/// ([`Workflow::produces_no_branch`]) by inference and its branch is confirmed
+/// to carry nothing over its base. Anything short of that answers `false`, which
 /// keeps the normal rebase and push, so a workflow whose worker did commit still
 /// publishes its work.
 fn handoff_has_no_branch_work(
@@ -4537,6 +4538,13 @@ fn handoff_has_no_branch_work(
 ) -> bool {
     if !workflow.produces_no_branch() {
         return false;
+    }
+    // There is no branch to ask git about, and asking about a missing one reads
+    // as "can't tell", which would push it and hold the handoff for good. A
+    // commit on the detached checkout was already refused with the result
+    // ([`crate::result_handoff::check_result_handoff`]).
+    if crate::branch::workflow_has_no_branch(Some(workflow)) {
+        return true;
     }
     let Ok(branch) = crate::branch::branch_name_for_task(project, Some(workflow), task) else {
         return false;
@@ -13407,6 +13415,30 @@ statuses:
         assert_eq!(result_lines("deploy", "status=saved round=1 outcome=succeeded"), 1);
         // A local issue keeps its result on the hub: no comment to post.
         assert!(shelbi_state::results::pending_comments("demo").is_empty());
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_branchless_issues_result_is_handed_off_with_no_rebase_or_push() {
+        // What dispatch leaves for a `produces: result` issue: the base checked
+        // out detached, and no branch by the name the issue would have had.
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let (project, wt, home) = result_fixture("detached", RESULT_WORKFLOW);
+        assert!(git_in(&wt, &["checkout", "-q", "--detach", "main"]).status.success());
+        assert!(git_in(&wt, &["branch", "-q", "-D", "shelbi/deploy"]).status.success());
+        write_worktree_result(&wt, "deploy", "Deployed v1.8.2.\n");
+        write_marker(&project, "deploy\n");
+
+        handoff_tick(&project);
+        let events = task_events("deploy");
+        assert_eq!(column_of("deploy"), Column::review(), "{events:?}");
+        assert!(!events.iter().any(|l| l.contains(" push ") || l.contains(" rebase ")), "{events:?}");
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);

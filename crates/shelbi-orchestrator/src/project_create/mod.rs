@@ -1045,7 +1045,10 @@ fn scaffold_project(resolved: &ResolvedProjectRoot, plan: &NewProject, out: &mut
     // Held from the collision check through the last write.
     let _scaffold_lock = run_stage(out, ScaffoldStage::Config, |out| scaffold_config(resolved, plan, out))?;
     run_stage(out, ScaffoldStage::Agents, |out| scaffold_agents(&resolved.name, plan.defaults.runner, out))?;
-    run_stage(out, ScaffoldStage::Workflows, |out| scaffold_workflows(&resolved.name, out))?;
+    run_stage(out, ScaffoldStage::Workflows, |out| {
+        let written = shelbi_state::scaffold_new_project_workflows(&resolved.name).map_err(|e| anyhow!(e))?;
+        scaffold_workflows(&resolved.name, &written, out)
+    })?;
     // Disclose and install the context-scoped default-branch commit guard
     // now, with the user's knowledge: this is the consented install. Project
     // open only *refreshes* an already-installed hook, so it's never created
@@ -1209,11 +1212,12 @@ fn scaffold_config(
     Ok(scaffold_lock)
 }
 
-/// [`ScaffoldStage::Workflows`]: the workflows and statuses, then the rest of
-/// the project-wide scaffold (Zen policy, PR template, changelog template,
-/// shared preamble).
-fn scaffold_workflows(project: &str, out: &mut dyn ScaffoldReporter) -> Result<()> {
-    for path in shelbi_state::scaffold_project_workflow(project).map_err(|e| anyhow!(e))? {
+/// [`ScaffoldStage::Workflows`], after its caller `written` the workflow files
+/// (a new project starts with one more than a picked-up one is given): the
+/// statuses, then the rest of the project-wide scaffold (Zen policy, PR
+/// template, changelog template, shared preamble).
+fn scaffold_workflows(project: &str, written: &[PathBuf], out: &mut dyn ScaffoldReporter) -> Result<()> {
+    for path in written {
         out.note(&format!("✓ wrote project workflow: {}", path.display()));
     }
     let statuses_path = shelbi_state::statuses_path(project).map_err(|e| anyhow!(e))?;
@@ -1821,6 +1825,8 @@ mod tests {
         let workflow = shelbi_state::workflow_path("acme", shelbi_core::TASK_WORKFLOW_NAME).unwrap();
         let subtask =
             shelbi_state::workflow_path("acme", shelbi_core::SUBTASK_WORKFLOW_NAME).unwrap();
+        let research =
+            shelbi_state::workflow_path("acme", shelbi_core::RESEARCH_WORKFLOW_NAME).unwrap();
         let statuses = shelbi_state::statuses_path("acme").unwrap();
         let settings = shelbi_state::config_project_dir("acme")
             .unwrap()
@@ -1864,6 +1870,7 @@ mod tests {
             .collect();
         assert!(tail.contains(&&format!("✓ wrote project workflow: {}", workflow.display())));
         assert!(tail.contains(&&format!("✓ wrote project workflow: {}", subtask.display())));
+        assert!(tail.contains(&&format!("✓ wrote project workflow: {}", research.display())));
         assert!(tail.contains(&&format!("✓ wrote project statuses: {}", statuses.display())));
         assert!(tail.contains(&&format!("✓ wrote Zen policy: {}", zen.display())));
         assert!(tail.contains(&&format!("✓ wrote PR template: {}", pr.display())));
@@ -1974,7 +1981,11 @@ mod tests {
                     assert!(agents.join("developer").is_dir(), "agents before Agents is checked");
                 }
                 ScaffoldStage::Workflows => {
-                    for wf in [shelbi_core::TASK_WORKFLOW_NAME, shelbi_core::SUBTASK_WORKFLOW_NAME] {
+                    for wf in [
+                        shelbi_core::TASK_WORKFLOW_NAME,
+                        shelbi_core::SUBTASK_WORKFLOW_NAME,
+                        shelbi_core::RESEARCH_WORKFLOW_NAME,
+                    ] {
                         assert!(shelbi_state::workflow_path(slug, wf).unwrap().is_file());
                     }
                     assert!(shelbi_state::statuses_path(slug).unwrap().is_file());

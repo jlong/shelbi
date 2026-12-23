@@ -24,7 +24,7 @@
 //! Try Again, which asks for the same project as an [`Attempt::Retry`]. Once
 //! it's created the wizard moves on to screen 04 ([`Screen::Created`]) with
 //! the new project's identity and the workflows it was created with
-//! ([`created_workflows`]), and waits there for Okay before the host opens
+//! ([`Wizard::created_workflows`]), and waits there for Okay before the host opens
 //! it. Opening is a step of its own ([`Wizard::opening`]): a failure there
 //! ([`Wizard::open_failed`]) keeps screen 04 and its Okay retries the open,
 //! never the creation.
@@ -75,7 +75,11 @@ pub const SETTINGS_INTRO: &str =
     "Choose how Shelbi stores settings, agent instructions, and workflows for this project.";
 pub const CREATING_TITLE: &str = "Setting your project up for Shelbi";
 pub const CREATED_TITLE: &str = "You’re all set!";
+/// Screen 04's line for a new project, and for a picked-up one, which has one
+/// workflow fewer ([`Wizard::created_workflows`]).
 pub const CREATED_INTRO: &str =
+    "Three workflows have been added to your project. Workflows control how work gets done with Shelbi.";
+pub const PICKED_UP_INTRO: &str =
     "Two workflows have been added to your project. Workflows control how work gets done with Shelbi.";
 /// Screen 03's button after a failure.
 pub const RETRY_LABEL: &str = "Try Again";
@@ -89,6 +93,8 @@ pub const TASK_SUMMARY: &str =
     "Work on a feature or fix, review the result, then merge it into your project.";
 pub const SUBTASK_SUMMARY: &str =
     "Break a task into smaller pieces. Completed work merges into its parent task.";
+pub const RESEARCH_SUMMARY: &str =
+    "Answer a question or write a plan. You review a written result, with nothing to merge.";
 
 /// Screen 01's box before a folder is chosen.
 pub const CHOOSE_PROMPT: &str = "Choose your local project folder.";
@@ -249,15 +255,19 @@ pub struct OverviewStatus {
     pub category: StatusCategory,
 }
 
-/// The workflows a new project is created with, as screen 04 shows them:
-/// the shipped Task and Subtask workflows (`shelbi_core::task_workflow` and
-/// `subtask_workflow`, the definitions the scaffolder writes), their statuses
-/// named from the shipped `statuses.yaml` (`default_project_statuses`), and
-/// Task marked as the default (the project's `default_workflow`).
-pub fn created_workflows() -> Vec<WorkflowOverview> {
+/// The workflows a project starts with, as screen 04 shows them: the shipped
+/// Task, Subtask and, in a new project (not one `picked_up`, whose workflows
+/// are its own), Research. These are the definitions the scaffolder writes
+/// (`shelbi_core::task_workflow`, `subtask_workflow`, `research_workflow`),
+/// their statuses named from the shipped `statuses.yaml`
+/// (`default_project_statuses`), and Task marked as the default (the project's
+/// `default_workflow`).
+fn created_workflows(picked_up: bool) -> Vec<WorkflowOverview> {
     let catalog = shelbi_core::default_project_statuses();
+    let research = (!picked_up).then(shelbi_core::research_workflow);
     [shelbi_core::task_workflow(), shelbi_core::subtask_workflow()]
         .into_iter()
+        .chain(research)
         .map(|wf| {
             let wf = wf.clone().resolve_against(&catalog).unwrap_or(wf);
             overview(&wf)
@@ -269,6 +279,7 @@ fn overview(wf: &Workflow) -> WorkflowOverview {
     let summary = match wf.name.as_str() {
         shelbi_core::TASK_WORKFLOW_NAME => TASK_SUMMARY.to_string(),
         shelbi_core::SUBTASK_WORKFLOW_NAME => SUBTASK_SUMMARY.to_string(),
+        shelbi_core::RESEARCH_WORKFLOW_NAME => RESEARCH_SUMMARY.to_string(),
         _ => wf.description.clone().unwrap_or_default(),
     };
     WorkflowOverview {
@@ -768,6 +779,20 @@ impl Wizard {
     /// The checked folder's committed config is to be picked up.
     pub fn picking_up(&self) -> bool {
         self.offers().1 == Some(true)
+    }
+
+    /// Screen 04's cards: the workflows the project was created with.
+    pub fn created_workflows(&self) -> Vec<WorkflowOverview> {
+        created_workflows(self.picking_up())
+    }
+
+    /// Screen 04's line over them.
+    pub fn created_intro(&self) -> &'static str {
+        if self.picking_up() {
+            PICKED_UP_INTRO
+        } else {
+            CREATED_INTRO
+        }
     }
 
     /// Screen 01's look at the first commit: what to agree to, or why Git
@@ -1847,14 +1872,14 @@ mod tests {
     }
 
     #[test]
-    fn the_overview_is_the_shipped_task_and_subtask_workflows() {
+    fn the_overview_is_the_shipped_workflows() {
         use StatusCategory::*;
-        let workflows = created_workflows();
+        let workflows = created().created_workflows();
         let shape: Vec<(&str, &str, bool)> =
             workflows.iter().map(|w| (w.name.as_str(), w.title.as_str(), w.default)).collect();
-        assert_eq!(shape, [("task", "Task", true), ("subtask", "Subtask", false)]);
-        assert_eq!(CREATED_INTRO.split_whitespace().next(), Some("Two"));
-        assert_eq!(workflows.len(), 2, "the intro says two");
+        assert_eq!(shape, [("task", "Task", true), ("subtask", "Subtask", false), ("research", "Research", false)]);
+        assert!(created().created_intro().starts_with("Three "), "the intro counts them");
+        assert_eq!(workflows[2].summary, RESEARCH_SUMMARY);
         assert_eq!(workflows[0].summary, TASK_SUMMARY);
         assert_eq!(workflows[1].summary, SUBTASK_SUMMARY);
         let seq = |w: &WorkflowOverview| -> Vec<(String, StatusCategory)> {
@@ -1871,9 +1896,14 @@ mod tests {
             seq(&workflows[1]),
             owned(&[("Backlog", Backlog), ("To do", Ready), ("In progress", Active), ("Done", Done)])
         );
+        assert_eq!(seq(&workflows[2]), seq(&workflows[0]), "Research has a review too");
         // The ids are the shipped workflows' own, in their order, less the
         // way out (Canceled).
-        for (overview, shipped) in workflows.iter().zip([shelbi_core::task_workflow(), shelbi_core::subtask_workflow()]) {
+        for (overview, shipped) in workflows.iter().zip([
+            shelbi_core::task_workflow(),
+            shelbi_core::subtask_workflow(),
+            shelbi_core::research_workflow(),
+        ]) {
             let ids: Vec<&str> = overview.statuses.iter().map(|s| s.id.as_str()).collect();
             let want: Vec<&str> = shipped
                 .statuses
@@ -2222,6 +2252,11 @@ mod tests {
         let Action::Create(request) = w.primary() else { panic!("a pick-up creates from screen 01") };
         assert!(request.plan.pick_up);
         assert_eq!(w.screen(), Screen::Creating);
+        // Its workflows are the project's own: Research isn't added to them.
+        w.creation_succeeded("team");
+        let names: Vec<String> = w.created_workflows().into_iter().map(|o| o.name).collect();
+        assert_eq!(names, ["task", "subtask"]);
+        assert!(w.created_intro().starts_with("Two "));
     }
 
     #[test]

@@ -1,0 +1,221 @@
+---
+title: Deployment
+order: 36
+summary: Two recipes for putting deployments on the board. Either the agent deploys and you confirm the outcome, or the agent prepares a plan and your Accept runs the deploy. Neither one creates a branch or a commit.
+---
+
+A deployment ships a revision that already exists, so there is nothing to
+commit, push or merge. Like [research](/docs/guides/understanding-workflows/research),
+it fits a workflow that says
+[`produces: result`](/docs/configuration/workflow#produces): the issue hands
+off a written record instead of a branch.
+
+Shelbi doesn't ship a deployment workflow, because the commands differ in every
+project. This page has two you can copy. They differ in when the deploy
+happens:
+
+| | Deploy, then confirm | Approve, then deploy |
+| --- | --- | --- |
+| Who runs the deploy | The agent, while the issue is in progress | Shelbi, when you press Accept |
+| What you review | What happened | What is about to happen |
+| If the deploy fails | The result says `failed` | The issue stays in review, with the error |
+| Good for | Staging, previews, deploys that are easy to roll back | Production |
+
+You can keep both. An issue picks its workflow, so staging and production don't
+have to share one.
+
+## Deploy, then confirm
+
+The agent deploys, checks that it worked, and writes down the outcome. You read
+the record and accept it.
+
+```yaml
+# workflows/deploy.yaml
+name: deploy
+description: 'Deploys an existing revision and records the outcome. No branch, PR or merge.'
+produces: result
+statuses:
+  - { id: backlog,     owner: user,  agent: orchestrator }
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review,      owner: user }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+```
+
+Then file an issue that names the revision, the command, and how to tell that it
+worked:
+
+```sh
+shelbi issue add "Deploy v1.8.2 to staging" \
+  --workflow deploy --status todo \
+  -d "Run ./deploy.sh staging v1.8.2 from this workspace. Then check that https://staging.example.com/version answers v1.8.2. In the result, give the version that was live before and the command to roll back. If a check fails, roll back and set the outcome to failed."
+```
+
+The result you get to review:
+
+```markdown
+---
+outcome: succeeded
+links:
+  - https://staging.example.com/version
+---
+Deployed v1.8.2 to staging. The version check passes.
+
+- Previous version: v1.8.1
+- Roll back with `./deploy.sh staging v1.8.1`
+```
+
+A failed deploy still reaches review, marked `failed`, and Accept asks you to
+confirm first. To let a good deploy go straight to done, leave out the `review`
+status: a `succeeded` result then finishes the issue, and any other outcome
+stays in progress and tells the orchestrator.
+
+<Callout type="note" title="Deploy the revision by name">
+
+The workspace has your base branch checked out, not the revision you're
+shipping. Pass the revision to your deploy command, as above. If the agent does
+check out a revision that isn't on the base branch, such as a hotfix tag, its
+commits count as changes and the handoff is refused until the agent goes back
+with `git checkout --detach origin/main`. Files that a build leaves behind count
+too, unless Git ignores them.
+
+</Callout>
+
+<Callout type="warning" title="Agents need the credentials to deploy">
+
+In this shape the agent runs the deploy, so whatever your deploy command needs
+has to be available in its workspace. If you'd rather agents never hold
+production credentials, use the second shape.
+
+</Callout>
+
+## Approve, then deploy
+
+The agent works out what to ship and writes a plan. Nothing is deployed until
+you accept, and then Shelbi runs your deploy command itself.
+
+```yaml
+# workflows/release.yaml
+# shelbi: terminal edges run on hand moves
+name: release
+description: 'Prepares a deploy plan for an existing revision. Accepting it deploys. No branch, PR or merge.'
+produces: result
+statuses:
+  - { id: backlog,     owner: user,  agent: orchestrator }
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review,      owner: user }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+transitions:
+  - from: review
+    to: done
+    run:
+      - ./deploy-approved.sh
+```
+
+The [`run:`](/docs/configuration/workflow#run-ready-and-teardown) commands go
+first and decide the move. If one fails, the issue stays in review and you see
+its error, so a card in Done means the deploy command finished. The same
+happens however you accept: the Accept button, a drag on the board, or
+`shelbi issue move <id> --to done`.
+
+Keep the second comment line. It tells Shelbi that you mean these commands to
+run when a card is moved to done by hand. Without it, the orchestrator asks you
+about them.
+
+They run on the hub, in the project's own folder, not in the worker's
+workspace, which may be busy with another issue by then. The path of the result
+you approved is in `$SHELBI_RESULT`, so the command can deploy exactly what the
+plan says:
+
+```sh
+#!/bin/sh
+# deploy-approved.sh: deploy the revision an approved result names.
+set -eu
+
+revision=$(sed -n 's/^Revision: //p' "$SHELBI_RESULT" | head -n 1)
+[ -n "$revision" ] || { echo "The result has no 'Revision:' line." >&2; exit 1; }
+
+# Only ship a commit that is on the main branch.
+git fetch --quiet origin main
+commit=$(git rev-parse --verify --quiet --end-of-options "$revision^{commit}") ||
+  { echo "There is no revision '$revision'." >&2; exit 1; }
+git merge-base --is-ancestor "$commit" origin/main ||
+  { echo "'$revision' isn't on main." >&2; exit 1; }
+
+./deploy.sh production "$commit"
+```
+
+Commit both scripts and make them executable, and make sure the project folder
+has them checked out. An agent wrote the text this script reads, so it checks
+the revision before using it.
+
+The issue asks for the plan, and for the line the script looks for:
+
+```sh
+shelbi issue add "Release v1.8.2 to production" \
+  --workflow release --status todo \
+  -d "Don't deploy anything. Check that v1.8.2 is on main and that its CI passed. In the result, summarize what changes since the live version, list anything risky, and give the command to roll back. Only if it is ready to ship, add a line that reads exactly: Revision: v1.8.2"
+```
+
+And the plan you review:
+
+```markdown
+v1.8.2 is ready for production.
+
+Revision: v1.8.2
+
+- 14 commits since v1.8.1, CI green
+- One migration, `add_invoice_index`, which doesn't lock the table
+- Roll back with `./deploy.sh production v1.8.1`
+```
+
+A plan that isn't ready has no `Revision:` line, so accepting it by mistake
+deploys nothing.
+
+<Callout type="note" title="Shelbi waits for the command">
+
+Accept doesn't finish until the commands do. For a deploy that takes many
+minutes, have the script start it (a CI job, for example) and use
+[`ready:`](/docs/configuration/workflow#run-ready-and-teardown) with a
+`ready_timeout:` to wait for the new version to answer.
+
+</Callout>
+
+## With Zen Mode on
+
+[Zen Mode](/docs/concepts/zen-mode) leaves deployments for you by default, in
+both shapes:
+
+- **Deploy, then confirm.** The shipped `zenmode.md` tells Zen to accept only
+  research and planning results. A record of work done somewhere else, like a
+  deployment, waits for you even when it succeeded. To change that, edit
+  **Results** in `zenmode.md`, for example: "Deploy results for staging are
+  fine to accept."
+- **Approve, then deploy.** Zen never accepts across an edge that has `run:`
+  commands, because accepting would deploy. To allow it, set
+  [`accept_run`](/docs/configuration/workflow#zen) in that workflow:
+
+  ```yaml
+  zen:
+    accept_run: true
+  ```
+
+  Zen may then accept a `succeeded` plan after reading it, and **your deploy
+  command runs with nobody watching**. Turn it on for a workflow you'd let
+  deploy unattended, and leave it off for the rest.
+
+`accept_run` makes no difference to the first shape, which has no `run:`
+commands on its accept. In either shape, Zen never accepts a `failed` or
+`partial` result.
+
+## See also
+
+- [Research](/docs/guides/understanding-workflows/research): the shipped
+  workflow that hands off a result.
+- [Moving a card by hand](/docs/configuration/workflow#moving-a-card-by-hand):
+  which edges run when you move a card yourself.
+- [Work with no branch](/docs/configuration/workflow#work-with-no-branch): the
+  result file, and what the hub checks at handoff.

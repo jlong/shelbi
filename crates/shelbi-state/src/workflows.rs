@@ -147,14 +147,39 @@ pub fn scaffold_project_statuses(project: &str) -> Result<()> {
     atomic_write(&path, yaml.as_bytes())
 }
 
-/// Write the self-documenting default workflow files for a fresh project:
+/// Write the workflow files a project being created starts with:
+/// `research.yaml` (a written result, no branch) beside
+/// [`scaffold_project_workflow`]'s `task.yaml` and `subtask.yaml`. Returns the
+/// paths that were created.
+///
+/// `research.yaml` only goes into a project that has no workflow files yet. A
+/// project that has some existed before this call (`shelbi init` run again, or
+/// a committed `.shelbi/` someone else set up), and its workflows are its own.
+/// It is written first, so a creation that stops partway and is tried again
+/// ends with all three.
+pub fn scaffold_new_project_workflows(project: &str) -> Result<Vec<PathBuf>> {
+    let dir = workflows_dir(project)?;
+    let research = if dir.exists() && !read_raw_workflow_files(&dir)?.is_empty() {
+        None
+    } else {
+        let path = workflow_path(project, shelbi_core::RESEARCH_WORKFLOW_NAME)?;
+        atomic_write(&path, shelbi_core::scaffold::research_workflow_yaml()?.as_bytes())?;
+        Some(path)
+    };
+    let mut created = scaffold_project_workflow(project)?;
+    created.extend(research);
+    Ok(created)
+}
+
+/// Write the self-documenting workflow files every project needs:
 /// `task.yaml` (the default track, with a review gate) and `subtask.yaml`
 /// (a piece of a parent task, no PR). Each file is written **only when
 /// absent**, so a re-run preserves user edits and a half-initialized project
 /// (one file written, the other not) is completed rather than clobbered.
-/// Used by `shelbi init` and explicit migration/reload paths; normal project
-/// loads do not recreate these files when users remove them. Returns the
-/// paths that were created (empty when both already existed).
+/// Used by explicit migration/reload paths, by picking up a committed config,
+/// and by [`scaffold_new_project_workflows`]; normal project loads do not
+/// recreate these files when users remove them. Returns the paths that were
+/// created (empty when both already existed).
 pub fn scaffold_project_workflow(project: &str) -> Result<Vec<PathBuf>> {
     let files = [
         (

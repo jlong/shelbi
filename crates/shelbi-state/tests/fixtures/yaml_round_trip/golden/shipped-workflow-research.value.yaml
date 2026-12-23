@@ -1,0 +1,24 @@
+name: research
+description: 'Questions, investigations and plans: hands off a written result, with no branch, PR or merge.'
+produces: result
+statuses:
+- id: backlog
+  owner: user
+  agent: orchestrator
+- id: todo
+  owner: agent
+  agent: orchestrator
+- id: in-progress
+  owner: agent
+  agent: developer
+- id: review
+  owner: user
+- id: done
+  owner: user
+- id: canceled
+  owner: user
+transitions:
+- from: in-progress
+  to: review
+- from: review
+  to: done

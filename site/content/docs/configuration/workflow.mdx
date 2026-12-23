@@ -23,12 +23,12 @@ the filename: Shelbi resolves workflows by filename and only warns on a
 mismatch, so a mismatched `name:` shows up but won't load by that name (two
 files declaring the same `name:` fail the load).
 
-`shelbi init` writes two workflows, `task` (the project's
-[`default_workflow`](/docs/configuration/project#top-level-fields)) and
-`subtask`. A built-in `default` workflow is used only when `workflows/` has no
+`shelbi init` writes three workflows: `task` (the project's
+[`default_workflow`](/docs/configuration/project#top-level-fields)), `subtask`
+and `research`. A built-in `default` workflow is used only when `workflows/` has no
 workflow files at all, and a lingering `default` reference resolves to `task`
 when no `default.yaml` exists. See
-[shipped workflows](/docs/guides/getting-started/workflows#shipped-workflows-task-and-subtask)
+[shipped workflows](/docs/guides/getting-started/workflows#shipped-workflows)
 and [`shelbi workflow`](/docs/cli/workflow).
 
 ## Editing from Settings
@@ -223,7 +223,9 @@ To move a card without running its edge, pass `--skip-transition-actions` to
 ### Work with no branch
 
 Some issues deliver something outside the repo, like a plan written to a
-document store. Give them a workflow that says [`produces: result`](#produces).
+document store. Give them a workflow that says [`produces: result`](#produces),
+such as the shipped [`research`](/docs/guides/understanding-workflows/research)
+or one of the [deployment recipes](/docs/guides/understanding-workflows/deployment).
 Its edges can't push, open a PR, merge, or restack. `close_pr` and
 `delete_branch` only clean up, so they're fine to keep.
 

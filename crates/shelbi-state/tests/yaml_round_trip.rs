@@ -109,6 +109,7 @@ fn shipped(cases: &mut Cases) {
         ("default", scaffold::default_workflow_yaml().unwrap()),
         ("task", scaffold::task_workflow_yaml().unwrap()),
         ("subtask", scaffold::subtask_workflow_yaml().unwrap()),
+        ("research", scaffold::research_workflow_yaml().unwrap()),
     ];
     for (name, text) in workflows {
         cases.text(format!("shipped-workflow-{name}.yaml"), text.clone());

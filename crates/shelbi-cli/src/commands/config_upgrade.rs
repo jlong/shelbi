@@ -6005,6 +6005,7 @@ mod tests {
         for text in [
             shelbi_core::scaffold::task_workflow_yaml().unwrap(),
             shelbi_core::scaffold::subtask_workflow_yaml().unwrap(),
+            shelbi_core::scaffold::research_workflow_yaml().unwrap(),
         ] {
             let mut out = Vec::new();
             sniff_workflow(&e, &text, &mut out);

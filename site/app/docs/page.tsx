@@ -32,7 +32,7 @@ const guides = [
     icon: ArrowsRightLeftIcon,
     title: "Understanding Workflows",
     href: "/docs/guides/understanding-workflows",
-    body: "Map a git branching model — trunk-based, git-flow, feature-branch, or forking — onto a Shelbi Workflow: the statuses, transitions, and orchestrator tweaks for each.",
+    body: "Map a git branching model (trunk-based, git-flow, feature-branch, or forking) onto a Shelbi Workflow, or run research and deployments that hand off no branch.",
   },
   {
     icon: Squares2X2Icon,

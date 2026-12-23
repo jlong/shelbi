@@ -2389,7 +2389,7 @@ export const defaultAppState: AppState = {
   terminalTitle: "you@hub — my-project",
   project: "my-project",
   activeView: "tasks",
-  // A fresh project ships two workflows (`task` and `subtask`), so cards carry
+  // A fresh project ships several workflows (`task`, `subtask`, `research`), so cards carry
   // the workflow badge and the board shows the `Workflow:` chip.
   workflow: "task",
   zenMode: false,

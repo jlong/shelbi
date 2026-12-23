@@ -6103,8 +6103,9 @@ impl Run {
         // Screen 03 (`dt-project-creation-checklist`): each stage running,
         // the ones before it checked (2484:8673, 2514:45915, 2514:45972);
         // `-failed` (no Figma frame) stopped in Creating agents. Screen 04
-        // (`dt-wizard-workflow-summary`): `add-project-ready` as Figma's
-        // 2484:8897 draws it, and with no frames `-ready-warned` (the commit
+        // (`dt-wizard-workflow-summary`): `add-project-ready`, Figma's
+        // 2484:8897 with a third card (Research), so each card's statuses
+        // share its name's row; and with no frames `-ready-warned` (the commit
         // guard's disclosure under the cards), `-opening` (Okay pressed, the
         // project opening) and `-open-failed` (the open failed, Okay to try
         // again). Reduce Motion holds the spinners at their drawn angle.
