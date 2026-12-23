@@ -7,17 +7,38 @@ struct Docs {
     fx: Fixture,
     svc: DocsService,
     sink: Arc<Recorder>,
+    /// The time titles settle on. It stands still until [`Docs::pass`], so
+    /// how long the machine takes over anything never settles one.
+    clock: Arc<Mutex<Instant>>,
 }
+
+/// How long a title stays the same before it names the file.
+const SETTLES: Duration = Duration::from_secs(10);
+/// Most of that, but not all.
+const NEARLY: Duration = Duration::from_secs(9);
 
 impl Docs {
     /// Docs with their first commit on origin, syncing only when told.
     fn new() -> Self {
         let fx = Fixture::new();
         let sink = Arc::new(Recorder::default());
-        let (svc, _) = DocsService::start(fx.spec(fx.branch_layout(), false), sink.clone()).unwrap();
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let reads = clock.clone();
+        let mut spec = fx.spec(fx.branch_layout(), false);
+        spec.timing.title_settles = SETTLES;
+        spec.timing.title_clock = Clock::new(move || *reads.lock().unwrap());
+        let (svc, _) = DocsService::start(spec, sink.clone()).unwrap();
         svc.sync_now(SYNC);
         assert!(fx.origin_file("docs/planning", "README.md").is_some());
-        Self { fx, svc, sink }
+        Self { fx, svc, sink, clock }
+    }
+
+    /// Let `time` go by for the titles being typed, and wait until the
+    /// service has named the files of those it settled: its thread does that
+    /// before the sync asked for here.
+    fn pass(&self, time: Duration) {
+        *self.clock.lock().unwrap() += time;
+        self.sync();
     }
 
     fn save(&self, path: &str, content: &str) -> String {
@@ -202,7 +223,7 @@ fn an_edit_outside_shelbi_keeps_its_name() {
     wait_for("the watched edit", SYNC, || {
         d.sink.changes.lock().unwrap().iter().any(|(p, s)| p == &["Plans/auth.md"] && *s == ChangeSource::Local)
     });
-    std::thread::sleep(Duration::from_millis(800));
+    d.pass(SETTLES);
     assert!(d.there("Plans/auth.md") && d.moves().is_empty());
     assert_eq!(d.save("Plans/auth.md", "# Signing in\n\nMore.\n"), "Plans/auth.md");
 }
@@ -228,24 +249,20 @@ fn a_title_being_typed_renames_once_it_settles() {
     let d = Docs::new();
     d.save("Plans/auth.md", "# Auth\n");
     let mut at = String::from("# Auth");
-    for c in " and tokens".chars() {
+    for c in " keys".chars() {
         at.push(c);
         assert_eq!(d.typed("Plans/auth.md", &format!("{at}\n")), "Plans/auth.md");
-        std::thread::sleep(Duration::from_millis(60));
+        d.pass(NEARLY);
+        assert!(d.moves().is_empty(), "not while it's typed: {at}");
     }
-    assert!(d.moves().is_empty(), "not while it's typed");
-    // Typing goes on below the title.
-    let mut body = String::new();
-    wait_for("the rename", SYNC, || {
-        body.push('x');
-        d.typed("Plans/auth.md", &format!("{at}\n\n{body}\n"));
-        !d.moves().is_empty()
-    });
-    assert_eq!(d.moves(), vec![pair("Plans/auth.md", "Plans/auth-and-tokens.md")]);
+    // Typing goes on below the title, which has settled all the same.
+    assert_eq!(d.typed("Plans/auth.md", &format!("{at}\n\nx\n")), "Plans/auth.md");
+    d.pass(SETTLES - NEARLY);
+    assert_eq!(d.moves(), vec![pair("Plans/auth.md", "Plans/auth-keys.md")]);
     // An editor that hasn't heard yet loses nothing.
     let late = d.svc.write("Plans/auth.md", &format!("{at}\n\nLate.\n"), Save::Typing, ChangeSource::Local).unwrap();
-    assert_eq!(late.path, "Plans/auth-and-tokens.md");
-    assert_eq!(d.svc.read("Plans/auth-and-tokens.md").unwrap(), "# Auth and tokens\n\nLate.\n");
+    assert_eq!(late.path, "Plans/auth-keys.md");
+    assert_eq!(d.svc.read("Plans/auth-keys.md").unwrap(), "# Auth keys\n\nLate.\n");
     assert!(!d.there("Plans/auth.md"));
 }
 
@@ -256,8 +273,9 @@ fn a_title_typed_and_put_back_renames_nothing() {
     std::fs::write(d.svc.root().join("Plans/drifted.md"), "# Another name\n").unwrap();
     for text in ["# Another nam\n", "\n", "# Another name\n"] {
         d.typed("Plans/drifted.md", text);
+        d.pass(NEARLY);
     }
-    std::thread::sleep(Duration::from_millis(1000));
+    d.pass(SETTLES);
     assert!(d.there("Plans/drifted.md") && d.moves().is_empty(), "{:?}", d.moves());
 }
 
@@ -266,6 +284,8 @@ fn a_title_still_settling_names_the_file_before_the_hub_stops() {
     let d = Docs::new();
     d.save("Plans/auth.md", "# Auth\n");
     d.typed("Plans/auth.md", "# Tokens\n");
+    d.pass(NEARLY);
+    assert!(d.moves().is_empty(), "still settling");
     let root = d.svc.root().to_path_buf();
     drop(d.svc);
     assert!(root.join("Plans/tokens.md").exists() && !root.join("Plans/auth.md").exists());

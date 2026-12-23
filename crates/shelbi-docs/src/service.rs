@@ -122,6 +122,35 @@ pub struct Timing {
     /// A title typed in an editor names the file once it has stayed the same
     /// this long ([`Save::Typing`]).
     pub title_settles: Duration,
+    /// What [`Self::title_settles`] is measured on.
+    pub title_clock: Clock,
+}
+
+/// A clock the service reads: the system's, unless a test drives one of its
+/// own.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    pub fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self(Arc::new(now))
+    }
+
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new(Instant::now)
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
 }
 
 impl Default for Timing {
@@ -134,6 +163,7 @@ impl Default for Timing {
             coalesce: Duration::from_millis(200),
             rescan: Duration::from_secs(15),
             title_settles: Duration::from_secs(2),
+            title_clock: Clock::default(),
         }
     }
 }
@@ -1000,7 +1030,7 @@ impl Shared {
     /// Start, or push back, the clock on a title being typed.
     fn note_typing(&self, path: &str, before: Option<String>, now: Option<String>, source: ChangeSource) {
         let mut s = lock(&self.sched);
-        let due = now.is_some().then(|| Instant::now() + self.timing.title_settles);
+        let due = now.is_some().then(|| self.timing.title_clock.now() + self.timing.title_settles);
         match s.retitles.get_mut(path) {
             // Back to what it was: nothing to rename.
             Some(typing) if typing.from == now => {
@@ -1030,7 +1060,7 @@ impl Shared {
     /// Name the files whose typed titles have settled (all of them when the
     /// service is stopping).
     fn settle_titles(&self, stopping: bool) {
-        let now = Instant::now();
+        let now = self.timing.title_clock.now();
         let settled: Vec<(String, Retitle)> = {
             let mut s = lock(&self.sched);
             let paths: Vec<String> = s
@@ -1283,7 +1313,8 @@ fn run(shared: &Shared) {
             continue;
         }
         let title_due = s.retitles.values().filter_map(|t| t.due).min();
-        if title_due.is_some_and(|d| now >= d) {
+        let title_wait = title_due.map(|d| d.saturating_duration_since(t.title_clock.now()));
+        if title_wait.is_some_and(|w| w.is_zero()) {
             drop(s);
             shared.settle_titles(false);
             continue;
@@ -1309,7 +1340,7 @@ fn run(shared: &Shared) {
             shared.cycle(mark);
             continue;
         }
-        let next = [watch_due, Some(rescan_due), title_due, commit_due, pull_due]
+        let next = [watch_due, Some(rescan_due), title_wait.map(|w| now + w), commit_due, pull_due]
             .into_iter()
             .flatten()
             .min()
