@@ -217,9 +217,13 @@ transitions:
   - { from: in-progress, to: canceled, actions: [delete_branch] }
 ```
 
-A worker on this workflow hands off a written result instead of commits. The
-card moves to review with no PR and no branch on origin, and moving it to done
-merges nothing.
+A worker on this workflow hands off a written result instead of commits.
+Starting the issue cuts no branch and saves none on it: the workspace checks
+out the workflow's `git.base_branch` (or the project's base), freshly fetched,
+with no branch checked out (a detached HEAD). The worker can read the code and
+run tools there. The card moves to review with no PR and no branch on origin,
+moving it to done merges nothing, and there is no branch to clean up. An issue
+that depends on this one starts from the normal base.
 
 #### The result
 

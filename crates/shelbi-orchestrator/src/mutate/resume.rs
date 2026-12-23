@@ -87,10 +87,11 @@ pub(crate) fn resume(
     }
 
     // Resolve the branch WITHOUT cutting or resetting it: the branch already
-    // exists (the worker created + committed on it).
+    // exists (the worker created + committed on it). A `produces: result`
+    // issue has none; its worktree is the base, detached.
     let workflow = shelbi_state::load_task_workflow(project, &project_yaml, &tf.task)
         .map_err(MutateError::backend)?;
-    let branch = crate::branch::branch_name_for_task(&project_yaml, Some(&workflow), &tf.task)
+    let checkout = crate::branch::checkout_for_task(&project_yaml, &workflow, &tf.task)
         .map_err(MutateError::backend)?;
     let agent_name = resolve_active_agent_for_dispatch(project, &tf.task, sink)?;
 
@@ -110,28 +111,30 @@ pub(crate) fn resume(
             id,
             shelbi_state::IssueFields {
                 assigned_to: Some(Some(workspace_name.clone())),
-                branch: Some(Some(branch.clone())),
+                branch: checkout.branch().map(|b| Some(b.to_string())),
                 ..Default::default()
             },
         )
         .map_err(MutateError::backend)?;
 
-    sink.out(&format!(
-        "→ resuming {workspace_name} on {id} (branch: {branch}, agent: {agent_name})"
-    ));
+    let on = match &checkout {
+        crate::branch::Checkout::Branch(b) => format!("branch: {b}"),
+        crate::branch::Checkout::Detached { base } => format!("no branch, {base} detached"),
+    };
+    sink.out(&format!("→ resuming {workspace_name} on {id} ({on}, agent: {agent_name})"));
 
     // On a thread of its own and bounded like `start`'s, so a launch stuck on
     // git or ssh can't hold the issue's lock, or the daemon's shutdown, forever.
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let (project, workspace, task) = (project_yaml.clone(), workspace.clone(), tf.task.clone());
-        let (branch, body, agent) = (branch.clone(), tf.body.clone(), agent_name.clone());
+        let (checkout, body, agent) = (checkout.clone(), tf.body.clone(), agent_name.clone());
         std::thread::spawn(move || {
             let _ = tx.send(crate::workspace::resume_workspace_on_task(crate::workspace::StartSpec {
                 project: &project,
                 workspace: &workspace,
                 task_id: &task.id,
-                branch: &branch,
+                checkout: &checkout,
                 task_body: &body,
                 agent: Some(agent.as_str()),
                 launch_override: task.launch.as_ref(),

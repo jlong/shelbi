@@ -1961,7 +1961,8 @@ pub fn branch_has_no_commits_ahead(
 /// What a worktree changed that a `produces: result` handoff must not carry:
 /// user-authored uncommitted files (Shelbi's `.claude/` and `.shelbi/`
 /// footprint excluded, so the result itself never counts) and commits on
-/// `branch` over `base_ref`. `None` when it changed neither, or when git
+/// `branch` over `base_ref`, or with no branch (a `produces: result` issue's
+/// detached checkout) on `HEAD`. `None` when it changed neither, or when git
 /// couldn't say (an inconclusive read never refuses a handoff).
 pub fn result_handoff_changes(
     host: &Host,
@@ -1975,9 +1976,8 @@ pub fn result_handoff_changes(
         .filter(|out| out.status.success())
         .map(|out| user_dirty_porcelain_lines(&String::from_utf8_lossy(&out.stdout)).len())
         .unwrap_or(0);
-    let commits = branch
-        .and_then(|b| rev_list_count(host, &wt, &format!("{base_ref}..refs/heads/{b}")))
-        .unwrap_or(0);
+    let tip = branch.map_or_else(|| "HEAD".to_string(), |b| format!("refs/heads/{b}"));
+    let commits = rev_list_count(host, &wt, &format!("{base_ref}..{tip}")).unwrap_or(0);
     (files > 0 || commits > 0).then_some(ResultHandoffChanges { files, commits })
 }
 
@@ -2633,7 +2633,9 @@ pub struct StartSpec<'a> {
     pub project: &'a Project,
     pub workspace: &'a WorkspaceSpec,
     pub task_id: &'a str,
-    pub branch: &'a str,
+    /// What the worktree checks out: the issue's branch, or for a `produces:
+    /// result` issue the base detached ([`crate::branch::checkout_for_task`]).
+    pub checkout: &'a crate::branch::Checkout,
     /// Body of the task markdown — appended to the prompt as context.
     pub task_body: &'a str,
     /// Name of the agent (under `agents/<name>/`) whose `instructions.md`
@@ -2978,26 +2980,31 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     //    fresh-cut fetch, git error) aborts the dispatch before any pane
     //    is touched — surface it in events.log so `shelbi events tail`
     //    and the orchestrator see the stall, not just the CLI caller.
+    //    A `produces: result` issue has no branch: its worktree is detached
+    //    at the fresh base the same way (`sync_detached_worktree`), checked
+    //    by commit below.
     let review_slot = spec.project.effective_tags(spec.workspace).contains("review");
-    let synced = if review_slot {
-        sync_review_worktree(
+    let synced = match spec.checkout {
+        crate::branch::Checkout::Branch(branch) if review_slot => sync_review_worktree(
             &host,
             &machine,
             &worktree,
-            spec.branch,
+            branch,
             spec.project.base_branch(),
         )
-        .map(Some)
-    } else {
-        sync_worktree(
+        .map(Some),
+        crate::branch::Checkout::Branch(branch) => sync_worktree(
             spec.project,
             &host,
             &machine,
             &worktree,
-            spec.branch,
+            branch,
             spec.project.base_branch(),
         )
-        .map(|()| None)
+        .map(|()| None),
+        crate::branch::Checkout::Detached { base } => {
+            sync_detached_worktree(&host, &machine, &worktree, base).map(Some)
+        }
     };
     let served = match synced {
         Ok(served) => served,
@@ -3020,11 +3027,12 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     //     branch before any agent starts. `sync_worktree` is supposed to
     //     guarantee this, so a mismatch means something raced or healed
     //     wrong — abort the dispatch rather than launch an agent whose
-    //     commits would land on the wrong ref. A review slot is checked by
-    //     the commit it serves instead, since it is detached by design.
+    //     commits would land on the wrong ref. A review slot, and a
+    //     branchless issue, are checked by the commit checked out instead,
+    //     since they are detached by design.
     let verified = match &served {
         Some(sha) => verify_worktree_at_commit(&host, &worktree, sha),
-        None => verify_worktree_on_branch(&host, &worktree, spec.branch),
+        None => verify_worktree_on_branch(&host, &worktree, spec.checkout.label()),
     };
     if let Err(e) = verified {
         if let Err(log_err) = shelbi_state::append_dispatch_event(
@@ -3075,7 +3083,7 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     let handoff_base = resolve_handoff_base_branch(spec.project, spec.task_id);
     let mut prompt = compose_prompt(
         spec.task_id,
-        spec.branch,
+        spec.checkout.label(),
         spec.task_body,
         &marker,
         &handoff_base,
@@ -3263,7 +3271,7 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
         &host,
         &machine,
         &worktree,
-        spec.branch,
+        spec.checkout,
         spec.project.base_branch(),
     ) {
         if let Err(log_err) = shelbi_state::append_dispatch_event(
@@ -3291,7 +3299,7 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
     let handoff_base = resolve_handoff_base_branch(spec.project, spec.task_id);
     let mut prompt = compose_resume_prompt(
         spec.task_id,
-        spec.branch,
+        spec.checkout.label(),
         spec.task_body,
         &marker,
         &handoff_base,
@@ -6882,8 +6890,9 @@ fn compose_prompt(
         let scope = if declared {
             format!(
                 "Its workflow hands off a written result, not changes: don't change the \
-                 project's files and don't commit. Your worktree is a checkout of `{branch}` \
-                 so you can read the code and run tools. A handoff without a result, or \
+                 project's files and don't commit. No branch was cut: your worktree is \
+                 `{branch}` checked out detached, so you can read the code and run tools. \
+                 A handoff without a result, or \
                  with changed files or commits, is refused (nothing is deleted)."
             )
         } else {
@@ -7200,18 +7209,25 @@ fn compose_resume_prompt(
     conversation_resumed: bool,
     handoff: &HandoffPlan,
 ) -> String {
+    // A `produces: result` issue has no branch; its checkout is the base,
+    // detached.
+    let on = if matches!(handoff, HandoffPlan::NoBranch { declared: true, .. }) {
+        format!("no branch, `{branch}` detached")
+    } else {
+        format!("branch `{branch}`")
+    };
     let banner = if conversation_resumed {
         format!(
-            "**Resumed.** You are being resumed on task `{task_id}` (branch \
-             `{branch}`) — the conversation above is your own prior work on it. \
+            "**Resumed.** You are being resumed on task `{task_id}` ({on}) \
+             — the conversation above is your own prior work on it. \
              Your commits and any uncommitted changes are still in this worktree, \
              exactly where you left them. Pick up where you left off and finish \
              the task; the original instructions follow for reference.\n\n"
         )
     } else {
         format!(
-            "**Resumed.** You are being resumed on task `{task_id}` (branch \
-             `{branch}`). Your earlier work on this task — commits and any \
+            "**Resumed.** You are being resumed on task `{task_id}` ({on}). \
+             Your earlier work on this task — commits and any \
              uncommitted changes — is preserved in this worktree. Start by \
              reviewing what's already there (`git log`, `git status`, `git diff`) \
              to re-establish context, then continue and finish the task. The \
@@ -7688,13 +7704,54 @@ fn sync_review_worktree(
 
     let worktree_exists = prune_and_heal_worktree_dir(host, &repo, &wt_str)?;
     let target = resolve_review_checkout_target(host, &repo, branch, default_branch)?;
+    checkout_detached(host, &repo, &wt_str, worktree_exists, &target, default_branch)
+}
+
+/// The no-branch counterpart of [`sync_worktree`], for an issue whose workflow
+/// hands off a result (`produces: result`): put the worktree on the freshly
+/// fetched tip of `base` as a **detached HEAD** and return the commit.
+///
+/// Nothing is cut, so accepting the issue leaves no branch to clean up, and a
+/// commit the worker makes anyway sits on no branch, where the result handoff
+/// sees and refuses it. The base is fetched first
+/// ([`resolve_fresh_cut_base`]), so the worker reads the current code, and a
+/// failed fetch aborts the dispatch rather than serve a stale base.
+///
+/// Like [`sync_worktree`], bails on a worktree holding uncommitted user work.
+fn sync_detached_worktree(
+    host: &Host,
+    machine: &Machine,
+    worktree: &std::path::Path,
+    base: &str,
+) -> Result<String> {
+    let repo = machine.work_dir.to_string_lossy().into_owned();
+    let wt_str = worktree.to_string_lossy().into_owned();
+
+    let worktree_exists = prune_and_heal_worktree_dir(host, &repo, &wt_str)?;
+    let target = resolve_fresh_cut_base(host, &repo, base)?;
+    checkout_detached(host, &repo, &wt_str, worktree_exists, &target, base)
+}
+
+/// Check `target` out detached in the worktree at `wt_str`, adding the
+/// worktree when it doesn't exist yet, and return the commit. An existing
+/// worktree holding uncommitted user work is refused first
+/// ([`require_clean_worktree`], judged by `target`'s and `default_branch`'s
+/// ignore rules).
+fn checkout_detached(
+    host: &Host,
+    repo: &str,
+    wt_str: &str,
+    worktree_exists: bool,
+    target: &str,
+    default_branch: &str,
+) -> Result<String> {
     if worktree_exists {
-        require_clean_worktree(host, &wt_str, &[&target, default_branch])?;
+        require_clean_worktree(host, wt_str, &[target, default_branch])?;
     }
 
     let sha = shelbi_ssh::run_capture(
         host,
-        ["git", "-C", &repo, "rev-parse", "--verify", &format!("{target}^{{commit}}")],
+        ["git", "-C", repo, "rev-parse", "--verify", &format!("{target}^{{commit}}")],
     )?
     .trim()
     .to_string();
@@ -7703,7 +7760,7 @@ fn sync_review_worktree(
         let argv: Vec<String> = vec![
             "git".into(),
             "-C".into(),
-            wt_str.clone(),
+            wt_str.into(),
             "checkout".into(),
             "--detach".into(),
             sha.clone(),
@@ -7714,14 +7771,14 @@ fn sync_review_worktree(
         let argv: Vec<String> = vec![
             "git".into(),
             "-C".into(),
-            repo.clone(),
+            repo.into(),
             "worktree".into(),
             "add".into(),
             "--detach".into(),
-            wt_str.clone(),
+            wt_str.into(),
             sha.clone(),
         ];
-        let out = worktree_add_with_recovery(host, &repo, &wt_str, &argv);
+        let out = worktree_add_with_recovery(host, repo, wt_str, &argv);
         (argv, out)
     };
     let out = out.map_err(Error::Io)?;
@@ -7789,8 +7846,8 @@ pub(crate) fn verify_worktree_at_commit(
     let head = head.trim();
     if head != sha {
         return Err(Error::Other(format!(
-            "refusing to serve review: worktree at {wt_str} has HEAD at `{head}` \
-             but the load checked out `{sha}` — re-run the review load after \
+            "refusing to start: worktree at {wt_str} has HEAD at `{head}` \
+             but the load checked out `{sha}` — start it again after \
              checking the worktree",
         )));
     }
@@ -7853,7 +7910,7 @@ fn sync_worktree_for_resume(
     host: &Host,
     machine: &Machine,
     worktree: &std::path::Path,
-    branch: &str,
+    checkout: &crate::branch::Checkout,
     default_branch: &str,
 ) -> Result<()> {
     let repo = machine.work_dir.to_string_lossy().into_owned();
@@ -7881,8 +7938,12 @@ fn sync_worktree_for_resume(
         // `reattach_detached_resume_head`): a worker relaunched on a detached
         // worktree commits on a detached HEAD, and the handoff's `push_branch`
         // (which pushes the branch ref) misses those commits
-        // (bug-resume-leaves-detached-worktree).
-        return reattach_detached_resume_head(host, &wt_str, branch);
+        // (bug-resume-leaves-detached-worktree). A branchless issue is
+        // detached by design, so there is nothing to reattach.
+        return match checkout {
+            crate::branch::Checkout::Branch(branch) => reattach_detached_resume_head(host, &wt_str, branch),
+            crate::branch::Checkout::Detached { .. } => Ok(()),
+        };
     }
 
     // No valid worktree. If a dir is lingering (created but never got its
@@ -7898,6 +7959,15 @@ fn sync_worktree_for_resume(
         );
         let _ = shelbi_ssh::run(host, ["rm", "-rf", &wt_str]);
     }
+
+    // A branchless issue gets its detached checkout of the fresh base back.
+    let branch = match checkout {
+        crate::branch::Checkout::Branch(branch) => branch.as_str(),
+        crate::branch::Checkout::Detached { base } => {
+            sync_detached_worktree(host, machine, worktree, base)?;
+            return Ok(());
+        }
+    };
 
     // Recreate the worktree on the task's existing branch. A resume always
     // follows a task that was already in progress, so the branch should exist;
@@ -8046,7 +8116,8 @@ pub fn ensure_workspace_worktree(
     // therefore takes the Git lock directly; callers that do hold a workspace
     // lock already follow the required workspace -> Git ordering.
     let _git_worktree_lock = shelbi_state::lock_git_worktrees(project_name)?;
-    sync_worktree_for_resume(&host, machine, &worktree, branch, default_branch)
+    let checkout = crate::branch::Checkout::Branch(branch.to_string());
+    sync_worktree_for_resume(&host, machine, &worktree, &checkout, default_branch)
 }
 
 /// Materialize an *idle* workspace worktree for `shelbi workspace add` — the
@@ -16121,7 +16192,7 @@ mod sync_worktree_git_tests {
         std::fs::write(wt.join("scratch.txt"), "half-finished\n").unwrap();
 
         // Resume-sync must be a no-op against the tree.
-        sync_worktree_for_resume(&Host::Local, &machine, &wt, "shelbi/x", "main").unwrap();
+        sync_worktree_for_resume(&Host::Local, &machine, &wt, &crate::branch::Checkout::Branch("shelbi/x".into()), "main").unwrap();
 
         assert_eq!(head_of(&wt), "shelbi/x", "branch must be preserved");
         assert_eq!(
@@ -16170,7 +16241,7 @@ mod sync_worktree_git_tests {
         .success());
         assert!(!wt.join(".git").exists(), "worktree should be gone");
 
-        sync_worktree_for_resume(&Host::Local, &machine, &wt, "shelbi/x", "main").unwrap();
+        sync_worktree_for_resume(&Host::Local, &machine, &wt, &crate::branch::Checkout::Branch("shelbi/x".into()), "main").unwrap();
 
         assert!(wt.join(".git").exists(), "worktree must be recreated");
         assert_eq!(head_of(&wt), "shelbi/x", "must reclaim the existing branch");
@@ -16217,7 +16288,7 @@ mod sync_worktree_git_tests {
         );
         assert_eq!(head_of(&wt), "HEAD", "precondition: HEAD must be detached");
 
-        sync_worktree_for_resume(&Host::Local, &machine, &wt, "shelbi/x", "main").unwrap();
+        sync_worktree_for_resume(&Host::Local, &machine, &wt, &crate::branch::Checkout::Branch("shelbi/x".into()), "main").unwrap();
 
         assert_eq!(
             head_of(&wt),
@@ -16274,7 +16345,7 @@ mod sync_worktree_git_tests {
             .to_string();
         assert_ne!(head_sha, branch_sha, "precondition: HEAD must have diverged");
 
-        let err = sync_worktree_for_resume(&Host::Local, &machine, &wt, "shelbi/x", "main")
+        let err = sync_worktree_for_resume(&Host::Local, &machine, &wt, &crate::branch::Checkout::Branch("shelbi/x".into()), "main")
             .expect_err("a diverged detached HEAD must make resume refuse");
         let msg = err.to_string();
         assert!(
@@ -16568,6 +16639,73 @@ mod sync_worktree_freshcut_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Every local branch in `repo`.
+    fn local_branches(repo: &std::path::Path) -> Vec<String> {
+        let out = run_git_in(repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        assert_git_ok(&out, "git for-each-ref");
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_branchless_issue_checks_out_the_fresh_base_detached_and_cuts_nothing() {
+        // `produces: result`: the worktree is detached at the freshly-fetched
+        // base, not the clone's stale `main`, and no branch is created, both
+        // for a new worktree and for one a previous issue left on its branch.
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let (root, machine, fresh, _stale) = stale_clone_fixture("detached");
+        let wt = root.join("wt-alpha");
+        let before = local_branches(&machine);
+
+        let sha = sync_detached_worktree(&Host::Local, &machine_at(&machine), &wt, "main").unwrap();
+        assert_eq!(sha, fresh, "the checkout must be at the freshly-fetched origin/main");
+        assert_eq!(head_ref(&wt), "HEAD", "the worktree must be detached");
+        assert_eq!(rev_parse(&wt, "HEAD"), fresh);
+        verify_worktree_at_commit(&Host::Local, &wt, &sha).unwrap();
+        assert_eq!(local_branches(&machine), before, "no branch may be cut");
+
+        // The same worktree, last used on a task branch, goes back detached.
+        assert_git_ok(&run_git_in(&wt, &["checkout", "-q", "-b", "shelbi/earlier"]), "checkout");
+        let again = sync_detached_worktree(&Host::Local, &machine_at(&machine), &wt, "main").unwrap();
+        assert_eq!((again.as_str(), head_ref(&wt).as_str()), (fresh.as_str(), "HEAD"));
+
+        // A worktree holding uncommitted work is refused, as for a branch.
+        std::fs::write(wt.join("README.md"), "edited\n").unwrap();
+        let err = sync_detached_worktree(&Host::Local, &machine_at(&machine), &wt, "main").unwrap_err();
+        assert!(err.to_string().contains("uncommitted changes"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resuming_a_branchless_issue_keeps_its_worktree_and_recreates_a_missing_one_detached() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let (root, machine, fresh, _stale) = stale_clone_fixture("detached-resume");
+        let wt = root.join("wt-alpha");
+        let checkout = crate::branch::Checkout::Detached { base: "main".into() };
+        let before = local_branches(&machine);
+
+        // Missing: recreated detached at the fresh base, with no branch.
+        sync_worktree_for_resume(&Host::Local, &machine_at(&machine), &wt, &checkout, "main").unwrap();
+        assert_eq!((head_ref(&wt), rev_parse(&wt, "HEAD")), ("HEAD".to_string(), fresh.clone()));
+        assert_eq!(local_branches(&machine), before);
+
+        // Present: left exactly as the worker left it, uncommitted notes too,
+        // and never reattached to a branch.
+        std::fs::write(wt.join("notes.md"), "in flight\n").unwrap();
+        sync_worktree_for_resume(&Host::Local, &machine_at(&machine), &wt, &checkout, "main").unwrap();
+        assert_eq!(head_ref(&wt), "HEAD");
+        assert_eq!(std::fs::read_to_string(wt.join("notes.md")).unwrap(), "in flight\n");
+        assert_eq!(local_branches(&machine), before);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn existing_worktree_new_branch_cut_uses_current_origin_default() {
         // Same staleness, but through the `checkout -b` path: the
@@ -16774,7 +16912,7 @@ mod sync_worktree_freshcut_tests {
             project: &project,
             workspace: &project.workspaces[0],
             task_id: "task-raced",
-            branch: "shelbi/task-raced",
+            checkout: &crate::branch::Checkout::Branch("shelbi/task-raced".into()),
             task_body: "",
             agent: None,
             launch_override: None,
@@ -16828,7 +16966,7 @@ mod sync_worktree_freshcut_tests {
             project: &project,
             workspace: &project.workspaces[0],
             task_id: "task-ev",
-            branch: "shelbi/task-ev",
+            checkout: &crate::branch::Checkout::Branch("shelbi/task-ev".into()),
             task_body: "",
             agent: None,
             launch_override: None,
@@ -17108,7 +17246,7 @@ mod sync_worktree_freshcut_tests {
             project: &project,
             workspace: &project.workspaces[0],
             task_id: "task-rv",
-            branch: "shelbi/feat",
+            checkout: &crate::branch::Checkout::Branch("shelbi/feat".into()),
             task_body: "",
             agent: None,
             launch_override: None,
@@ -17163,11 +17301,12 @@ mod sync_worktree_freshcut_tests {
         let wt = workspace_worktree(&project.machines[0], &project.workspaces[0]);
         let wt_str = wt.to_string_lossy().into_owned();
         let dispatch = |task_id: &str, branch: &str| {
+            let checkout = crate::branch::Checkout::Branch(branch.into());
             let _ = start_workspace_on_task(StartSpec {
                 project: &project,
                 workspace: &project.workspaces[0],
                 task_id,
-                branch,
+                checkout: &checkout,
                 task_body: "",
                 agent: None,
                 launch_override: None,

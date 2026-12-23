@@ -174,15 +174,15 @@ pub(crate) fn start(
         }
         tf = updated;
     }
-    let branch = match branch_arg
-        .map(str::to_string)
-        .or_else(|| tf.task.branch.clone())
-    {
-        Some(b) => b,
+    // What the worktree checks out. A `produces: result` issue has no branch
+    // (the cut above skipped it): its worktree takes the base detached. An
+    // explicit `--branch` still wins.
+    let checkout = match branch_arg {
+        Some(b) => crate::branch::Checkout::Branch(b.to_string()),
         None => {
             let workflow = shelbi_state::load_task_workflow(project, &project_yaml, &tf.task)
                 .unwrap_or_else(|_| default_workflow());
-            crate::branch::branch_name_for_task(&project_yaml, Some(&workflow), &tf.task)
+            crate::branch::checkout_for_task(&project_yaml, &workflow, &tf.task)
                 .map_err(MutateError::backend)?
         }
     };
@@ -229,15 +229,19 @@ pub(crate) fn start(
             id,
             shelbi_state::IssueFields {
                 assigned_to: Some(Some(workspace_name.clone())),
-                branch: Some(Some(branch.clone())),
+                // A branchless issue's `branch:` is left as it is: nothing
+                // was cut to record.
+                branch: checkout.branch().map(|b| Some(b.to_string())),
                 ..Default::default()
             },
         )
         .map_err(MutateError::backend)?;
 
-    sink.out(&format!(
-        "→ launching {workspace_name} on {id} (branch: {branch}, agent: {agent_name})"
-    ));
+    let on = match &checkout {
+        crate::branch::Checkout::Branch(b) => format!("branch: {b}"),
+        crate::branch::Checkout::Detached { base } => format!("no branch, {base} detached"),
+    };
+    sink.out(&format!("→ launching {workspace_name} on {id} ({on}, agent: {agent_name})"));
 
     // Bound the launch phase on an idle deadline; run it on a worker thread so a
     // genuinely-stuck launch can be abandoned rather than joined.
@@ -247,7 +251,7 @@ pub(crate) fn start(
         let project_owned = project_yaml.clone();
         let workspace_owned = workspace.clone();
         let task_id_owned = id.to_string();
-        let branch_owned = branch.clone();
+        let checkout_owned = checkout.clone();
         let body_owned = tf.body.clone();
         let agent_owned = agent_name.clone();
         let launch_owned = tf.task.launch.clone();
@@ -256,7 +260,7 @@ pub(crate) fn start(
                 project: &project_owned,
                 workspace: &workspace_owned,
                 task_id: &task_id_owned,
-                branch: &branch_owned,
+                checkout: &checkout_owned,
                 task_body: &body_owned,
                 agent: Some(agent_owned.as_str()),
                 launch_override: launch_owned.as_ref(),
