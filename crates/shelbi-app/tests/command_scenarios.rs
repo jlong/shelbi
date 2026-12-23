@@ -990,7 +990,7 @@ fn add_project_collects_the_form_then_mutates() {
                 root: path,
                 name: "Web App".into(),
                 pick_up: false,
-                git_init: false,
+                git: shelbi_app::new_project::GitSetup::Existing,
                 commit_anyway: Vec::new(),
                 defaults: shelbi_core::AgentDefaults {
                     runner: shelbi_core::RunnerKind::Codex,

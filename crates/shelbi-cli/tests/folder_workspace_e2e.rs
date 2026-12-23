@@ -2,7 +2,8 @@
 //! and an agent that edits a file in it. The issue goes from todo to done with
 //! no `git` or `gh` to run: both are stubs that write down every call and
 //! fail. It does so again with a folder that is a repository all the same, where
-//! git would have something to answer for.
+//! git would have something to answer for, and in a project made by each of
+//! `shelbi init --no-git`, the TUI's form and the desktop's wizard.
 //!
 //! Everything lives under one temp directory. Nothing reaches the real
 //! `~/.shelbi`, the real hub, or a real project folder.
@@ -12,7 +13,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+use shelbi_app::new_project::{FolderCheck, GitSetup, NewProject, Repo};
+use shelbi_orchestrator::project_create::{self, Attempt, NullReporter};
 
 const BIN: &str = env!("CARGO_BIN_EXE_shelbi");
 
@@ -28,6 +33,7 @@ const STUB_TOOL: &str = "#!/bin/sh\nprintf '%s\\n' \"$0 $*\" >> \"$TOOL_LOG\"\ne
 /// ready marker in its workspace's own directory, then waits as an agent does.
 /// It notes where it ran and what it was told.
 const STUB_AGENT: &str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo '2.1.0 (Claude Code)'; exit 0; }
 printf '\033]0;shelbi:working\007'
 { pwd; printf 'WS=%s\nDIR=%s\n' "$SHELBI_WORKSPACE" "$SHELBI_WORKSPACE_DIR"; } > "$AGENT_LOG"
 printf '%s\n' "$@" > "$AGENT_LOG.prompt"
@@ -55,13 +61,31 @@ exec env
 struct Hub {
     root: PathBuf,
     daemon: Option<Child>,
+    /// The project has a second workspace, which can't change files.
+    side: bool,
+}
+
+/// Where a project comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum From {
+    /// Written by hand; with `repository`, its folder has a `.git` in it.
+    Yaml { repository: bool },
+    Init,
+    Tui,
+    Desktop,
 }
 
 impl Hub {
-    /// With `repository`, the project's folder has a `.git` in it.
-    fn new(repository: bool) -> Hub {
+    fn new(from: From) -> Hub {
+        let repository = from == From::Yaml { repository: true };
         // Short, so a session socket's path fits.
-        let kind = if repository { "r" } else { "p" };
+        let kind = match from {
+            From::Yaml { repository: true } => "r",
+            From::Yaml { repository: false } => "p",
+            From::Init => "i",
+            From::Tui => "t",
+            From::Desktop => "d",
+        };
         let root = PathBuf::from(format!("/tmp/sjf-{kind}{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["home/projects/handbook", "bin", "t", "handbook/onboarding"] {
@@ -102,6 +126,41 @@ impl Hub {
                 ok(&Command::new("git").current_dir(&folder).args(args).output().unwrap());
             }
         }
+        let hub = Hub { root, daemon: None, side: matches!(from, From::Yaml { .. }) };
+        match from {
+            From::Yaml { .. } => hub.write_project(),
+            From::Init => {
+                let out = ok(&hub.shelbi(&["init", "-y", "--no-git", "--root", &folder.to_string_lossy()]).output().unwrap());
+                assert!(out.contains("no Git: one issue changes files at a time"), "{out}");
+                // The folder check asks Git whether it's a repository (and
+                // goes on when there's no Git to ask); nothing else runs.
+                let calls = hub.tool_calls();
+                assert!(calls.lines().all(|l| l.ends_with("rev-parse --git-dir")), "{calls}");
+                let _ = std::fs::remove_file(hub.root.join("tools.log"));
+            }
+            From::Tui => hub.create(tui_plan(&folder)),
+            From::Desktop => hub.create(desktop_plan(&folder)),
+        }
+        assert!(repository || !folder.join(".git").exists());
+        // Keep the daemon up: the idle monitor exits when no project is open.
+        std::fs::write(hub.root.join("home/projects/handbook/state.json"), br#"{"open":true}"#).unwrap();
+        hub
+    }
+
+    /// Create `plan`'s project with the engine the TUI and the desktop app
+    /// run in their own process.
+    fn create(&self, plan: NewProject) {
+        // The home is the process's.
+        static ENV: Mutex<()> = Mutex::new(());
+        let _env = ENV.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::set_var("SHELBI_HOME", self.root.join("home"));
+        let made = project_create::create_project(&plan, Attempt::New, &mut NullReporter);
+        std::env::remove_var("SHELBI_HOME");
+        assert_eq!(made.unwrap(), "handbook");
+    }
+
+    fn write_project(&self) {
+        let (root, folder) = (&self.root, self.folder());
         std::fs::write(
             root.join("home/projects/handbook.yaml"),
             format!(
@@ -115,12 +174,9 @@ impl Hub {
             ),
         )
         .unwrap();
-        // Keep the daemon up: the idle monitor exits when no project is open.
-        std::fs::write(root.join("home/projects/handbook/state.json"), br#"{"open":true}"#).unwrap();
         let instructions = root.join("home/projects/handbook/agents/developer/instructions.md");
         std::fs::create_dir_all(instructions.parent().unwrap()).unwrap();
         std::fs::write(instructions, "Do the task.\n").unwrap();
-        Hub { root, daemon: None }
     }
 
     fn folder(&self) -> PathBuf {
@@ -241,12 +297,78 @@ fn files(dir: &Path) -> BTreeMap<String, String> {
 
 #[test]
 fn an_issue_in_a_plain_folder_goes_from_todo_to_done_with_no_git() {
-    goes_from_todo_to_done(Hub::new(false));
+    goes_from_todo_to_done(Hub::new(From::Yaml { repository: false }));
 }
 
 #[test]
 fn an_issue_in_a_folder_that_is_a_repository_goes_from_todo_to_done_with_no_git() {
-    goes_from_todo_to_done(Hub::new(true));
+    goes_from_todo_to_done(Hub::new(From::Yaml { repository: true }));
+}
+
+#[test]
+fn an_issue_goes_from_todo_to_done_in_a_project_made_by_init_no_git() {
+    goes_from_todo_to_done(Hub::new(From::Init));
+}
+
+#[test]
+fn an_issue_goes_from_todo_to_done_in_a_project_the_tui_made_without_git() {
+    goes_from_todo_to_done(Hub::new(From::Tui));
+}
+
+#[test]
+fn an_issue_goes_from_todo_to_done_in_a_project_the_desktop_made_without_git() {
+    goes_from_todo_to_done(Hub::new(From::Desktop));
+}
+
+/// What `check_folder` finds for the project's folder, read as the front ends
+/// read it but for the names already taken (a home it must not look in).
+fn plain_folder(folder: &Path) -> FolderCheck {
+    FolderCheck {
+        path: folder.to_path_buf(),
+        name: Some("handbook".into()),
+        slug: Some("handbook".into()),
+        repo: Some(Repo::NotGit),
+        problem: None,
+        in_repo_dir: folder.join(".shelbi"),
+        global_dir: None,
+        facts: Default::default(),
+    }
+}
+
+/// The TUI's form for `folder`: "Use it without Git", then Return to the end.
+fn tui_plan(folder: &Path) -> NewProject {
+    use shelbi_app::overlay::add_project::{Detected, Form, Step};
+    use shelbi_state::keymap::{Key, KeyChord, Mods};
+    let press = |form: &mut Form, key| form.handle_key(KeyChord::new(key, Mods::NONE));
+    let mut form = Form::new(folder);
+    for c in "handbook".chars() {
+        press(&mut form, Key::Char(c));
+    }
+    form.set_detected(&folder.to_string_lossy(), Detected::NotGitRepo);
+    assert_eq!(press(&mut form, Key::Enter), Step::Validate);
+    form.folder_checked(plain_folder(folder));
+    press(&mut form, Key::Down);
+    assert_eq!(press(&mut form, Key::Enter), Step::Validate);
+    form.folder_checked(plain_folder(folder));
+    form.folder_valid();
+    press(&mut form, Key::Enter);
+    assert_eq!(press(&mut form, Key::Enter), Step::Submit);
+    form.plan().unwrap()
+}
+
+/// The desktop's wizard for `folder`, the same way.
+fn desktop_plan(folder: &Path) -> NewProject {
+    use shelbi_app::add_project_wizard::{Action, Focus, Origin, Wizard};
+    let mut w = Wizard::new(Origin::Workspace, None);
+    w.folder_picked(Some(folder));
+    let key = w.check_due().unwrap();
+    w.begin_check(key.clone());
+    w.finish_check(key, plain_folder(folder));
+    w.activate(Focus::Git(GitSetup::Without));
+    w.primary();
+    w.primary();
+    let Action::Create(request) = w.primary() else { panic!("Create Project") };
+    request.plan
 }
 
 fn goes_from_todo_to_done(mut hub: Hub) {
@@ -258,20 +380,23 @@ fn goes_from_todo_to_done(mut hub: Hub) {
         .unwrap());
 
     // A changes issue only goes to the folder workspace.
-    let side = hub.shelbi(&["-p", "handbook", "issue", "start", "t", "--workspace", "side"]).output().unwrap();
-    assert!(!side.status.success());
-    let why = String::from_utf8_lossy(&side.stderr);
-    assert!(why.contains("only workspace `dev` works in its folder"), "{why}");
+    if hub.side {
+        let side = hub.shelbi(&["-p", "handbook", "issue", "start", "t", "--workspace", "side"]).output().unwrap();
+        assert!(!side.status.success());
+        let why = String::from_utf8_lossy(&side.stderr);
+        assert!(why.contains("only workspace `dev` works in its folder"), "{why}");
+    }
 
     ok(&hub.shelbi(&["-p", "handbook", "issue", "start", "t", "--workspace", "dev"]).output().unwrap());
     wait_for("the handoff", || (hub.status() == "review").then_some(()));
 
     let ran = std::fs::read_to_string(hub.root.join("agent.log")).unwrap();
-    let scratch = hub.folder().join(".shelbi/wt/dev");
-    assert_eq!(
-        ran,
-        format!("{}\nWS=dev\nDIR={}\n", std::fs::canonicalize(hub.folder()).unwrap().display(), scratch.display())
-    );
+    // `init` records the folder's real path, which `/tmp` isn't on a Mac.
+    let real = |path: &str| std::fs::canonicalize(path).unwrap();
+    let folder = std::fs::canonicalize(hub.folder()).unwrap();
+    let ran: Vec<&str> = ran.lines().collect();
+    assert_eq!((real(ran[0]), ran[1]), (folder.clone(), "WS=dev"));
+    assert_eq!(real(ran[2].strip_prefix("DIR=").unwrap()), folder.join(".shelbi/wt/dev"));
     let prompt = std::fs::read_to_string(hub.root.join("agent.log.prompt")).unwrap();
     assert!(prompt.contains("This project has no Git") && !prompt.contains("git commit"), "{prompt}");
 

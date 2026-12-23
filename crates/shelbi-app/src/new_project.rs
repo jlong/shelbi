@@ -8,8 +8,8 @@
 //! the one engine that writes a project. They differ only in widgets.
 //!
 //! 1. [`Step::Folder`]: the folder and the project's name. When the folder
-//!    isn't a git repo the flow offers to initialize one
-//!    ([`NewProject::git_init`]); when it carries a teammate's committed
+//!    isn't a git repo the flow asks whether to initialize one (the default)
+//!    or to use the folder without Git ([`GitSetup`]); when it carries a teammate's committed
 //!    `.shelbi/project.yaml` it offers to pick that up
 //!    ([`NewProject::pick_up`]), which skips the remaining steps (the
 //!    committed config already answers them).
@@ -20,6 +20,8 @@
 //!    preselected when the origin is a GitHub repo. GitHub is verified with
 //!    the `gh` preflight before the flow moves on, Linear with its own
 //!    ([`crate::linear_setup`]: a team is required, the filters optional).
+//!    A project without Git keeps its issues on this computer, so it skips
+//!    this step ([`Step::all`]).
 //! 4. [`Step::Settings`]: where the settings live ([`ConfigMode`]), the
 //!    folder's [`Facts::recommended_mode`] preselected.
 //!
@@ -45,30 +47,21 @@ pub enum Step {
     Settings,
 }
 
-/// How many steps the flow has ("Step 2 of 4").
-pub const STEPS: usize = 4;
-
 impl Step {
-    pub const ALL: [Step; STEPS] = [Step::Folder, Step::Agents, Step::Issues, Step::Settings];
-
-    /// Its 1-based position.
-    pub fn number(self) -> usize {
-        Step::ALL.iter().position(|s| *s == self).unwrap_or(0) + 1
+    /// The steps a project set up with `git` walks. One without Git keeps its
+    /// issues on this computer: there's nothing to ask on the Issues step.
+    pub fn all(git: GitSetup) -> &'static [Step] {
+        match git {
+            GitSetup::Existing | GitSetup::Initialize => &[Step::Folder, Step::Agents, Step::Issues, Step::Settings],
+            GitSetup::Without => &[Step::Folder, Step::Agents, Step::Settings],
+        }
     }
 
-    /// "Step 2 of 4".
-    pub fn label(self) -> String {
-        format!("Step {} of {STEPS}", self.number())
-    }
-
-    /// The step after this one.
-    pub fn next(self) -> Option<Step> {
-        Step::ALL.get(self.number()).copied()
-    }
-
-    /// The step before this one.
-    pub fn prev(self) -> Option<Step> {
-        self.number().checked_sub(2).map(|i| Step::ALL[i])
+    /// "Step 2 of 4", among [`Self::all`]'s.
+    pub fn label(self, git: GitSetup) -> String {
+        let steps = Step::all(git);
+        let at = steps.iter().position(|s| *s == self).unwrap_or(0);
+        format!("Step {} of {}", at + 1, steps.len())
     }
 
     /// The step's short name (the CLI's section heading).
@@ -102,8 +95,62 @@ pub const GITHUB_REPO_LABEL: &str = "GitHub repo (owner/repo)";
 pub const GITHUB_DISCLOSURE: &str = "Shelbi will create `shelbi:id/*` and `shelbi:status/*` labels \
      on first use and store a small metadata block in each issue's body.";
 
-/// The Folder step's two offers.
-pub const GIT_INIT_LABEL: &str = "Initialize a Git repository here";
+/// How a new project uses Git: the Folder step's choice in a folder that
+/// isn't a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GitSetup {
+    /// The folder is a repository already, so nothing was asked.
+    #[default]
+    Existing,
+    /// Initialize a repository and commit the files already in the folder.
+    Initialize,
+    /// No Git (`git.host: none`): one issue changes files at a time, right in
+    /// the folder. Issues, docs and the changelog stay on this computer.
+    Without,
+}
+
+impl GitSetup {
+    /// The choices, in the order every front end lists them; the first is
+    /// the default.
+    pub const CHOICES: [GitSetup; 2] = [GitSetup::Initialize, GitSetup::Without];
+
+    /// The other choice (an arrow, or Space, on the pair).
+    pub fn other(self) -> GitSetup {
+        match self {
+            GitSetup::Without => GitSetup::Initialize,
+            GitSetup::Existing | GitSetup::Initialize => GitSetup::Without,
+        }
+    }
+
+    /// The choice's name.
+    pub fn title(self) -> &'static str {
+        match self {
+            GitSetup::Existing => "Use the Git repository here",
+            GitSetup::Initialize => "Initialize Git here",
+            GitSetup::Without => "Use it without Git",
+        }
+    }
+
+    /// The lines under it. `files` is how many files initializing Git would
+    /// commit, once they're counted ([`crate::first_commit::FileCount`]).
+    pub fn lines(self, files: Option<usize>) -> Vec<String> {
+        match self {
+            GitSetup::Existing => Vec::new(),
+            GitSetup::Initialize => {
+                let mut lines = vec!["Issues can run in parallel, and you review each one's diff.".to_string()];
+                match files {
+                    Some(0) => {}
+                    Some(n) => lines.push(format!("Commits the {} already here.", crate::first_commit::count(n))),
+                    None => lines.push("Commits the files already here.".to_string()),
+                }
+                lines
+            }
+            GitSetup::Without => vec!["One issue changes files at a time, right in this folder.".to_string()],
+        }
+    }
+}
+
+/// The Folder step's offer to use a committed config.
 pub const PICK_UP_LABEL: &str = "Use the project settings committed in this folder";
 
 /// What the chosen folder is under version control.
@@ -113,7 +160,7 @@ pub enum Repo {
     Git,
     /// A Git worktree (its `.git` is a file pointing at the main repo).
     Worktree,
-    /// Not under Git: the flow offers to initialize a repository.
+    /// Not under Git: the flow asks how to use it ([`GitSetup`]).
     NotGit,
 }
 
@@ -191,6 +238,8 @@ pub struct TeamSignals {
 
 /// [`Facts::mode_reason`] for a folder that isn't a Git repo.
 pub const NOT_GIT_REASON: &str = "not a Git repo yet";
+/// Why a project without Git should keep its settings outside the folder.
+pub const NO_GIT_REASON: &str = "no Git to share settings through";
 
 /// Where a repo with `signals` should keep its settings, and why: in the
 /// repo when it looks shared (an origin AND at least two committers), else
@@ -218,10 +267,19 @@ pub fn mode_name(mode: ConfigMode) -> &'static str {
 }
 
 impl Facts {
+    /// Where a project set up with `git` should keep its settings, and why.
+    pub fn recommendation(&self, git: GitSetup) -> (ConfigMode, &str) {
+        match git {
+            GitSetup::Existing | GitSetup::Initialize => (self.recommended_mode, &self.mode_reason),
+            GitSetup::Without => (ConfigMode::Global, NO_GIT_REASON),
+        }
+    }
+
     /// The recommendation and why, as one line: `Recommended: In repo
     /// (origin remote + 3 committers)`.
-    pub fn mode_recommendation(&self) -> String {
-        format!("Recommended: {} ({})", mode_name(self.recommended_mode), self.mode_reason)
+    pub fn mode_recommendation(&self, git: GitSetup) -> String {
+        let (mode, reason) = self.recommendation(git);
+        format!("Recommended: {} ({reason})", mode_name(mode))
     }
 }
 
@@ -291,8 +349,9 @@ impl FolderCheck {
         }
     }
 
-    /// The folder isn't under Git, so the flow offers to initialize it.
-    pub fn offers_git_init(&self) -> bool {
+    /// The folder isn't under Git, so the flow asks how to use it
+    /// ([`GitSetup::CHOICES`]).
+    pub fn asks_about_git(&self) -> bool {
         self.problem.is_none() && self.repo == Some(Repo::NotGit)
     }
 
@@ -322,18 +381,18 @@ impl FolderCheck {
                     "Git worktree detected. Shelbi will use this folder as your project.".into()
                 }
                 (None, Some(Repo::NotGit) | None) => {
-                    "Not a Git repository. Shelbi works best in one.".into()
+                    "This folder isn't a Git repository.".into()
                 }
             },
         }
     }
 
-    /// How [`Self::message`] reads: good news, a warning, or an error.
+    /// How [`Self::message`] reads: what was found, or an error.
     pub fn tone(&self) -> Tone {
         match (&self.problem, self.repo) {
             (Some(_), _) => Tone::Error,
-            (None, Some(Repo::Git | Repo::Worktree)) => Tone::Normal,
-            (None, _) => Tone::Warning,
+            (None, Some(_)) => Tone::Normal,
+            (None, None) => Tone::Warning,
         }
     }
 
@@ -640,9 +699,11 @@ pub struct NewProject {
     /// Pick up the folder's committed config instead of creating one; every
     /// field below is then the committed config's business.
     pub pick_up: bool,
-    /// Initialize a Git repository in a folder that isn't one, and commit
-    /// the files already in it.
-    pub git_init: bool,
+    /// Use the repository that's there, initialize one and commit the files
+    /// already in the folder, or do without Git. Without it, the issue
+    /// tracker has to be the file system, and the branch and remote below
+    /// aren't recorded.
+    pub git: GitSetup,
     /// The files that look like secrets, or are very large, that the user
     /// agreed that commit may hold. The engine refuses any other
     /// ([`crate::first_commit`]).
@@ -668,13 +729,25 @@ impl NewProject {
             root: check.path.clone(),
             name: check.name.clone().unwrap_or_default(),
             pick_up: facts.pick_up.is_some(),
-            git_init: check.repo == Some(Repo::NotGit),
+            git: if check.repo == Some(Repo::NotGit) { GitSetup::Initialize } else { GitSetup::Existing },
             commit_anyway: Vec::new(),
             defaults: AgentDefaults { runner: facts.recommended_runner(), model: None },
             issue_tracker: facts.recommended_issues().config(),
             mode: facts.recommended_mode,
             default_branch: facts.default_branch.clone(),
             remote: facts.remote.clone(),
+        }
+    }
+
+    /// The same project without Git: its issues on this computer, and nothing
+    /// a repository would have answered (its first commit, a remote).
+    pub fn without_git(self) -> NewProject {
+        NewProject {
+            git: GitSetup::Without,
+            commit_anyway: Vec::new(),
+            issue_tracker: IssueTrackerConfig::default(),
+            remote: None,
+            ..self
         }
     }
 }
@@ -692,13 +765,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_steps_run_folder_agents_issues_settings() {
-        assert_eq!(Step::ALL, [Step::Folder, Step::Agents, Step::Issues, Step::Settings]);
-        assert_eq!(Step::Issues.label(), "Step 3 of 4");
-        assert_eq!(Step::Folder.next(), Some(Step::Agents));
-        assert_eq!(Step::Settings.next(), None);
-        assert_eq!(Step::Folder.prev(), None);
-        assert_eq!(Step::Settings.prev(), Some(Step::Issues));
+    fn the_steps_run_folder_agents_issues_settings_and_no_issues_without_git() {
+        for git in [GitSetup::Existing, GitSetup::Initialize] {
+            assert_eq!(Step::all(git), [Step::Folder, Step::Agents, Step::Issues, Step::Settings]);
+        }
+        assert_eq!(Step::Issues.label(GitSetup::Initialize), "Step 3 of 4");
+        assert_eq!(Step::all(GitSetup::Without), [Step::Folder, Step::Agents, Step::Settings]);
+        assert_eq!(Step::Folder.label(GitSetup::Without), "Step 1 of 3");
+        assert_eq!(Step::Settings.label(GitSetup::Without), "Step 3 of 3");
+    }
+
+    #[test]
+    fn the_git_choice_says_how_issues_run_and_what_is_committed() {
+        assert_eq!(GitSetup::CHOICES[0], GitSetup::Initialize, "Git is the default");
+        assert_eq!(
+            GitSetup::Initialize.lines(Some(42)),
+            ["Issues can run in parallel, and you review each one's diff.", "Commits the 42 files already here."]
+        );
+        assert_eq!(GitSetup::Initialize.lines(Some(1))[1], "Commits the 1 file already here.");
+        assert_eq!(GitSetup::Initialize.lines(None)[1], "Commits the files already here.");
+        assert_eq!(GitSetup::Initialize.lines(Some(0)).len(), 1, "an empty folder has nothing to commit");
+        assert_eq!(GitSetup::Without.lines(Some(42)), ["One issue changes files at a time, right in this folder."]);
+        for choice in GitSetup::CHOICES {
+            assert_ne!(choice.other(), choice);
+            assert_eq!(choice.other().other(), choice);
+        }
     }
 
     #[test]
@@ -780,8 +871,13 @@ mod tests {
         assert_eq!(s(false, 5), (ConfigMode::Global, "no origin remote, 5 committers".into()));
         assert_eq!(s(false, 0), (ConfigMode::Global, "no origin remote, no commits yet".into()));
         assert_eq!(
-            Facts::default().mode_recommendation(),
+            Facts::default().mode_recommendation(GitSetup::Initialize),
             "Recommended: Global (not a Git repo yet)"
+        );
+        let shared = Facts { recommended_mode: ConfigMode::InRepo, ..Facts::default() };
+        assert_eq!(
+            shared.mode_recommendation(GitSetup::Without),
+            "Recommended: Global (no Git to share settings through)"
         );
     }
 
@@ -809,12 +905,18 @@ mod tests {
         let plan = NewProject::detected(&check);
         assert_eq!(plan.root, path);
         assert_eq!(plan.name, "app");
-        assert!(plan.git_init && !plan.pick_up);
+        assert!(plan.git == GitSetup::Initialize && !plan.pick_up);
         assert_eq!(plan.defaults, AgentDefaults { runner: RunnerKind::Codex, model: None });
         assert_eq!(plan.issue_tracker.backend, IssueTrackerBackend::Github);
         assert_eq!(plan.mode, ConfigMode::InRepo);
         assert_eq!(plan.default_branch, "trunk");
         assert_eq!(plan.remote.as_deref(), Some("git@github.com:acme/app.git"));
         assert_eq!(Facts::default().recommended_runner(), RunnerKind::Claude);
+
+        let plain = plan.clone().without_git();
+        assert_eq!(plain.git, GitSetup::Without);
+        assert_eq!(plain.issue_tracker, IssueTrackerConfig::default(), "local issues");
+        assert_eq!(plain.remote, None);
+        assert_eq!((&plain.name, &plain.defaults), (&plan.name, &plan.defaults), "every other answer stands");
     }
 }

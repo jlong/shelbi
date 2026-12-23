@@ -2,7 +2,8 @@
 //! `shelbi`'s first run, and `shelbi project add`.
 //!
 //! It walks the steps every front end shares
-//! ([`shelbi_app::new_project::Step`]: Folder, Agents, Issues, Settings) on
+//! ([`shelbi_app::new_project::Step`]: Folder, Agents, Issues, Settings; no
+//! Issues for a project without Git) on
 //! the defaults the shared detection found
 //! ([`shelbi_orchestrator::project_create::check_folder`]), then hands the
 //! answers to the one engine that writes a project
@@ -23,7 +24,7 @@ use clap::ValueEnum;
 use inquire::{Confirm, Select, Text};
 use shelbi_app::first_commit::FirstCommit;
 use shelbi_app::harness_picker::HarnessPicker;
-use shelbi_app::new_project::{FolderCheck, NewProject, Problem, Step};
+use shelbi_app::new_project::{FolderCheck, GitSetup, NewProject, Problem, Step};
 use shelbi_core::{ConfigMode, IssueTrackerBackend, IssueTrackerConfig, RunnerKind};
 use shelbi_orchestrator::project_create::{
     self, detect::SUPPORTED_RUNNERS, installed_runners, AddProjectError, Attempt, ScaffoldReporter,
@@ -113,6 +114,8 @@ pub(crate) struct Preset {
     pub project: Option<String>,
     /// `--pick-up`.
     pub pick_up: bool,
+    /// `--no-git`: use the folder without Git, whatever it is.
+    pub no_git: bool,
     pub runner: Option<Runner>,
     pub model: Option<String>,
     pub issues: Option<IssuesPreset>,
@@ -122,6 +125,32 @@ pub(crate) struct Preset {
     pub remote: Option<String>,
 }
 
+impl Preset {
+    /// The flag that only means something in a project with Git, if one was
+    /// passed.
+    pub(crate) fn needs_git(&self) -> Option<&'static str> {
+        match self.issues {
+            _ if self.pick_up => Some("--pick-up"),
+            _ if self.default_branch.is_some() => Some("--default-branch"),
+            _ if self.remote.is_some() => Some("--github-url"),
+            Some(IssuesPreset::Github { .. }) => Some("--issue-tracker github"),
+            Some(IssuesPreset::Linear(_)) => Some("--issue-tracker linear"),
+            Some(IssuesPreset::FileSystem) | None => None,
+        }
+    }
+
+    /// Refuse a project without Git when a flag asks for something of Git's.
+    pub(crate) fn check_without_git(&self) -> Result<()> {
+        match self.needs_git() {
+            Some(flag) => bail!(
+                "a project without Git can't use {flag}: its issues stay on this computer, and it has no branch or \
+                 remote. Drop {flag}, or initialize Git."
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
 /// How a step with no flag gets its answer. Every method is handed the
 /// step's detected default.
 pub(crate) trait Ask {
@@ -129,6 +158,9 @@ pub(crate) trait Ask {
     fn folder(&mut self, default: &Path, error: Option<&str>) -> Result<PathBuf>;
     /// The project's name.
     fn name(&mut self, default: &str, error: Option<&str>) -> Result<String>;
+    /// How a folder that isn't a repository uses Git: one of
+    /// [`GitSetup::CHOICES`], the first by default. `folder` is that folder.
+    fn git(&mut self, folder: &Path) -> Result<GitSetup>;
     /// A yes/no offer whose default is yes.
     fn confirm(&mut self, question: &str) -> Result<bool>;
     /// Whether to commit what `found` asks about ([`FirstCommit::asks`]).
@@ -138,8 +170,9 @@ pub(crate) trait Ask {
     /// The default model for `picker`'s runner (`None`: its own default).
     fn model(&mut self, picker: &HarnessPicker) -> Result<Option<String>>;
     fn issues(&mut self, suggestion: &GithubSuggestion) -> Result<IssueTrackerConfig>;
-    /// The settings location; `reason` says why `recommended` is.
-    fn mode(&mut self, recommended: ConfigMode, reason: &str) -> Result<ConfigMode>;
+    /// The settings location of a project set up with `git`; `reason` says
+    /// why `recommended` is.
+    fn mode(&mut self, git: GitSetup, recommended: ConfigMode, reason: &str) -> Result<ConfigMode>;
     /// The flow is interactive (a person can fix a bad folder or name).
     fn interactive(&self) -> bool;
 }
@@ -186,12 +219,23 @@ pub(crate) fn answer_steps(
     ask: &mut dyn Ask,
     gh: &mut dyn GhProbe,
 ) -> Result<Option<NewProject>> {
+    if preset.no_git {
+        preset.check_without_git()?;
+    }
     // Step 1: Folder.
-    heading(Step::Folder, ask);
+    heading(Step::Folder, if preset.no_git { GitSetup::Without } else { GitSetup::default() }, ask);
     let Some(check) = choose_folder(cwd, preset, ask)? else {
         return Ok(None);
     };
     let mut plan = NewProject::detected(&check);
+    if let (true, Some(pick_up)) = (preset.no_git, &check.facts.pick_up) {
+        bail!(
+            "{} already has Shelbi settings, for `{}`. Use them with `shelbi init --pick-up`, or remove that file to \
+             start without Git.",
+            pick_up.config.display(),
+            pick_up.name
+        );
+    }
     if let Some(pick_up) = &check.facts.pick_up {
         plan.pick_up = preset.pick_up
             || ask.confirm(&format!(
@@ -221,14 +265,16 @@ pub(crate) fn answer_steps(
             }
         };
     }
-    if check.offers_git_init() {
-        plan.git_init = ask.confirm(&format!(
-            "{} is not a Git repo. Initialize one here with git init -b {}, and commit its files?",
-            check.path.display(),
-            preset.default_branch.as_deref().unwrap_or(&check.facts.default_branch)
-        ))?;
+    if preset.no_git {
+        plan = plan.without_git();
+    } else if check.asks_about_git() {
+        plan.git = ask.git(&check.path)?;
+        if plan.git == GitSetup::Without {
+            preset.check_without_git()?;
+            plan = plan.without_git();
+        }
     }
-    if plan.git_init {
+    if plan.git == GitSetup::Initialize {
         // `git init` comes with a commit of what's already here.
         let found = project_create::read_first_commit(&check.path).map_err(|why| anyhow!(why))?;
         if let Some(why) = found.identity.problem() {
@@ -243,7 +289,7 @@ pub(crate) fn answer_steps(
     }
 
     // Step 2: Agents.
-    heading(Step::Agents, ask);
+    heading(Step::Agents, plan.git, ask);
     let installed = installed_runners();
     let runner = match preset.runner {
         Some(runner) => {
@@ -279,9 +325,12 @@ pub(crate) fn answer_steps(
     picker.set_model(model.as_deref());
     plan.defaults = picker.defaults();
 
-    // Step 3: Issues.
-    heading(Step::Issues, ask);
+    // Step 3: Issues, which a project without Git keeps on this computer.
+    if plan.git != GitSetup::Without {
+        heading(Step::Issues, plan.git, ask);
+    }
     plan.issue_tracker = match &preset.issues {
+        _ if plan.git == GitSetup::Without => issue_tracker_setup::file_system_config(),
         Some(IssuesPreset::FileSystem) => issue_tracker_setup::file_system_config(),
         Some(IssuesPreset::Github { repo }) => {
             let repo = repo
@@ -314,10 +363,11 @@ pub(crate) fn answer_steps(
     }
 
     // Step 4: Settings.
-    heading(Step::Settings, ask);
+    heading(Step::Settings, plan.git, ask);
+    let (recommended, reason) = check.facts.recommendation(plan.git);
     plan.mode = match preset.mode {
         Some(mode) => mode,
-        None => ask.mode(check.facts.recommended_mode, &check.facts.mode_reason)?,
+        None => ask.mode(plan.git, recommended, reason)?,
     };
 
     if let Some(branch) = &preset.default_branch {
@@ -400,10 +450,10 @@ fn default_folder(cwd: &Path) -> PathBuf {
         .unwrap_or_else(|| cwd.to_path_buf())
 }
 
-fn heading(step: Step, ask: &dyn Ask) {
+fn heading(step: Step, git: GitSetup, ask: &dyn Ask) {
     if ask.interactive() {
         println!();
-        println!("{} · {}", step.label(), step.name());
+        println!("{} · {}", step.label(git), step.name());
     }
 }
 
@@ -457,6 +507,18 @@ impl Ask for Prompts {
             println!("  ✗ {error}");
         }
         text("Project name:", default)
+    }
+
+    fn git(&mut self, folder: &Path) -> Result<GitSetup> {
+        let files = project_create::count_files(folder);
+        for choice in GitSetup::CHOICES {
+            println!("  {}", choice.title());
+            for line in choice.lines(files) {
+                println!("    {line}");
+            }
+        }
+        let options = GitSetup::CHOICES.map(|c| Choice(c, c.title().to_string())).to_vec();
+        Select::new("Git:", options).prompt().map(|c| c.0).context("Git selection")
     }
 
     fn confirm(&mut self, question: &str) -> Result<bool> {
@@ -521,10 +583,15 @@ impl Ask for Prompts {
         issue_tracker_setup::choose_issue_tracker_interactive(suggestion, &mut RealGhProbe)
     }
 
-    fn mode(&mut self, recommended: ConfigMode, reason: &str) -> Result<ConfigMode> {
+    fn mode(&mut self, git: GitSetup, recommended: ConfigMode, reason: &str) -> Result<ConfigMode> {
         println!("Where should this project's settings live?");
-        println!("  global  — per-user under ~/.shelbi/projects/<name>/, not committed.");
-        println!("  in-repo — committed at <repo>/.shelbi/, shared with the team.");
+        if git == GitSetup::Without {
+            println!("  global  — under ~/.shelbi/projects/<name>/, separate from your files.");
+            println!("  in-repo — in this folder, at .shelbi/.");
+        } else {
+            println!("  global  — per-user under ~/.shelbi/projects/<name>/, not committed.");
+            println!("  in-repo — committed at <repo>/.shelbi/, shared with the team.");
+        }
         println!("  Recommended: {} ({reason})", shelbi_app::new_project::mode_name(recommended));
         let options = vec![
             Choice(ConfigMode::Global, mode_label(ConfigMode::Global, recommended)),
@@ -581,6 +648,10 @@ impl Ask for Defaults<'_> {
         Ok(default.to_string())
     }
 
+    fn git(&mut self, _folder: &Path) -> Result<GitSetup> {
+        Ok(GitSetup::CHOICES[0])
+    }
+
     fn confirm(&mut self, _question: &str) -> Result<bool> {
         Ok(true)
     }
@@ -623,7 +694,7 @@ impl Ask for Defaults<'_> {
         }
     }
 
-    fn mode(&mut self, recommended: ConfigMode, reason: &str) -> Result<ConfigMode> {
+    fn mode(&mut self, _git: GitSetup, recommended: ConfigMode, reason: &str) -> Result<ConfigMode> {
         println!("✓ settings: {} ({reason})", shelbi_app::new_project::mode_name(recommended));
         Ok(recommended)
     }
@@ -686,7 +757,7 @@ mod tests {
         assert_eq!(plan.default_branch, "trunk");
         assert_eq!(plan.remote.as_deref(), Some("https://github.com/acme/app.git"));
         assert_eq!(plan.name, "App");
-        assert!(!plan.git_init);
+        assert_eq!(plan.git, GitSetup::Existing);
 
         // A GitHub board that fails its preflight falls back to the file system.
         let mut gh = FakeGh(false);
@@ -694,6 +765,87 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(plan.issue_tracker, IssueTrackerConfig::default());
+    }
+
+    /// A person at the terminal who uses the folder without Git and takes
+    /// every other default.
+    struct WithoutGit {
+        steps: Vec<&'static str>,
+    }
+
+    impl Ask for WithoutGit {
+        fn folder(&mut self, default: &Path, _: Option<&str>) -> Result<PathBuf> {
+            Ok(default.to_path_buf())
+        }
+        fn name(&mut self, default: &str, _: Option<&str>) -> Result<String> {
+            Ok(default.to_string())
+        }
+        fn git(&mut self, _: &Path) -> Result<GitSetup> {
+            self.steps.push("git");
+            Ok(GitSetup::Without)
+        }
+        fn confirm(&mut self, question: &str) -> Result<bool> {
+            panic!("asked {question}")
+        }
+        fn first_commit(&mut self, _: &FirstCommit) -> Result<bool> {
+            panic!("nothing is committed")
+        }
+        fn runner(&mut self, recommended: RunnerKind) -> Result<RunnerKind> {
+            Ok(recommended)
+        }
+        fn model(&mut self, _: &HarnessPicker) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn issues(&mut self, _: &GithubSuggestion) -> Result<IssueTrackerConfig> {
+            panic!("a project without Git keeps its issues on this computer")
+        }
+        fn mode(&mut self, git: GitSetup, recommended: ConfigMode, _: &str) -> Result<ConfigMode> {
+            assert_eq!((git, recommended), (GitSetup::Without, ConfigMode::Global));
+            self.steps.push("settings");
+            Ok(recommended)
+        }
+        fn interactive(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn no_git_is_a_choice_in_a_plain_folder_and_a_flag_anywhere() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let temp = TempDir::new().unwrap();
+        let env = EnvGuard::new(&["SHELBI_HOME"]);
+        env.set("SHELBI_HOME", temp.path().join("home"));
+        let folder = temp.path().join("handbook");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(".env"), "TOKEN=1\n").unwrap();
+        let at = |root: &Path| Preset { root: Some(root.to_path_buf()), ..Preset::default() };
+        let answer = |preset: &Preset, ask: &mut dyn Ask| answer_steps(temp.path(), preset, ask, &mut FakeGh(true));
+
+        let mut ask = WithoutGit { steps: Vec::new() };
+        let plan = answer(&at(&folder), &mut ask).unwrap().unwrap();
+        assert_eq!(ask.steps, ["git", "settings"]);
+        assert_eq!((plan.git, plan.issue_tracker), (GitSetup::Without, IssueTrackerConfig::default()));
+        // Chosen after a flag that needs Git: it stops, rather than drop it.
+        let branch = Preset { default_branch: Some("main".into()), ..at(&folder) };
+        let err = answer(&branch, &mut ask).unwrap_err().to_string();
+        assert!(err.contains("--default-branch"), "{err}");
+
+        // The flag also works in a repository with a GitHub origin.
+        let repo = temp.path().join("App");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["remote", "add", "origin", "https://github.com/acme/app.git"]);
+        let mut gh = FakeGh(true);
+        let mut defaults = Defaults { gh: &mut gh };
+        let flag = |root: &Path| Preset { no_git: true, ..at(root) };
+        let plan = answer(&flag(&repo), &mut defaults).unwrap().unwrap();
+        assert_eq!((plan.git, plan.issue_tracker, plan.remote), (GitSetup::Without, IssueTrackerConfig::default(), None));
+
+        // But not over settings somebody committed.
+        std::fs::create_dir_all(repo.join(".shelbi")).unwrap();
+        std::fs::write(repo.join(".shelbi/project.yaml"), "name: team\n").unwrap();
+        let err = answer(&flag(&repo), &mut defaults).unwrap_err().to_string();
+        assert!(err.contains("--pick-up"), "{err}");
     }
 
     #[test]
@@ -725,7 +877,7 @@ mod tests {
         // A test binary sees both runners installed.
         let plan = answer_steps(temp.path(), &preset, &mut ask, &mut probe).unwrap().unwrap();
         assert_eq!(plan.name, "Scripted");
-        assert!(plan.git_init, "a plain folder is initialized");
+        assert_eq!(plan.git, GitSetup::Initialize, "a plain folder is initialized");
         assert_eq!(plan.defaults.runner, RunnerKind::Codex);
         assert_eq!(plan.defaults.model.as_deref(), Some("gpt-5"));
         assert_eq!(plan.mode, ConfigMode::InRepo);
@@ -823,8 +975,9 @@ mod tests {
 
     /// The plan the TUI's dialog hands over for `repo`, every step on its
     /// preselection: the folder's name typed in, Continue on each page, the
-    /// GitHub preflight answered as passing.
-    fn tui_plan(repo: &Path, mode: ConfigMode) -> NewProject {
+    /// GitHub preflight answered as passing. A plain folder is used `without`
+    /// Git.
+    fn tui_plan(repo: &Path, mode: ConfigMode, without: bool) -> NewProject {
         use shelbi_app::overlay::add_project::{Form, Page, Step as TuiStep};
         use shelbi_state::keymap::{Key, KeyChord, Mods};
         let enter = KeyChord::new(Key::Enter, Mods::NONE);
@@ -832,13 +985,23 @@ mod tests {
         for c in shelbi_app::new_project::folder_name(repo).unwrap().chars() {
             form.handle_key(KeyChord::new(Key::Char(c), Mods::NONE));
         }
+        // The dialog looks at the path field after every key.
+        let root = form.detection_due().unwrap();
+        form.set_detected(&root, project_create::detect_root(repo, &root));
         assert_eq!(form.handle_key(enter), TuiStep::Validate);
         let check = project_create::check_folder(repo, form.root(), Some(form.name()));
+        if without {
+            assert_eq!(form.folder_checked(check.clone()), TuiStep::Continue, "it asks first");
+            form.select_git(GitSetup::Without);
+            assert_eq!(form.handle_key(enter), TuiStep::Validate);
+        }
         assert_eq!(form.folder_checked(check), TuiStep::Validate);
         project_create::validate_add_project(form.name(), form.root(), repo).unwrap();
         form.folder_valid();
         assert_eq!(form.handle_key(enter), TuiStep::Continue);
-        if let TuiStep::Preflight(gh_repo) = form.handle_key(enter) {
+        if without {
+            assert_eq!(form.page(), Page::Settings, "no Issues page");
+        } else if let TuiStep::Preflight(gh_repo) = form.handle_key(enter) {
             form.preflight_passed(&gh_repo);
         }
         assert_eq!(form.page(), Page::Settings);
@@ -850,7 +1013,7 @@ mod tests {
     /// The plan the desktop wizard hands over for `repo`, every screen on
     /// its preselection (the Issues step's Continue through each of its
     /// screens), `gh` answered as signed in and the preflight as passing.
-    fn desktop_plan(repo: &Path, mode: ConfigMode) -> NewProject {
+    fn desktop_plan(repo: &Path, mode: ConfigMode, without: bool) -> NewProject {
         use shelbi_app::add_project_wizard::{Action, Origin, Screen, Wizard};
         use shelbi_app::tracker_connect::flow::FlowRequest;
         let mut w = Wizard::new(Origin::Workspace, None);
@@ -859,10 +1022,11 @@ mod tests {
         w.begin_check(key.clone());
         let check = project_create::check_folder(repo, &key.path, key.name.as_deref());
         w.finish_check(key, check);
+        w.select_git(if without { GitSetup::Without } else { GitSetup::Existing });
         assert_eq!(w.primary(), Action::Stay);
         assert_eq!(w.primary(), Action::Stay);
         // The chooser, Choose your GitHub project, the agent rules.
-        for _ in 0..4 {
+        for _ in 0..if without { 0 } else { 4 } {
             assert_eq!(w.screen(), Screen::Issues);
             assert_eq!(w.primary(), Action::Stay);
             loop {
@@ -914,12 +1078,18 @@ mod tests {
     /// collected by `shelbi init -y` (the CLI path), the TUI's dialog and the
     /// desktop wizard, are the same plan, and the engine writes the same
     /// files for each, byte for byte (the registration, the workflows, the
-    /// agents, the templates, the committed in-repo half).
+    /// agents, the templates, the committed in-repo half). So is a plain
+    /// folder used without Git (`--no-git`).
     #[test]
     fn every_front_end_creates_byte_identical_projects() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let env = EnvGuard::new(&["SHELBI_HOME"]);
-        for mode in [ConfigMode::Global, ConfigMode::InRepo] {
+        for (mode, without) in [
+            (ConfigMode::Global, false),
+            (ConfigMode::InRepo, false),
+            (ConfigMode::Global, true),
+            (ConfigMode::InRepo, true),
+        ] {
             let mut files = Vec::new();
             let mut plans = Vec::new();
             for front_end in ["cli", "tui", "desktop"] {
@@ -928,17 +1098,22 @@ mod tests {
                 env.set("SHELBI_HOME", base.join("home"));
                 let repo = base.join("Web App");
                 std::fs::create_dir_all(&repo).unwrap();
-                git(&repo, &["init", "-q", "-b", "trunk"]);
-                git(&repo, &["remote", "add", "origin", "https://tok@github.com/acme/web.git"]);
+                if without {
+                    std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+                } else {
+                    git(&repo, &["init", "-q", "-b", "trunk"]);
+                    git(&repo, &["remote", "add", "origin", "https://tok@github.com/acme/web.git"]);
+                }
 
                 let plan = match front_end {
                     "cli" => {
-                        let preset = Preset { root: Some(repo.clone()), mode: Some(mode), ..Preset::default() };
+                        let preset =
+                            Preset { root: Some(repo.clone()), mode: Some(mode), no_git: without, ..Preset::default() };
                         let (mut gh, mut probe) = (FakeGh(true), FakeGh(true));
                         answer_steps(&base, &preset, &mut Defaults { gh: &mut gh }, &mut probe).unwrap().unwrap()
                     }
-                    "tui" => tui_plan(&repo, mode),
-                    _ => desktop_plan(&repo, mode),
+                    "tui" => tui_plan(&repo, mode, without),
+                    _ => desktop_plan(&repo, mode, without),
                 };
                 // Folders differ per sandbox; everything else is an answer.
                 plans.push(NewProject { root: PathBuf::new(), ..plan.clone() });
@@ -956,9 +1131,14 @@ mod tests {
             assert_eq!(plans[0], plans[1], "{mode:?}: the CLI and the TUI answer alike");
             assert_eq!(plans[0], plans[2], "{mode:?}: the CLI and the desktop answer alike");
             let plan = &plans[0];
-            assert_eq!(plan.default_branch, "trunk");
-            assert_eq!(plan.remote.as_deref(), Some("https://github.com/acme/web.git"));
-            assert_eq!(plan.issue_tracker.github.as_ref().unwrap().repo, "acme/web");
+            if without {
+                assert_eq!((plan.git, &plan.remote), (GitSetup::Without, &None));
+                assert!(plan.commit_anyway.is_empty(), "nothing is committed, so nobody is asked about .env");
+            } else {
+                assert_eq!(plan.default_branch, "trunk");
+                assert_eq!(plan.remote.as_deref(), Some("https://github.com/acme/web.git"));
+                assert_eq!(plan.issue_tracker.github.as_ref().unwrap().repo, "acme/web");
+            }
 
             let (_, cli) = &files[0];
             let registration = match mode {
@@ -966,8 +1146,9 @@ mod tests {
                 ConfigMode::InRepo => PathBuf::from("Web App/.shelbi/project.yaml"),
             };
             let yaml = String::from_utf8(cli[&registration].clone()).unwrap();
-            assert!(yaml.contains("default_branch: trunk"), "{yaml}");
-            assert!(yaml.contains("github_url: https://github.com/acme/web.git"), "{yaml}");
+            assert_eq!(yaml.contains("default_branch: trunk"), !without, "{yaml}");
+            assert_eq!(yaml.contains("github_url: https://github.com/acme/web.git"), !without, "{yaml}");
+            assert_eq!(yaml.contains("\ngit:\n  host: none\n"), without, "{yaml}");
             assert!(!yaml.contains("tok@"), "credentials never land on disk:\n{yaml}");
             for (front_end, snap) in &files[1..] {
                 let paths = |s: &BTreeMap<PathBuf, Vec<u8>>| s.keys().cloned().collect::<Vec<_>>();

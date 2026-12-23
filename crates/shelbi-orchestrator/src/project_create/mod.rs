@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 
-pub use shelbi_app::new_project::NewProject;
+pub use shelbi_app::new_project::{GitSetup, NewProject};
 use shelbi_core::{AgentDefaults, ConfigMode, IssueTrackerConfig, RunnerKind};
 use shelbi_state::AgentMaterializeOutcome;
 
@@ -38,7 +38,7 @@ pub mod linear;
 mod pick_up;
 
 pub use detect::{check_folder, installed_runners, remote_url_for_storage, InstalledRunner};
-pub use first_commit::read_first_commit;
+pub use first_commit::{count_files, read_first_commit};
 pub use pick_up::{pick_up, PickedUp};
 
 /// Filename of the committed, in-repo project config, written under
@@ -317,14 +317,25 @@ pub enum Attempt {
     Retry,
 }
 
+/// Why a project without Git can't be created on GitHub or Linear issues.
+pub const LOCAL_ISSUES_ONLY: &str =
+    "A project without Git keeps its issues on this computer. Leave the issue tracker as the file system, or initialize Git.";
+
+/// The workspace a project without Git is created with
+/// ([`shelbi_core::Project::folder_workspace`]). It's the only one that can
+/// change files, so there's no pool to ask about on first boot.
+pub const FOLDER_WORKSPACE: &str = "dev";
+
 /// Create the project `plan` describes: the one path every front end
 /// takes. Validates the answers (the name and folder with
 /// [`validate_add_project`], or under [`Attempt::Retry`] its retry form; the
 /// agent defaults; the branch; that a GitHub board won't strand a local one),
 /// then runs the [`ScaffoldStage`]s, reporting to `out`: initialize Git and
-/// commit the folder's files when the plan approved it, make sure the Shelbi home is laid out, register the
-/// project and write its config (the detected branch and remote recorded, an
-/// empty workspace pool the orchestrator fills on first boot), its agents
+/// commit the folder's files when the plan says to, make sure the Shelbi home
+/// is laid out, register the project and write its config (the detected
+/// branch and remote recorded, an empty workspace pool the orchestrator fills
+/// on first boot; without Git, `git.host: none`, docs and a changelog in
+/// Shelbi's folder, and the one workspace that works in the folder), its agents
 /// (recommending the chosen runner), and its workflows, Zen policy and
 /// templates, then install the commit guard. A plan that picks up a committed
 /// config runs [`pick_up`] instead. Returns the project's id. Blocking (file
@@ -347,12 +358,26 @@ pub fn create_project(
     let retry = (attempt == Attempt::Retry).then_some(plan.mode);
     let root = plan.root.to_string_lossy();
     let resolved = validate_request(&plan.name, &root, &plan.root, retry).map_err(AddProjectError::Invalid)?;
-    let branch = plan.default_branch.trim();
-    shelbi_core::validate_branch(branch)
-        .map_err(|e| AddProjectError::Invalid(format!("`{branch}` isn't a usable default branch: {e}")))?;
+    match plan.git {
+        GitSetup::Existing if validate_root(&resolved.path) == RootValidation::NotGitRepo => {
+            return Err(AddProjectError::Invalid(format!(
+                "{} isn't a Git repository. Initialize Git there, or use it without Git.",
+                resolved.path.display()
+            )));
+        }
+        GitSetup::Existing | GitSetup::Initialize => {
+            let branch = plan.default_branch.trim();
+            shelbi_core::validate_branch(branch)
+                .map_err(|e| AddProjectError::Invalid(format!("`{branch}` isn't a usable default branch: {e}")))?;
+        }
+        GitSetup::Without if plan.issue_tracker.backend != shelbi_core::IssueTrackerBackend::FileSystem => {
+            return Err(AddProjectError::Invalid(LOCAL_ISSUES_ONLY.into()));
+        }
+        GitSetup::Without => {}
+    }
     issues::ensure_board_not_stranded(&resolved.name, &plan.issue_tracker)
         .map_err(|e| AddProjectError::Invalid(e.to_string()))?;
-    if plan.git_init {
+    if plan.git == GitSetup::Initialize {
         first_commit::ensure_agreed(&resolved.path, &plan.commit_anyway).map_err(AddProjectError::Invalid)?;
     }
     // Everything that could stop the scaffold halfway is checked before the
@@ -603,6 +628,9 @@ fn registration_is_for(slug: &str, root: &Path, mode: ConfigMode) -> bool {
 // Starter YAML rendering
 // ---------------------------------------------------------------------------
 
+/// The machine a new project runs on: this one.
+const HUB_MACHINE: &str = "hub";
+
 /// The small, stable starter surface `shelbi init` emits. Built with
 /// `yaml_serde` (never `format!`) so a `work_dir` containing ` #` or a name
 /// containing `: ` is quoted/escaped rather than silently corrupting the file.
@@ -614,7 +642,12 @@ struct ProjectYaml<'a> {
     #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
     repo: &'a str,
-    default_branch: &'a str,
+    /// Left out without Git, as is `github_url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_branch: Option<&'a str>,
+    /// Written only without Git (`host: none`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<GitYaml>,
     /// Emitted only for in-repo projects. Global projects omit the key.
     #[serde(skip_serializing_if = "Option::is_none")]
     config_mode: Option<&'a str>,
@@ -623,6 +656,12 @@ struct ProjectYaml<'a> {
     /// The origin remote, credentials removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     github_url: Option<&'a str>,
+    /// Both written only without Git: there's no repository to keep them in.
+    /// Before the runners, which the decorator's runner hint has to follow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docs: Option<shelbi_core::DocsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changelog: Option<shelbi_core::ChangelogConfig>,
     machines: Vec<MachineYaml<'a>>,
     orchestrator: OrchestratorYaml<'a>,
     /// The runner fleet's house model, written only when the new-project
@@ -631,9 +670,23 @@ struct ProjectYaml<'a> {
     /// belong.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     runners: BTreeMap<&'a str, FleetRunnerYaml<'a>>,
+    /// Empty for a project with Git: the orchestrator's first boot asks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workspaces: Vec<WorkspaceYaml<'a>>,
     agent_runners: BTreeMap<&'a str, RunnerYaml<'a>>,
     #[serde(skip_serializing_if = "IssueTrackerConfig::is_default")]
     issue_tracker: &'a IssueTrackerConfig,
+}
+
+#[derive(serde::Serialize)]
+struct GitYaml {
+    host: shelbi_core::GitHost,
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceYaml<'a> {
+    name: &'a str,
+    machine: &'a str,
 }
 
 #[derive(serde::Serialize)]
@@ -672,11 +725,18 @@ pub struct Starter<'a> {
     pub display_name: Option<&'a str>,
     /// The folder: the `repo` and the hub machine's `work_dir`.
     pub work_dir: &'a Path,
+    /// The folder's repository, or `None` for a project without Git.
+    pub repository: Option<Repository<'a>>,
+    pub issue_tracker: &'a IssueTrackerConfig,
+    pub defaults: &'a AgentDefaults,
+}
+
+/// What a [`Starter`] records about the folder's repository.
+#[derive(Debug, Clone, Copy)]
+pub struct Repository<'a> {
     pub default_branch: &'a str,
     /// The origin remote (credentials already removed).
     pub github_url: Option<&'a str>,
-    pub issue_tracker: &'a IssueTrackerConfig,
-    pub defaults: &'a AgentDefaults,
 }
 
 /// Render the starter project YAML via serde (never string interpolation),
@@ -685,7 +745,8 @@ pub struct Starter<'a> {
 /// defaults first. `orchestrator.runner` names the chosen kind's
 /// `agent_runners` entry, a chosen model is the fleet's house model
 /// (`runners.<kind>.model`), and the workspace pool starts empty: the
-/// orchestrator's first boot provisions it, on the chosen runner.
+/// orchestrator's first boot provisions it, on the chosen runner. A project
+/// without Git starts with its one [`FOLDER_WORKSPACE`] instead.
 pub fn render_project_yaml(starter: &Starter, config_mode: Option<&str>) -> Result<String> {
     validate_project_name(starter.name)?;
     check_agent_defaults(starter.defaults).map_err(|e| anyhow!(e))?;
@@ -698,15 +759,17 @@ pub fn render_project_yaml(starter: &Starter, config_mode: Option<&str>) -> Resu
         let command = kind.default_command().unwrap_or(key);
         agent_runners.insert(key, RunnerYaml { command, flags: vec![] });
     }
+    let no_git = starter.repository.is_none();
     let doc = ProjectYaml {
         label: starter.display_name,
         repo: &work_dir,
-        default_branch: starter.default_branch,
+        default_branch: starter.repository.map(|r| r.default_branch),
+        git: no_git.then_some(GitYaml { host: shelbi_core::GitHost::NoGit }),
         config_mode,
         default_workflow: Some(shelbi_core::TASK_WORKFLOW_NAME),
-        github_url: starter.github_url,
+        github_url: starter.repository.and_then(|r| r.github_url),
         machines: vec![MachineYaml {
-            name: "hub",
+            name: HUB_MACHINE,
             kind: "local",
             work_dir: &work_dir,
         }],
@@ -718,8 +781,18 @@ pub fn render_project_yaml(starter: &Starter, config_mode: Option<&str>) -> Resu
             .map(|model| (runner, FleetRunnerYaml { command: runner_cmd, model }))
             .into_iter()
             .collect(),
+        workspaces: if no_git {
+            vec![WorkspaceYaml { name: FOLDER_WORKSPACE, machine: HUB_MACHINE }]
+        } else {
+            Vec::new()
+        },
         agent_runners,
         issue_tracker: starter.issue_tracker,
+        docs: no_git.then(|| shelbi_core::DocsConfig {
+            source: shelbi_core::DocsSource::State,
+            ..Default::default()
+        }),
+        changelog: no_git.then(shelbi_core::ChangelogConfig::state),
     };
     let active = yaml_serde::to_string(&doc).context("serializing project YAML")?;
     Ok(shelbi_core::scaffold::decorate_project_yaml(&active))
@@ -737,7 +810,20 @@ pub fn render_split_project_yaml(starter: &Starter) -> Result<(String, String)> 
     project.label = Some(starter.name.to_string());
     project.display_name = starter.display_name.map(str::to_string);
     project.config_mode = Some(ConfigMode::InRepo);
-    let shared = project.to_shared_yaml_string().map_err(|e| anyhow!(e))?;
+    let mut shared = project.to_shared_yaml_string().map_err(|e| anyhow!(e))?;
+    if starter.repository.is_none() {
+        // `Project` always has a branch and a merge strategy (their defaults
+        // when none was written); a project without Git has neither.
+        let mut value: yaml_serde::Value = yaml_serde::from_str(&shared).context("reading back the shared config")?;
+        if let Some(map) = value.as_mapping_mut() {
+            map.remove("default_branch");
+            map.insert(
+                "git".into(),
+                yaml_serde::to_value(GitYaml { host: shelbi_core::GitHost::NoGit }).context("serializing the git block")?,
+            );
+        }
+        shared = yaml_serde::to_string(&value).context("serializing the shared config")?;
+    }
     let local = project.to_local_yaml_string().map_err(|e| anyhow!(e))?;
     Ok((shared, local))
 }
@@ -1019,7 +1105,7 @@ fn run_stage<T>(
     }
 }
 
-/// [`ScaffoldStage::Config`]: initialize Git (when approved) and lay out the
+/// [`ScaffoldStage::Config`]: initialize Git (when the plan says to) and lay out the
 /// home, take the scaffold lock (returned, for the caller to hold through the
 /// remaining stages), seed onboarding, publish the registration, and write
 /// the committed in-repo half and the workspace-settings template.
@@ -1028,18 +1114,25 @@ fn scaffold_config(
     plan: &NewProject,
     out: &mut dyn ScaffoldReporter,
 ) -> Result<shelbi_state::ProjectScaffoldLock> {
-    if plan.git_init {
+    if plan.git == GitSetup::Initialize {
         first_commit::init_with_first_commit(&resolved.path, plan.default_branch.trim(), out)?;
     }
     ensure_home(out)?;
+    if plan.git == GitSetup::Without {
+        out.note(&format!("✓ no Git: one issue changes files at a time, right in {}", resolved.path.display()));
+    }
     let mode = plan.mode;
     let github_url = plan.remote.as_deref().and_then(remote_url_for_storage);
     let starter = Starter {
         name: &resolved.name,
         display_name: resolved.display_name.as_deref(),
         work_dir: &resolved.path,
-        default_branch: plan.default_branch.trim(),
-        github_url: github_url.as_deref(),
+        repository: match plan.git {
+            GitSetup::Existing | GitSetup::Initialize => {
+                Some(Repository { default_branch: plan.default_branch.trim(), github_url: github_url.as_deref() })
+            }
+            GitSetup::Without => None,
+        },
         issue_tracker: &plan.issue_tracker,
         defaults: &plan.defaults,
     };
@@ -1200,7 +1293,7 @@ mod tests {
             root: absolutize(cwd, Path::new(root.trim())),
             name: name.to_string(),
             pick_up: false,
-            git_init: false,
+            git: GitSetup::Existing,
             commit_anyway: Vec::new(),
             defaults: defaults.clone(),
             issue_tracker: IssueTrackerConfig::default(),
@@ -1265,8 +1358,7 @@ mod tests {
             name,
             display_name: None,
             work_dir,
-            default_branch: "main",
-            github_url: None,
+            repository: Some(Repository { default_branch: "main", github_url: None }),
             issue_tracker: tracker,
             defaults,
         }
@@ -1293,14 +1385,78 @@ mod tests {
         assert!(render_project_yaml(&starter("has\nnewline", tmp, &tracker, &defaults), None).is_err());
     }
 
+    /// Without Git the config says so, keeps docs and changelog in Shelbi's
+    /// folder, names no branch or remote, and has its one workspace.
+    fn assert_without_git(project: &shelbi_core::Project, written: &str) {
+        assert!(project.no_git());
+        assert_eq!(project.docs.as_ref().unwrap().source, shelbi_core::DocsSource::State);
+        assert_eq!(project.changelog, Some(shelbi_core::ChangelogConfig::state()));
+        assert_eq!(project.issue_tracker, IssueTrackerConfig::default());
+        assert_eq!(project.workspaces.len(), 1);
+        assert_eq!(project.folder_workspace().unwrap().name, FOLDER_WORKSPACE);
+        for absent in ["default_branch", "github_url", "merge_strategy", "base_branch"] {
+            assert!(!written.contains(absent), "{absent}: {written}");
+        }
+    }
+
+    #[test]
+    fn a_project_without_git_is_created_in_both_modes_and_leaves_the_folder_alone() {
+        let _g = lock_env();
+        for (mode, repository) in [
+            (ConfigMode::Global, false),
+            (ConfigMode::InRepo, false),
+            // `--no-git` in a folder that is a repository.
+            (ConfigMode::Global, true),
+        ] {
+            let home = fresh_home();
+            std::env::set_var("SHELBI_HOME", &home);
+            let folder = home.join("handbook");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("README.md"), "hi\n").unwrap();
+            if repository {
+                std::fs::create_dir(folder.join(".git")).unwrap();
+            }
+            let mut p = plan("handbook", "handbook", mode, &AgentDefaults::default(), &home).without_git();
+            // A tracker or a remote a front end left in is refused or dropped.
+            p.issue_tracker.backend = shelbi_core::IssueTrackerBackend::Github;
+            let refused = create_project(&p, Attempt::New, &mut NullReporter);
+            assert!(matches!(refused, Err(AddProjectError::Invalid(why)) if why == LOCAL_ISSUES_ONLY));
+            assert!(!shelbi_state::has_project_registration("handbook").unwrap());
+            p.issue_tracker = IssueTrackerConfig::default();
+            p.remote = Some("git@github.com:acme/handbook.git".into());
+            create_project(&p, Attempt::New, &mut NullReporter).unwrap();
+
+            let project = shelbi_state::load_project("handbook").unwrap();
+            let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+            let written = read(home.join("projects/handbook.yaml"))
+                + &read(home.join("projects/handbook/local.yaml"))
+                + &read(folder.join(IN_REPO_CONFIG_REL));
+            assert_without_git(&project, &written);
+            if mode == ConfigMode::Global {
+                // The commented `dialog_signatures` nests under the last
+                // runner, so nothing else may come after the runners.
+                let last = written.lines().rfind(|l| l.starts_with(|c: char| c.is_ascii_lowercase()));
+                assert_eq!(last, Some("agent_runners:"), "{written}");
+            }
+            assert_eq!(folder.join(".git").exists(), repository, "Git is never initialized");
+            assert_eq!(folder.join(IN_REPO_CONFIG_REL).exists(), mode == ConfigMode::InRepo);
+            if repository {
+                assert!(!folder.join(".git/hooks").exists(), "no commit guard");
+            }
+        }
+        std::env::remove_var("SHELBI_HOME");
+    }
+
     #[test]
     fn render_project_yaml_records_the_detected_branch_remote_and_runner() {
         let tracker = IssueTrackerConfig::default();
         let defaults = AgentDefaults { runner: RunnerKind::Codex, model: Some("gpt-5".into()) };
         let yaml = render_project_yaml(
             &Starter {
-                default_branch: "trunk",
-                github_url: Some("git@github.com:acme/app.git"),
+                repository: Some(Repository {
+                    default_branch: "trunk",
+                    github_url: Some("git@github.com:acme/app.git"),
+                }),
                 ..starter("app", Path::new("/code/app"), &tracker, &defaults)
             },
             None,

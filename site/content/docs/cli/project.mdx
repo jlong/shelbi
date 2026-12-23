@@ -36,8 +36,9 @@ shelbi project add [OPTIONS]
 
 Set up a new project interactively, through the same four steps as
 [`shelbi init`](/docs/cli/init), the TUI's **Add project** dialog and the
-desktop app's **Add Project** wizard: the folder (offering `git init`
-and a first commit for a plain folder, and to pick up a teammate's committed `.shelbi/project.yaml`),
+desktop app's **Add Project** wizard: the folder (for a plain folder,
+whether to initialize Git or [use it without Git](/docs/cli/init#without-git);
+for a teammate's committed `.shelbi/project.yaml`, an offer to pick it up),
 the agents' default runner and model, where issues live, and where settings
 live. Each prompt starts on what Shelbi detected. Shelbi then creates the
 project and launches its TUI. Press Esc or Ctrl+C at any prompt to quit without

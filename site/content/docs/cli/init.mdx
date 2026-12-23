@@ -16,9 +16,9 @@ where you start.
 
 1. **Folder.** The repository to manage and the project's name. The folder
    defaults to the top of the Git checkout you're in, and the name to the
-   folder's. If the folder isn't a Git repository yet, Shelbi offers to
-   initialize one (`git init -b <branch>`) and commit the files already there.
-   See [Initializing Git](#initializing-git). If it holds a teammate's committed
+   folder's. If the folder isn't a Git repository, choose whether to
+   [initialize Git](#initializing-git) (the default) or
+   [use it without Git](#without-git). If it holds a teammate's committed
    `.shelbi/project.yaml`, Shelbi offers to pick that up, which registers it on
    this machine and skips the remaining steps.
 2. **Agents.** The runner and model the project's agents use by default. The
@@ -32,6 +32,9 @@ where you start.
    `<repo>/.shelbi/`). Shelbi recommends in-repo when the repository has an
    origin remote and at least two committers, and global otherwise, and shows
    why (for example `Recommended: In repo (origin remote + 3 committers)`).
+
+A project without Git keeps its issues on this computer, so there is no Issues
+step and setup has three steps.
 
 Every step starts on what Shelbi detected: the default branch (origin's `HEAD`,
 then the checked-out branch, then `main`), the origin remote with any
@@ -114,6 +117,40 @@ If the commit fails, Shelbi removes the repository it just made. In a repository
 that has no commits yet, starting an issue says so: commit your files, then
 start the issue again.
 
+## Without Git
+
+Choose **Use it without Git** for a folder of documents, notes or anything else
+you don't want in a repository. On the command line, pass `--no-git`:
+
+```bash
+shelbi init --no-git --root ~/Work/handbook
+```
+
+- **One issue changes files at a time, right in the folder.** There are no
+  branches, diffs or pull requests. Setup creates the one workspace that does
+  this, `dev`, so the orchestrator doesn't ask how many you want.
+- **Issues, docs and the changelog stay on this computer**, under
+  `~/.shelbi/projects/<name>/`. GitHub Issues and Linear need a Git repository.
+- **Nothing is added to the folder** when settings live outside it, which is
+  what Shelbi recommends here. No Git repository, first commit or `pre-commit`
+  hook is made.
+
+The project config records the choice, and leaves out `default_branch` and
+`github_url`:
+
+```yaml
+git:
+  host: none
+docs:
+  source: state
+changelog:
+  source: state
+```
+
+`--no-git` also works in a folder that is a Git repository. Shelbi then leaves
+its history and branches alone. If the folder has a committed
+`.shelbi/project.yaml`, pick that up with `--pick-up`, or remove it first.
+
 ## Automation
 
 `-y` (or running without a terminal) answers every step with its detected
@@ -129,7 +166,8 @@ doesn't, Shelbi says why and uses File system instead. Passing
 
 In a folder that isn't a Git repository, `-y` initializes one and
 [commits its files](#initializing-git). It never commits a file that looks like
-a secret or is over 50 MB: it lists them and stops, with nothing written.
+a secret or is over 50 MB: it lists them and stops, with nothing written. Add
+`--no-git` to [use the folder without Git](#without-git) instead.
 
 Each flag pre-answers its step, with or without `-y`:
 
@@ -150,6 +188,7 @@ Running `init -y` again in a directory that already belongs to a project prints
 | `--root <ROOT>` | Folder | the current Git checkout's top | Repository Shelbi will manage. Put it after `init`: `shelbi --root PATH init` sets the Shelbi state directory instead. A relative path is resolved against the current directory and must exist. |
 | `--project <PROJECT>` | Folder | the folder's name | The project's name. Shelbi lowercases it and replaces characters a project id can't hold with `-` for the id, keeping what you typed as the display name. With a pick-up, the local alias. |
 | `--pick-up` | Folder | offered when found | Take the committed `<repo>/.shelbi/project.yaml` (searching parent folders when `--root` isn't given). A committed name that's taken locally gets a suffixed alias (`-2`, `-3`, and so on). |
+| `--no-git` | Folder | off | [Use the folder without Git](#without-git). Can't be combined with `--pick-up`, `--default-branch`, `--github-url`, or an `--issue-tracker` other than `file_system`. |
 | `--runner <RUNNER>` | Agents | the installed runner, Claude Code first | `claude`, `codex`, `opencode`, `grok`, `antigravity` (or `agy`, its command) or `pi`. With `-y` it must be installed on `PATH`, and OpenCode must be 2.3 or later (`opencode upgrade` moves an older one). See [Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi) for those three. |
 | `--model <MODEL>` | Agents | the runner's default | The agents' default model. |
 | `--issue-tracker <BACKEND>` | Issues | GitHub for a GitHub origin that passes the preflight, else `file_system` | `github`, `linear` or `file_system`. `github` and `linear` are preflighted before anything is written; a failure is a hard error naming the fix. |

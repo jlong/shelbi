@@ -141,6 +141,19 @@ const WORKSPACES_EXTRA: Section = Section {
     yaml: "- { name: bob, machine: hub, tags: [gpu] }\n",
 };
 
+/// [`WORKSPACES_EXTRA`] for a project without Git (`git.host: none`).
+const WORKSPACES_NO_GIT: Section = Section {
+    prose: &[
+        "The first workspace above works right in the project's folder, so one issue",
+        "changes files at a time. Any others work in a scratch directory, and take",
+        "only issues that hand off a result (a workflow with `produces: result`).",
+    ],
+    yaml: "- { name: research, machine: hub }\n",
+};
+
+/// Optional keys that only do something in a project with Git.
+const GIT_ONLY_KEYS: &[&str] = &["github_url", "github_reconcile_interval_secs"];
+
 /// The pool example for a project with no workspaces yet (a new project:
 /// the orchestrator's first boot provisions the pool). Uncommenting it adds
 /// the `workspaces:` key the required file leaves out.
@@ -273,9 +286,11 @@ pub fn decorate_project_yaml(active: &str) -> String {
     // Splice the extra-workspace example into the active `workspaces:` list.
     // Serde emits `workspaces:` (when present) right before `agent_runners:`,
     // so the hint lands as an additional commented list item under the pool.
+    let no_git = active.contains("\ngit:\n  host: none\n");
     let workspaces_hint = {
-        let mut s = prose_block(WORKSPACES_EXTRA.prose);
-        s.push_str(&comment_block(WORKSPACES_EXTRA.yaml));
+        let extra = if no_git { &WORKSPACES_NO_GIT } else { &WORKSPACES_EXTRA };
+        let mut s = prose_block(extra.prose);
+        s.push_str(&comment_block(extra.yaml));
         s
     };
     let mut spliced_machines = false;
@@ -313,7 +328,8 @@ pub fn decorate_project_yaml(active: &str) -> String {
     // `github_url:`) stays out: uncommenting it would duplicate the key.
     let present = |section: &&Section| {
         let key = section.yaml.split(':').next().unwrap_or_default();
-        !active.lines().any(|line| line.strip_prefix(key).is_some_and(|rest| rest.starts_with(':')))
+        !(no_git && GIT_ONLY_KEYS.contains(&key))
+            && !active.lines().any(|line| line.strip_prefix(key).is_some_and(|rest| rest.starts_with(':')))
     };
     out.push_str(&render_sections(PROJECT_SECTIONS.iter().filter(present)));
     out
@@ -656,6 +672,19 @@ agent_runners:
         // dialog_signatures nested under the codex runner.
         let codex = p.agent_runners.get("codex").expect("codex runner");
         assert!(!codex.dialog_signatures.is_empty());
+    }
+
+    #[test]
+    fn a_project_without_git_gets_no_git_samples_and_its_own_workspace_one() {
+        let active = REQUIRED_PROJECT.replacen("default_branch: main\n", "git:\n  host: none\n", 1);
+        assert_ne!(active, REQUIRED_PROJECT);
+        let decorated = decorate_project_yaml(&active);
+        for git_only in ["github_url", "github_reconcile_interval_secs", "merge_strategy", "worktree at"] {
+            assert!(!decorated.contains(git_only), "{git_only}: {decorated}");
+        }
+        assert!(decorated.contains("one issue\n## changes files at a time"), "{decorated}");
+        let p = Project::from_yaml_str(&uncomment(&decorated)).expect("every sample parses");
+        assert!(p.no_git() && p.workspaces.iter().any(|w| w.name == "research"));
     }
 
     #[test]

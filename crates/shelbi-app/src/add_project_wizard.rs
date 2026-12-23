@@ -2,9 +2,10 @@
 //!
 //! The desktop app adds a project through a small wizard over the steps
 //! every front end shares ([`crate::new_project::Step`]): screen 01 picks
-//! the project's folder (the name is the folder's), offering to initialize
-//! Git in a plain folder and to pick up a committed config (which creates
-//! the project from there); the Agent defaults screen ([`Screen::Defaults`])
+//! the project's folder (the name is the folder's), asking in a plain folder
+//! whether to initialize Git or use it without ([`GitSetup`]; without Git
+//! there's no Issues screen), and offering to pick up a committed config
+//! (which creates the project from there); the Agent defaults screen ([`Screen::Defaults`])
 //! picks the runner and model the project's agents use by default (the
 //! shared [`HarnessPicker`], the detected install preselected); the Issues
 //! screen ([`Screen::Issues`]) picks where the board lives with the screens
@@ -50,16 +51,12 @@ use shelbi_state::keymap::{Key, KeyChord, Mods};
 use shelbi_state::orchestrator_setup::RunnerSetupError;
 
 pub use crate::harness_picker::HarnessPicker;
-pub use crate::new_project::{folder_name, Facts, FolderCheck, PickUp, Problem, Repo, Tone, Tracker};
-use crate::first_commit::{CommitGate, FirstCommit};
+pub use crate::new_project::{folder_name, Facts, FolderCheck, GitSetup, PickUp, Problem, Repo, Tone, Tracker};
+use crate::first_commit::{CommitGate, FileCount, FirstCommit};
 use crate::github_setup::GithubAnswer;
 use crate::linear_setup::LinearAnswer;
 use crate::new_project::NewProject;
 use crate::tracker_connect::flow::{CardState, FlowRequest, Step as FlowStep, TrackerFlow, NEW_PROJECT_RULES};
-
-/// The footer's step count ("Step 1 of 4"): the folder, the agent defaults,
-/// the issues, the settings.
-pub const STEPS: usize = crate::new_project::STEPS;
 
 /// The title and the line under it, per screen.
 pub const FOLDER_TITLE: &str = "Add project";
@@ -106,6 +103,23 @@ pub const GLOBAL_BODY: &str = if cfg!(target_os = "macos") {
 } else {
     "Keep settings personal to you on this computer, separate from your repository."
 };
+/// The same two for a project without Git.
+pub const IN_FOLDER_BODY: &str = "Keep settings in this folder, next to your files.";
+pub const OUTSIDE_FOLDER_BODY: &str = if cfg!(target_os = "macos") {
+    "Keep settings personal to you on this Mac, separate from your files."
+} else {
+    "Keep settings personal to you on this computer, separate from your files."
+};
+
+/// The description on `mode`'s card, for a project set up with `git`.
+pub fn mode_body(mode: ConfigMode, git: GitSetup) -> &'static str {
+    match (mode, git) {
+        (ConfigMode::InRepo, GitSetup::Without) => IN_FOLDER_BODY,
+        (ConfigMode::Global, GitSetup::Without) => OUTSIDE_FOLDER_BODY,
+        (ConfigMode::InRepo, GitSetup::Existing | GitSetup::Initialize) => IN_REPO_BODY,
+        (ConfigMode::Global, GitSetup::Existing | GitSetup::Initialize) => GLOBAL_BODY,
+    }
+}
 
 /// Where the wizard was opened from, which decides screen 01's Back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,8 +150,8 @@ pub enum Screen {
 }
 
 impl Screen {
-    /// The footer's "Step N of 4" (the creation has no footer step).
-    pub fn step(self) -> usize {
+    /// The shared step this screen is (the creation has no footer step).
+    pub fn step(self) -> crate::new_project::Step {
         use crate::new_project::Step;
         match self {
             Screen::Folder => Step::Folder,
@@ -145,7 +159,6 @@ impl Screen {
             Screen::Issues => Step::Issues,
             Screen::Settings | Screen::Creating | Screen::Created => Step::Settings,
         }
-        .number()
     }
 
     pub fn title(self) -> &'static str {
@@ -295,11 +308,6 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-/// The footer line: "Step 2 of 3".
-pub fn step_label(screen: Screen) -> String {
-    format!("Step {} of {STEPS}", screen.step())
-}
-
 /// The text a check is for: the path field, and the typed name if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckKey {
@@ -318,9 +326,9 @@ pub enum Focus {
     /// The Agent defaults screen's pickers.
     Harness,
     Model,
-    /// Screen 01's offers (once the check makes them): initialize Git, pick
-    /// up the committed config.
-    GitInit,
+    /// Screen 01's choice in a plain folder: initialize Git, or do without.
+    Git(GitSetup),
+    /// Screen 01's offer to pick up the committed config.
     PickUp,
     /// Screen 01's agreement to commit the files it lists.
     CommitAnyway,
@@ -414,9 +422,11 @@ pub struct Wizard {
     /// Why the last open failed (Okay tries again).
     open_error: Option<String>,
     home: Option<PathBuf>,
-    /// Screen 01's offers.
-    git_init: bool,
+    /// Screen 01's choice for a plain folder, and its offer.
+    git: GitSetup,
     pick_up: bool,
+    /// How many files initializing Git would commit.
+    count: FileCount,
     /// Screen 01's look at the first commit, when Git is to be initialized.
     commit: CommitGate,
     /// The Issues screen: Connect to an issue tracker's screens, for a
@@ -451,8 +461,9 @@ impl Wizard {
             opening: false,
             open_error: None,
             home,
-            git_init: true,
+            git: GitSetup::Initialize,
             pick_up: true,
+            count: FileCount::default(),
             commit: CommitGate::default(),
             flow: TrackerFlow::for_new_project(None, NEW_PROJECT_RULES),
             seeded: None,
@@ -667,7 +678,7 @@ impl Wizard {
 
     /// A check for a new folder brings its defaults to every later screen
     /// the user hasn't changed: the detected runner, the recommended board
-    /// and settings location, and both offers on.
+    /// and settings location, Git to be initialized and the pick-up on.
     fn seed(&mut self, check: &FolderCheck) {
         if check.problem.is_some() || self.seeded.as_ref() == Some(&check.path) {
             return;
@@ -683,20 +694,75 @@ impl Wizard {
         if !self.chose_mode {
             self.mode = facts.recommended_mode;
         }
-        self.git_init = true;
+        self.git = GitSetup::Initialize;
         self.pick_up = true;
     }
 
-    /// Screen 01's offers for the checked folder: (initialize Git, pick up
-    /// the committed config), each `Some(on)` while it applies. A pick-up
-    /// takes the committed config as it is, so no Git offer shows with one.
-    pub fn offers(&self) -> (Option<bool>, Option<bool>) {
+    /// What screen 01 asks about the checked folder: how a plain one uses Git
+    /// (the choice), and whether to pick up the committed config, each `Some`
+    /// while it applies. A pick-up takes the committed config as it is, so
+    /// Git isn't asked about with one.
+    pub fn offers(&self) -> (Option<GitSetup>, Option<bool>) {
         let Some(check) = self.check().filter(|c| c.usable()) else {
             return (None, None);
         };
         let pick_up = check.facts.pick_up.as_ref().map(|_| self.pick_up);
-        let git_init = (check.offers_git_init() && pick_up != Some(true)).then_some(self.git_init);
-        (git_init, pick_up)
+        let git = (check.asks_about_git() && pick_up != Some(true)).then_some(self.git);
+        (git, pick_up)
+    }
+
+    /// How the project will use Git: the choice, or the repository there.
+    pub fn git(&self) -> GitSetup {
+        self.offers().0.unwrap_or_default()
+    }
+
+    /// Choose how a plain folder uses Git.
+    pub fn select_git(&mut self, git: GitSetup) {
+        if self.screen == Screen::Folder && self.offers().0.is_some() {
+            if git != self.git {
+                self.git = git;
+                self.commit.reset();
+            }
+            self.focus = Focus::Git(git);
+        }
+    }
+
+    /// The plain folder whose files are to be counted now, once each: the
+    /// host counts them off the UI thread and answers with
+    /// [`Self::count_answer`].
+    pub fn count_due(&mut self) -> Option<PathBuf> {
+        self.offers().0?;
+        let folder = self.check()?.path.clone();
+        self.count.due(&folder)
+    }
+
+    pub fn count_answer(&mut self, folder: &Path, files: Option<usize>) {
+        self.count.answer(folder, files);
+    }
+
+    /// Whether `folder`, due a moment ago, is still the one shown: a path
+    /// being typed passes through folders nobody means to pick, so the host
+    /// waits before it counts. If it isn't, it's due again when it's back.
+    pub fn count_wanted(&mut self, folder: &Path) -> bool {
+        let wanted = self.offers().0.is_some() && self.check().is_some_and(|c| c.path == folder);
+        if !wanted {
+            self.count.forget(folder);
+        }
+        wanted
+    }
+
+    /// The lines under `choice` on screen 01: none once the first commit's
+    /// files are listed, or why it can't be made is: those need the room.
+    pub fn git_lines(&self, choice: GitSetup) -> Vec<String> {
+        if self.commit().is_some_and(|c| c.shown().is_some() || c.error().is_some()) {
+            return Vec::new();
+        }
+        choice.lines(self.count.files())
+    }
+
+    /// The footer line: "Step 2 of 4", or of 3 without Git.
+    pub fn step_label(&self) -> String {
+        self.screen.step().label(self.git())
     }
 
     /// The checked folder's committed config is to be picked up.
@@ -707,7 +773,7 @@ impl Wizard {
     /// Screen 01's look at the first commit: what to agree to, or why Git
     /// can't commit. `None` while Git isn't to be initialized.
     pub fn commit(&self) -> Option<&CommitGate> {
-        (self.offers().0 == Some(true)).then_some(&self.commit)
+        (self.git() == GitSetup::Initialize).then_some(&self.commit)
     }
 
     /// The folder whose first commit is to be read now, marked running: the
@@ -816,7 +882,7 @@ impl Wizard {
 
     /// Screen 02's line under the cards: the recommendation and why.
     pub fn mode_recommendation(&self) -> Option<String> {
-        self.check().filter(|c| c.usable()).map(|c| c.facts.mode_recommendation())
+        self.check().filter(|c| c.usable()).map(|c| c.facts.mode_recommendation(self.git()))
     }
 
     /// The answers Create Project creates, once the folder checked out.
@@ -824,7 +890,7 @@ impl Wizard {
         let check = self.check().filter(|c| c.usable())?;
         let mut plan = NewProject::detected(check);
         plan.pick_up = self.picking_up();
-        plan.git_init = self.offers().0 == Some(true);
+        plan.git = self.git();
         plan.commit_anyway = self.commit().map(CommitGate::agreed).unwrap_or_default();
         plan.defaults = self.picker.defaults();
         // The Issues screen's last finished choice (untouched, the
@@ -833,6 +899,9 @@ impl Wizard {
             plan.issue_tracker = cfg.clone();
         }
         plan.mode = self.mode;
+        if plan.git == GitSetup::Without {
+            plan = plan.without_git();
+        }
         Some(plan)
     }
 
@@ -904,12 +973,12 @@ impl Wizard {
                 if self.name.is_some() {
                     order.push(Focus::Name);
                 }
-                let (git_init, pick_up) = self.offers();
+                let (git, pick_up) = self.offers();
                 if pick_up.is_some() {
                     order.push(Focus::PickUp);
                 }
-                if git_init.is_some() {
-                    order.push(Focus::GitInit);
+                if git.is_some() {
+                    order.extend(GitSetup::CHOICES.map(Focus::Git));
                 }
                 if self.commit().is_some_and(|c| c.shown().is_some()) {
                     order.push(Focus::CommitAnyway);
@@ -1007,7 +1076,10 @@ impl Wizard {
                 Action::Stay
             }
             Screen::Settings => {
-                self.screen = Screen::Issues;
+                self.screen = match self.git() {
+                    GitSetup::Without => Screen::Defaults,
+                    GitSetup::Existing | GitSetup::Initialize => Screen::Issues,
+                };
                 self.focus = Focus::Primary;
                 self.settle_focus();
                 Action::Stay
@@ -1040,7 +1112,7 @@ impl Wizard {
             Screen::Folder if self.picking_up() => self.create_now(),
             Screen::Folder => {
                 match self.check().map(|c| c.path.clone()) {
-                    Some(folder) if self.offers().0 == Some(true) => self.commit.press(&folder),
+                    Some(folder) if self.git() == GitSetup::Initialize => self.commit.press(&folder),
                     _ => self.go_to_defaults(),
                 }
                 Action::Stay
@@ -1053,6 +1125,11 @@ impl Wizard {
                     return Action::Stay;
                 }
                 self.defaults_error = None;
+                if self.git() == GitSetup::Without {
+                    self.screen = Screen::Settings;
+                    self.focus = Focus::Card(self.mode);
+                    return Action::Stay;
+                }
                 self.screen = Screen::Issues;
                 self.focus = Focus::Tracker(self.flow.choice());
                 self.settle_focus();
@@ -1184,9 +1261,8 @@ impl Wizard {
                 self.select_mode(mode);
                 Action::Stay
             }
-            Focus::GitInit if self.offers().0.is_some() => {
-                self.git_init = !self.git_init;
-                self.commit.reset();
+            Focus::Git(choice) => {
+                self.select_git(choice);
                 Action::Stay
             }
             Focus::CommitAnyway => {
@@ -1264,6 +1340,9 @@ impl Wizard {
                 Action::Stay
             }
             Key::Up | Key::Down | Key::Left | Key::Right if bare && !in_text => {
+                if let Focus::Git(_) = self.focus {
+                    self.select_git(self.git.other());
+                }
                 if let Focus::Card(_) = self.focus {
                     let other = match self.mode {
                         ConfigMode::InRepo => ConfigMode::Global,
@@ -1409,7 +1488,7 @@ mod tests {
         assert_eq!(w.path(), "");
         assert_eq!(w.check_due(), None, "nothing to check before a folder is chosen");
         assert!(!w.primary_enabled());
-        assert_eq!(step_label(w.screen()), "Step 1 of 4");
+        assert_eq!(w.step_label(), "Step 1 of 4");
         assert_eq!(w.tab_order(), [Focus::Browse, Focus::Back]);
         assert_eq!(w.focus(), Focus::Browse);
     }
@@ -1457,13 +1536,13 @@ mod tests {
     }
 
     #[test]
-    fn a_non_git_folder_warns_but_continues_and_a_worktree_is_named() {
+    fn a_non_git_folder_continues_and_a_worktree_is_named() {
         let mut w = wizard(Origin::Workspace);
         w.set_path("/tmp/scratch");
         answer(&mut w, found("/tmp/scratch", "scratch", Repo::NotGit));
         assert!(w.primary_enabled());
-        assert_eq!(w.check().unwrap().tone(), Tone::Warning);
-        assert!(w.check().unwrap().message().contains("Not a Git repository"));
+        assert_eq!(w.check().unwrap().tone(), Tone::Normal, "it's asked about, not warned about");
+        assert_eq!(w.check().unwrap().message(), "This folder isn't a Git repository.");
 
         w.set_path("/tmp/wt/alpha");
         answer(&mut w, found("/tmp/wt/alpha", "alpha", Repo::Worktree));
@@ -1510,7 +1589,7 @@ mod tests {
             root: "/Users/me/Projects/acme".into(),
             name: "acme".into(),
             pick_up: false,
-            git_init: false,
+            git: GitSetup::Existing,
             commit_anyway: Vec::new(),
             defaults: shelbi_core::AgentDefaults::default(),
             issue_tracker: shelbi_core::IssueTrackerConfig::default(),
@@ -1523,11 +1602,11 @@ mod tests {
     #[test]
     fn the_flow_is_folder_then_agent_defaults_then_settings() {
         let mut w = chosen(Origin::Workspace);
-        assert_eq!(step_label(w.screen()), "Step 1 of 4");
+        assert_eq!(w.step_label(), "Step 1 of 4");
         assert_eq!(w.handle_key(key(Key::Enter), false), Action::Stay);
         assert_eq!(w.screen(), Screen::Defaults);
         assert_eq!(w.screen().title(), "Agent defaults");
-        assert_eq!(step_label(w.screen()), "Step 2 of 4");
+        assert_eq!(w.step_label(), "Step 2 of 4");
         assert_eq!(w.focus(), Focus::Harness);
         assert_eq!(w.tab_order(), [Focus::Harness, Focus::Model, Focus::Back, Focus::Primary]);
         // Claude Code on its default model until changed.
@@ -1538,11 +1617,11 @@ mod tests {
         assert_eq!(w.handle_key(key(Key::Enter), false), Action::Stay);
         assert_eq!(w.screen(), Screen::Issues);
         assert_eq!(w.screen().title(), "Where should issues live?");
-        assert_eq!(step_label(w.screen()), "Step 3 of 4");
+        assert_eq!(w.step_label(), "Step 3 of 4");
         assert_eq!(w.focus(), Focus::Tracker(Tracker::FileSystem));
         assert_eq!(w.handle_key(key(Key::Enter), false), Action::Stay);
         assert_eq!(w.screen(), Screen::Settings);
-        assert_eq!(step_label(w.screen()), "Step 4 of 4");
+        assert_eq!(w.step_label(), "Step 4 of 4");
         assert_eq!(w.mode_recommendation().as_deref(), Some("Recommended: Global (not a Git repo yet)"));
         assert_eq!(w.back(), Action::Stay);
         assert_eq!(w.screen(), Screen::Issues);
@@ -1622,7 +1701,7 @@ mod tests {
     fn settings_cards_select_and_persist_through_back_and_continue() {
         let mut w = chosen(Origin::Workspace);
         to_settings(&mut w);
-        assert_eq!(step_label(w.screen()), "Step 4 of 4");
+        assert_eq!(w.step_label(), "Step 4 of 4");
         assert_eq!(w.mode(), ConfigMode::Global);
         assert_eq!(w.focus(), Focus::Card(ConfigMode::Global));
 
@@ -1666,7 +1745,7 @@ mod tests {
         assert_eq!(w.handle_key(key(Key::Enter), false), Action::Create(Box::new(request)));
         assert_eq!(w.screen(), Screen::Creating);
         assert!(w.running());
-        assert_eq!(step_label(w.screen()), "Step 4 of 4");
+        assert_eq!(w.step_label(), "Step 4 of 4");
         assert_eq!(w.handle_key(key(Key::Enter), false), Action::Stay, "no second submit");
         assert_eq!(w.activate(Focus::Primary), Action::Stay);
         assert_eq!(w.retry(), Action::Stay, "nothing to retry while it runs");
@@ -2000,7 +2079,7 @@ mod tests {
                 Focus::Primary
             ]
         );
-        assert_eq!(step_label(w.screen()), "Step 3 of 4");
+        assert_eq!(w.step_label(), "Step 3 of 4");
     }
 
     #[test]
@@ -2119,20 +2198,20 @@ mod tests {
     }
 
     #[test]
-    fn screen_one_offers_git_init_and_a_pick_up_creates_from_there() {
+    fn screen_one_asks_about_git_and_a_pick_up_creates_from_there() {
         let mut w = wizard(Origin::Workspace);
         w.folder_picked(Some(Path::new("/Users/me/Projects/plain")));
         answer(&mut w, found("/Users/me/Projects/plain", "plain", Repo::NotGit));
-        assert_eq!(w.offers(), (Some(true), None));
-        assert!(w.tab_order().contains(&Focus::GitInit));
-        w.activate(Focus::GitInit);
-        assert_eq!(w.offers(), (Some(false), None), "a click turns it off");
-        w.activate(Focus::GitInit);
-        assert!(w.plan().unwrap().git_init);
-        w.activate(Focus::GitInit);
-        w.primary();
-        assert_eq!(w.first_commit_due(), None, "Git isn't to be initialized: nothing to commit");
-        assert_eq!(w.screen(), Screen::Defaults);
+        assert_eq!(w.offers(), (Some(GitSetup::Initialize), None), "Git is the default");
+        assert_eq!(w.plan().unwrap().git, GitSetup::Initialize);
+        assert_eq!(w.step_label(), "Step 1 of 4");
+        let plain = PathBuf::from("/Users/me/Projects/plain");
+        assert_eq!((w.count_due(), w.count_due()), (Some(plain.clone()), None), "counted once");
+        w.count_answer(&plain, Some(42));
+        assert_eq!(w.git_lines(GitSetup::Initialize)[1], "Commits the 42 files already here.");
+        assert!(w.count_wanted(&plain));
+        w.set_path("/Users/me/Projects/plain-2");
+        assert!(!w.count_wanted(&plain), "typed past");
 
         let mut w = wizard(Origin::Workspace);
         w.folder_picked(Some(Path::new("/Users/me/Projects/clone")));
@@ -2143,6 +2222,48 @@ mod tests {
         let Action::Create(request) = w.primary() else { panic!("a pick-up creates from screen 01") };
         assert!(request.plan.pick_up);
         assert_eq!(w.screen(), Screen::Creating);
+    }
+
+    #[test]
+    fn without_git_there_is_no_first_commit_no_issues_screen_and_local_issues() {
+        let mut w = wizard(Origin::Workspace);
+        w.folder_picked(Some(Path::new("/Users/me/Projects/plain")));
+        answer(&mut w, found("/Users/me/Projects/plain", "plain", Repo::NotGit));
+        // Through the Issues screen with a tracker chosen, then back.
+        w.primary();
+        let folder = w.first_commit_due().unwrap();
+        w.first_commit_answer(&folder, Ok(FirstCommit { gitignore: true, ..FirstCommit::default() }));
+        w.primary();
+        assert_eq!(w.screen(), Screen::Issues);
+        w.back();
+        w.back();
+
+        let both = GitSetup::CHOICES.map(Focus::Git);
+        assert!(both.iter().all(|f| w.tab_order().contains(f)));
+        w.set_focus(both[0]);
+        w.handle_key(key(Key::Down), false);
+        assert_eq!((w.git(), w.focus()), (GitSetup::Without, both[1]), "an arrow moves the choice");
+        w.activate(both[0]);
+        assert_eq!(w.git(), GitSetup::Initialize);
+        w.set_focus(both[1]);
+        w.handle_key(key(Key::Char(' ')), false);
+        assert_eq!(w.git(), GitSetup::Without);
+        assert_eq!(w.step_label(), "Step 1 of 3");
+
+        w.primary();
+        assert_eq!(w.first_commit_due(), None, "nothing to commit");
+        assert_eq!((w.screen(), w.step_label().as_str()), (Screen::Defaults, "Step 2 of 3"));
+        w.primary();
+        assert_eq!((w.screen(), w.step_label().as_str()), (Screen::Settings, "Step 3 of 3"));
+        assert_eq!(w.focus(), Focus::Card(ConfigMode::Global));
+        assert!(w.mode_recommendation().unwrap().contains("no Git"));
+        assert!(!mode_body(ConfigMode::InRepo, w.git()).contains("Git"));
+        w.back();
+        assert_eq!(w.screen(), Screen::Defaults);
+        w.primary();
+        let Action::Create(request) = w.primary() else { panic!("Create Project") };
+        assert_eq!(request.plan.git, GitSetup::Without);
+        assert_eq!(request.plan.issue_tracker, IssueTrackerConfig::default());
     }
 
     #[test]
@@ -2160,6 +2281,7 @@ mod tests {
         w.first_commit_answer(&plain, Ok(secret.clone()));
         assert_eq!((w.screen(), w.focus()), (Screen::Folder, Focus::CommitAnyway));
         assert!(w.tab_order().contains(&Focus::CommitAnyway));
+        assert!(w.git_lines(GitSetup::Initialize).is_empty(), "the list needs the room");
         assert!(w.plan().unwrap().commit_anyway.is_empty());
 
         w.handle_key(key(Key::Char(' ')), false);

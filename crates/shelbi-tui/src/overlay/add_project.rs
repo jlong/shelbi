@@ -7,14 +7,14 @@
 //!
 //! ```text
 //!   1  Add a project · Name · Repo path · Detected: · Folder / id:
-//!        [x] Use the committed settings · [x] Initialize a Git repository here
+//!        [x] Use the committed settings · (•) Initialize Git here · ( ) Use it without Git
 //!        [ ] Commit these files anyway (the files worth a look listed under it)
 //!   2  Agent defaults · Default Harness ▾ · Default model ▾
 //!   3  Where should issues live? · (•) GitHub Issues · ( ) Linear · ( ) File system
 //!        GitHub: the repo · Linear: the key (pasted, masked), Team ▾, Project ▾,
 //!        Label ▾, Assignee ▾ (`crate::linear_rows`)
 //!   4  Where should settings live? · (•) In the project · ( ) Outside the project
-//!      Step N of 4                                 [ Back ] [ Continue ]
+//!      Step N of 4 (3 without Git, which has no page 3)   [ Back ] [ Continue ]
 //! ```
 //!
 //! The pickers are the orchestrator onboarding's ([`crate::picker`] over
@@ -53,7 +53,7 @@ use ratatui::{
 
 use shelbi_app::add_project_wizard as wiz;
 use shelbi_app::first_commit::{self, FirstCommit};
-use shelbi_app::new_project::{self as np, NewProject, Tracker};
+use shelbi_app::new_project::{self as np, GitSetup, NewProject, Tracker};
 use shelbi_core::ConfigMode;
 use shelbi_orchestrator::project_create;
 use crate::button::{self, Align, Button};
@@ -78,6 +78,8 @@ enum Hit {
     Field(Field),
     /// A row of the open menu.
     Choice(usize),
+    /// Page 1's rows for a folder that isn't a repository.
+    Git(GitSetup),
     /// Page 4's location rows.
     Mode(ConfigMode),
     /// Page 3's board rows.
@@ -281,7 +283,14 @@ impl Form {
                         }
                         Step::Continue
                     }
-                    other => other,
+                    other => {
+                        // The choice shows: its line says how many files.
+                        if let Some(folder) = self.inner.count_due() {
+                            let files = project_create::count_files(&folder);
+                            self.inner.count_answer(&folder, files);
+                        }
+                        other
+                    }
                 }
             }
             Step::Preflight(repo) => {
@@ -331,6 +340,11 @@ impl Form {
                     let step = self.inner.click(field);
                     self.follow(step)
                 }
+            }
+            Some(Hit::Git(git)) => {
+                self.close_menus();
+                self.inner.select_git(git);
+                Step::Continue
             }
             Some(Hit::Mode(mode)) => {
                 self.close_menus();
@@ -532,10 +546,15 @@ fn folder_rows(rows: &mut Rows, form: &Form, w: usize) {
     rows.push((field_line("Name", form.name(), focus == Field::Name), Some(Hit::Field(Field::Name))));
     rows.push((field_line("Repo path", form.root(), focus == Field::Root), Some(Hit::Field(Field::Root))));
     rows.push((Line::raw(""), None));
-    rows.push((Line::from(detected_line(form.inner.detected())), None));
+    let (git, pick_up) = form.inner.offers();
+    // Once it's asked about, the choice below says what Continue does.
+    let detected = match form.inner.check().filter(|_| git.is_some()) {
+        Some(check) => Span::styled(check.message(), Style::default().fg(palette().foreground)),
+        None => detected_line(form.inner.detected()),
+    };
+    rows.push((Line::from(detected), None));
     rows.push((preview_line(&form.inner), None));
-    let (git_init, pick_up) = form.inner.offers();
-    if git_init.is_some() || pick_up.is_some() {
+    if git.is_some() || pick_up.is_some() {
         rows.push((Line::raw(""), None));
     }
     if let Some(on) = pick_up {
@@ -545,8 +564,15 @@ fn folder_rows(rows: &mut Rows, form: &Form, w: usize) {
         };
         rows.push((check_line(&label, on, focus == Field::PickUp), Some(Hit::Field(Field::PickUp))));
     }
-    if let Some(on) = git_init {
-        rows.push((check_line(np::GIT_INIT_LABEL, on, focus == Field::GitInit), Some(Hit::Field(Field::GitInit))));
+    if let Some(chosen) = git {
+        for choice in GitSetup::CHOICES {
+            let lines = form.inner.git_lines(choice);
+            radio_lines(rows, choice == chosen, focus == Field::Git, choice.title(), &lines, Hit::Git(choice), w);
+        }
+        // A described choice ends in a blank row; the page's own follows.
+        if !form.inner.git_lines(chosen).is_empty() {
+            rows.pop();
+        }
     }
     if let Some((found, on)) = form.inner.commit().and_then(|c| c.shown().map(|f| (f, c.anyway()))) {
         first_commit_rows(rows, found, on, focus == Field::CommitAnyway, w);
@@ -659,6 +685,12 @@ fn issues_rows(rows: &mut Rows, form: &Form, w: usize) -> Vec<(Field, usize)> {
 
 /// A radio row (its mark and title) and its wrapped description.
 fn radio_rows(rows: &mut Rows, on: bool, focused: bool, title: &str, body: &str, hit: Hit, w: usize) {
+    let body = if body.is_empty() { &[][..] } else { &[body.to_string()][..] };
+    radio_lines(rows, on, focused, title, body, hit, w);
+}
+
+/// [`radio_rows`] with each of `body`'s lines starting on its own row.
+fn radio_lines(rows: &mut Rows, on: bool, focused: bool, title: &str, body: &[String], hit: Hit, w: usize) {
     let mark = if on { "(•) " } else { "( ) " };
     let mut style = Style::default().fg(if on { palette().white } else { palette().gray });
     if on && focused {
@@ -671,7 +703,7 @@ fn radio_rows(rows: &mut Rows, on: bool, focused: bool, title: &str, body: &str,
         ]),
         Some(hit),
     ));
-    for line in wrap_text(body, w.saturating_sub(4)) {
+    for line in body.iter().flat_map(|l| wrap_text(l, w.saturating_sub(4))) {
         rows.push((
             Line::from(vec![Span::raw("    "), Span::styled(line, Style::default().fg(palette().muted))]),
             Some(hit),
@@ -723,16 +755,15 @@ fn defaults_rows(rows: &mut Rows, form: &Form, w: usize) -> Option<(usize, usize
 /// derived id with where its config lands.
 fn settings_rows(rows: &mut Rows, form: &Form, w: usize) {
     let focused = form.inner.focus() == Field::Config;
-    let recommended = form.inner.check().map(|c| c.facts.recommended_mode);
-    for (mode, title, body) in [
-        (ConfigMode::InRepo, wiz::IN_REPO_TITLE, wiz::IN_REPO_BODY),
-        (ConfigMode::Global, wiz::GLOBAL_TITLE, wiz::GLOBAL_BODY),
-    ] {
+    let git = form.inner.git();
+    let recommended = form.inner.check().map(|c| c.facts.recommendation(git).0);
+    for (mode, title) in [(ConfigMode::InRepo, wiz::IN_REPO_TITLE), (ConfigMode::Global, wiz::GLOBAL_TITLE)] {
+        let body = wiz::mode_body(mode, git);
         let title = if recommended == Some(mode) { format!("{title} (recommended)") } else { title.to_string() };
         radio_rows(rows, form.mode() == mode, focused, &title, body, Hit::Mode(mode), w);
     }
     if let Some(check) = form.inner.check() {
-        rows.push((help_line(&check.facts.mode_recommendation(), w), None));
+        rows.push((help_line(&check.facts.mode_recommendation(git), w), None));
     }
     rows.push((preview_line(&form.inner), None));
 }
@@ -749,7 +780,7 @@ fn footer(f: &mut Frame, form: &mut Form, rect: Rect) {
     ];
     let right_w = button::row_width(&buttons).min(w);
     let (right, at) = button::row(&buttons, right_w, Align::Left);
-    let step = Span::styled(page.step_label(), Style::default().fg(palette().muted));
+    let step = Span::styled(form.inner.step_label(), Style::default().fg(palette().muted));
     let left = [Line::raw(""), Line::from(step), Line::raw("")];
     let lines = button::beside(left, right, w, right_w);
     let x0 = rect.x + w.saturating_sub(right_w) as u16;
@@ -921,7 +952,7 @@ mod tests {
             let mut f = Form::new(&plain);
             typed(&mut f, "plain");
             f.handle_key(key(KeyCode::Enter));
-            assert_eq!(f.focus(), Field::GitInit, "the offer first");
+            assert_eq!(f.focus(), Field::Git, "the choice first");
             f.handle_key(key(KeyCode::Enter));
             assert_eq!((f.page(), f.focus()), (Page::Folder, Field::CommitAnyway));
             let shown = text(&draw(&mut f));
@@ -950,6 +981,51 @@ mod tests {
                 Some(v) => std::env::set_var("GIT_CONFIG_GLOBAL", v),
                 None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
             }
+        });
+    }
+
+    #[test]
+    fn a_plain_folder_can_be_used_without_git() {
+        with_home(|repo| {
+            let plain = repo.with_file_name("handbook");
+            std::fs::create_dir_all(&plain).unwrap();
+            std::fs::write(plain.join("README.md"), "hi\n").unwrap();
+            std::fs::write(plain.join(".env"), "TOKEN=1\n").unwrap();
+            let mut f = Form::new(&plain);
+            typed(&mut f, "handbook");
+            f.handle_key(key(KeyCode::Enter));
+            let buf = draw(&mut f);
+            let shown = text(&buf);
+            for want in [
+                "This folder isn't a Git repository.",
+                "(•) Initialize Git here",
+                "Commits the 2 files already here.",
+                "( ) Use it without Git",
+                "One issue changes files at a time, right in this folder.",
+                "Step 1 of 4",
+            ] {
+                assert!(shown.contains(want), "{want:?} not in:\n{shown}");
+            }
+            assert!(!shown.contains("Detected:"), "{shown}");
+
+            click(&mut f, &buf, "One issue changes");
+            let shown = text(&draw(&mut f));
+            assert!(shown.contains("(•) Use it without Git") && shown.contains("Step 1 of 3"), "{shown}");
+            f.handle_key(key(KeyCode::Down));
+            assert!(text(&draw(&mut f)).contains("(•) Initialize Git here"), "an arrow moves it back");
+            f.handle_key(key(KeyCode::Down));
+
+            // Nothing to commit, so the secret isn't asked about, and issues
+            // stay on this computer.
+            f.handle_key(key(KeyCode::Enter));
+            assert_eq!(f.page(), Page::Defaults);
+            f.handle_key(key(KeyCode::Enter));
+            assert_eq!(f.page(), Page::Settings);
+            let shown = text(&draw(&mut f));
+            assert!(shown.contains("Step 3 of 3") && shown.contains("no Git to share settings"), "{shown}");
+            assert!(!shown.contains("your team") && !shown.contains("repository"), "{shown}");
+            assert_eq!(f.handle_key(key(KeyCode::Enter)), Step::Submit);
+            assert_eq!(f.plan().unwrap().git, GitSetup::Without);
         });
     }
 

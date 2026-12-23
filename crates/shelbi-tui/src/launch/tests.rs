@@ -451,7 +451,7 @@ fn add_project_creates_the_project_and_opens_it() {
     // initialize Git, on), then Agent defaults (Codex, by keyboard), the
     // board, then where settings live, whose Create Project is clicked.
     press(&mut app, KeyCode::Enter);
-    assert!(text(&draw(&mut app, 100, 32)).contains(shelbi_app::new_project::GIT_INIT_LABEL));
+    assert!(text(&draw(&mut app, 100, 32)).contains(shelbi_app::new_project::GitSetup::Initialize.title()));
     press(&mut app, KeyCode::Enter);
     assert!(text(&draw(&mut app, 100, 32)).contains("Agent defaults"));
     press(&mut app, KeyCode::Right);
