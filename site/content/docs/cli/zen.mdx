@@ -176,6 +176,43 @@ names the published tip and the `git fetch` that brings the ref up to date. A
 branch whose content already landed on the base under another commit isn't this
 case: the probe reports it with `branch_divergence.already_merged`.
 
+### Issues that hand off a result
+
+An issue whose workflow [produces a result](/docs/configuration/workflow#produces)
+has no branch to rebase, build, or diff, so the probe reports its saved
+[result](/docs/configuration/workflow#the-result) instead:
+
+```json
+{
+  "kind": "result",
+  "issue": "plan-auth",
+  "status": "review",
+  "round": 1,
+  "outcome": "succeeded",
+  "summary": "Wrote the auth plan.",
+  "links": ["docs:Plans/auth.md"],
+  "path": "/Users/you/.shelbi/projects/demo/results/plan-auth/1.md",
+  "accept_to": "done",
+  "accept_run": [],
+  "zen_may_accept": true,
+  "refusal": null
+}
+```
+
+`accept_to` is the workflow's first done status, and `accept_run` lists the
+`run:` commands on the edge an accept would cross. `zen_may_accept` is `false`,
+with a `refusal` code and a sentence, when Zen must leave the issue for you:
+
+| `refusal.code` | When |
+| --- | --- |
+| `no-result` | The issue has no saved result. |
+| `outcome-failed` / `outcome-partial` | The result didn't succeed. Zen never accepts one. |
+| `run-not-allowed` | The accept edge runs commands, and the workflow's [`zen:`](/docs/configuration/workflow#zen) block doesn't say `accept_run: true`. |
+| `no-done-status` | The workflow has no done status to accept into. |
+
+Even when `zen_may_accept` is `true`, Zen reads the result before it accepts.
+The default `zenmode.md` accepts only research and planning results.
+
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `<TASK_ID>` | string | — | Task id to probe (required). |

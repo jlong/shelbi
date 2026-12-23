@@ -477,6 +477,7 @@ code-style checks without affecting `task`.
 | `checks.local` | list of string | no | project's `zen.checks.local` | Replaces the project's local check list for this workflow's tasks. |
 | `ci_timeout` | duration (seconds) | no | project's `zen.ci_timeout` | Overrides how long Zen waits on CI. |
 | `danger_paths` | `extend` / `override` / bare list | no | project's `zen.danger_paths` | Overrides the danger-path globs. Same shape as the project field. |
+| `accept_run` | bool | no | `false` | Lets Zen accept a [result](#the-result) across an edge with `run:` commands, such as an approve-then-deploy `review -> done`. Without it Zen leaves such a card for you. Zen never accepts a `failed` or `partial` result either way. |
 
 ```yaml
 # workflows/research.yaml — no code checks, no auto-merge risk

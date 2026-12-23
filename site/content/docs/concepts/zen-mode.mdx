@@ -155,7 +155,7 @@ project:
     crates/shelbi-state/src/default_zenmode.md.template */}
 
 ```markdown
-Zen: auto-promote eligible backlog, review each handoff yourself (diff vs the issue's acceptance criteria + scope), and finalize passing work by moving it to done (the workflow's review->done transition owns the merge) without asking.
+Zen: auto-promote eligible backlog, review each handoff yourself (diff vs the issue's acceptance criteria + scope), and finalize passing work by moving it to done (the workflow's review->done transition owns the merge) without asking; accept only succeeded research or planning results, never across a `run:` edge the workflow's `zen:` block doesn't allow.
 
 # Zen Mode policy
 
@@ -215,6 +215,36 @@ For ones you do promote, run `shelbi issue move <id> --to <ready-status>
 literal `ready`-category status name from the active workflow, `todo` in the
 default) and then dispatch per the normal auto-dispatch contract.
 
+## Issues that hand off a result
+
+An issue whose workflow produces a result (`produces: result`, or a workflow
+that reads as one) hands off a written result instead of a branch. There is
+nothing to build, diff or merge, so the merge conditions below don't apply,
+and neither does the review-workspace gate: a result has nothing to load onto a
+review workspace. When one reaches `handoff`, run `shelbi zen probe
+<task-id>`. Its report has `kind: result`, the result's `outcome`, `summary`
+and `path`, the status an accept moves it into (`accept_to`), the `run:`
+commands that move runs (`accept_run`), and `zen_may_accept`.
+
+1. **If `zen_may_accept` is `false`, leave the issue for the user.** Emit
+   `reason=zen:result-held` with the report's `refusal.code`, and mention it
+   in your next reply with the result's summary. Zen never accepts a `failed`
+   or `partial` result, an issue with no saved result, or a move across an
+   edge with `run:` commands (a deploy) unless the workflow's `zen:` block says
+   `accept_run: true`.
+2. **Accept only research and planning results.** A result that records work
+   done somewhere else (a deployment, a release, a change to another system)
+   stays for the user, even when it succeeded, unless this file says
+   otherwise.
+3. **Read the result in full** (`shelbi issue result <task-id>`) and what it
+   links to, such as a plan in the docs. Confirm it meets every acceptance
+   criterion the issue states and stays within its scope, as step 5 below does
+   for a diff. If it falls short, send the issue back to `ready` with concrete
+   findings and emit `reason=zen:review-reject`.
+4. **If it passes, accept it:** `shelbi issue move <task-id> --to <accept_to>
+   --reason "orchestrator:zen-accept-result"`. Nothing merges, so there is no
+   PR or CI step.
+
 ## Merge conditions
 
 **First, the review-workspace gate.** If the project declares review
@@ -228,8 +258,8 @@ to `done` (which is when it merges per existing rules) or bounces it back to
 Only when the project has **no** review workspace does `handoff` mean "ready to
 auto-merge", the case the rest of this section covers.
 
-When an issue enters `handoff` and Zen is on (and the project has no review
-workspaces), run `shelbi zen probe <task-id>` to get a JSON report covering
+When an issue that produces changes enters `handoff` and Zen is on (and the
+project has no review workspaces), run `shelbi zen probe <task-id>` to get a JSON report covering
 local checks, merge conflicts, diff size, and danger-path matches. A passing
 mechanical probe is necessary but not sufficient; your own review of the diff
 (step 5) is what checks the branch against the issue's intent. Apply these
@@ -341,6 +371,10 @@ top.
 - **Auto-promote judgment categories** — add ("anything tagged `automation:`
   is always in scope"), tighten ("only auto-promote if the user has accepted
   >=3 issues of this shape without changes"), or replace the list entirely.
+- **Results** — widen which results Zen accepts ("deploy results to
+  staging are fine to accept"), or narrow it ("leave every result for me").
+  Letting Zen accept across a `run:` edge also needs `accept_run: true` in
+  that workflow's `zen:` block.
 - **Merge conditions** — raise/lower the diff-size thresholds, accept partial
   CI red ("if only the integration-test job is red, treat as green"), add new
   pre-merge probes ("before merging anything touching `migrations/`, also
@@ -462,7 +496,7 @@ own. For the CLI that flips Zen on and off, see
 
 ## What Zen does: two paths
 
-Zen Mode does exactly two things the default scheduler doesn't:
+Zen Mode does two main things the default scheduler doesn't:
 
 1. **Auto-merge**: when an issue is queued for a workflow transition
    whose `actions:` include `merge`, Zen runs the high-confidence bar below.
@@ -473,6 +507,14 @@ Zen Mode does exactly two things the default scheduler doesn't:
    [`shelbi zen scan`](/docs/cli/zen#scan)) and then applies the
    **judgment categories** in `zenmode.md` to decide which ones to
    promote into todo.
+
+An issue whose workflow [produces a result](/docs/configuration/workflow#produces)
+has nothing to merge. `shelbi zen probe` reports its saved result
+([`kind: result`](/docs/cli/zen#issues-that-hand-off-a-result)) and whether Zen
+may accept it. Zen never accepts a `failed` or `partial` result, or a move
+across an edge with `run:` commands unless that workflow's `zen:` block says
+`accept_run: true`. The default `zenmode.md` accepts only research and
+planning results, after reading them.
 
 The mechanical layer is in Rust. The judgment layer is in
 `zenmode.md`, which means **you own it** and can tune it per project. That's the most important point on this page.

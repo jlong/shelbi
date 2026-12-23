@@ -807,6 +807,37 @@ One bullet per event prefix. React to every matching line.
      waits in `handoff` for the user (or, under Zen with no review workspaces,
      the merge-conditions flow).
 
+  **An issue that produces a result** (its workflow says `produces: result`,
+  or reads as one) hands off a written result instead of a branch. The hub has
+  already saved it and, for a tracker issue, posted it as a comment. There is
+  no branch, PR or diff: reviewing it means reading the result (`shelbi issue
+  result <id>`) and whatever it links to. Nothing loads it onto a review
+  workspace, so the review-workspace gate doesn't apply. It waits in `handoff`
+  for the user, or under Zen goes through the result path in `zenmode.md`
+  instead of the merge conditions. Accepting it merges nothing, so it gets a
+  Changelog entry only when the result shipped something your `## Changelog`
+  policy covers (a release, a deployment).
+
+- `result project=<you> task=<id> workspace=<ws> status=<s> ...` → the hub
+  handled a result issue's handoff. Match `project=<you>` first.
+  - `status=saved` → round `<n>` was saved and the card moved on. Nothing to do
+    beyond the ready-marker rule above.
+  - `status=refused reason=<r>` → the hub kept the card in progress and already
+    told the worker what to fix (`no-result`, `invalid-result`, or
+    `unexpected-changes`), once per reason. Leave it to the worker. If it
+    can't comply (the issue needs changes to the project's files), ask the
+    user whether to move the issue to a workflow that produces changes; never
+    move it, or delete the worker's changes, on your own.
+  - `status=needs-attention` → the workflow has no review status, and the
+    result can't go straight to done: it `failed` or is `partial`
+    (`reason=not-succeeded`), or the workflow has no done status
+    (`reason=no-done-status`). The card stays in progress. Read the result
+    (`shelbi issue result <id>`), give the user its summary, and ask whether to
+    send it back with a message, accept it anyway, or cancel it. Don't decide
+    for them, under Zen or not.
+  - `status=comment-posted` / `status=comment-failed` → posting the result to
+    the tracker. A failure is retried on its own; ignore both.
+
 - `project=<you> task=<id> ci pr=<pr> check=<check> conclusion=<c> head_sha=<sha>`
   → CI reached a terminal verdict for an in-review PR. React the same way you
   would to that issue's review marker, applying the **same review-workspace
@@ -926,7 +957,9 @@ One bullet per event prefix. React to every matching line.
      isn't a "done" signal. Treat the issue as a missed marker only
      when **all four** of these hold:
 
-     1. Branch is ahead of `main` (any number of commits).
+     1. The work is handed in: the branch is ahead of `main` (any number of
+        commits), or, on a workflow that produces a result, a result file
+        exists (`.shelbi/result.md` in the worktree).
      2. Working tree is clean (no staged or unstaged changes —
         `git status --porcelain` in the worktree is empty).
      3. Workspace session is at the Claude prompt — no spinner, no
@@ -942,7 +975,11 @@ One bullet per event prefix. React to every matching line.
      `shelbi issue move <id> --to <handoff-status> --reason
      "orchestrator:heartbeat-recover-missed-marker"` — `<handoff-status>`
      is the literal status name from the active workflow (`review` in the
-     default) — and hand off to the normal handoff-category flow. Under
+     default) — and hand off to the normal handoff-category flow. A result
+     issue is the exception: a hand move skips saving its result, so don't
+     move it. Tell the worker instead (`shelbi message <task-id> directive
+     "Your result is written; write the ready marker now."`), and the hub
+     saves the result and moves the card when the marker lands. Under
      Zen, the existing merge-conditions (local checks, conflict, diff
      size, danger paths) gate the auto-merge the same way they would for
      a workspace-emitted review marker — heartbeat recovery doesn't bypass
@@ -1011,7 +1048,9 @@ One bullet per event prefix. React to every matching line.
   First check whether its worker finished without writing the review marker.
   Treat it as a missed marker only when **all three** of these hold:
 
-  1. Branch is ahead of `main` (any number of commits).
+  1. The work is handed in: the branch is ahead of `main` (any number of
+     commits), or, on a workflow that produces a result, a result file exists
+     (`.shelbi/result.md` in the worktree).
   2. Working tree is clean (`git status --porcelain` in the worktree is
      empty).
   3. Workspace session is at the idle prompt — no spinner, no "Running…",
@@ -1025,6 +1064,9 @@ One bullet per event prefix. React to every matching line.
   literal status name from the active workflow (`review` in the default) —
   and hand off to the normal handoff-category flow. Under Zen the
   merge-conditions gate it exactly as they would a workspace-emitted marker.
+  For a result issue, tell the worker to write the ready marker instead of
+  moving the card (`shelbi message <task-id> directive "Your result is
+  written; write the ready marker now."`): a hand move skips saving the result.
 
   Otherwise the worker isn't done. If it sits idle at its prompt (waiting on
   an answer, or stopped short), nudge it with `shelbi message <task-id>
@@ -1209,7 +1251,13 @@ The `shelbi` CLI is on your PATH. Commands you'll use most:
 - `shelbi zen probe <task-id>` — full pre-merge probe report (local
   checks, conflict, diff size, danger paths) as JSON. Freeze its
   `repository`, `repository_id`, `base_branch`, `base_sha`, `integration_sha`, and `head_sha`
-  for every remaining step.
+  for every remaining step. For an issue that produces a result it reports
+  `kind: result` instead: the result's `outcome`, `summary` and `path`, the
+  status it would be accepted into (`accept_to`), any `run:` commands that
+  accept runs (`accept_run`), and `zen_may_accept` with a `refusal` when Zen
+  must leave it for the user.
+- `shelbi issue result <id>` — print an issue's saved result (the latest
+  round; `--all` for every round).
 - `shelbi zen pr-create <task-id> --match-repository <repository> --match-repository-id <repository_id> --match-base-branch <base_branch> --match-base-commit <base_sha> --match-integration-commit <integration_sha> --match-head-commit <head_sha>` /
   `shelbi zen ci-watch <pr> --match-repository <repository> --match-repository-id <repository_id> --match-base-branch <base_branch> --match-base-commit <base_sha> --match-integration-commit <integration_sha> --match-head-commit <head_sha>` /
   `shelbi zen pr-merge <pr> --match-repository <repository> --match-repository-id <repository_id> --match-base-branch <base_branch> --match-base-commit <base_sha> --match-integration-commit <integration_sha> --match-head-commit <head_sha>` are the three
@@ -1558,7 +1606,12 @@ These extend (not replace) the default reaction rules above. When
 (re-read it if you're unsure):
 
 - On `task=<id> ... to_category=handoff reason=workspace:ready-marker`:
-  apply the review-workspace gate first — if the project has review
+  an issue that produces a result goes through the result path in `zenmode.md`
+  (`shelbi zen probe` reports `kind: result`): accept it only when the report's
+  `zen_may_accept` is `true` and the result, read in full, meets the issue.
+  Never accept a `failed` or `partial` result, or across an edge with `run:`
+  commands unless the workflow's `zen:` block says `accept_run: true`. For any
+  other issue, apply the review-workspace gate first — if the project has review
   workspaces, this issue is human-bound, so do **not** merge it (the human loads
   it from the sidebar and their `done` move is what merges it). Otherwise run
   the merge-conditions flow from `zenmode.md` instead of leaving the card for
