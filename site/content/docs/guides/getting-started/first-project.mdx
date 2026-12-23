@@ -85,8 +85,14 @@ Two offers can follow, both on by default:
 - **Not a Git repository yet.** Shelbi offers to initialize one:
 
   ```text
-  ? ~/code/myapp is not a Git repo. Initialize one here with git init -b main? (Y/n)
+  ? ~/code/myapp is not a Git repo. Initialize one here with git init -b main, and commit its files? (Y/n)
   ```
+
+  The files already in the folder become the first commit, so every workspace
+  starts with them. When the folder has no `.gitignore`, or holds files that
+  look like secrets or are over 50 MB, Shelbi lists what it found and asks
+  before committing. Git needs your name and email for a commit; if they aren't
+  set, Shelbi shows the commands that set them.
 
   Decline and setup continues without Git; Shelbi works best in a repository.
 - **A teammate's committed settings.** When the folder holds a committed

@@ -10,7 +10,9 @@
 //!    offers to initialize Git or to pick up a committed config, the page
 //!    shows the offer (on, as every front end defaults it) and the next
 //!    Continue takes it; a pick-up creates the project from there
-//!    ([`Step::Submit`]).
+//!    ([`Step::Submit`]). With Git to be initialized, the host reads the files
+//!    its first commit would hold ([`Form::first_commit_due`]) and the page
+//!    stays while there's something to agree to ([`crate::first_commit`]).
 //! 2. **Agent defaults**: the runner (the detected install preselected) and
 //!    model, on the shared [`HarnessPicker`].
 //! 3. **Issues** ("Where should issues live?"): GitHub Issues (preselected
@@ -33,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use shelbi_core::{AgentDefaults, ConfigMode, RunnerKind};
 
+use crate::first_commit::{CommitGate, FirstCommit};
 use crate::linear_setup::{Filter, LinearAnswer, LinearRequest};
 use crate::new_project::{FolderCheck, IssuesChoice, NewProject, Problem, Tracker};
 use crate::tracker_connect::starter::StarterKind;
@@ -115,6 +118,8 @@ pub enum Field {
     /// the committed config.
     GitInit,
     PickUp,
+    /// Page 1's agreement to commit the files it lists.
+    CommitAnyway,
     /// Page 3's board choice, and its GitHub repo field.
     Tracker,
     Repo,
@@ -211,6 +216,8 @@ pub struct Form {
     /// Page 1's offers.
     git_init: bool,
     pick_up: bool,
+    /// Page 1's look at the first commit, when Git is to be initialized.
+    commit: CommitGate,
     /// Page 3's choice.
     issues: IssuesChoice,
     /// The steps the user changed, which a new folder's defaults leave alone.
@@ -238,6 +245,7 @@ impl Form {
             offered: None,
             git_init: true,
             pick_up: true,
+            commit: CommitGate::default(),
             issues: IssuesChoice::default(),
             chose_runner: false,
             chose_issues: false,
@@ -288,6 +296,7 @@ impl Form {
     pub fn error(&self) -> Option<&str> {
         match self.page {
             Page::Issues => self.error.as_deref().or(self.issues.error()),
+            Page::Folder => self.error.as_deref().or(self.commit().and_then(CommitGate::error)),
             _ => self.error.as_deref(),
         }
     }
@@ -302,13 +311,54 @@ impl Form {
         }
     }
 
-    /// Page 1 validated: on to the Agent defaults.
+    /// Page 1 validated: on to the Agent defaults, once the first commit has
+    /// been looked at when Git is to be initialized
+    /// ([`Self::first_commit_due`]).
     pub fn folder_valid(&mut self) {
-        if self.page == Page::Folder {
-            self.page = Page::Defaults;
-            self.focus = Field::Harness;
-            self.error = None;
+        if self.page != Page::Folder {
+            return;
         }
+        self.error = None;
+        match &self.check {
+            Some(check) if self.initializes_git(check) => {
+                let folder = check.path.clone();
+                self.commit.press(&folder);
+            }
+            _ => self.go_to_defaults(),
+        }
+    }
+
+    fn go_to_defaults(&mut self) {
+        self.page = Page::Defaults;
+        self.focus = Field::Harness;
+    }
+
+    /// `check`'s folder isn't a repository and is to become one.
+    fn initializes_git(&self, check: &FolderCheck) -> bool {
+        self.git_init && check.offers_git_init() && !(self.pick_up && check.facts.pick_up.is_some())
+    }
+
+    /// The folder whose first commit is to be read now, marked running; the
+    /// host answers with [`Self::first_commit_answer`].
+    pub fn first_commit_due(&mut self) -> Option<PathBuf> {
+        self.commit.due()
+    }
+
+    /// The host read `folder`'s first commit: on to the Agent defaults, or
+    /// page 1 shows what to look at.
+    pub fn first_commit_answer(&mut self, folder: &Path, read: Result<FirstCommit, String>) {
+        if self.commit.answer(folder, read) {
+            self.go_to_defaults();
+        } else if self.commit.shown().is_some() {
+            self.focus = Field::CommitAnyway;
+        }
+        self.settle();
+    }
+
+    /// Page 1's look at the first commit: what to agree to, or why Git can't
+    /// commit. `None` while Git isn't to be initialized.
+    pub fn commit(&self) -> Option<&CommitGate> {
+        (self.offers().0 == Some(true)).then_some(&self.commit)
     }
 
     /// The folder check page 1's Continue asked for landed. A folder that
@@ -341,6 +391,7 @@ impl Form {
             }
             self.git_init = true;
             self.pick_up = true;
+            self.commit.reset();
         }
         let offers = check.facts.pick_up.is_some() || check.offers_git_init();
         let shown = self.offered.as_ref() == Some(&check.path);
@@ -492,6 +543,9 @@ impl Form {
         }
         plan.pick_up = self.pick_up && check.facts.pick_up.is_some();
         plan.git_init = self.git_init && check.offers_git_init();
+        if self.initializes_git(check) {
+            plan.commit_anyway = self.commit.agreed();
+        }
         plan.defaults = self.picker.defaults();
         plan.issue_tracker = self.issues.config();
         plan.mode = self.mode;
@@ -532,6 +586,9 @@ impl Form {
                 }
                 if git_init.is_some() {
                     f.push(Field::GitInit);
+                }
+                if self.commit().is_some_and(|c| c.shown().is_some()) {
+                    f.push(Field::CommitAnyway);
                 }
                 f
             }
@@ -728,7 +785,7 @@ impl Form {
                     }
                     _ => Step::Continue,
                 },
-                Field::GitInit | Field::PickUp => match chord.code {
+                Field::GitInit | Field::PickUp | Field::CommitAnyway => match chord.code {
                     Key::Char(' ') | Key::Left | Key::Right | Key::Up | Key::Down if bare => {
                         self.toggle(self.focus);
                         Step::Continue
@@ -835,7 +892,7 @@ impl Form {
                 self.error = None;
                 Step::Continue
             }
-            Field::GitInit | Field::PickUp => {
+            Field::GitInit | Field::PickUp | Field::CommitAnyway => {
                 self.toggle(field);
                 Step::Continue
             }
@@ -866,9 +923,15 @@ impl Form {
     /// Flip a toggle: page 1's offers, page 3's board.
     fn toggle(&mut self, field: Field) {
         match field {
-            Field::GitInit => self.git_init = !self.git_init,
+            Field::GitInit => {
+                self.git_init = !self.git_init;
+                self.commit.reset();
+                self.settle();
+            }
+            Field::CommitAnyway => self.commit.toggle_anyway(),
             Field::PickUp => {
                 self.pick_up = !self.pick_up;
+                self.commit.reset();
                 self.settle();
             }
             Field::Tracker => {
@@ -1307,6 +1370,20 @@ mod tests {
         assert_eq!(f.folder_checked(plain), Step::Validate, "the next Continue takes it");
         f.folder_valid();
         assert!(f.plan().unwrap().git_init);
+        // It reads what the first commit would hold, and asks about a secret.
+        let alpha = PathBuf::from("/tmp/alpha");
+        let secret = FirstCommit { files: 1, gitignore: true, secrets: vec![".env".into()], ..FirstCommit::default() };
+        assert_eq!((f.page(), f.first_commit_due()), (Page::Folder, Some(alpha.clone())));
+        f.first_commit_answer(&alpha, Ok(secret.clone()));
+        assert_eq!((f.page(), f.focus()), (Page::Folder, Field::CommitAnyway));
+        f.handle_key(ch(' '));
+        assert_eq!(f.handle_key(key(Key::Enter)), Step::Validate);
+        assert_eq!(f.folder_checked(checked("/tmp/alpha", Repo::NotGit, Facts::default())), Step::Validate);
+        f.folder_valid();
+        f.first_commit_due().unwrap();
+        f.first_commit_answer(&alpha, Ok(secret));
+        assert_eq!(f.page(), Page::Defaults);
+        assert_eq!(f.plan().unwrap().commit_anyway, [".env"]);
 
         // A committed config: offer to pick it up, which creates from page 1.
         let mut f = form();

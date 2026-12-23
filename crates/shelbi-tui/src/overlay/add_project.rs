@@ -8,6 +8,7 @@
 //! ```text
 //!   1  Add a project · Name · Repo path · Detected: · Folder / id:
 //!        [x] Use the committed settings · [x] Initialize a Git repository here
+//!        [ ] Commit these files anyway (the files worth a look listed under it)
 //!   2  Agent defaults · Default Harness ▾ · Default model ▾
 //!   3  Where should issues live? · (•) GitHub Issues · ( ) Linear · ( ) File system
 //!        GitHub: the repo · Linear: the key (pasted, masked), Team ▾, Project ▾,
@@ -26,7 +27,9 @@
 //! keys and clicks. Continue on page 1 runs the shared folder check
 //! ([`shelbi_orchestrator::project_create::check_folder`]) and validates the
 //! name and path ([`shelbi_orchestrator::project_create::validate_add_project`])
-//! here, so a taken name shows before the later pages; Continue on a GitHub
+//! here, so a taken name shows before the later pages, and with Git to be
+//! initialized shows what its first commit would hold
+//! ([`shelbi_app::first_commit`]); Continue on a GitHub
 //! board runs its `gh` preflight here. Create Project hands back
 //! [`Step::Submit`] and the caller creates [`Form::plan`] off the UI thread
 //! through `project_create::create_project`.
@@ -49,6 +52,7 @@ use ratatui::{
 };
 
 use shelbi_app::add_project_wizard as wiz;
+use shelbi_app::first_commit::{self, FirstCommit};
 use shelbi_app::new_project::{self as np, NewProject, Tracker};
 use shelbi_core::ConfigMode;
 use shelbi_orchestrator::project_create;
@@ -232,6 +236,15 @@ impl Form {
         self.follow(step)
     }
 
+    /// Read what initializing Git would commit, when page 1's Continue asks:
+    /// brief (it has a deadline), as the folder check is.
+    fn read_first_commit(&mut self) {
+        while let Some(folder) = self.inner.first_commit_due() {
+            let read = project_create::read_first_commit(&folder);
+            self.inner.first_commit_answer(&folder, read);
+        }
+    }
+
     /// Run the Linear reads the shared form has due (Linear chosen on page
     /// 3): the teams, a team's filter lists, a pasted key's login, the
     /// preflight. Each is one small Linear round trip, brief enough to wait
@@ -260,7 +273,10 @@ impl Form {
                 match self.inner.folder_checked(check) {
                     Step::Validate => {
                         match project_create::validate_add_project(self.inner.name(), self.inner.root(), self.inner.cwd()) {
-                            Ok(_) => self.inner.folder_valid(),
+                            Ok(_) => {
+                                self.inner.folder_valid();
+                                self.read_first_commit();
+                            }
                             Err(msg) => self.inner.set_error(msg),
                         }
                         Step::Continue
@@ -456,7 +472,7 @@ fn render(f: &mut Frame, area: Rect, form: &mut Form) {
     // Where each picker's box starts (row index), for its menu.
     let mut boxes: Vec<(Field, usize)> = Vec::new();
     match page {
-        Page::Folder => folder_rows(&mut rows, form),
+        Page::Folder => folder_rows(&mut rows, form, w),
         Page::Defaults => {
             if let Some((harness, model)) = defaults_rows(&mut rows, form, w) {
                 boxes = vec![(Field::Harness, harness), (Field::Model, model)];
@@ -469,7 +485,8 @@ fn render(f: &mut Frame, area: Rect, form: &mut Form) {
     rows.push((Line::raw(""), None));
     match form.inner.error() {
         Some(msg) => {
-            for line in wrap_text(&format!("✗ {msg}"), w) {
+            // A message with commands to run keeps each on its own line.
+            for line in format!("✗ {msg}").lines().flat_map(|l| wrap_text(l, w)) {
                 rows.push((
                     Line::from(Span::styled(
                         line,
@@ -510,7 +527,7 @@ fn render(f: &mut Frame, area: Rect, form: &mut Form) {
 }
 
 /// Page 1: the name and repo path, the "Detected:" line and the derived id.
-fn folder_rows(rows: &mut Rows, form: &Form) {
+fn folder_rows(rows: &mut Rows, form: &Form, w: usize) {
     let focus = form.inner.focus();
     rows.push((field_line("Name", form.name(), focus == Field::Name), Some(Hit::Field(Field::Name))));
     rows.push((field_line("Repo path", form.root(), focus == Field::Root), Some(Hit::Field(Field::Root))));
@@ -530,6 +547,32 @@ fn folder_rows(rows: &mut Rows, form: &Form) {
     }
     if let Some(on) = git_init {
         rows.push((check_line(np::GIT_INIT_LABEL, on, focus == Field::GitInit), Some(Hit::Field(Field::GitInit))));
+    }
+    if let Some((found, on)) = form.inner.commit().and_then(|c| c.shown().map(|f| (f, c.anyway()))) {
+        first_commit_rows(rows, found, on, focus == Field::CommitAnyway, w);
+    }
+}
+
+/// What the first commit would hold that's worth a look, and the agreement
+/// to commit it (over the lists, so a short window never hides it).
+fn first_commit_rows(rows: &mut Rows, found: &FirstCommit, on: bool, focused: bool, w: usize) {
+    /// How many of each list's items show.
+    const ITEMS: usize = 3;
+    let text = |line: String, color| (Line::from(Span::styled(line, Style::default().fg(color))), None);
+    rows.push((Line::raw(""), None));
+    for line in wrap_text(&found.summary(), w) {
+        rows.push(text(line, palette().ansi_yellow));
+    }
+    for line in wrap_text(first_commit::LEAVE_OUT_HELP, w) {
+        rows.push(text(line, palette().muted));
+    }
+    rows.push((check_line(first_commit::COMMIT_ANYWAY_LABEL, on, focused), Some(Hit::Field(Field::CommitAnyway))));
+    for note in found.notes() {
+        rows.push((Line::raw(""), None));
+        rows.push(text(panel::truncate_right(note.heading, w), palette().foreground));
+        for item in note.shown(ITEMS) {
+            rows.push(text(panel::truncate_right(&format!("  {item}"), w), palette().muted));
+        }
     }
 }
 
@@ -861,6 +904,53 @@ mod tests {
             row: y,
             modifiers: KeyModifiers::NONE,
         })
+    }
+
+    #[test]
+    fn initializing_git_lists_a_secret_and_waits_for_the_user_to_agree() {
+        with_home(|repo| {
+            let plain = repo.with_file_name("plain");
+            std::fs::create_dir_all(plain.join("src")).unwrap();
+            std::fs::write(plain.join(".env"), "TOKEN=1\n").unwrap();
+            std::fs::write(plain.join("src/main.rs"), "x\n").unwrap();
+            // Git's name and email, whatever this machine has set.
+            let config = repo.with_file_name("gitconfig");
+            std::fs::write(&config, "[user]\n\tname = T\n\temail = t@example.invalid\n").unwrap();
+            let prev = std::env::var_os("GIT_CONFIG_GLOBAL");
+            std::env::set_var("GIT_CONFIG_GLOBAL", &config);
+            let mut f = Form::new(&plain);
+            typed(&mut f, "plain");
+            f.handle_key(key(KeyCode::Enter));
+            assert_eq!(f.focus(), Field::GitInit, "the offer first");
+            f.handle_key(key(KeyCode::Enter));
+            assert_eq!((f.page(), f.focus()), (Page::Folder, Field::CommitAnyway));
+            let shown = text(&draw(&mut f));
+            for want in ["commits the 2 files", "look like secrets", ".env", "no .gitignore", "src/ (1 file)", "[ ] Commit these"] {
+                assert!(shown.contains(want), "{want:?} not in:\n{shown}");
+            }
+            assert!(!plain.join(".git").exists());
+
+            // Left out by a .gitignore: nothing left to agree to.
+            std::fs::write(plain.join(".gitignore"), ".env\n").unwrap();
+            f.handle_key(key(KeyCode::Enter));
+            assert_eq!(f.page(), Page::Defaults);
+            assert!(f.plan().unwrap().commit_anyway.is_empty());
+
+            // Or agreed to, by a click.
+            std::fs::remove_file(plain.join(".gitignore")).unwrap();
+            f.inner.back();
+            f.handle_key(key(KeyCode::Enter));
+            let buf = draw(&mut f);
+            click(&mut f, &buf, "Commit these files anyway");
+            assert!(text(&draw(&mut f)).contains("[x] Commit these"));
+            f.handle_key(key(KeyCode::Enter));
+            assert_eq!(f.page(), Page::Defaults);
+            assert_eq!(f.plan().unwrap().commit_anyway, [".env"]);
+            match prev {
+                Some(v) => std::env::set_var("GIT_CONFIG_GLOBAL", v),
+                None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
+            }
+        });
     }
 
     #[test]

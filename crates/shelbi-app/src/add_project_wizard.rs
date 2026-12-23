@@ -33,7 +33,11 @@
 //! wizard only says which text a check is due for ([`Wizard::check_due`]);
 //! the host runs it off the UI thread and hands the answer back with
 //! [`Wizard::finish_check`], which drops an answer for text that has since
-//! changed. Continue waits for an answer for the current text.
+//! changed. Continue waits for an answer for the current text. Continue with
+//! Git to be initialized reads the files its first commit would hold the same
+//! way ([`Wizard::first_commit_due`], [`Wizard::first_commit_answer`]), and
+//! stays on screen 01 while there's something to agree to
+//! ([`crate::first_commit`]).
 //!
 //! Keys arrive as [`KeyChord`]s; the path and name fields' own editing
 //! (caret, selection, paste) is the toolkit's text input, which reports the
@@ -47,6 +51,7 @@ use shelbi_state::orchestrator_setup::RunnerSetupError;
 
 pub use crate::harness_picker::HarnessPicker;
 pub use crate::new_project::{folder_name, Facts, FolderCheck, PickUp, Problem, Repo, Tone, Tracker};
+use crate::first_commit::{CommitGate, FirstCommit};
 use crate::github_setup::GithubAnswer;
 use crate::linear_setup::LinearAnswer;
 use crate::new_project::NewProject;
@@ -317,6 +322,8 @@ pub enum Focus {
     /// up the committed config.
     GitInit,
     PickUp,
+    /// Screen 01's agreement to commit the files it lists.
+    CommitAnyway,
     /// The Issues chooser's rows' buttons (Connect, or File system's Use).
     Tracker(Tracker),
     /// Screen 02's cards.
@@ -410,6 +417,8 @@ pub struct Wizard {
     /// Screen 01's offers.
     git_init: bool,
     pick_up: bool,
+    /// Screen 01's look at the first commit, when Git is to be initialized.
+    commit: CommitGate,
     /// The Issues screen: Connect to an issue tracker's screens, for a
     /// project that doesn't exist yet.
     flow: TrackerFlow,
@@ -444,6 +453,7 @@ impl Wizard {
             home,
             git_init: true,
             pick_up: true,
+            commit: CommitGate::default(),
             flow: TrackerFlow::for_new_project(None, NEW_PROJECT_RULES),
             seeded: None,
             chose_runner: false,
@@ -694,6 +704,35 @@ impl Wizard {
         self.offers().1 == Some(true)
     }
 
+    /// Screen 01's look at the first commit: what to agree to, or why Git
+    /// can't commit. `None` while Git isn't to be initialized.
+    pub fn commit(&self) -> Option<&CommitGate> {
+        (self.offers().0 == Some(true)).then_some(&self.commit)
+    }
+
+    /// The folder whose first commit is to be read now, marked running: the
+    /// host reads it off the UI thread and answers with
+    /// [`Self::first_commit_answer`].
+    pub fn first_commit_due(&mut self) -> Option<PathBuf> {
+        self.commit.due()
+    }
+
+    /// The host read `folder`'s first commit: on to the Agent defaults, or
+    /// screen 01 shows what to look at.
+    pub fn first_commit_answer(&mut self, folder: &Path, read: Result<FirstCommit, String>) {
+        if self.commit.answer(folder, read) {
+            self.go_to_defaults();
+        } else if self.commit.shown().is_some() {
+            self.focus = Focus::CommitAnyway;
+        }
+        self.settle_focus();
+    }
+
+    fn go_to_defaults(&mut self) {
+        self.screen = Screen::Defaults;
+        self.focus = Focus::Harness;
+    }
+
     /// The Issues screen's flow.
     pub fn flow(&self) -> &TrackerFlow {
         &self.flow
@@ -786,6 +825,7 @@ impl Wizard {
         let mut plan = NewProject::detected(check);
         plan.pick_up = self.picking_up();
         plan.git_init = self.offers().0 == Some(true);
+        plan.commit_anyway = self.commit().map(CommitGate::agreed).unwrap_or_default();
         plan.defaults = self.picker.defaults();
         // The Issues screen's last finished choice (untouched, the
         // detected default stands, as for a pick-up).
@@ -799,6 +839,7 @@ impl Wizard {
     /// Continue / Create Project can be pressed.
     pub fn primary_enabled(&self) -> bool {
         match self.screen {
+            Screen::Folder if self.commit().is_some_and(CommitGate::busy) => false,
             Screen::Folder | Screen::Defaults | Screen::Settings => {
                 self.check().is_some_and(FolderCheck::usable)
             }
@@ -831,6 +872,7 @@ impl Wizard {
         self.path = text;
         self.chosen = true;
         self.name = None;
+        self.commit.reset();
     }
 
     /// The name field's text changed.
@@ -868,6 +910,9 @@ impl Wizard {
                 }
                 if git_init.is_some() {
                     order.push(Focus::GitInit);
+                }
+                if self.commit().is_some_and(|c| c.shown().is_some()) {
+                    order.push(Focus::CommitAnyway);
                 }
             }
             Screen::Issues => order.extend(self.offered_trackers().into_iter().map(Focus::Tracker)),
@@ -994,8 +1039,10 @@ impl Wizard {
             // A pick-up takes the committed config: nothing else to ask.
             Screen::Folder if self.picking_up() => self.create_now(),
             Screen::Folder => {
-                self.screen = Screen::Defaults;
-                self.focus = Focus::Harness;
+                match self.check().map(|c| c.path.clone()) {
+                    Some(folder) if self.offers().0 == Some(true) => self.commit.press(&folder),
+                    _ => self.go_to_defaults(),
+                }
                 Action::Stay
             }
             Screen::Defaults => {
@@ -1139,10 +1186,16 @@ impl Wizard {
             }
             Focus::GitInit if self.offers().0.is_some() => {
                 self.git_init = !self.git_init;
+                self.commit.reset();
+                Action::Stay
+            }
+            Focus::CommitAnyway => {
+                self.commit.toggle_anyway();
                 Action::Stay
             }
             Focus::PickUp if self.offers().1.is_some() => {
                 self.pick_up = !self.pick_up;
+                self.commit.reset();
                 Action::Stay
             }
             Focus::Tracker(tracker) => {
@@ -1458,6 +1511,7 @@ mod tests {
             name: "acme".into(),
             pick_up: false,
             git_init: false,
+            commit_anyway: Vec::new(),
             defaults: shelbi_core::AgentDefaults::default(),
             issue_tracker: shelbi_core::IssueTrackerConfig::default(),
             mode,
@@ -2075,6 +2129,10 @@ mod tests {
         assert_eq!(w.offers(), (Some(false), None), "a click turns it off");
         w.activate(Focus::GitInit);
         assert!(w.plan().unwrap().git_init);
+        w.activate(Focus::GitInit);
+        w.primary();
+        assert_eq!(w.first_commit_due(), None, "Git isn't to be initialized: nothing to commit");
+        assert_eq!(w.screen(), Screen::Defaults);
 
         let mut w = wizard(Origin::Workspace);
         w.folder_picked(Some(Path::new("/Users/me/Projects/clone")));
@@ -2085,6 +2143,40 @@ mod tests {
         let Action::Create(request) = w.primary() else { panic!("a pick-up creates from screen 01") };
         assert!(request.plan.pick_up);
         assert_eq!(w.screen(), Screen::Creating);
+    }
+
+    #[test]
+    fn initializing_git_shows_what_it_would_commit_before_moving_on() {
+        let mut w = wizard(Origin::Workspace);
+        w.folder_picked(Some(Path::new("/Users/me/Projects/plain")));
+        answer(&mut w, found("/Users/me/Projects/plain", "plain", Repo::NotGit));
+        let plain = PathBuf::from("/Users/me/Projects/plain");
+        let secret = FirstCommit { files: 2, gitignore: true, secrets: vec![".env".into()], ..FirstCommit::default() };
+
+        assert_eq!(w.primary(), Action::Stay);
+        assert_eq!(w.screen(), Screen::Folder, "it waits for the read");
+        assert!(!w.primary_enabled());
+        assert_eq!(w.first_commit_due(), Some(plain.clone()));
+        w.first_commit_answer(&plain, Ok(secret.clone()));
+        assert_eq!((w.screen(), w.focus()), (Screen::Folder, Focus::CommitAnyway));
+        assert!(w.tab_order().contains(&Focus::CommitAnyway));
+        assert!(w.plan().unwrap().commit_anyway.is_empty());
+
+        w.handle_key(key(Key::Char(' ')), false);
+        w.primary();
+        w.first_commit_due().unwrap();
+        w.first_commit_answer(&plain, Ok(secret.clone()));
+        assert_eq!((w.screen(), w.focus()), (Screen::Defaults, Focus::Harness));
+        assert_eq!(w.plan().unwrap().commit_anyway, [".env"]);
+
+        // Another folder asks afresh; its read outlives a changed path.
+        w.back();
+        w.primary();
+        let old = w.first_commit_due().unwrap();
+        w.set_path("/Users/me/Projects/other");
+        w.first_commit_answer(&old, Ok(secret));
+        assert_eq!(w.screen(), Screen::Folder);
+        assert!(w.commit().is_none());
     }
 
     #[test]

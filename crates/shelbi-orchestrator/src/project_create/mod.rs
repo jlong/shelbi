@@ -8,7 +8,8 @@
 //! same files from every front end.
 //!
 //! The engine owns detection ([`detect`]), the issue-tracker checks
-//! ([`issues`]), validation ([`validate_add_project`]), the starter YAML
+//! ([`issues`]), the first commit of a folder it initializes Git in
+//! ([`first_commit`]), validation ([`validate_add_project`]), the starter YAML
 //! ([`render_project_yaml`]), the atomic registration
 //! ([`write_new_project_registration`]), the agents/workflows/statuses/Zen
 //! scaffold, the commit-guard install, and picking up a teammate's committed
@@ -30,12 +31,14 @@ use shelbi_core::{AgentDefaults, ConfigMode, IssueTrackerConfig, RunnerKind};
 use shelbi_state::AgentMaterializeOutcome;
 
 pub mod detect;
+pub mod first_commit;
 pub mod github;
 pub mod issues;
 pub mod linear;
 mod pick_up;
 
 pub use detect::{check_folder, installed_runners, remote_url_for_storage, InstalledRunner};
+pub use first_commit::read_first_commit;
 pub use pick_up::{pick_up, PickedUp};
 
 /// Filename of the committed, in-repo project config, written under
@@ -318,8 +321,8 @@ pub enum Attempt {
 /// takes. Validates the answers (the name and folder with
 /// [`validate_add_project`], or under [`Attempt::Retry`] its retry form; the
 /// agent defaults; the branch; that a GitHub board won't strand a local one),
-/// then runs the [`ScaffoldStage`]s, reporting to `out`: initialize Git when
-/// the plan approved it, make sure the Shelbi home is laid out, register the
+/// then runs the [`ScaffoldStage`]s, reporting to `out`: initialize Git and
+/// commit the folder's files when the plan approved it, make sure the Shelbi home is laid out, register the
 /// project and write its config (the detected branch and remote recorded, an
 /// empty workspace pool the orchestrator fills on first boot), its agents
 /// (recommending the chosen runner), and its workflows, Zen policy and
@@ -349,16 +352,14 @@ pub fn create_project(
         .map_err(|e| AddProjectError::Invalid(format!("`{branch}` isn't a usable default branch: {e}")))?;
     issues::ensure_board_not_stranded(&resolved.name, &plan.issue_tracker)
         .map_err(|e| AddProjectError::Invalid(e.to_string()))?;
-    if plan.git_init && validate_root(&resolved.path) == RootValidation::NotGitRepo && !git_available() {
-        return Err(AddProjectError::Invalid(
-            "Git was not found on PATH. Install Git, then try again.".into(),
-        ));
+    if plan.git_init {
+        first_commit::ensure_agreed(&resolved.path, &plan.commit_anyway).map_err(AddProjectError::Invalid)?;
     }
     // Everything that could stop the scaffold halfway is checked before the
     // first write (a `git init` included).
     preflight_persistence(&resolved.name).map_err(|e| AddProjectError::Failed(format!("Add project failed: {e:#}")))?;
     scaffold_project(&resolved, plan, out)
-        .map_err(|e| AddProjectError::Failed(format!("Add project failed: {e}")))?;
+        .map_err(|e| AddProjectError::Failed(format!("Add project failed: {e:#}")))?;
     if plan.issue_tracker.backend == shelbi_core::IssueTrackerBackend::Linear {
         if let Some(conn) = &plan.issue_tracker.linear {
             finish_linear(&resolved.name, conn, out);
@@ -996,25 +997,6 @@ pub fn ensure_home(out: &mut dyn ScaffoldReporter) -> Result<()> {
     Ok(())
 }
 
-/// Initialize a Git repository at `root` on `branch`, unless it already is
-/// one.
-fn git_init(root: &Path, branch: &str, out: &mut dyn ScaffoldReporter) -> Result<()> {
-    if validate_root(root) != RootValidation::NotGitRepo {
-        return Ok(());
-    }
-    let output = shelbi_core::platform::command("git")
-        .args(["init", "-b", branch])
-        .current_dir(root)
-        .output()
-        .with_context(|| format!("running git init in {}", root.display()))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("git init failed in {}: {detail}", root.display());
-    }
-    out.note(&format!("✓ initialized a Git repository in {} on {branch}", root.display()));
-    Ok(())
-}
-
 /// Run `work` as `stage`: report it started, then finished or failed.
 fn run_stage<T>(
     out: &mut dyn ScaffoldReporter,
@@ -1028,7 +1010,7 @@ fn run_stage<T>(
             Ok(value)
         }
         Err(error) => {
-            out.stage_failed(stage, &error.to_string());
+            out.stage_failed(stage, &format!("{error:#}"));
             Err(error)
         }
     }
@@ -1044,7 +1026,7 @@ fn scaffold_config(
     out: &mut dyn ScaffoldReporter,
 ) -> Result<shelbi_state::ProjectScaffoldLock> {
     if plan.git_init {
-        git_init(&resolved.path, plan.default_branch.trim(), out)?;
+        first_commit::init_with_first_commit(&resolved.path, plan.default_branch.trim(), out)?;
     }
     ensure_home(out)?;
     let mode = plan.mode;
@@ -1216,6 +1198,7 @@ mod tests {
             name: name.to_string(),
             pick_up: false,
             git_init: false,
+            commit_anyway: Vec::new(),
             defaults: defaults.clone(),
             issue_tracker: IssueTrackerConfig::default(),
             mode,
