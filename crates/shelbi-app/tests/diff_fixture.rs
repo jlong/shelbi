@@ -612,6 +612,44 @@ fn a_workspace_on_another_machine_reads_through_its_host() {
     assert_eq!(raw.against, "main");
 }
 
+/// A project with No Git has no diff, and no revert: git in its workspace's
+/// directory would answer for, and change, a repository in or around its folder.
+#[test]
+fn a_project_with_no_git_has_no_diff_to_show_or_revert() {
+    let repo = Repo::with_base(&[("a.txt", TEN)]);
+    repo.write("a.txt", "the user's edit\n");
+    repo.write("b.txt", "the user's new file\n");
+    project_on("no-git-project", "dev", &repo, "kind: local");
+    let config = shelbi_state::projects_dir().unwrap().join("no-git-project.yaml");
+    // The workspace's directory is an ordinary one inside the repository.
+    let yaml = fs::read_to_string(&config).unwrap();
+    let work_dir = yaml.split("work_dir: ").nth(1).unwrap().split(" }").next().unwrap().to_string();
+    let yaml = yaml.replace(&format!("work_dir: {work_dir}"), &format!("work_dir: {}", repo.path.display()));
+    fs::write(&config, format!("git: {{ host: none }}\n{yaml}")).unwrap();
+    fs::create_dir_all(repo.path.join(".shelbi/wt/dev")).unwrap();
+
+    for (kind, task) in [(TargetKind::Workspace, None), (TargetKind::Review, Some("t".to_string()))] {
+        let target = DiffTarget { project: "no-git-project".into(), workspace: "dev".into(), kind, task };
+        let refused = HostBackend::for_target(&target, no_agent()).err().expect("no backend");
+        assert_eq!(refused, shelbi_state::git_host::NO_GIT_DIFF);
+        // A window on another machine asks through `answer`.
+        let spec = shelbi_app::diff::revert::RevertSpec {
+            scope: CommitScope::All,
+            path: "a.txt".into(),
+            hunk: None,
+            fingerprint: 0,
+            base: "main".into(),
+        };
+        let asked = shelbi_app::diff::backend::DiffRequest { target, op: shelbi_app::diff::backend::DiffOp::PlanRevert(spec) };
+        match shelbi_app::diff::backend::answer(&asked, no_agent()) {
+            shelbi_app::diff::backend::DiffReply::RevertPlanned(Err(why)) => assert_eq!(why, refused),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "the user's edit\n");
+    assert_eq!(fs::read_to_string(repo.path.join("b.txt")).unwrap(), "the user's new file\n");
+}
+
 fn comment(id: &str, path: &str, line: u32, code: &str) -> Comment {
     Comment {
         id: id.into(),

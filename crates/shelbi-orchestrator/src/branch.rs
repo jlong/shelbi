@@ -125,6 +125,10 @@ pub enum Checkout {
     /// a review slot's is. The worker can read the code and run tools, and
     /// nothing is left to clean up after the issue is accepted.
     Detached { base: String },
+    /// No Git (`git.host: none`): nothing is checked out. The folder
+    /// workspace works in the project's folder, the others in scratch
+    /// directories (`shelbi_core::pool::WorkspaceDir`).
+    NoGit,
 }
 
 impl Checkout {
@@ -132,16 +136,17 @@ impl Checkout {
     pub fn branch(&self) -> Option<&str> {
         match self {
             Checkout::Branch(b) => Some(b),
-            Checkout::Detached { .. } => None,
+            Checkout::Detached { .. } | Checkout::NoGit => None,
         }
     }
 
     /// The ref the worktree is on: the branch, or the base a detached
-    /// checkout was taken from.
+    /// checkout was taken from. Empty with No Git, which has no ref.
     pub fn label(&self) -> &str {
         match self {
             Checkout::Branch(b) => b,
             Checkout::Detached { base } => base,
+            Checkout::NoGit => "",
         }
     }
 }
@@ -168,6 +173,9 @@ pub fn task_branch(project: &Project, workflow: Option<&Workflow>, task: &Issue)
 /// ([`branch_name_for_task`]), or for a `produces: result` workflow the base
 /// detached ([`no_branch_base`]).
 pub fn checkout_for_task(project: &Project, workflow: &Workflow, task: &Issue) -> Result<Checkout> {
+    if project.no_git() {
+        return Ok(Checkout::NoGit);
+    }
     match task_branch(project, Some(workflow), task)? {
         Some(branch) => Ok(Checkout::Branch(branch)),
         None => Ok(Checkout::Detached {

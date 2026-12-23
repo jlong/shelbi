@@ -85,7 +85,8 @@ pub fn workspace_details(project_name: &str, workspace: &str) -> Result<Workspac
         .machine(&ws.machine)
         .ok_or_else(|| Error::UnknownMachine(ws.machine.clone()))?;
     let host = machine.host();
-    let worktree = crate::workspace::workspace_worktree(machine, ws);
+    // The folder workspace of a project with No Git works in the folder.
+    let worktree = shelbi_core::pool::workspace_dir(&project, machine, ws).cwd().to_path_buf();
     let worktree_str = worktree.to_string_lossy().to_string();
     let (editor_name, apps, remote_address) = match &host {
         Host::Ssh { host } => (
@@ -100,10 +101,14 @@ pub fn workspace_details(project_name: &str, workspace: &str) -> Result<Workspac
         ),
     };
     let task = working_task_for(&project, workspace)?;
-    let branch = task
-        .as_ref()
-        .and_then(|t| t.task.branch.clone())
-        .or_else(|| crate::workspace::worktree_current_branch(&host, &worktree));
+    // A project with No Git has no branch, even when its folder is a repository.
+    let branch = if project.no_git() {
+        None
+    } else {
+        task.as_ref()
+            .and_then(|t| t.task.branch.clone())
+            .or_else(|| crate::workspace::worktree_current_branch(&host, &worktree))
+    };
     Ok(WorkspaceDetails {
         machine: ws.machine.clone(),
         is_remote: !host.is_local(),
@@ -144,6 +149,9 @@ pub fn ensure_content_session(
     role: ReviewContentRole,
 ) -> Result<()> {
     let project = shelbi_state::load_project(project_name)?;
+    if role == ReviewContentRole::Diff {
+        shelbi_state::git_host::require_git_for_diff(&project)?;
+    }
     let ws = project
         .workspace(workspace)
         .ok_or_else(|| Error::Other(format!("unknown workspace `{workspace}`")))?;
@@ -151,7 +159,8 @@ pub fn ensure_content_session(
         .machine(&ws.machine)
         .ok_or_else(|| Error::UnknownMachine(ws.machine.clone()))?;
     let host = machine.host();
-    let worktree = crate::workspace::workspace_worktree(machine, ws);
+    // The folder workspace of a project with No Git works in the folder.
+    let worktree = shelbi_core::pool::workspace_dir(&project, machine, ws).cwd().to_path_buf();
 
     let name = content_session_name(project_name, workspace, role);
     let backend = SessionProcessBackend;
@@ -227,8 +236,9 @@ pub fn open_in_app(project_name: &str, workspace: &str, role: ReviewContentRole)
         let cfg = shelbi_state::load_user_config().unwrap_or_default();
         return Err(Error::Other(crate::tools::remote_refusal(role, &cfg, &ws.machine)));
     }
-    let worktree = crate::workspace::workspace_worktree(machine, ws);
-    crate::tools::open_in_app(role, &worktree, project.base_branch())
+    // The folder workspace of a project with No Git works in the folder.
+    let worktree = shelbi_core::pool::workspace_dir(&project, machine, ws).cwd().to_path_buf();
+    crate::tools::open_in_app(role, &project, &worktree)
 }
 
 /// What a workspace on another machine can use of `tools`: no app can open its
@@ -331,7 +341,8 @@ pub fn ensure_user_shell(project_name: &str, workspace: &str) -> Result<()> {
     {
         return Ok(());
     }
-    let worktree = crate::workspace::workspace_worktree(machine, ws);
+    // The folder workspace of a project with No Git works in the folder.
+    let worktree = shelbi_core::pool::workspace_dir(&project, machine, ws).cwd().to_path_buf();
     let local_shell = crate::local_login_shell();
     let (cwd, child_argv) = user_shell_command(
         host.is_ssh(),

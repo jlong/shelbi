@@ -178,15 +178,30 @@ pub(crate) fn check_result_handoff(
     task: &shelbi_core::Issue,
     task_id: &str,
 ) -> ResultCheck {
+    let worktree = crate::workspace::workspace_worktree(machine, workspace);
     if !workflow.produces_no_branch() {
+        // With No Git an issue that changes files is asked for a result too,
+        // and one it wrote is kept and shown. It isn't required.
+        if project.no_git() {
+            if let WorktreeResult::Found(r) = read_worktree_result(host, &worktree, task_id) {
+                return ResultCheck::Proceed(Some(r));
+            }
+        }
         return ResultCheck::Proceed(None);
     }
-    let worktree = crate::workspace::workspace_worktree(machine, workspace);
     let read = read_worktree_result(host, &worktree, task_id);
     if let WorktreeResult::Invalid(why) = &read {
         tracing::warn!(workspace = %workspace.name, task = %task_id, "worktree result doesn't parse: {why}");
     }
-    let changes = || worktree_result_changes(project, workflow, task, host, &worktree);
+    // With No Git there is no git to say what changed: the folder workspace's
+    // listing is the review's to show, and a scratch directory is the
+    // worker's own.
+    let changes = || {
+        if project.no_git() {
+            return None;
+        }
+        worktree_result_changes(project, workflow, task, host, &worktree)
+    };
     let refused_marker = crate::workspace::workspace_ready_refused_marker(machine, workspace);
     match decide_result_handoff(workflow, read, changes) {
         Ok(result) => ResultCheck::Proceed(result),

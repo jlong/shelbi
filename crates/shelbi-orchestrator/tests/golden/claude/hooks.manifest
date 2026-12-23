@@ -2,6 +2,7 @@
 exec
 ----
 #!/bin/sh
+if [ -n "${SHELBI_WORKSPACE_DIR:-}" ]; then cd "$SHELBI_WORKSPACE_DIR" || exit 0; fi
 mkdir -p .shelbi/messages
 if [ -z "${TASK_ID:-}" ]; then
   printf '%s no TASK_ID in env; message channel not started (sidebar-click pane, or dispatch env leak)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> .shelbi/messages/.no-task-id.log
@@ -40,6 +41,7 @@ echo "$SESSION" > "$BEACON.tmp" && mv "$BEACON.tmp" "$BEACON"
 exec
 ----
 #!/bin/sh
+if [ -n "${SHELBI_WORKSPACE_DIR:-}" ]; then cd "$SHELBI_WORKSPACE_DIR" || exit 0; fi
 [ -n "${TASK_ID:-}" ] || exit 0
 LOG=.shelbi/messages/$TASK_ID.log
 CURSOR=.shelbi/messages/$TASK_ID.cursor

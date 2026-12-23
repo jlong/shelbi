@@ -1,6 +1,6 @@
 //! A project with no Git (`git.host: none`) whose folder is inside somebody
 //! else's repository, where a stray `git` would answer for that one: nothing
-//! Shelbi does reads or changes it, and an issue doesn't start.
+//! Shelbi does reads or changes it, and an issue starts in the folder itself.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -110,8 +110,11 @@ fn run(kind: &MutationKind) -> String {
     apply("notes", "t", kind, &mut sink, &mut no_recheck()).unwrap_err().to_string()
 }
 
+/// A start goes as far as launching the agent (whose instructions aren't
+/// there, or on a machine with no `claude` the agent itself, so it stops), and the repository around the folder never hears of
+/// it.
 #[test]
-fn an_issue_does_not_start_and_nothing_is_written() {
+fn an_issue_starts_in_the_folder_and_the_repository_around_it_is_untouched() {
     let folder = Folder::new();
     shelbi_state::save_task("notes", &issue(Column::todo()), "body").unwrap();
     let before = folder.around();
@@ -127,16 +130,24 @@ fn an_issue_does_not_start_and_nothing_is_written() {
         reason: None,
         skip_transition_actions: false,
     };
-    for kind in [&start, &by_hand] {
-        let why = run(kind);
-        assert!(why.contains("project `notes` is set to No Git"), "{kind:?}: {why}");
-        assert!(why.contains("git init") && why.contains("Code host"), "it says how to go on: {why}");
-        assert!(!why.contains("base `main`"), "{why}");
-        let after = shelbi_state::load_task("notes", "t").unwrap().task;
-        assert_eq!((after.column, after.branch, after.assigned_to), (Column::todo(), None, None), "{kind:?}");
-    }
+    let why = run(&start);
+    let stopped_at_the_agent =
+        ["instructions.md unreadable", "runner command `claude` was not found on the workspace host"];
+    assert!(stopped_at_the_agent.iter().any(|s| why.contains(s)), "it got as far as the agent: {why}");
+    let after = shelbi_state::load_task("notes", "t").unwrap().task;
+    assert_eq!((after.column, after.branch, after.assigned_to), (Column::todo(), None, None), "it stays put for retry");
+    assert!(folder.repo.join("notes/.shelbi/wt/dev").is_dir(), "the folder workspace has its own directory");
+    assert!(
+        shelbi_state::folder_listing::load("notes", "t", shelbi_state::folder_listing::Moment::Start).unwrap().is_some(),
+        "the folder is listed as it starts"
+    );
+
+    // Moved by hand, it goes, and there's no branch to name.
+    let mut sink = RecordingSink::default();
+    apply("notes", "t", &by_hand, &mut sink, &mut no_recheck()).unwrap();
+    let after = shelbi_state::load_task("notes", "t").unwrap().task;
+    assert_eq!((after.column.as_str(), after.branch), ("in-progress", None));
     assert_eq!(folder.around(), before);
-    assert!(!folder.repo.join("notes/.shelbi").exists(), "no worktree was made");
 }
 
 #[test]
@@ -196,11 +207,13 @@ fn the_pool_the_guard_the_docs_and_the_releases_leave_the_repository_around_it_a
     let before = folder.around();
 
     let (machine, dev) = (&project.machines[0], &project.workspaces[0]);
-    assert!(LiveOps.materialize(&project, machine, dev).unwrap_err().contains("has no Git"));
+    LiveOps.materialize(&project, machine, dev).unwrap();
     let worktree = crate::workspace::workspace_worktree(machine, dev);
-    std::fs::create_dir_all(&worktree).unwrap();
+    assert!(worktree.is_dir(), "the workspace gets its own directory, and no checkout");
     LiveOps.remove_worktree(&project, machine, dev).unwrap();
-    assert!(!worktree.exists(), "an empty workspace folder still goes");
+    assert!(!worktree.exists());
+    assert!(!folder.repo.join("notes/.shelbi").exists(), "nothing of Shelbi's is left in the folder");
+    assert!(folder.repo.join("notes").is_dir());
 
     crate::refresh_commit_guard(&project, &machine.work_dir);
     assert!(crate::docs::hub_checkout(&project).unwrap_err().contains("no Git repository"));
@@ -220,7 +233,7 @@ fn a_folder_that_should_have_a_repository_says_so_when_a_branch_is_cut() {
         let project = shelbi_state::load_project("notes").unwrap();
         let why = crate::lifecycle::cut_branch_on_hub(&project, "t", "main").unwrap_err().to_string();
         assert!(why.contains("No Git repository found in"), "{host:?}: {why}");
-        assert!(!why.contains("choose No Git"), "Settings doesn't offer it yet: {why}");
+        assert!(why.contains("Initialize one, or choose No Git."), "Settings offers it: {why}");
     }
 }
 

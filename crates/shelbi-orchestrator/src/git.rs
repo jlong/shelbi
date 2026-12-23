@@ -333,12 +333,6 @@ fn workflow_to_suggest(project: &Project, current: &str, caps: &shelbi_state::gi
         })
 }
 
-/// Refuse to start `issue` in a project with no Git, whose workspaces have no
-/// repository to be worktrees of.
-pub(crate) fn require_git_to_start(project: &Project, issue: &str) -> Result<()> {
-    shelbi_state::git_host::no_git_start_message(project, issue).map_or(Ok(()), |why| Err(Error::Other(why)))
-}
-
 /// The first local machine in the project — by convention the hub. The
 /// hub's `work_dir` is a clean checkout of the project repo, so gh / git
 /// commands routed through it have a remote to talk to without needing

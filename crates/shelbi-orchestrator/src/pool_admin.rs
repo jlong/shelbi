@@ -171,6 +171,7 @@ pub fn add_workspace_with(
     let spec = plan_workspace_add(&p, req)?;
     let _ws = lock(shelbi_state::lock_workspace(project, &spec.name))?;
     let machine = machine_of(&p, &spec.machine)?.clone();
+    refuse_remote_without_git(&p, &machine)?;
     let candidate = with_workspaces(&p, {
         let mut all = p.workspaces.clone();
         all.push(spec.clone());
@@ -244,6 +245,7 @@ pub fn update_workspace_with(
         }
     }
     let spec = plan_workspace_update(&p, &current, req)?;
+    refuse_remote_without_git(&p, machine_of(&p, &spec.machine)?)?;
     let candidate = with_replaced(&p, &current.name, &spec);
     let entries: Vec<PoolEntry<WorkspaceSpec>> = pool
         .workspaces()
@@ -684,6 +686,10 @@ pub fn plan_machine(p: &Project, fields: &MachineFields, current: Option<&Machin
     }
     let host = match fields.kind {
         MachineKind::Local => None,
+        // A plain folder can't be synced to another machine.
+        MachineKind::Ssh if p.no_git() => {
+            return Err(PoolError::invalid(PoolField::Kind, crate::folder::NO_GIT_REMOTE));
+        }
         MachineKind::Ssh => {
             let host = fields.host.as_deref().map(str::trim).filter(|h| !h.is_empty());
             match host {
@@ -896,6 +902,15 @@ fn carry_migration_state(project: &str, from: &str, to: &str, warnings: &mut Vec
     }
 }
 
+/// A project with No Git keeps every workspace on a local machine: there is
+/// no way to get a plain folder's files to another one.
+fn refuse_remote_without_git(p: &Project, machine: &Machine) -> Result<()> {
+    if p.no_git() && !machine.host().is_local() {
+        return Err(PoolError::invalid(PoolField::Machine, crate::folder::NO_GIT_REMOTE));
+    }
+    Ok(())
+}
+
 /// Wire hooks when the project runs Claude Code.
 fn wire(ops: &dyn PoolOps, p: &Project, machine: &Machine, w: &WorkspaceSpec) -> Result<HooksOutcome> {
     if !uses_claude(p) {
@@ -1023,8 +1038,13 @@ impl PoolOps for LiveOps {
         worktree_state(machine, workspace)
     }
 
+    /// With No Git there's nothing to check out: the workspace gets its own
+    /// directory, and the folder workspace works in the folder beside it.
     fn materialize(&self, project: &Project, machine: &Machine, workspace: &WorkspaceSpec) -> Result<(), String> {
-        crate::git::require_git(project).map_err(|e| e.to_string())?;
+        if project.no_git() {
+            let dir = shelbi_core::pool::ShelbiDir::of(machine, workspace);
+            return crate::folder::ensure_scratch(&machine.host(), &dir).map_err(|e| e.to_string());
+        }
         ws::materialize_idle_worktree(&project.name, machine, workspace, project.base_branch())
             .map_err(|e| e.to_string())?;
         ws::exclude_shelbi_scratch(&machine.host(), &ws::workspace_worktree(machine, workspace));
@@ -1037,9 +1057,12 @@ impl PoolOps for LiveOps {
     /// Dispatch redeploys both on every launch.
     fn wire_hooks(&self, project: &Project, machine: &Machine, workspace: &WorkspaceSpec) -> Result<HookWiring, String> {
         let block = ws::render_workspace_settings_preferring_agent(project, None).map_err(|e| e.to_string())?;
-        let worktree = ws::workspace_worktree(machine, workspace);
-        ws::deploy_runner_hooks(&machine.host(), &worktree).map_err(|e| e.to_string())?;
-        match ws::wire_settings_local(&machine.host(), &worktree, &workspace.name, &block)
+        // Where the agent will work: the folder, for a No Git project's folder
+        // workspace.
+        let dir = shelbi_core::pool::workspace_dir(project, machine, workspace);
+        let agent_dir = crate::folder::AgentDir::of(project, &dir);
+        ws::deploy_runner_hooks(&machine.host(), agent_dir.path()).map_err(|e| e.to_string())?;
+        match ws::wire_settings_local(&machine.host(), agent_dir, &workspace.name, &block)
             .map_err(|e| e.to_string())?
         {
             ws::SettingsWireResult::Wired => Ok(HookWiring::Wired),
@@ -1052,7 +1075,18 @@ impl PoolOps for LiveOps {
     }
 
     fn move_worktree(&self, project: &Project, machine: &Machine, from: &WorkspaceSpec, to: &WorkspaceSpec) -> Result<(), String> {
-        crate::git::require_git(project).map_err(|e| e.to_string())?;
+        // With No Git only the workspace's own directory moves; the folder
+        // workspace's folder stays where it is.
+        if project.no_git() {
+            let (src, dst) = (shelbi_core::pool::ShelbiDir::of(machine, from), shelbi_core::pool::ShelbiDir::of(machine, to));
+            let (src, dst) = (src.path().to_string_lossy().into_owned(), dst.path().to_string_lossy().into_owned());
+            let out = shelbi_ssh::run_with_deadline(&machine.host(), ["mv", &src, &dst], PROBE_DEADLINE)
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(shelbi_ssh::describe_failure(&machine.host(), &out));
+            }
+            return Ok(());
+        }
         let host = machine.host();
         let _git = shelbi_state::lock_git_worktrees(&project.name).map_err(|e| e.to_string())?;
         let repo = machine.work_dir.to_string_lossy().into_owned();
@@ -1116,8 +1150,12 @@ pub fn worktree_state(machine: &Machine, workspace: &WorkspaceSpec) -> WorktreeS
     match path_exists(&host, &format!("{wt}/.git")) {
         Ok(true) => {}
         Ok(false) => {
+            // Shelbi's own `.shelbi/` and `.claude/` aside: a No Git
+            // workspace's directory holds them and nothing of anyone's.
             return match capture(&["ls", "-A", &wt]) {
-                Ok(listing) if listing.trim().is_empty() => WorktreeState::Clean,
+                Ok(listing) if listing.lines().all(|l| matches!(l.trim(), "" | ".shelbi" | ".claude")) => {
+                    WorktreeState::Clean
+                }
                 Ok(_) => WorktreeState::AtRisk("isn't a git worktree but holds files".to_string()),
                 Err(e) => WorktreeState::Unknown(e),
             }

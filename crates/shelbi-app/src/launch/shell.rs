@@ -168,7 +168,14 @@ impl ShellSpec {
         }
         let project = project.ok_or_else(|| "There's no project open.".to_string())?;
         let config = shelbi_state::load_project(project).map_err(|e| e.to_string())?;
-        let dir = shell_dir(place, &config.machines, &config.workspaces)?;
+        // A No Git project's folder workspace works in the project's folder.
+        let place_dir = match place {
+            ShellPlace::Workspace(name) if config.folder_workspace().is_some_and(|f| &f.name == name) => {
+                &ShellPlace::Project
+            }
+            _ => place,
+        };
+        let dir = shell_dir(place_dir, &config.machines, &config.workspaces)?;
         let label = match place {
             ShellPlace::Workspace(name) => name.clone(),
             _ => config.display_label().to_string(),

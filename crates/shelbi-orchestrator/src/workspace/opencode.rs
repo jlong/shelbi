@@ -23,8 +23,8 @@ use shelbi_core::Host;
 
 use super::{
     append_dispatch_status, gitignore_worktree_paths, mount_skill_entry, read_owned_skills,
-    read_worktree_text, remove_worktree_entry, worktree_entry_exists, write_owned_skills,
-    write_worktree_text, Error, Result, SHELBI_EXCLUDE_HEADER, WORKTREE_AGENT_SKILLS_REL,
+    read_worktree_text, remove_worktree_entry, unmount_owned_skills, worktree_entry_exists,
+    write_owned_skills, write_worktree_text, AgentDir, Error, Result, SHELBI_EXCLUDE_HEADER,
 };
 
 /// Worktree-relative root of a worker's OpenCode layer.
@@ -92,46 +92,43 @@ pub(crate) struct StagedOpenCodeContext {
 /// manifest), or the agent would see every skill twice.
 pub(crate) fn compose_and_stage_opencode_context(
     host: &Host,
-    worktree: &Path,
+    dir: AgentDir<'_>,
     project_name: &str,
     agent: &str,
 ) -> Result<StagedOpenCodeContext> {
     let instructions = shelbi_state::compose_agent_prompt(project_name, agent)
         .map_err(|e| Error::Other(format!("{e}")))?;
     let skills_src = shelbi_state::agent_skills_dir(project_name, agent)?;
-    clear_owned_claude_skills(host, worktree)?;
-    clear_reserved_agents_skill(host, worktree, crate::docs_plugin::DOCS_PLUGIN_NAME)?;
-    super::clear_legacy_docs_skill(host, worktree)?;
-    let has_skills = stage_opencode_skills(host, worktree, &skills_src)?;
+    clear_owned_claude_skills(host, dir)?;
+    clear_reserved_agents_skill(host, dir, crate::docs_plugin::DOCS_PLUGIN_NAME)?;
+    super::clear_legacy_docs_skill(host, dir)?;
+    let has_skills = stage_opencode_skills(host, dir.path(), &skills_src)?;
     let _ = shelbi_state::maybe_emit_claude_md_migration_hint(project_name);
     Ok(StagedOpenCodeContext { instructions, has_skills })
 }
 
 /// Remove the `.claude/skills/` entries Shelbi mounted on an earlier dispatch
 /// and empty its manifest. A user's own skills there are left alone.
-fn clear_owned_claude_skills(host: &Host, worktree: &Path) -> Result<()> {
-    let owned = read_owned_skills(host, worktree)?;
-    if owned.is_empty() {
+fn clear_owned_claude_skills(host: &Host, dir: AgentDir<'_>) -> Result<()> {
+    if read_owned_skills(host, dir.path())?.is_empty() {
         return Ok(());
     }
-    let skills_dir = worktree.join(WORKTREE_AGENT_SKILLS_REL);
-    for name in &owned {
-        remove_worktree_entry(host, &skills_dir.join(name))?;
-    }
-    write_owned_skills(host, worktree, &[])
+    unmount_owned_skills(host, dir)?;
+    write_owned_skills(host, dir.path(), &[])
 }
 
 /// Remove Shelbi's copy of the reserved skill `name` from `.agents/skills/`,
 /// left there by an earlier Claude or Codex dispatch on this workspace:
 /// OpenCode reads that directory too, and gets its own copy from
-/// [`OPENCODE_SKILLS_REL`]. A git-tracked entry is the user's and stays.
-fn clear_reserved_agents_skill(host: &Host, worktree: &Path, name: &str) -> Result<()> {
+/// [`OPENCODE_SKILLS_REL`]. A user's own entry stays.
+fn clear_reserved_agents_skill(host: &Host, dir: AgentDir<'_>, name: &str) -> Result<()> {
     let rel = format!(".agents/skills/{name}");
-    let path = worktree.join(&rel);
-    if !worktree_entry_exists(host, &path) || super::git_tracks_path(host, worktree, &rel) {
+    let path = dir.path().join(&rel);
+    if !worktree_entry_exists(host, &path) || dir.is_users(host, &rel) {
         return Ok(());
     }
-    remove_worktree_entry(host, &path)
+    remove_worktree_entry(host, &path)?;
+    dir.forget(&rel)
 }
 
 /// Re-mount `skills_src`'s entries into [`OPENCODE_SKILLS_REL`], which is
@@ -200,7 +197,8 @@ pub(crate) fn render_opencode_instructions(agent: &str, composed: &str) -> Strin
 /// Inputs to [`deploy_opencode_layer`].
 pub(crate) struct OpenCodeLayerArgs<'a> {
     pub host: &'a Host,
-    pub worktree: &'a Path,
+    /// Where the agent works.
+    pub dir: AgentDir<'a>,
     /// The runner spec with every logical flag the launch carries (model,
     /// permission ceiling, edit deny) already applied.
     pub runner: &'a shelbi_core::AgentRunnerSpec,
@@ -215,7 +213,8 @@ pub(crate) struct OpenCodeLayerArgs<'a> {
 /// `config.json`, after removing the legacy plugin file and the previous
 /// launch's lock and beacon. Discloses what it changed on `events.log`.
 pub(crate) fn deploy_opencode_layer(a: OpenCodeLayerArgs<'_>) -> Result<()> {
-    if remove_legacy_opencode_plugin(a.host, a.worktree)? {
+    let worktree = a.dir.path();
+    if remove_legacy_opencode_plugin(a.host, a.dir)? {
         append_dispatch_status(
             a.project,
             a.task_id,
@@ -224,9 +223,9 @@ pub(crate) fn deploy_opencode_layer(a: OpenCodeLayerArgs<'_>) -> Result<()> {
             &format!("file={LEGACY_OPENCODE_PLUGIN_REL}"),
         );
     }
-    deploy_opencode_plugin(a.host, a.worktree)?;
+    deploy_opencode_plugin(a.host, worktree)?;
 
-    let abs = |rel: &str| a.worktree.join(rel).to_string_lossy().into_owned();
+    let abs = |rel: &str| worktree.join(rel).to_string_lossy().into_owned();
     let models = effort_models(a.host, a.runner);
     let mut layer = shelbi_agent::OpenCodeLayer {
         plugins: vec![abs(OPENCODE_PLUGIN_DIR_REL)],
@@ -237,13 +236,13 @@ pub(crate) fn deploy_opencode_layer(a: OpenCodeLayerArgs<'_>) -> Result<()> {
     match a.agent {
         Some((agent, staged)) => {
             let body = render_opencode_instructions(agent, &staged.instructions);
-            write_worktree_text(a.host, &a.worktree.join(OPENCODE_INSTRUCTIONS_REL), &body, "opencode-instructions")?;
+            write_worktree_text(a.host, &worktree.join(OPENCODE_INSTRUCTIONS_REL), &body, "opencode-instructions")?;
             layer.instructions.push(abs(OPENCODE_INSTRUCTIONS_REL));
             if staged.has_skills {
                 layer.skills.push(abs(OPENCODE_SKILLS_REL));
             }
         }
-        None => remove_worktree_entry(a.host, &a.worktree.join(OPENCODE_INSTRUCTIONS_REL))?,
+        None => remove_worktree_entry(a.host, &worktree.join(OPENCODE_INSTRUCTIONS_REL))?,
     }
 
     let config = shelbi_agent::RunnerAdapter::for_spec(a.runner).opencode_config(a.runner, &layer);
@@ -268,8 +267,8 @@ pub(crate) fn deploy_opencode_layer(a: OpenCodeLayerArgs<'_>) -> Result<()> {
     }
     // The layer always names the plugin, so there's always a document.
     let json = config.json.unwrap_or_else(|| "{}".to_string());
-    write_worktree_text(a.host, &a.worktree.join(OPENCODE_CONFIG_REL), &json, "opencode-config")?;
-    let _ = gitignore_worktree_paths(a.host, a.worktree, &[".shelbi/".to_string()]);
+    write_worktree_text(a.host, &worktree.join(OPENCODE_CONFIG_REL), &json, "opencode-config")?;
+    let _ = gitignore_worktree_paths(a.host, a.dir, &[".shelbi/".to_string()]);
     Ok(())
 }
 
@@ -365,7 +364,12 @@ pub(crate) fn write_orchestrator_opencode_preamble(host: &Host, workdir: &Path, 
 /// starts with Shelbi's signature. A user's file there is never touched. The
 /// `.opencode/plugins/` and `.opencode/` directories go too, but only when
 /// that leaves them empty. Returns whether a file was removed.
-pub(crate) fn remove_legacy_opencode_plugin(host: &Host, worktree: &Path) -> Result<bool> {
+///
+/// Only in a worktree: no Shelbi ever wrote one in a No Git project's folder.
+pub(crate) fn remove_legacy_opencode_plugin(host: &Host, dir: AgentDir<'_>) -> Result<bool> {
+    let AgentDir::Checkout(worktree) = dir else {
+        return Ok(false);
+    };
     let file = worktree.join(LEGACY_OPENCODE_PLUGIN_REL);
     match read_worktree_text(host, &file)? {
         Some(body) if body.starts_with(OPENCODE_PLUGIN_SIGNATURE) => {}
@@ -588,25 +592,25 @@ mod tests {
 
         // Shelbi's: removed, with the directories it leaves empty.
         std::fs::write(&legacy, format!("{OPENCODE_PLUGIN_SIGNATURE} old\n")).unwrap();
-        assert!(remove_legacy_opencode_plugin(&Host::Local, &wt).unwrap());
+        assert!(remove_legacy_opencode_plugin(&Host::Local, AgentDir::Checkout(&wt)).unwrap());
         assert!(!wt.join(".opencode").exists());
 
         // A user's file at the same path: untouched.
         std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
         std::fs::write(&legacy, "export default {}\n").unwrap();
-        assert!(!remove_legacy_opencode_plugin(&Host::Local, &wt).unwrap());
+        assert!(!remove_legacy_opencode_plugin(&Host::Local, AgentDir::Checkout(&wt)).unwrap());
         assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "export default {}\n");
 
         // Shelbi's beside a user's other plugin: only Shelbi's file goes.
         std::fs::write(&legacy, format!("{OPENCODE_PLUGIN_SIGNATURE}\n")).unwrap();
         std::fs::write(wt.join(".opencode/plugins/mine.js"), "x").unwrap();
-        assert!(remove_legacy_opencode_plugin(&Host::Local, &wt).unwrap());
+        assert!(remove_legacy_opencode_plugin(&Host::Local, AgentDir::Checkout(&wt)).unwrap());
         assert!(!legacy.exists());
         assert!(wt.join(".opencode/plugins/mine.js").exists());
 
         // Nothing there at all.
         let empty = tmp("legacy-none");
-        assert!(!remove_legacy_opencode_plugin(&Host::Local, &empty).unwrap());
+        assert!(!remove_legacy_opencode_plugin(&Host::Local, AgentDir::Checkout(&empty)).unwrap());
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&empty);
     }
@@ -670,7 +674,7 @@ mod tests {
         let wt = tmp(tag);
         deploy_opencode_layer(OpenCodeLayerArgs {
             host: &Host::Local,
-            worktree: &wt,
+            dir: AgentDir::Checkout(&wt),
             runner,
             agent: None,
             project: "demo",
@@ -781,11 +785,11 @@ mod tests {
         std::fs::write(src.join("greet/SKILL.md"), "hi\n").unwrap();
 
         // An earlier Claude dispatch left Shelbi's mount (and a user's skill).
-        super::super::refresh_agent_skills(&Host::Local, &wt, &src).unwrap();
+        super::super::refresh_agent_skills(&Host::Local, AgentDir::Checkout(&wt), &src).unwrap();
         std::fs::create_dir_all(wt.join(".claude/skills/mine")).unwrap();
         assert!(wt.join(".claude/skills/greet").exists());
 
-        clear_owned_claude_skills(&Host::Local, &wt).unwrap();
+        clear_owned_claude_skills(&Host::Local, AgentDir::Checkout(&wt)).unwrap();
         assert!(stage_opencode_skills(&Host::Local, &wt, &src).unwrap());
         assert!(!wt.join(".claude/skills/greet").exists(), "Shelbi's Claude mount must go");
         assert!(wt.join(".claude/skills/mine").exists(), "the user's skill stays");
@@ -820,7 +824,7 @@ mod tests {
 
         // A Codex dispatch's `.agents/skills/` copy goes (OpenCode reads it).
         std::fs::create_dir_all(wt.join(".agents/skills/shelbi-docs")).unwrap();
-        clear_reserved_agents_skill(&Host::Local, &wt, "shelbi-docs").unwrap();
+        clear_reserved_agents_skill(&Host::Local, AgentDir::Checkout(&wt), "shelbi-docs").unwrap();
         assert!(!wt.join(".agents/skills/shelbi-docs").exists());
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

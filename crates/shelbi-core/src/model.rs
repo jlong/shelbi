@@ -1618,6 +1618,22 @@ impl Project {
         self.git.host == Some(GitHost::NoGit)
     }
 
+    /// The workspace that works directly in a No Git project's folder, and so
+    /// the only one that takes issues that change files: the first workspace
+    /// on a local machine that isn't a review slot. `None` for a project with
+    /// Git, whose workspaces are all worktrees, and for one with no such
+    /// workspace. Every other workspace of a No Git project works in a scratch
+    /// directory of its own (`shelbi_core::pool::WorkspaceDir`).
+    pub fn folder_workspace(&self) -> Option<&WorkspaceSpec> {
+        if !self.no_git() {
+            return None;
+        }
+        self.workspaces.iter().find(|w| {
+            self.machine(&w.machine).is_some_and(|m| m.host().is_local())
+                && !self.effective_tags(w).contains(crate::pool::REVIEW_TAG)
+        })
+    }
+
     /// The review sidebar's **View Diff** override command, or `None` when
     /// unset — in which case View Diff uses `git difftool -d -y`. See
     /// [`ReviewConfig::diff_command`] for the placeholder contract.
