@@ -109,7 +109,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
-use shelbi_core::platform::ipc::{UnixListener, UnixStream};
+use shelbi_core::platform::ipc::{PeerReader, UnixListener, UnixStream};
 
 use super::super::docs::hub as docs_hub;
 
@@ -1065,7 +1065,9 @@ fn install_shutdown_listener(stop: Arc<AtomicBool>, sock: PathBuf) -> Result<()>
 /// bytes from a hostile or confused client can't reach the operator's
 /// terminal through `tail -f` on the daemon log.
 fn handle_client(stream: UnixStream, daemon: &Daemon) {
-    let mut reader = BufReader::new(&stream);
+    // `PeerReader`: a sender half-closes and then waits for this side to close,
+    // so on Windows a missed half-close would leave both waiting for good.
+    let mut reader = BufReader::new(PeerReader(&stream));
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let mut saw_frame = false;
     loop {

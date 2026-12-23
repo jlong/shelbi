@@ -53,6 +53,107 @@ pub mod ipc {
     pub use std::os::unix::net::{UnixListener, UnixStream};
     #[cfg(windows)]
     pub use uds_windows::{UnixListener, UnixStream};
+
+    use std::io::{self, Read};
+    use std::time::{Duration, Instant};
+
+    /// The longest [`until_ready`] sleeps between tries.
+    const MAX_NAP: Duration = Duration::from_millis(20);
+
+    /// Try `op`, on a non-blocking socket, until it does something other than
+    /// `WouldBlock`. `TimedOut` once `deadline` passes; `None` waits for good.
+    pub fn until_ready<T>(deadline: Option<Instant>, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let mut nap = Duration::from_millis(1);
+        loop {
+            match op() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+            let left = deadline.map_or(MAX_NAP, |d| d.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(nap.min(left));
+            nap = (nap * 2).min(MAX_NAP);
+        }
+    }
+
+    /// Reads a blocking stream, and always sees its peer close or half-close.
+    ///
+    /// Windows can lose that wakeup: a `recv` already blocked on an AF_UNIX
+    /// socket when the peer shuts down sometimes never returns, though a new
+    /// `recv` on the same socket reports the end at once. On a CI runner that
+    /// was one exchange in a few thousand, each stuck for good, and none in
+    /// 85,000 with both ends polled. So on Windows this polls instead of
+    /// blocking. Elsewhere it is a plain read.
+    ///
+    /// The stream is non-blocking while a read waits, so nothing else may be
+    /// writing to it (or to a clone) meanwhile.
+    pub struct PeerReader<'a>(pub &'a UnixStream);
+
+    impl Read for PeerReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if cfg!(windows) {
+                self.read_polled(buf)
+            } else {
+                self.0.read(buf)
+            }
+        }
+    }
+
+    impl PeerReader<'_> {
+        fn read_polled(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.set_nonblocking(true)?;
+            let read = until_ready(None, || self.0.read(buf));
+            self.0.set_nonblocking(false)?;
+            read
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+        use std::net::Shutdown;
+
+        #[test]
+        fn a_polled_read_gets_the_bytes_then_the_half_close_and_leaves_the_stream_blocking() {
+            let sock = std::env::temp_dir().join(format!("shb-peer-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let mut client = UnixStream::connect(&sock).unwrap();
+            let (served, _) = listener.accept().unwrap();
+            let _ = std::fs::remove_file(&sock);
+            let mut reader = PeerReader(&served);
+            let mut buf = [0u8; 8];
+
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                client.write_all(b"hi").unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                client.shutdown(Shutdown::Write).unwrap();
+                let mut reply = Vec::new();
+                PeerReader(&client).read_to_end(&mut reply).unwrap();
+                reply
+            });
+            assert_eq!(reader.read_polled(&mut buf).unwrap(), 2);
+            assert_eq!(reader.read_polled(&mut buf).unwrap(), 0);
+            // Far more than the socket holds, so this needs a blocking stream.
+            let big = vec![7u8; 4 << 20];
+            (&served).write_all(&big).unwrap();
+            drop(served);
+            assert_eq!(late.join().unwrap().len(), big.len());
+        }
+
+        #[test]
+        fn until_ready_gives_up_at_the_deadline() {
+            let deadline = Instant::now() + Duration::from_millis(30);
+            let err = until_ready(Some(deadline), || io::Result::<()>::Err(io::ErrorKind::WouldBlock.into())).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(Instant::now() >= deadline);
+        }
+    }
 }
 
 /// The POSIX shell Shelbi runs command strings with (`sh -c <line>`).
