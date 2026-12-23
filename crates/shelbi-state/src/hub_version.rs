@@ -151,13 +151,18 @@ pub enum DaemonVersionStatus {
 /// connections and therefore remains safe for pane wrappers that survived a
 /// daemon restart across an upgrade.
 pub fn probe_daemon_hello() -> DaemonProbe {
+    probe_daemon_hello_within(HELLO_READ_TIMEOUT)
+}
+
+/// [`probe_daemon_hello`], waiting at most `limit` for the hello.
+fn probe_daemon_hello_within(limit: Duration) -> DaemonProbe {
     let Ok(sock) = hub_socket_path() else {
         return DaemonProbe::NotRunning;
     };
     let Ok(stream) = UnixStream::connect(&sock) else {
         return DaemonProbe::NotRunning;
     };
-    let _ = stream.set_read_timeout(Some(HELLO_READ_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(limit));
     // EOF-without-a-frame is the negotiation request. Ignore a shutdown error:
     // the bounded read below still classifies a peer that cannot answer as
     // NoHello rather than turning a stale daemon into an error loop.
@@ -265,6 +270,7 @@ pub fn read_daemon_ack<R: Read>(stream: R) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_lock::SockGuard;
     use std::io::{Read, Write};
     use std::net::Shutdown;
 
@@ -318,40 +324,16 @@ mod tests {
     #[test]
     fn probe_reports_not_running_without_a_daemon() {
         let _lock = crate::test_lock::LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "shelbi-hello-probe-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let prev = std::env::var("SHELBI_HUB_SOCK").ok();
-        std::env::set_var("SHELBI_HUB_SOCK", dir.join("hub.sock"));
+        let _sock = SockGuard::new("no-daemon");
         assert_eq!(probe_daemon_hello(), DaemonProbe::NotRunning);
-        match prev {
-            Some(v) => std::env::set_var("SHELBI_HUB_SOCK", v),
-            None => std::env::remove_var("SHELBI_HUB_SOCK"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn probe_classifies_hello_and_silent_listeners() {
         use shelbi_core::platform::ipc::UnixListener;
         let _lock = crate::test_lock::LOCK.lock().unwrap();
-        // macOS caps Unix-socket paths at ~104 bytes; keep it short. Windows
-        // has no `/tmp`; its temp dir is short enough.
-        #[cfg(unix)]
-        let tmp = std::path::PathBuf::from("/tmp");
-        #[cfg(not(unix))]
-        let tmp = std::env::temp_dir();
-        let sock = tmp.join(format!("shb-hello-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
-        let listener = UnixListener::bind(&sock).unwrap();
-        let prev = std::env::var("SHELBI_HUB_SOCK").ok();
-        std::env::set_var("SHELBI_HUB_SOCK", &sock);
+        let sock = SockGuard::new("hello");
+        let listener = UnixListener::bind(sock.path()).unwrap();
 
         // A post-handshake daemon: waits for the empty connection's EOF,
         // then answers with the hello. A pre-handshake daemon reads the same
@@ -371,13 +353,17 @@ mod tests {
             drop(s2);
         });
 
-        match probe_daemon_hello() {
+        // The listener is a thread of this process, and a loaded machine can
+        // take seconds to schedule it. The wait ends when the hello arrives,
+        // so only a broken probe takes this long.
+        match probe_daemon_hello_within(Duration::from_secs(60)) {
             DaemonProbe::Hello(h) => {
                 assert_eq!(h.version, "9.9.9");
                 assert_eq!(h.protocol, HUB_PROTOCOL_VERSION);
             }
             other => panic!("expected Hello, got {other:?}"),
         }
+        // The real limit is enough here: running out of it is NoHello too.
         assert_eq!(
             probe_daemon_hello(),
             DaemonProbe::NoHello,
@@ -385,11 +371,6 @@ mod tests {
         );
 
         server.join().unwrap();
-        match prev {
-            Some(v) => std::env::set_var("SHELBI_HUB_SOCK", v),
-            None => std::env::remove_var("SHELBI_HUB_SOCK"),
-        }
-        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]

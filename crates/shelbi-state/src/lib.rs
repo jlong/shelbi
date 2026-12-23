@@ -352,7 +352,11 @@ pub(crate) mod test_lock {
     //! `Result` (always `Ok`) so the existing `.lock().unwrap()` /
     //! `.lock().unwrap_or_else(|p| p.into_inner())` call sites all keep
     //! compiling unchanged.
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    const HUB_SOCK: &str = "SHELBI_HUB_SOCK";
 
     static INNER: Mutex<()> = Mutex::new(());
 
@@ -373,6 +377,82 @@ pub(crate) mod test_lock {
         /// one failing test can never cascade `PoisonError` into the rest.
         pub fn lock(&self) -> Acquired {
             Ok(INNER.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    /// Holds `SHELBI_HUB_SOCK` at a test's own value, or unset, and puts back
+    /// what was there on drop, so a test that panics can't leave its dead
+    /// socket to every later test in the process. Callers hold [`LOCK`] for
+    /// the guard's lifetime (take the lock first), so the process-wide env var
+    /// isn't changed under a parallel test.
+    pub struct SockGuard {
+        prev: Option<OsString>,
+        path: Option<PathBuf>,
+    }
+
+    impl SockGuard {
+        /// Point the variable at a short, unique path with nothing at it. The
+        /// socket and its `.lock` are removed on drop. macOS caps Unix-socket
+        /// paths at ~104 bytes, so the path stays under `/tmp` (the temp dir
+        /// on Windows, which has no `/tmp`).
+        pub fn new(tag: &str) -> Self {
+            #[cfg(unix)]
+            let tmp = PathBuf::from("/tmp");
+            #[cfg(not(unix))]
+            let tmp = std::env::temp_dir();
+            let path = tmp.join(format!("shb-{tag}-{}.sock", std::process::id()));
+            let guard = Self { prev: std::env::var_os(HUB_SOCK), path: Some(path) };
+            guard.remove_files();
+            std::env::set_var(HUB_SOCK, guard.path());
+            guard
+        }
+
+        /// Unset the variable, so the hub socket is the one in the test's home.
+        pub fn unset() -> Self {
+            let guard = Self { prev: std::env::var_os(HUB_SOCK), path: None };
+            std::env::remove_var(HUB_SOCK);
+            guard
+        }
+
+        /// The path [`SockGuard::new`] picked.
+        pub fn path(&self) -> &Path {
+            self.path.as_deref().expect("an unset guard has no socket path")
+        }
+
+        fn remove_files(&self) {
+            let Some(path) = &self.path else { return };
+            let _ = std::fs::remove_file(path);
+            let mut lock = path.clone().into_os_string();
+            lock.push(".lock");
+            let _ = std::fs::remove_file(lock);
+        }
+    }
+
+    impl Drop for SockGuard {
+        fn drop(&mut self) {
+            self.remove_files();
+            match &self.prev {
+                Some(v) => std::env::set_var(HUB_SOCK, v),
+                None => std::env::remove_var(HUB_SOCK),
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_puts_the_hub_socket_variable_back() {
+        let _lock = LOCK.lock().unwrap();
+        let _outer = SockGuard::new("guard-outer");
+        let before = std::env::var_os(HUB_SOCK);
+        let guards: [fn() -> SockGuard; 2] = [|| SockGuard::new("guard-inner"), SockGuard::unset];
+        for guard in guards {
+            let unwound = std::panic::catch_unwind(|| {
+                let _guard = guard();
+                assert_ne!(std::env::var_os(HUB_SOCK), before);
+                // Unwinds as a panic does, without printing one.
+                std::panic::resume_unwind(Box::new("the test failed"));
+            });
+            assert_eq!(unwound.unwrap_err().downcast_ref(), Some(&"the test failed"));
+            assert_eq!(std::env::var_os(HUB_SOCK), before);
         }
     }
 }

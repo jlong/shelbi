@@ -531,46 +531,8 @@ pub fn stop_daemon_with(on_draining: &mut dyn FnMut()) -> Result<StopOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_lock::LOCK;
+    use crate::test_lock::{SockGuard, LOCK};
     use shelbi_core::platform::ipc::UnixListener;
-
-    /// Point `SHELBI_HUB_SOCK` at a short, unique path for a test, restoring it
-    /// on drop. macOS caps Unix-socket paths at ~104 bytes, so the path stays
-    /// under `/tmp` (the temp dir on Windows, which has no `/tmp`). Callers
-    /// hold [`LOCK`] for the guard's lifetime so the process-wide env var isn't
-    /// mutated under a parallel test.
-    struct SockGuard {
-        prev: Option<std::ffi::OsString>,
-        path: PathBuf,
-    }
-    impl SockGuard {
-        fn new(tag: &str) -> Self {
-            let prev = std::env::var_os("SHELBI_HUB_SOCK");
-            #[cfg(unix)]
-            let tmp = PathBuf::from("/tmp");
-            #[cfg(not(unix))]
-            let tmp = std::env::temp_dir();
-            let path = tmp.join(format!("shb-dl-{tag}-{}.sock", std::process::id()));
-            let _ = std::fs::remove_file(&path);
-            let mut lock = path.clone().into_os_string();
-            lock.push(".lock");
-            let _ = std::fs::remove_file(PathBuf::from(lock));
-            std::env::set_var("SHELBI_HUB_SOCK", &path);
-            Self { prev, path }
-        }
-    }
-    impl Drop for SockGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-            let mut lock = self.path.clone().into_os_string();
-            lock.push(".lock");
-            let _ = std::fs::remove_file(PathBuf::from(lock));
-            match &self.prev {
-                Some(v) => std::env::set_var("SHELBI_HUB_SOCK", v),
-                None => std::env::remove_var("SHELBI_HUB_SOCK"),
-            }
-        }
-    }
 
     #[test]
     fn lock_path_is_the_socket_plus_lock_suffix() {
