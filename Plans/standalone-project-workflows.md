@@ -356,7 +356,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - Both clients show the result, outcome, links and rounds, and hide the diff, branch and PR rows.
   - Opening one uses no review workspace, even if the status is tagged `review`.
   - Accept on a failed result confirms first.
-- [ ] **A4. `terminal-edges-run`** (no dependencies)
+- [x] **A4. `terminal-edges-run`** (no dependencies)
   - CLI move, board drag and Accept into done or archived run the whole edge; a failed `run:` leaves the card in place.
   - Hand moves to other statuses still run nothing. `delete_branch` never removes the only copy of commits.
   - `WORKFLOW_TERMINAL_EDGE_ACTIONS` ships.
