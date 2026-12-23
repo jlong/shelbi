@@ -845,21 +845,13 @@ where
 ///   recent remote sessions, Add project and Connect to remote. A project
 ///   opened there boots its TUI.
 /// - first (in a terminal), the startup requirements check
-///   ([`shelbi_tui::prereqs::gate`]): nothing shows when every tool is
-///   found; a missing one shows the requirements screen.
+///   ([`shelbi_tui::prereqs::gate`]): nothing shows when every tool that
+///   opening the project (or picking one) takes is found; a missing one shows
+///   the requirements screen.
 /// - cwd does not resolve to a registered project otherwise → onboarding for
 ///   this cwd, even when other projects already exist. The banner appears
 ///   only when the Shelbi home itself is new.
 fn default_entry(explicit: Option<String>) -> Result<()> {
-    // The startup requirements check (git, gh, a coding agent, brew on
-    // macOS): silent when they're all on this terminal's PATH, else a screen
-    // before anything opens. Skip anyway carries on; Esc leaves.
-    if is_interactive() {
-        let checked = shelbi_tui::prereqs::gate().context("checking your tools")?;
-        if checked == shelbi_tui::prereqs::PrereqExit::Quit {
-            return Ok(());
-        }
-    }
     let resolved = resolve_or_onboard(commands::require_project(explicit))?;
     let missing_project = match classify_default_route(resolved, project_registration_exists) {
         DefaultRoute::Dashboard(name) => {
@@ -868,6 +860,14 @@ fn default_entry(explicit: Option<String>) -> Result<()> {
         }
         DefaultRoute::Onboarding { missing_project } => missing_project,
     };
+    // The startup requirements check with no project to open yet (`run_main`
+    // checks for the one it opens).
+    if is_interactive() {
+        let checked = shelbi_tui::prereqs::gate(None).context("checking your tools")?;
+        if checked == shelbi_tui::prereqs::PrereqExit::Quit {
+            return Ok(());
+        }
+    }
     if shows_launch_screen(shelbi_app::launch::route::daemon_state(), is_interactive()) {
         let note = missing_project
             .as_ref()

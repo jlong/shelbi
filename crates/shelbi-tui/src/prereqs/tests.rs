@@ -41,8 +41,18 @@ const BREW: (&str, &str) = ("/opt/homebrew/bin/brew", "Homebrew 4.4.6");
 const GH: (&str, &str) = ("/opt/homebrew/bin/gh", "gh version 2.62.0");
 const CLAUDE: (&str, &str) = ("/opt/homebrew/bin/claude", "2.1.4 (Claude Code)");
 
-/// The app with a recording clipboard.
+/// The app with a recording clipboard, opening a project on GitHub.
 fn app(probe: Arc<Fake>) -> (PrereqApp, Rc<RefCell<Vec<String>>>) {
+    let (app, copied) = app_alone(probe);
+    (app.with_needs(on_github()), copied)
+}
+
+fn on_github() -> Needs {
+    Needs { git: Some("web".into()), github: Some("web".into()) }
+}
+
+/// With no project to open.
+fn app_alone(probe: Arc<Fake>) -> (PrereqApp, Rc<RefCell<Vec<String>>>) {
     let copied: Rc<RefCell<Vec<String>>> = Rc::default();
     let sink = copied.clone();
     let app = PrereqApp::new(Platform::Mac, probe, ToolPaths::default(), Some("/Users/me".into()))
@@ -109,8 +119,7 @@ fn missing_tools_show_rows_commands_and_keys() {
 fn copy_puts_exactly_the_command_on_the_clipboard_then_says_copied() {
     let (mut app, copied) = app(fake(&[GIT, BREW]));
     settle(&mut app);
-    // The first stop is GitHub CLI's command (Git is found and first).
-    key(&mut app, KeyCode::Down);
+    // The cursor starts on GitHub CLI's command, past Git, which is found.
     key(&mut app, KeyCode::Char('c'));
     assert_eq!(*copied.borrow(), ["brew install gh"]);
     assert!(screen(&mut app, 100, 40).contains("✓ Copied"));
@@ -185,7 +194,6 @@ fn locate_validates_the_path_and_shows_the_version() {
     std::env::set_var("SHELBI_HOME", &home);
     let (mut app, _) = app(probe);
     settle(&mut app);
-    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Char('b'));
     assert_eq!(app.model().locating(), Some(Tool::GithubCli));
     for c in "/nope".chars() {
@@ -235,4 +243,41 @@ fn esc_quits() {
     let (mut app, _) = app(fake(&[GIT]));
     settle(&mut app);
     assert_eq!(key(&mut app, KeyCode::Esc), Some(PrereqExit::Quit));
+}
+
+#[test]
+fn git_and_the_github_cli_hold_nothing_up_without_a_project_that_uses_them() {
+    let (mut app, _) = app_alone(fake(&[CLAUDE]));
+    assert_eq!(settle(&mut app), Some(PrereqExit::Continue));
+
+    // Beside a tool that is required, they're listed as optional.
+    let (mut app, _) = app_alone(fake(&[BREW]));
+    assert_eq!(settle(&mut app), None);
+    assert_eq!(app.model().missing(), [Tool::Agent]);
+    let s = screen(&mut app, 100, 50);
+    let row = |name: &str| s.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("{name}:\n{s}")).to_string();
+    for name in ["○ Git", "○ GitHub CLI"] {
+        assert!(row(name).ends_with(model::OPTIONAL), "{s}");
+    }
+    assert!(!row("✕ Coding agent").contains(model::OPTIONAL), "{s}");
+    assert!(s.contains(model::MISSING_ONE_TITLE) && s.contains("Only projects that use Git need it."), "{s}");
+    // The cursor starts on the agent's command, not on the found Homebrew.
+    assert_eq!(app.focused().map(|s| (s.tool, s.command.is_some())), Some((Tool::Agent, true)));
+    assert!(row("brew install --cask claude-code").contains('›'), "{s}");
+
+    // The agent is installed: Continue, and the optional rows still work.
+    app.probe = fake(&[BREW, CLAUDE]);
+    key(&mut app, KeyCode::Char('r'));
+    assert_eq!(settle(&mut app), None);
+    let s = screen(&mut app, 100, 50);
+    assert!(s.contains(model::READY_TITLE) && s.contains("⏎ Continue   ↑↓ Move   c Copy"), "{s}");
+}
+
+#[test]
+fn over_the_shell_esc_closes_the_screen() {
+    let (app, _) = app(fake(&[GIT, BREW, CLAUDE]));
+    let mut app = app.over_shell();
+    settle(&mut app);
+    let s = screen(&mut app, 100, 40);
+    assert!(s.contains("“web” is on GitHub.") && s.contains("s Skip   Esc Close"), "{s}");
 }

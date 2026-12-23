@@ -17,9 +17,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use shelbi_app::first_commit::{looks_secret, FirstCommit, Identity, LargeFile, TopEntry, LARGE_FILE_BYTES};
+use shelbi_app::prereqs::{git_to_initialize, Platform};
+use shelbi_core::platform::git_installed;
 use shelbi_core::Host;
 
-use super::{git_available, validate_root, RootValidation, ScaffoldReporter};
+use super::{validate_root, RootValidation, ScaffoldReporter};
 
 /// The first commit's message.
 const MESSAGE: &str = "Initial commit";
@@ -33,15 +35,13 @@ const COUNT_DEADLINE: Duration = Duration::from_secs(2);
 /// nobody answers).
 const COMMIT_DEADLINE: Duration = Duration::from_secs(300);
 
-pub(super) const GIT_MISSING: &str = "Git was not found on PATH. Install Git, then try again.";
-
 /// What initializing Git in `root` would commit, read without changing it.
 /// Git itself lists the files (through a repository in the temp folder), so
 /// every ignore rule counts as it will for the commit. The error is for the
 /// user. Runs git and reads every file's size: keep it off any UI thread.
 pub fn read_first_commit(root: &Path) -> std::result::Result<FirstCommit, String> {
-    if !git_available() {
-        return Err(GIT_MISSING.into());
+    if !git_installed() {
+        return Err(git_to_initialize(Platform::current()));
     }
     read(root, LIST_DEADLINE).map_err(|e| format!("{e:#}"))
 }
@@ -50,6 +50,9 @@ pub fn read_first_commit(root: &Path) -> std::result::Result<FirstCommit, String
 /// that can't be told quickly. Runs git: keep it off any UI thread that a
 /// second's wait would hurt.
 pub fn count_files(root: &Path) -> Option<usize> {
+    if shelbi_core::platform::git_is_stub() {
+        return None;
+    }
     let listed = list(root, COUNT_DEADLINE).ok()?;
     // `path/` is a repository inside the folder, left out of the commit.
     Some(listed.split(|b| *b == 0).filter(|p| !p.is_empty() && !p.ends_with(b"/")).count())

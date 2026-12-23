@@ -419,7 +419,9 @@ fn choose_folder(cwd: &Path, preset: &Preset, ask: &mut dyn Ask) -> Result<Optio
                 name = Some(ask.name(&default, Some(&message))?);
                 asked_name = true;
             }
-            Some(Problem::Empty | Problem::NotFound | Problem::NotDirectory) if ask.interactive() && preset.root.is_none() => {
+            Some(Problem::Empty | Problem::NotFound | Problem::NotDirectory | Problem::GitMissing)
+                if ask.interactive() && preset.root.is_none() =>
+            {
                 folder = ask.folder(&check.path, Some(&message))?;
             }
             Some(Problem::Taken { slug }) => bail!(
@@ -436,6 +438,9 @@ fn choose_folder(cwd: &Path, preset: &Preset, ask: &mut dyn Ask) -> Result<Optio
 /// The folder the Folder step starts on: the top of the Git checkout `cwd`
 /// is in, else `cwd`.
 fn default_folder(cwd: &Path) -> PathBuf {
+    if shelbi_core::platform::git_is_stub() {
+        return cwd.to_path_buf();
+    }
     Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)

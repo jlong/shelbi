@@ -67,7 +67,17 @@ fn full_mac() -> Fake {
 }
 
 fn checked(platform: Platform, probe: &dyn Probe, located: &ToolPaths) -> Prereqs {
+    checked_for(Needs::default(), platform, probe, located)
+}
+
+/// A project on GitHub.
+fn web() -> Needs {
+    Needs { git: Some("web".into()), github: Some("web".into()) }
+}
+
+fn checked_for(needs: Needs, platform: Platform, probe: &dyn Probe, located: &ToolPaths) -> Prereqs {
     let mut p = Prereqs::new(platform, Client::Desktop);
+    p.need(needs);
     let run = p.begin_check();
     run_check(run, located, platform, probe, |e| {
         p.apply(e);
@@ -92,7 +102,6 @@ fn slashed(detail: String) -> String {
 fn everything_installed_is_ready_with_versions() {
     let p = checked(Platform::Mac, &full_mac(), &ToolPaths::default());
     assert_eq!(p.phase(), Phase::Ready);
-    assert!(p.all_found());
     assert!(p.missing().is_empty());
     assert_eq!(p.title(), READY_TITLE);
     assert_eq!(p.body(), READY_BODY_MAC);
@@ -133,7 +142,7 @@ fn missing_rows_are_listed_in_display_order_with_consequences() {
     let probe = Fake::new(&["/usr/bin", "/opt/homebrew/bin"])
         .exe("/usr/bin/git", "git version 2.39.5")
         .exe("/opt/homebrew/bin/brew", "Homebrew 4.4.6");
-    let p = checked(Platform::Mac, &probe, &ToolPaths::default());
+    let p = checked_for(web(), Platform::Mac, &probe, &ToolPaths::default());
     assert_eq!(p.phase(), Phase::Missing);
     assert_eq!(p.missing(), [Tool::GithubCli, Tool::Agent]);
     assert_eq!((p.title(), p.body()), (MISSING_TITLE, MISSING_BODY_MAC));
@@ -147,13 +156,17 @@ fn missing_rows_are_listed_in_display_order_with_consequences() {
     assert_eq!(p.skip_copy().0, SKIP_TITLE);
     // Nothing a tool depends on is missing: Homebrew stays last.
     assert_eq!(p.tools(), [Tool::Git, Tool::GithubCli, Tool::Agent, Tool::Homebrew]);
-    assert_eq!(p.missing_detail(Tool::GithubCli), "Not found on your PATH. Install it with Homebrew, then check again.");
+    assert_eq!(
+        p.missing_detail(Tool::GithubCli),
+        "“web” is on GitHub. Not found on your PATH. Install it with Homebrew, then check again."
+    );
 }
 
 #[test]
 fn one_missing_tool_reads_singular() {
     let probe = full_mac();
     let mut p = Prereqs::new(Platform::Mac, Client::Desktop);
+    p.need(web());
     let run = p.begin_check();
     run_check(run, &ToolPaths::default(), Platform::Mac, &probe, |mut e| {
         if e.tool == Tool::GithubCli && e.state != RowState::Checking {
@@ -170,7 +183,7 @@ fn a_fresh_mac_lists_rows_in_dependency_order() {
     // No Command Line Tools: /usr/bin/git is the installer's stub.
     let mut probe = Fake::new(&["/usr/bin"]).exe("/usr/bin/git", "git version 2.39.5");
     probe.clt = false;
-    let p = checked(Platform::Mac, &probe, &ToolPaths::default());
+    let p = checked_for(web(), Platform::Mac, &probe, &ToolPaths::default());
     assert_eq!(p.missing(), [Tool::Git, Tool::Homebrew, Tool::GithubCli, Tool::Agent]);
     assert_eq!(p.tools(), [Tool::Git, Tool::Homebrew, Tool::GithubCli, Tool::Agent]);
     assert!(probe.ran().is_empty(), "the stub is never run (it opens the installer)");
@@ -180,18 +193,120 @@ fn a_fresh_mac_lists_rows_in_dependency_order() {
         BREW_INSTALL,
         r#"/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#
     );
-    assert_eq!(p.missing_detail(Tool::GithubCli), "Needs Homebrew. Install Homebrew above, then run:");
+    assert!(p.missing_detail(Tool::GithubCli).ends_with("Needs Homebrew. Install Homebrew above, then run:"));
 }
 
 #[test]
-fn only_missing_homebrew_also_moves_it_up() {
+fn missing_homebrew_alone_stops_nothing() {
     let probe = Fake::new(&["/usr/bin", "/x"])
         .exe("/usr/bin/git", "git version 2.39.5")
         .exe("/x/gh", "gh version 2.62.0")
         .exe("/x/claude", "2.1.4");
     let p = checked(Platform::Mac, &probe, &ToolPaths::default());
-    assert_eq!(p.missing(), [Tool::Homebrew]);
-    assert_eq!(p.tools(), [Tool::Git, Tool::Homebrew, Tool::GithubCli, Tool::Agent]);
+    assert_eq!((p.phase(), p.missing()), (Phase::Ready, vec![]));
+    assert_eq!(p.tools(), [Tool::Git, Tool::GithubCli, Tool::Agent, Tool::Homebrew]);
+
+    // It installs the agent, so it's asked for along with one.
+    let bare = Fake::new(&["/usr/bin"]).exe("/usr/bin/git", "git version 2.39.5");
+    let p = checked(Platform::Mac, &bare, &ToolPaths::default());
+    assert_eq!(p.missing(), [Tool::Homebrew, Tool::Agent]);
+    // What has to be installed comes before what doesn't.
+    assert_eq!(p.tools(), [Tool::Git, Tool::Homebrew, Tool::Agent, Tool::GithubCli]);
+}
+
+/// Without a project that uses them, a missing Git and GitHub CLI are listed
+/// as optional and nothing waits on them.
+#[test]
+fn git_and_the_github_cli_are_optional_until_a_project_uses_them() {
+    let probe = Fake::new(&["/x"]).exe("/x/claude", "2.1.4");
+    for platform in [Platform::Mac, Platform::Linux] {
+        assert_eq!(quick(Needs::default(), platform, &probe).tools, [], "{platform:?}");
+        let p = checked(platform, &probe, &ToolPaths::default());
+        assert_eq!((p.phase(), p.title()), (Phase::Ready, READY_TITLE));
+        for tool in [Tool::Git, Tool::GithubCli] {
+            assert!(p.tools().contains(&tool) && p.state(tool).is_missing() && p.is_optional(tool), "{tool:?}");
+        }
+        assert!(p.missing_detail(Tool::Git).starts_with("Only projects that use Git need it. "));
+        assert!(p.missing_detail(Tool::GithubCli).starts_with("Only projects on GitHub need it. "));
+        assert!(p.consequences().is_empty(), "nothing to skip");
+    }
+
+    // Opening one that uses Git asks for Git alone.
+    let local = Needs { git: Some("api".into()), github: None };
+    assert_eq!(quick(local.clone(), Platform::Linux, &probe).tools, [Tool::Git]);
+    let mut p = checked_for(local, Platform::Linux, &probe, &ToolPaths::default());
+    assert_eq!((p.phase(), p.missing(), p.title()), (Phase::Missing, vec![Tool::Git], MISSING_ONE_TITLE));
+    assert!(p.missing_detail(Tool::Git).starts_with("“api” uses Git. "));
+    assert_eq!(p.consequences(), [(Tool::Git, "Shelbi can't create workspaces or branches.")]);
+    // A second project adds what it needs; the first keeps its name.
+    p.need(web());
+    assert_eq!(p.missing(), [Tool::Git, Tool::GithubCli]);
+    assert!(p.missing_detail(Tool::Git).starts_with("“api” uses Git. "));
+}
+
+#[test]
+fn windows_always_requires_git() {
+    let probe = Fake::new(&["/g/bin", "/b"]).exe("/g/bin/sh", "").exe("/b/claude", "2.1.4");
+    assert_eq!(quick(Needs::default(), Platform::Windows, &probe).tools, [Tool::Git]);
+    let p = checked(Platform::Windows, &probe, &ToolPaths::default());
+    assert_eq!((p.phase(), p.missing()), (Phase::Missing, vec![Tool::Git]));
+    assert!(p.is_optional(Tool::GithubCli) && !p.is_optional(Tool::PosixShell));
+    assert_eq!(p.missing_detail(Tool::Git), "Not found on your PATH. Install Git for Windows, then check again.");
+}
+
+/// The project's settings with `extra` over them; its folder isn't there.
+fn project(extra: serde_json::Value) -> Project {
+    let dir = std::env::temp_dir().join("shelbi-prereqs-no-such-folder");
+    let mut yaml = serde_json::json!({
+        "name": "Handbook",
+        "repo": dir,
+        "default_branch": "main",
+        "orchestrator": { "runner": "claude" },
+        "agent_runners": { "claude": { "command": "claude", "flags": [] } },
+        "machines": [{ "name": "hub", "kind": "local", "work_dir": dir }],
+    });
+    yaml.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let mut project: Project = serde_json::from_value(yaml).unwrap();
+    project.name = "handbook".into();
+    project
+}
+
+#[test]
+fn a_project_needs_what_its_settings_say() {
+    use serde_json::json;
+    let needs = |extra| {
+        let n = Needs::of(&project(extra));
+        (n.git, n.github)
+    };
+    let name = || Some("Handbook".to_string());
+    assert_eq!(needs(json!({ "git": { "host": "none" } })), (None, None), "a plain folder");
+    assert_eq!(needs(json!({ "git": { "host": "local" } })), (name(), None));
+    assert_eq!(needs(json!({ "git": { "host": "github" } })), (name(), name()));
+    // Its checkout can't be read: GitHub only when something says so.
+    assert_eq!(needs(json!({})), (name(), None));
+    assert_eq!(needs(json!({ "github_url": "https://github.com/acme/handbook" })), (name(), name()));
+    let tracker = json!({ "backend": "github", "github": { "repo": "acme/handbook" } });
+    let issues_only = json!({ "git": { "host": "local" }, "issue_tracker": tracker });
+    assert_eq!(needs(issues_only), (name(), name()), "its issues are there");
+}
+
+/// Skipping lasts for the run: only something else missing asks again.
+#[test]
+fn a_skipped_tool_isnt_asked_for_again() {
+    let missing = Missing { tools: vec![Tool::Git, Tool::GithubCli], needs: web() };
+    assert!(missing.besides(&[]) && missing.besides(&[Tool::Git]));
+    assert!(!missing.besides(&[Tool::Agent, Tool::GithubCli, Tool::Git]));
+    assert!(!Missing::default().besides(&[]));
+}
+
+#[test]
+fn a_missing_git_says_how_to_install_it_where_its_asked_for() {
+    assert_eq!(
+        git_to_initialize(Platform::Mac),
+        "Git isn't installed. Run `xcode-select --install` in a terminal, then try again, or use this folder without Git."
+    );
+    assert!(git_to_initialize(Platform::Linux).contains("Install it with your package manager, then try again"));
+    assert!(git_to_open(Platform::Windows).contains(WINGET_GIT));
 }
 
 #[test]
@@ -212,8 +327,8 @@ fn a_real_git_later_on_the_path_wins_over_the_stub() {
 fn linux_has_no_homebrew_row_and_its_own_hints() {
     let probe = Fake::new(&["/usr/bin"]).exe("/usr/bin/git", "git version 2.43.0");
     let p = checked(Platform::Linux, &probe, &ToolPaths::default());
-    assert_eq!(p.tools(), [Tool::Git, Tool::GithubCli, Tool::Agent]);
-    assert_eq!(p.missing(), [Tool::GithubCli, Tool::Agent]);
+    assert_eq!(p.tools(), [Tool::Git, Tool::Agent, Tool::GithubCli]);
+    assert_eq!(p.missing(), [Tool::Agent]);
     assert!(p.install_commands(Tool::Git).is_empty());
     assert_eq!(p.install_commands(Tool::GithubCli)[0].text, "https://github.com/cli/cli#installation");
     let agents: Vec<_> = p.install_commands(Tool::Agent).into_iter().map(|c| (c.label, c.text)).collect();
@@ -277,11 +392,16 @@ fn a_new_run_drops_the_old_runs_stragglers() {
 #[test]
 fn the_quick_check_runs_nothing() {
     let probe = full_mac();
-    assert!(quick_check(&ToolPaths::default(), Platform::Mac, &probe));
-    assert!(probe.ran().is_empty());
-    let mut missing = Fake::new(&["/usr/bin"]).exe("/usr/bin/git", "x");
-    missing.clt = true;
-    assert!(!quick_check(&ToolPaths::default(), Platform::Mac, &missing));
+    // Nor does it read the project while Git and the GitHub CLI are there.
+    let found = quick_check(|| panic!("read the project"), &ToolPaths::default(), Platform::Mac, &probe);
+    assert_eq!(found, Missing::default());
+    let missing = Fake::new(&["/usr/bin"]).exe("/usr/bin/git", "x");
+    assert_eq!(quick(web(), Platform::Mac, &missing).tools, [Tool::GithubCli, Tool::Agent, Tool::Homebrew]);
+    assert!(probe.ran().is_empty() && missing.ran().is_empty());
+}
+
+fn quick(needs: Needs, platform: Platform, probe: &dyn Probe) -> Missing {
+    quick_check(|| needs, &ToolPaths::default(), platform, probe)
 }
 
 #[test]
@@ -411,7 +531,7 @@ fn the_missing_line_says_where_to_run_the_commands() {
     }
     assert_eq!(
         Tool::Homebrew.missing_detail(Platform::Mac, false),
-        "Shelbi installs the other tools with Homebrew. Install Git first, then run:"
+        "Shelbi installs the other tools with Homebrew. To install it, run:"
     );
     // The coding-agent row names the OpenCode it needs and installs v2
     // (`@opencode/cli`; the older npm package is still 1.x).
@@ -428,6 +548,7 @@ fn the_missing_line_says_where_to_run_the_commands() {
 #[test]
 fn the_tui_line_points_at_another_terminal() {
     let mut p = Prereqs::new(Platform::Mac, Client::Tui);
+    p.need(web());
     let run = p.begin_check();
     run_check(run, &ToolPaths::default(), Platform::Mac, &full_mac(), |mut e| {
         if e.tool == Tool::GithubCli && e.state != RowState::Checking {
@@ -498,7 +619,7 @@ fn an_old_opencode_alone_is_unsupported_with_the_upgrade() {
     );
     // The launch's quiet look asks OpenCode its version too, so it shows the
     // screen rather than counting the old install as ready.
-    assert!(!quick_check(&ToolPaths::default(), Platform::Mac, &probe));
+    assert_eq!(quick(Needs::default(), Platform::Mac, &probe).tools, [Tool::Agent]);
 
     // 2.3 and later are a working agent.
     let current = Fake::new(&["/b"]).exe("/b/opencode", "opencode v2.4.1");

@@ -93,8 +93,10 @@ setup wizard, then launches the TUI. See
 
 ## Requirements
 
-`git` and an agent CLI such as `claude` or `codex` on the hub and every remote
-workspace machine. Shelbi runs its own sessions, so no terminal multiplexer is
+An agent CLI such as `claude` or `codex` on the hub and every remote workspace
+machine, and `git` on them for projects that use Git. Projects on GitHub also
+need the GitHub CLI, `gh`. Shelbi asks for each when you open a project that
+uses it. Shelbi runs its own sessions, so no terminal multiplexer is
 required; it also runs fine inside tmux or Screen if you prefer one.
 
 ### Windows

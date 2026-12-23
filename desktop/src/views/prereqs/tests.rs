@@ -41,7 +41,16 @@ fn rig(cx: &mut TestAppContext, exes: &[(&str, &str)]) -> Rig {
     rig_on(cx, FakeProbe::new(exes).dir("/opt/homebrew/bin"))
 }
 
+/// A project on GitHub, so Git and the GitHub CLI are required.
+fn web() -> Needs {
+    Needs { git: Some("web".into()), github: Some("web".into()) }
+}
+
 fn rig_on(cx: &mut TestAppContext, probe: FakeProbe) -> Rig {
+    rig_for(cx, probe, web())
+}
+
+fn rig_for(cx: &mut TestAppContext, probe: FakeProbe, needs: Needs) -> Rig {
     cx.update(|cx| {
         gpui_kit::init(cx);
         theme::init(cx);
@@ -66,7 +75,11 @@ fn rig_on(cx: &mut TestAppContext, probe: FakeProbe) -> Rig {
         home: Some("/Users/me".into()),
         platform: Platform::Mac,
     };
-    let (view, cx) = cx.add_window_view(|window, cx| PrereqsView::new(deps, window, cx));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = PrereqsView::new(deps, window, cx);
+        view.need(needs, cx);
+        view
+    });
     cx.simulate_resize(gpui::size(px(SIZE.0), px(SIZE.1)));
     let mut rig = Rig { cx: cx.clone(), view, machine, exits, saved };
     rig.settle();
@@ -183,4 +196,61 @@ fn a_long_list_scrolls_inside_the_fixed_window(cx: &mut TestAppContext) {
     let list = r.cx.debug_bounds("prereq-list").unwrap();
     let actions = r.cx.debug_bounds("prereq-check-again").unwrap();
     assert!(list.bottom() <= actions.top(), "the list stops above the actions");
+}
+
+#[gpui::test]
+fn git_and_the_github_cli_hold_nothing_up_without_a_project_that_uses_them(cx: &mut TestAppContext) {
+    let r = rig_for(cx, FakeProbe::new(&[CLAUDE]), Needs::default());
+    assert_eq!(*r.exits.borrow(), [Exit::Continue]);
+}
+
+#[gpui::test]
+fn an_optional_tool_is_marked_beside_a_required_one(cx: &mut TestAppContext) {
+    let mut r = rig_for(cx, FakeProbe::new(&[BREW]), Needs::default());
+    assert_eq!(r.view.read_with(&r.cx, |v, _| v.model().missing()), [Tool::Agent]);
+    assert!(r.drawn("prereq-optional-Git") && r.drawn("prereq-optional-GithubCli"));
+    assert!(!r.drawn("prereq-optional-Agent"));
+    // A project that uses them opens behind the window: they're required now.
+    r.view.update(&mut r.cx, |v, cx| v.need(web(), cx));
+    r.settle();
+    assert!(!r.drawn("prereq-optional-Git") && !r.drawn("prereq-optional-GithubCli"));
+    assert_eq!(r.view.read_with(&r.cx, |v, _| v.model().missing().len()), 3);
+}
+
+/// Projects opening one after another share the one window, and a tool
+/// skipped there isn't asked for again by the next.
+#[gpui::test]
+fn projects_share_one_window_and_a_skipped_tool_stays_skipped(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::init(cx);
+    });
+    let deps = || Deps {
+        probe: Arc::new(FakeProbe::new(&[CLAUDE, BREW])),
+        located: Arc::new(ToolPaths::default),
+        save: Arc::new(|_| Ok(())),
+        done: Rc::new(|exit, _, window, cx| finish(Then::Close, exit, window, cx)),
+        home: None,
+        platform: Platform::Mac,
+    };
+    let api = Missing { tools: vec![Tool::Git], needs: Needs { git: Some("api".into()), github: None } };
+    let on_github = Missing { tools: vec![Tool::Git, Tool::GithubCli], needs: web() };
+    let open = |missing: &Missing| {
+        cx.update(|cx| ask(missing.clone(), deps(), cx));
+        cx.run_until_parked();
+        cx.windows()
+    };
+    assert_eq!(open(&Missing::default()).len(), 0, "nothing's missing");
+    assert_eq!(open(&api).len(), 1);
+    let windows = open(&on_github);
+    assert_eq!(windows.len(), 1, "the second project adds to the window");
+    let view = windows[0].downcast::<PrereqsView>().unwrap();
+    let missing = cx.update(|cx| view.read_with(cx, |v, _| v.model().missing()).unwrap());
+    assert_eq!(missing, [Tool::Git, Tool::GithubCli]);
+    cx.update(|cx| view.update(cx, |v, _, cx| v.skip_anyway(cx)).unwrap());
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 0);
+    cx.update(|cx| ask(on_github.clone(), deps(), cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 0, "skipped until the next start");
 }

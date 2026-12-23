@@ -588,6 +588,7 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
     // The project's split panes as the last run left them: the layout reads
     // now, and each pane's session is looked for off the UI thread.
     state.panes.open();
+    state.check_tools = Some(crate::prereqs::check_opened);
     // Start the daemon + dashboard off the UI thread, and show a status note
     // while it runs. The first frame draws immediately (below), before any of
     // this completes.
@@ -721,6 +722,16 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
             if state.settings_open() {
                 state.load_settings(true);
             }
+            state.dirty = true;
+        }
+
+        // The project just switched to takes a tool that isn't installed: ask
+        // for it on the requirements screen, then repaint.
+        if let Some(needs) = state.take_tools_needed() {
+            state.toast.dismiss();
+            crate::prereqs::show_over_shell(&mut term, needs)?;
+            let _ = clear_screen(&mut term);
+            state.reported_main = None;
             state.dirty = true;
         }
 
@@ -1582,6 +1593,12 @@ struct ShellState {
     /// `starting orchestrator`), shown with a spinner in the status band while
     /// the status is [`STARTUP_STATUS`] (`cli-startup-speed`).
     startup_phase: Option<StartupPhase>,
+    /// What a project the shell switches to takes and isn't installed
+    /// ([`crate::prereqs::check_opened`]). `None` in a test, which never looks
+    /// at the machine it runs on.
+    check_tools: Option<fn(&str) -> Option<shelbi_app::prereqs::Needs>>,
+    /// Its answer for the project last switched to.
+    tools_rx: Option<Receiver<Option<shelbi_app::prereqs::Needs>>>,
     /// The Orchestrator view's onboarding for the current project, while its
     /// orchestrator isn't set up (`orch-onboarding`): shown in place of the
     /// orchestrator's terminal. Dropped when its Launch Orchestrator lands
@@ -2137,6 +2154,8 @@ impl ShellState {
             bootstrap,
             startup_rx: None,
             startup_phase: None,
+            check_tools: None,
+            tools_rx: None,
             onboarding: None,
             review: None,
             review_rx: None,
@@ -3180,6 +3199,7 @@ impl ShellState {
         // replaces any still-pending startup job, dropping its receiver.
         self.status = Some(STARTUP_STATUS.to_string());
         self.spawn_startup();
+        self.spawn_tools_check(project);
         // Settings stays up on the same page, now for the new project: its
         // project data reloads, and a load still in flight for the old one is
         // dropped when it lands. Back lands on the new project's sidebar.
@@ -5655,6 +5675,38 @@ impl ShellState {
         {
             self.startup_rx = Some((project, rx));
             self.startup_phase = Some(phase);
+        }
+    }
+
+    /// Check, off the UI thread, that what opening `project` takes is
+    /// installed. A check still running for the project left is dropped.
+    fn spawn_tools_check(&mut self, project: &str) {
+        let Some(check) = self.check_tools else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let project = project.to_string();
+        self.tools_rx = std::thread::Builder::new()
+            .name("shelbi-tools-check".into())
+            .spawn(move || {
+                let _ = tx.send(check(&project));
+            })
+            .is_ok()
+            .then_some(rx);
+    }
+
+    /// The tools check's answer, once, when it found something to ask for.
+    fn take_tools_needed(&mut self) -> Option<shelbi_app::prereqs::Needs> {
+        match self.tools_rx.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => None,
+            Ok(needs) => {
+                self.tools_rx = None;
+                needs
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.tools_rx = None;
+                None
+            }
         }
     }
 
@@ -12431,6 +12483,24 @@ mod tests {
         st.switch_project("proj");
         let ran = wait_until(crate::TEST_WAIT, || boot.calls() == ["beta", "proj"]);
         assert!(ran, "one bootstrap per real switch: {:?}", boot.calls());
+    }
+
+    #[test]
+    fn switching_projects_asks_for_the_tools_the_target_takes() {
+        use shelbi_app::prereqs::Needs;
+        let mut st = scripted_state(Arc::new(ScriptedBootstrap::default()));
+        // Only beta takes one that isn't installed.
+        st.check_tools = Some(|project| (project == "beta").then(Needs::default));
+        st.switch_project("beta");
+        assert!(wait_until(crate::TEST_WAIT, || st.take_tools_needed().is_some()));
+        assert!(st.tools_rx.is_none() && st.take_tools_needed().is_none(), "asked once");
+
+        st.switch_project("proj");
+        let answered = wait_until(crate::TEST_WAIT, || {
+            assert_eq!(st.take_tools_needed(), None);
+            st.tools_rx.is_none()
+        });
+        assert!(answered);
     }
 
     #[test]

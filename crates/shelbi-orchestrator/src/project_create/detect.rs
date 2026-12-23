@@ -13,6 +13,7 @@ use std::time::Duration;
 use shelbi_app::new_project::{
     recommend_mode, Facts, FolderCheck, PickUp, Problem, Repo, TeamSignals, DEFAULT_BRANCH, NOT_GIT_REASON,
 };
+use shelbi_core::platform::git_installed;
 use shelbi_core::{ConfigMode, RunnerKind};
 
 use super::{absolutize, project_name_collides, project_name_from_root, validate_root, RootValidation, IN_REPO_CONFIG_REL};
@@ -40,6 +41,11 @@ pub fn check_folder(cwd: &Path, root: &str, name: Option<&str>) -> FolderCheck {
         RootValidation::Ok if path.join(".git").is_file() => Repo::Worktree,
         RootValidation::Ok => Repo::Git,
     };
+    // Without Git its branch and remote can't be read, so the project would be
+    // created on guesses.
+    if repo != Repo::NotGit && !git_installed() {
+        return FolderCheck::failed(path, Problem::GitMissing);
+    }
     let facts = detect_facts(&path, repo);
     // A pick-up registers under the committed name (suffixed locally when
     // it's taken), so the folder's name is only the default otherwise.

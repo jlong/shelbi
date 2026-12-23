@@ -205,6 +205,47 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+/// Whether `git` runs on this machine.
+pub fn git_installed() -> bool {
+    !git_is_stub() && command("git").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// Whether running `git` would start Apple's stand-in for it, which only opens
+/// a dialog that offers to install the Command Line Tools. Git is optional, so
+/// nothing that merely looks at a folder may set that off. Always false off
+/// macOS.
+pub fn git_is_stub() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Git doesn't go away again, so a real one is only looked for once.
+        static REAL: AtomicBool = AtomicBool::new(false);
+        if REAL.load(Ordering::Relaxed) {
+            return false;
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let first = std::env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file());
+        let stub = first.as_deref() == Some(std::path::Path::new("/usr/bin/git")) && !command_line_tools();
+        REAL.store(!stub, Ordering::Relaxed);
+        stub
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Whether Apple's Command Line Tools (or Xcode) are installed, which is what
+/// makes macOS's `/usr/bin/git` the real one.
+pub fn command_line_tools() -> bool {
+    use std::process::Stdio;
+    command("/usr/bin/xcode-select")
+        .arg("-p")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// A [`Command`] that runs `line` through [`posix_shell`] (`sh -c line`).
 pub fn sh_command(line: &str) -> Command {
     let mut cmd = command(posix_shell());

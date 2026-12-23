@@ -430,6 +430,9 @@ enum Origin {
 }
 
 fn origin_url(repo: &Path) -> Origin {
+    if shelbi_core::platform::git_is_stub() {
+        return Origin::Unreadable(Cause::GitMissing);
+    }
     let git = |args: &[&str]| -> Result<String, Cause> {
         let out = shelbi_core::platform::command("git")
             .arg("-C")

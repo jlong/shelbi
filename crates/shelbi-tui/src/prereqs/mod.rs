@@ -1,6 +1,8 @@
 //! The TUI's startup requirements screen: the shared
 //! [`shelbi_app::prereqs`] model in the terminal, shown before `shelbi`
-//! opens anything when a tool it depends on is missing ([`gate`]).
+//! opens anything when a tool that takes is missing ([`gate`]), and over the
+//! running shell when it switches to a project that takes one
+//! ([`show_over_shell`]).
 //!
 //! ```text
 //!                     A few tools are missing
@@ -9,7 +11,7 @@
 //!   ✓ Git                                  2.39.5 · /usr/bin/git
 //!
 //! › ✕ GitHub CLI
-//!     Not found on your PATH. Install it with Homebrew, then check again.
+//!     “web” is on GitHub. Not found on your PATH. Install it with Homebrew, …
 //!     brew install gh                                     c Copy
 //!     Already installed somewhere else?  b Browse…
 //!                                                                  ┃
@@ -38,7 +40,7 @@ mod tests;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -54,7 +56,7 @@ use ratatui::{
 };
 use shelbi_app::overlay::error_log::wrap;
 use shelbi_app::prereqs::{
-    self as model, CheckEvent, Client, Found, InstallCommand, Phase, Platform, Prereqs, Probe, RowState, SystemProbe, Tool,
+    self as model, CheckEvent, Client, Found, InstallCommand, Needs, Phase, Platform, Prereqs, Probe, RowState, SystemProbe, Tool,
     ToolPaths,
 };
 
@@ -79,20 +81,59 @@ pub enum PrereqExit {
     Quit,
 }
 
-/// Check the tools before `shelbi` opens anything: quietly when they're all
-/// on this terminal's `PATH` (nothing drawn, nothing run), else on the
-/// requirements screen, which checks the login shell's `PATH` too and goes
-/// on by itself when that finds everything.
-pub fn gate() -> Result<PrereqExit> {
+/// The required tools the user chose to go on without. Skipping lasts until
+/// `shelbi` starts again, so opening another project doesn't ask twice.
+static SKIPPED: Mutex<Vec<Tool>> = Mutex::new(Vec::new());
+
+fn skipped() -> std::sync::MutexGuard<'static, Vec<Tool>> {
+    SKIPPED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Check the tools before `shelbi` opens anything (`project`, or a screen to
+/// pick one on): quietly when what it takes is all on this terminal's `PATH`
+/// (nothing drawn, nothing run), else on the requirements screen, which checks
+/// the login shell's `PATH` too and goes on by itself when that finds it.
+pub fn gate(project: Option<&str>) -> Result<PrereqExit> {
     let platform = Platform::current();
     let located = shelbi_state::tool_paths::located();
-    if model::quick_check(&located, platform, &SystemProbe::process()) {
+    let needs = || project.map(Needs::of_named).unwrap_or_default();
+    let missing = model::quick_check(needs, &located, platform, &SystemProbe::process());
+    if !missing.besides(&skipped()) {
         return Ok(PrereqExit::Continue);
     }
     crate::theme::install_from_config();
-    let mut app = PrereqApp::new(platform, Arc::new(SystemProbe::login()), located, shelbi_core::home_dir());
     let _guard = crate::shell::RawGuard::enter().context("entering raw mode")?;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout())).context("initializing the terminal")?;
+    show(&mut term, PrereqApp::system(platform, located, missing.needs))
+}
+
+/// The check for a project opened while the shell runs: what to show the
+/// screen for, or `None`. It looks on the login shell's `PATH`, which can take
+/// a second: run it off the UI thread.
+pub fn check_opened(project: &str) -> Option<Needs> {
+    let located = shelbi_state::tool_paths::located();
+    let missing =
+        model::quick_check(|| Needs::of_named(project), &located, Platform::current(), &SystemProbe::login());
+    missing.besides(&skipped()).then_some(missing.needs)
+}
+
+/// The screen over the running shell, on its terminal, for a project it just
+/// opened. Esc closes it as skipping does: the project is open either way.
+pub fn show_over_shell(term: &mut Terminal<CrosstermBackend<io::Stdout>>, needs: Needs) -> Result<()> {
+    let app = PrereqApp::system(Platform::current(), shelbi_state::tool_paths::located(), needs);
+    show(term, app.over_shell()).map(|_| ())
+}
+
+/// Run the screen on `term` until it's done, remembering what was skipped.
+fn show(term: &mut Terminal<CrosstermBackend<io::Stdout>>, mut app: PrereqApp) -> Result<PrereqExit> {
+    let exit = run(term, &mut app)?;
+    if exit != PrereqExit::Continue {
+        skipped().extend(app.model.missing());
+    }
+    Ok(exit)
+}
+
+fn run(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut PrereqApp) -> Result<PrereqExit> {
     term.draw(|f| app.draw_themed(f))?;
     loop {
         let mut dirty = false;
@@ -151,6 +192,8 @@ pub struct PrereqApp {
     /// Saving a located path failed.
     save_error: Option<String>,
     started: Instant,
+    /// What Esc does, in the key hints.
+    leave: &'static str,
     copier: Copier,
 }
 
@@ -172,10 +215,28 @@ impl PrereqApp {
             auto_continue: true,
             save_error: None,
             started: Instant::now(),
+            leave: "Quit",
             copier: Box::new(crate::shell::copy_to_clipboard),
         };
         app.check_again();
         app
+    }
+
+    /// The screen over this machine, for a project that needs `needs`.
+    fn system(platform: Platform, located: ToolPaths, needs: Needs) -> Self {
+        PrereqApp::new(platform, Arc::new(SystemProbe::login()), located, shelbi_core::home_dir()).with_needs(needs)
+    }
+
+    /// A project being opened needs these too.
+    pub fn with_needs(mut self, needs: Needs) -> Self {
+        self.model.need(needs);
+        self
+    }
+
+    /// Over the running shell, where Esc closes the screen and not `shelbi`.
+    fn over_shell(mut self) -> Self {
+        self.leave = "Close";
+        self
     }
 
     /// Copy through `copier` instead of the terminal's clipboard.
@@ -227,6 +288,11 @@ impl PrereqApp {
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         self.checks = None;
+                        // Start on the first command there is to copy, unless
+                        // the user already moved.
+                        if self.focus == 0 {
+                            self.focus = self.stops().iter().position(|s| s.command.is_some()).unwrap_or(0);
+                        }
                         break;
                     }
                 }
@@ -426,9 +492,11 @@ impl PrereqApp {
             }
             let row_focused = focused.as_ref().is_some_and(|s| s.tool == tool && s.command.is_none());
             let state = self.model.state(tool);
+            let optional = state.is_missing() && self.model.is_optional(tool);
             let locating = self.model.locating() == Some(tool);
             let (icon, icon_style) = match state {
                 RowState::Found(_) => ('✓', Style::default().fg(p.green)),
+                RowState::Missing | RowState::Unsupported(_) if optional => ('○', Style::default().fg(p.muted)),
                 RowState::Missing | RowState::Unsupported(_) => ('✕', Style::default().fg(p.red)),
                 RowState::Checking => (self.spinner(), Style::default().fg(p.cyan)),
                 RowState::Pending => ('○', Style::default().fg(p.muted)),
@@ -441,6 +509,7 @@ impl PrereqApp {
                 RowState::Found(f) | RowState::Unsupported(f) if !locating => f.detail(home),
                 RowState::Checking => model::CHECKING_ROW.to_string(),
                 RowState::Pending => model::WAITING_ROW.to_string(),
+                _ if optional => model::OPTIONAL.to_string(),
                 _ => String::new(),
             };
             if row_focused {
@@ -546,19 +615,24 @@ impl PrereqApp {
         Line::from(spans)
     }
 
-    fn footer_hint(&self) -> &'static str {
+    fn footer_hint(&self) -> String {
         if self.model.locating().is_some() {
             return if matches!(self.model.locate_result(), Some(Ok(_))) {
                 "⏎ Done   Esc Close"
             } else {
                 "⏎ Check this path   Esc Cancel"
-            };
+            }
+            .into();
         }
-        match self.model.phase() {
-            Phase::Checking => "Esc Quit",
-            Phase::Missing => "↑↓ Move   c Copy   b Browse   r Check again   s Skip   Esc Quit",
-            Phase::Ready => "⏎ Continue   r Check again   Esc Quit",
-        }
+        // An optional tool that's missing has a row to act on too.
+        let rows = self.model.tools().into_iter().any(|t| self.model.state(t).is_missing());
+        let keys = match self.model.phase() {
+            Phase::Checking => "",
+            Phase::Missing => "↑↓ Move   c Copy   b Browse   r Check again   s Skip   ",
+            Phase::Ready if rows => "⏎ Continue   ↑↓ Move   c Copy   b Browse   r Check again   ",
+            Phase::Ready => "⏎ Continue   r Check again   ",
+        };
+        format!("{keys}Esc {}", self.leave)
     }
 
     /// [`Self::draw`], then a palette theme's ground under it (the shell's
@@ -651,7 +725,7 @@ impl PrereqApp {
         };
         let (row, _) = button::row(&labels, width as usize, Align::Right);
         Paragraph::new(row.to_vec()).render(col(actions_y, button::BUTTON_H as u16), buf);
-        let hint = panel::truncate_right(self.footer_hint(), width as usize);
+        let hint = panel::truncate_right(&self.footer_hint(), width as usize);
         buf.set_line(left, foot, &Line::from(Span::styled(hint, Style::default().fg(p.muted))), width);
 
         // The list between, scrolled to the selection.

@@ -529,9 +529,24 @@ fn missing_prerequisites_do_not_initialize_git_or_scaffold_state() {
     );
     let no_git = run_init(&no_git_repo, &no_git_home, &no_git_bin, &["init", "-y"]);
     assert!(!no_git.status.success());
-    assert!(no_git.stderr.contains("Git was not found on PATH"));
+    assert!(no_git.stderr.contains("Git isn't installed") && no_git.stderr.contains("without Git"), "{}", no_git.stderr);
     assert!(!no_git_home.exists());
     assert!(!no_git_repo.join(".git").exists());
+
+    // The same folder without Git needs none.
+    let plain = run_init(&no_git_repo, &no_git_home, &no_git_bin, &["init", "-y", "--no-git"]);
+    assert!(plain.status.success(), "stderr: {}", plain.stderr);
+    assert!(!no_git_repo.join(".git").exists());
+
+    // One that already is a repository isn't added on a guessed branch.
+    let cloned = temp.path().join("cloned");
+    fs::create_dir_all(&cloned).unwrap();
+    git_says(&cloned, &["init", "-q"]);
+    let cloned_home = temp.path().join("cloned-home");
+    let refused = run_init(&cloned, &cloned_home, &no_git_bin, &["init", "-y"]);
+    assert!(!refused.status.success());
+    assert!(refused.stderr.contains("is a Git repository, but Git isn't installed"), "{}", refused.stderr);
+    assert!(!cloned_home.exists());
 }
 
 /// `git` in `repo`, trimmed.
