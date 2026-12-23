@@ -478,6 +478,10 @@ fn tear_off(t: TearOff, cx: &mut App) {
 /// Where the project was left, and a remote tab's open host, travel with it,
 /// as they do when the tab is dragged there.
 pub(super) fn move_tab_to(project: String, from: WindowId, to: Option<WindowId>, cx: &mut App) {
+    // A shell tab stays in its window: its shells are that window's.
+    if crate::project_tabs::is_shell_tab(&project) {
+        return;
+    }
     let Some(to) = to else {
         tear_off(
             TearOff {

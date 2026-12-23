@@ -28,7 +28,11 @@
 //! the `desktop` section of its `panes.json`, a shell tab's in the window's
 //! saved state, and brings each pane back on its session, or with a card
 //! saying how it ended.
+//!
+//! [`far_ends`] keeps the panes closed while their machine couldn't be
+//! reached, until their sessions there have ended.
 
+pub mod far_ends;
 pub mod remote;
 pub mod render;
 pub mod set;
@@ -93,12 +97,16 @@ pub struct PaneFacts {
     pub checkout: Option<PathBuf>,
 }
 
+/// Ends a pane's session (a hangup). Blocking, briefly. `Err` is what the
+/// user is told when it may still be running: a pane on a machine that can't
+/// be reached ([`far_ends`]).
+pub type EndSession = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 /// A session pane's link: what its view attaches with, and how its session
 /// ends when the pane closes.
 pub struct PaneLink {
     pub connector: Arc<dyn SessionConnector>,
-    /// End the session (a hangup). Blocking, briefly.
-    pub end: Arc<dyn Fn() + Send + Sync>,
+    pub end: EndSession,
     /// Whether closing the pane ends the session off the UI thread (the
     /// real one; a test's ends at once, so it can tell).
     pub end_in_background: bool,
@@ -176,7 +184,7 @@ impl PaneEnv for NoPanes {
     fn link(&self, _: &str, _: &PaneId, _: &PaneLaunch, _: GridSize, _: bool) -> PaneLink {
         PaneLink {
             connector: Arc::new(NoPane),
-            end: Arc::new(|| {}),
+            end: Arc::new(|| Ok(())),
             end_in_background: false,
         }
     }
@@ -241,7 +249,10 @@ impl PaneEnv for LivePaneEnv {
         let ender = link.clone();
         PaneLink {
             connector: link,
-            end: Arc::new(move || ender.end()),
+            end: Arc::new(move || {
+                ender.end();
+                Ok(())
+            }),
             end_in_background: true,
         }
     }

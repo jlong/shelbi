@@ -37,8 +37,7 @@ pub enum Found {
     Live,
     /// One on its way out: in a moment it is gone.
     Exiting,
-    /// Its machine can't be reached now (a remote tab's link is down): the
-    /// pane attaches and waits for it, as the tab's other sessions do.
+    /// Its machine can't be reached now (a remote tab's link is down).
     Unreachable,
     /// None runs under the name, and this is how the last one ended.
     Gone(PaneEnded),
@@ -58,8 +57,13 @@ impl From<PaneProbe> for Found {
 /// one on its way out.
 #[derive(Debug, Clone)]
 pub enum Restored {
-    /// A live session (or an unreachable machine): attach.
+    /// A live session: attach.
     Live,
+    /// Its machine can't be reached, so nobody knows: a project tab's pane
+    /// attaches and waits for the machine, as the tab's other sessions do; a
+    /// shell tab's is looked for again (`app_far_shells.rs`), since a gone
+    /// shell starts afresh.
+    Unreachable,
     /// No session runs under the name, and this is how the last one ended.
     Gone(PaneEnded),
     /// The look itself failed, or the last session never let go.
@@ -73,7 +77,8 @@ pub fn look_for_session(probe: &dyn Fn() -> Result<Found, String>) -> Restored {
     let deadline = Instant::now() + EXIT_WAIT + Duration::from_millis(500);
     loop {
         match probe() {
-            Ok(Found::Live | Found::Unreachable) => return Restored::Live,
+            Ok(Found::Live) => return Restored::Live,
+            Ok(Found::Unreachable) => return Restored::Unreachable,
             Ok(Found::Gone(ended)) => return Restored::Gone(ended),
             Ok(Found::Exiting) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Ok(Found::Exiting) => return Restored::Failed("its last session is still exiting".into()),
@@ -102,7 +107,7 @@ pub enum Outcome {
 /// anyone having seen it go.
 pub fn outcome(launch: &PaneLaunch, restored: Restored) -> Outcome {
     match restored {
-        Restored::Live => Outcome::Attach,
+        Restored::Live | Restored::Unreachable => Outcome::Attach,
         Restored::Gone(ended) if panes::closes_when_found_ended(&launch.kind, &ended) => Outcome::Close,
         Restored::Gone(ended) => Outcome::Card(Ended {
             how: ended.how(),
@@ -325,6 +330,18 @@ mod tests {
         });
         assert!(matches!(restored, Restored::Gone(_)));
         assert_eq!(n.get(), 3);
-        assert!(matches!(look_for_session(&|| Ok(Found::Unreachable)), Restored::Live));
+    }
+
+    /// Nobody knows whether a session on a machine out of reach runs: a
+    /// project tab's pane attaches and waits for it, never starting another.
+    #[test]
+    fn a_session_out_of_reach_is_neither_live_nor_gone() {
+        let restored = look_for_session(&|| Ok(Found::Unreachable));
+        assert!(matches!(restored, Restored::Unreachable), "{restored:?}");
+        let shell = PaneLaunch {
+            kind: shelbi_app::panes::LaunchKind::Shell,
+            dir: "/src".into(),
+        };
+        assert_eq!(outcome(&shell, restored), Outcome::Attach);
     }
 }

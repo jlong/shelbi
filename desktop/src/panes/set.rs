@@ -8,7 +8,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Subscription, Window};
@@ -17,7 +16,7 @@ use shelbi_app::panes::{self, Axis, DividerPath, Layout, Metrics, PaneContent, P
 use shelbi_app::session::ShownSessions;
 
 use super::remote::RemotePanes;
-use super::PaneFacts;
+use super::{EndSession, PaneFacts};
 use crate::views::session_view::SessionView;
 
 /// Where a tab's pane sessions run.
@@ -100,20 +99,16 @@ pub struct PaneSession {
     /// Its bell rang while it wasn't focused: its edge flashes until then.
     pub(crate) bell_until: Option<Instant>,
     /// How its session ends when the pane closes.
-    pub(crate) end: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) end: EndSession,
     pub(crate) end_in_background: bool,
     pub(crate) _events: Subscription,
 }
 
 impl PaneSession {
-    /// End the session (Close Pane): off the UI thread for the real one.
-    pub(crate) fn end_session(&self) {
-        let end = self.end.clone();
-        if self.end_in_background {
-            std::thread::spawn(move || end());
-        } else {
-            end();
-        }
+    /// Whether its program is known to have ended (its card says how), so
+    /// there is nothing left to end.
+    pub(crate) fn is_over(&self) -> bool {
+        self.ended.as_ref().is_some_and(|e| !e.cant_attach)
     }
 }
 

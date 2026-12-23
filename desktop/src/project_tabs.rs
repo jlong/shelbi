@@ -39,8 +39,9 @@
 //! projects counts it.
 //!
 //! A shell tab (`desktop-open-shell`, [`shell_tab_id`]) is no project either:
-//! a login shell the New tab's Open Shell opened in its place. Like the New
-//! tab it is never saved and the open set never drops it, but it sits in the
+//! a login shell the New tab's Open Shell opened in its place, on this set's
+//! machine. Like the New tab it is no part of the saved project tabs (the
+//! window's state keeps shells apart) and the open set never drops it, but it sits in the
 //! strip like a project's tab. It lives in its window, so it is never dropped
 //! into another ([`ProjectTabs::insert_at`]).
 

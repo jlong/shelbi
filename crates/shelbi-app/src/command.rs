@@ -518,10 +518,13 @@ pub struct CommandModel {
     /// Whether this client draws shell tabs (the desktop app). Gates the
     /// Open shell commands: the TUI is a terminal already.
     pub shell_tabs: bool,
-    /// The workspace selected or shown, when its worktree is on this
-    /// machine: what Open shell in current workspace opens in. `None` hides
-    /// it (no workspace selected, or one on another machine, since the shell
-    /// runs here).
+    /// The other machine the client's window is on (`jlong@devbox`): its
+    /// Open shell commands open there, and say so. `None` on this machine.
+    pub shell_host: Option<String>,
+    /// The workspace selected or shown, when its worktree is on the machine
+    /// the window is on: what Open shell in current workspace opens in.
+    /// `None` hides it (no workspace selected, or one whose worktree is on
+    /// yet another machine).
     pub shell_workspace: Option<String>,
     /// The worker session the main area shows (a workspace's agent, a
     /// review's Review agent), when it shows one: what Switch Provider ·
@@ -994,10 +997,13 @@ impl CommandRegistry {
         }
 
         // A login shell in a tab of its own (hidden until query), only for a
-        // client with shell tabs. The shell runs on this machine, so the
-        // project's root and a workspace's worktree are offered only when
-        // they are here.
+        // client with shell tabs. The shell runs on the window's machine:
+        // this one, or the remote it is on, which its subtitle names.
         if model.shell_tabs {
+            let on = match &model.shell_host {
+                Some(host) => format!(" on {}", crate::remote_window::bare_host(host)),
+                None => String::new(),
+            };
             out.push(Command {
                 id: "action:open-shell".to_string(),
                 title: "Open shell".to_string(),
@@ -1006,12 +1012,12 @@ impl CommandRegistry {
                 },
                 entry_kind: EntryKind::Action,
                 decoration: None,
-                subtitle: Some("Open a login shell in your home folder".to_string()),
+                subtitle: Some(format!("Open a login shell in your home folder{on}")),
                 shortcut: None,
                 hidden_until_query: true,
             });
-            let here = model.project.is_some() && model.remote_host.is_none();
-            if here {
+            let in_project = model.project.is_some();
+            if in_project {
                 out.push(Command {
                     id: "action:open-shell-project".to_string(),
                     title: "Open shell in current project".to_string(),
@@ -1020,12 +1026,12 @@ impl CommandRegistry {
                     },
                     entry_kind: EntryKind::Action,
                     decoration: None,
-                    subtitle: Some("Open a login shell in this project's folder".to_string()),
+                    subtitle: Some(format!("Open a login shell in this project's folder{on}")),
                     shortcut: None,
                     hidden_until_query: true,
                 });
             }
-            if let Some(ws) = model.shell_workspace.as_ref().filter(|_| here) {
+            if let Some(ws) = model.shell_workspace.as_ref().filter(|_| in_project) {
                 out.push(Command {
                     id: format!("{OPEN_SHELL_WORKSPACE}{ws}"),
                     title: "Open shell in current workspace".to_string(),
@@ -1034,7 +1040,7 @@ impl CommandRegistry {
                     },
                     entry_kind: EntryKind::Action,
                     decoration: None,
-                    subtitle: Some(format!("Open a login shell in {ws}'s worktree")),
+                    subtitle: Some(format!("Open a login shell in {ws}'s worktree{on}")),
                     shortcut: None,
                     hidden_until_query: true,
                 });
@@ -1375,6 +1381,7 @@ mod tests {
                 label: "Beta".into(),
             }],
             shell_tabs: true,
+            shell_host: None,
             shell_workspace: Some("alpha-1".into()),
             switch_session: None,
             // A split tab, a session pane focused: every pane command.
@@ -1522,7 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn open_shell_is_offered_where_its_folder_is_on_this_machine() {
+    fn open_shell_is_offered_on_the_windows_machine() {
         let reg = CommandRegistry::new();
         let ids = |m: &CommandModel| -> Vec<String> {
             reg.commands(m)
@@ -1563,8 +1570,8 @@ mod tests {
         }
         assert_eq!(CommandKind::from_id("action:open-shell-workspace:"), None);
 
-        // No workspace selected, or one on another machine (the client
-        // leaves it out): no workspace shell.
+        // No workspace selected, or one whose worktree is on yet another
+        // machine (the client leaves it out): no workspace shell.
         let mut none = model();
         none.shell_workspace = None;
         assert_eq!(ids(&none), ["action:open-shell", "action:open-shell-project"]);
@@ -1572,11 +1579,36 @@ mod tests {
         let mut chooser = model();
         chooser.project = None;
         assert_eq!(ids(&chooser), ["action:open-shell"]);
-        // A remote window's project and workspaces are on the far machine.
+        // A window on a remote opens all three there, and says where.
+        let subtitles = |m: &CommandModel| -> Vec<String> {
+            ids(m).iter().map(|id| reg.resolve(id, m).unwrap().subtitle.clone().unwrap()).collect()
+        };
+        assert_eq!(
+            subtitles(&m),
+            [
+                "Open a login shell in your home folder",
+                "Open a login shell in this project's folder",
+                "Open a login shell in alpha-1's worktree",
+            ]
+        );
         let mut far = model();
         far.remote_host = Some("jlong@devbox".into());
-        assert_eq!(ids(&far), ["action:open-shell"]);
-        assert_eq!(far.unavailable(&home.kind().clone()), None);
+        far.shell_host = Some("jlong@devbox".into());
+        assert_eq!(ids(&far), ids(&m));
+        assert_eq!(
+            subtitles(&far),
+            [
+                "Open a login shell in your home folder on devbox",
+                "Open a login shell in this project's folder on devbox",
+                "Open a login shell in alpha-1's worktree on devbox",
+            ]
+        );
+        for id in ids(&far) {
+            assert_eq!(far.unavailable(reg.resolve(&id, &far).unwrap().kind()), None);
+        }
+        // Its New tab has no project, but the machine still has a home folder.
+        far.project = None;
+        assert_eq!(subtitles(&far), ["Open a login shell in your home folder on devbox"]);
         // A client without shell tabs (the TUI) lists none.
         let mut tui = model();
         tui.shell_tabs = false;
@@ -1618,14 +1650,9 @@ mod tests {
 
         m.remote_host = Some("jlong@devbox".into());
         let remote = reg.commands(&m);
-        // Nothing is dropped (a refused command stays listed) but the shells
-        // in the project's folders, which are on the far machine; the one
+        // Nothing is dropped (a refused command stays listed); the one
         // command a remote window adds is Open in Terminal View.
-        let mut expected: Vec<&str> = local
-            .iter()
-            .map(Command::id)
-            .filter(|id| !id.starts_with("action:open-shell-"))
-            .collect();
+        let mut expected: Vec<&str> = local.iter().map(Command::id).collect();
         let at = expected.iter().position(|id| id.starts_with("edit:")).unwrap_or(expected.len());
         expected.insert(at, "action:open-terminal-view");
         assert_eq!(remote.iter().map(Command::id).collect::<Vec<_>>(), expected);

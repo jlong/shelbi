@@ -163,6 +163,7 @@ pub fn command_model_from(
         open_others: Vec::new(),
         // A client with shell tabs turns these on (the desktop app).
         shell_tabs: false,
+        shell_host: None,
         shell_workspace: None,
         // Each client names the worker session its main area shows.
         switch_session: None,

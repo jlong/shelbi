@@ -233,7 +233,7 @@ pub struct Shell {
     /// What ends each window's shell-tab panes, for a window closed while
     /// others stay open (its slot isn't reopened, so its shell tabs never
     /// come back): `sp-desktop-restore`.
-    shell_ends: HashMap<WindowId, Vec<panes_restore::PaneEnder>>,
+    shell_ends: HashMap<WindowId, Vec<crate::panes::EndSession>>,
     /// Test seam: windows open inert (no bootstrap, feed or disk reads).
     #[cfg(test)]
     inert_windows: bool,
@@ -736,7 +736,11 @@ pub(crate) fn hosts_in_use(cx: &App) -> BTreeSet<String> {
         // A window on a machine with no tab yet (a machine row picked, its
         // connect in flight or failed) is on it all the same: it stays
         // held (red, with why) until the window leaves.
-        .flat_map(|w| w.hosts_here().chain(w.machine.host()).map(str::to_string).collect::<Vec<_>>())
+        .flat_map(|w| {
+            // Its shells there too, the window on that machine or not.
+            let shells = w.shells.values().filter_map(|tab| tab.machine().host());
+            w.hosts_here().chain(w.machine.host()).chain(shells).map(str::to_string).collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -1124,13 +1128,31 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
         // Its shell tabs won't come back: their panes' sessions end. (The
         // last window closing quits the app, which keeps them.)
         if !ends.is_empty() {
-            cx.background_executor()
-                .spawn(async move {
-                    for end in ends {
-                        end();
+            let work = cx.background_executor().spawn(async move {
+                // Every one, whatever the others said.
+                let mut left = None;
+                for end in ends {
+                    if let Err(line) = end() {
+                        left = Some(line);
                     }
+                }
+                left
+            });
+            cx.spawn(async move |cx| {
+                let left = work.await;
+                cx.update(|cx| {
+                    // What still runs on a machine out of reach: another
+                    // window says so.
+                    let (Some(line), Some(window)) = (left, frontmost(cx)) else {
+                        return;
+                    };
+                    let _ = window.update(cx, |w, _, cx| {
+                        w.settle_far_ends(cx);
+                        w.show_toast(Some(shelbi_app::toast::Toast::info(line)), cx);
+                    });
                 })
-                .detach();
+            })
+            .detach();
         }
     }
 }
@@ -1161,7 +1183,7 @@ fn save_session(cx: &mut App) {
 }
 
 /// Whether the app saves its window and view state (see [`Shell::persist`]).
-fn persists(cx: &App) -> bool {
+pub(crate) fn persists(cx: &App) -> bool {
     cx.try_global::<Shell>().is_some_and(|s| s.persist)
 }
 
@@ -1242,7 +1264,7 @@ pub enum HostCall {
 
 /// Where a new shell's tab goes ([`ShelbiWindow::open_shell_tab`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellTabAt {
+pub(crate) enum ShellTabAt {
     /// In the New tab's place: its Open Shell (a fresh `+` is after it).
     NewTab,
     /// After the other tabs: the palette's Open shell, which replaces none.
@@ -1789,6 +1811,9 @@ pub struct ShelbiWindow {
     /// The window's shell tabs, by tab id: what each one's tab says. Their
     /// panes are in [`Self::panes`], attached while the tab is open.
     shells: HashMap<String, ShellTab>,
+    /// The panes this Mac closed on machines it couldn't reach, still to be
+    /// ended there (the app's one list).
+    far_ends: crate::panes::far_ends::FarEnds,
     /// Each tab's split panes, by tab id: a project tab's from its first
     /// split (or its saved layout) for as long as it is open, shown or not
     /// (`sp-desktop-panes`); a shell tab's always (`sp-desktop-restore`).
@@ -2507,7 +2532,14 @@ impl ShelbiWindow {
     /// The app's registry changed (a redraw), and a window waiting on its
     /// remote machine's listing ([`Self::awaiting_machine`]) lands on its
     /// first-visit set once the registry has it.
+    ///
+    /// The shells on other machines follow it as well: those whose machine
+    /// came up open, those whose machine was let go wait, and what was closed
+    /// while a machine was away ends there (`app_far_shells.rs`).
     fn registry_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_far_links(window, cx);
+        self.wake_far_shells(window, cx);
+        self.settle_far_ends(cx);
         if self.awaiting_machine() {
             let machine = self.machine.clone();
             if let Some(set) = self.first_visit(&machine, cx) {
@@ -2990,6 +3022,7 @@ impl ShelbiWindow {
         if self.machine.host() == Some(host) {
             self.switch_machine(MachineId::Local, window, cx);
         }
+        self.check_far_links(window, cx);
         cx.notify();
     }
 
@@ -3084,6 +3117,7 @@ impl ShelbiWindow {
                 Ok(()) if this.pending.as_ref().and_then(|k| k.host()) == Some(host.as_str()) => {
                     this.retry_pending(window, cx)
                 }
+                Ok(()) if this.waiting_shell_host() == Some(host.as_str()) => this.connect_machine(&host, cx),
                 Ok(()) => this.flash(format!("Started Shelbi on {name}."), cx),
                 Err(error) => {
                     this.banner = Some(error.to_string().into());
@@ -3100,7 +3134,11 @@ impl ShelbiWindow {
     /// first connect that was refused connects again (which may ask).
     fn sign_in_to_far_host(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(work) = self.registry.update(cx, |r, cx| r.sign_in(&host, cx)) else {
-            self.retry_pending(window, cx);
+            if self.waiting_shell_host() == Some(host.as_str()) {
+                self.connect_machine(&host, cx);
+            } else {
+                self.retry_pending(window, cx);
+            }
             return;
         };
         let name = shelbi_app::remote_window::bare_host(&host).to_string();
@@ -3169,6 +3207,7 @@ impl ShelbiWindow {
                 MachineAction::TryNow if pending && self.registry.read(cx).remote(&host).is_none() => {
                     self.retry_pending(window, cx)
                 }
+                MachineAction::Reopen if self.on_shell_tab() => self.reopen_far_shells(&host, window, cx),
                 MachineAction::Reopen => self.reopen_remote(window, cx),
                 // A held link is probed now; a machine that never got
                 // through (nothing held to probe) connects again.
@@ -3322,10 +3361,10 @@ impl ShelbiWindow {
     /// What the machine screen says, while it shows (plan section 4.3): the
     /// window is on a remote machine that isn't up for it. That is its
     /// selected tab's host opening or couldn't ([`Self::on_pending_tab`]),
-    /// no tab yet ([`Self::awaiting_machine`]), or the shown project's
-    /// machine in an error (a stopped daemon, a refused sign-in, a changed
-    /// host, a link down past the grace...). A New tab or a shell tab
-    /// shows itself instead.
+    /// a shell tab waiting for it, no tab yet ([`Self::awaiting_machine`]),
+    /// or the shown project's or shell's machine in an error (a stopped
+    /// daemon, a refused sign-in, a changed host, a link down past the
+    /// grace...). A New tab shows itself instead.
     fn machine_screen(&self, cx: &App) -> Option<boot_view::MachineScreen> {
         use boot_view::{MachineFacts, MachineScreen};
         let full = self.machine.host()?;
@@ -3336,7 +3375,7 @@ impl ShelbiWindow {
                 ..MachineFacts::default()
             }));
         }
-        if self.new_tab.is_some() || self.shell.is_some() {
+        if self.new_tab.is_some() {
             return None;
         }
         let registry = self.registry.read(cx);
@@ -3371,14 +3410,14 @@ impl ShelbiWindow {
                     facts.status = None;
                 }
             }
-        } else if self.awaiting_machine() {
+        } else if self.awaiting_machine() || self.waiting_shell_host().is_some() {
             // A machine can always be connected by its host alone (Try
             // Again runs `connect_machine`), held or not: a switcher pick
             // whose first connect failed has no tab to retry for.
             facts.can_connect = true;
             line = format!("Shelbi isn’t connected to {}.", shelbi_app::remote_window::bare_host(full));
             facts.line = Some(&line);
-        } else if !self.chooser && self.shown_host() == Some(full) {
+        } else if self.on_shell_tab() || (!self.chooser && self.shown_host() == Some(full)) {
             if !matches!(status, MachineStatus::Error(_)) {
                 return None;
             }
@@ -3468,7 +3507,7 @@ impl ShelbiWindow {
         // reattaching (`sp-desktop-restore`).
         // The state keeps them meanwhile: a slot saved before then still
         // has them (`restore-session`).
-        let saved_shells = window_state.shell_tabs.clone();
+        let saved_shells: Vec<_> = window_state.all_shell_tabs().cloned().collect();
         if !saved_shells.is_empty() {
             let saved = saved_shells.clone();
             cx.defer_in(window, move |this, window, cx| this.restore_shell_tabs(saved, window, cx));
@@ -3537,6 +3576,7 @@ impl ShelbiWindow {
             _new_tab_shell: None,
             shell: None,
             shells: HashMap::new(),
+            far_ends: crate::panes::far_ends::of(cx),
             panes: HashMap::new(),
             surface: Default::default(),
             panes_checked: HashSet::new(),
@@ -3719,6 +3759,8 @@ impl ShelbiWindow {
         // It draws shell tabs: the palette's Open shell, in the selected
         // workspace's worktree when that is on this machine.
         model.shell_tabs = true;
+        // Every shell opens on the window's machine.
+        model.shell_host = self.machine.host().map(str::to_string);
         model.shell_workspace = self.shell_workspace().map(str::to_string);
         // The worker session shown: its own Switch Provider.
         model.switch_session = self.shown_switch.worker.clone();
@@ -3758,10 +3800,11 @@ impl ShelbiWindow {
 
     /// The workspace Open shell in current workspace opens in: the one the
     /// sidebar has selected (the keys' row, else the one the main area
-    /// shows), when its worktree is on this machine. None on a remote
-    /// window's project, whose worktrees are all on the far machine.
+    /// shows), when its worktree is on the window's machine (in a remote
+    /// window's sidebar, [`is_remote`](shelbi_app::view::WorkspaceRow::is_remote)
+    /// is as that machine sees it).
     fn shell_workspace(&self) -> Option<&str> {
-        if self.chooser || self.remote().is_some() || !matches!(self.route, Route::View) {
+        if self.chooser || !matches!(self.route, Route::View) {
             return None;
         }
         let shown = Shown::View(self.client.view().clone());
@@ -4539,8 +4582,12 @@ impl ShelbiWindow {
 
     /// Open Shell on the New tab (`desktop-open-shell`): a login shell takes
     /// the New tab's place (a fresh `+` is just there after it), selected,
-    /// with the keyboard.
+    /// with the keyboard. It opens on the window's machine
+    /// ([`Self::open_far_shell`] on a remote).
     pub(crate) fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.machine.host().map(str::to_string) {
+            return self.open_far_shell(&host, String::new(), ShellPlace::Home, ShellTabAt::NewTab, window, cx);
+        }
         self.open_shell_tab(ShellSpec::login(), ShellTabAt::NewTab, window, cx)
     }
 
@@ -4549,12 +4596,22 @@ impl ShelbiWindow {
     /// selected. The project's root and a workspace's worktree are read
     /// from its config off the UI thread first; a place that can't be found
     /// (the config changed meanwhile) says why in a toast and opens nothing.
+    /// In a window on a remote, the place is that machine's, and so is the
+    /// shell ([`Self::open_far_shell`]).
     fn open_shell_at(&mut self, place: ShellPlace, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.machine.host().map(str::to_string) {
+            let project = match place {
+                ShellPlace::Home => String::new(),
+                _ if self.chooser => return,
+                _ => self.project_handle.key().name.clone(),
+            };
+            return self.open_far_shell(&host, project, place, ShellTabAt::End, window, cx);
+        }
         if place == ShellPlace::Home {
             return self.open_shell_tab(ShellSpec::login(), ShellTabAt::End, window, cx);
         }
-        // The registry offers these only on a project on this machine.
-        let project = (!self.chooser && self.remote().is_none()).then(|| self.project.clone());
+        // The registry offers these only on a project.
+        let project = (!self.chooser).then(|| self.project.clone());
         let spec_at = crate::views::shell_tab::spec_at(cx);
         let found = cx
             .background_executor()
@@ -4573,10 +4630,17 @@ impl ShelbiWindow {
         .detach();
     }
 
-    /// Open `spec`'s shell in a tab `at` the New tab's place or after the
-    /// others, and show it.
+    /// Open `spec`'s shell, on this Mac, in a tab `at` the New tab's place or
+    /// after the others, and show it. A window that moved to another machine
+    /// while the shell's folder was found has it among this Mac's tabs, for
+    /// when it comes back.
     fn open_shell_tab(&mut self, spec: ShellSpec, at: ShellTabAt, window: &mut Window, cx: &mut Context<Self>) {
         let id = crate::views::shell_tab::next_id();
+        if !self.machine.is_local() {
+            self.parked_tabs(&MachineId::Local).insert(&id);
+            self.add_shell_tab(&id, &spec, window, cx);
+            return;
+        }
         let changed = match at {
             ShellTabAt::NewTab => self.tabs.replace(NEW_TAB, &id),
             ShellTabAt::End => self.tabs.insert(&id),
@@ -4615,6 +4679,12 @@ impl ShelbiWindow {
         self.client.focus_main();
         self.focus_main_view(window, cx);
         window.set_window_title(&label);
+        // A remote's that waits for its machine: connected now unless it is
+        // on its way (its machine screen shows meanwhile).
+        if let Some(host) = self.waiting_shell_host().map(str::to_string) {
+            self.connect_machine(&host, cx);
+            self.wake_far_shells(window, cx);
+        }
         self.record_slot(cx);
         self.sync_menus(cx);
         cx.notify();
@@ -4968,9 +5038,7 @@ impl ShelbiWindow {
             (!self.chooser).then(|| self.project_handle.key().clone())
         };
         // The shell tabs as they are now, the selected one marked.
-        if self.shells_restored {
-            self.window_state.shell_tabs = self.saved_shell_tabs();
-        }
+        self.keep_shell_tabs();
         let entry = window_state::Slot {
             project,
             open: true,
@@ -7320,7 +7388,7 @@ impl ShelbiWindow {
         self.window_state.machine = self.machine.host().map(str::to_string);
         self.window_state.away = machine_tabs::to_saved(&self.away);
         // The shell tabs' places moved with them.
-        self.window_state.shell_tabs = self.saved_shell_tabs();
+        self.keep_shell_tabs();
         self.forget_idle_hosts(cx);
         if self.hovered_tab.as_ref().is_some_and(|h| !self.tabs.contains(h)) {
             self.hovered_tab = None;
@@ -10679,7 +10747,11 @@ impl ShelbiWindow {
                     .h_full()
                     .child(launch),
             )
-        } else if let Some(tab) = self.shell.clone().filter(|id| self.chooser && self.panes.contains_key(id)) {
+        } else if let Some(tab) = self
+            .shell
+            .clone()
+            .filter(|id| self.chooser && self.panes.contains_key(id) && self.machine_screen(cx).is_none())
+        {
             // A shell's tab: its panes fill the window under the bar.
             self.run_waiting_split(window, cx);
             self.sync_pane_insets(cx);
@@ -11007,6 +11079,31 @@ impl ShelbiWindow {
         cx.notify();
     }
 
+    /// A remote's shell tab as it is once open (the `remote-shell` scenes):
+    /// on the window's machine, its panes the scene's own (nothing reaches a
+    /// host).
+    pub(crate) fn offscreen_far_shell(&mut self, label: &str, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = crate::views::shell_tab::next_id();
+        let mut tab = ShellTab::waiting(
+            self.machine.clone(),
+            crate::views::shell_tab::Waiting::Open {
+                project: String::new(),
+                place: ShellPlace::Home,
+                from_new_tab: true,
+                asking: true,
+            },
+        );
+        tab.opened(label.to_string());
+        self.shells.insert(id.clone(), tab);
+        self.tabs.replace(NEW_TAB, &id);
+        let launch = shelbi_app::panes::PaneLaunch {
+            kind: shelbi_app::panes::LaunchKind::Shell,
+            dir: dir.into(),
+        };
+        self.start_shell_tab(&id, crate::panes::set::PaneMachine::Local, launch, window, cx);
+        self.show_shell(&id, window, cx);
+    }
+
     /// Bring the tabs in line with the catalog as installed (no refresh
     /// from disk): a tab per open project. The `state-tabbar-working`
     /// visual state uses it.
@@ -11269,6 +11366,9 @@ mod rename_host;
 #[path = "app_panes.rs"]
 mod panes_host;
 
+#[path = "app_far_shells.rs"]
+mod far_shells;
+
 #[path = "app_surface.rs"]
 mod surface_host;
 
@@ -11380,6 +11480,10 @@ mod tailscale_ssh_tests;
 mod shell_tab_tests;
 
 #[cfg(test)]
+#[path = "app_far_shell_tests.rs"]
+mod far_shell_tests;
+
+#[cfg(test)]
 #[path = "app_window_machine_tests.rs"]
 mod window_machine_tests;
 #[cfg(test)]
@@ -11405,6 +11509,10 @@ mod new_tab_machines_tests;
 #[cfg(test)]
 #[path = "app_real_host_tests.rs"]
 mod real_host_tests;
+
+#[cfg(test)]
+#[path = "app_real_host_shell_tests.rs"]
+mod real_host_shell_tests;
 
 #[cfg(test)]
 #[path = "app_lightbox_tests.rs"]

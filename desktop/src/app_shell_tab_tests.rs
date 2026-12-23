@@ -568,7 +568,7 @@ fn a_shell_tab_comes_back_after_a_reboot(cx: &mut TestAppContext) {
     let ended = read(cx, h, |w, _| w.panes[&back].sessions.values().filter(|s| s.ended.is_some()).count());
     assert_eq!(ended, 0, "no card: both panes run");
     // The folders it knew are kept for the next save.
-    let kept = read(cx, h, |w, _| w.saved_shell_tabs()[0].cwds.clone());
+    let kept = read(cx, h, |w, _| w.saved_shell_tabs()[0].1.cwds.clone());
     assert_eq!(kept.get(&second), Some(&went.0));
 }
 

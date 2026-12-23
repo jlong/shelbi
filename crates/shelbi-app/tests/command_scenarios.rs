@@ -121,6 +121,7 @@ fn fixture() -> CommandModel {
         }],
         // A client with shell tabs, its selected workspace on this machine.
         shell_tabs: true,
+        shell_host: None,
         shell_workspace: Some("alpha-1".into()),
         switch_session: Some(SessionSwitchItem {
             workspace: "alpha-1".into(),
@@ -1337,6 +1338,13 @@ fn open_shell_reaches_the_host_with_its_place() {
     m.shell_workspace = None;
     assert!(reg.resolve("action:open-shell-project", &m).is_some());
     assert!(reg.resolve("action:open-shell-workspace:alpha-1", &m).is_none());
+    // A window on a remote runs all three there, with the same effects.
+    let mut m = fixture();
+    m.remote_host = Some("devbox".into());
+    m.shell_host = Some("devbox".into());
+    for id in ["action:open-shell", "action:open-shell-project", "action:open-shell-workspace:alpha-1"] {
+        assert!(reg.resolve(id, &m).is_some(), "{id}");
+    }
     // The TUI is a terminal already: it lists none.
     let mut m = fixture();
     m.shell_tabs = false;

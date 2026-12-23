@@ -70,7 +70,7 @@ use shelbi_app::launch::machine_rows::{
 };
 use shelbi_app::launch::machines::{Dot, MachineId, MachineStatus};
 use shelbi_app::launch::remote::RemoteError;
-use shelbi_app::launch::shell::{self, OPEN_SHELL_LABEL};
+use shelbi_app::launch::shell;
 use shelbi_app::launch::{
     self, LaunchAction, LaunchModel, LaunchState, RecentRemotes, RemoteSession, ADD_PROJECT_LABEL,
     TailnetPeer, CONNECT_REMOTE_LABEL, EMPTY_BODY, EMPTY_TITLE, WELCOME_INTRO, WELCOME_TITLE,
@@ -586,11 +586,15 @@ impl LaunchView {
         self.menu.is_some()
     }
 
-    /// Whether the left column offers Open Shell: on a New tab on this Mac
-    /// with something to list ([`shell::offers_shell`]). A remote's New tab
-    /// doesn't (a shell there is a far shell: a feature of its own).
+    /// Whether the left column offers Open Shell: on a New tab, with
+    /// something to list on this Mac ([`shell::offers_shell`]) or on any
+    /// remote, whose shell opens there.
     pub fn offers_shell(&self, cx: &App) -> bool {
-        self.place.machine.is_local() && shell::offers_shell(self.host == Host::Tab, self.state(cx))
+        let tab = self.host == Host::Tab;
+        match &self.place.machine {
+            MachineId::Local => shell::offers_shell(tab, self.state(cx)),
+            MachineId::Host(_) => tab,
+        }
     }
 
     /// The machine's name as its heading says it ("mac1", "devbox").
@@ -987,10 +991,11 @@ impl LaunchView {
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.perform(LaunchAction::ConnectToRemote, window, cx)
         }));
+        let shell_label = shell::open_shell_label(self.place.machine.host());
         let open_shell = self.offers_shell(cx).then(|| {
             style::content_button(
                 "launch-open-shell",
-                ButtonContent::label(OPEN_SHELL_LABEL).left(icons::COMMAND_LINE),
+                ButtonContent::label(shell_label.clone()).left(icons::COMMAND_LINE),
                 ButtonKind::Secondary,
                 ButtonSize::Base,
                 false,
@@ -998,7 +1003,7 @@ impl LaunchView {
             )
             .w_full()
             .role(Role::Button)
-            .aria_label(OPEN_SHELL_LABEL)
+            .aria_label(shell_label)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.perform(LaunchAction::OpenShell, window, cx)
             }))

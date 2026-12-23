@@ -237,8 +237,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         // The switcher is how a window on a remote gets home.
         | CommandKind::SwitchMachine
         | CommandKind::OpenTerminalView
-        // A shell on this machine; the registry offers a remote window only
-        // the home folder's.
+        // A login shell on the window's machine, through the relay's pane
+        // service.
         | CommandKind::OpenShell { .. }
         // A remote tab's panes run on its machine, through the relay's
         // pane service.

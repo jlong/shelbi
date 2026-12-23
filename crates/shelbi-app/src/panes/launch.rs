@@ -218,7 +218,8 @@ impl fmt::Display for LaunchRefused {
 /// Resolve `launch` for the pane `pane`. See the module docs.
 pub fn resolve(env: &LaunchEnv, pane: &PaneId, launch: &PaneLaunch) -> Result<ResolvedLaunch, LaunchRefused> {
     let checkout = env.project.as_ref().and_then(|p| p.checkout.as_deref());
-    let place = existing_dir(&launch.dir, checkout, &env.home);
+    let asked = under_home(&launch.dir, &env.home);
+    let place = existing_dir(&asked, checkout, &env.home);
     let notice = place.notice(&env.home);
 
     let mut vars = vec![("SHELBI_PANE".to_string(), pane.to_string())];
@@ -272,7 +273,7 @@ pub fn resolve(env: &LaunchEnv, pane: &PaneId, launch: &PaneLaunch) -> Result<Re
             cwd: place.dir.clone(),
             argv: with_first_line(argv, notice),
             env: vars,
-            pane: Some(PaneMeta { kind: launch.kind.token(), dir: launch.dir.clone() }),
+            pane: Some(PaneMeta { kind: launch.kind.token(), dir: asked }),
         },
         files,
     })
@@ -479,6 +480,17 @@ impl ExistingDir {
         let missing = self.missing.as_ref()?;
         let tilde = |p: &Path| crate::add_project_wizard::tilde(p, Some(home));
         Some(format!("shelbi: {} was deleted; starting in {}", tilde(missing), tilde(&self.dir)))
+    }
+}
+
+/// `dir` with a leading `~` as `home`. A client on another machine knows a
+/// folder here as this machine's listing writes it (`~/src/api`), and
+/// nothing past this reads a `~`.
+pub fn under_home(dir: &Path, home: &Path) -> PathBuf {
+    match dir.strip_prefix("~") {
+        Ok(rest) if rest.as_os_str().is_empty() => home.to_path_buf(),
+        Ok(rest) => home.join(rest),
+        Err(_) => dir.to_path_buf(),
     }
 }
 

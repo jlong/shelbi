@@ -47,7 +47,7 @@ fn real_services(cx: &mut TestAppContext, tag: &str) -> std::path::PathBuf {
 }
 
 /// Let real ssh run until `host` is no longer connecting, or `limit` passes.
-fn settle(cx: &mut TestAppContext, host: &str, limit: Duration) -> MachineStatus {
+pub(super) fn settle(cx: &mut TestAppContext, host: &str, limit: Duration) -> MachineStatus {
     let start = Instant::now();
     loop {
         cx.run_until_parked();
@@ -65,7 +65,7 @@ fn screen(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Option<Mach
 }
 
 /// A local window on alpha, switched to `host` from the switcher, landed.
-fn switched_to(cx: &mut TestAppContext, host: &str, tag: &str) -> (Fixture, WindowHandle<ShelbiWindow>, MachineStatus) {
+pub(super) fn switched_to(cx: &mut TestAppContext, host: &str, tag: &str) -> (Fixture, WindowHandle<ShelbiWindow>, MachineStatus) {
     let f = tearoff_fixture(cx, &["alpha"]);
     real_services(cx, tag);
     let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);

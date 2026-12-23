@@ -143,7 +143,10 @@ impl PaneEnv for FakePanes {
         let (state, ender, pane) = (self.0.clone(), self.0.clone(), id.clone());
         PaneLink {
             connector: Arc::new(FakePane { state, id: id.clone() }),
-            end: Arc::new(move || ender.ended.lock().unwrap().push(pane.clone())),
+            end: Arc::new(move || {
+                ender.ended.lock().unwrap().push(pane.clone());
+                Ok(())
+            }),
             end_in_background: false,
         }
     }
@@ -1604,6 +1607,44 @@ fn remote_panes_reconnect_with_their_machine(cx: &mut TestAppContext) {
     assert_eq!(layout(cx, h).len(), 2);
     assert!(scratch.0.join("devbox").join("far").join("panes.json").exists(), "kept for the host's project");
     assert_eq!(far_panes.names(), [name], "reattached, never started again");
+}
+
+/// Disconnect lets the machine's link go, and the next connect has another:
+/// a project tab's panes let go too, and come back attached over the new one.
+#[gpui::test]
+fn a_disconnected_machines_panes_come_back_over_the_next_connection(cx: &mut TestAppContext) {
+    use crate::views::session_view::SessionPhase;
+    let f = fixture(cx);
+    cx.executor().allow_parking();
+    let far = crate::remote_fixture::FarHost::new("spd");
+    let scratch = Scratch::new();
+    let h = far_window(cx, &f, &far, &scratch);
+    vcx(cx, h).simulate_keystrokes(&pane_spec(PaneCommand::SplitRight));
+    settle(cx, "the far menu", |cx| {
+        draw(cx, h);
+        menu_open(cx, h)
+    });
+    let shell = focused(cx, h);
+    update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::LoadPane(LaunchKind::Shell), window, cx));
+    settle(cx, "the far shell", |cx| pane_phase(cx, h, &shell) == Some(SessionPhase::Live));
+    let names = far.panes.clone().unwrap().names();
+
+    let machines = super::machine_tests::machines(cx);
+    cx.update(|cx| machines.update(cx, |r, cx| r.disconnect(crate::remote_fixture::HOST, cx)));
+    cx.run_until_parked();
+    assert!(read(cx, h, |w, _| w.machine.is_local()));
+    assert!(
+        read(cx, h, |w, _| !w.panes.contains_key(super::machine_tests::FAR)),
+        "nothing here holds on to the old link"
+    );
+    let devbox = shelbi_app::launch::machines::MachineId::Host(crate::remote_fixture::HOST.into());
+    update(cx, h, |w, window, cx| w.switch_machine(devbox, window, cx));
+    settle(cx, "the pane, attached again", |cx| {
+        draw(cx, h);
+        pane_phase(cx, h, &shell) == Some(SessionPhase::Live)
+    });
+    assert_eq!(layout(cx, h).len(), 2);
+    assert_eq!(far.panes.as_ref().unwrap().names(), names, "the same session");
 }
 
 #[gpui::test]

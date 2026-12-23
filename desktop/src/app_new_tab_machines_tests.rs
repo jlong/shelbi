@@ -164,28 +164,20 @@ fn a_remote_new_tab_with_no_project_says_so(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn open_shell_is_hidden_on_a_remote(cx: &mut TestAppContext) {
+fn open_shell_names_the_remote_it_opens_on(cx: &mut TestAppContext) {
     let (_f, far, _recents, a) = setup(cx, "ntm-shell");
     let here = new_tab(cx, a);
     assert!(cx.update(|cx| here.read(cx).offers_shell(cx)), "this Mac's New tab offers it");
     assert!(drawn(cx, a, "launch-open-shell"));
 
+    // A remote's does too, with something to list there or not.
     open_far_in(cx, &far, a);
     let there = new_tab(cx, a);
-    assert!(!cx.update(|cx| there.read(cx).offers_shell(cx)));
-    assert!(drawn(cx, a, "launch-connect-remote"));
-    assert!(!drawn(cx, a, "launch-open-shell"));
-    // Nor does the action run behind its back.
-    let shells = read(cx, a, |w, _| w.shells.len());
-    cx.update(|cx| {
-        a.update(cx, |_, window, cx| {
-            there.update(cx, |v, cx| v.perform(shelbi_app::launch::LaunchAction::OpenShell, window, cx))
-        })
-        .unwrap()
-    });
-    cx.run_until_parked();
-    assert_eq!(read(cx, a, |w, _| w.shells.len()), shells);
-    assert!(read(cx, a, |w, _| w.on_new_tab()));
+    assert!(cx.update(|cx| there.read(cx).offers_shell(cx)));
+    assert!(drawn(cx, a, "launch-connect-remote") && drawn(cx, a, "launch-open-shell"));
+    far.remote.add_host(HOST, crate::remote_fixture::USER, &[]);
+    let bare = new_tab(cx, a);
+    assert!(cx.update(|cx| bare.read(cx).offers_shell(cx)));
 }
 
 #[gpui::test]

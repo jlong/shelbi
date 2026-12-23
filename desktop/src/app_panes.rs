@@ -134,7 +134,10 @@ impl ShelbiWindow {
             host: host.to_string(),
             project: key.name.clone(),
             sessions,
+            link: remote.link.clone(),
+            files: self.project_handle.link.clone(),
             checkout,
+            ends: self.far_ends.clone(),
         }))
     }
 
@@ -232,15 +235,21 @@ impl ShelbiWindow {
                 (None, panes::set::PaneMachine::Remote(far)) => far.facts(),
             };
             let dir = match from {
-                StartFrom::Session(rx, start) => rx
-                    .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(500)).ok().flatten())
-                    .or(start),
-                // A far workspace's worktree is the far config's: its split
-                // starts in the project's checkout there.
-                StartFrom::Workspace(ws) if matches!(machine, panes::set::PaneMachine::Local) => {
-                    env.workspace_dir(&project, &ws)
+                StartFrom::Session(rx, start) => {
+                    // A far pane's answer crosses the link.
+                    let wait = match &machine {
+                        panes::set::PaneMachine::Local => std::time::Duration::from_millis(500),
+                        panes::set::PaneMachine::Remote(_) => std::time::Duration::from_secs(3),
+                    };
+                    rx.and_then(|rx| rx.recv_timeout(wait).ok().flatten()).or(start)
                 }
-                StartFrom::Workspace(_) | StartFrom::Checkout => None,
+                StartFrom::Workspace(ws) => match &machine {
+                    panes::set::PaneMachine::Local => env.workspace_dir(&project, &ws),
+                    // Its worktree there, which the far config knows.
+                    panes::set::PaneMachine::Remote(far) if facts.is_ok() => far.workspace_dir(&ws),
+                    panes::set::PaneMachine::Remote(_) => None,
+                },
+                StartFrom::Checkout => None,
             };
             (facts, dir)
         });
@@ -615,7 +624,7 @@ impl ShelbiWindow {
                 Outcome::Attach | Outcome::Recreate => Ended::cant_attach(why),
             },
             // Running, but it wouldn't take the attach; or the look failed.
-            Restored::Live | Restored::Failed(_) => Ended::cant_attach(why),
+            Restored::Live | Restored::Unreachable | Restored::Failed(_) => Ended::cant_attach(why),
         };
         let shown = self.pane_tab_shown(tab);
         let Some(set) = self.panes.get_mut(tab) else {
@@ -753,15 +762,18 @@ impl ShelbiWindow {
         if set.menu_for.as_ref() == Some(id) {
             set.menu_for = None;
         }
+        let mut ending = None;
         if let Some(s) = set.sessions.remove(id) {
             s.view.update(cx, |v, cx| {
                 v.note_deliberate_close();
                 v.hide(cx);
             });
-            s.end_session();
+            ending = set.ending(&s);
         }
         set.restoring.remove(id);
-        if set.is_shell_tab() {
+        let shell_tab = set.is_shell_tab();
+        self.end_sessions(ending.into_iter().collect(), cx);
+        if shell_tab {
             self.sync_shell_ends(window, cx);
         }
         if shown {
