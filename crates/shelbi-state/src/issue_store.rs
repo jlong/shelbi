@@ -651,6 +651,14 @@ pub trait IssueStore {
         self.list()
     }
 
+    /// [`IssueStore::list_open`] read from the backend now, never served from a
+    /// cache: for a write that computes from the board (a merged column's
+    /// order), where an issue the cache hasn't seen yet makes the result wrong
+    /// for good, not just late. The default suits every uncached store.
+    fn list_open_live(&self) -> Result<Vec<IssueFile>> {
+        self.list_open()
+    }
+
     /// Only the terminal history — the `done`/`canceled` cards the Kanban's
     /// terminal columns and `issue list --status done|canceled` render.
     ///

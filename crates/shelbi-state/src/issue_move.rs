@@ -237,8 +237,7 @@ fn merged_position(split: &SplitStore, tf: &IssueFile) -> Option<u32> {
     if is_terminal_column(&tf.task.column) {
         return None;
     }
-    let column = split.list_in_status(&tf.task.column).ok()?;
-    column.iter().position(|c| c.task.id == tf.task.id).map(|p| p as u32)
+    split.position_in_column(&tf.task.id, &tf.task.column).ok()?.map(|p| p as u32)
 }
 
 /// The local issue's params as a tracker carries them: without the
@@ -461,8 +460,9 @@ pub fn workflow_move_candidates(project: &str, workflow: &str, to: HomeTarget) -
                 .is_some_and(|s| matches!(s.category, StatusCategory::Done | StatusCategory::Archived))
     };
     let store = crate::issue_store_for(project)?;
+    // Live: an issue that changed homes a moment ago is a candidate too.
     Ok(store
-        .list_open()?
+        .list_open_live()?
         .into_iter()
         .filter(|tf| tf.task.workflow.as_deref().unwrap_or(&default) == workflow)
         .filter(|tf| !to.holds(&tf.home) && !closed(&tf.task.column))

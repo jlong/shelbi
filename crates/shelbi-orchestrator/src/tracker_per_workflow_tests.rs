@@ -368,6 +368,20 @@ fn a_mixed_board_on_linear_end_to_end() {
     );
 }
 
+/// Move these N issues finds an issue the process cache hasn't seen yet.
+#[test]
+fn a_bulk_move_includes_an_issue_newer_than_the_cached_board() {
+    let _home = crate::test_lock::isolated_home();
+    shelbi_state::linear_store::clear_linear_caches_for_test();
+    let sim = Sim::new();
+    let _guard = sim.install();
+    write_project("issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n");
+    sim.seed("Old", "state-backlog", 1.0, json!({}));
+    assert_eq!(ids(&store().list_open().unwrap()), ["eng-1"], "the cache is warm");
+    sim.seed("New", "state-backlog", 2.0, json!({}));
+    assert_eq!(bulk_move("default", IssueHomeTarget::Local).moved, ["eng-1", "eng-2"]);
+}
+
 #[test]
 fn a_mixed_board_on_github_end_to_end() {
     let _home = crate::test_lock::isolated_home();

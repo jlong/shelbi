@@ -47,6 +47,18 @@ fn rank(project: &str, id: &str) -> Option<f64> {
     crate::load_task(project, id).unwrap().task.rank()
 }
 
+/// The Linear team behind the process cache, whose background refresh can't
+/// run (it builds a store from a backend with none), so a stale board stays
+/// stale: what a loaded machine does for a moment, held still.
+fn cached_store(env: &LinearEnv) -> SplitStore {
+    let linear = LinearStore::with_client("p", LinearConnection::for_team("ENG"), env.sim.client());
+    let cfg = shelbi_core::IssueTrackerConfig {
+        backend: shelbi_core::IssueTrackerBackend::Jira,
+        ..Default::default()
+    };
+    SplitStore::new("p", Box::new(crate::issue_cache::CachedIssueStore::new(Box::new(linear), "p", &cfg)))
+}
+
 // --- rank planning ---------------------------------------------------------------
 
 #[test]
@@ -84,6 +96,47 @@ fn merged_order_puts_unranked_local_cards_after_every_ranked_one() {
         [0, 1, 2],
         "priorities restamped in merged order"
     );
+}
+
+#[test]
+fn a_local_card_is_placed_around_tracker_cards_the_cache_has_not_seen() {
+    let env = linear_env();
+    env.sim.seed("One", "state-todo", 1000.0, json!({}));
+    let store = cached_store(&env);
+    assert_eq!(column(&store, &Column::todo()), ["eng-1"], "the cache is warm");
+
+    // A card lands at the bottom in Linear; the new local card goes after it.
+    env.sim.seed("Two", "state-todo", 2000.0, json!({}));
+    store.add(spec("mine", Column::todo(), false)).unwrap();
+    assert_eq!(column(&env.store(), &Column::todo()), ["eng-1", "eng-2", "mine"]);
+
+    // One lands at the top; the local card still goes above it.
+    env.sim.seed("Three", "state-todo", -1000.0, json!({}));
+    store.set_priority("mine", PrioMove::Set(0)).unwrap();
+    assert_eq!(column(&env.store(), &Column::todo()), ["mine", "eng-3", "eng-1", "eng-2"]);
+
+    // And a local card moved into the column goes to its end.
+    env.sim.seed("Four", "state-todo", 3000.0, json!({}));
+    store.add(spec("other", Column::backlog(), false)).unwrap();
+    store.move_status("other", &Column::todo(), "user:cli").unwrap();
+    assert_eq!(column(&env.store(), &Column::todo()), ["mine", "eng-3", "eng-1", "eng-2", "eng-4", "other"]);
+
+    // The write's own read is what the next cached read serves.
+    assert_eq!(column(&store, &Column::todo()), column(&env.store(), &Column::todo()));
+}
+
+#[test]
+fn a_local_card_is_ordered_by_the_last_known_board_when_the_tracker_is_down() {
+    let env = linear_env();
+    env.sim.seed("One", "state-todo", 1000.0, json!({}));
+    let store = cached_store(&env);
+    store.add(spec("mine", Column::todo(), false)).unwrap();
+    // Every try of the live read times out.
+    for _ in 0..2 {
+        env.sim.fault("Issues", crate::linear_store::tests::Fault::Timeout);
+    }
+    store.set_priority("mine", PrioMove::Top).unwrap();
+    assert_eq!(column(&env.store(), &Column::todo()), ["mine", "eng-1"]);
 }
 
 // --- a Linear project --------------------------------------------------------------

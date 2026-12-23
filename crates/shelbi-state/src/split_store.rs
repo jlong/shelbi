@@ -25,7 +25,9 @@
 //! `priority` 0..N in that order, so a caller that sorts by `priority` sees it.
 //! Moving a tracker card writes the tracker's own order and then re-anchors
 //! the local cards between the same neighbours, so a GitHub renumber (which
-//! rewrites the whole column to 0..N) doesn't move them.
+//! rewrites the whole column to 0..N) doesn't move them. A write computes that
+//! order from a live read of the tracker, not the process cache: a rank
+//! placed around a card the cache doesn't have yet stays wrong once it shows.
 //!
 //! **One id namespace (D8).** An id lives in at most one half. If both hold
 //! one (only possible through edits made outside Shelbi), the local issue wins
@@ -93,11 +95,32 @@ impl SplitStore {
         }
     }
 
+    /// The tracker's cards in `status`, read live. When the tracker can't be
+    /// read, its last known ones, so a local card can still be ordered offline.
+    fn tracker_column(&self, status: &Column) -> Result<Vec<IssueFile>> {
+        if is_terminal_column(status) {
+            return self.tracker.list_in_status(status);
+        }
+        match self.tracker.list_open_live() {
+            Ok(board) => Ok(board.into_iter().filter(|tf| tf.task.column == *status).collect()),
+            Err(e) => {
+                tracing::warn!(project = %self.project, error = %e, "ordering by the last known tracker board");
+                self.tracker.list_in_status(status)
+            }
+        }
+    }
+
+    /// `id`'s place in its merged column, from a live read.
+    pub(crate) fn position_in_column(&self, id: &str, status: &Column) -> Result<Option<usize>> {
+        Ok(self.column_cards(status)?.iter().position(|c| c.tf.task.id == id))
+    }
+
     /// One column, both halves, in merged order (priorities not restamped:
-    /// each card keeps the value its order is computed from).
+    /// each card keeps the value its order is computed from), for a write to
+    /// compute from.
     fn column_cards(&self, status: &Column) -> Result<Vec<Card>> {
         let local = self.local.list_in_status(status)?;
-        let tracker = self.tracker.list_in_status(status)?;
+        let tracker = self.tracker_column(status)?;
         let local_ids: HashSet<String> = local.iter().map(|tf| tf.task.id.clone()).collect();
         let mut cards: Vec<Card> = local.into_iter().map(Card::local).collect();
         cards.extend(
@@ -260,21 +283,21 @@ impl SplitStore {
                 spec.id
             )));
         }
-        let ranked = self
-            .column_cards(&spec.column)?
-            .iter()
-            .any(|c| c.key.is_some() || c.tf.task.rank().is_some());
-        if !ranked {
+        if is_terminal_column(&spec.column) {
+            // History has no order to join.
+            return Ok(crate::Added::plain(self.local.add(spec)?));
+        }
+        let mut cards = self.column_cards(&spec.column)?;
+        if !cards.iter().any(|c| c.key.is_some() || c.tf.task.rank().is_some()) {
             // Nothing in the column is ranked: a plain local add, as on a
             // project with no tracker.
             return Ok(crate::Added::plain(self.local.add(spec)?));
         }
-        let position = spec.priority.take();
-        let column = spec.column.clone();
+        let at = spec.priority.take().map_or(cards.len(), |p| (p as usize).min(cards.len()));
         let mut issue = self.local.add(spec)?;
-        self.place_local_at_end(&issue.id, &column)?;
-        if let Some(p) = position {
-            self.set_priority(&issue.id, PrioMove::Set(p))?;
+        if let Some(tf) = self.local.get(&issue.id)? {
+            cards.insert(at, Card::local(tf));
+            self.anchor_local_ranks(&cards)?;
         }
         if let Some(tf) = self.local.get(&issue.id)? {
             issue = tf.task;
@@ -544,6 +567,10 @@ impl IssueStore for SplitStore {
         // Open only on both sides: the terminal lanes come from
         // `closed_page`, so a local done card here would show twice.
         Ok(merge_halves(local_open(&self.project)?, self.tracker.list_open()?))
+    }
+
+    fn list_open_live(&self) -> Result<Vec<IssueFile>> {
+        Ok(merge_halves(local_open(&self.project)?, self.tracker.list_open_live()?))
     }
 
     fn list_closed(&self) -> Result<Vec<IssueFile>> {
