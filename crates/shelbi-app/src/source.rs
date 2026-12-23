@@ -50,7 +50,8 @@ use shelbi_state::workflow_config::WorkflowConfig;
 use shelbi_state::{ErrorLogEntry, LayoutEvent, ZenModeState};
 
 pub use answers::{
-    ResultOpenInfo, ResultRound, ReviewOpenInfo, ReviewOpenTarget, ReviewSlot, ReviewSlotOccupant, WorkspaceDetails,
+    FolderReview, ResultOpenInfo, ResultRound, ReviewOpenInfo, ReviewOpenTarget, ReviewSlot, ReviewSlotOccupant,
+    WorkspaceDetails,
 };
 
 use crate::activity::{ActivityData, ProjectInfo};

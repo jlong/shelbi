@@ -97,12 +97,14 @@ pub enum ReviewOpenTarget {
     /// The task hands off a written result (its workflow says `produces:
     /// result`, or reads as one and a result was saved): it opens straight
     /// away, with no review slot and no Review agent, even when its status is
-    /// tagged `review` (`Plans/standalone-project-workflows.md` §3).
+    /// tagged `review` (`Plans/standalone-project-workflows.md` §3). So does
+    /// every issue of a project with No Git, whose changes are already in its
+    /// folder (§9).
     Result(ResultOpenInfo),
 }
 
-/// A result issue's review, as the hub keeps it: the issue and every saved
-/// round of its result.
+/// A result issue's review, as the hub keeps it: the issue, every saved
+/// round of its result, and with No Git the files it changed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResultOpenInfo {
@@ -112,6 +114,26 @@ pub struct ResultOpenInfo {
     /// Every saved round, oldest first. Empty when none was handed off (a
     /// card moved into review by hand).
     pub rounds: Vec<ResultRound>,
+    /// The issue hands off changes, so a result is shown when there is one
+    /// and not missed when there isn't.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub result_optional: bool,
+    /// What the issue changed in the folder of a project with No Git.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderReview>,
+}
+
+/// The folder a No Git issue worked in and what it changed there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderReview {
+    /// The folder, on the hub's machine.
+    pub path: String,
+    /// `path` as the hub's user reads it (`~/Work/handbook`).
+    pub label: String,
+    /// `None` when nothing was recorded for the issue (it never started in
+    /// the folder, say).
+    pub changes: Option<shelbi_state::folder_listing::FolderChanges>,
 }
 
 /// One saved round of an issue's result (`shelbi_state::SavedResult`), as a
@@ -240,6 +262,19 @@ mod tests {
         let at = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z").unwrap().to_utc();
         let target = ReviewOpenTarget::Result(ResultOpenInfo {
             task: None,
+            result_optional: true,
+            folder: Some(FolderReview {
+                path: "/w".into(),
+                label: "~/w".into(),
+                changes: Some(shelbi_state::folder_listing::FolderChanges {
+                    total: 1,
+                    files: vec![shelbi_state::folder_listing::Change {
+                        path: "a.md".into(),
+                        kind: shelbi_state::folder_listing::ChangeKind::Deleted,
+                    }],
+                    gave_up: false,
+                }),
+            }),
             rounds: vec![ResultRound {
                 round: 1,
                 outcome: shelbi_core::ResultOutcome::Failed,

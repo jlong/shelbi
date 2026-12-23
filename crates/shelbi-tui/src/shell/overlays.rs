@@ -91,6 +91,8 @@ pub enum OverlayEvent {
     ResultSendBack { task_id: String },
     /// A result review's Open Workspace: show this workspace.
     ResultOpenWorkspace(String),
+    /// A No Git issue's Open Folder: show this folder in the file manager.
+    ResultOpenFolder(String),
     /// A result's `docs:` link: the Documentation, at this path.
     OpenDocPath(String),
     /// A result's link that is neither a URL nor a doc: copy it.
@@ -755,6 +757,7 @@ fn result_event(task_id: &str, effect: shelbi_app::review::result::ResultEffect)
         ResultEffect::Accept => OverlayEvent::ResultAccept { task_id },
         ResultEffect::SendBack => OverlayEvent::ResultSendBack { task_id },
         ResultEffect::OpenWorkspace(name) => OverlayEvent::ResultOpenWorkspace(name),
+        ResultEffect::OpenFolder(path) => OverlayEvent::ResultOpenFolder(path),
         ResultEffect::OpenLink(LinkTarget::Url(url)) => OverlayEvent::OpenUrl(url),
         ResultEffect::OpenLink(LinkTarget::Doc(path)) => OverlayEvent::OpenDocPath(path),
         ResultEffect::OpenLink(LinkTarget::Text(text)) => OverlayEvent::CopyText(text),
@@ -874,8 +877,7 @@ mod tests {
                 shelbi_app::review::result::ResultInfo {
                     task_id: "t-1".into(),
                     title: "Deploy".into(),
-                    task: None,
-                    rounds: Vec::new(),
+                    ..Default::default()
                 },
             )),
         ]

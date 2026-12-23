@@ -8,6 +8,10 @@
 //! its links, with Accept, Send Back… and Open Workspace. There is no diff,
 //! branch or pull request row.
 //!
+//! Every issue of a project with No Git opens here too (§9): the card lists
+//! the files it changed in the project's folder, with Open Folder, under the
+//! result when the worker wrote one.
+//!
 //! The model is the shared [`ResultReview`] (its controls, keys, rounds and
 //! the failed-accept confirm); this view draws it and reports what the user
 //! asked for as a [`ResultEvent`] the window carries out.
@@ -15,8 +19,9 @@
 use gpui::{div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Window};
 use gpui_kit::base::text::TextViewState;
 use shelbi_app::command::CommandKind;
+use shelbi_app::diff::FileStatus;
 use shelbi_app::review::result::{
-    LinkTarget, OutcomeTone, ResultControl, ResultEffect, ResultInfo, ResultReview, ACCEPT_FAILED_QUESTION,
+    ChangedFiles, LinkTarget, OutcomeTone, ResultControl, ResultEffect, ResultInfo, ResultReview, ACCEPT_FAILED_QUESTION,
 };
 
 use crate::keys::chord_from_keystroke;
@@ -25,6 +30,10 @@ use crate::theme::Theme;
 
 /// The card's widest: a reading measure, centered in a wider main area.
 const MAX_WIDTH: f32 = 760.0;
+
+/// The changed files' tallest: a longer list scrolls in its own box, so the
+/// note under it and the buttons stay in view.
+const FILES_MAX_H: f32 = 360.0;
 
 /// What the card asks the window to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +44,8 @@ pub enum ResultEvent {
     Command(CommandKind),
     /// Show this workspace.
     OpenWorkspace(String),
+    /// Show this folder, on the hub's machine, in the file manager.
+    OpenFolder(String),
     OpenUrl(String),
     /// The project's doc at this path.
     OpenDoc(String),
@@ -113,6 +124,7 @@ impl ResultReviewView {
                 reason: String::new(),
             })),
             ResultEffect::OpenWorkspace(name) => Some(ResultEvent::OpenWorkspace(name)),
+            ResultEffect::OpenFolder(path) => Some(ResultEvent::OpenFolder(path)),
             ResultEffect::OpenLink(LinkTarget::Url(url)) => Some(ResultEvent::OpenUrl(url)),
             ResultEffect::OpenLink(LinkTarget::Doc(path)) => Some(ResultEvent::OpenDoc(path)),
             ResultEffect::OpenLink(LinkTarget::Text(text)) => Some(ResultEvent::Copy(text)),
@@ -178,6 +190,7 @@ fn control_id(control: ResultControl) -> SharedString {
         ResultControl::Accept => "result-accept".into(),
         ResultControl::SendBack => "result-send-back".into(),
         ResultControl::OpenWorkspace => "result-open-workspace".into(),
+        ResultControl::OpenFolder => "result-open-folder".into(),
         ResultControl::AcceptAnyway => "result-accept-anyway".into(),
         ResultControl::Cancel => "result-cancel".into(),
     }
@@ -193,6 +206,74 @@ fn button_kind(control: ResultControl) -> ButtonKind {
     }
 }
 
+/// The files a No Git issue changed: the heading with the folder at its
+/// right, one row a file in the diff's letters and colors, and the note.
+fn changed_files(files: ChangedFiles, theme: &Theme) -> impl IntoElement {
+    let colors = crate::theme::diff::DiffColors::of(theme);
+    let muted = theme.muted;
+    let listed = !files.files.is_empty();
+    div()
+        .debug_selector(|| "result-files".into())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap_4()
+                .child(div().flex_none().type_style(Type::BaseSemibold).text_color(theme.text_loud).child(files.heading))
+                .child(
+                    div()
+                        .debug_selector(|| "result-files-folder".into())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .text_color(muted)
+                        .child(format!("Already in {}", files.folder)),
+                ),
+        )
+        .when(listed, |d| {
+            d.child(
+                div()
+                    .id("result-files-list")
+                    .max_h(px(FILES_MAX_H))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(files.files.into_iter().enumerate().map(|(n, file)| {
+                        let color = match file.status {
+                            FileStatus::Added => colors.add,
+                            FileStatus::Deleted => colors.del,
+                            FileStatus::Modified | FileStatus::Renamed => theme.gray,
+                        };
+                        div()
+                            .debug_selector(move || format!("result-file-{n}"))
+                            .flex()
+                            .flex_none()
+                            .flex_row()
+                            .gap_2()
+                            .px_2()
+                            .child(div().flex_none().w(px(14.0)).text_color(color).child(file.status.letter().to_string()))
+                            .child(div().flex_1().min_w_0().text_color(theme.foreground).child(file.path))
+                    }))
+                    .children(files.more.map(|more| div().flex_none().px_2().text_color(muted).child(more))),
+            )
+        })
+        .when(!files.note.is_empty(), |d| {
+            d.child(
+                div()
+                    .debug_selector(|| "result-files-note".into())
+                    .type_style(Type::Small)
+                    .text_color(muted)
+                    .child(files.note),
+            )
+        })
+}
+
 impl Render for ResultReviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
@@ -200,7 +281,10 @@ impl Render for ResultReviewView {
         let focus = self.review.focus();
         let now = chrono::Utc::now();
         let tone = tone_color(self.review.tone(), &theme);
-        let body = self.body_state(cx);
+        // An issue that handed off changes alone has no result part.
+        let shows_result = self.review.shows_result();
+        let body = shows_result.then(|| self.body_state(cx));
+        let files = self.review.changed_files().map(|files| changed_files(files, &theme));
 
         // The header: outcome, who and when; the round, with its steppers.
         let byline = self.review.byline(now);
@@ -301,7 +385,7 @@ impl Render for ResultReviewView {
         let held = self.review.is_deciding();
         let buttons = self.review.buttons().into_iter().map(|control| {
             let id = control_id(control);
-            let inert = held && control != ResultControl::OpenWorkspace;
+            let inert = held && control.decides();
             if inert {
                 style::disabled_button(id, control.label(), button_kind(control), ButtonSize::Base, &theme)
                     .debug_selector(move || format!("{}", control_id(control)))
@@ -325,15 +409,16 @@ impl Render for ResultReviewView {
                     .text_color(theme.text_loud)
                     .child(self.review.title().to_string()),
             )
-            .child(header)
+            .when(shows_result, |d| d.child(header))
             .children(description)
-            .child(
+            .children(body.map(|body| {
                 div()
                     .debug_selector(|| "result-body".into())
                     .text_color(theme.foreground)
-                    .child(crate::views::markdown::body_with_state(&body, &theme, None, None)),
-            )
+                    .child(crate::views::markdown::body_with_state(&body, &theme, None, None))
+            }))
             .children(link_rows)
+            .children(files)
             .children(note.map(|line| {
                 div()
                     .debug_selector(|| "result-note".into())

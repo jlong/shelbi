@@ -848,3 +848,101 @@ fn no_diff_opens_and_no_branch_is_read() {
         crate::poller::publish_branch_for_hand_move(&p, &shelbi_core::default_workflow(), &moved).unwrap();
     });
 }
+
+/// An issue in review opens as a card with no review slot, listing what it
+/// changed in the folder: none of Shelbi's own files, and nothing another issue
+/// changed while this one was in review.
+#[test]
+fn a_review_lists_what_the_issue_changed_in_the_folder() {
+    use shelbi_app::source::ReviewOpenTarget;
+    use shelbi_app::view::ReviewState;
+    use shelbi_state::folder_listing::{ChangeKind, Moment};
+    in_each_folder(|f| {
+        let p = f.project();
+        let (local, dev) = (p.machine("local").unwrap(), p.workspace("dev").unwrap());
+        let in_review = |id: &str, workflow: &str| {
+            let issue = Issue { assigned_to: Some("dev".into()), column: Column::review(), ..issue(id, workflow) };
+            shelbi_state::save_task(PROJECT, &issue, "body").unwrap();
+            issue
+        };
+        let list = |id: &str, moment| crate::folder::record_listing(&p, dev, local, id, moment);
+        let open = |id: &str| match crate::review_session::review_open_target(PROJECT, id).unwrap() {
+            ReviewOpenTarget::Result(info) => info,
+            other => panic!("a card, not {other:?}"),
+        };
+        let files = |id: &str| -> Vec<(String, ChangeKind)> {
+            let changes = open(id).folder.unwrap().changes.unwrap();
+            assert_eq!(changes.total, changes.files.len());
+            changes.files.into_iter().map(|c| (c.path, c.kind)).collect()
+        };
+        let row = |issue: &Issue| {
+            let queue = vec![shelbi_state::load_task(PROJECT, &issue.id).unwrap()];
+            let row = crate::sidebar_model::split_reviews(PROJECT, queue).remove(0);
+            assert_eq!((row.state, row.location), (ReviewState::Serving, None), "it needs no slot");
+            row.result.unwrap().line()
+        };
+
+        // Moved into review by hand without ever starting: there is no list.
+        let edit = in_review("edit", "task");
+        let info = open("edit");
+        assert!(info.result_optional && info.rounds.is_empty());
+        let folder = info.folder.unwrap();
+        assert_eq!((folder.path.as_str(), folder.changes), (f.folder.to_str().unwrap(), None));
+        assert_eq!(row(&edit), "Changes not listed");
+
+        list("edit", Moment::Start);
+        LiveOps.materialize(&p, local, dev).unwrap();
+        deploy_like_a_dispatch(&p, "dev");
+        // The dispatch above made the project's `agents/`, with only the
+        // developer in it. The workflows name this one too.
+        let orchestrator = shelbi_state::agent_skills_dir(PROJECT, "orchestrator").unwrap();
+        write(orchestrator.parent().unwrap(), "instructions.md", "Hand out the work.\n");
+        write(&f.folder, "onboarding/checklist.md", "- [x] laptop\n- [ ] badge\n");
+        write(&f.folder, "onboarding/laptop-setup.md", "new\n");
+        std::fs::remove_file(f.folder.join("onboarding/old-checklist.md")).unwrap();
+        // Moved to review by hand: the move lists the folder, as a ready
+        // handoff does.
+        crate::poller::publish_branch_for_hand_move(&p, &shelbi_core::default_workflow(), &edit).unwrap();
+        let round_one = [
+            ("onboarding/checklist.md".to_string(), ChangeKind::Modified),
+            ("onboarding/laptop-setup.md".to_string(), ChangeKind::Added),
+            ("onboarding/old-checklist.md".to_string(), ChangeKind::Deleted),
+        ];
+        assert_eq!(files("edit"), round_one);
+        assert_eq!(row(&edit), "3 files changed");
+
+        // Another issue takes the folder, then this one is sent back.
+        list("other", Moment::Start);
+        write(&f.folder, "travel.md", "the other issue's\n");
+        list("other", Moment::Handoff);
+        list("edit", Moment::Start);
+        write(&f.folder, "onboarding/badge.md", "round two\n");
+        list("edit", Moment::Handoff);
+        let mut both = round_one.to_vec();
+        both.insert(0, ("onboarding/badge.md".to_string(), ChangeKind::Added));
+        assert_eq!(files("edit"), both);
+
+        // A result the worker wrote takes the row's line.
+        let wrote = shelbi_core::IssueResult::parse("Split the checklist.\n").unwrap();
+        shelbi_state::save_result(PROJECT, "edit", Some("dev"), &wrote).unwrap();
+        assert_eq!(row(&edit), "✓ Split the checklist.");
+        assert_eq!(open("edit").rounds.len(), 1);
+
+        // An issue that hands off a result has files to show only if it
+        // changed some.
+        let look = in_review("look-up", "plan");
+        list("look-up", Moment::Start);
+        list("look-up", Moment::Handoff);
+        let info = open("look-up");
+        assert_eq!((info.result_optional, info.folder), (false, None));
+        assert_eq!(row(&look), "No result yet");
+        write(&f.folder, "stray.md", "oops\n");
+        list("look-up", Moment::Handoff);
+        assert_eq!(files("look-up"), [("stray.md".to_string(), ChangeKind::Added)]);
+
+        // A workflow that can't be loaded doesn't send it looking for a slot.
+        std::fs::remove_dir_all(orchestrator.parent().unwrap()).unwrap();
+        shelbi_state::load_workflow(PROJECT, "task").unwrap_err();
+        assert_eq!(files("edit"), both);
+    });
+}

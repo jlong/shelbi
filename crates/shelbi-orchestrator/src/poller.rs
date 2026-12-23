@@ -5185,15 +5185,18 @@ pub(crate) fn publish_branch_for_hand_move(
     task: &shelbi_core::Issue,
 ) -> std::result::Result<(), String> {
     use crate::workspace::PushOutcome;
-    if project.no_git() {
-        return Ok(());
-    }
     let Some(workspace) = task.assigned_to.as_deref().and_then(|name| project.workspace(name)) else {
         return Ok(());
     };
     let Some(machine) = project.machine(&workspace.machine) else {
         return Ok(());
     };
+    // With No Git the changes are already in the folder: only list them, for
+    // the review, as a ready handoff does.
+    if project.no_git() {
+        crate::folder::record_listing(project, workspace, machine, &task.id, shelbi_state::folder_listing::Moment::Handoff);
+        return Ok(());
+    }
     let host = &machine.host();
     let worktree = crate::workspace::workspace_worktree(machine, workspace);
     let branch = crate::branch::branch_name_for_task(project, Some(workflow), task)

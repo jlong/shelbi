@@ -176,12 +176,11 @@ fn remove_empty_shelbi_dirs(folder: &Path) {
     let _ = std::fs::remove_dir(shelbi);
 }
 
-/// Save what the folder holds for `task_id` at `moment`, when `workspace` is
-/// the folder workspace (`shelbi_state::folder_listing`). The start listing
-/// is taken once, when the issue first starts in the folder, so a bounced
-/// issue's review still shows everything it changed; the handoff listing is
-/// the latest. Shelbi's own additions to the folder aren't listed.
-/// Best-effort: a listing that can't be saved never holds up the issue.
+/// List what the folder holds as `task_id` starts or is handed off, when
+/// `workspace` is the folder workspace (`shelbi_state::folder_listing`). The
+/// review shows what differs ([`review`]). Shelbi's own additions to the folder
+/// aren't listed. Best-effort: a listing that can't be saved never holds up the
+/// issue.
 pub(crate) fn record_listing(
     project: &Project,
     workspace: &WorkspaceSpec,
@@ -193,22 +192,59 @@ pub(crate) fn record_listing(
     if project.folder_workspace().is_none_or(|f| f.name != workspace.name) || !machine.host().is_local() {
         return;
     }
-    if moment == Moment::Start && matches!(listing::load(&project.name, task_id, moment), Ok(Some(_))) {
-        return;
-    }
     let folder = &machine.work_dir;
-    let ours: Vec<String> = footprint::recorded(folder).into_iter().filter(|r| !r.ends_with('/')).collect();
-    let skip = |path: &str| {
-        path == crate::workspace::WORKTREE_SETTINGS_LOCAL_REL
-            || ours.iter().any(|r| path == r || path.strip_prefix(r.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    let scan = || {
+        let ours: Vec<String> = footprint::recorded(folder).into_iter().filter(|r| !r.ends_with('/')).collect();
+        let skip = |path: &str| {
+            path == crate::workspace::WORKTREE_SETTINGS_LOCAL_REL
+                || ours.iter().any(|r| path == r || path.strip_prefix(r.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        };
+        let taken = listing::scan(folder, &skip);
+        if taken.gave_up {
+            tracing::info!(project = %project.name, task = task_id, "the folder has more than {} files, so it isn't listed", listing::MAX_FILES);
+        }
+        taken
     };
-    let taken = listing::scan(folder, &skip);
-    if taken.gave_up {
-        tracing::info!(project = %project.name, task = task_id, "the folder has more than {} files, so it isn't listed", listing::MAX_FILES);
-    }
-    if let Err(e) = listing::save(&project.name, task_id, moment, &taken) {
+    let saved = match moment {
+        Moment::Start => listing::begin(&project.name, task_id, scan),
+        Moment::Handoff => listing::finish(&project.name, task_id, scan),
+    };
+    if let Err(e) = saved {
         tracing::warn!(project = %project.name, task = task_id, error = %e, "saving the folder listing failed");
     }
+}
+
+/// What `task_id` had changed in the folder at its latest handoff. `None` when
+/// nothing was recorded, or what was can't be read.
+pub(crate) fn changes(project: &Project, task_id: &str) -> Option<shelbi_state::folder_listing::FolderChanges> {
+    shelbi_state::folder_listing::load_changes(&project.name, task_id).unwrap_or_else(|e| {
+        tracing::warn!(project = %project.name, task = task_id, error = %e, "couldn't read what the issue changed in the folder");
+        None
+    })
+}
+
+/// The changed files the review of `task_id` shows, in a project with No Git.
+/// An issue that hands off a result isn't meant to change any, so its review
+/// has them only when it did, or when the folder was too big to tell
+/// (`expected` is false).
+pub(crate) fn review(project: &Project, task_id: &str, expected: bool) -> Option<shelbi_app::source::FolderReview> {
+    if !project.no_git() {
+        return None;
+    }
+    // The folder workspace may have been removed since: the folder is there.
+    let machine = project
+        .folder_workspace()
+        .and_then(|w| project.machine(&w.machine))
+        .or_else(|| project.machines.iter().find(|m| m.host().is_local()))?;
+    let changes = changes(project, task_id);
+    if !expected && !changes.as_ref().is_some_and(|c| c.total > 0 || c.gave_up) {
+        return None;
+    }
+    Some(shelbi_app::source::FolderReview {
+        path: machine.work_dir.to_string_lossy().into_owned(),
+        label: shelbi_app::settings::summary::display_path(&machine.work_dir),
+        changes,
+    })
 }
 
 /// The directory an agent works in, by who owns what is in it. Everything that

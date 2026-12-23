@@ -15,6 +15,23 @@
 //! └──────────────────────────────────────────────────────────┘
 //! ```
 //!
+//! An issue of a project with No Git lists the files it changed in the
+//! project's folder (§9), under its result or, with none, in its place:
+//!
+//! ```text
+//! ┌ Update the onboarding checklist ─────────────────────────┐
+//! │ Changed files · 3               Already in ~/Work/handbook │
+//! │                                                          │
+//! │   M  onboarding/checklist.md                             │
+//! │   A  onboarding/laptop-setup.md                          │
+//! │   D  onboarding/old-checklist.md                         │
+//! │                                                          │
+//! │ Includes any edits you made while this was in progress.  │
+//! │                                                          │
+//! │ [ Accept ]   [ Send Back… ]   [ Open Folder ]             │
+//! └──────────────────────────────────────────────────────────┘
+//! ```
+//!
 //! The model is the shared [`ResultReview`]: its controls, keys, rounds and
 //! the failed-accept confirm. This file draws it and maps clicks; the wheel
 //! and the page keys scroll the text.
@@ -27,7 +44,10 @@ use ratatui::{
     widgets::Paragraph,
     Frame,
 };
-use shelbi_app::review::result::{ResultControl, ResultEffect, ResultReview, ACCEPT_FAILED_QUESTION};
+use shelbi_app::diff::FileStatus;
+use shelbi_app::review::result::{
+    ChangedFiles, ResultControl, ResultEffect, ResultReview, ACCEPT_FAILED_QUESTION,
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::palette;
@@ -126,26 +146,14 @@ impl ResultCard {
             return;
         }
         let width = inner.width as usize;
-        let now = chrono::Utc::now();
-        let tone = outcome_color(self.review.outcome());
-
-        // The header: outcome, who and when, and the round at the right.
-        let mut left = vec![Span::styled(
-            self.review.heading(),
-            Style::default().fg(tone).add_modifier(Modifier::BOLD),
-        )];
-        let byline = self.review.byline(now);
-        if !byline.is_empty() {
-            left.push(Span::styled(format!(" · {byline}"), Style::default().fg(palette().muted)));
-        }
-        let round = round_text(&self.review);
-        let used: usize = left.iter().map(|s| s.content.width()).sum();
-        let pad = width.saturating_sub(used + round.width());
-        if !round.is_empty() && pad > 0 {
-            left.push(Span::raw(" ".repeat(pad)));
-            left.push(Span::styled(round, Style::default().fg(palette().muted)));
-        }
-        f.render_widget(Paragraph::new(Line::from(left)), Rect { height: 1, ..inner });
+        // The header: the result's, or with no result the changed files'.
+        let files = self.review.changed_files();
+        let shows_result = self.review.shows_result();
+        let header = match &files {
+            Some(files) if !shows_result => files_heading(files, width),
+            _ => self.result_heading(width),
+        };
+        f.render_widget(Paragraph::new(header), Rect { height: 1, ..inner });
 
         // The bottom: the confirm's question or a status line, then the
         // buttons.
@@ -166,7 +174,8 @@ impl ResultCard {
         }
         self.render_buttons(f, Rect { y: buttons_y, height: 1, ..inner });
 
-        // The scrolled text: the description link, the result, the links.
+        // The scrolled text: the description link, the result, the links, the
+        // changed files.
         let top = inner.y + 2;
         let height = text_bottom.saturating_sub(top);
         self.page = height;
@@ -182,8 +191,10 @@ impl ResultCard {
             ));
             lines.push((Line::raw(""), None));
         }
-        for line in crate::markdown::render_note(self.review.text(), width) {
-            lines.push((line, None));
+        if shows_result {
+            for line in crate::markdown::render_note(self.review.text(), width) {
+                lines.push((line, None));
+            }
         }
         let links = self.review.links();
         if !links.is_empty() {
@@ -200,6 +211,13 @@ impl ResultCard {
                     Some(control),
                 ));
             }
+        }
+        if let Some(files) = &files {
+            if shows_result {
+                lines.push((Line::raw(""), None));
+                lines.push((files_heading(files, width), None));
+            }
+            lines.extend(files_lines(files, width).into_iter().map(|l| (l, None)));
         }
         self.lines = lines.len() as u16;
         // Keep a focused control in view.
@@ -226,6 +244,26 @@ impl ResultCard {
         }
     }
 
+    /// The result's header: outcome, who and when, and the round at the right.
+    fn result_heading(&self, width: usize) -> Line<'static> {
+        let mut left = vec![Span::styled(
+            self.review.heading(),
+            Style::default().fg(outcome_color(self.review.outcome())).add_modifier(Modifier::BOLD),
+        )];
+        let byline = self.review.byline(chrono::Utc::now());
+        if !byline.is_empty() {
+            left.push(Span::styled(format!(" · {byline}"), Style::default().fg(palette().muted)));
+        }
+        let round = round_text(&self.review);
+        let used: usize = left.iter().map(|s| s.content.width()).sum();
+        let pad = width.saturating_sub(used + round.width());
+        if !round.is_empty() && pad > 0 {
+            left.push(Span::raw(" ".repeat(pad)));
+            left.push(Span::styled(round, Style::default().fg(palette().muted)));
+        }
+        Line::from(left)
+    }
+
     fn render_buttons(&mut self, f: &mut Frame, row: Rect) {
         let focus = self.review.focus();
         let held = self.review.is_deciding();
@@ -238,7 +276,7 @@ impl ResultCard {
             }
             let label = format!("[ {} ]", control.label());
             let w = label.width() as u16;
-            let inert = held && control != ResultControl::OpenWorkspace;
+            let inert = held && control.decides();
             let style = if inert {
                 Style::default().fg(palette().muted)
             } else {
@@ -261,6 +299,66 @@ pub(crate) fn outcome_color(outcome: Option<shelbi_core::ResultOutcome>) -> rata
         OutcomeTone::Warning => palette().ansi_yellow,
         OutcomeTone::Error => palette().ansi_red,
         OutcomeTone::Muted => palette().muted,
+    }
+}
+
+/// `Changed files · 3`, with where they are at the right when it fits.
+fn files_heading(files: &ChangedFiles, width: usize) -> Line<'static> {
+    const PLACE: &str = "Already in ";
+    let heading = Span::styled(
+        files.heading.clone(),
+        Style::default().fg(palette().white).add_modifier(Modifier::BOLD),
+    );
+    let used = files.heading.width();
+    // Two columns between them, and enough of the folder to tell it by.
+    let room = width.saturating_sub(used + 2 + PLACE.len());
+    if room < files.folder.width().min(12) {
+        return Line::from(heading);
+    }
+    let place = format!("{PLACE}{}", truncate_start(&files.folder, room));
+    let pad = width.saturating_sub(used + place.width());
+    Line::from(vec![
+        heading,
+        Span::raw(" ".repeat(pad)),
+        Span::styled(place, Style::default().fg(palette().muted)),
+    ])
+}
+
+/// The changed files, `M  onboarding/checklist.md` each, and the line under
+/// them, wrapped.
+fn files_lines(files: &ChangedFiles, width: usize) -> Vec<Line<'static>> {
+    const INDENT: usize = 5;
+    let mut out: Vec<Line<'static>> = files
+        .files
+        .iter()
+        .map(|file| {
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(file.status.letter().to_string(), Style::default().fg(status_color(file.status))),
+                Span::raw("  "),
+                Span::raw(truncate_start(&file.path, width.saturating_sub(INDENT))),
+            ])
+        })
+        .collect();
+    let muted = Style::default().fg(palette().muted);
+    if let Some(more) = &files.more {
+        out.push(Line::from(Span::styled(format!("{}{more}", " ".repeat(INDENT)), muted)));
+    }
+    if !files.note.is_empty() {
+        if !out.is_empty() {
+            out.push(Line::raw(""));
+        }
+        out.extend(crate::linear_rows::wrap(&files.note, width).into_iter().map(|l| Line::from(Span::styled(l, muted))));
+    }
+    out
+}
+
+/// A change letter's color, the diff's file list's.
+fn status_color(status: FileStatus) -> ratatui::style::Color {
+    match status {
+        FileStatus::Added => palette().ansi_green,
+        FileStatus::Deleted => palette().ansi_red,
+        FileStatus::Modified | FileStatus::Renamed => palette().ansi_cyan,
     }
 }
 
@@ -287,6 +385,22 @@ fn control_style(focused: bool) -> Style {
     }
 }
 
+/// The end of `text` within `max` columns, cut with `…`: a path keeps its
+/// file name.
+fn truncate_start(text: &str, max: usize) -> String {
+    if text.width() <= max {
+        return text.to_string();
+    }
+    let mut from = text.len();
+    for (i, _) in text.char_indices().rev() {
+        if text[i..].width() + 1 > max {
+            break;
+        }
+        from = i;
+    }
+    format!("…{}", &text[from..])
+}
+
 /// `text` within `max` columns, cut with `…`.
 fn truncate(text: &str, max: usize) -> String {
     if text.width() <= max {
@@ -307,14 +421,14 @@ fn truncate(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
-    use shelbi_app::review::result::{LinkTarget, ResultInfo, ResultRound};
+    use shelbi_app::review::result::{FolderReview, LinkTarget, ResultInfo, ResultRound};
+    use shelbi_state::folder_listing::{Change, ChangeKind, FolderChanges};
     use shelbi_core::ResultOutcome;
 
     fn card(outcome: ResultOutcome) -> ResultCard {
         ResultCard::new(ResultReview::new(ResultInfo {
             task_id: "deploy".into(),
             title: "Deploy v1.8.2".into(),
-            task: None,
             rounds: vec![ResultRound {
                 round: 1,
                 outcome,
@@ -323,6 +437,24 @@ mod tests {
                 workspace: Some("bravo".into()),
                 saved_at: chrono::Utc::now() - chrono::Duration::minutes(4),
             }],
+            ..Default::default()
+        }))
+    }
+
+    /// A No Git issue that changed `files` (`(kind, path)`, of `total`).
+    fn folder_card(files: &[(ChangeKind, &str)], total: usize, rounds: Vec<ResultRound>) -> ResultCard {
+        let files = files.iter().map(|(kind, path)| Change { path: path.to_string(), kind: *kind }).collect();
+        ResultCard::new(ResultReview::new(ResultInfo {
+            task_id: "checklist".into(),
+            title: "Update the onboarding checklist".into(),
+            rounds,
+            result_optional: true,
+            folder: Some(FolderReview {
+                path: "/home/ada/Work/handbook".into(),
+                label: "~/Work/handbook".into(),
+                changes: Some(FolderChanges { total, files, gave_up: false }),
+            }),
+            ..Default::default()
         }))
     }
 
@@ -361,6 +493,41 @@ mod tests {
         for absent in ["View Diff", "⎇", "Pull request"] {
             assert!(!screen.contains(absent), "{absent:?} shown:\n{screen}");
         }
+    }
+
+    #[test]
+    fn a_folder_issue_lists_the_files_it_changed() {
+        let files = [
+            (ChangeKind::Modified, "onboarding/checklist.md"),
+            (ChangeKind::Added, "onboarding/laptop-setup.md"),
+            (ChangeKind::Deleted, "onboarding/a-folder-with-a-long-name/and-another-one/old-checklist.md"),
+        ];
+        let mut c = folder_card(&files, 3, Vec::new());
+        let screen = draw(&mut c);
+        let row = |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle:?}:\n{screen}"));
+        assert!(row("Changed files · 3").trim_end_matches(['│', ' ']).ends_with("Already in ~/Work/handbook"), "{screen}");
+        assert!(row("onboarding/checklist.md").contains("  M  onboarding/checklist.md"), "{screen}");
+        assert!(row("laptop-setup.md").contains("  A  "), "{screen}");
+        // A path too long for the card keeps its file name.
+        assert!(row("old-checklist.md").contains("  D  …"), "{screen}");
+        for needle in ["Includes any edits you made while this was in progress.", "[ Send Back… ]", "[ Open Folder ]"] {
+            assert!(screen.contains(needle), "{needle:?} missing:\n{screen}");
+        }
+        for absent in ["Result", "No result", "Open Workspace", "more"] {
+            assert!(!screen.contains(absent), "{absent:?} shown:\n{screen}");
+        }
+        c.handle_key(key(KeyCode::Right));
+        c.handle_key(key(KeyCode::Right));
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), ResultEffect::OpenFolder("/home/ada/Work/handbook".into()));
+
+        // With more than the list names, and a result, both show, scrolled.
+        let round = card(ResultOutcome::Succeeded).review().round().unwrap().clone();
+        let mut c = folder_card(&files, 612, vec![round]);
+        let screen = draw(&mut c);
+        assert!(screen.contains("✓ Result · succeeded"), "{screen}");
+        c.handle_key(key(KeyCode::End));
+        let screen = draw(&mut c);
+        assert!(screen.contains("Changed files · 612") && screen.contains("and 609 more"), "{screen}");
     }
 
     #[test]

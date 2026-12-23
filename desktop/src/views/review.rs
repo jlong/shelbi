@@ -2164,7 +2164,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeOps {
         pub(crate) ops: Mutex<Vec<(String, ReviewSessionOp)>>,
         fail_ops: Mutex<bool>,
-        opened: Mutex<Vec<String>>,
+        pub(crate) opened: Mutex<Vec<String>>,
         /// Every shell op: the slot and the op.
         shell_ops: Mutex<Vec<(String, WorkspaceSessionOp)>>,
         fail_shell: Mutex<bool>,

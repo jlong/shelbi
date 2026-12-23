@@ -256,9 +256,10 @@ pub fn review_open_target(project_name: &str, task_id: &str) -> Result<ReviewOpe
     })
 }
 
-/// A result issue's review ([`crate::result_handoff::is_result_issue`]): the
-/// issue and its saved rounds. `None` for any other issue, or one that isn't
-/// in review. It needs no slot, so it is checked before one is looked for: a
+/// The review of an issue that opens with no slot
+/// ([`crate::result_handoff::slotless_workflow`]): the issue, its saved
+/// rounds, and with No Git the files it changed. `None` for any other issue, or
+/// one that isn't in review. It needs no slot, so it is checked before one is looked for: a
 /// result issue opens the same way whether or not its status is tagged
 /// `review`.
 fn result_open_info(project_name: &str, project: &Project, task_id: &str) -> Result<Option<ResultOpenInfo>> {
@@ -269,14 +270,14 @@ fn result_open_info(project_name: &str, project: &Project, task_id: &str) -> Res
     if tf.task.column != Column::review() {
         return Ok(None);
     }
-    let Ok(workflow) = shelbi_state::load_task_workflow(project_name, project, &tf.task) else {
+    let Some(workflow) = crate::result_handoff::slotless_workflow(project, &tf.task) else {
         return Ok(None);
     };
-    if !crate::result_handoff::is_result_issue(project_name, &workflow, task_id) {
-        return Ok(None);
-    }
+    let changes_files = !workflow.produces_no_branch();
     Ok(Some(ResultOpenInfo {
         rounds: crate::result_handoff::result_rounds(project_name, task_id),
+        result_optional: changes_files,
+        folder: crate::folder::review(project, task_id, changes_files),
         task: Some(Box::new(tf)),
     }))
 }
@@ -961,7 +962,9 @@ mod tests {
             other => panic!("expected Result, got {other:?}"),
         }
 
-        let row = crate::result_handoff::review_row_result(&proj, "t-res");
+        let project = shelbi_state::load_project(&proj).unwrap();
+        let workflow = shelbi_state::load_task_workflow(&proj, &project, &task).unwrap();
+        let row = crate::result_handoff::review_row_result(&project, &workflow, "t-res");
         assert_eq!(row.line(), "✓ Deployed v1.8.2 to production.");
 
         // The slot load refuses it before touching anything.

@@ -376,6 +376,22 @@ pub fn is_result_issue(project_name: &str, workflow: &Workflow, task_id: &str) -
         || shelbi_state::latest_result(project_name, task_id).is_ok_and(|r| r.is_some())
 }
 
+/// `task`'s workflow, when its review opens as a card with no review slot: a
+/// result issue ([`is_result_issue`]), and every issue of a project with No
+/// Git, which has no branch for a slot to serve. One of those whose workflow
+/// can't be loaded still has no slot to go to, so it reads as the default,
+/// which hands off changes.
+pub(crate) fn slotless_workflow(project: &Project, task: &shelbi_core::Issue) -> Option<Workflow> {
+    let workflow = shelbi_state::load_task_workflow(&project.name, project, task);
+    if project.no_git() {
+        return Some(workflow.unwrap_or_else(|e| {
+            tracing::debug!(task = %task.id, error = %e, "reading a No Git issue's review by the default workflow");
+            shelbi_core::default_workflow()
+        }));
+    }
+    workflow.ok().filter(|w| is_result_issue(&project.name, w, &task.id))
+}
+
 /// Every saved round of `task_id`'s result, as a client reads them, oldest
 /// first. A round that can't be read is left out (and logged) rather than
 /// hiding the rest.
@@ -400,14 +416,25 @@ fn client_round(saved: shelbi_state::SavedResult) -> shelbi_app::source::ResultR
     }
 }
 
-/// A result issue's review row: its latest round's outcome and summary.
-pub fn review_row_result(project_name: &str, task_id: &str) -> shelbi_app::view::ReviewRowResult {
-    match shelbi_state::latest_result(project_name, task_id).ok().flatten() {
-        Some(saved) => shelbi_app::view::ReviewRowResult {
+/// The review row of an issue with a [`slotless_workflow`]: its latest
+/// round's outcome and summary. A No Git issue that hands off changes may have
+/// written no result: its row says how many files it changed.
+pub fn review_row_result(project: &Project, workflow: &Workflow, task_id: &str) -> shelbi_app::view::ReviewRowResult {
+    use shelbi_app::view::{FilesChanged, ReviewRowResult};
+    match shelbi_state::latest_result(&project.name, task_id).ok().flatten() {
+        Some(saved) => ReviewRowResult {
             outcome: Some(saved.result.outcome),
             summary: saved.result.summary().to_string(),
+            files: None,
         },
-        None => shelbi_app::view::ReviewRowResult::default(),
+        None if project.no_git() && !workflow.produces_no_branch() => ReviewRowResult {
+            files: Some(match crate::folder::changes(project, task_id) {
+                Some(c) if !c.gave_up => FilesChanged::Count(c.total),
+                _ => FilesChanged::Unknown,
+            }),
+            ..Default::default()
+        },
+        None => ReviewRowResult::default(),
     }
 }
 
