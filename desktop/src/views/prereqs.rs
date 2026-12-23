@@ -768,24 +768,7 @@ impl PrereqsView {
                 .h(px(FADE_H))
                 .bg(linear_gradient(180.0, linear_color_stop(canvas.opacity(0.0), 0.0), linear_color_stop(theme.canvas, 1.0)))
         });
-        let scrollbar = scrolls.then(|| {
-            let bounds = self.scroll.bounds();
-            let view = bounds.size.height;
-            let content = view + max;
-            let track = view - px(4.0);
-            let thumb = (track * (view / content)).max(px(24.0));
-            let at = (-self.scroll.offset().y / max).clamp(0.0, 1.0);
-            let top = px(2.0) + (track - thumb) * at;
-            div()
-                .debug_selector(|| "prereq-scrollbar".into())
-                .absolute()
-                .right(px(1.0))
-                .top(top)
-                .w(px(6.0))
-                .h(thumb)
-                .rounded(px(3.0))
-                .bg(theme.muted)
-        });
+        let scrollbar = controls::scroll_thumb("prereq-scrollbar", &self.scroll, theme);
         div()
             .relative()
             .flex_1()

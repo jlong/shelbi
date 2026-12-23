@@ -17,7 +17,8 @@ where you start.
 1. **Folder.** The repository to manage and the project's name. The folder
    defaults to the top of the Git checkout you're in, and the name to the
    folder's. If the folder isn't a Git repository yet, Shelbi offers to
-   initialize one (`git init -b <branch>`). If it holds a teammate's committed
+   initialize one (`git init -b <branch>`) and commit the files already there.
+   See [Initializing Git](#initializing-git). If it holds a teammate's committed
    `.shelbi/project.yaml`, Shelbi offers to pick that up, which registers it on
    this machine and skips the remaining steps.
 2. **Agents.** The runner and model the project's agents use by default. The
@@ -38,7 +39,8 @@ credentials removed, the installed runners, and whether a pick-up applies. The
 project records the detected branch and remote.
 
 Nothing is written until every step is answered. Then Shelbi checks that every
-place it writes to is usable, initializes Git if you accepted that, and
+place it writes to is usable, initializes Git and makes the first commit if you
+accepted that, and
 creates the project with an **empty workspace pool**: the orchestrator sets the
 pool up on first boot by asking how many dev workspaces and which naming scheme
 you want, and how many review workspaces (at least one) and what to call them,
@@ -92,6 +94,26 @@ global mode. To move an existing board between backends later, use
 [`shelbi issue-store migrate`](/docs/cli/issue#issue-store-migrate). Setup never switches the backend
 of a project that already has issues without pointing you there first.
 
+## Initializing Git
+
+A workspace is a checkout of a branch, so a repository with no commits has
+nothing to put in one. When Shelbi initializes Git, it also commits the files
+already in the folder, as `Initial commit`:
+
+- **Your `.gitignore` decides what's left out.** If the folder has none, Shelbi
+  lists what's at its top level and asks before committing.
+- **Secrets and large files are shown first.** Files that look like secrets
+  (such as `.env` or a private key) or are over 50 MB are listed, and nothing is
+  committed until you agree. To leave them out, add them to a `.gitignore` and
+  continue.
+- **Repositories inside the folder are left out**, and named.
+- **Git needs your name and email.** If they aren't set, Shelbi stops before
+  changing anything and shows the commands that set them.
+
+If the commit fails, Shelbi removes the repository it just made. In a repository
+that has no commits yet, starting an issue says so: commit your files, then
+start the issue again.
+
 ## Automation
 
 `-y` (or running without a terminal) answers every step with its detected
@@ -104,6 +126,10 @@ shelbi init -y
 With `-y`, a preselected GitHub board still has to pass its preflight; if it
 doesn't, Shelbi says why and uses File system instead. Passing
 `--issue-tracker github` makes a preflight failure a hard error instead.
+
+In a folder that isn't a Git repository, `-y` initializes one and
+[commits its files](#initializing-git). It never commits a file that looks like
+a secret or is over 50 MB: it lists them and stops, with nothing written.
 
 Each flag pre-answers its step, with or without `-y`:
 

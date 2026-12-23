@@ -139,6 +139,8 @@ pub fn resolve_base_branch(
 /// - Branch missing → resolve `base` to a concrete ref via
 ///   [`resolve_hub_cut_base`] (a local head, else a freshly-fetched
 ///   `origin/<base>`) and `git branch --no-track <branch> <ref>`.
+/// - Repository with no commits at all → [`Error::Other`] saying so, since
+///   there is no base to name ([`NO_COMMITS`]).
 /// - Branch missing, base resolvable on neither the hub nor `origin` →
 ///   [`Error::Other`] naming both refs so the caller can surface a clear
 ///   "this base/dep hasn't been pushed yet" message. The transition that
@@ -156,6 +158,9 @@ pub fn cut_branch_on_hub(project: &Project, branch: &str, base: &str) -> Result<
         return Ok(());
     }
     let Some(base_ref) = resolve_hub_cut_base(&host, &wt, base)? else {
+        if has_no_commits(&host, &wt) {
+            return Err(Error::Other(format!("{NO_COMMITS} Commit your files, then start the issue again.")));
+        }
         return Err(Error::Other(format!(
             "branch-cut: cannot cut `{branch}` because base `{base}` does not exist \
              on the hub repo at `{wt}` or on `origin` (push the base/dep branch first, \
@@ -356,6 +361,19 @@ pub fn ensure_branch_for_in_progress(project: &Project, task_id: &str) -> Result
 
 // ---------------------------------------------------------------------------
 // Internal git helpers
+
+/// Why nothing can be cut from a repository `git init` just made: what to do
+/// about it follows.
+pub(crate) const NO_COMMITS: &str = "This repository has no commits yet, so a workspace would be empty.";
+
+/// Whether `dir` is a Git repository whose checkout has no commit. A folder
+/// that isn't a repository, or can't be read, isn't one. Other branches may
+/// exist (Shelbi's docs branch has a history of its own).
+pub(crate) fn has_no_commits(host: &Host, dir: &str) -> bool {
+    let ok = |args: &[&str]| run_in_dir(host, dir, args).map(|o| o.status.success());
+    matches!(ok(&["git", "rev-parse", "--git-dir"]), Ok(true))
+        && matches!(ok(&["git", "rev-parse", "--verify", "--quiet", "HEAD"]), Ok(false))
+}
 
 fn local_branch_exists(host: &Host, wt: &str, branch: &str) -> Result<bool> {
     let ref_name = format!("refs/heads/{branch}");
@@ -971,6 +989,35 @@ mod tests {
         assert!(msg.contains("shelbi/dep"), "msg: {msg}");
         assert!(msg.contains("base"), "msg: {msg}");
         assert!(!branch_exists(&repo, "shelbi/dependent"));
+    }
+
+    #[test]
+    fn cut_branch_in_a_repository_with_no_commits_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let p = project_at(&repo, None);
+        let said = |p: &Project| cut_branch_on_hub(p, "shelbi/feat", "main").unwrap_err().to_string();
+        let want = "This repository has no commits yet, so a workspace would be empty. \
+                    Commit your files, then start the issue again.";
+        assert_eq!(said(&p), want);
+        // The docs branch, or an empty GitHub repository, doesn't change that.
+        run_git(&repo, &["config", "user.name", "T"]);
+        run_git(&repo, &["config", "user.email", "t@example.invalid"]);
+        let tree = Command::new("git").current_dir(&repo).args(["mktree"]).stdin(std::process::Stdio::null()).output().unwrap();
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        let docs = Command::new("git").current_dir(&repo).args(["commit-tree", "-m", "docs", tree.trim()]).output().unwrap();
+        run_git(&repo, &["branch", "docs/planning", String::from_utf8(docs.stdout).unwrap().trim()]);
+        let empty = tmp.path().join("empty.git");
+        run_git(&repo, &["init", "-q", "--bare", empty.to_str().unwrap()]);
+        run_git(&repo, &["remote", "add", "origin", empty.to_str().unwrap()]);
+        assert_eq!(said(&p), want);
+
+        // A folder that isn't a repository keeps the general message.
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(said(&project_at(&plain, None)).contains("does not exist"));
     }
 
     #[test]

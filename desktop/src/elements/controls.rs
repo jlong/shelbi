@@ -460,6 +460,28 @@ fn switch_knob_left(v: f32, track_w: f32, knob: f32, inset: f32) -> f32 {
     inset + (track_w - knob - 2.0 * inset) * v
 }
 
+/// The scrollbar's thumb beside a scrolling list, while it scrolls (`None`
+/// when the list fits, and before it was first laid out). The list's parent
+/// is `relative()`; the list notifies on the wheel, to move it.
+pub fn scroll_thumb(selector: &'static str, scroll: &gpui::ScrollHandle, theme: &Theme) -> Option<Div> {
+    let max = scroll.max_offset().y;
+    (max > px(0.5)).then(|| {
+        let view = scroll.bounds().size.height;
+        let track = view - px(4.0);
+        let thumb = (track * (view / (view + max))).max(px(24.0));
+        let at = (-scroll.offset().y / max).clamp(0.0, 1.0);
+        div()
+            .debug_selector(move || selector.into())
+            .absolute()
+            .right(px(1.0))
+            .top(px(2.0) + (track - thumb) * at)
+            .w(px(6.0))
+            .h(thumb)
+            .rounded(px(3.0))
+            .bg(theme.muted)
+    })
+}
+
 /// A checkbox: the [`check`] and its label (Base; loud when checked,
 /// `form_text` when not), 8px apart, 2px in. Debug selectors: `id` on the
 /// whole row, `{id}-mark` on the check mark while selected, `{id}-ring` on

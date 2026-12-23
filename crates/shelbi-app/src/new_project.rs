@@ -640,8 +640,13 @@ pub struct NewProject {
     /// Pick up the folder's committed config instead of creating one; every
     /// field below is then the committed config's business.
     pub pick_up: bool,
-    /// Initialize a Git repository in a folder that isn't one.
+    /// Initialize a Git repository in a folder that isn't one, and commit
+    /// the files already in it.
     pub git_init: bool,
+    /// The files that look like secrets, or are very large, that the user
+    /// agreed that commit may hold. The engine refuses any other
+    /// ([`crate::first_commit`]).
+    pub commit_anyway: Vec<String>,
     pub defaults: AgentDefaults,
     pub issue_tracker: IssueTrackerConfig,
     pub mode: ConfigMode,
@@ -664,6 +669,7 @@ impl NewProject {
             name: check.name.clone().unwrap_or_default(),
             pick_up: facts.pick_up.is_some(),
             git_init: check.repo == Some(Repo::NotGit),
+            commit_anyway: Vec::new(),
             defaults: AgentDefaults { runner: facts.recommended_runner(), model: None },
             issue_tracker: facts.recommended_issues().config(),
             mode: facts.recommended_mode,

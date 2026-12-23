@@ -16,7 +16,8 @@ each prompt starting on what Shelbi detected:
 
 1. **Folder**: the repository (the top of the Git checkout you're in) and the
    project's name. A folder that isn't a Git repository gets an offer to run
-   `git init -b <branch>`; a folder holding a teammate's committed
+   `git init -b <branch>` and [commit its files](/docs/cli/init#initializing-git);
+   a folder holding a teammate's committed
    `.shelbi/project.yaml` gets an offer to pick it up, which skips the other
    steps.
 2. **Agents**: the default runner (the installed one preselected, Claude Code

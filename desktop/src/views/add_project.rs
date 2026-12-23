@@ -20,7 +20,11 @@
 //!   a typed path (`~/…`, spaces and all). Each change is checked off the UI
 //!   thread ([`Engine::check`]); an answer for an older path is dropped.
 //!   Continue waits for a usable answer. A folder whose name is already a
-//!   project's gets a name field (only then).
+//!   project's gets a name field (only then). In a folder that isn't a Git
+//!   repository, Continue first reads what initializing one would commit
+//!   ([`Engine::first_commit`]); files worth a look are listed in the box,
+//!   with a checkbox to commit them anyway
+//!   ([`shelbi_app::first_commit`]).
 //! - **Agent defaults** ("02 · Agent defaults" 2720:33054) picks the runner
 //!   and model the project's agents use by default: Default Harness and
 //!   Default model, the orchestrator onboarding's pickers
@@ -76,7 +80,7 @@ use std::sync::Arc;
 
 use gpui::{
     div, prelude::*, px, AnyElement, AnyWindowHandle, App, Context, Div, Entity, FocusHandle, Focusable, Global, Hsla,
-    PathPromptOptions, SharedString, Stateful, Subscription, Window, WindowHandle,
+    PathPromptOptions, ScrollHandle, SharedString, Stateful, Subscription, Window, WindowHandle,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use shelbi_app::add_project_wizard::{
@@ -84,6 +88,7 @@ use shelbi_app::add_project_wizard::{
     Tone, Tracker, Wizard, WorkflowOverview,
 };
 use shelbi_app::exec::Mutation;
+use shelbi_app::first_commit::{self, CommitGate, FirstCommit};
 use shelbi_app::github_setup::{GithubAnswer, GithubRequest};
 use shelbi_app::linear_setup::{LinearAnswer, LinearRequest};
 use shelbi_app::new_project as np;
@@ -114,6 +119,8 @@ const DEFAULTS_W: f32 = 620.0;
 /// [`Engine::check`]'s signature: the launch directory, the path field's
 /// text, the typed name.
 pub type CheckFn = dyn Fn(&Path, &str, Option<&str>) -> FolderCheck + Send + Sync;
+/// [`Engine::first_commit`]'s signature: the folder to initialize Git in.
+pub type FirstCommitFn = dyn Fn(&Path) -> Result<FirstCommit, String> + Send + Sync;
 /// [`Engine::create`]'s signature: the request, the launch directory, and
 /// where to report the stages and warnings.
 pub type CreateFn =
@@ -136,6 +143,9 @@ pub type LinearFn = dyn Fn(LinearRequest) -> LinearAnswer + Send + Sync;
 pub struct Engine {
     /// What the path field's folder is (`project_create::check_folder`).
     pub check: Arc<CheckFn>,
+    /// What initializing Git in the folder would commit
+    /// (`project_create::read_first_commit`).
+    pub first_commit: Arc<FirstCommitFn>,
     /// Create the project, reporting as it goes; its id on success.
     pub create: Arc<CreateFn>,
     /// Re-read the project catalog, so the created project is in it before
@@ -160,6 +170,7 @@ impl Engine {
                 }
             }),
             check: Arc::new(shelbi_orchestrator::project_create::check_folder),
+            first_commit: Arc::new(shelbi_orchestrator::project_create::read_first_commit),
             create: Arc::new(|request, _cwd, out| {
                 let mutation = Mutation::AddProject { plan: Box::new(request.plan.clone()) };
                 let attempt = match request.attempt {
@@ -311,6 +322,8 @@ pub struct AddProjectView {
     /// field on reaching Add API key).
     shown: FlowStep,
     menu_anchor: style::Anchor,
+    /// The first commit's list.
+    notes_scroll: ScrollHandle,
     /// Default model ▸ Custom model…, while it's open.
     custom_model: Option<CustomModel>,
     /// Waiting for OpenCode's model list, to redraw Default model.
@@ -406,6 +419,7 @@ impl AddProjectView {
             workflows: wiz::created_workflows(),
             menu: None,
             menu_anchor: Default::default(),
+            notes_scroll: ScrollHandle::new(),
             custom_model: None,
             watching_models: None,
             flow_ui,
@@ -619,6 +633,7 @@ impl AddProjectView {
     /// newer text starts its own check; an answer for older text is dropped
     /// when it lands.
     fn run_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_first_commit(window, cx);
         let Some(key) = self.wizard.check_due() else {
             return;
         };
@@ -639,6 +654,31 @@ impl AddProjectView {
                     }
                 }
                 this.after_change(window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Read what initializing Git would commit off the UI thread, once
+    /// Continue asks.
+    fn run_first_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.wizard.first_commit_due() else {
+            return;
+        };
+        let read = self.engine.first_commit.clone();
+        let task = cx.background_executor().spawn({
+            let folder = folder.clone();
+            async move { read(&folder) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.wizard.first_commit_answer(&folder, result);
+                this.notes_scroll = ScrollHandle::new();
+                this.after_change(window, cx);
+                // Its scrollbar needs the list laid out once.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
             })
             .ok();
         })
@@ -954,6 +994,7 @@ impl AddProjectView {
         // while the choice's preflight runs).
         let label: SharedString = match screen {
             Screen::Issues => self.wizard.flow().primary_label().unwrap_or_else(|| copy::CONTINUE.to_string()).into(),
+            Screen::Folder if self.wizard.commit().is_some_and(CommitGate::busy) => first_commit::CHECKING.into(),
             Screen::Folder | Screen::Defaults => "Continue".into(),
             _ => "Create Project".into(),
         };
@@ -1029,6 +1070,9 @@ impl AddProjectView {
         let shell = div()
             .debug_selector(|| "add-project-box".into())
             .flex()
+            // Never past the room between the heading and the footer: the
+            // first commit's list scrolls instead.
+            .min_h_0()
             .w_full()
             .gap(px(16.0))
             .p(px(24.0))
@@ -1054,7 +1098,10 @@ impl AddProjectView {
             .and_then(|c| c.name.clone())
             .or_else(|| wiz::folder_name(Path::new(self.wizard.path().trim())))
             .unwrap_or_else(|| "Project folder".to_string());
+        let commit = self.wizard.commit();
+        let found = commit.and_then(CommitGate::shown);
         let (status, color): (SharedString, Hsla) = match check {
+            _ if found.is_some() => (found.map(FirstCommit::summary).unwrap_or_default().into(), theme.warning),
             Some(c) => (c.message().into(), tone_color(c.tone(), theme)),
             None => ("Checking this folder…".into(), theme.muted),
         };
@@ -1108,6 +1155,35 @@ impl AddProjectView {
         });
         let git_init_row =
             git_init.map(|on| offer("add-project-git-init", np::GIT_INIT_LABEL.to_string(), on, Focus::GitInit, cx));
+        let commit_rows = found.zip(commit).map(|(found, gate)| {
+            let label = first_commit::COMMIT_ANYWAY_LABEL.to_string();
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .gap(px(8.0))
+                .w_full()
+                .child(offer("add-project-commit-anyway", label, gate.anyway(), Focus::CommitAnyway, cx))
+                .child(commit_notes(found, &self.notes_scroll, theme, cx))
+                .child(
+                    div()
+                        .flex_none()
+                        .type_style(Type::Small)
+                        .text_color(theme.muted)
+                        .child(first_commit::LEAVE_OUT_HELP),
+                )
+        });
+        let commit_error = commit.and_then(CommitGate::error).map(|why| {
+            div()
+                .debug_selector(|| "add-project-commit-error".into())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .type_style(Type::Small)
+                .text_color(theme.error)
+                .children(why.lines().map(|line| div().child(line.to_string())))
+        });
         shell
             .flex_col()
             .items_start()
@@ -1130,6 +1206,8 @@ impl AddProjectView {
             .children(name_row)
             .children(pick_up_row)
             .children(git_init_row)
+            .children(commit_rows)
+            .children(commit_error)
     }
 
     /// One of screen 02's cards.
@@ -1143,6 +1221,45 @@ impl AddProjectView {
         choice_card(id, title, body, Some(path), selected, self.ring(Focus::Card(mode), window), theme)
             .on_click(cx.listener(move |this, _, window, cx| this.click(Focus::Card(mode), window, cx)))
     }
+}
+
+/// The files worth a look before the first commit, each list under what it's
+/// about, scrolling in what room the box has left (with a scrollbar then, so
+/// nobody agrees to a list they can't tell goes on).
+fn commit_notes(found: &FirstCommit, scroll: &ScrollHandle, theme: &Theme, cx: &mut Context<AddProjectView>) -> Div {
+    /// How many of each list's items show.
+    const ITEMS: usize = 50;
+    let list = div()
+        .id("add-project-commit-notes")
+        .debug_selector(|| "add-project-commit-notes".into())
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .gap(px(8.0))
+        .w_full()
+        .pr(px(14.0))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+        .children(found.notes().into_iter().map(|note| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .type_style(Type::Small)
+                .child(div().text_color(theme.foreground).child(note.heading))
+                .children(note.shown(ITEMS).into_iter().map(|item| {
+                    div().pl(px(12.0)).text_color(theme.muted).truncate().child(item)
+                }))
+        }));
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .w_full()
+        .child(list)
+        .children(controls::scroll_thumb("add-project-commit-scrollbar", scroll, theme))
 }
 
 /// A card to choose (screen 02's locations): its
@@ -1655,6 +1772,13 @@ mod tests {
         let refreshed = Arc::new(AtomicUsize::new(0));
         let engine = Engine {
             check: Arc::new(fake_check),
+            // `/plain` holds a secret, more folders than fit the window, and
+            // no `.gitignore`.
+            first_commit: Arc::new(|folder| {
+                assert_eq!(folder, Path::new("/plain"));
+                let top = (0..40).map(|n| first_commit::TopEntry { name: format!("dir{n}"), files: Some(1) }).collect();
+                Ok(FirstCommit { files: 41, secrets: vec![".env".into()], top, ..Default::default() })
+            }),
             refresh: Arc::new({
                 let refreshed = refreshed.clone();
                 move || {
@@ -1881,6 +2005,7 @@ mod tests {
                     name: "repo".into(),
                     pick_up: false,
                     git_init: false,
+                    commit_anyway: Vec::new(),
                     defaults: shelbi_core::AgentDefaults {
                         runner: shelbi_core::RunnerKind::Codex,
                         model: Some("gpt-5".into()),
@@ -2446,8 +2571,30 @@ mod tests {
         r.click("add-project-git-init");
         assert_eq!(r.wizard(|w| w.offers()), (Some(false), None), "a click turns it off");
         r.click("add-project-git-init");
-        r.keys("enter enter enter enter");
-        assert!(r.created.lock().unwrap()[0].plan.git_init);
+        assert!(!r.drawn("add-project-commit-notes"));
+        // Continue shows the secret the first commit would hold, and waits.
+        r.keys("enter");
+        assert_eq!(r.wizard(|w| (w.screen(), w.focus())), (Screen::Folder, Focus::CommitAnyway));
+        assert!(r.drawn("add-project-commit-notes"));
+        // The long list scrolls: the box stays clear of the title and buttons.
+        let mut at = |selector: &'static str| r.cx.debug_bounds(selector).expect(selector);
+        let (title, body, notes) = (at("add-project-title"), at("add-project-box"), at("add-project-commit-notes"));
+        assert!(body.top() > title.bottom() && body.bottom() <= at("add-project-back").top(), "{body:?}");
+        assert!(notes.bottom() < body.bottom() && notes.size.height > px(60.0), "{notes:?}");
+        // A test window has no next frame: draw the second one here.
+        r.view.update(&mut r.cx, |_, cx| cx.notify());
+        r.cx.run_until_parked();
+        assert!(r.drawn("add-project-commit-scrollbar"), "it shows there's more");
+        r.keys("enter");
+        assert_eq!(r.wizard(|w| w.screen()), Screen::Folder, "Continue again isn't agreeing");
+        r.click("add-project-commit-anyway");
+        // The folder is read again first, so what's agreed to is what's there.
+        r.keys("enter");
+        assert_eq!(r.wizard(|w| w.screen()), Screen::Defaults);
+        r.keys("enter enter enter");
+        let created = r.created.lock().unwrap();
+        assert!(created[0].plan.git_init);
+        assert_eq!(created[0].plan.commit_anyway, [".env"]);
     }
 
     #[gpui::test]

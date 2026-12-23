@@ -8012,7 +8012,14 @@ pub fn materialize_idle_worktree(
         let _ = shelbi_ssh::run(&host, ["rm", "-rf", &wt_str]);
     }
 
-    let base = resolve_fresh_cut_base(&host, &repo, default_branch)?;
+    // A repository with no commits fails both steps below with git's own
+    // words for a missing ref: say what's missing instead.
+    let no_commits = || {
+        crate::lifecycle::has_no_commits(&host, &repo).then(|| {
+            Error::Other(format!("{} Commit your files, then try again.", crate::lifecycle::NO_COMMITS))
+        })
+    };
+    let base = resolve_fresh_cut_base(&host, &repo, default_branch).map_err(|e| no_commits().unwrap_or(e))?;
     let argv: Vec<String> = [
         "git", "-C", &repo, "worktree", "add", "--detach", &wt_str, &base,
     ]
@@ -8021,6 +8028,9 @@ pub fn materialize_idle_worktree(
     .collect();
     let out = worktree_add_with_recovery(&host, &repo, &wt_str, &argv).map_err(Error::Io)?;
     if !out.status.success() {
+        if let Some(why) = no_commits() {
+            return Err(why);
+        }
         return Err(Error::Command {
             cmd: argv.join(" "),
             status: out.status.to_string(),
@@ -16219,6 +16229,27 @@ mod sync_worktree_freshcut_tests {
             tags: Vec::new(),
             forward: None,
         }
+    }
+
+    #[test]
+    fn a_workspace_in_a_repository_with_no_commits_says_so() {
+        let _home = crate::test_lock::isolated_home();
+        let repo = fresh_root("nocommits");
+        assert_git_ok(&run_git_in(&repo, &["init", "-q", "-b", "main"]), "git init");
+        let workspace = WorkspaceSpec {
+            name: "alpha".into(),
+            machine: "m".into(),
+            tags: Vec::new(),
+            slot: None,
+        };
+        let add = || materialize_idle_worktree("synccut", &machine_at(&repo), &workspace, "main");
+        assert_eq!(
+            add().unwrap_err().to_string(),
+            "This repository has no commits yet, so a workspace would be empty. Commit your files, then try again."
+        );
+        commit_file(&repo, "a.txt", "a", "first");
+        add().unwrap();
+        std::fs::remove_dir_all(&repo).ok();
     }
 
     /// A minimal `Project` wrapping [`machine_at`]. `sync_worktree` only

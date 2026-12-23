@@ -21,6 +21,7 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
 use inquire::{Confirm, Select, Text};
+use shelbi_app::first_commit::FirstCommit;
 use shelbi_app::harness_picker::HarnessPicker;
 use shelbi_app::new_project::{FolderCheck, NewProject, Problem, Step};
 use shelbi_core::{ConfigMode, IssueTrackerBackend, IssueTrackerConfig, RunnerKind};
@@ -130,6 +131,9 @@ pub(crate) trait Ask {
     fn name(&mut self, default: &str, error: Option<&str>) -> Result<String>;
     /// A yes/no offer whose default is yes.
     fn confirm(&mut self, question: &str) -> Result<bool>;
+    /// Whether to commit what `found` asks about ([`FirstCommit::asks`]).
+    /// The default is no.
+    fn first_commit(&mut self, found: &FirstCommit) -> Result<bool>;
     fn runner(&mut self, recommended: RunnerKind) -> Result<RunnerKind>;
     /// The default model for `picker`'s runner (`None`: its own default).
     fn model(&mut self, picker: &HarnessPicker) -> Result<Option<String>>;
@@ -219,10 +223,23 @@ pub(crate) fn answer_steps(
     }
     if check.offers_git_init() {
         plan.git_init = ask.confirm(&format!(
-            "{} is not a Git repo. Initialize one here with git init -b {}?",
+            "{} is not a Git repo. Initialize one here with git init -b {}, and commit its files?",
             check.path.display(),
             preset.default_branch.as_deref().unwrap_or(&check.facts.default_branch)
         ))?;
+    }
+    if plan.git_init {
+        // `git init` comes with a commit of what's already here.
+        let found = project_create::read_first_commit(&check.path).map_err(|why| anyhow!(why))?;
+        if let Some(why) = found.identity.problem() {
+            bail!(why);
+        }
+        if found.asks() {
+            if !ask.first_commit(&found)? {
+                bail!("Nothing was changed. Add what should stay out to a .gitignore, then run this again.");
+            }
+            plan.commit_anyway = found.flagged();
+        }
     }
 
     // Step 2: Agents.
@@ -446,6 +463,17 @@ impl Ask for Prompts {
         Confirm::new(question).with_default(true).prompt().context("confirmation prompt")
     }
 
+    fn first_commit(&mut self, found: &FirstCommit) -> Result<bool> {
+        println!("  {}", found.summary());
+        for note in found.notes() {
+            println!("  {}", note.heading);
+            for item in note.shown(20) {
+                println!("    {item}");
+            }
+        }
+        Confirm::new("Commit these files anyway?").with_default(false).prompt().context("confirmation prompt")
+    }
+
     fn runner(&mut self, recommended: RunnerKind) -> Result<RunnerKind> {
         let installed = installed_runners();
         let options: Vec<Choice<RunnerKind>> = SUPPORTED_RUNNERS
@@ -557,6 +585,19 @@ impl Ask for Defaults<'_> {
         Ok(true)
     }
 
+    /// Nobody can say a secret is fine to commit, so one stops here. The rest
+    /// (no `.gitignore`, a repository left out) goes ahead.
+    fn first_commit(&mut self, found: &FirstCommit) -> Result<bool> {
+        let flagged = found.flagged();
+        if !flagged.is_empty() {
+            bail!(project_create::first_commit::refusal(&flagged));
+        }
+        if !found.gitignore {
+            println!("  No .gitignore here: Git commits everything in the folder.");
+        }
+        Ok(true)
+    }
+
     fn runner(&mut self, recommended: RunnerKind) -> Result<RunnerKind> {
         Ok(recommended)
     }
@@ -659,10 +700,13 @@ mod tests {
     fn flags_pre_answer_their_steps() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let temp = TempDir::new().unwrap();
-        let env = EnvGuard::new(&["SHELBI_HOME"]);
+        let env = EnvGuard::new(&["SHELBI_HOME", "GIT_CONFIG_GLOBAL"]);
         env.set("SHELBI_HOME", temp.path().join("home"));
         let folder = temp.path().join("plain");
         std::fs::create_dir_all(&folder).unwrap();
+        // The commit that comes with `git init` needs a name and an email.
+        env.set("GIT_CONFIG_GLOBAL", temp.path().join("gitconfig"));
+        std::fs::write(temp.path().join("gitconfig"), "[user]\n\tname = T\n\temail = t@example.invalid\n").unwrap();
 
         let preset = Preset {
             root: Some(folder.clone()),

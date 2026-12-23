@@ -155,6 +155,11 @@ fn init_command(cwd: &Path, home: &Path, path: &Path, args: &[&str]) -> Command 
         .env("SHELBI_HOME", home)
         .env("HOME", home.parent().unwrap_or(home))
         .env("PATH", path)
+        // The commit that comes with `git init` needs a name and an email.
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .env_remove("SHELBI_ROOT")
         .env_remove("SHELBI_PROJECT")
         .stdin(Stdio::null());
@@ -527,6 +532,36 @@ fn missing_prerequisites_do_not_initialize_git_or_scaffold_state() {
     assert!(no_git.stderr.contains("Git was not found on PATH"));
     assert!(!no_git_home.exists());
     assert!(!no_git_repo.join(".git").exists());
+}
+
+/// `git` in `repo`, trimmed.
+fn git_says(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new(real_program("git")).args(args).current_dir(repo).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn yes_mode_commits_the_folders_files_but_never_a_secret() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("notes");
+    let home = temp.path().join("home");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.md"), "hi\n").unwrap();
+    fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+    let bin = fake_path(&temp.path().join("path"), FakePath::one_runner());
+
+    let refused = run_init(&repo, &home, &bin, &["init", "-y"]);
+    assert!(!refused.status.success());
+    assert!(refused.stderr.contains(".env") && refused.stderr.contains(".gitignore"), "stderr: {}", refused.stderr);
+    assert!(!repo.join(".git").exists());
+    assert!(!home.join("projects/notes.yaml").exists());
+
+    fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    let result = run_init(&repo, &home, &bin, &["init", "-y"]);
+    assert!(result.status.success(), "stdout:\n{}\nstderr:\n{}", result.stdout, result.stderr);
+    assert!(result.stdout.contains("committed the 2 files already there"), "stdout: {}", result.stdout);
+    assert_eq!(git_says(&repo, &["ls-tree", "-r", "--name-only", "main"]), ".gitignore\nsrc/a.md");
 }
 
 #[test]

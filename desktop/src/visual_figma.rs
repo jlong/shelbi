@@ -5795,6 +5795,7 @@ impl Run {
                     }
                 }
             }),
+            first_commit: Arc::new(|_| Ok(Default::default())),
             create: Arc::new(|_, _, _| Err(shelbi_orchestrator::project_create::AddProjectError::Failed("offscreen".into()))),
             refresh: Arc::new(|| {}),
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
@@ -5852,6 +5853,7 @@ impl Run {
                     }
                 }
             }),
+            first_commit: Arc::new(|_| Ok(Default::default())),
             create: Arc::new(|_, _, _| Err(shelbi_orchestrator::project_create::AddProjectError::Failed("offscreen".into()))),
             refresh: Arc::new(|| {}),
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
@@ -5903,6 +5905,49 @@ impl Run {
             self.settle_sheet(window);
             self.write_sized(window, screen, SIZE.0 as u32);
             let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
+        }
+
+        // A folder that isn't a repository, after Continue read what
+        // initializing one would commit: files to agree to, and no identity.
+        {
+            use shelbi_app::first_commit::{FirstCommit, Identity, LargeFile, TopEntry};
+            let entry = |name: &str, files| TopEntry { name: name.into(), files };
+            let notes = FirstCommit {
+                files: 12_474,
+                secrets: vec![".env".into(), "certs/server.key".into()],
+                large: vec![LargeFile { path: "media/intro.mov".into(), bytes: 1_610_612_736 }],
+                top: vec![entry("node_modules", Some(12_431)), entry("src", Some(40)), entry("README.md", None)],
+                ..FirstCommit::default()
+            };
+            let identity = Identity { name_missing: true, email_missing: true };
+            let nameless = FirstCommit { files: 3, gitignore: true, identity, ..FirstCommit::default() };
+            for (screen, found) in [("add-project-first-commit", notes), ("add-project-first-commit-identity", nameless)] {
+                let mut engine = engine.clone();
+                let git = engine.check.clone();
+                engine.check = Arc::new(move |cwd, root, name| FolderCheck { repo: Some(Repo::NotGit), ..git(cwd, root, name) });
+                engine.first_commit = Arc::new(move |_| Ok(found.clone()));
+                let handle = self
+                    .cx
+                    .open_offscreen_window(size(px(SIZE.0), px(SIZE.1)), |window, cx| {
+                        cx.new(|cx| {
+                            AddProjectView::new(Origin::Workspace, None, home.clone(), engine, Rc::new(|_, _, _| Ok(())), window, cx)
+                        })
+                    })
+                    .expect("open the offscreen window");
+                let view = handle.entity(&self.cx).expect("the view");
+                let window: AnyWindowHandle = handle.into();
+                self.cx
+                    .update_window(window, |_, window, cx| view.update(cx, |v, cx| v.folder_picked(Some(&folder), window, cx)))
+                    .unwrap();
+                self.settle_sheet(window);
+                self.cx
+                    .update_window(window, |_, window, cx| view.update(cx, |v, cx| v.click(Focus::Primary, window, cx)))
+                    .unwrap();
+                self.settle_sheet(window);
+                self.settle_sheet(window);
+                self.write_sized(window, screen, SIZE.0 as u32);
+                let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
+            }
         }
 
         // The Issues step's sub-screens (`new-project-connect-screens`):

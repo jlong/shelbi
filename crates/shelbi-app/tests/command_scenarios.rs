@@ -991,6 +991,7 @@ fn add_project_collects_the_form_then_mutates() {
                 name: "Web App".into(),
                 pick_up: false,
                 git_init: false,
+                commit_anyway: Vec::new(),
                 defaults: shelbi_core::AgentDefaults {
                     runner: shelbi_core::RunnerKind::Codex,
                     model: Some("gpt-5".into()),
