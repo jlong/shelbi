@@ -352,7 +352,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - A declared workflow refuses `no-result` and `unexpected-changes` once per reason, deleting nothing.
   - With no review status, a succeeded result reaches done; a failed one stays and tells the orchestrator.
   - A tracker outage doesn't block the handoff. `shelbi issue result` prints it.
-- [ ] **A3. `result-review-ui`** (after A2)
+- [x] **A3. `result-review-ui`** (after A2)
   - Both clients show the result, outcome, links and rounds, and hide the diff, branch and PR rows.
   - Opening one uses no review workspace, even if the status is tagged `review`.
   - Accept on a failed result confirms first.
