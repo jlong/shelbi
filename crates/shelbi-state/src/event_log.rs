@@ -3913,6 +3913,50 @@ pub fn append_transition_marker_event(
     ))
 }
 
+/// Append a **result** line to `~/.shelbi/events.log`: what the hub did with
+/// the written result an issue on a result workflow handed off
+/// (`Plans/standalone-project-workflows.md` §2).
+///
+/// `<rfc3339> result project=<p> task=<id> workspace=<name> status=<status>[ round=<n>][ outcome=<o>][ reason=<reason>]`
+///
+/// `status` is one of:
+/// - `saved`: round `round` was saved (and the card moves on);
+/// - `refused`: the handoff was refused (`reason=no-result`,
+///   `unexpected-changes` or `invalid-result`), the card stays and the worker
+///   was told;
+/// - `needs-attention`: a result that didn't succeed on a workflow with no
+///   review status, so the card stays in progress for the orchestrator;
+/// - `comment-posted` / `comment-failed`: posting round `round` to the
+///   issue's tracker (a failure is retried later and never blocks anything).
+///
+/// Carries `project=` so the orchestrator's follower sees it.
+#[allow(clippy::too_many_arguments)]
+pub fn append_result_event(
+    project: &str,
+    task_id: &str,
+    workspace: &str,
+    status: &str,
+    round: Option<u32>,
+    outcome: Option<&str>,
+    reason: Option<&str>,
+) -> Result<()> {
+    let ts = Utc::now().to_rfc3339();
+    let project = sanitize_field(project);
+    let task_id = sanitize_field(task_id);
+    let workspace = sanitize_field(workspace);
+    let status = sanitize_field(status);
+    let round = round.map(|n| format!(" round={n}")).unwrap_or_default();
+    let outcome = outcome
+        .map(|o| format!(" outcome={}", sanitize_field(o)))
+        .unwrap_or_default();
+    let reason = reason
+        .map(|r| format!(" reason={}", sanitize_reason(r)))
+        .unwrap_or_default();
+    append_event_line(&format!(
+        "{ts} result project={project} task={task_id} workspace={workspace} status={status}{round}{outcome}{reason}"
+    ))
+}
+
 /// Append a **ready-handoff transition-action failure** line to
 /// `~/.shelbi/events.log`. Emitted by the poller's ready-marker handoff when a
 /// review edge's action (`push_branch` / `open_pr`) errors: the card is left in

@@ -82,6 +82,7 @@ pub mod linear_statuses;
 pub mod pool_config;
 pub mod pr_status;
 pub mod poll_stalls;
+pub mod results;
 pub mod review_bumps;
 pub mod review_serve_setup;
 pub mod project_properties;
@@ -137,6 +138,7 @@ pub use issue_migrate::{
 };
 pub use occupancy::{project_is_working, slot_reads_working, BoardOccupancy, SlotOccupancy};
 pub use review_bumps::ReviewBump;
+pub use results::{latest_result, list_results, save_result, SavedResult};
 pub use board_index::{
     board_index_path, board_refresh_error_path, clear_board_refresh_error, expected_board_repo,
     linear_board_repo,
@@ -266,7 +268,7 @@ pub use event_log::{
     append_daemon_event,
     append_ci_event, append_clarification_event, append_job_event, append_reminder_event,
     append_job_overdue_event, append_machine_event, append_task_overdue_event, machine_event_wakes, MachineEvent, MachineWork, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
-    append_handoff_action_failed_event, append_handoff_refused_event,
+    append_handoff_action_failed_event, append_handoff_refused_event, append_result_event,
     append_orphan_reap_failed_event,
     append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_agent_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,
     append_limit_resume_event, append_marker_deferred_event, append_marker_skipped_event,

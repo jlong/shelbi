@@ -56,6 +56,7 @@ mod pr_record;
 pub mod project_create;
 pub mod quit;
 pub mod ready;
+pub mod result_handoff;
 pub mod remote_session;
 pub mod review_bump;
 pub mod review_path_marker;

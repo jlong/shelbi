@@ -570,3 +570,50 @@ fn a_migrations_leftover_files_leave_the_board_and_zen() {
     assert_eq!(get("stale-todo").task.column, Column::done(), "the Linear copy answers for the id");
     assert!(verified.contains(&lab));
 }
+
+/// A result handed off on a tracked issue is posted to it as a comment; a
+/// tracker outage keeps it pending (never blocking anything) until a retry
+/// posts it, once. An untracked workflow's result stays on the hub.
+#[test]
+fn a_result_is_posted_to_a_tracked_issue_and_kept_local_for_an_untracked_one() {
+    use crate::result_handoff::{post_result_comment, retry_pending_result_comments, save_handoff_result};
+    use shelbi_state::results::pending_comments;
+    use shelbi_state::tracker_sim::linear::Fault;
+
+    let _home = crate::test_lock::isolated_home();
+    shelbi_state::linear_store::clear_linear_caches_for_test();
+    let sim = Sim::new();
+    let _guard = sim.install();
+    write_project("issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n");
+    let tracked = add("Deploy", Column::todo(), None, None);
+    let local = add("Sketch", Column::todo(), Some("design-lab"), None);
+    let project = project();
+    let result =
+        shelbi_core::IssueResult::parse("---\noutcome: partial\n---\nDeployed to staging only.\n").unwrap();
+
+    // Untracked: kept on the hub, nothing to post.
+    let saved = save_handoff_result(&project, &get(&local), "dev", &result).unwrap();
+    assert!(post_result_comment(&project, &local, "dev", saved.round, true));
+    assert!(store().list_comments(&local).unwrap().is_empty());
+    assert!(pending_comments(P).is_empty());
+
+    // Tracked, during an outage: the handoff's own post fails and stays pending.
+    sim.fault("CommentCreate", Fault::Timeout);
+    let saved = save_handoff_result(&project, &get(&tracked), "dev", &result).unwrap();
+    assert!(!post_result_comment(&project, &tracked, "dev", saved.round, true));
+    assert_eq!(pending_comments(P), [(tracked.clone(), 1)]);
+    let events = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+    assert!(
+        events.lines().any(|l| l.contains(&format!(" result project={P} task={tracked} ")) && l.contains("status=comment-failed")),
+        "{events}"
+    );
+
+    // The retry posts it, and only once.
+    retry_pending_result_comments(&project);
+    assert!(pending_comments(P).is_empty());
+    let comments = store().list_comments(&tracked).unwrap();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(comments[0].body.starts_with("**Result** · partial · round 1\n\nDeployed to staging only."), "{}", comments[0].body);
+    retry_pending_result_comments(&project);
+    assert_eq!(store().list_comments(&tracked).unwrap().len(), 1);
+}

@@ -1421,8 +1421,9 @@ fn read_worktree_pr_body(host: &Host, worktree: &str, task_id: &str) -> Option<S
 }
 
 /// The task id in the worktree's [`PR_BODY_TASK_WORKTREE_PATH`] stamp, or
-/// `None` when it's absent, blank, or unreadable.
-fn read_pr_body_task(host: &Host, worktree: &str) -> Option<String> {
+/// `None` when it's absent, blank, or unreadable. The stamp also vouches for
+/// the worktree's `.shelbi/result.md` ([`shelbi_core::RESULT_WORKTREE_PATH`]).
+pub(crate) fn read_pr_body_task(host: &Host, worktree: &str) -> Option<String> {
     let out = run_in_dir(host, worktree, &["cat", PR_BODY_TASK_WORKTREE_PATH]).ok()?;
     if !out.status.success() {
         return None;
@@ -1434,8 +1435,9 @@ fn read_pr_body_task(host: &Host, worktree: &str) -> Option<String> {
 /// Claim the worktree's PR body slot for the task being dispatched onto it.
 ///
 /// A worktree stamped for another task (or not stamped at all) has its
-/// `.shelbi/pr-body.md` removed, then the stamp is moved to `task_id`, so only
-/// this task's worker can supply a body. A worktree already stamped for
+/// `.shelbi/pr-body.md` and `.shelbi/result.md` removed, then the stamp is
+/// moved to `task_id`, so only this task's worker can supply a body or a
+/// result. A worktree already stamped for
 /// `task_id` is left alone: a supervised redispatch, a bounce back to the
 /// developer, or a gate landing on the same slot is the same task, and its PR
 /// may not be open yet, so the body written for it has to survive.
@@ -1448,10 +1450,11 @@ pub(crate) fn claim_worktree_pr_body(host: &Host, worktree: &Path, task_id: &str
     if read_pr_body_task(host, &wt).as_deref() == Some(task_id) {
         return Ok(());
     }
-    let cleared = run_in_dir(host, &wt, &["rm", "-f", PR_BODY_WORKTREE_PATH])?;
+    let result = shelbi_core::RESULT_WORKTREE_PATH;
+    let cleared = run_in_dir(host, &wt, &["rm", "-f", PR_BODY_WORKTREE_PATH, result])?;
     if !cleared.status.success() {
         return Err(Error::Command {
-            cmd: format!("rm -f {PR_BODY_WORKTREE_PATH}"),
+            cmd: format!("rm -f {PR_BODY_WORKTREE_PATH} {result}"),
             status: cleared.status.to_string(),
             stderr: String::from_utf8_lossy(&cleared.stderr).into_owned(),
         });

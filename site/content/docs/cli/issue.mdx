@@ -562,6 +562,31 @@ configured for: on the default `file_system` board the comment is a local
 markdown file; on a `github` board it is a native GitHub issue comment. See the
 [GitHub Issues backend](/docs/concepts/github-issues#comments-and-moving-cards-from-either-side).
 
+## result
+
+```text
+shelbi issue result <ID> [--round <N> | --all]
+```
+
+Print the written result an issue handed off, on a workflow that
+[produces a result](/docs/configuration/workflow#the-result): its outcome,
+round, workspace, time, text and links. With no flag it prints the latest
+round; `--round` picks one (1 is the first handoff) and `--all` prints every
+round, oldest first.
+
+```text
+$ shelbi issue result deploy-v1-8-2
+Result · ✓ succeeded · round 1 of 1 · bravo · 2026-12-22 18:04 UTC
+
+Deployed v1.8.2 to production. Health checks pass.
+
+Links
+  https://status.example.com/deploys/812
+```
+
+The hub keeps each round at
+`~/.shelbi/projects/<name>/results/<issue>/<n>.md`.
+
 ## issue-store migrate
 
 ```text

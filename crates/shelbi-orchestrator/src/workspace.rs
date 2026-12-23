@@ -1958,6 +1958,38 @@ pub fn branch_has_no_commits_ahead(
     rev_list_count(host, &wt, &format!("{base_ref}..refs/heads/{branch}")) == Some(0)
 }
 
+/// What a worktree changed that a `produces: result` handoff must not carry:
+/// user-authored uncommitted files (Shelbi's `.claude/` and `.shelbi/`
+/// footprint excluded, so the result itself never counts) and commits on
+/// `branch` over `base_ref`. `None` when it changed neither, or when git
+/// couldn't say (an inconclusive read never refuses a handoff).
+pub fn result_handoff_changes(
+    host: &Host,
+    worktree: &Path,
+    branch: Option<&str>,
+    base_ref: &str,
+) -> Option<ResultHandoffChanges> {
+    let wt = worktree.to_string_lossy().into_owned();
+    let files = run_git_bounded(host, ["git", "-C", &wt, "status", "--porcelain", "-z"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| user_dirty_porcelain_lines(&String::from_utf8_lossy(&out.stdout)).len())
+        .unwrap_or(0);
+    let commits = branch
+        .and_then(|b| rev_list_count(host, &wt, &format!("{base_ref}..refs/heads/{b}")))
+        .unwrap_or(0);
+    (files > 0 || commits > 0).then_some(ResultHandoffChanges { files, commits })
+}
+
+/// See [`result_handoff_changes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResultHandoffChanges {
+    /// Uncommitted user-authored files.
+    pub files: usize,
+    /// Commits on the branch over its base.
+    pub commits: usize,
+}
+
 /// Verify a workspace's worktree is safe to hand off *before* the poller pushes
 /// its branch and runs the handoff edge's `open_pr` / `merge` actions.
 ///
@@ -6655,9 +6687,18 @@ enum HandoffPlan {
     /// ready marker to hand off forward. The overwhelming common case.
     Developer,
     /// A worker on a workflow that produces no branch
-    /// ([`shelbi_core::Workflow::produces_no_branch`]): just the ready marker,
-    /// with no commit or rebase asked of it.
-    NoBranch,
+    /// ([`shelbi_core::Workflow::produces_no_branch`]): a written result in
+    /// `.shelbi/result.md`, then the ready marker, with no commit or rebase
+    /// asked of it.
+    NoBranch {
+        /// The workflow says `produces: result`, so a handoff without a result
+        /// or with changes is refused. `false` when it only reads as one,
+        /// whose commits are still pushed.
+        declared: bool,
+        /// The issue lives in a tracker, where the result is posted as a
+        /// comment. `false` keeps it on the hub.
+        tracked: bool,
+    },
     /// A custom agent-owned active **gate** (e.g. `adversarial-review`) sitting
     /// between the developer's active status and the human handoff status. It
     /// *reviews* the branch — it never rebases or resumes development — and
@@ -6716,7 +6757,10 @@ fn classify_handoff(project: &Project, workspace: &WorkspaceSpec, task_id: &str)
     let current = tf.task.column.as_str();
     if !workflow.is_agent_active_gate(current) {
         return if workflow.produces_no_branch() {
-            HandoffPlan::NoBranch
+            HandoffPlan::NoBranch {
+                declared: workflow.produces == Some(shelbi_core::Produces::Result),
+                tracked: !tf.home.is_local(),
+            }
         } else {
             HandoffPlan::Developer
         };
@@ -6737,6 +6781,15 @@ fn classify_handoff(project: &Project, workspace: &WorkspaceSpec, task_id: &str)
         // contract onto a reviewer — never mislabel a gate as a developer.
         _ => HandoffPlan::Serve,
     }
+}
+
+/// `name` in the same folder as `path`, a path on the worker's machine,
+/// written with the separator `path` already uses. `Path::join` would add the
+/// hub's separator, so a Windows hub would hand a macOS or Linux worker
+/// `/work/.shelbi\result.md`. `None` when `path` has no folder.
+fn sibling_on_worker(path: &str, name: &str) -> Option<String> {
+    let cut = path.rfind(['/', '\\'])?;
+    Some(format!("{}{name}", &path[..=cut]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6820,25 +6873,63 @@ fn compose_prompt(
         PathBuf::from(s)
     };
     let marker_tmp_esc = shelbi_agent::shell_escape(&marker_tmp.to_string_lossy());
-    if matches!(handoff, HandoffPlan::NoBranch) {
+    if let HandoffPlan::NoBranch { declared, tracked } = *handoff {
+        let result_path = sibling_on_worker(&marker.to_string_lossy(), "result.md")
+            .unwrap_or_else(|| shelbi_core::RESULT_WORKTREE_PATH.to_string());
+        let scope = if declared {
+            format!(
+                "Its workflow hands off a written result, not changes: don't change the \
+                 project's files and don't commit. Your worktree is a checkout of `{branch}` \
+                 so you can read the code and run tools. A handoff without a result, or \
+                 with changed files or commits, is refused (nothing is deleted)."
+            )
+        } else {
+            format!(
+                "Its workflow produces no branch: no edge pushes, opens a PR, or merges, \
+                 so the handoff needs no commits and no rebase. Your worktree sits on \
+                 `{branch}` only so you have a checkout. If you do commit something there, \
+                 it is still pushed at handoff."
+            )
+        };
+        let visibility = if tracked {
+            "The hub also posts your result as a comment on the issue in its tracker, \
+             where everyone who can see the issue can read it, so leave out secrets, \
+             credentials and anything private."
+        } else {
+            "Your result stays on this Shelbi hub and isn't posted anywhere."
+        };
         return format!(
             "{body_section}\n\n\
              ---\n\
-             You are working on task `{task_id}`. Its workflow produces no branch: \
-             no edge pushes, opens a PR, or merges, so the handoff needs no commits \
-             and no rebase. Your worktree sits on `{branch}` only so you have a \
-             checkout. If you do commit something there, it is still pushed at \
-             handoff.\n\
+             You are working on task `{task_id}`. {scope}\n\
              \n\
-             When the deliverable is finished, signal that it's ready for handoff \
-             by writing the task id to the ready marker file:\n\
+             When the deliverable is finished, do these two things in order:\n\
+             \n\
+             1. Write your result to `{result_path}`. Its first line is the summary a \
+             reviewer sees on the board; the rest is Markdown. Optional frontmatter says \
+             how it went and links to what you made:\n\
+             \n\
+             ---\n\
+             outcome: succeeded   # succeeded | failed | partial\n\
+             links:\n  \
+               - https://example.com/deploys/812\n  \
+               - docs:Plans/auth.md\n\
+             ---\n\
+             <one-line summary>\n\
+             \n\
+             <details>\n\
+             \n\
+             Say plainly when it failed or only partly worked. Long writing belongs in \
+             the project's docs; link to it from the result. {visibility}\n\
+             \n\
+             2. Signal that it's ready for handoff by writing the task id to the ready \
+             marker file:\n\
              \n\
              mkdir -p {marker_dir_esc} && printf '%s\\n' {id_esc} > {marker_tmp_esc} && mv {marker_tmp_esc} {marker_esc}\n\
              \n\
-             The hub watches for this file and moves your task to the review \
-             column on its next poll. Write the marker once; you can keep \
-             working in this pane and talk to the user afterward without \
-             affecting the handoff.{polling_section}"
+             The hub reads and saves your result and moves your task on its next \
+             poll. Write the marker once; you can keep working in this pane and talk \
+             to the user afterward without affecting the handoff.{polling_section}"
         );
     }
     format!(
@@ -9103,12 +9194,59 @@ mod tests {
             "main",
             "myapp",
             false,
-            &HandoffPlan::NoBranch,
+            &HandoffPlan::NoBranch { declared: false, tracked: false },
         );
         assert!(prompt.contains("Write the plan."));
         assert!(prompt.contains("/work/myapp/.shelbi/wt/alice/.shelbi/shelbi-ready"));
         assert!(prompt.contains("needs no commits"));
         assert!(!prompt.contains("git rebase"), "{prompt}");
+    }
+
+    #[test]
+    fn a_result_worker_is_asked_for_a_result_and_told_who_reads_it() {
+        let marker = PathBuf::from("/work/myapp/.shelbi/wt/alice/.shelbi/shelbi-ready");
+        let prompt = |declared, tracked| {
+            compose_prompt(
+                "deploy",
+                "shelbi/deploy",
+                "Deploy it.",
+                &marker,
+                "main",
+                "myapp",
+                false,
+                &HandoffPlan::NoBranch { declared, tracked },
+            )
+        };
+        let declared = prompt(true, true);
+        assert!(declared.contains("`/work/myapp/.shelbi/wt/alice/.shelbi/result.md`"), "{declared}");
+        assert!(declared.contains("outcome: succeeded   # succeeded | failed | partial"), "{declared}");
+        assert!(declared.contains("don't commit"), "{declared}");
+        assert!(declared.contains("is refused (nothing is deleted)"), "{declared}");
+        assert!(declared.contains("everyone who can see the issue"), "{declared}");
+        // The result comes before the marker.
+        assert!(declared.find("result.md").unwrap() < declared.find("shelbi-ready").unwrap());
+
+        let local = prompt(false, false);
+        assert!(local.contains("result.md"), "{local}");
+        assert!(local.contains("it is still pushed at handoff"), "{local}");
+        assert!(local.contains("stays on this Shelbi hub"), "{local}");
+        assert!(!local.contains("everyone who can see"), "{local}");
+        assert!(!local.contains("git rebase"), "{local}");
+    }
+
+    #[test]
+    fn a_worker_path_keeps_the_separator_it_was_written_with() {
+        let unix = "/work/myapp/.shelbi/wt/alice/.shelbi/shelbi-ready";
+        assert_eq!(
+            sibling_on_worker(unix, "result.md").as_deref(),
+            Some("/work/myapp/.shelbi/wt/alice/.shelbi/result.md")
+        );
+        let windows = r"C:\work\myapp\.shelbi\wt\alice\.shelbi\shelbi-ready";
+        assert_eq!(
+            sibling_on_worker(windows, "result.md").as_deref(),
+            Some(r"C:\work\myapp\.shelbi\wt\alice\.shelbi\result.md")
+        );
+        assert_eq!(sibling_on_worker("shelbi-ready", "result.md"), None);
     }
 
     #[test]
@@ -9170,9 +9308,9 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&tmp);
 
-        assert_eq!(plan, HandoffPlan::NoBranch);
+        assert_eq!(plan, HandoffPlan::NoBranch { declared: false, tracked: false });
         assert_eq!(app, HandoffPlan::Developer);
-        assert_eq!(said_result, HandoffPlan::NoBranch);
+        assert_eq!(said_result, HandoffPlan::NoBranch { declared: true, tracked: false });
         assert_eq!(said_changes, HandoffPlan::Developer, "the key overrides the transitions");
     }
 

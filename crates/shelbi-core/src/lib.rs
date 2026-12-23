@@ -18,6 +18,7 @@ pub mod placeholders;
 pub mod runner_models;
 pub mod pool;
 pub mod releases;
+pub mod result;
 pub mod review_path;
 pub mod docs;
 pub mod changelog;
@@ -79,6 +80,7 @@ pub use runner_models::{
 };
 pub use process_group::signal_process_group;
 pub use releases::{ReleasesConfig, TagGlob};
+pub use result::{IssueResult, ResultOutcome, RESULT_ENV_VAR, RESULT_WORKTREE_PATH};
 pub use docs::{DocsConfig, DocsSource, DocsSyncMode};
 pub use changelog::{ChangelogConfig, ChangelogSource};
 pub use nav::{NavConfig, NavView};
