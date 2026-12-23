@@ -932,6 +932,7 @@ fn dispatch_task_onto(
     fresh_dispatch: bool,
     started_by: StartedBy,
 ) -> Result<String> {
+    crate::git::require_git_to_start(project, &tf.task.id)?;
     if started_by == StartedBy::Shelbi {
         refuse_if_not_ready(project, ws, &tf.task.id)?;
     }
@@ -1093,6 +1094,7 @@ pub fn dispatch_active_gate(project_name: &str, task_id: &str) -> Result<Dispatc
             "issue `{task_id}` is not parked in an agent-owned active gate (status `{status_id}`)"
         )));
     }
+    crate::git::require_git_to_start(&project, task_id)?;
     // Ownership gate: on a shared remote tracker a teammate's card can sit in
     // a gate too; only the user's own issues are dispatched. Never takes.
     shelbi_state::ownership::ensure_owned_for_dispatch(

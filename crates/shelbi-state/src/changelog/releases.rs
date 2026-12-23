@@ -61,6 +61,10 @@ pub fn read_releases_of(project: &Project) -> ReleaseRead {
     let Some(config) = &project.releases else {
         return ReleaseRead::default();
     };
+    if project.no_git() {
+        // Tags would come from a repository around the folder.
+        return ReleaseRead::default();
+    }
     read_releases_in(config, &local_checkout(project))
 }
 

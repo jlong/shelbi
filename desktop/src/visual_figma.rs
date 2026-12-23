@@ -29,7 +29,8 @@
 //! `workflows/4-workflow-form.png` in the frame's 1440x1283 window,
 //! settings-project (its sidebar against the Navigation component's
 //! State=Settings, 2252:27532) with state-project-errors (a refused
-//! interval, a failed write's callout, the ⋯ menu open), and
+//! interval, a failed write's callout, the ⋯ menu open) and
+//! state-project-code-host (its warning and Check Again), and
 //! settings-orchestrator with state-orchestrator-restarting and
 //! state-orchestrator-restart-failed (`SHELBI_VISUAL_ONLY=settings-project`
 //! renders just those),
@@ -3818,11 +3819,13 @@ impl Run {
     /// scaffold: the fixture project's YAML as the page first draws it
     /// (`settings-project`), then a refused interval's error line, a
     /// failed write's callout and the header's ⋯ menu open
-    /// (`state-project-errors`).
+    /// (`state-project-errors`), and a code host that can't be used
+    /// (`state-project-code-host`).
     fn settings_project(&mut self) {
         use crate::views::settings_nav::SettingsPage;
         use shelbi_app::settings::orchestrator::SaveStatus;
         use shelbi_app::settings::properties::Text;
+        use shelbi_state::git_host::{Capabilities, Cause, Problem};
         let open = |run: &mut Self| {
             let handle = run.open();
             handle
@@ -3837,12 +3840,26 @@ impl Run {
                 .unwrap()
                 .expect("Settings is open")
         };
+        let code_host = |run: &mut Self, handle: WindowHandle<ShelbiWindow>, found: Capabilities| {
+            let properties = page(run, handle);
+            handle
+                .update(&mut run.cx, |_, _, cx| properties.update(cx, |p, cx| p.offscreen_code_host(found, cx)))
+                .unwrap();
+            run.settle(handle);
+        };
         let handle = open(self);
+        code_host(self, handle, Capabilities::Github);
         let loaded = page(self, handle).read_with(&self.cx, |p, _| p.form().editable());
         self.expect("settings-project: the project's YAML reads", loaded);
         self.save(handle, "settings-project");
 
         let handle = open(self);
+        let problem = Problem { cause: Cause::NotSignedIn, folder: "/work/my-project".into(), on_github: true };
+        code_host(self, handle, Capabilities::Problem(problem));
+        self.save(handle, "state-project-code-host");
+
+        let handle = open(self);
+        code_host(self, handle, Capabilities::Github);
         let properties = page(self, handle);
         handle
             .update(&mut self.cx, |_, window, cx| {

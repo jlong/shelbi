@@ -6070,6 +6070,10 @@ fn maybe_advance_review_bumps(project: &Project, idle_ticks: &mut HashMap<String
 }
 
 fn maybe_autoload_review_queue(project: &Project) {
+    // As in [`maybe_dispatch_parked_active_gates`].
+    if project.no_git() {
+        return;
+    }
     match crate::load::autoload_review_queue(&project.name) {
         Ok(loaded) => {
             for l in loaded {
@@ -6113,6 +6117,11 @@ fn maybe_autoload_review_queue(project: &Project) {
 /// already-served gate is prevented by the served check here plus the
 /// dispatch-confirm grace, so the pass is idempotent across ticks.
 fn maybe_dispatch_parked_active_gates(project: &Project) {
+    // Every start is refused until workspaces can work in a plain folder, so
+    // trying each tick would only log the refusal each tick.
+    if project.no_git() {
+        return;
+    }
     let board = match shelbi_state::read_board_with_cfg(&project.name, &project.issue_tracker) {
         Ok(shelbi_state::BoardState::Warm(board)) => board,
         // Stale / cold: can't prove a card is still parked in a gate; retry when

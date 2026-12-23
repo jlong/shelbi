@@ -2466,6 +2466,42 @@ fn the_properties_code_host_is_a_select(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_properties_code_host_warns_and_lists_no_git_only_where_the_file_says_it(cx: &mut TestAppContext) {
+    use shelbi_app::settings::properties::CodeHost;
+    use shelbi_state::git_host::{Capabilities, Cause, Problem};
+    let home = Home::with_project("props-code-host", "alpha");
+    let mut s = Settings::open_properties(cx);
+    let page = s.properties();
+    let look = |s: &mut Settings, found| {
+        let page = page.clone();
+        s.update(|_, _, cx| page.update(cx, |p, cx| p.code_host_checked(Some(CodeHost { setting: None, found }), cx)));
+        s.saved();
+    };
+    look(
+        &mut s,
+        Capabilities::Problem(Problem { cause: Cause::NotSignedIn, folder: home.root.clone(), on_github: true }),
+    );
+    assert!(s.drawn("properties-git-host-warning") && s.drawn("properties-check-again"));
+    assert!(!s.drawn("properties-git-host-description"), "the warning takes the help's place");
+    look(&mut s, Capabilities::Github);
+    assert!(!s.drawn("properties-git-host-warning") && !s.drawn("properties-check-again"));
+    assert!(s.drawn("properties-git-host-description"));
+
+    s.click("properties-git-host-button");
+    assert!(s.drawn("properties-git-host-option-2") && !s.drawn("properties-git-host-option-3"), "No Git isn't offered");
+    s.click("properties-git-host-option-0");
+
+    let yaml = home.root.join("projects").join("alpha.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    std::fs::write(&yaml, format!("{text}git:\n  host: none\n")).unwrap();
+    s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
+    s.saved();
+    assert_eq!(s.read(|_, cx| page.read(cx).form().git_host()), Some(shelbi_core::GitHost::NoGit));
+    s.click("properties-git-host-button");
+    assert!(s.drawn("properties-git-host-option-3"), "the file says it, so it's there to go back to");
+}
+
+#[gpui::test]
 fn the_properties_pages_menu_opens_the_project_yaml(cx: &mut TestAppContext) {
     let home = Home::with_project("props-menu", "alpha");
     let yaml = home.root.join("projects").join("alpha.yaml");

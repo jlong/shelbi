@@ -51,6 +51,7 @@ use crate::changelog::ChangelogData;
 use crate::command::EditItem;
 use crate::launch::TailnetPeer;
 use crate::overlay::palette_search::SearchCorpus;
+use crate::settings::properties::CodeHost;
 use crate::settings::summary::ProjectSummary;
 use crate::settings::workflow_editor::ProjectGit;
 use crate::settings::workspaces::PoolIndex;
@@ -126,6 +127,9 @@ pub enum Query {
     WorkflowConfig { project: String },
     /// The project's git settings the workflow editor shows.
     ProjectGit { project: String },
+    /// What the project's Git and GitHub are. A far side from before this
+    /// query answers it as unsupported.
+    CodeHost { project: String },
     /// The files the project's agents config is built from.
     AgentsConfig { project: String },
     /// The project's machines and workspaces (Settings ▸ Workspaces).
@@ -162,6 +166,7 @@ impl Query {
             Query::TailnetPeers { .. } => "tailnet_peers",
             Query::WorkflowConfig { .. } => "workflow_config",
             Query::ProjectGit { .. } => "project_git",
+            Query::CodeHost { .. } => "code_host",
             Query::AgentsConfig { .. } => "agents_config",
             Query::WorkspacesConfig { .. } => "workspaces_config",
             Query::ProjectKeymap { .. } => "project_keymap",
@@ -194,6 +199,7 @@ impl Query {
             | Query::TailnetPeers { project }
             | Query::WorkflowConfig { project }
             | Query::ProjectGit { project }
+            | Query::CodeHost { project }
             | Query::AgentsConfig { project }
             | Query::WorkspacesConfig { project }
             | Query::ProjectKeymap { project } => project,
@@ -235,6 +241,7 @@ pub enum Answer {
     TailnetPeers(Vec<TailnetPeer>),
     WorkflowConfig(Box<WorkflowFiles>),
     ProjectGit(ProjectGit),
+    CodeHost(Option<CodeHost>),
     AgentsConfig(Box<AgentsFiles>),
     WorkspacesConfig(PoolIndex),
     /// The project's `keys.yaml` section as YAML text; `None` when it has
@@ -269,6 +276,7 @@ impl Answer {
             Answer::TailnetPeers(_) => "tailnet_peers",
             Answer::WorkflowConfig(_) => "workflow_config",
             Answer::ProjectGit(_) => "project_git",
+            Answer::CodeHost(_) => "code_host",
             Answer::AgentsConfig(_) => "agents_config",
             Answer::WorkspacesConfig(_) => "workspaces_config",
             Answer::ProjectKeymap(_) => "project_keymap",
@@ -455,6 +463,7 @@ impl Querier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shelbi_state::git_host::{Capabilities, Cause, Problem};
 
     fn json<T: Serialize>(v: &T) -> String {
         serde_json::to_string(v).unwrap()
@@ -549,6 +558,17 @@ mod tests {
             (Query::TailnetPeers { project: p() }, Answer::TailnetPeers(vec![TailnetPeer::default()])),
             (Query::WorkflowConfig { project: p() }, Answer::WorkflowConfig(Box::default())),
             (Query::ProjectGit { project: p() }, Answer::ProjectGit(ProjectGit::default())),
+            (
+                Query::CodeHost { project: p() },
+                Answer::CodeHost(Some(CodeHost {
+                    setting: Some(shelbi_core::GitHost::Github),
+                    found: Capabilities::Problem(Problem {
+                        cause: Cause::Unreadable("no".into()),
+                        folder: "/f".into(),
+                        on_github: true,
+                    }),
+                })),
+            ),
             (Query::AgentsConfig { project: p() }, Answer::AgentsConfig(Box::default())),
             (Query::WorkspacesConfig { project: p() }, Answer::WorkspacesConfig(PoolIndex::default())),
             (Query::ProjectKeymap { project: p() }, Answer::ProjectKeymap(Some("global: {}".into()))),

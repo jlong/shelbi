@@ -42,7 +42,7 @@ use shelbi_core::{Error, Host, Project, Result, StatusCategory, Issue, Workflow}
 use shelbi_state::IssueFile;
 
 use crate::branch;
-use crate::git::{locate_hub_workdir, run_in_dir};
+use crate::git::{locate_hub_workdir, require_git_to_start, run_in_dir};
 
 /// Resolve the base branch a task's feature branch should be cut from.
 ///
@@ -158,6 +158,14 @@ pub fn cut_branch_on_hub(project: &Project, branch: &str, base: &str) -> Result<
         return Ok(());
     }
     let Some(base_ref) = resolve_hub_cut_base(&host, &wt, base)? else {
+        // No base because there is no repository to have one: say that, and
+        // how to fix it, rather than ask for the base to be pushed.
+        if let Some(problem) = shelbi_state::git_host::for_repo(project.git_host(), &dir)
+            .problem()
+            .filter(|p| p.cause.no_usable_repository())
+        {
+            return Err(Error::Other(format!("can't cut `{branch}`: {}", problem.message(false))));
+        }
         if has_no_commits(&host, &wt) {
             return Err(Error::Other(format!("{NO_COMMITS} Commit your files, then start the issue again.")));
         }
@@ -324,6 +332,7 @@ fn local_is_ancestor_of(host: &Host, wt: &str, local: &str, other: &str) -> Resu
 /// git refs stay in sync); callers translate the error into their own
 /// surface.
 pub fn ensure_branch_for_in_progress(project: &Project, task_id: &str) -> Result<IssueFile> {
+    require_git_to_start(project, task_id)?;
     // This function creates the git ref before persisting `branch:`, so the
     // compatibility gate must precede both side effects. Callers also gate
     // their surrounding transition, while this shared boundary protects any
@@ -1014,10 +1023,10 @@ mod tests {
         run_git(&repo, &["remote", "add", "origin", empty.to_str().unwrap()]);
         assert_eq!(said(&p), want);
 
-        // A folder that isn't a repository keeps the general message.
+        // A folder that isn't a repository says that instead.
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert!(said(&project_at(&plain, None)).contains("does not exist"));
+        assert!(said(&project_at(&plain, None)).contains("No Git repository found"));
     }
 
     #[test]

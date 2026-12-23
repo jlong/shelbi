@@ -34,6 +34,10 @@
 //! checkout's own refs when it has no remote (see the `local` submodule).
 //! Without a remote, `push_branch` has nothing to push to and `delete_branch`
 //! only removes the local ref.
+//!
+//! A project with no Git (`git.host: none`) runs none of these: an edge skips
+//! them ([`crate::transition`]), and called directly they say so rather than
+//! run git in a folder some other repository may contain.
 //! - `close_pr` closes any *open* PR for the task's branch; with no open
 //!   PR it returns `None` instead of erroring.
 //! - `delete_branch` removes the branch from origin and from the hub's
@@ -63,10 +67,10 @@ use crate::workspace::workspace_worktree;
 
 mod local;
 
-/// Whether `project` is on GitHub and has an `origin`, read from its hub
+/// What `project` has (GitHub, an `origin`), read from its hub
 /// checkout at `dir`. Every action asks this before it would call `gh` or
 /// talk to `origin`; see [`shelbi_state::git_host`].
-fn hosting_at(project: &Project, dir: &std::path::Path) -> shelbi_state::git_host::GitHosting {
+fn hosting_at(project: &Project, dir: &std::path::Path) -> shelbi_state::git_host::Capabilities {
     shelbi_state::git_host::for_repo(project.git_host(), dir)
 }
 
@@ -284,6 +288,7 @@ impl RestackOutcome {
 /// are caller bugs (the workflow contract guarantees both fields by the
 /// time this fires). Re-pushing an up-to-date branch is a clean success.
 pub fn push_branch(project: &Project, task: &Issue) -> Result<()> {
+    crate::git::require_git(project)?;
     let branch = require_branch(task)?;
     // No remote: the branch lives in the repository every local workspace
     // shares with the hub, which is where `merge` reads it.

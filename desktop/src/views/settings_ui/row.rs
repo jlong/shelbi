@@ -15,9 +15,11 @@
 //! buttons, an option list whose options carry descriptions. A disabled
 //! row dims only its control; its label and description stay at full
 //! strength, and the description says why. An error goes under the
-//! description, and the row grows rather than anything moving sideways.
+//! description, and the row grows rather than anything moving sideways. A
+//! warning takes the description's place, whole, with a button under it when
+//! there's something to do about it.
 
-use gpui::{div, prelude::*, px, AnyElement, App, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, App, Hsla, SharedString, Window};
 
 use super::{
     DISABLED_OPACITY, ERROR_ICON, ERROR_ICON_GAP, LABEL_DESCRIPTION_GAP, ROW_CONTROL_GAP, ROW_MIN_H, ROW_PAD_X,
@@ -59,6 +61,7 @@ pub struct SettingRow {
     control: Option<AnyElement>,
     leading: Option<AnyElement>,
     error: Option<SharedString>,
+    warning: Option<(SharedString, Option<AnyElement>)>,
     disabled: bool,
     layout: RowLayout,
     theme: Theme,
@@ -73,6 +76,7 @@ impl SettingRow {
             control: None,
             leading: None,
             error: None,
+            warning: None,
             disabled: false,
             layout,
             theme: *theme,
@@ -106,6 +110,13 @@ impl SettingRow {
         self
     }
 
+    /// What's wrong with the control's value, in the description's place
+    /// (`{id}-warning`), and the button that does something about it.
+    pub fn warning(mut self, text: impl Into<SharedString>, action: Option<AnyElement>) -> Self {
+        self.warning = Some((text.into(), action));
+        self
+    }
+
     /// Dim the control to 40% and make it inert. The label and description
     /// stay as they are.
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -121,25 +132,33 @@ impl RenderOnce for SettingRow {
         let sel = |part: &str| -> SharedString { format!("{id}-{part}").into() };
         let selector = |name: SharedString| move || name.to_string();
 
-        let error = self.error.map(|error| {
+        let problem = |part: &str, color: Hsla, text: SharedString| {
             div()
-                .debug_selector(selector(sel("error")))
+                .debug_selector(selector(sel(part)))
                 .flex()
                 .flex_row()
                 .items_start()
                 .gap(px(ERROR_ICON_GAP))
                 .mt(px(LABEL_DESCRIPTION_GAP))
                 .type_style(Type::Small)
-                .text_color(theme.error)
+                .text_color(color)
                 .child(
                     // The 16pt icon centered on the first 18pt line.
                     div().flex_none().py(px(1.0)).child(
-                        heroicon(icons::EXCLAMATION_TRIANGLE)
-                            .size(px(ERROR_ICON))
-                            .text_color(theme.error),
+                        heroicon(icons::EXCLAMATION_TRIANGLE).size(px(ERROR_ICON)).text_color(color),
                     ),
                 )
-                .child(div().flex_1().min_w_0().child(error))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let error = self.error.map(|error| problem("error", theme.error, error));
+        let warned = self.warning.is_some();
+        let warning = self.warning.map(|(text, action)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(ROW_PAD_Y))
+                .child(problem("warning", theme.warning, text))
+                .children(action.map(|action| div().flex().flex_row().child(action)))
         });
         let text = div()
             .flex()
@@ -153,13 +172,14 @@ impl RenderOnce for SettingRow {
                     .text_color(theme.text_loud)
                     .child(self.label),
             )
-            .children(self.description.map(|text| {
+            .children(self.description.filter(|_| !warned).map(|text| {
                 div()
                     .debug_selector(selector(sel("description")))
                     .type_style(Type::Small)
                     .text_color(theme.muted)
                     .child(clamped_text(text, 2))
             }))
+            .children(warning)
             .children(error);
 
         let disabled = self.disabled;

@@ -48,6 +48,7 @@ use crate::command::EditItem;
 use crate::launch::{RemoteLink, TailnetPeer};
 use crate::layout_sub::LayoutSubscription;
 use crate::settings::summary::ProjectSummary;
+use crate::settings::properties::CodeHost;
 use crate::settings::workflow_editor::ProjectGit;
 use crate::settings::workspaces::PoolIndex;
 use crate::view::{MachinesModel, SidebarModel};
@@ -437,6 +438,12 @@ impl ProjectSource for RemoteSource {
 
     fn project_git(&self) -> ProjectGit {
         take!(self.ask(Query::ProjectGit { project: self.name() }), Answer::ProjectGit).unwrap_or_default()
+    }
+
+    /// An older far Shelbi answers that it can't read the question: no
+    /// warning to show, like any other failure.
+    fn code_host(&self) -> Option<CodeHost> {
+        take!(self.ask(Query::CodeHost { project: self.name() }), Answer::CodeHost).unwrap_or_default()
     }
 
     fn agents_config(&self) -> Result<AgentsConfig, String> {

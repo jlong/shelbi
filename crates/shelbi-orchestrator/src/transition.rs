@@ -244,10 +244,13 @@ pub fn run_gated_merge(
     match execute_merge_action(project, project_name, task, task_body, workflow, from, to) {
         Ok(Some(outcome)) => {
             let detail = outcome.line.replace('\n', "; ");
-            if let Err(e) =
-                shelbi_state::append_merge_event(&task.id, workspace_label, &base, "ok", &detail)
-            {
-                tracing::warn!(task = %task.id, error = %e, "append_merge_event (ok) failed");
+            // With no Git nothing merged, so nothing says it did.
+            if !project.no_git() {
+                if let Err(e) =
+                    shelbi_state::append_merge_event(&task.id, workspace_label, &base, "ok", &detail)
+                {
+                    tracing::warn!(task = %task.id, error = %e, "append_merge_event (ok) failed");
+                }
             }
             let mut ran = prefix;
             ran.push(TransitionAction::Merge);
@@ -712,6 +715,11 @@ fn run_action(
     action: TransitionAction,
     target: Option<&str>,
 ) -> Result<String> {
+    // Every built-in action works on the issue's branch, which a project with
+    // no Git doesn't have: its changes are already in the folder.
+    if project.no_git() {
+        return Ok("skipped:no-git".to_string());
+    }
     match action {
         TransitionAction::PushBranch => {
             actions::push_branch(project, task)?;

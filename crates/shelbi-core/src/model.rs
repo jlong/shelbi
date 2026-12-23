@@ -733,8 +733,9 @@ pub struct GitConfig {
     /// every existing project has) means auto: Shelbi reads the hub
     /// checkout's `origin` and calls the project on GitHub when it points at
     /// GitHub. Read from the project's `git:` block only; a workflow's
-    /// `git:` block can't move a project off GitHub. See [`GitHost`] and
-    /// [`Project::git_host`].
+    /// `git:` block can't move a project off GitHub. `none` says the project
+    /// has no repository at all, and is never the answer auto gives. See
+    /// [`GitHost`] and [`Project::git_host`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<GitHost>,
 }
@@ -749,6 +750,12 @@ pub enum GitHost {
     /// Not on GitHub (no remote, or a remote on another host): merges are
     /// plain git merges in the hub checkout, and nothing calls `gh`.
     Local,
+    /// No Git: the project is a plain folder, on purpose. Nothing runs `git`
+    /// in it, even when the folder sits inside some other repository. A
+    /// Shelbi from before this value refuses to load the project, which is
+    /// right: ignoring it would treat the folder as a GitHub project.
+    #[serde(rename = "none")]
+    NoGit,
 }
 
 impl GitHost {
@@ -757,6 +764,7 @@ impl GitHost {
         match self {
             GitHost::Github => "github",
             GitHost::Local => "local",
+            GitHost::NoGit => "none",
         }
     }
 }
@@ -1601,6 +1609,13 @@ impl Project {
     /// `shelbi_state::git_host`'s job, since it reads the hub checkout.
     pub fn git_host(&self) -> Option<GitHost> {
         self.git.host
+    }
+
+    /// Whether the project is a plain folder with no Git, which only its
+    /// `git.host: none` says. A repository that's missing or can't be read is
+    /// a problem (`shelbi_state::git_host`), never this.
+    pub fn no_git(&self) -> bool {
+        self.git.host == Some(GitHost::NoGit)
     }
 
     /// The review sidebar's **View Diff** override command, or `None` when

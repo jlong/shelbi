@@ -293,6 +293,9 @@ fn effective_config(project: &Project, create: bool) -> Result<Option<DocsConfig
 
 /// The project's hub checkout: its first local machine's `work_dir`.
 pub(crate) fn hub_checkout(project: &Project) -> Result<PathBuf, String> {
+    if project.no_git() {
+        return Err("this project has no Git repository to keep its docs in".to_string());
+    }
     project
         .machines
         .iter()

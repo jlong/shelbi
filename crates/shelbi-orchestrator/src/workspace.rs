@@ -2850,6 +2850,8 @@ fn restore_session_handoff(project: &str, workspace: &str, task_id: &str, text: 
 /// needed), and start the runner with an initial prompt. Bails on a dirty
 /// worktree so the user doesn't silently lose work.
 pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
+    // Every dispatch comes through here, whoever asked for it.
+    crate::git::require_git_to_start(spec.project, spec.task_id)?;
     if spec.started_by == StartedBy::Shelbi {
         crate::offline::refuse_if_not_ready(spec.project, spec.workspace, spec.task_id)?;
     }
@@ -3184,6 +3186,7 @@ pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
 /// conversation last ran in this worktree, not this session's. The switch's
 /// handoff carries the context instead.
 pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation: bool) -> Result<SessionTarget> {
+    crate::git::require_git_to_start(spec.project, spec.task_id)?;
     // Cutover gate (`rt-cutover-migration`), same as `start_workspace_on_task`:
     // a resume is still a fresh agent in the worktree, so a pending workspace is
     // refused until its tmux session is confirmed gone.
@@ -8137,16 +8140,23 @@ pub fn materialize_idle_worktree(
 /// too. Idempotent: a workspace whose worktree was never materialized (nothing
 /// registered, no dir) is a no-op success. Callers kill the pane first.
 pub fn remove_workspace_worktree(
-    project_name: &str,
+    project: &Project,
     machine: &Machine,
     workspace: &WorkspaceSpec,
 ) -> Result<()> {
     let host = machine.host();
     let worktree = workspace_worktree(machine, workspace);
-    let _git_worktree_lock = shelbi_state::lock_git_worktrees(project_name)?;
+    let _git_worktree_lock = shelbi_state::lock_git_worktrees(&project.name)?;
 
     let repo = machine.work_dir.to_string_lossy().into_owned();
     let wt_str = worktree.to_string_lossy().into_owned();
+
+    // With no Git there is only a directory. Git run from the folder would
+    // prune the worktrees of a repository around it.
+    if project.no_git() {
+        let _ = shelbi_ssh::run(&host, ["rm", "-rf", &wt_str]);
+        return Ok(());
+    }
 
     // Best-effort git deregistration — a `remove` that finds nothing
     // registered is a harmless non-zero exit — then force-delete the dir so no

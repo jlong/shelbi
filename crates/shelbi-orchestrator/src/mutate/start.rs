@@ -53,6 +53,7 @@ pub(crate) fn start(
     let project_yaml = shelbi_state::load_project(project).map_err(MutateError::backend)?;
     let store = issue_store(project)?;
     let mut tf = load_issue(store.as_ref(), id)?;
+    crate::git::require_git_to_start(&project_yaml, id).map_err(MutateError::backend)?;
 
     let workspace_name = workspace_arg
         .map(str::to_string)

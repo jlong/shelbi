@@ -278,6 +278,49 @@ fn cached_gh_auth_token() -> GhProbe {
     GH_PROBE_CACHE.get_or_probe(TOKEN_CACHE_TTL, gh_auth_token)
 }
 
+/// Whether the `gh` CLI has a login to work with, for telling the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhSignIn {
+    SignedIn,
+    SignedOut,
+    /// There is no `gh` to run.
+    NotInstalled,
+}
+
+/// Whether `gh` is signed in: a token in the environment, or a login of its
+/// own. `host` is the repository's (`github.example.com`), tried when `gh`'s
+/// default host has no login. It can also be an SSH alias `gh` doesn't know
+/// (`github.com-work`), so a login on either is enough.
+///
+/// Reads no network, so a revoked token still counts as a login. Asks `gh`
+/// afresh each time rather than through the token cache: a user who just
+/// signed in or out is checking exactly that. Blocking.
+pub fn gh_sign_in(host: Option<&str>) -> GhSignIn {
+    let on_host = |host: Option<&str>| gh_auth_token_with(|| gh_auth_token_for(host), std::thread::sleep);
+    gh_sign_in_with(shelbi_core::gh_cli::var, on_host, host)
+}
+
+fn gh_sign_in_with(
+    env: impl Fn(&str) -> Option<String>,
+    mut gh: impl FnMut(Option<&str>) -> GhProbe,
+    host: Option<&str>,
+) -> GhSignIn {
+    const TOKENS: [&str; 4] = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+    let tokens = TOKENS.iter().any(|var| env(var).and_then(non_empty).is_some());
+    let mut signed_in = tokens;
+    for host in std::iter::once(None).chain(host.map(Some)) {
+        match gh(host) {
+            GhProbe::NotFound => return GhSignIn::NotInstalled,
+            GhProbe::Token(token) => signed_in |= non_empty(token).is_some(),
+            GhProbe::Unavailable | GhProbe::Failed(_) => {}
+        }
+        if signed_in {
+            return GhSignIn::SignedIn;
+        }
+    }
+    GhSignIn::SignedOut
+}
+
 /// Drop the cached keychain token so the next resolution re-probes `gh`. Called
 /// when a `gh` call returns a 401 — the held credential was revoked or rotated,
 /// so the cache must not keep serving it. The `project` names the call context;
@@ -461,8 +504,18 @@ enum GhAttempt {
 /// holds in the OS keychain, timing the call so a stall's elapsed time is
 /// legible in the typed error.
 fn gh_auth_token_once() -> GhAttempt {
+    gh_auth_token_for(None)
+}
+
+/// [`gh_auth_token_once`] for the login on `host` (`None`: `gh`'s default).
+fn gh_auth_token_for(host: Option<&str>) -> GhAttempt {
     let started = Instant::now();
-    let output = match shelbi_core::gh_cli::command().args(["auth", "token"]).output() {
+    let mut command = shelbi_core::gh_cli::command();
+    command.args(["auth", "token"]);
+    if let Some(host) = host {
+        command.args(["--hostname", host]);
+    }
+    let output = match command.output() {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return GhAttempt::NotFound,
         Err(_) => return GhAttempt::Unavailable,
@@ -537,6 +590,31 @@ fn gh_auth_token_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_on_either_host_counts_as_signed_in() {
+        let none = |_: &str| None;
+        let failed = || {
+            GhProbe::Failed(GhProbeFailure {
+                attempts: 3,
+                exit_status: "exit status: 1".into(),
+                elapsed: Duration::ZERO,
+                stderr_tail: "no oauth token found for github.com".into(),
+            })
+        };
+        let token = || GhProbe::Token("t".into());
+        assert_eq!(gh_sign_in_with(none, |_| token(), None), GhSignIn::SignedIn);
+        assert_eq!(gh_sign_in_with(none, |_| failed(), None), GhSignIn::SignedOut);
+        assert_eq!(gh_sign_in_with(none, |_| GhProbe::NotFound, None), GhSignIn::NotInstalled);
+        let only = |wanted: Option<&'static str>| move |host: Option<&str>| if host == wanted { token() } else { failed() };
+        assert_eq!(gh_sign_in_with(none, only(Some("ghe.test")), Some("ghe.test")), GhSignIn::SignedIn);
+        assert_eq!(gh_sign_in_with(none, only(None), Some("github.com-work")), GhSignIn::SignedIn);
+        assert_eq!(gh_sign_in_with(none, |_| failed(), Some("ghe.test")), GhSignIn::SignedOut);
+        // A token in the environment is a login, but only a `gh` can use it.
+        let env = |var: &str| (var == "GH_TOKEN").then(|| "t".to_string());
+        assert_eq!(gh_sign_in_with(env, |_| failed(), None), GhSignIn::SignedIn);
+        assert_eq!(gh_sign_in_with(env, |_| GhProbe::NotFound, None), GhSignIn::NotInstalled);
+    }
 
     /// A token file readable only by its owner, used by the happy-path file
     /// tests so `ensure_private_permissions` passes.

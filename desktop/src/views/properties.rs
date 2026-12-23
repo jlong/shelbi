@@ -53,13 +53,13 @@ use std::path::PathBuf;
 
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseDownEvent, SharedString,
-    Subscription, Window,
+    Subscription, Task, Window,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use shelbi_app::settings::orchestrator::SaveStatus;
 use shelbi_app::settings::properties::{
-    self as props, git_host_label, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
-    DETAILS_SECTION, GIT_HOST_CHOICES, GIT_HOST_HELP, GIT_HOST_LABEL, POLLING_SECTION, SECONDS_UNIT, TITLE,
+    self as props, git_host_label, CodeHost, GitHostNote, PropertiesForm, Text, CHECK_AGAIN, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
+    DETAILS_SECTION, GIT_HOST_LABEL, POLLING_SECTION, SECONDS_UNIT, TITLE,
 };
 use shelbi_app::settings::tracker::UNREADABLE;
 use shelbi_app::source::{ProjectHandle, ProjectLink};
@@ -96,7 +96,7 @@ const WORKFLOW_SELECT: &str = "properties-default-workflow";
 
 /// The Code host Select's id: its trigger is `properties-git-host-button`,
 /// its options `properties-git-host-option-{ix}` in
-/// [`GIT_HOST_CHOICES`]' order.
+/// [`PropertiesForm::git_host_choices`]' order.
 const GIT_HOST_SELECT: &str = "properties-git-host";
 
 /// The project page header's ⋯ menu, shared by Properties and Orchestrator
@@ -281,6 +281,8 @@ pub struct PropertiesPage {
     git_host: Entity<Select>,
     /// A Code host pick is being written (the Select's spinner).
     git_host_pending: bool,
+    /// The look at the code host in flight: a later one replaces it.
+    check: Option<Task<()>>,
     save: Entity<SaveIndicator>,
     menu: FileMenu,
     /// Re-read the config on the next draw (the page was shown again).
@@ -315,7 +317,7 @@ impl PropertiesPage {
         let git_host = cx.new(|cx| Select::new(GIT_HOST_SELECT, cx));
         subscriptions.push(cx.subscribe_in(&git_host, window, |this, _, event: &SelectEvent, window, cx| {
             if let SelectEvent::Picked(ix) = event {
-                if let Some(choice) = GIT_HOST_CHOICES.get(*ix).copied() {
+                if let Some(choice) = this.form.git_host_choices().get(*ix).copied() {
                     this.choose_git_host(choice, window, cx);
                 }
             }
@@ -329,6 +331,7 @@ impl PropertiesPage {
             workflow_pending: false,
             git_host,
             git_host_pending: false,
+            check: None,
             save: cx.new(SaveIndicator::new),
             menu: FileMenu::default(),
             reload: false,
@@ -359,6 +362,25 @@ impl PropertiesPage {
             this.update_in(cx, |this, window, cx| this.loaded(config, window, cx)).ok();
         })
         .detach();
+        self.check_code_host(cx);
+    }
+
+    /// Look at the project's code host off the UI thread (it starts `git` and
+    /// `gh`, on the far machine for a remote project). The last answer shows
+    /// until this one lands.
+    fn check_code_host(&mut self, cx: &mut Context<Self>) {
+        let source = self.handle.source.clone();
+        let read = cx.background_executor().spawn(async move { source.code_host() });
+        self.check = Some(cx.spawn(async move |this, cx| {
+            let found = read.await;
+            this.update(cx, |this, cx| this.code_host_checked(found, cx)).ok();
+        }));
+    }
+
+    /// The code host was looked at (a test hands it in).
+    pub fn code_host_checked(&mut self, found: Option<CodeHost>, cx: &mut Context<Self>) {
+        self.form.code_host_checked(found);
+        cx.notify();
     }
 
     /// The config was read (a test hands it in).
@@ -399,8 +421,9 @@ impl PropertiesPage {
             s.set_enabled(enabled, cx);
             s.set_pending(pending, cx);
         });
-        let options = GIT_HOST_CHOICES.iter().map(|c| SelectOption::new(git_host_label(*c))).collect();
-        let current = GIT_HOST_CHOICES.iter().position(|c| *c == self.form.git_host());
+        let choices = self.form.git_host_choices();
+        let options = choices.iter().map(|c| SelectOption::new(git_host_label(*c))).collect();
+        let current = choices.iter().position(|c| *c == self.form.git_host());
         let pending = self.git_host_pending;
         self.git_host.update(cx, |s, cx| {
             s.set_groups(vec![SelectGroup::new(options)], cx);
@@ -447,6 +470,14 @@ impl PropertiesPage {
     pub(crate) fn offscreen_enter(&mut self, t: Text, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.inputs[&t].update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
         self.commit(window, cx);
+    }
+
+    /// Show `found` as the project's code host, in place of a look still in
+    /// flight (the fixture project's folder isn't the frame's subject).
+    #[cfg(feature = "visual-check")]
+    pub(crate) fn offscreen_code_host(&mut self, found: shelbi_state::git_host::Capabilities, cx: &mut Context<Self>) {
+        self.check = None;
+        self.code_host_checked(Some(CodeHost { setting: self.form.git_host(), found }), cx);
     }
 
     /// Show a failed write's callout and the ⋯ menu open (a visual state):
@@ -544,8 +575,9 @@ impl PropertiesPage {
                         catalog.refresh(|| {});
                     }
                 }
-                if let Some(next) = next {
-                    this.save(next, window, cx);
+                match next {
+                    Some(next) => this.save(next, window, cx),
+                    None => this.check_code_host(cx),
                 }
             })
             .ok();
@@ -632,12 +664,19 @@ impl PropertiesPage {
             .into_any_element()
     }
 
-    /// The Code host row: its Select.
-    fn git_host_row(&self, theme: &Theme) -> AnyElement {
-        ui::row_inline(GIT_HOST_SELECT, GIT_HOST_LABEL, theme)
-            .description(GIT_HOST_HELP)
-            .control(self.git_host.clone())
-            .into_any_element()
+    /// The Code host row: its Select, over what the choice means or why it
+    /// doesn't work, with Check Again.
+    fn git_host_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let row = ui::row_inline(GIT_HOST_SELECT, GIT_HOST_LABEL, theme).control(self.git_host.clone());
+        match self.form.git_host_note() {
+            GitHostNote::Help(help) => row.description(help),
+            GitHostNote::Warning(why) => {
+                let again = style::button("properties-check-again", CHECK_AGAIN, ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_code_host(cx)));
+                row.warning(why, Some(again.into_any_element()))
+            }
+        }
+        .into_any_element()
     }
 
     /// The callouts under the header: the YAML didn't read, the last write
@@ -692,7 +731,7 @@ impl Render for PropertiesPage {
         let project = ui::card("properties-project-card", &theme)
             .children([Text::Label, Text::Repository, Text::DefaultBranch].map(|t| self.text_row(t, &theme, window, cx)))
             .child(self.workflow_row(&theme))
-            .child(self.git_host_row(&theme));
+            .child(self.git_host_row(&theme, cx));
         let polling = ui::card("properties-polling-card", &theme)
             .children([Text::PollInterval, Text::ReconcileInterval].map(|t| self.text_row(t, &theme, window, cx)));
         page.child(ui::section("properties-project", &theme).title(DETAILS_SECTION).child(project))

@@ -1024,6 +1024,7 @@ impl PoolOps for LiveOps {
     }
 
     fn materialize(&self, project: &Project, machine: &Machine, workspace: &WorkspaceSpec) -> Result<(), String> {
+        crate::git::require_git(project).map_err(|e| e.to_string())?;
         ws::materialize_idle_worktree(&project.name, machine, workspace, project.base_branch())
             .map_err(|e| e.to_string())?;
         ws::exclude_shelbi_scratch(&machine.host(), &ws::workspace_worktree(machine, workspace));
@@ -1051,6 +1052,7 @@ impl PoolOps for LiveOps {
     }
 
     fn move_worktree(&self, project: &Project, machine: &Machine, from: &WorkspaceSpec, to: &WorkspaceSpec) -> Result<(), String> {
+        crate::git::require_git(project).map_err(|e| e.to_string())?;
         let host = machine.host();
         let _git = shelbi_state::lock_git_worktrees(&project.name).map_err(|e| e.to_string())?;
         let repo = machine.work_dir.to_string_lossy().into_owned();
@@ -1065,7 +1067,7 @@ impl PoolOps for LiveOps {
     }
 
     fn remove_worktree(&self, project: &Project, machine: &Machine, workspace: &WorkspaceSpec) -> Result<(), String> {
-        ws::remove_workspace_worktree(&project.name, machine, workspace).map_err(|e| e.to_string())?;
+        ws::remove_workspace_worktree(project, machine, workspace).map_err(|e| e.to_string())?;
         let path = ws::workspace_worktree(machine, workspace);
         match path_exists(&machine.host(), &path.to_string_lossy()) {
             Ok(false) => Ok(()),

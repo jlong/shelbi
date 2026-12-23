@@ -19,6 +19,7 @@ use shelbi_app::command::EditItem;
 use shelbi_app::launch::TailnetPeer;
 use shelbi_app::session::{ConnectFailure, Connected, Connector, SessionRef};
 use shelbi_app::settings::summary::ProjectSummary;
+use shelbi_app::settings::properties::CodeHost;
 use shelbi_app::settings::workflow_editor::ProjectGit;
 use shelbi_app::settings::workspaces::PoolIndex;
 use shelbi_app::source::{
@@ -170,6 +171,7 @@ impl QueryAnswers {
             Query::TailnetPeers { .. } => Answer::TailnetPeers(source.tailnet_peers()),
             Query::WorkflowConfig { .. } => Answer::WorkflowConfig(Box::new(source.workflow_files().map_err(failed)?)),
             Query::ProjectGit { .. } => Answer::ProjectGit(source.project_git()),
+            Query::CodeHost { .. } => Answer::CodeHost(source.code_host()),
             Query::AgentsConfig { .. } => Answer::AgentsConfig(Box::new(source.agents_files().map_err(failed)?)),
             Query::WorkspacesConfig { .. } => Answer::WorkspacesConfig(source.workspaces_config().map_err(failed)?),
             Query::ProjectKeymap { .. } => Answer::ProjectKeymap(source.keymap_overlay()),
@@ -308,6 +310,10 @@ impl ProjectSource for LocalSource {
 
     fn project_git(&self) -> ProjectGit {
         ProjectGit::load(self.name())
+    }
+
+    fn code_host(&self) -> Option<CodeHost> {
+        CodeHost::read(self.name())
     }
 
     fn agents_config(&self) -> Result<AgentsConfig, String> {
