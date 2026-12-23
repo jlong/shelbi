@@ -2256,6 +2256,13 @@ fn poll_one(
         ),
     };
 
+    // Claude's offer to set up auto mode is declined for the user: it covers
+    // the prompt of an idle worker, and everything sent there is lost.
+    let auto_mode_setup = dialog.as_deref() == Some(crate::ready::AUTO_MODE_SETUP_KIND);
+    if auto_mode_setup {
+        close_auto_mode_setup(project, workspace, &host, &addr);
+    }
+
     // Resolve this tick's workspace state. For a Claude runner the live pane
     // *content* is the primary signal, not the `shelbi:<state>` pane-title
     // marker: Claude overwrites its own title with a live activity summary
@@ -2268,7 +2275,9 @@ fn poll_one(
     // by Claude itself and track the true working<->awaiting edge, so we trust
     // them first and fall back to the title marker only when the screen is
     // inconclusive (startup, a modal, mid-repaint) or the runner isn't Claude.
-    let live_state = runner_is_claude
+    // The setup prompt is matched by its place on screen, so conversation text
+    // above it that reads like a ready footer doesn't count as one.
+    let live_state = (runner_is_claude && !auto_mode_setup)
         .then(|| screen.as_deref().and_then(live_workspace_state))
         .flatten();
     let new_state = match live_state.or(reported.as_ref().map(|r| r.state.workspace_state())) {
@@ -2343,6 +2352,10 @@ fn poll_one(
     // A review card isn't an active one, so `current_task_for` can't name it.
     // Held at `Serving`, the slot goes on naming the task it serves: that's what
     // tells the next task's serving edge apart ([`record_review_serving`]).
+    let idle_task = assigned_task.clone().filter(|_| {
+        new_state.is_turn_end()
+            && live_state.is_some_and(WorkspaceState::is_turn_end)
+    });
     let current_task =
         assigned_task.or(serving_task.filter(|_| new_state == WorkspaceState::Serving));
     let outcome = decide(
@@ -2390,7 +2403,38 @@ fn poll_one(
     // the agent's UI can't clobber.
 
     *last_known = Some(outcome.status.state);
+
+    // A message for a worker that has already ended its turn would wait for a
+    // turn end that isn't coming, so it's sent as a prompt.
+    if let Some(task_id) = idle_task {
+        crate::idle_messages::deliver_unread(project, workspace, machine, &host, &addr, &task_id);
+    }
     asked
+}
+
+/// Decline Claude's auto-mode setup prompt in this workspace. Skipped while a
+/// send or a dispatch holds the workspace: that one closes the prompt itself,
+/// and a second Escape would land in the session behind it. Whatever happens
+/// here, the next tick looks again.
+fn close_auto_mode_setup(
+    project: &Project,
+    workspace: &shelbi_core::WorkspaceSpec,
+    host: &shelbi_core::Host,
+    addr: &SessionTarget,
+) {
+    let _lock = match shelbi_state::try_lock_workspace(&project.name, &workspace.name) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(workspace = %workspace.name, error = %e, "couldn't lock the workspace to close Claude's auto-mode setup prompt");
+            return;
+        }
+    };
+    if crate::pane_dialog::close_auto_mode_setup(host, addr) {
+        tracing::info!(workspace = %workspace.name, "declined Claude's auto-mode setup prompt");
+    } else {
+        tracing::warn!(workspace = %workspace.name, "Claude's auto-mode setup prompt is still open after Escape");
+    }
 }
 
 /// Consecutive polls an *unrecognized* selection menu must persist before the
@@ -7711,7 +7755,7 @@ fn workspace_orphaned_by_board(
     })
 }
 
-fn current_task_for(project: &Project, workspace_name: &str) -> Option<String> {
+pub(crate) fn current_task_for(project: &Project, workspace_name: &str) -> Option<String> {
     // Only an active card counts here, so the open board (which the index is) is
     // enough — no reason to reach the terminal history.
     //

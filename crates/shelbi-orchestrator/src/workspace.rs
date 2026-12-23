@@ -5207,6 +5207,14 @@ echo "$SESSION" > "$BEACON.tmp" && mv "$BEACON.tmp" "$BEACON"
 // (in every POSIX toolbox) and send the ack over `nc` if present, else
 // `python3` (a far more portable fallback than nc on many hosts). Only the hub
 // address is a hard precondition now.
+//
+// How the batch reaches the agent depends on who ran the hook. Claude Code
+// keeps a Stop hook's stdout out of the conversation: a batch printed there was
+// acked and never read. What Claude does read is the stderr of a Stop hook that
+// exits 2, and it carries on with it instead of stopping. Its next Stop finds
+// nothing unread and exits 0, so this can't loop. Claude sets
+// `CLAUDE_PROJECT_DIR` for the hooks it runs; Shelbi's OpenCode plugin, which
+// runs the script itself and reads its stdout, removes it.
 const MESSAGE_DRAIN_STOP_SH: &str = r#"#!/bin/sh
 [ -n "${TASK_ID:-}" ] || exit 0
 LOG=.shelbi/messages/$TASK_ID.log
@@ -5221,6 +5229,8 @@ esac
 [ "$NEXT" -le $((TOTAL + 1)) ] || NEXT=1
 [ "$NEXT" -le "$TOTAL" ] || exit 0
 BATCH=$(tail -n +"$NEXT" "$LOG" | head -n $((TOTAL - NEXT + 1)))
+STATUS=0
+[ -z "${CLAUDE_PROJECT_DIR:-}" ] || { STATUS=2; exec >&2; }
 echo "<system-reminder>New orchestrator messages:"
 printf '%s\n' "$BATCH"
 echo "</system-reminder>"
@@ -5269,9 +5279,10 @@ if [ -n "$HUB_ADDR" ]; then
     [ -n "$MSG_ID" ] || continue
     ACK=$(printf '{"verb":"message-ack","project":"%s","task_id":"%s","msg_id":"%s"}\n' "$PROJECT" "$TASK_ID" "$MSG_ID")
     shelbi_ack_send "$ACK"
-  done
+  done >/dev/null
 fi
 set_cursor $((TOTAL + 1))
+exit $STATUS
 "#;
 
 // Stop hook: mark the pane idle (awaiting input) at the end of a turn, unless
@@ -11630,6 +11641,7 @@ statuses:
             let out = hook_command(script)
                 .env("TASK_ID", "feat-x")
                 .env("PROJECT", "demoproj")
+                .env_remove("CLAUDE_PROJECT_DIR")
                 .env_remove("SHELBI_HUB_ADDR")
                 .env_remove("SHELBI_HUB_SOCK")
                 .current_dir(&self.worktree)
@@ -11738,6 +11750,36 @@ statuses:
         assert!(!second.contains("m-a"), "the first message was replayed: {second}");
 
         assert_eq!(wt.drain(), "", "nothing new, nothing injected");
+    }
+
+    /// Claude Code reads a Stop hook's stderr when the hook exits 2 and nothing
+    /// it prints otherwise, so a batch must go there. The turn that follows
+    /// ends on a hook with nothing to say, which lets the session stop.
+    #[test]
+    fn stop_hook_run_by_claude_hands_the_batch_back_to_it() {
+        let wt = HookedWorktree::new("cursor-claude");
+        wt.session_start();
+        wt.push("m-1");
+        let stop = || {
+            hook_command(".shelbi/hooks/stop.sh")
+                .env("TASK_ID", "feat-x")
+                .env("PROJECT", "demoproj")
+                .env("CLAUDE_PROJECT_DIR", &wt.worktree)
+                .env_remove("SHELBI_HUB_ADDR")
+                .env_remove("SHELBI_HUB_SOCK")
+                .current_dir(&wt.worktree)
+                .output()
+                .expect("run stop hook")
+        };
+        let first = stop();
+        let said = String::from_utf8_lossy(&first.stderr).into_owned();
+        assert_eq!(first.status.code(), Some(2), "{said}");
+        assert!(said.contains("New orchestrator messages:") && said.contains("m-1"), "{said}");
+        assert!(first.stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(wt.msgs("feat-x.cursor")).unwrap().trim(), "2");
+
+        let second = stop();
+        assert!(second.status.success() && second.stderr.is_empty(), "{second:?}");
     }
 
     /// A session that ends with a message unread hands it to the next session

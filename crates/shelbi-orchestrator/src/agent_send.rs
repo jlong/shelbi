@@ -11,6 +11,12 @@
 //! plugin admits and acks ([`crate::submit::send_through_opencode_inbox`]).
 //! When that channel is down the message is pasted, and a `status=degraded`
 //! send line says so.
+//!
+//! A Claude session stopped on a dialog can't take a message: the text is
+//! swallowed and the Enter answers the dialog. Claude's own offer to set up auto
+//! mode is closed first ([`crate::pane_dialog`]). Any other dialog is someone's
+//! to answer, so the message goes on the task's message log and reaches the
+//! worker once the dialog is gone (`status=queued detail=dialog_open_<kind>`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +24,8 @@ use std::sync::Arc;
 use shelbi_app::diff::{AgentDelivery, AgentSend, DiffTarget};
 use shelbi_core::{AgentRunnerSpec, Error, Host, Result};
 
-use crate::session_backend::SessionTarget;
+use crate::pane_dialog;
+use crate::session_backend::{backend, SessionBackend, SessionTarget};
 use crate::submit::{self, PaneBaseline, SubmitProfile, SubmitStatus};
 use crate::workspace;
 
@@ -77,18 +84,129 @@ pub fn send_verified(
             return record_verdict(project, id, addr, status, false, false);
         }
     }
-    let profile = SubmitProfile::for_runner(runner);
-    let baseline = PaneBaseline::capture(host, addr, profile);
-    let status = submit::send_verified(host, addr, message, &baseline).map_err(transport_error)?;
+    match send_to_pane(host, addr, runner, message).map_err(transport_error)? {
+        PaneSend::Sent { status, busy_before, busy_after } => {
+            record_verdict(project, id, addr, status, busy_before, busy_after)
+        }
+        PaneSend::Blocked { kind } => hold_for_dialog(project, id, host, addr, worktree, message, &kind),
+    }
+}
 
+/// What typing a message into a session came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PaneSend {
+    /// Typed, with the verifier's verdict and whether the pane was mid-turn
+    /// before the send and after the verdict.
+    Sent { status: SubmitStatus, busy_before: bool, busy_after: bool },
+    /// Not delivered: a dialog of this kind has the session.
+    Blocked { kind: String },
+}
+
+impl PaneSend {
+    /// Whether the session took the message (or queued it for its next turn).
+    pub(crate) fn landed(&self) -> bool {
+        match self {
+            PaneSend::Sent { status, busy_before, busy_after } => {
+                classify_delivery(*status, *busy_before, *busy_after).2.is_some()
+            }
+            PaneSend::Blocked { .. } => false,
+        }
+    }
+}
+
+/// Type `message` into the session and verify it, minding the dialogs Claude
+/// opens over its prompt: nothing is typed while one is up, and a message one
+/// swallowed is sent again when it closes. The caller holds the workspace's
+/// lock.
+pub(crate) fn send_to_pane(
+    host: &Host,
+    addr: &SessionTarget,
+    runner: &AgentRunnerSpec,
+    message: &str,
+) -> Result<PaneSend> {
+    let profile = SubmitProfile::for_runner(runner);
+    if !profile.uses_claude_ui() {
+        return send_once(host, addr, profile, message);
+    }
+    if let Some(kind) = pane_dialog::clear_for_send(host, addr, runner) {
+        return Ok(PaneSend::Blocked { kind });
+    }
+    let sent = send_once(host, addr, profile, message)?;
+    if !matches!(sent, PaneSend::Sent { status: SubmitStatus::Unconfirmed, .. }) {
+        return Ok(sent);
+    }
+    // No sign of the message. A dialog that opened between the look above and
+    // the Enter explains it.
+    let screen = || backend().snapshot(host, addr).unwrap_or_default();
+    if pane_dialog::open_dialog(&screen(), runner).is_none() {
+        return Ok(sent);
+    }
+    if let Some(kind) = pane_dialog::clear_for_send(host, addr, runner) {
+        return Ok(PaneSend::Blocked { kind });
+    }
+    if submit::input_holds_unsubmitted_prompt(&screen(), message) {
+        // The text made it into the box before the dialog covered it; pasting
+        // it again would double it.
+        let baseline = PaneBaseline::capture(host, addr, profile);
+        submit::press_enter(host, addr)?;
+        let status = submit::verify_submitted(host, addr, message, &baseline);
+        return Ok(sent_as(host, addr, profile, status, &baseline));
+    }
+    send_once(host, addr, profile, message)
+}
+
+/// One verified send, with nothing in its way.
+fn send_once(host: &Host, addr: &SessionTarget, profile: SubmitProfile, message: &str) -> Result<PaneSend> {
+    let baseline = PaneBaseline::capture(host, addr, profile);
+    let status = submit::send_verified(host, addr, message, &baseline)?;
+    Ok(sent_as(host, addr, profile, status, &baseline))
+}
+
+fn sent_as(
+    host: &Host,
+    addr: &SessionTarget,
+    profile: SubmitProfile,
+    status: SubmitStatus,
+    baseline: &PaneBaseline,
+) -> PaneSend {
     // A busy baseline alone is stale by the time the verifier has spent up
     // to two polling windows waiting. Claude may have completed that turn in
     // the meantime, leaving a genuinely wedged prompt in an idle input box.
     // Accept visible input as a queue only when the pane was busy before the
     // send and still has strong current-turn evidence at the final verdict.
-    let finally_actively_busy =
+    let busy_after =
         matches!(status, SubmitStatus::StillInBox) && PaneBaseline::capture(host, addr, profile).actively_busy;
-    record_verdict(project, id, addr, status, baseline.actively_busy, finally_actively_busy)
+    PaneSend::Sent { status, busy_before: baseline.actively_busy, busy_after }
+}
+
+/// Keep `message` for a worker stopped on a dialog: put it on its task's message
+/// log, which the worker's Stop hook reads when the turn behind the dialog ends
+/// and the poller reads for a worker idle at its prompt
+/// ([`crate::idle_messages`]). A workspace serving no task has no log, so the
+/// send fails and says why.
+fn hold_for_dialog(
+    project_name: &str,
+    id: &str,
+    host: &Host,
+    addr: &SessionTarget,
+    worktree: &Path,
+    message: &str,
+    kind: &str,
+) -> Result<AgentDelivery> {
+    let detail = format!("dialog_open_{kind}");
+    let held = shelbi_state::load_project(project_name)
+        .ok()
+        .and_then(|project| crate::poller::current_task_for(&project, id))
+        .and_then(|task| workspace::push_worker_directive(host, worktree, &task, message));
+    if held.is_some() {
+        shelbi_state::append_send_event(project_name, id, "queued", &detail)?;
+        return Ok(AgentDelivery::Queued);
+    }
+    shelbi_state::append_send_event(project_name, id, "stuck", &detail)?;
+    Err(Error::Other(format!(
+        "`{id}` is stopped on a dialog ({kind}) in {}, so the message wasn't sent; answer the dialog, then send it again",
+        addr.label()
+    )))
 }
 
 /// Record a send's verdict on `events.log` and turn it into the delivery (or

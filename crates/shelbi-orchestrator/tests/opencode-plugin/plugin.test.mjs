@@ -53,6 +53,7 @@ const ENV_KEYS = [
   "PROJECT",
   "SHELBI_WORKSPACE",
   "TASK_ID",
+  "CLAUDE_PROJECT_DIR",
 ];
 
 let plugin;
@@ -97,6 +98,8 @@ const worktree = (name, { hooks = true } = {}) => {
     script(
       path.join(dir, "stop.sh"),
       "#!/bin/sh\necho stop >> .shelbi/hook.log\n" +
+        // As the real one does for Claude Code, which doesn't read its stdout.
+        '[ -z "${CLAUDE_PROJECT_DIR:-}" ] || exec >&2\n' +
         "if [ -f .shelbi/next-batch ]; then cat .shelbi/next-batch; rm .shelbi/next-batch; fi\n",
     );
   }
@@ -374,7 +377,14 @@ test("an ask answered while nothing is blocked leaves the state alone", async (t
 test("a turn's end delivers the messages the hub has waiting", async (t) => {
   const root = worktree("drain");
   const hub = await fakeHub(t);
-  paneEnv({ SHELBI_OPENCODE_SESSION: OWN, SHELBI_HUB_ADDR: hub.addr, PROJECT: "demo", SHELBI_WORKSPACE: "alpha" });
+  // OpenCode started from inside a Claude Code session inherits its variables.
+  paneEnv({
+    SHELBI_OPENCODE_SESSION: OWN,
+    SHELBI_HUB_ADDR: hub.addr,
+    PROJECT: "demo",
+    SHELBI_WORKSPACE: "alpha",
+    CLAUDE_PROJECT_DIR: "/elsewhere",
+  });
   const ctx = fakeCtx(root);
   await start(t, ctx.api);
 

@@ -125,6 +125,7 @@ pub(crate) fn wait_for_ready_with(
     let mut deadline = std::time::Instant::now() + timeout;
     let mut trust = TrustAnswerer::default();
     let mut resume_summary_answered = false;
+    let mut setup_declined = false;
     while std::time::Instant::now() < deadline {
         let screen = snapshot();
         if is_input_ready(&screen) && is_live() {
@@ -144,6 +145,12 @@ pub(crate) fn wait_for_ready_with(
             send_key(Key::Enter)?;
             resume_summary_answered = true;
             deadline = std::time::Instant::now() + RESUME_COMPACTION_GRACE;
+        }
+        // Decline Claude's offer to set up auto mode. The caller holds the
+        // workspace's lock, so the poller can't close it meanwhile.
+        if !setup_declined && is_auto_mode_setup_prompt(&screen) {
+            send_key(Key::Escape)?;
+            setup_declined = true;
         }
         std::thread::sleep(poll);
     }
@@ -601,10 +608,17 @@ pub fn is_resume_summary_dialog(screen: &str) -> bool {
 /// catching a hypothetical dialog that somehow coexists with a live footer (we
 /// would rather miss that than block a healthy worker) for robustness against
 /// the false positive.
+///
+/// Claude's auto-mode setup prompt ([`is_auto_mode_setup_prompt`]) is matched
+/// first and by its own structure, whatever signatures the runner declares:
+/// Shelbi acts on it, so it can't depend on a project's config.
 pub fn detect_blocking_dialog(
     screen: &str,
     signatures: &[shelbi_core::DialogSignature],
 ) -> Option<String> {
+    if is_auto_mode_setup_prompt(screen) {
+        return Some(AUTO_MODE_SETUP_KIND.to_string());
+    }
     // A live, ready input box or an active-turn footer means the pane is
     // working — any dialog wording present is mere on-screen content, not a
     // modal the pane is blocked behind.
@@ -622,6 +636,60 @@ pub fn detect_blocking_dialog(
         return Some(hits.next().map_or_else(|| NOTICE_KIND.to_string(), |sig| sig.kind.clone()));
     }
     Some(first.kind.clone())
+}
+
+/// The kind Claude Code's offer to set up auto mode is reported as
+/// (`reason=dialog:auto-mode-setup`). Shelbi closes it itself
+/// ([`crate::pane_dialog::close_auto_mode_setup`]).
+pub const AUTO_MODE_SETUP_KIND: &str = "auto-mode-setup";
+
+/// True when Claude Code's offer to set up auto mode is what the pane is
+/// waiting on. Claude opens it by itself, over an idle session, after a turn
+/// ends (observed 2026-12-22):
+///
+/// ```text
+///   Teach auto mode about your environment?
+///     How you use Claude here     Mixed
+///   ❯ Also scan shell history     on
+///     Also scan your other repos  off
+///     Continue
+///   ↑/↓ to navigate · space to toggle · esc to cancel
+/// ```
+///
+/// Shelbi answers this one (with Escape, which declines it), and an Escape sent
+/// to a session that merely *shows* these words would interrupt its turn. So
+/// the match is on where the prompt is, not on the words: its title is a row of
+/// its own, a `❯` cursor row follows, and its `esc to cancel` footer is the last
+/// row on screen. A conversation, diff or task body quoting the prompt always
+/// has Claude's input box and footer drawn below it. Text above the title is
+/// ignored, so an old `auto mode on` in the conversation doesn't hide it.
+///
+/// A form without the footer isn't matched: nothing on it says Escape declines.
+/// [`is_unknown_selection_dialog`] still reports that one.
+pub fn is_auto_mode_setup_prompt(screen: &str) -> bool {
+    const TITLE: &str = "teach auto mode about your environment?";
+    // A boxed dialog puts its border on every row.
+    let row = |line: &str| line.trim().trim_matches('│').trim().to_ascii_lowercase();
+    let rows: Vec<String> = screen.lines().map(row).filter(|r| !r.is_empty()).collect();
+    let Some(title) = rows.iter().rposition(|r| r == TITLE) else {
+        return false;
+    };
+    // The bottom edge of a boxed dialog may follow the footer.
+    let mut below = &rows[title + 1..];
+    if let Some((last, rest)) = below.split_last() {
+        if is_input_box_rule(last) {
+            below = rest;
+        }
+    }
+    let Some((footer, menu)) = below.split_last() else {
+        return false;
+    };
+    let under_title = below.join("\n");
+    footer.contains("esc to cancel")
+        && menu.iter().any(|r| r.starts_with('❯'))
+        && !menu.iter().any(|r| is_input_box_rule(r))
+        && !is_input_ready(&under_title)
+        && !is_claude_busy(&under_title)
 }
 
 /// The kind a Claude Code dialog that asks no permission question is reported
@@ -729,11 +797,29 @@ pub fn detect_agent_exited(screen: &str) -> bool {
 /// numbered menu, so it can't match. The caller additionally debounces this
 /// across consecutive polls before emitting, so a menu that flashes for a single
 /// sample (mid-repaint, an auto-answered resume dialog) is not surfaced.
+///
+/// Newer Claude Code dialogs draw their options without numbers, so a `❯`
+/// cursor row above a dialog's key-hint footer ([`is_dialog_footer`]) counts
+/// too.
 pub fn is_unknown_selection_dialog(screen: &str) -> bool {
     if is_input_ready(screen) || is_claude_working(screen) {
         return false;
     }
-    screen.lines().filter(|l| is_menu_option_line(l)).count() >= 2
+    if screen.lines().filter(|l| is_menu_option_line(l)).count() >= 2 {
+        return true;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    lines.iter().rposition(|l| is_dialog_footer(l)).is_some_and(|footer| {
+        lines[..footer].iter().any(|l| l.trim_start().starts_with('❯'))
+    })
+}
+
+/// True for the key-hint row under a Claude Code menu: `↑/↓ to navigate · space
+/// to toggle · esc to cancel`. Both hints on one row, so a sentence that
+/// mentions one of them isn't it.
+fn is_dialog_footer(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("to navigate") && lower.contains("esc to cancel")
 }
 
 /// A detected usage-limit stall, with the reset-time hint scraped from the
@@ -2050,6 +2136,86 @@ Auto mode works better when it knows your environment. Takes about a minute.
         // detector exists).
         let sigs = shelbi_core::default_dialog_signatures("claude");
         assert!(detect_blocking_dialog(onboarding, &sigs).is_none());
+    }
+
+    /// The prompt as reported from a remote workspace on 2026-12-22.
+    const AUTO_MODE_SETUP: &str = "\
+  Teach auto mode about your environment?
+    How you use Claude here     Mixed
+  ❯ Also scan shell history     on
+    Also scan your other repos  off
+    Continue
+  ↑/↓ to navigate · space to toggle · esc to cancel";
+
+    #[test]
+    fn the_auto_mode_setup_prompt_is_a_dialog_of_its_own_kind() {
+        let sigs = shelbi_core::default_dialog_signatures("claude");
+        let boxed = "╭──────────────╮\n│ Teach auto mode about your environment? │\n│ ❯ Continue │\n│ Esc to cancel │\n╰──────────────╯";
+        for screen in [
+            AUTO_MODE_SETUP.to_string(),
+            // Old conversation above it doesn't hide it, whatever it says.
+            format!("⏺ auto mode on, esc to interrupt\n{}\n❯ hi\n{}\n{AUTO_MODE_SETUP}\n\n", "─".repeat(40), "─".repeat(40)),
+            boxed.to_string(),
+        ] {
+            assert!(is_auto_mode_setup_prompt(&screen), "{screen}");
+            assert_eq!(detect_blocking_dialog(&screen, &sigs).as_deref(), Some(AUTO_MODE_SETUP_KIND), "{screen}");
+            // Known whatever signatures the project declares.
+            assert_eq!(detect_blocking_dialog(&screen, &[]).as_deref(), Some(AUTO_MODE_SETUP_KIND));
+        }
+    }
+
+    /// Escape follows a match, and Escape interrupts a working session, so a
+    /// session that only shows the prompt's words must never match.
+    #[test]
+    fn a_session_that_quotes_the_auto_mode_setup_prompt_is_not_on_it() {
+        let rule = "─".repeat(60);
+        for screen in [
+            // Quoted in the conversation, idle and mid-turn.
+            format!("⏺ It opened:\n{AUTO_MODE_SETUP}\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)"),
+            format!("{AUTO_MODE_SETUP}\n✻ Crunching… (12s)\n{rule}\n❯ \n{rule}\n  Model: Opus · esc to interrupt"),
+            // An input box whose footer nothing here recognizes.
+            format!("{AUTO_MODE_SETUP}\n{rule}\n❯ \n{rule}\n  my own status line · esc to cancel"),
+            // Pasted into the input box itself.
+            format!("{rule}\n{AUTO_MODE_SETUP}\n{rule}\n  my own status line"),
+            // In a transcript viewer, with its own footer under it.
+            format!("{AUTO_MODE_SETUP}\n  Showing detailed transcript · ctrl+o to toggle"),
+            // Mentioned in a sentence, above some other dialog.
+            "Teach auto mode about your environment? is what it asked\n❯ 1. Yes\n  2. No\n Esc to cancel".into(),
+            // Nothing says Escape declines this one.
+            "Teach auto mode about your environment?\n❯ 1. Yes\n  2. Not now".into(),
+        ] {
+            assert!(!is_auto_mode_setup_prompt(&screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_menu_without_option_numbers_is_an_unknown_dialog() {
+        let menu = "Pick a theme\n❯ Dark\n  Light\n  ↑/↓ to navigate · enter to select · esc to cancel";
+        assert!(is_unknown_selection_dialog(menu));
+        // The hints alone, or a cursor alone, are not a menu.
+        assert!(!is_unknown_selection_dialog("press ↑/↓ to navigate · esc to cancel"));
+        assert!(!is_unknown_selection_dialog("❯ ls\nesc to cancel the run"));
+        // Nor is one quoted by a session at its prompt.
+        assert!(!is_unknown_selection_dialog(&format!("{menu}\n  ? for shortcuts")));
+    }
+
+    #[test]
+    fn a_launch_declines_the_auto_mode_setup_prompt_once() {
+        let mut screens = [AUTO_MODE_SETUP, AUTO_MODE_SETUP, "❯\n  ? for shortcuts"].into_iter();
+        let mut keys = Vec::new();
+        let ready = wait_for_ready_with(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::ZERO,
+            || screens.next().unwrap_or_default().to_string(),
+            || true,
+            |key| {
+                keys.push(key);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ready);
+        assert_eq!(keys, [Key::Escape]);
     }
 
     #[test]

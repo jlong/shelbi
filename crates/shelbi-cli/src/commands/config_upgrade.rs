@@ -462,6 +462,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_job_estimate(entry, &text, out);
         sniff_orchestrator_worker_jobs(entry, &text, out);
         sniff_orchestrator_dialog_keys(entry, &text, out);
+        sniff_orchestrator_auto_mode_setup(entry, &text, out);
         sniff_orchestrator_first_boot_agent_files(entry, &text, out);
         sniff_orchestrator_review_serve_setup(entry, &text, out);
         sniff_deprecated_task_command(entry, &text, out);
@@ -3511,6 +3512,41 @@ fn sniff_orchestrator_dialog_keys(entry: &InventoryEntry, text: &str, out: &mut 
     ));
 }
 
+/// The stable code for "the orchestrator instructions predate Shelbi closing
+/// Claude Code's auto-mode setup prompt itself".
+pub(crate) const ORCH_AUTO_MODE_SETUP_CODE: &str = "ORCH_AUTO_MODE_SETUP_MISSING";
+
+/// Flag orchestrator instructions whose dialog rule doesn't know
+/// `dialog:auto-mode-setup`. The rule's "any other kind is a decision, so tell
+/// the user" then sends the user to a prompt Shelbi has already declined.
+///
+/// The rule is prose a project may have forked, so
+/// [`Classification::NeedsJudgment`]. Only a copy that has the dialog rule (it
+/// names `dialog:notice`) is a candidate: one without it gets
+/// [`ORCH_DIALOG_KEYS_CODE`], whose fix mirrors the shipped rule, this kind
+/// included. A copy naming the kind never fires.
+fn sniff_orchestrator_auto_mode_setup(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains("dialog:notice") || text.contains("auto-mode-setup") {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_AUTO_MODE_SETUP_CODE,
+        "the orchestrator's dialog rule doesn't know `dialog:auto-mode-setup`, which Shelbi \
+         closes itself, so the orchestrator sends the user to a prompt that is already gone",
+        "In the `## Reaction rules` rule for `reason=dialog:<kind>`, after `dialog:notice`, add: \
+         `dialog:auto-mode-setup` is Claude Code's offer to set up auto mode; Shelbi declines it \
+         itself within a poll and sends on anything that was waiting, so do nothing. Only if no \
+         `:cleared` line follows after a minute, tell the user. Never press Enter or Space on it: \
+         accepting can scan the user's shell history. In the rule for `send ... status=<status>`, \
+         add that `queued` with `detail=dialog_open_<kind>` means the worker is stopped on a \
+         dialog and gets the text once it closes, so it isn't sent again. Mirror the shipped \
+         default template.",
+        locate_line_containing(text, "dialog:notice"),
+    ));
+}
+
 /// Heading of the first-boot step that offers to set up `AGENTS.md` /
 /// `CLAUDE.md`. The sniffer keys on it and the healer inserts the shipped
 /// section under it, so the two can never disagree.
@@ -5357,7 +5393,7 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              `shelbi job log` guidance can't be merged in mechanically without risking local \
              edits; the orchestrator refreshes its own copy instead."
         }
-        ORCH_DIALOG_KEYS_CODE => {
+        ORCH_DIALOG_KEYS_CODE | ORCH_AUTO_MODE_SETUP_CODE => {
             "These are prose instructions a project may have forked and customized, so the \
              dialog reaction rule can't be merged in mechanically without risking local edits; \
              the orchestrator refreshes its own copy instead."
@@ -8217,6 +8253,27 @@ My own rule: keep bodies short.
         let mut out = Vec::new();
         sniff_orchestrator_dialog_keys(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
         assert!(find(&out, ORCH_DIALOG_KEYS_CODE).is_none(), "shipped default trips it: {:?}", codes(&out));
+    }
+
+    #[test]
+    fn a_dialog_rule_without_the_auto_mode_setup_kind_is_needs_judgment() {
+        let sniff = |text: &str| {
+            let mut out = Vec::new();
+            sniff_orchestrator_auto_mode_setup(&orch_entry(), text, &mut out);
+            out
+        };
+        let out = sniff("## Reaction rules\n\n- `dialog:notice` is a one-time notice. Any other kind is a decision.\n");
+        let f = find(&out, ORCH_AUTO_MODE_SETUP_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert!(!f.rationale.is_empty());
+        for clean in [
+            "- `dialog:notice` ... `dialog:auto-mode-setup` is closed by Shelbi.\n",
+            // No dialog rule at all is ORCH_DIALOG_KEYS_MISSING's to report.
+            "## Reaction rules\n\nNothing on dialogs.\n",
+            shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS,
+        ] {
+            assert!(sniff(clean).is_empty(), "{:?}", codes(&sniff(clean)));
+        }
     }
 
     // ---- first-boot agent instruction files ----------------------------------

@@ -53,6 +53,8 @@ esac
 [ "$NEXT" -le $((TOTAL + 1)) ] || NEXT=1
 [ "$NEXT" -le "$TOTAL" ] || exit 0
 BATCH=$(tail -n +"$NEXT" "$LOG" | head -n $((TOTAL - NEXT + 1)))
+STATUS=0
+[ -z "${CLAUDE_PROJECT_DIR:-}" ] || { STATUS=2; exec >&2; }
 echo "<system-reminder>New orchestrator messages:"
 printf '%s\n' "$BATCH"
 echo "</system-reminder>"
@@ -101,9 +103,10 @@ if [ -n "$HUB_ADDR" ]; then
     [ -n "$MSG_ID" ] || continue
     ACK=$(printf '{"verb":"message-ack","project":"%s","task_id":"%s","msg_id":"%s"}\n' "$PROJECT" "$TASK_ID" "$MSG_ID")
     shelbi_ack_send "$ACK"
-  done
+  done >/dev/null
 fi
 set_cursor $((TOTAL + 1))
+exit $STATUS
 
 ========
 .shelbi/hooks/pane-idle.sh

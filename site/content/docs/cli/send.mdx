@@ -33,6 +33,14 @@ into the pane; it falls back to a paste, recorded as `status=degraded`, when the
 plugin doesn't answer (see
 [OpenCode](/docs/concepts/opencode#messages-and-verified-sends)).
 
+A Claude session can be stopped on a dialog, where typed text would be lost and
+Enter would answer the dialog. `send` looks first. It closes Claude Code's offer
+to set up auto mode with Escape, which declines it, and then sends. For any other
+dialog it types nothing: the text goes on the issue's
+[message log](/docs/cli/message) and reaches the worker once the dialog closes,
+recorded as `status=queued detail=dialog_open_<kind>`. If the workspace has no
+active issue, the command fails and names the dialog.
+
 On success `send` prints `✓ sent`, `✓ queued`, or `✓ sent (unverified)`, with
 the workspace and session it reached. Sends to the same workspace are
 serialized with dispatch and resume, so two messages never merge into one

@@ -275,8 +275,21 @@ pub fn deliver_text(host: &Host, addr: &SessionTarget, text: &str) -> Result<()>
     deliver_text_with(
         || backend().send_text(host, &target, text),
         || std::thread::sleep(SUBMIT_SETTLE),
-        || backend().send_enter(host, &target),
+        || press_enter(host, &target),
     )
+}
+
+/// Press Enter to submit typed text, unless Claude's auto-mode setup prompt is
+/// on screen. Claude can open it at any idle moment, between a paste and its
+/// Enter included, and Enter there may accept a scan of the user's shell
+/// history. The text is left unsubmitted instead: the verifier reports it, and
+/// `agent_send` closes the prompt and sends it again.
+pub(crate) fn press_enter(host: &Host, target: &SessionTarget) -> Result<()> {
+    let screen = backend().snapshot(host, target).unwrap_or_default();
+    if crate::ready::is_auto_mode_setup_prompt(&screen) {
+        return Ok(());
+    }
+    backend().send_enter(host, target)
 }
 
 /// Testable sequencing core for [`deliver_text`]. Keeping the settle between
@@ -443,7 +456,7 @@ fn verify_submitted_guarded(
             if !may_submit() {
                 return false;
             }
-            if let Err(e) = backend().send_enter(host, &target) {
+            if let Err(e) = press_enter(host, &target) {
                 eprintln!(
                     "shelbi: retry Enter to {} after stalled submit failed: {e}",
                     addr.label(),
@@ -728,12 +741,20 @@ fn title_signals_submit(title: &str) -> bool {
 ///   safe on resume: before delivery the box was empty (readiness passed),
 ///   so a cleared box after delivery can only mean the text we typed was
 ///   taken.
+///
+/// Neither counts while Claude's auto-mode setup prompt is up. It replaces the
+/// input box, its cursor row reads as an empty one, and it only opens on an
+/// idle session, so the text went to the prompt and not to a turn. Other
+/// dialogs do count: a submitted turn can open one within a poll.
 fn screen_shows_submitted_profile(
     screen: &str,
     text: &str,
     stale_busy: bool,
     profile: SubmitProfile,
 ) -> bool {
+    if profile == SubmitProfile::ClaudeUi && crate::ready::is_auto_mode_setup_prompt(screen) {
+        return false;
+    }
     let processing = match profile {
         SubmitProfile::ClaudeUi => claude_is_processing(screen),
         SubmitProfile::CodexUi => codex_is_processing(screen),
@@ -1655,6 +1676,13 @@ mod tests {
         assert!(!is_pasted_chip("Try \"edit <filepath> to...\""));
         assert!(!is_pasted_chip("# dispatch: enter-stalled false positive"));
         assert!(!is_pasted_chip(""));
+    }
+
+    #[test]
+    fn the_auto_mode_setup_prompt_is_not_a_cleared_box() {
+        let screen = "  Teach auto mode about your environment?\n  ❯ Also scan shell history     on\n    \
+                      Continue\n  ↑/↓ to navigate · space to toggle · esc to cancel";
+        assert!(!screen_shows_submitted(screen, "Your job finished", false));
     }
 
     #[test]
