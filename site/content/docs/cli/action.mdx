@@ -28,7 +28,8 @@ shelbi action push-branch <TASK_ID>
 ```
 
 Push the issue's branch from its assigned workspace's worktree to `origin`.
-Pushing an up-to-date branch succeeds. Prints `pushed`.
+Pushing an up-to-date branch succeeds. Prints `pushed`, or
+`skipped:no-remote` in a repository with no `origin`.
 
 ## open-pr
 
@@ -52,7 +53,8 @@ shelbi action close-pr <TASK_ID>
 ```
 
 Close any open PR for the issue's branch without merging. Prints the closed PR
-number, or `none` if there was nothing to close.
+number, or `none` if there was nothing to close, or `skipped:not-on-github` in a
+project that isn't on GitHub.
 
 ## merge
 

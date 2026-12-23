@@ -2566,6 +2566,42 @@ pub fn append_branch_kept_event(
     }
 }
 
+/// Append the built-in actions an edge skipped to `~/.shelbi/events.log`, one
+/// line per edge:
+///
+/// ```text
+/// <rfc3339> project=<p> actions-skipped task=<id> from=<status> to=<status> skipped=<action>:<reason>[,…]
+/// ```
+///
+/// Emitted when an issue crosses an edge whose actions the project can't run
+/// (a PR off GitHub, a push with no remote, anything in a No Git project); see
+/// [`crate::git_host::Capabilities::skips`]. The activity feed reads it as
+/// [`crate::git_host::skipped_sentence`]. The verb leads, after the project
+/// scope, so the feed doesn't read it as a status transition.
+pub fn append_actions_skipped_event(
+    project: &str,
+    task_id: &str,
+    from: &str,
+    to: &str,
+    skips: &[(shelbi_core::TransitionAction, crate::git_host::SkipReason)],
+) -> Result<()> {
+    let ts = Utc::now().to_rfc3339();
+    let body = format!(
+        "project={} actions-skipped task={} from={} to={} skipped={}",
+        sanitize_field(project),
+        sanitize_field(task_id),
+        sanitize_field(from),
+        sanitize_field(to),
+        crate::git_host::skips_token(skips),
+    );
+    let line = format!("{ts} {body}");
+    match append_event_line(&line) {
+        Ok(()) => Ok(()),
+        Err(e) if is_permission_denied(&e) => emit_event_body(&body),
+        Err(e) => Err(e),
+    }
+}
+
 /// Append a non-interactive `task edit` event to `~/.shelbi/events.log`:
 ///
 /// ```text

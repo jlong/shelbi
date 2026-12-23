@@ -298,6 +298,41 @@ pub(crate) fn require_git(project: &Project) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to start `issue` when its workflow says it can't do without
+/// something the project doesn't have (`requires: [github]`): checked at start
+/// so nobody finds out at handoff, after the work is done. The message names
+/// another workflow to use and how to get what's missing.
+pub(crate) fn require_workflow_needs(project: &Project, workflow: &shelbi_core::Workflow, issue: &str) -> Result<()> {
+    if workflow.requires.is_empty() {
+        return Ok(());
+    }
+    let caps = shelbi_state::git_host::for_project(project);
+    if workflow.requires.iter().all(|r| caps.meets(*r)) {
+        return Ok(());
+    }
+    let instead = workflow_to_suggest(project, &workflow.name, &caps);
+    let why = shelbi_state::git_host::unmet_requirement_message(
+        &caps,
+        &workflow.requires,
+        issue,
+        &workflow.name,
+        instead.as_deref(),
+    );
+    why.map_or(Ok(()), |why| Err(Error::Other(why)))
+}
+
+/// A workflow to start the issue on instead of `current`, one this project
+/// has what it needs for: the project's default, else `task`.
+fn workflow_to_suggest(project: &Project, current: &str, caps: &shelbi_state::git_host::Capabilities) -> Option<String> {
+    [project.default_workflow_name(), shelbi_core::TASK_WORKFLOW_NAME]
+        .into_iter()
+        .filter(|name| *name != current)
+        .find_map(|name| {
+            let workflow = shelbi_state::load_workflow(&project.name, name).ok()?;
+            workflow.requires.iter().all(|r| caps.meets(*r)).then_some(workflow.name)
+        })
+}
+
 /// Refuse to start `issue` in a project with no Git, whose workspaces have no
 /// repository to be worktrees of.
 pub(crate) fn require_git_to_start(project: &Project, issue: &str) -> Result<()> {

@@ -1251,6 +1251,10 @@ pub fn parse_event_line(line: &str) -> Event {
         return Event::System(sys);
     }
 
+    if let Some(sys) = parse_actions_skipped(ts, project.clone(), rest, &raw) {
+        return Event::System(sys);
+    }
+
     // CI verdict shape (project- and task-scoped):
     // `task=<id> ci pr=<pr> check=<check> conclusion=<success|failure> head_sha=<sha>`.
     // The bare ` ci ` keyword between the `task=` scope and the CI detail
@@ -1721,6 +1725,44 @@ fn parse_machine(ts: DateTime<Utc>, project: Option<String>, rest: &str, raw: &s
         detail: Some(detail),
         raw: raw.to_string(),
     })
+}
+
+/// Parse the built-in actions an edge skipped (the `project=` scope already
+/// peeled): `actions-skipped task=<id> from=<status> to=<status>
+/// skipped=<action>:<reason>[,…]`. The detail is the sentence the issue's
+/// activity reads, `Skipped: open pull request (this project isn't on
+/// GitHub)`. `Other`, not a new kind: `SystemKind` is on the remote window's
+/// wire, and a far host can be newer than the client.
+fn parse_actions_skipped(
+    ts: DateTime<Utc>,
+    project: Option<String>,
+    rest: &str,
+    raw: &str,
+) -> Option<SystemEvent> {
+    let body = rest.strip_prefix("actions-skipped ")?;
+    let kv = parse_kv(body);
+    let skips = shelbi_state::git_host::parse_skips(kv.get("skipped").map_or("", String::as_str));
+    let detail = if skips.is_empty() {
+        "Skipped actions".to_string()
+    } else {
+        shelbi_state::git_host::skipped_sentence(&skips)
+    };
+    Some(SystemEvent {
+        ts,
+        kind: SystemKind::Other,
+        project,
+        target: kv.get("task").cloned(),
+        status: Some("skipped".to_string()),
+        detail: Some(detail),
+        raw: raw.to_string(),
+    })
+}
+
+/// Whether [`parse_actions_skipped`] read this event, told from the line as
+/// [`is_machine_event`] is.
+fn is_skip_event(sys: &SystemEvent) -> bool {
+    let body = sys.raw.split_once(' ').map_or("", |(_, body)| body);
+    sys.kind == SystemKind::Other && strip_project_prefix(body).1.starts_with("actions-skipped ")
 }
 
 /// Whether [`parse_machine`] read this event, here or on the far side of a
@@ -2604,6 +2646,18 @@ pub fn system_row(
                 parts.into_iter().flatten().collect::<Vec<_>>().join(" "),
             )
         }
+        // `[workflow] Fix login · Skipped: open pull request (this project
+        // isn't on GitHub)`: the issue, then what its edge skipped.
+        SystemKind::Other if is_skip_event(sys) => (
+            system_chip("workflow"),
+            "",
+            Tone::Gray,
+            format!(
+                "{} · {}",
+                title_of(sys.target.as_deref()),
+                sys.detail.as_deref().unwrap_or("Skipped actions")
+            ),
+        ),
         SystemKind::Other => (
             system_chip(sys.target.as_deref().unwrap_or("")),
             "event",
@@ -3131,6 +3185,40 @@ mod tests {
         assert_eq!(refused.verb_tone, Tone::Yellow);
         assert_eq!(row_of("message=m-1 task=t ack=worker").verb, "ack");
         assert_eq!(row_of("message=m-1 task=t push=ok").verb, "delivered");
+    }
+
+    /// An edge's skipped actions read as the sentence the issue's activity
+    /// shows, after the issue, and filter with the project's system events.
+    #[test]
+    fn skipped_actions_read_as_one_sentence_on_the_issue() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 17, 5, 0).unwrap();
+        let line = "2026-12-22T17:00:00Z project=notes actions-skipped task=fix-login from=in-progress \
+                    to=review skipped=push_branch:no-remote,open_pr:not-on-github";
+        let Event::System(sys) = parse_event_line(line) else {
+            panic!("not a system event: {line}");
+        };
+        assert_eq!(sys.kind, SystemKind::Other);
+        assert_eq!(sys.project.as_deref(), Some("notes"));
+        assert_eq!(sys.target.as_deref(), Some("fix-login"));
+        assert_eq!(
+            sys.detail.as_deref(),
+            Some("Skipped: push branch (this project has no remote); open pull request (this project isn't on GitHub)")
+        );
+        assert_eq!(ActivityKind::of(&Event::System(sys.clone())), Some(ActivityKind::System));
+        let row = system_row(&sys, &no_cache(), now, 1);
+        assert_eq!(row.chip.as_ref().unwrap().text(), "[workflow]");
+        assert_eq!(row.verb, "");
+        assert_eq!(
+            row.title,
+            "fix-login · Skipped: push branch (this project has no remote); open pull request (this project isn't on GitHub)"
+        );
+
+        // One pair this Shelbi doesn't know still leaves a row.
+        let newer = "2026-12-22T17:00:00Z project=notes actions-skipped task=t from=a to=b skipped=deploy:no-cloud";
+        let Event::System(sys) = parse_event_line(newer) else {
+            panic!("not a system event: {newer}");
+        };
+        assert_eq!(system_row(&sys, &no_cache(), now, 1).title, "t · Skipped actions");
     }
 
     /// A machine going offline and coming back read as sentences. The name is

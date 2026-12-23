@@ -16990,6 +16990,7 @@ mod dry_run_tests {
             name: name.into(),
             description: None,
             produces: None,
+            requires: Vec::new(),
             statuses: statuses
                 .iter()
                 .map(|(n, c)| WorkflowStatus {

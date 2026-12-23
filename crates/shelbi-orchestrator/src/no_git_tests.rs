@@ -223,3 +223,218 @@ fn a_folder_that_should_have_a_repository_says_so_when_a_branch_is_cut() {
         assert!(!why.contains("choose No Git"), "Settings doesn't offer it yet: {why}");
     }
 }
+
+/// Statuses with a handoff, done and cancel edge, for a workflow built in
+/// memory.
+const STATUSES: &str = "statuses:\n\
+     - { id: todo, name: Todo, category: ready, owner: agent, agent: orchestrator }\n\
+     - { id: in-progress, name: In Progress, category: active, owner: agent, agent: developer }\n\
+     - { id: review, name: Review, category: handoff, owner: user }\n\
+     - { id: done, name: Done, category: done, owner: user }\n\
+     - { id: canceled, name: Canceled, category: archived, owner: user }\n";
+
+/// [`STATUSES`] as a workflow file names them: the shared `statuses.yaml`
+/// says what each one is called and its category.
+const FILE_STATUSES: &str = "statuses:\n\
+     - { id: todo, owner: agent, agent: orchestrator }\n\
+     - { id: in-progress, owner: agent, agent: developer }\n\
+     - { id: review, owner: user }\n\
+     - { id: done, owner: user }\n\
+     - { id: canceled, owner: user }\n";
+
+/// Write workflow `name` for project `notes`, with `rest` (more top-level
+/// keys) after its statuses.
+fn write_workflow(name: &str, rest: &str) {
+    let dir = shelbi_state::workflows_dir("notes").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.yaml")), format!("name: {name}\n{FILE_STATUSES}{rest}")).unwrap();
+}
+
+/// The task workflow's edges, as the shipped `task.yaml` has them.
+const TASK_EDGES: &str = "transitions:\n\
+     - { from: in-progress, to: review, actions: [push_branch, open_pr] }\n\
+     - { from: review, to: done, actions: [push_branch, merge] }\n\
+     - { from: in-progress, to: canceled, actions: [close_pr, delete_branch] }\n\
+     - { from: review, to: canceled, actions: [close_pr, delete_branch] }\n";
+
+/// The `actions-skipped` lines on `events.log`.
+fn skip_lines() -> Vec<String> {
+    std::fs::read_to_string(shelbi_state::events_log_path().unwrap())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(" actions-skipped "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Move issue `t` of project `notes` to `to` by hand, with the warnings it
+/// gave.
+fn move_by_hand(to: &str) -> (crate::transition::MoveOutcome, Vec<String>) {
+    let mut warnings = Vec::new();
+    let req = crate::transition::MoveRequest {
+        project: "notes",
+        id: "t",
+        to,
+        reason: "user:cli",
+        workspace_fallback: "cli",
+        skip_transition_actions: false,
+    };
+    let outcome = crate::transition::move_issue(&req, &mut |w| warnings.push(w.to_string())).unwrap();
+    (outcome, warnings)
+}
+
+/// Found in review: the cancel edge ran `delete_branch` directly and missed
+/// the No Git skip, so canceling a card failed its cleanup.
+#[test]
+fn canceling_a_card_skips_its_cleanup_without_a_warning_or_any_git() {
+    let folder = Folder::new();
+    write_workflow("task", TASK_EDGES);
+    let mut task = issue(Column::review());
+    task.workflow = Some("task".into());
+    task.branch = Some("t-branch".into());
+    shelbi_state::save_task("notes", &task, "body").unwrap();
+    let before = folder.around();
+
+    crate::git::record_git_invocations();
+    let (outcome, warnings) = move_by_hand("canceled");
+    assert_eq!(crate::git::take_git_invocations(), Vec::<Vec<String>>::new());
+    assert!(outcome.moved);
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shelbi_state::load_task("notes", "t").unwrap().task.column.as_str(), "canceled");
+    let lines = skip_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].ends_with(
+            " project=notes actions-skipped task=t from=review to=canceled \
+             skipped=close_pr:no-git,delete_branch:no-git"
+        ),
+        "{lines:?}"
+    );
+    assert_eq!(folder.around(), before);
+}
+
+/// An accept runs its edge in two parts, the gated merge and the cleanup after
+/// the move: its skips are still one record.
+#[test]
+fn an_accept_records_its_skips_once_for_the_whole_edge() {
+    let _folder = Folder::new();
+    write_workflow(
+        "accept",
+        "transitions:\n  - { from: review, to: done, actions: [push_branch, merge, delete_branch] }\n",
+    );
+    let mut task = issue(Column::review());
+    task.workflow = Some("accept".into());
+    task.branch = Some("t-branch".into());
+    shelbi_state::save_task("notes", &task, "body").unwrap();
+
+    let (outcome, warnings) = move_by_hand("done");
+    assert!(outcome.moved && warnings.is_empty(), "{warnings:?}");
+    let lines = skip_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].ends_with("skipped=push_branch:no-git,merge:no-git,delete_branch:no-git"), "{lines:?}");
+}
+
+/// A repository with no remote: the shipped task workflow's handoff skips the
+/// push and the PR, says so once, and its accept merges with plain git.
+#[test]
+fn a_local_project_skips_the_push_and_the_pr_and_merges_with_git() {
+    let folder = Folder::new();
+    write_project(&folder.repo, None);
+    let project = folder.project();
+    assert_eq!(
+        shelbi_state::git_host::for_project(&project),
+        shelbi_state::git_host::Capabilities::LocalGit { origin: false }
+    );
+    let workflow = Workflow::from_yaml_str(&format!("name: task\n{STATUSES}{TASK_EDGES}")).unwrap();
+    let mut task = issue(Column::in_progress());
+    task.branch = Some("t-branch".into());
+    git(&folder.repo, &["checkout", "-q", "t-branch"]);
+    std::fs::write(folder.repo.join("work.md"), "work\n").unwrap();
+    git(&folder.repo, &["add", "work.md"]);
+    git(&folder.repo, &["commit", "-q", "-m", "work"]);
+    git(&folder.repo, &["checkout", "-q", "main"]);
+
+    let ran = crate::transition::execute_transition_reporting(
+        &project, "notes", &task, "", &workflow, "in-progress", "review",
+    )
+    .unwrap();
+    let lines: Vec<&str> = ran.iter().map(|o| o.line.as_str()).collect();
+    assert_eq!(lines, ["skipped:no-remote", "skipped:not-on-github"]);
+    let logged = skip_lines();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].ends_with("skipped=push_branch:no-remote,open_pr:not-on-github"), "{logged:?}");
+
+    // The accept: the push is skipped, the merge runs.
+    let gate = crate::transition::run_gated_merge(&project, "notes", &task, "", &workflow, "review", "done", "dev")
+        .unwrap()
+        .expect("the edge merges");
+    assert!(!gate.detail.contains("skipped"), "{}", gate.detail);
+    assert_eq!(git(&folder.repo, &["show", "main:work.md"]), "work\n", "the branch merged into main");
+    let logged = skip_lines();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(logged[1].ends_with("from=review to=done skipped=push_branch:no-remote"), "{logged:?}");
+}
+
+/// A failed edge records no skips: they'd be recorded again by its retry.
+#[test]
+fn an_edge_that_fails_records_nothing() {
+    let folder = Folder::new();
+    write_project(&folder.repo, None);
+    let project = folder.project();
+    let workflow = Workflow::from_yaml_str(&format!("name: task\n{STATUSES}{TASK_EDGES}")).unwrap();
+    let mut task = issue(Column::review());
+    task.branch = Some("no-such-branch".into());
+    let failed = crate::transition::execute_transition(&project, "notes", &task, "", &workflow, "review", "done");
+    assert!(failed.is_err(), "{failed:?}");
+    let gated = crate::transition::run_gated_merge(&project, "notes", &task, "", &workflow, "review", "done", "dev");
+    assert!(gated.is_err(), "{gated:?}");
+    assert_eq!(skip_lines(), Vec::<String>::new());
+}
+
+/// `requires:` is checked when an issue is started, before anything is
+/// written, and says what to do instead.
+#[test]
+fn a_workflow_that_needs_github_refuses_to_start_and_says_what_to_do() {
+    let folder = Folder::new();
+    write_workflow("release", "requires: [github]\ntransitions: []\n");
+    write_workflow("task", TASK_EDGES);
+    let mut task = issue(Column::todo());
+    task.id = "release-notes".into();
+    task.workflow = Some("release".into());
+    shelbi_state::save_task("notes", &task, "body").unwrap();
+    let start = MutationKind::Start {
+        workspace: Some("dev".into()),
+        branch: None,
+        reason: None,
+        force: false,
+        take: false,
+    };
+    let refused = |folder: &Folder| {
+        let before = folder.around();
+        let mut sink = RecordingSink::default();
+        let why = apply("notes", "release-notes", &start, &mut sink, &mut no_recheck())
+            .unwrap_err()
+            .to_string();
+        let after = shelbi_state::load_task("notes", "release-notes").unwrap().task;
+        assert_eq!((after.column, after.branch, after.assigned_to), (Column::todo(), None, None));
+        assert_eq!(folder.around(), before);
+        why
+    };
+
+    // The plan's message, word for word.
+    assert!(
+        refused(&folder).ends_with(
+            "Can't start `release-notes`: its workflow `release` needs GitHub, and\n\
+             this project has no Git repository.\n\
+             \n  Use another workflow:  shelbi issue edit release-notes --workflow task\
+             \n  Or connect GitHub:     Settings ▸ Project ▸ Code host"
+        ),
+        "{}",
+        refused(&folder)
+    );
+
+    // A repository off GitHub.
+    write_project(&folder.repo, None);
+    let why = refused(&folder);
+    assert!(why.contains("needs GitHub, and\nthis project isn't on GitHub."), "{why}");
+}
