@@ -382,7 +382,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
 - [x] **B3. `skipped-and-required-actions`** (after A1, B2)
   - Skips are recorded once per edge. `requires:` is checked at start, with the message above.
   - A GitHub sign-in or network failure is never recorded as a skip.
-- [ ] **B4. `folder-workspace`** (after A2, B3)
+- [x] **B4. `folder-workspace`** (after A2, B3)
   - The two-case workspace type; no delete function accepts the project folder.
   - An issue in a plain folder goes from todo to done with no `git` or `gh` on `PATH`.
   - A second `changes` issue waits; `result` issues run alongside. Remote machines are refused.
