@@ -386,7 +386,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - The two-case workspace type; no delete function accepts the project folder.
   - An issue in a plain folder goes from todo to done with no `git` or `gh` on `PATH`.
   - A second `changes` issue waits; `result` issues run alongside. Remote machines are refused.
-- [ ] **B5. `folder-review`** (after A3, B4)
+- [x] **B5. `folder-review`** (after A3, B4)
   - The changed-files list in both clients, with its limits and the note about your own edits.
 - [x] **B6. `docs-state-source`** (no dependencies)
   - `docs.source: state` works in the CLI and both clients, with history and sync hidden.
