@@ -372,7 +372,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
 
 ### Track B: projects without Git or GitHub
 
-- [ ] **B1. `first-commit`** (no dependencies; a bug fix that can go first)
+- [x] **B1. `first-commit`** (no dependencies; a bug fix that can go first)
   - "Initialize Git" commits the existing files, after the check for secrets and large files.
   - A repository with no commits gives the clear message at dispatch.
 - [ ] **B2. `project-capabilities`** (no dependencies)
