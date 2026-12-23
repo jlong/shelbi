@@ -223,7 +223,7 @@ fn an_unreachable_daemon_refuses_to_open_a_workspace(cx: &mut TestAppContext) {
     h.window.update(&mut h.cx, |w, _| w.link = Some(DaemonLink::Polling));
     h.draw();
     let note = shelbi_app::daemon_link::unreachable_open_note("alpha-1");
-    let toast = |h: &Harness| h.window.read_with(&h.cx, |w, _| w.toast_showing()).map(|t| t.text);
+    let toast = |h: &Harness| h.window.read_with(&h.cx, |w, cx| w.toast_showing(cx)).map(|t| t.text);
 
     h.click_selector("sidebar-ws-alpha-1");
     assert!(h.take_calls().is_empty(), "nothing opened");

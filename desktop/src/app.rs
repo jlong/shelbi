@@ -6280,7 +6280,7 @@ impl ShelbiWindow {
             return;
         };
         let lifetime = toast.lifetime;
-        let generation = self.toast.show(toast, std::time::Instant::now());
+        let generation = self.toast.show(toast, cx.background_executor().now());
         cx.notify();
         let timer = cx.background_executor().timer(lifetime);
         cx.spawn(async move |this, cx| {
@@ -9862,7 +9862,7 @@ impl ShelbiWindow {
         // A split tab lays the main pane's view out among its others; a tab
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
-            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, surfaces, std::time::Instant::now(), cx),
+            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, surfaces, cx.background_executor().now(), cx),
             None => body,
         };
         // A band along the foot of the main area, tinted by what it says.
@@ -9954,15 +9954,16 @@ impl ShelbiWindow {
             // draws it, sized to the main area as it is over the board.
             .when_some(detail_over, |main, issues| main.relative().child(issues))
             // The toast floats over all of it, painted only.
-            .when_some(self.toast_showing(), |main, toast| {
+            .when_some(self.toast_showing(cx), |main, toast| {
                 main.relative().child(crate::views::toast::render(&toast, theme))
             })
     }
 
     /// The toast to paint now, if one is up. Its timer takes it down; the
-    /// lifetime check covers a frame drawn before that lands.
-    fn toast_showing(&self) -> Option<shelbi_app::toast::Toast> {
-        self.toast.current(std::time::Instant::now()).cloned()
+    /// lifetime check covers a frame drawn before that lands. Both are on the
+    /// executor's clock, so a slow machine can't take a test's toast down.
+    fn toast_showing(&self, cx: &App) -> Option<shelbi_app::toast::Toast> {
+        self.toast.current(cx.background_executor().now()).cloned()
     }
 }
 
@@ -10686,7 +10687,7 @@ impl ShelbiWindow {
             let panes = self
                 .panes
                 .get(&tab)
-                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, std::time::Instant::now(), cx));
+                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, cx.background_executor().now(), cx));
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             shell.child(
                 div()

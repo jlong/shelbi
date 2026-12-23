@@ -176,7 +176,7 @@ fn a_rename_that_cant_be_saved_puts_the_old_name_back(cx: &mut TestAppContext) {
     double_click(cx, h, "tab-alpha");
     keys(cx, h, "x enter");
     assert_eq!(label(cx, h, "alpha"), "Alpha");
-    assert!(read(cx, h, |w, _| w.toast.current(Instant::now()).is_some_and(|t| t.text.starts_with("Couldn't rename Alpha: "))));
+    assert!(read(cx, h, |w, cx| w.toast_showing(cx).is_some_and(|t| t.text.starts_with("Couldn't rename Alpha: "))));
 }
 
 #[gpui::test]

@@ -68,7 +68,8 @@ pub struct PaneSet {
     pub(crate) drag: Option<DividerDrag>,
     /// The last press on a divider, for a double-click.
     pub(crate) divider_press: Option<(DividerPath, Instant)>,
-    /// A Close Pane that asked first: the pane, and when it asked.
+    /// A Close Pane that asked first: the pane, and when it asked (on the
+    /// executor's clock).
     pub(crate) close_confirm: Option<(PaneId, Instant)>,
     /// The pane the open load menu is for.
     pub(crate) menu_for: Option<PaneId>,
@@ -81,7 +82,9 @@ pub struct PaneSet {
     pub(crate) visible: bool,
 }
 
-/// A session pane's runtime.
+/// A session pane's runtime. Its times are the executor's
+/// ([`gpui::BackgroundExecutor::now`]): the real clock in the app, and one
+/// only a test moves under test.
 pub struct PaneSession {
     pub(crate) view: Entity<SessionView>,
     pub(crate) launch: PaneLaunch,

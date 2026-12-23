@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use gpui::{point, size, Modifiers, MouseButton, TestAppContext};
@@ -27,7 +27,7 @@ use crate::elements::terminal::session::{Connected, SessionIo};
 use crate::keys::test_keys::pane_spec;
 use shelbi_app::panes::PaneCommand;
 use crate::panes::store::Found;
-use crate::panes::{PaneEnv, PaneFacts, PaneLink, TestPanes};
+use crate::panes::{PaneEnv, PaneFacts, PaneLink, TestPanes, BELL_FLASH, CLOSE_CONFIRM};
 use crate::views::overlay::{ActiveOverlay, OverlayEvent};
 use crate::views::session_view::SessionConnector;
 
@@ -278,10 +278,10 @@ fn pane_has_keys(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &Pa
 
 /// Let pane `id`'s program have run past the quick-exit window.
 fn age(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) {
-    update(cx, h, |w, _, _| {
+    update(cx, h, |w, _, cx| {
         let tab = w.shown_id();
         let s = w.panes.get_mut(&tab).unwrap().sessions.get_mut(id).unwrap();
-        s.started = Instant::now() - Duration::from_secs(10);
+        s.started = cx.background_executor().now() - Duration::from_secs(10);
     });
 }
 
@@ -457,7 +457,7 @@ fn splitting_past_the_minimum_size_is_refused(cx: &mut TestAppContext) {
     chord(cx, h, PaneCommand::SplitRight);
     assert_eq!(layout(cx, h).len(), 1, "no room beside the main pane");
     assert!(!menu_open(cx, h));
-    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text));
+    let toast = read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text));
     assert_eq!(toast.as_deref(), Some("No room to split: make the window bigger or close a pane"));
 }
 
@@ -482,7 +482,7 @@ fn the_seventeenth_pane_is_refused(cx: &mut TestAppContext) {
     chord(cx, h, PaneCommand::SplitRight);
     assert_eq!(layout(cx, h).len(), MAX_PANES, "the layout is unchanged");
     assert!(!menu_open(cx, h));
-    assert!(read(cx, h, |w, _| w.toast_showing().is_some()), "refused with a reason");
+    assert!(read(cx, h, |w, cx| w.toast_showing(cx).is_some()), "refused with a reason");
 }
 
 // ----- focus (plan 5) -------------------------------------------------------------
@@ -1143,8 +1143,13 @@ fn closing_a_busy_pane_asks_first(cx: &mut TestAppContext) {
     vcx(cx, h).dispatch_action(CloseWindow);
     cx.run_until_parked();
     assert_eq!(layout(cx, h).len(), 2, "an editor asks first");
-    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text)).expect("it asks");
+    let toast = read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text)).expect("it asks");
     assert!(toast.starts_with("Editor in /repo/alpha is running"), "{toast}");
+    // Too late to be the second press: it asks again.
+    cx.executor().advance_clock(CLOSE_CONFIRM);
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    assert_eq!(layout(cx, h).len(), 2, "past the confirm window it asks again");
     vcx(cx, h).dispatch_action(CloseWindow);
     cx.run_until_parked();
     assert_eq!(layout(cx, h).len(), 1, "the second ⌘W closes it");
@@ -1159,12 +1164,8 @@ fn closing_a_busy_pane_asks_first(cx: &mut TestAppContext) {
     assert_eq!(layout(cx, h).len(), 2, "vim in the shell: it asks");
     state.output(&shell, "\x1b[?1049l");
     cx.run_until_parked();
-    // Past the confirm window a press asks again; back at the prompt it
-    // closes at once.
-    update(cx, h, |w, _, _| {
-        let tab = w.shown_id();
-        w.panes.get_mut(&tab).unwrap().close_confirm = None;
-    });
+    // Back at the prompt it closes at once, not as a second press.
+    cx.executor().advance_clock(CLOSE_CONFIRM);
     vcx(cx, h).dispatch_action(CloseWindow);
     cx.run_until_parked();
     assert_eq!(layout(cx, h).len(), 1);
@@ -1180,7 +1181,7 @@ fn the_main_pane_is_never_closed(cx: &mut TestAppContext) {
         w.pane_close(&tab, &main, window, cx)
     });
     assert_eq!(layout(cx, h).len(), 2, "refused");
-    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text));
+    let toast = read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text));
     assert_eq!(toast.as_deref(), Some("The project view stays; zoom a pane to hide it"));
     // With the main pane focused, ⌘W is the window's.
     update(cx, h, |w, window, cx| {
@@ -1218,7 +1219,18 @@ fn an_unfocused_pane_flashes_for_its_bell(cx: &mut TestAppContext) {
     // The session reports the bell on its own (the emulator's, server side).
     state.stream(&shell).unbounded_send(SessionEvent::Bell).unwrap();
     cx.run_until_parked();
+    // However long the machine takes to get here: only the executor's clock
+    // ends the flash.
+    std::thread::sleep(BELL_FLASH + Duration::from_millis(50));
     assert!(bounds_in(cx, h, "pane-bell").is_some(), "its edge flashes");
+    let moment = Duration::from_millis(1);
+    cx.executor().advance_clock(BELL_FLASH - moment);
+    assert!(bounds_in(cx, h, "pane-bell").is_some(), "for all of the flash");
+    // Not drawn by hand (`bounds_in` draws): the flash's own timer has to
+    // repaint the window.
+    cx.executor().advance_clock(moment);
+    cx.run_until_parked();
+    assert!(vcx(cx, h).debug_bounds("pane-bell").is_none(), "then it's over");
 }
 
 // ----- keeping them (sp-desktop-restore; catalog rows 5 to 8, 24, 33, 34) -------------------------
@@ -1601,8 +1613,8 @@ fn a_far_shelbi_without_panes_refuses_the_split(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
     let h = far_window(cx, &f, &far, &scratch);
     vcx(cx, h).simulate_keystrokes(&pane_spec(PaneCommand::SplitRight));
-    settle(cx, "the refusal", |cx| read(cx, h, |w, _| w.toast_showing().is_some()));
-    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text)).unwrap();
+    settle(cx, "the refusal", |cx| read(cx, h, |w, cx| w.toast_showing(cx).is_some()));
+    let toast = read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text)).unwrap();
     assert_eq!(toast, "Couldn't split: Shelbi on devbox is older and can't open panes");
     assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "the tab stays one pane");
     assert!(!menu_open(cx, h));
