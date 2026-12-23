@@ -1,0 +1,37 @@
+name: tmp-win-who-diag
+on:
+  push:
+    branches: [jlong/windows-reattach-lost-key-diag]
+jobs:
+  who:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        child: [msys, native]
+        pause: [0, 1500]
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          save-if: false
+      - run: git config --global core.autocrlf false
+      - name: Take the fix out
+        run: git checkout 7247a8a4 -- crates/shelbi-session/src
+      - name: Loop
+        shell: bash
+        env:
+          DIAG_SECS: "150"
+          DIAG_PAUSE_MS: ${{ matrix.pause }}
+        run: |
+          if [ ${{ matrix.child }} = native ]; then
+            exe=$(cargo test -p shelbi-session --test diag_resize --no-run 2>&1 | tee /dev/stderr | sed -n 's/.*(\(target[^)]*exe\)).*/\1/p' | tr '\\' '/' | tail -1)
+            export DIAG_NATIVE_EXE="$(cygpath -w "$PWD/$exe")"; echo "native: $DIAG_NATIVE_EXE"
+          fi
+          cargo test -p shelbi-tui --lib diag_restored -- --ignored --nocapture

@@ -16,6 +16,8 @@ fn native_child() {
         let h = GetStdHandle(STD_INPUT_HANDLE);
         assert!(SetConsoleMode(h, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT) != 0);
         println!("ready");
+        print!("{}", std::env::var("DIAG_GREETING").unwrap_or_default());
+        std::io::stdout().flush().unwrap();
         loop {
             let mut recs: [INPUT_RECORD; 16] = std::mem::zeroed();
             let mut n = 0;
@@ -27,6 +29,8 @@ fn native_child() {
                     let k = r.Event.KeyEvent;
                     if k.bKeyDown != 0 && k.uChar.UnicodeChar != 0 {
                         log.write_all(&[k.uChar.UnicodeChar as u8]).unwrap();
+                        print!("{}", k.uChar.UnicodeChar as u8 as char);
+                        std::io::stdout().flush().unwrap();
                     }
                 }
             }

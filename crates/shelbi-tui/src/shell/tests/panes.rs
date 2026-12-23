@@ -208,8 +208,12 @@ fn spawn_session(home: &Path, name: &str, argv: Vec<String>, size: GridSize) -> 
     use shelbi_session::RunArgs;
     let id = shelbi_session::layout::derive_id_now(name);
     let paths = SessionPaths::new(&home.join("sessions"), &id);
+    // DIAG: leading `@K=V` words are the child's variables.
+    let split = argv.iter().take_while(|a| a.starts_with('@')).count();
+    let env = argv[..split].iter().map(|a| a[1..].split_once('=').unwrap()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let argv = argv[split..].to_vec();
     let args = RunArgs {
-        env: Vec::new(),
+        env,
         pane: None,
         id,
         name: name.to_string(),
@@ -1594,6 +1598,10 @@ fn diag_secs() -> u64 {
 }
 
 fn diag_tee(text: &str, log: &Path) -> Vec<String> {
+    if let Ok(exe) = std::env::var("DIAG_NATIVE_EXE") {
+        let log = log.to_string_lossy();
+        return [&format!("@DIAG_NATIVE_LOG={log}"), &format!("@DIAG_GREETING={text}"), &exe, "--exact", "native_child", "--nocapture"].map(String::from).to_vec();
+    }
     let log = log.to_string_lossy().replace('\\', "/");
     sh(&format!("stty raw -echo 2>/dev/null; printf '{text}'; exec tee '{log}'"))
 }
@@ -1726,6 +1734,8 @@ fn diag_restored() {
         for (i, id) in panes.iter().enumerate() {
             r.until("its replayed screen", |r| r.pane_text(id).contains(&format!("pane-{i}-here")));
         }
+        let pause = std::env::var("DIAG_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(pause));
         r.type_text("after-reopen");
         let wait = Instant::now() + Duration::from_secs(4);
         while !r.pane_text(&panes[1]).contains("after-reopen") && Instant::now() < wait {
@@ -1739,7 +1749,7 @@ fn diag_restored() {
             let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
             let host = conn.snapshot(None).map(|s| s.text.lines().next().unwrap_or("").to_string()).unwrap_or_default();
             let read = std::fs::read(home.join("1.log")).unwrap_or_default().escape_ascii().to_string();
-            if lost <= 12 {
+            if lost <= 2 {
                 println!(
                     "DIAG LOST try {tries}\n  client {:?}\n  session {host:?}\n  program read {read:?}\n{}",
                     text.lines().next().unwrap_or("").trim_end(),
@@ -1748,6 +1758,6 @@ fn diag_restored() {
             }
         }
     }
-    println!("DIAG TOTAL restored: {tries} tries, {lost} lost");
+    println!("DIAG TOTAL restored, native {}, pause {:?}: {tries} tries, {lost} lost", std::env::var("DIAG_NATIVE_EXE").is_ok(), std::env::var("DIAG_PAUSE_MS"));
     std::env::remove_var("SHELBI_PTY_CAPTURE");
 }
