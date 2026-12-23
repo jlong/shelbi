@@ -1234,3 +1234,85 @@ fn an_empty_input_claims_the_pty_size() {
 
     sess.kill_and_join().expect("session exits on kill");
 }
+
+/// Where [`drops_the_record_after_each_resize`] writes what it read. Unset in a
+/// normal test run, where that test does nothing.
+#[cfg(windows)]
+const RESIZE_CHILD_LOG: &str = "SHELBI_TEST_RESIZE_CHILD_LOG";
+
+/// The child of [`a_key_typed_after_a_resize_reaches_its_program`]: logs the
+/// characters it reads and a `#` per resize, and throws away the record after
+/// each resize. The MSYS2 runtime does that to `sh`, `vim` and the rest of Git
+/// for Windows, but only when its two input threads race (see
+/// `shelbi_session::resize_spacer`); this does it every time.
+#[cfg(windows)]
+#[test]
+fn drops_the_record_after_each_resize() {
+    use windows_sys::Win32::System::Console::*;
+    let Some(log) = std::env::var_os(RESIZE_CHILD_LOG) else { return };
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        assert_ne!(SetConsoleMode(input, ENABLE_WINDOW_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT), 0);
+        let mut log = std::fs::File::create(log).unwrap();
+        let next = || {
+            let mut record: INPUT_RECORD = std::mem::zeroed();
+            let mut n = 0;
+            assert_ne!(ReadConsoleInputW(input, &mut record, 1, &mut n), 0);
+            record
+        };
+        loop {
+            let record = next();
+            if record.EventType as u32 == WINDOW_BUFFER_SIZE_EVENT {
+                log.write_all(b"#").unwrap();
+                next();
+            } else if record.EventType as u32 == KEY_EVENT {
+                let key = record.Event.KeyEvent;
+                if key.bKeyDown != 0 && key.uChar.UnicodeChar != 0 {
+                    log.write_all(&[key.uChar.UnicodeChar as u8]).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// A resize costs the program no key, typed at once or well after: reopening
+/// the TUI resizes each pane, and the first letter typed into one went missing.
+#[cfg(windows)]
+#[test]
+fn a_key_typed_after_a_resize_reaches_its_program() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("read");
+    let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    let mut sess = RunningSession::start_inner(
+        "demo/resize-key",
+        dir.path(),
+        80,
+        24,
+        vec![exe, "--exact".into(), "drops_the_record_after_each_resize".into()],
+        false,
+        vec![(RESIZE_CHILD_LOG.into(), log.to_string_lossy().into_owned())],
+        None,
+    );
+    let read = || std::fs::read_to_string(&log).unwrap_or_default();
+    wait_for(SETTLE, || log.exists().then_some(())).expect("the child reads its console");
+
+    let mut client = sess.connect();
+    client_hello(&mut client);
+    let mut send = |frame: Frame| client.write_all(&frame.encode().unwrap()).unwrap();
+    let mut want = String::new();
+    for (cols, pause) in [(100, 0), (60, 0), (90, 1500), (70, 3000)] {
+        send(Frame::Resize(shelbi_proto::Resize { cols, rows: 30 }));
+        want.push('#');
+        wait_for(SETTLE, || (read() == want).then_some(()))
+            .unwrap_or_else(|| panic!("the resize reaches the child: {:?}, not {want:?}", read()));
+        std::thread::sleep(Duration::from_millis(pause));
+        for key in ["a", "b", "c"] {
+            send(Frame::Input(shelbi_proto::Input { data: key.into() }));
+            want.push_str(key);
+        }
+        wait_for(Duration::from_secs(10), || (read() == want).then_some(()))
+            .unwrap_or_else(|| panic!("typed {want:?}, the program read {:?}", read()));
+    }
+    sess.kill_and_join().unwrap();
+}
