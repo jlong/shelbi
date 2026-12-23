@@ -182,7 +182,7 @@ shipped `task` workflow runs unchanged in every kind of project:
 | `open_pr`, `close_pr` | skipped | skipped | skipped | runs |
 | `merge` | skipped: the changes are already in the folder | merges with git | merges with git | runs |
 | `delete_branch`, `restack` | skipped | runs | runs | runs |
-| `run:` commands | run | run | run | run |
+| `run:` commands | run, in the project's folder | run | run | run |
 
 An edge that skips anything says so once in the activity feed, on the issue:
 `Skipped: open pull request (this project isn't on GitHub)`. On `events.log`
@@ -364,8 +364,8 @@ Every command has these variables exported into its environment:
 | `$SHELBI_PROJECT` | The project the task belongs to, so a `shelbi` command in the list acts on it. |
 | `$SLOT` | The workspace's numeric [`slot`](/docs/configuration/project#workspaces) — e.g. derive a per-slot port with `$((3000 + $SLOT))`. |
 | `$SHELBI_TASK` | The task id. |
-| `$SHELBI_BRANCH` | The task's git branch. |
-| `$SHELBI_WORKTREE` | Absolute path to the worktree the commands run in. |
+| `$SHELBI_BRANCH` | The task's git branch. Not set with No Git. |
+| `$SHELBI_WORKTREE` | Absolute path to the worktree the commands run in, or to the project's folder with No Git. |
 | `$SHELBI_MACHINE` | The machine the workspace runs on. |
 
 ```yaml
