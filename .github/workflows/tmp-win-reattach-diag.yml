@@ -3,13 +3,9 @@ on:
   push:
     branches: [jlong/windows-reattach-lost-key-diag]
 jobs:
-  diag:
+  resize:
     runs-on: windows-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        what: [fresh, restored, original]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -17,27 +13,9 @@ jobs:
         with:
           key: windows
           save-if: false
-      - name: Configure git
-        run: |
-          git config --global user.email "ci@shelbi.local"
-          git config --global user.name "shelbi CI"
-          git config --global core.autocrlf false
-      - name: Build tests
-        run: cargo test -p shelbi-tui --lib --no-run
-      - name: Diag
-        if: matrix.what != 'original'
+      - name: Versions
         shell: bash
-        env:
-          DIAG_SECS: "180"
-        run: cargo test -p shelbi-tui --lib diag_${{ matrix.what }} -- --ignored --nocapture 2>&1 | cut -c1-1200
-      - name: The original test, over and over
-        if: matrix.what == 'original'
+        run: uname -a; cmd //c ver
+      - name: Who eats the key
         shell: bash
-        run: |
-          bin=$(ls -t target/debug/deps/shelbi_tui-*.exe | head -1)
-          tries=0; lost=0; end=$((SECONDS + 180))
-          while [ $SECONDS -lt $end ]; do
-            tries=$((tries+1))
-            "$bin" --exact shell::tests::panes::a_restored_layout_reattaches_every_live_pane > run.log 2>&1 || { lost=$((lost+1)); grep -a "pane-1-h\|panicked\|timed out" run.log | grep -ao "pane-1-h[a-z-]*\|timed out.*" | sort -u; }
-          done
-          echo "ORIGINAL: $tries tries, $lost failed"
+        run: cargo test -p shelbi-session --test diag_resize diag_resize -- --ignored --nocapture 2>&1 | cut -c1-1200
