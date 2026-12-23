@@ -631,3 +631,38 @@ fn a_result_is_posted_to_a_tracked_issue_and_kept_local_for_an_untracked_one() {
     retry_pending_result_comments(&project);
     assert_eq!(store().list_comments(&tracked).unwrap().len(), 1);
 }
+
+/// An issue tracked on GitHub reaches Done with no commit behind it: its result
+/// is posted as a comment, accepting it closes the GitHub issue, and it never has
+/// a branch.
+#[test]
+fn a_result_issue_on_github_closes_with_its_result_and_no_branch() {
+    use crate::result_handoff::{post_result_comment, save_handoff_result};
+    let _home = crate::test_lock::isolated_home();
+    let world: GhShared = Arc::new(Mutex::new(Default::default()));
+    install_gh_world(world.clone());
+    write_project("issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n");
+    let research = shelbi_core::scaffold::research_workflow_yaml().unwrap();
+    std::fs::write(shelbi_state::workflows_dir(P).unwrap().join("research.yaml"), research).unwrap();
+    let to = |status: &str| MutationKind::Move { to: status.into(), reason: None, skip_transition_actions: false };
+
+    let id = add("When is the release?", Column::todo(), Some("research"), None);
+    assert!(!get(&id).home.is_local(), "tracked on GitHub");
+    ok(&id, to("in-progress"));
+    let result = shelbi_core::IssueResult::parse("Tuesday.\n\nThe calendar says so.\n").unwrap();
+    let saved = save_handoff_result(&project(), &get(&id), "dev", &result).unwrap();
+    assert!(post_result_comment(&project(), &id, "dev", saved.round, true));
+    ok(&id, to("review"));
+    ok(&id, to("done"));
+
+    let done = get(&id);
+    assert_eq!((done.task.column, done.task.branch), (Column::done(), None));
+    let comments = store().list_comments(&id).unwrap();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(comments[0].body.contains("Tuesday."), "{}", comments[0].body);
+    let w = world.lock().unwrap();
+    assert_eq!((w.issues.len(), &w.issues[0]["state"]), (1, &json!("closed")));
+    assert!(w.unknown.is_empty(), "unhandled gh calls: {:#?}", w.unknown);
+    drop(w);
+    shelbi_state::clear_test_gh_runner();
+}

@@ -347,6 +347,31 @@ fn an_accept_records_its_skips_once_for_the_whole_edge() {
     assert!(lines[0].ends_with("skipped=push_branch:no-git,merge:no-git,delete_branch:no-git"), "{lines:?}");
 }
 
+/// An edge's `run:` finds the files the issue changed, in the project's folder
+/// and not in the workspace's own directory, and gets no branch name.
+#[test]
+fn an_edges_run_commands_run_in_the_folder() {
+    let folder = Folder::new();
+    let before = folder.around();
+    let notes = folder.repo.join("notes");
+    std::fs::create_dir_all(notes.join(".shelbi/wt/dev")).unwrap();
+    std::fs::write(notes.join("page.md"), "changed\n").unwrap();
+    write_workflow(
+        "publish",
+        "transitions:\n  - from: review\n    to: done\n    actions: [merge]\n    \
+         run: ['cp page.md published.md', 'echo \"branch=$SHELBI_BRANCH\" >> published.md']\n",
+    );
+    let mut task = issue(Column::review());
+    task.workflow = Some("publish".into());
+    task.assigned_to = Some("dev".into());
+    shelbi_state::save_task("notes", &task, "body").unwrap();
+
+    let (outcome, warnings) = move_by_hand("done");
+    assert!(outcome.moved && warnings.is_empty(), "{warnings:?}");
+    assert_eq!(std::fs::read_to_string(notes.join("published.md")).unwrap(), "changed\nbranch=\n");
+    assert_eq!(folder.around(), before);
+}
+
 /// A repository with no remote: the shipped task workflow's handoff skips the
 /// push and the PR, says so once, and its accept merges with plain git.
 #[test]

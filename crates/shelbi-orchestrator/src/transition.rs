@@ -41,7 +41,6 @@ use shelbi_core::{Error, Host, Project, Result, Issue, TransitionAction, Workflo
 use shelbi_state::git_host::{Capabilities, SkipReason};
 
 use crate::actions;
-use crate::workspace::workspace_worktree;
 
 #[path = "transition_move.rs"]
 mod issue_move;
@@ -590,7 +589,8 @@ fn resolve_effective_target(
 
 /// Execute a transition's `run:` commands (in order) and then poll its
 /// optional `ready` probe, all in the task's worktree on its assigned
-/// workspace's machine.
+/// workspace's machine. An issue that changes files in a project with No Git
+/// has no worktree: its commands run in the project's folder.
 ///
 /// Host-routed via [`shelbi_ssh::run`] so it works on remote machines: each
 /// command is a `sh -c` script prefixed with `cd <worktree>` and the
@@ -647,19 +647,19 @@ fn run_shell_commands(
         .machine(&workspace.machine)
         .ok_or_else(|| Error::UnknownMachine(workspace.machine.clone()))?;
     let host = machine.host();
-    let worktree = workspace_worktree(machine, workspace);
-    let worktree = worktree.to_string_lossy().into_owned();
+    // Where its agent worked: the worktree, or with No Git the project's own
+    // folder, which is where the changes are.
+    let dir = shelbi_core::pool::workspace_dir(project, machine, workspace);
+    let worktree = dir.cwd().to_string_lossy().into_owned();
     let slot = project.workspace_slot(workspace);
-    let branch = task
-        .branch
-        .clone()
-        .unwrap_or_else(|| format!("shelbi/{}", task.id));
+    let branch = (!project.no_git())
+        .then(|| task.branch.clone().unwrap_or_else(|| format!("shelbi/{}", task.id)));
 
     let env = TransitionEnv {
         project: &project.name,
         slot: Some(slot),
         task: &task.id,
-        branch: Some(&branch),
+        branch: branch.as_deref(),
         worktree: &worktree,
         machine: &workspace.machine,
         result: None,
@@ -728,10 +728,11 @@ struct TransitionEnv<'a> {
     /// The workspace's slot (`SLOT`). `None` on the hub for a result workflow.
     slot: Option<u32>,
     task: &'a str,
-    /// `None` for a result workflow, which hands off no branch.
+    /// `None` for a result workflow, which hands off no branch, and in a
+    /// project with No Git.
     branch: Option<&'a str>,
     /// The directory the commands run in: the worktree, or the project's
-    /// folder for a result workflow.
+    /// folder for a result workflow and for a change made with No Git.
     worktree: &'a str,
     machine: &'a str,
     /// The saved result's path (`SHELBI_RESULT`), for a result workflow.
