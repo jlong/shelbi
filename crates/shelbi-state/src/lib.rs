@@ -263,7 +263,7 @@ pub use workflows::{
 };
 pub use event_log::{
     append_board_rate_limited_event,
-    append_branch_kept_event,
+    append_actions_skipped_event, append_branch_kept_event,
     append_board_unreachable_event,
     append_daemon_event,
     append_ci_event, append_clarification_event, append_job_event, append_reminder_event,

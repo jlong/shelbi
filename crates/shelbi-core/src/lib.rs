@@ -98,7 +98,7 @@ pub use statuses::{default_project_statuses, ProjectStatus, ProjectStatuses, Tra
 pub use system_memory::{format_bytes_short, recommended_workspace_count, total_memory_bytes};
 pub use workflow::{
     default_workflow, substitute_review_url, subtask_workflow, task_workflow, InlineIdentityField,
-    Owner, Produces, ResolvedReviewRecipe, ReviewServe, Status as WorkflowStatus, StatusCategory, Transition,
+    Owner, Produces, Requirement, ResolvedReviewRecipe, ReviewServe, Status as WorkflowStatus, StatusCategory, Transition,
     TransitionAction, Workflow, WorkflowZenConfig,
 };
 pub use workspace_names::WorkspaceNamePreset;

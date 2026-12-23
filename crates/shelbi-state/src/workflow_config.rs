@@ -863,6 +863,7 @@ impl WorkflowConfig {
             name: name.to_string(),
             description: non_empty(description),
             produces: None,
+            requires: Vec::new(),
             statuses,
             initial_status: None,
             transitions: None,

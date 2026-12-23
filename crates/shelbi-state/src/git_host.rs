@@ -28,7 +28,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use shelbi_core::{GitHost, MachineKind, Project};
+use shelbi_core::{GitHost, MachineKind, Project, Requirement, TransitionAction};
 
 use crate::issue_auth::{gh_sign_in, GhSignIn};
 
@@ -152,6 +152,168 @@ impl Capabilities {
             _ => None,
         }
     }
+
+    /// Why a workflow's built-in `action` doesn't apply to this project, so
+    /// it's skipped instead of run: everything in a plain folder, a push with
+    /// no remote, a PR off GitHub. `None` means it runs.
+    ///
+    /// A [`Problem`] never skips: the project expects what it can't use, so
+    /// the action runs and its failure says what's wrong and keeps the retry.
+    /// That covers a signed-out `gh` too, which routing never asks about.
+    pub fn skips(&self, action: TransitionAction) -> Option<SkipReason> {
+        match self {
+            Capabilities::NoGit => Some(SkipReason::NoGit),
+            Capabilities::Problem(_) => None,
+            Capabilities::LocalGit { .. } | Capabilities::Github => match action {
+                TransitionAction::PushBranch if !self.has_origin() => Some(SkipReason::NoRemote),
+                TransitionAction::OpenPr | TransitionAction::ClosePr if !self.on_github() => {
+                    Some(SkipReason::NotOnGithub)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether the project has what a workflow's `requires:` entry asks for.
+    /// A [`Problem`] counts as what it expects, as everywhere else: starting
+    /// then fails at the step that needs the repository, naming the fix.
+    pub fn meets(&self, requirement: Requirement) -> bool {
+        match requirement {
+            Requirement::Git => !matches!(self, Capabilities::NoGit),
+            Requirement::Remote => self.has_origin(),
+            Requirement::Github => self.on_github(),
+        }
+    }
+
+    /// What this project lacks that `requirement` asks for, ending a
+    /// sentence that starts "and this project …".
+    fn lacks(&self, requirement: Requirement) -> &'static str {
+        match (self, requirement) {
+            (Capabilities::NoGit, _) => "has no Git repository",
+            (_, Requirement::Github) => "isn't on GitHub",
+            _ => "has no remote",
+        }
+    }
+}
+
+/// Why a built-in action was skipped ([`Capabilities::skips`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The project is a plain folder: its changes are already in place.
+    NoGit,
+    /// The repository has no remote to push to.
+    NoRemote,
+    /// The project isn't on GitHub, so it has no pull requests.
+    NotOnGithub,
+}
+
+impl SkipReason {
+    /// The spelling on `events.log` and in an action's `skipped:` line.
+    pub fn token(self) -> &'static str {
+        match self {
+            SkipReason::NoGit => "no-git",
+            SkipReason::NoRemote => "no-remote",
+            SkipReason::NotOnGithub => "not-on-github",
+        }
+    }
+
+    /// The reason read back from its [`SkipReason::token`].
+    pub fn parse(token: &str) -> Option<Self> {
+        [SkipReason::NoGit, SkipReason::NoRemote, SkipReason::NotOnGithub]
+            .into_iter()
+            .find(|r| r.token() == token)
+    }
+
+    /// Why, for a person: "this project isn't on GitHub".
+    pub fn because(self) -> &'static str {
+        match self {
+            SkipReason::NoGit => "this project has no Git",
+            SkipReason::NoRemote => "this project has no remote",
+            SkipReason::NotOnGithub => "this project isn't on GitHub",
+        }
+    }
+}
+
+/// The actions an edge skipped, as `events.log` carries them:
+/// `push_branch:no-remote,open_pr:not-on-github`.
+pub fn skips_token(skips: &[(TransitionAction, SkipReason)]) -> String {
+    skips
+        .iter()
+        .map(|(action, reason)| format!("{action}:{}", reason.token()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// [`skips_token`] read back. A pair it doesn't know is left out, so a newer
+/// Shelbi's line still reads.
+pub fn parse_skips(token: &str) -> Vec<(TransitionAction, SkipReason)> {
+    token
+        .split(',')
+        .filter_map(|pair| {
+            let (action, reason) = pair.split_once(':')?;
+            Some((TransitionAction::parse(action)?, SkipReason::parse(reason)?))
+        })
+        .collect()
+}
+
+/// What an edge's skips read as in the issue's activity: `Skipped: open pull
+/// request (this project isn't on GitHub)`. Actions skipped for the same
+/// reason share it: `Skipped: push branch and merge (this project has no Git)`.
+pub fn skipped_sentence(skips: &[(TransitionAction, SkipReason)]) -> String {
+    let mut groups: Vec<(SkipReason, Vec<&'static str>)> = Vec::new();
+    for &(action, reason) in skips {
+        match groups.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, labels)) => labels.push(action.label()),
+            None => groups.push((reason, vec![action.label()])),
+        }
+    }
+    let parts: Vec<String> = groups
+        .iter()
+        .map(|(reason, labels)| format!("{} ({})", and_list(labels), reason.because()))
+        .collect();
+    format!("Skipped: {}", parts.join("; "))
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why `issue` can't start: its workflow `workflow` has a `requires:` entry
+/// the project doesn't meet. `None` when it meets them all. `instead` names a
+/// workflow to suggest in its place.
+pub fn unmet_requirement_message(
+    capabilities: &Capabilities,
+    requires: &[Requirement],
+    issue: &str,
+    workflow: &str,
+    instead: Option<&str>,
+) -> Option<String> {
+    // The most it asks for first: GitHub implies a remote, which implies Git.
+    let mut unmet: Vec<Requirement> = requires.iter().copied().filter(|r| !capabilities.meets(*r)).collect();
+    unmet.sort();
+    let requirement = *unmet.last()?;
+    let fix = match requirement {
+        Requirement::Git => ("Or set up Git:", "Settings ▸ Project ▸ Code host".to_string()),
+        Requirement::Remote if matches!(capabilities, Capabilities::NoGit) => {
+            ("Or set up Git:", "Settings ▸ Project ▸ Code host".to_string())
+        }
+        Requirement::Remote => ("Or add a remote:", "git remote add origin <url>".to_string()),
+        Requirement::Github => ("Or connect GitHub:", "Settings ▸ Project ▸ Code host".to_string()),
+    };
+    let edit = format!("shelbi issue edit {issue} --workflow {}", instead.unwrap_or("<name>"));
+    Some(format!(
+        "Can't start `{issue}`: its workflow `{workflow}` needs {}, and\nthis project {}.\n\n  {:<23}{edit}\n  {:<23}{}",
+        requirement.label(),
+        capabilities.lacks(requirement),
+        "Use another workflow:",
+        fix.0,
+        fix.1,
+    ))
 }
 
 /// The hub checkout: the work dir of the project's first local machine, the
@@ -659,5 +821,118 @@ mod tests {
         assert!(refused.starts_with("can't start `fix-login`: project `handbook` is set to No Git"), "{refused}");
         assert!(not_on_github_message(&none).contains("has no Git"));
         assert_eq!(no_git_start_message(&project(dir.path(), None), "fix-login"), None);
+    }
+
+    fn problem_with(cause: Cause, on_github: bool) -> Capabilities {
+        Capabilities::Problem(Problem { cause, folder: "/work/handbook".into(), on_github })
+    }
+
+    #[test]
+    fn an_action_is_skipped_only_where_the_project_lacks_what_it_needs() {
+        use SkipReason::*;
+        use TransitionAction::*;
+        let local = Capabilities::LocalGit { origin: false };
+        let remote = Capabilities::LocalGit { origin: true };
+        // The table in the plan: push, PRs, merge, delete and restack.
+        for (action, no_git, local_no_remote, local_remote, github) in [
+            (PushBranch, Some(NoGit), Some(NoRemote), None, None),
+            (OpenPr, Some(NoGit), Some(NotOnGithub), Some(NotOnGithub), None),
+            (ClosePr, Some(NoGit), Some(NotOnGithub), Some(NotOnGithub), None),
+            (Merge, Some(NoGit), None, None, None),
+            (DeleteBranch, Some(NoGit), None, None, None),
+            (Restack, Some(NoGit), None, None, None),
+        ] {
+            assert_eq!(Capabilities::NoGit.skips(action), no_git, "{action}");
+            assert_eq!(local.skips(action), local_no_remote, "{action}");
+            assert_eq!(remote.skips(action), local_remote, "{action}");
+            assert_eq!(Capabilities::Github.skips(action), github, "{action}");
+        }
+    }
+
+    #[test]
+    fn an_integration_that_is_set_up_and_fails_is_never_a_skip() {
+        // Signed out, no `gh`, no `origin`, an unreadable or missing repository:
+        // the action runs, fails and keeps its retry.
+        for cause in [
+            Cause::NotSignedIn,
+            Cause::GhMissing,
+            Cause::NoOrigin,
+            Cause::Unreadable("bad object".into()),
+            Cause::FolderMissing,
+            Cause::NoRepository,
+            Cause::GitMissing,
+        ] {
+            for on_github in [true, false] {
+                let caps = problem_with(cause.clone(), on_github);
+                for action in TransitionAction::ALL {
+                    assert_eq!(caps.skips(action), None, "{cause:?} {on_github} {action}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_requirement_is_met_by_what_the_project_has_or_expects() {
+        use Requirement::*;
+        let cases = [
+            (Capabilities::NoGit, [false, false, false]),
+            (Capabilities::LocalGit { origin: false }, [true, false, false]),
+            (Capabilities::LocalGit { origin: true }, [true, true, false]),
+            (Capabilities::Github, [true, true, true]),
+            // Still what it was before the outage: the start fails at the step
+            // that needs the repository, with the fix.
+            (problem_with(Cause::NotSignedIn, true), [true, true, true]),
+            (problem_with(Cause::NoRepository, false), [true, false, false]),
+        ];
+        for (caps, met) in cases {
+            assert_eq!([Git, Remote, Github].map(|r| caps.meets(r)), met, "{caps:?}");
+        }
+    }
+
+    #[test]
+    fn an_unmet_requirement_says_which_workflow_to_use_and_how_to_get_it() {
+        use Requirement::*;
+        let said = |caps: &Capabilities, requires: &[Requirement], instead| {
+            unmet_requirement_message(caps, requires, "release-notes", "release", instead)
+        };
+        assert_eq!(
+            said(&Capabilities::NoGit, &[Github], Some("task")).unwrap(),
+            "Can't start `release-notes`: its workflow `release` needs GitHub, and\n\
+             this project has no Git repository.\n\
+             \n  Use another workflow:  shelbi issue edit release-notes --workflow task\
+             \n  Or connect GitHub:     Settings ▸ Project ▸ Code host"
+        );
+        let local = said(&Capabilities::LocalGit { origin: true }, &[Git, Github], None).unwrap();
+        assert!(local.contains("needs GitHub, and\nthis project isn't on GitHub."), "{local}");
+        assert!(local.contains("--workflow <name>"), "{local}");
+        let remote = said(&Capabilities::LocalGit { origin: false }, &[Remote], None).unwrap();
+        assert!(remote.contains("needs a remote, and\nthis project has no remote."), "{remote}");
+        assert!(remote.contains("Or add a remote:       git remote add origin <url>"), "{remote}");
+        let git = said(&Capabilities::NoGit, &[Git], None).unwrap();
+        assert!(git.contains("needs Git, and\nthis project has no Git repository."), "{git}");
+        assert!(git.contains("Or set up Git:"), "{git}");
+        assert_eq!(said(&Capabilities::Github, &[Git, Remote, Github], None), None);
+        assert_eq!(said(&Capabilities::NoGit, &[], None), None);
+    }
+
+    #[test]
+    fn skips_read_as_one_sentence_and_survive_the_log() {
+        use SkipReason::*;
+        use TransitionAction::*;
+        let one = [(OpenPr, NotOnGithub)];
+        assert_eq!(skipped_sentence(&one), "Skipped: open pull request (this project isn't on GitHub)");
+        let local = [(PushBranch, NoRemote), (OpenPr, NotOnGithub)];
+        assert_eq!(
+            skipped_sentence(&local),
+            "Skipped: push branch (this project has no remote); open pull request (this project isn't on GitHub)"
+        );
+        let none = [(PushBranch, NoGit), (Merge, NoGit), (DeleteBranch, NoGit)];
+        assert_eq!(skipped_sentence(&none), "Skipped: push branch, merge and delete branch (this project has no Git)");
+
+        let token = skips_token(&local);
+        assert_eq!(token, "push_branch:no-remote,open_pr:not-on-github");
+        assert_eq!(parse_skips(&token), local.to_vec());
+        // A pair from a newer Shelbi is left out; the rest still reads.
+        assert_eq!(parse_skips("deploy:no-cloud,merge:no-git"), vec![(Merge, NoGit)]);
     }
 }

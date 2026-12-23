@@ -309,6 +309,7 @@ mod tests {
             name: "app".into(),
             description: None,
             produces: None,
+            requires: Vec::new(),
             statuses: vec![shelbi_core::WorkflowStatus {
                 id: "todo".into(),
                 name: "Todo".into(),

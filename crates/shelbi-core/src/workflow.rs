@@ -74,6 +74,13 @@ pub struct Workflow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub produces: Option<Produces>,
 
+    /// What the project must have for this workflow's issues to start
+    /// (`requires: [github]`): checked when an issue is started, so nobody
+    /// finds out at handoff. Without it, built-in actions the project can't
+    /// run are skipped and recorded. Empty (the common case) is elided.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<Requirement>,
+
     /// Ordered list of statuses. Order matters: it's the left-to-right
     /// column order in the Kanban TUI and the implicit default for
     /// [`Workflow::initial_status`] when that field is absent. At least
@@ -1013,6 +1020,45 @@ impl std::fmt::Display for Produces {
     }
 }
 
+/// Something a workflow can't do without: one entry of its `requires:` list.
+/// Ordered from least to most, as each implies the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Requirement {
+    /// A Git repository: branches and merges.
+    Git,
+    /// A remote to push branches to.
+    Remote,
+    /// GitHub: pull requests and CI.
+    Github,
+}
+
+impl Requirement {
+    /// The spelling in a workflow file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Requirement::Git => "git",
+            Requirement::Remote => "remote",
+            Requirement::Github => "github",
+        }
+    }
+
+    /// What it is, for a sentence: "needs GitHub".
+    pub fn label(self) -> &'static str {
+        match self {
+            Requirement::Git => "Git",
+            Requirement::Remote => "a remote",
+            Requirement::Github => "GitHub",
+        }
+    }
+}
+
+impl std::fmt::Display for Requirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl<'de> Deserialize<'de> for Workflow {
     /// Custom deserializer: route through [`RawWorkflow`] so the lenient
     /// status schema (legacy `owner: <name>` rewrites, optional id/name
@@ -1041,6 +1087,7 @@ pub fn default_workflow() -> Workflow {
         name: "default".to_string(),
         description: Some("The standard one-track flow shipped with every project.".to_string()),
         produces: None,
+        requires: Vec::new(),
         statuses: vec![
             Status {
                 id: "backlog".into(),
@@ -1130,6 +1177,7 @@ pub fn task_workflow() -> Workflow {
                 .to_string(),
         ),
         produces: None,
+        requires: Vec::new(),
         statuses: vec![
             Status {
                 id: "backlog".into(),
@@ -1248,6 +1296,7 @@ pub fn subtask_workflow() -> Workflow {
                 .to_string(),
         ),
         produces: None,
+        requires: Vec::new(),
         statuses: vec![
             Status {
                 id: "backlog".into(),
@@ -1737,6 +1786,33 @@ impl TransitionAction {
             TransitionAction::Restack => "restack",
         }
     }
+
+    /// Every action, in the order the docs list them.
+    pub const ALL: [TransitionAction; 6] = [
+        TransitionAction::PushBranch,
+        TransitionAction::OpenPr,
+        TransitionAction::Merge,
+        TransitionAction::ClosePr,
+        TransitionAction::DeleteBranch,
+        TransitionAction::Restack,
+    ];
+
+    /// The action read from its [`TransitionAction::as_str`] spelling.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.as_str() == s)
+    }
+
+    /// What it does, for a sentence: "Skipped: open pull request".
+    pub fn label(self) -> &'static str {
+        match self {
+            TransitionAction::PushBranch => "push branch",
+            TransitionAction::OpenPr => "open pull request",
+            TransitionAction::Merge => "merge",
+            TransitionAction::ClosePr => "close pull request",
+            TransitionAction::DeleteBranch => "delete branch",
+            TransitionAction::Restack => "restack",
+        }
+    }
 }
 
 impl std::fmt::Display for TransitionAction {
@@ -1896,6 +1972,8 @@ struct RawWorkflow {
     description: Option<String>,
     #[serde(default)]
     produces: Option<Produces>,
+    #[serde(default)]
+    requires: Vec<Requirement>,
     statuses: Vec<RawStatus>,
     #[serde(default)]
     initial_status: Option<String>,
@@ -2009,6 +2087,7 @@ fn convert_raw_workflow(raw: RawWorkflow) -> crate::Result<(Workflow, Vec<Status
             name: raw.name,
             description: raw.description,
             produces: raw.produces,
+            requires: raw.requires,
             statuses,
             initial_status: raw.initial_status,
             transitions: raw.transitions,
@@ -3328,6 +3407,34 @@ transitions:
     }
 
     #[test]
+    fn requires_lists_what_a_workflow_cant_do_without_and_round_trips() {
+        let wf = handoff_shape("requires: [github, git]\n", PUSHING_EDGES).unwrap();
+        assert_eq!(wf.requires, vec![Requirement::Github, Requirement::Git]);
+        let yaml = yaml_serde::to_string(&wf).unwrap();
+        assert!(yaml.contains("\nrequires:\n- github\n- git\n"), "{yaml}");
+        assert_eq!(yaml_serde::from_str::<Workflow>(&yaml).unwrap().requires, wf.requires);
+        // Without the key nothing is required, and nothing is written.
+        let none = handoff_shape("", PUSHING_EDGES).unwrap();
+        assert!(none.requires.is_empty());
+        assert!(!yaml_serde::to_string(&none).unwrap().contains("requires"));
+        assert!(task_workflow().requires.is_empty(), "the shipped workflow runs in every project");
+        // Only the three things a project can have.
+        assert!(handoff_shape("requires: [gitlab]\n", PUSHING_EDGES).is_err());
+        assert_eq!(Requirement::Remote.as_str(), "remote");
+        assert!(Requirement::Git < Requirement::Remote && Requirement::Remote < Requirement::Github);
+    }
+
+    #[test]
+    fn every_action_reads_back_from_its_spelling_and_has_a_label() {
+        for action in TransitionAction::ALL {
+            assert_eq!(TransitionAction::parse(action.as_str()), Some(action));
+            assert!(!action.label().contains('_'), "{action}");
+        }
+        assert_eq!(TransitionAction::OpenPr.label(), "open pull request");
+        assert_eq!(TransitionAction::parse("deploy"), None);
+    }
+
+    #[test]
     fn produces_result_refuses_an_edge_that_needs_a_branch_and_names_it() {
         for action in ["push_branch", "open_pr", "merge", "restack"] {
             let edges = format!(
@@ -3587,6 +3694,7 @@ statuses:
             name: "w".into(),
             description: None,
             produces: None,
+            requires: Vec::new(),
             statuses: vec![Status {
                 id: "todo".into(),
                 name: "Todo".into(),

@@ -21,10 +21,24 @@
 //! contract documented on [`shelbi_core::Transition::actions`] ("failures
 //! short-circuit the rest") — a `[merge, delete_branch]` edge must never
 //! delete the branch when the merge itself failed.
+//!
+//! **Skipped actions.** An action the project can't run is skipped rather
+//! than run or failed: everything in a No Git project, `push_branch` with no
+//! remote, `open_pr` / `close_pr` off GitHub
+//! ([`Capabilities::skips`](shelbi_state::git_host::Capabilities::skips)). Its
+//! line reads `skipped:<reason>`. The skips are recorded once per edge, as one
+//! `actions-skipped` line on `events.log` that the activity feed shows as
+//! `Skipped: open pull request (this project isn't on GitHub)`. An edge that
+//! runs in two parts (a gated merge, then its cleanup after the move) records
+//! them in its first part, for the whole edge: what's skipped depends only on
+//! what the project has. A failed edge records nothing, so a retry doesn't
+//! record twice. An integration that is configured and fails (a signed-out
+//! `gh`, an unreachable remote) is never a skip.
 
 use std::time::{Duration, Instant};
 
 use shelbi_core::{Error, Host, Project, Result, Issue, TransitionAction, Workflow};
+use shelbi_state::git_host::{Capabilities, SkipReason};
 
 use crate::actions;
 use crate::workspace::workspace_worktree;
@@ -97,7 +111,12 @@ pub fn execute_transition(
     from: &str,
     to: &str,
 ) -> Result<Vec<ActionOutcome>> {
-    execute_transition_except(project, project_name, task, task_body, workflow, from, to, &[])
+    let caps = shelbi_state::git_host::for_project(project);
+    let outcomes =
+        run_transition_actions(project, project_name, task, task_body, workflow, from, to, &[], &caps)
+            .map_err(|(_, e)| e)?;
+    record_skips(project_name, task, workflow, from, to, &caps);
+    Ok(outcomes)
 }
 
 /// Fire ONLY the `merge` action of the `from -> to` edge — with the same
@@ -121,6 +140,28 @@ pub fn execute_merge_action(
     from: &str,
     to: &str,
 ) -> Result<Option<ActionOutcome>> {
+    let caps = shelbi_state::git_host::for_project(project);
+    let outcome = merge_action(project, project_name, task, task_body, workflow, from, to, &caps)?;
+    if outcome.is_some() {
+        // The first part of the edge: its cleanup runs after the move.
+        record_skips(project_name, task, workflow, from, to, &caps);
+    }
+    Ok(outcome)
+}
+
+/// [`execute_merge_action`] without recording the edge's skips, for a caller
+/// that records them itself.
+#[allow(clippy::too_many_arguments)]
+fn merge_action(
+    project: &Project,
+    project_name: &str,
+    task: &Issue,
+    task_body: &str,
+    workflow: &Workflow,
+    from: &str,
+    to: &str,
+    caps: &Capabilities,
+) -> Result<Option<ActionOutcome>> {
     if !workflow
         .actions_for_transition(from, to)
         .contains(&TransitionAction::Merge)
@@ -135,6 +176,7 @@ pub fn execute_merge_action(
         task_body,
         TransitionAction::Merge,
         target.as_deref(),
+        caps,
     )?;
     Ok(Some(ActionOutcome {
         action: TransitionAction::Merge,
@@ -215,13 +257,14 @@ pub fn run_gated_merge(
     let base = target
         .clone()
         .unwrap_or_else(|| project.base_branch().to_string());
+    let caps = shelbi_state::git_host::for_project(project);
 
     // Fire the pre-merge prefix (e.g. `push_branch`) before the merge. A
     // failure here aborts the gate — the branch's newer commit stays local and
     // the card must stay in review — surfaced through the same failed merge
     // event so the reason is visible.
     for &action in &prefix {
-        match run_action(project, project_name, task, task_body, action, target.as_deref()) {
+        match run_action(project, project_name, task, task_body, action, target.as_deref(), &caps) {
             Ok(line) => {
                 tracing::info!(task = %task.id, action = %action, line = %line, "gated pre-merge action fired");
             }
@@ -241,17 +284,19 @@ pub fn run_gated_merge(
         }
     }
 
-    match execute_merge_action(project, project_name, task, task_body, workflow, from, to) {
+    match merge_action(project, project_name, task, task_body, workflow, from, to, &caps) {
         Ok(Some(outcome)) => {
             let detail = outcome.line.replace('\n', "; ");
-            // With no Git nothing merged, so nothing says it did.
-            if !project.no_git() {
+            // A skipped merge merged nothing, so nothing says it did.
+            if caps.skips(TransitionAction::Merge).is_none() {
                 if let Err(e) =
                     shelbi_state::append_merge_event(&task.id, workspace_label, &base, "ok", &detail)
                 {
                     tracing::warn!(task = %task.id, error = %e, "append_merge_event (ok) failed");
                 }
             }
+            // The first part of the edge: its cleanup runs after the move.
+            record_skips(project_name, task, workflow, from, to, &caps);
             let mut ran = prefix;
             ran.push(TransitionAction::Merge);
             Ok(Some(GatedMerge { detail, ran }))
@@ -289,7 +334,9 @@ pub fn run_gated_merge(
 }
 
 /// Like [`execute_transition`] but skips any [`TransitionAction`] listed in
-/// `skip`. The poller's handoff-less auto-advance passes
+/// `skip`: the rest of an edge whose first part already ran (and recorded the
+/// whole edge's skipped actions), so it records none. The poller's
+/// handoff-less auto-advance passes
 /// `&[TransitionAction::Merge]` here after it has already run (and gated on)
 /// the merge via [`execute_merge_action`]: skipping the merge avoids
 /// re-running it (a second merge would fail "no commits beyond target" and
@@ -306,7 +353,8 @@ pub fn execute_transition_except(
     to: &str,
     skip: &[TransitionAction],
 ) -> Result<Vec<ActionOutcome>> {
-    run_transition_actions(project, project_name, task, task_body, workflow, from, to, skip)
+    let caps = shelbi_state::git_host::for_project(project);
+    run_transition_actions(project, project_name, task, task_body, workflow, from, to, skip, &caps)
         .map_err(|(_, e)| e)
 }
 
@@ -336,8 +384,9 @@ pub fn run_edge_commands(
 ///
 /// `delete_branch` keeps a branch that holds the only copy of some commits
 /// ([`actions::delete_branch_keeping_only_copy`]), and says so on the issue: a
-/// comment, plus a `branch-kept` line on `events.log`. Short-circuits on the
-/// first failing action, like every edge.
+/// comment, plus a `branch-kept` line on `events.log`. An action the project
+/// can't run is skipped first, as on every edge: in a No Git project nothing
+/// runs `git`. Short-circuits on the first failing action, like every edge.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_terminal_edge_actions(
     project: &Project,
@@ -349,9 +398,13 @@ pub fn execute_terminal_edge_actions(
     to: &str,
 ) -> Result<Vec<ActionOutcome>> {
     let target = resolve_effective_target(workflow, task, from, to)?;
+    let caps = shelbi_state::git_host::for_project(project);
     let mut outcomes = Vec::new();
     for &action in workflow.actions_for_transition(from, to) {
         let line = match action {
+            _ if caps.skips(action).is_some() => {
+                run_action(project, project_name, task, task_body, action, target.as_deref(), &caps)?
+            }
             TransitionAction::DeleteBranch => {
                 let outcome = actions::delete_branch_keeping_only_copy(project, task)?;
                 if let actions::DeleteOutcome::KeptOnlyCopy { commits } = outcome {
@@ -362,12 +415,53 @@ pub fn execute_terminal_edge_actions(
             // `non_merge_terminal_edge` never hands over a merge edge; the
             // gated merge runs those.
             TransitionAction::Merge => continue,
-            _ => run_action(project, project_name, task, task_body, action, target.as_deref())?,
+            _ => run_action(project, project_name, task, task_body, action, target.as_deref(), &caps)?,
         };
         tracing::info!(task = %task.id, action = %action, line = %line, "terminal edge action fired");
         outcomes.push(ActionOutcome { action, line });
     }
+    record_skips(project_name, task, workflow, from, to, &caps);
     Ok(outcomes)
+}
+
+/// The edge's built-in actions the project can't run, with why, in the
+/// edge's order. A `merge` on a terminal edge that doesn't merge isn't run,
+/// but it is skipped all the same where it would be.
+fn edge_skips(
+    workflow: &Workflow,
+    from: &str,
+    to: &str,
+    caps: &Capabilities,
+) -> Vec<(TransitionAction, SkipReason)> {
+    workflow
+        .actions_for_transition(from, to)
+        .iter()
+        .filter_map(|&action| caps.skips(action).map(|reason| (action, reason)))
+        .collect()
+}
+
+/// Record the edge's skipped actions once, on `events.log`, for the issue's
+/// activity. Best effort: the edge has run either way.
+fn record_skips(
+    project_name: &str,
+    task: &Issue,
+    workflow: &Workflow,
+    from: &str,
+    to: &str,
+    caps: &Capabilities,
+) {
+    let skips = edge_skips(workflow, from, to, caps);
+    if skips.is_empty() {
+        return;
+    }
+    tracing::info!(
+        task = %task.id,
+        skipped = %shelbi_state::git_host::skipped_sentence(&skips),
+        "transition actions skipped"
+    );
+    if let Err(e) = shelbi_state::append_actions_skipped_event(project_name, &task.id, from, to, &skips) {
+        tracing::warn!(task = %task.id, error = %e, "append_actions_skipped_event failed");
+    }
 }
 
 /// Tell the issue's readers that its branch was kept, and why. Best effort:
@@ -424,8 +518,12 @@ pub fn execute_transition_reporting(
     from: &str,
     to: &str,
 ) -> std::result::Result<Vec<ActionOutcome>, FailedAction> {
-    run_transition_actions(project, project_name, task, task_body, workflow, from, to, &[])
-        .map_err(|(action, error)| FailedAction { action, error })
+    let caps = shelbi_state::git_host::for_project(project);
+    let outcomes =
+        run_transition_actions(project, project_name, task, task_body, workflow, from, to, &[], &caps)
+            .map_err(|(action, error)| FailedAction { action, error })?;
+    record_skips(project_name, task, workflow, from, to, &caps);
+    Ok(outcomes)
 }
 
 /// Shared engine for [`execute_transition_except`] and
@@ -443,6 +541,7 @@ fn run_transition_actions(
     from: &str,
     to: &str,
     skip: &[TransitionAction],
+    caps: &Capabilities,
 ) -> std::result::Result<Vec<ActionOutcome>, (Option<TransitionAction>, Error)> {
     let target = resolve_effective_target(workflow, task, from, to).map_err(|e| (None, e))?;
     let mut outcomes = Vec::new();
@@ -457,6 +556,7 @@ fn run_transition_actions(
             task_body,
             action,
             target.as_deref(),
+            caps,
         )
         .map_err(|e| (Some(action), e))?;
         outcomes.push(ActionOutcome { action, line });
@@ -706,7 +806,10 @@ fn wait_ready(host: &Host, env: &TransitionEnv<'_>, probe: &str, timeout: Durati
 }
 
 /// Dispatch a single [`TransitionAction`] to its [`crate::actions`]
-/// primitive, returning the primitive's one-line result.
+/// primitive, returning the primitive's one-line result: `skipped:<reason>`
+/// for one the project can't run ([`Capabilities::skips`]), which never
+/// reaches the primitive. In a project with no Git that is every action: they
+/// work on the issue's branch, and its changes are already in the folder.
 fn run_action(
     project: &Project,
     project_name: &str,
@@ -714,11 +817,10 @@ fn run_action(
     task_body: &str,
     action: TransitionAction,
     target: Option<&str>,
+    caps: &Capabilities,
 ) -> Result<String> {
-    // Every built-in action works on the issue's branch, which a project with
-    // no Git doesn't have: its changes are already in the folder.
-    if project.no_git() {
-        return Ok("skipped:no-git".to_string());
+    if let Some(reason) = caps.skips(action) {
+        return Ok(format!("skipped:{}", reason.token()));
     }
     match action {
         TransitionAction::PushBranch => {

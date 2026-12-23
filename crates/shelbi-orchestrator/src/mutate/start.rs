@@ -53,6 +53,12 @@ pub(crate) fn start(
     let project_yaml = shelbi_state::load_project(project).map_err(MutateError::backend)?;
     let store = issue_store(project)?;
     let mut tf = load_issue(store.as_ref(), id)?;
+    // What the workflow can't do without, first: it says more than the No Git
+    // refusal below. A workflow that doesn't load asks for nothing here; the
+    // start falls back to the default workflow further down.
+    if let Ok(workflow) = shelbi_state::load_task_workflow(project, &project_yaml, &tf.task) {
+        crate::git::require_workflow_needs(&project_yaml, &workflow, id).map_err(MutateError::backend)?;
+    }
     crate::git::require_git_to_start(&project_yaml, id).map_err(MutateError::backend)?;
 
     let workspace_name = workspace_arg

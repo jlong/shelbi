@@ -6536,6 +6536,7 @@ transitions:
             name: name.into(),
             description: None,
             produces: None,
+            requires: Vec::new(),
             statuses: statuses
                 .iter()
                 .map(|(n, c)| shelbi_core::WorkflowStatus {
@@ -6610,6 +6611,7 @@ transitions:
             name: name.into(),
             description: None,
             produces: None,
+            requires: Vec::new(),
             statuses: status_ids
                 .iter()
                 .map(|id| {
@@ -7573,6 +7575,7 @@ transitions:
             name: name.into(),
             description: None,
             produces: None,
+            requires: Vec::new(),
             statuses: vec![shelbi_core::WorkflowStatus {
                 id: "todo".into(),
                 name: "Todo".into(),

@@ -10,6 +10,7 @@
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 
+use shelbi_core::TransitionAction;
 use shelbi_orchestrator::{actions, transition};
 use shelbi_state::load_project;
 
@@ -121,7 +122,8 @@ pub fn run(project_opt: Option<String>, cmd: ActionCmd) -> Result<()> {
                 .map_err(|e| anyhow!(e))?
                 .ok_or_else(|| anyhow!("issue `{task_id}` not found"))?;
             actions::push_branch(&project, &tf.task).map_err(|e| anyhow!(e))?;
-            println!("pushed");
+            // With no remote nothing was pushed: say so, as `open-pr` does.
+            println!("{}", skipped_or(&project, TransitionAction::PushBranch, "pushed"));
             Ok(())
         }
         ActionCmd::OpenPr { task_id, target } => {
@@ -150,7 +152,7 @@ pub fn run(project_opt: Option<String>, cmd: ActionCmd) -> Result<()> {
                 .ok_or_else(|| anyhow!("issue `{task_id}` not found"))?;
             match actions::close_pr(&project, &tf.task).map_err(|e| anyhow!(e))? {
                 Some(pr) => println!("{pr}"),
-                None => println!("none"),
+                None => println!("{}", skipped_or(&project, TransitionAction::ClosePr, "none")),
             }
             Ok(())
         }
@@ -221,5 +223,14 @@ pub fn run(project_opt: Option<String>, cmd: ActionCmd) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// `skipped:<reason>` when the project can't run `action`
+/// ([`shelbi_state::git_host::Capabilities::skips`]), else `ran`.
+fn skipped_or(project: &shelbi_core::Project, action: TransitionAction, ran: &str) -> String {
+    match shelbi_state::git_host::for_project(project).skips(action) {
+        Some(reason) => format!("skipped:{}", reason.token()),
+        None => ran.to_string(),
     }
 }

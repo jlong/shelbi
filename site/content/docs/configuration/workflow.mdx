@@ -91,6 +91,7 @@ git:
 | `description` | string | no | — | Free-form description surfaced in `shelbi workflow list` and the picker. |
 | `initial_status` | string | no | first status | Stable `id` a new task lands in. Must reference a status declared here. |
 | `produces` | `changes` \| `result` | no | worked out from `transitions` | What this workflow's issues hand off: changes to the project's files, or a written result with no branch. See [produces](#produces). |
+| `requires` | list of `git` \| `remote` \| `github` | no | `[]` | What the project must have for this workflow's issues to start. Checked when an issue is started. See [requires](#requires). |
 | `transitions` | list of [Transition](#transitions) | no | — | Side-effect declarations for specific edges. With no block at all, a handoff still needs commits and pushes them, but opens no PR, and nothing merges. |
 | `required_params` | list of string | no | — | Task frontmatter fields every task on this workflow must carry. Every `{{var}}` in [`git.base_branch`](#git) must appear here, or the workflow is rejected at load. See [Required params](#required_params). |
 | `git` | [Git](#git) | no | inherit project | Per-workflow override of the project's `git:` block. |
@@ -169,6 +170,30 @@ transitions:
     target: develop            # this edge merges into develop, not base_branch
     actions: [push_branch, merge]
 ```
+
+### Actions a project can't run
+
+An action that needs something the project doesn't have is skipped, so the
+shipped `task` workflow runs unchanged in every kind of project:
+
+| Action | No Git | Git, no remote | Git, remote not on GitHub | GitHub |
+| --- | --- | --- | --- | --- |
+| `push_branch` | skipped | skipped | runs | runs |
+| `open_pr`, `close_pr` | skipped | skipped | skipped | runs |
+| `merge` | skipped: the changes are already in the folder | merges with git | merges with git | runs |
+| `delete_branch`, `restack` | skipped | runs | runs | runs |
+| `run:` commands | run | run | run | run |
+
+An edge that skips anything says so once in the activity feed, on the issue:
+`Skipped: open pull request (this project isn't on GitHub)`. On `events.log`
+it is one `actions-skipped` line with the edge and each skipped action's
+reason.
+
+A skip is only ever about what the project is set up to have. An integration
+that is set up and fails, such as `gh` signed out or a remote that can't be
+reached, is never skipped: the edge fails with the error and is tried again,
+as before. When a workflow can't do without an integration, say so with
+[`requires`](#requires), so its issues don't start without it.
 
 ### Moving a card by hand
 
@@ -504,6 +529,45 @@ block in a file that such an install also loads.
 
 In Settings it is the **Produces** field, under Initial status in the
 workflow editor.
+
+## requires
+
+What a workflow can't do without. Without it, actions the project can't run
+are [skipped](#actions-a-project-cant-run). With it, an issue on the workflow
+doesn't start in a project that lacks any of them, so nobody finds out after
+the work is done.
+
+```yaml
+# workflows/release.yaml
+name: release
+requires: [github]       # git | remote | github
+statuses: [...]
+```
+
+| Value | The project needs |
+| --- | --- |
+| `git` | A Git repository: anything but No Git. |
+| `remote` | A repository with an `origin` remote to push to. |
+| `github` | A repository on GitHub, for pull requests and CI. |
+
+It is checked when the issue is started, by `shelbi issue start`, the board,
+or the orchestrator. Starting it anyway says why and what to do:
+
+```
+Can't start `release-notes`: its workflow `release` needs GitHub, and
+this project has no Git repository.
+
+  Use another workflow:  shelbi issue edit release-notes --workflow task
+  Or connect GitHub:     Settings ▸ Project ▸ Code host
+```
+
+The suggested workflow is the project's default, else `task`, when the project
+has what it needs. A project whose Git or GitHub can't be used right now (an
+unmounted drive, a missing `origin`) still counts as having it, so the start
+fails at the step that needs it, with that problem and its fix.
+
+A Shelbi older than this key ignores it, and skips or fails each action as
+it did before.
 
 ## tracked
 
