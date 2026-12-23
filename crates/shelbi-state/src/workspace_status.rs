@@ -621,7 +621,7 @@ pub fn clear_workspace_status(project: &str, workspace: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_lock::LOCK as TEST_LOCK;
+    use crate::test_lock::{SockGuard, LOCK as TEST_LOCK};
     use std::path::PathBuf;
 
     fn fresh_home() -> PathBuf {
@@ -1001,7 +1001,7 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let _sock = SockGuard::unset();
         assert_eq!(hub_socket_path().unwrap(), home.join("hub.sock"));
         std::env::remove_var("SHELBI_HOME");
     }
@@ -1011,10 +1011,8 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        let override_path = std::env::temp_dir().join("shelbi-hub-override.sock");
-        std::env::set_var("SHELBI_HUB_SOCK", &override_path);
-        assert_eq!(hub_socket_path().unwrap(), override_path);
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let sock = SockGuard::new("override");
+        assert_eq!(hub_socket_path().unwrap(), sock.path());
         std::env::remove_var("SHELBI_HOME");
     }
 

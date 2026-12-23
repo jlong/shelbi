@@ -190,7 +190,8 @@ mod tests {
         let _lock = crate::test_lock::LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = std::env::temp_dir().join(format!("shelbi-hub-link-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let vars = ["SHELBI_HOME", HUB_ADDR_ENV, HUB_SOCK_ENV];
+        let _sock = crate::test_lock::SockGuard::unset();
+        let vars = ["SHELBI_HOME", HUB_ADDR_ENV];
         let saved: Vec<_> = vars.iter().map(std::env::var_os).collect();
         std::env::set_var("SHELBI_HOME", &home);
         let with = |addr: Option<&str>, sock: Option<&str>| {

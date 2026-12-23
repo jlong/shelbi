@@ -4752,7 +4752,7 @@ pub(crate) fn sanitize_field(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_lock::LOCK as TEST_LOCK;
+    use crate::test_lock::{SockGuard, LOCK as TEST_LOCK};
     use chrono::DateTime;
     use shelbi_core::platform::ipc::UnixListener;
     use std::io::BufRead;
@@ -6869,21 +6869,15 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        // macOS limits Unix-socket paths to ~104 bytes (SUN_LEN). The
-        // `/var/folders/..` temp dir under fresh_home() can blow past
-        // that with the test-name suffix, so we pin a short
-        // `/tmp/shelbi-tN.sock`-style path via the env override. The
-        // production path (`~/.shelbi/hub.sock`) is well under the
-        // limit; this is purely a test-environment concession.
-        let sock = short_test_socket("dn-up");
-        std::env::set_var("SHELBI_HUB_SOCK", &sock);
+        // A socket under fresh_home() can be too long a path (SUN_LEN), so
+        // the env override names a short one.
+        let sock = SockGuard::new("dn-up");
 
         // The minimal daemon: accept one connection, read one JSON line,
         // append `<rfc3339> <line>` to events.log, ack, exit. Mirrors
         // `shelbi-cli::commands::daemon::handle_client`/`handle_event`
         // without pulling the whole binary into this crate.
-        let _ = std::fs::remove_file(&sock);
-        let listener = UnixListener::bind(&sock).unwrap();
+        let listener = UnixListener::bind(sock.path()).unwrap();
         let log_path = events_log_path().unwrap();
         let daemon = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -6909,8 +6903,6 @@ mod tests {
         // the daemon append (that would duplicate the event).
         assert_eq!(log.lines().count(), 1, "log: {log}");
 
-        let _ = std::fs::remove_file(&sock);
-        std::env::remove_var("SHELBI_HUB_SOCK");
         std::env::remove_var("SHELBI_HOME");
     }
 
@@ -6922,15 +6914,13 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        let sock = short_test_socket("task-perm");
-        std::env::set_var("SHELBI_HUB_SOCK", &sock);
+        let sock = SockGuard::new("task-perm");
 
         let log_path = events_log_path().unwrap();
         std::fs::write(&log_path, "").unwrap();
         std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
-        let _ = std::fs::remove_file(&sock);
-        let listener = UnixListener::bind(&sock).unwrap();
+        let listener = UnixListener::bind(sock.path()).unwrap();
         let daemon_log_path = log_path.clone();
         let daemon = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -6969,8 +6959,6 @@ mod tests {
         );
         assert_eq!(log.lines().count(), 1, "log: {log}");
 
-        let _ = std::fs::remove_file(&sock);
-        std::env::remove_var("SHELBI_HUB_SOCK");
         std::env::remove_var("SHELBI_HOME");
     }
 
@@ -6985,13 +6973,12 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        let sock = short_test_socket("dn-noack");
-        std::env::set_var("SHELBI_HUB_SOCK", &sock);
+        let sock = SockGuard::new("dn-noack");
 
         // Malicious-restart stand-in: read the client's line, then close
         // without acking (and without appending). Serve both the first
         // attempt and the 500ms retry so each fails fast on EOF.
-        let listener = UnixListener::bind(&sock).unwrap();
+        let listener = UnixListener::bind(sock.path()).unwrap();
         let daemon = std::thread::spawn(move || {
             for _ in 0..2 {
                 let Ok((stream, _)) = listener.accept() else {
@@ -7015,24 +7002,11 @@ mod tests {
         );
         assert_eq!(log.lines().count(), 1, "log: {log}");
 
-        let _ = std::fs::remove_file(&sock);
-        std::env::remove_var("SHELBI_HUB_SOCK");
         std::env::remove_var("SHELBI_HOME");
     }
 
-    /// Build a short Unix-socket path under `/tmp`. macOS' SUN_LEN is
-    /// ~104 bytes; the deep `/var/folders/.../shelbi-workspace-status-
-    /// test-…` paths fresh_home() returns can overflow that. `/tmp/`
-    /// keeps us well under, and the PID + tag still gives parallel
-    /// isolation across test binaries.
-    fn short_test_socket(tag: &str) -> PathBuf {
-        let p = test_tmp().join(format!("shb-{}-{tag}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
-
-    /// A short scratch dir for socket paths: `/tmp` (see above), or the temp
-    /// dir on Windows, which has no `/tmp`.
+    /// A short scratch dir for socket paths, which macOS caps at ~104 bytes:
+    /// `/tmp`, or the temp dir on Windows, which has no `/tmp`.
     fn test_tmp() -> PathBuf {
         #[cfg(unix)]
         return PathBuf::from("/tmp");
@@ -7053,8 +7027,7 @@ mod tests {
         // Pin a short, definitely-absent socket path so we hit
         // NotFound deterministically (and dodge the SUN_LEN trap that
         // would otherwise hide the fast-path assertion below).
-        let sock = short_test_socket("dn-down");
-        std::env::set_var("SHELBI_HUB_SOCK", &sock);
+        let _sock = SockGuard::new("dn-down");
         // No listener, no file at hub_socket_path — the connect should
         // fail with NotFound and we skip the retry sleep entirely. The
         // sleep is injected, so the test sees whether it was asked for
@@ -7073,7 +7046,6 @@ mod tests {
             "line: {line}"
         );
 
-        std::env::remove_var("SHELBI_HUB_SOCK");
         std::env::remove_var("SHELBI_HOME");
     }
 
@@ -7086,7 +7058,7 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let _sock = SockGuard::unset();
 
         let err = emit_event_body("workspace=alpha\nfoo=bar").unwrap_err();
         assert!(err.to_string().contains("newlines"), "{err}");
@@ -7161,7 +7133,7 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let _sock = SockGuard::unset();
 
         // Only beta's alpha dies. demo's alpha is alive and emits nothing.
         append_workspace_pane_event("beta", "alpha", false, "exit:0").unwrap();
@@ -7196,7 +7168,7 @@ mod tests {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let _sock = SockGuard::unset();
 
         // A healthy pane's poller only ever emits scoped state transitions.
         append_workspace_event("demo", "alpha", None, WorkspaceState::Working).unwrap();

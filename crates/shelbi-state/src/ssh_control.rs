@@ -721,7 +721,7 @@ pub fn remote_hub_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_lock::LOCK as TEST_LOCK;
+    use crate::test_lock::{SockGuard, LOCK as TEST_LOCK};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
@@ -1151,7 +1151,7 @@ mod tests {
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
         std::env::remove_var("SHELBI_REMOTE_HUB_SOCK");
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let _sock = SockGuard::unset();
         let spec = reverse_forward_spec().unwrap();
         let s = spec.to_string_lossy().into_owned();
         let uid = shelbi_core::platform::user_tag();
@@ -1169,7 +1169,7 @@ mod tests {
         let _g = lock_test();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let _sock = SockGuard::unset();
         let spec = reverse_forward_spec_tcp(47105).unwrap();
         let s = spec.to_string_lossy().into_owned();
         // `127.0.0.1:<port>:<hub.sock>` — remote-TCP → local-Unix `-R` form.
@@ -1313,7 +1313,7 @@ mod tests {
         std::env::set_var("SHELBI_HOME", &home);
         std::env::remove_var("SHELBI_REMOTE_HUB_SOCK");
         // Clearing the record emits an event. Keep it off a worker pane's live hub.
-        std::env::remove_var("SHELBI_HUB_SOCK");
+        let _sock = SockGuard::unset();
         let tcp = HostForward {
             mode: shelbi_core::ForwardMode::Tcp,
             port: Some(47105),
