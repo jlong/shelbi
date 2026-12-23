@@ -180,6 +180,11 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
     // --- config
     same_debug("workflow_config", local.workflow_config(), remote.workflow_config());
     same("project_git", local.project_git(), remote.project_git());
+    assert!(local.code_host().is_some(), "the fixture's code host reads");
+    same("code_host", local.code_host(), remote.code_host());
+    let older = remote_answering(PROJECT, older_than("code_host"));
+    assert_eq!(older.code_host(), None);
+    assert!(older.project_exists());
     same_debug("agents_config", local.agents_config(), remote.agents_config());
     same("workspaces_config", local.workspaces_config(), remote.workspaces_config());
     let (local_keys, remote_keys) = (local.project_keymap(), remote.project_keymap());

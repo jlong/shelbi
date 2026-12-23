@@ -91,6 +91,8 @@ mod zoneinfo;
 #[cfg(test)]
 mod golden;
 #[cfg(test)]
+mod no_git_tests;
+#[cfg(test)]
 mod tracker_per_workflow_tests;
 
 
@@ -608,44 +610,7 @@ pub fn ensure_dashboard(project_name: &str) -> Result<BootstrapStatus> {
         tracing::warn!(project = project_name, error = %e, "failed to mark project open");
     }
 
-    // Refresh — never silently install — the hub checkout's context-scoped
-    // default-branch commit guard (bug-worker-commit-landed-on-hub-main-checkout).
-    // The hook only governs commits made from a Shelbi-managed pane (which
-    // exports `SHELBI_MANAGED_CONTEXT`), so an agent working in the hub
-    // checkout can't land code on `main` before cutting a branch, while the
-    // human's own commits are untouched. Installation is disclosed/consented
-    // at `shelbi init` / `shelbi guard install`; here we pass `RefreshOnly` so
-    // project open updates an already-installed hook but never writes a new
-    // one the user didn't opt into ([[feedback-no-silent-git-hook-install]]).
-    // Best-effort — a non-repo work_dir or a foreign user hook degrades to a
-    // warning, not a failed open.
-    let protected = protected_default_branches(&project);
-    let protected_refs: Vec<&str> = protected.iter().map(String::as_str).collect();
-    match githook::install_hub_branch_guard(
-        &hub.work_dir,
-        &protected_refs,
-        githook::InstallMode::RefreshOnly,
-    ) {
-        Ok(githook::HookInstall::SkippedForeignHook) => {
-            eprintln!(
-                "shelbi: warning: {}/.git/hooks/pre-commit is user-authored — \
-                 the default-branch commit guard was NOT refreshed; commits on \
-                 `{}` from a Shelbi pane in the hub checkout stay unguarded",
-                hub.work_dir.display(),
-                project.default_branch,
-            );
-        }
-        // SkippedNotInstalled is the normal "user hasn't opted in" state —
-        // stay silent so open doesn't nag about a hook they declined.
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!(
-                "shelbi: warning: couldn't refresh the default-branch commit \
-                 guard in {}: {e}",
-                hub.work_dir.display(),
-            );
-        }
-    }
+    refresh_commit_guard(&project, &hub.work_dir);
 
     let status = spawn_orchestrator_locked(
         project_name,
@@ -658,6 +623,52 @@ pub fn ensure_dashboard(project_name: &str) -> Result<BootstrapStatus> {
     // showing (e.g. a TUI open after the supervisor gave up). Best-effort.
     let _ = shelbi_state::clear_orchestrator_supervision_status(project_name);
     Ok(status)
+}
+
+/// Refresh — never silently install — the hub checkout's context-scoped
+/// default-branch commit guard (bug-worker-commit-landed-on-hub-main-checkout).
+/// The hook only governs commits made from a Shelbi-managed pane (which
+/// exports `SHELBI_MANAGED_CONTEXT`), so an agent working in the hub
+/// checkout can't land code on `main` before cutting a branch, while the
+/// human's own commits are untouched. Installation is disclosed/consented
+/// at `shelbi init` / `shelbi guard install`; here we pass `RefreshOnly` so
+/// project open updates an already-installed hook but never writes a new
+/// one the user didn't opt into ([[feedback-no-silent-git-hook-install]]).
+/// Best-effort — a non-repo work_dir or a foreign user hook degrades to a
+/// warning, not a failed open.
+///
+/// A project with no Git has no hook of its own, and isn't warned about it.
+fn refresh_commit_guard(project: &shelbi_core::Project, work_dir: &std::path::Path) {
+    if project.no_git() {
+        return;
+    }
+    let protected = protected_default_branches(project);
+    let protected_refs: Vec<&str> = protected.iter().map(String::as_str).collect();
+    match githook::install_hub_branch_guard(
+        work_dir,
+        &protected_refs,
+        githook::InstallMode::RefreshOnly,
+    ) {
+        Ok(githook::HookInstall::SkippedForeignHook) => {
+            eprintln!(
+                "shelbi: warning: {}/.git/hooks/pre-commit is user-authored — \
+                 the default-branch commit guard was NOT refreshed; commits on \
+                 `{}` from a Shelbi pane in the hub checkout stay unguarded",
+                work_dir.display(),
+                project.default_branch,
+            );
+        }
+        // SkippedNotInstalled is the normal "user hasn't opted in" state —
+        // stay silent so open doesn't nag about a hook they declined.
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!(
+                "shelbi: warning: couldn't refresh the default-branch commit \
+                 guard in {}: {e}",
+                work_dir.display(),
+            );
+        }
+    }
 }
 
 /// Bring the orchestrator session up for a crashed/dead orchestrator — the

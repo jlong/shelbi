@@ -183,6 +183,8 @@ enum SettingsMsg {
     PropertiesLoaded(Ticket, Box<Result<WorkflowConfig, String>>),
     /// The Properties page's save: the config as now on disk.
     PropertiesSaved(Ticket, Box<Result<WorkflowConfig, String>>),
+    /// What the Properties page's project has for Git and GitHub.
+    CodeHostChecked(Ticket, Option<shelbi_app::settings::properties::CodeHost>),
     /// The Issues page's read of its project's config.
     IssuesLoaded(Ticket, Box<Result<WorkflowConfig, String>>),
     /// A piece of the Issues page's work, for a project.
@@ -233,6 +235,11 @@ type NewTaskRunner = Arc<
 /// Reads a project's workflow config for Settings ▸ Workflows (blocking; run
 /// off the UI thread).
 type WorkflowsReader = Arc<dyn Fn(&str) -> Result<WorkflowConfig, String> + Send + Sync>;
+
+/// Looks at a project's code host for Settings ▸ Project (blocking; run off
+/// the UI thread): it starts `git` and `gh` in production, and answers
+/// nothing under test unless a test says so.
+type CodeHostReader = Arc<dyn Fn(&str) -> Option<shelbi_app::settings::properties::CodeHost> + Send + Sync>;
 
 /// Restarts a project's orchestrator for Settings ▸ Orchestrator (blocking;
 /// run off the UI thread): this machine's daemon in production, a recorder
@@ -1790,6 +1797,7 @@ struct ShellState {
     /// Reads Settings ▸ Workflows' config (disk in production; in tests a
     /// refusal unless a test points it at its own `SHELBI_HOME`).
     workflows_reader: WorkflowsReader,
+    code_host_reader: CodeHostReader,
     /// The Issues page's and Sync now's service.
     tracker_service: TrackerServiceFor,
     /// The Documentation page's store and hub.
@@ -2008,6 +2016,10 @@ impl ShellState {
         #[cfg(test)]
         let (settings_reader, settings_writer) = settings::fixture_io(&settings_store);
         #[cfg(not(test))]
+        let code_host_reader: CodeHostReader = Arc::new(shelbi_app::settings::properties::CodeHost::read);
+        #[cfg(test)]
+        let code_host_reader: CodeHostReader = Arc::new(|_: &str| None);
+        #[cfg(not(test))]
         let workflows_reader: WorkflowsReader = Arc::new(shelbi_app::settings::workflows::load);
         #[cfg(test)]
         let workflows_reader: WorkflowsReader = Arc::new(|_: &str| Err("tests read no ~/.shelbi".to_string()));
@@ -2191,6 +2203,7 @@ impl ShellState {
             settings_store,
             orchestrator_restarter,
             workflows_reader,
+            code_host_reader,
             tracker_service,
             docs_ports,
             changelog_ask,
@@ -4264,6 +4277,7 @@ impl ShellState {
                     })
             }
             settings::Load::Properties(sent, project) => {
+                self.check_code_host();
                 // The project YAML, as the workflow config carries it; then
                 // this machine's editors for the Editor's choices.
                 let reader = self.workflows_reader.clone();
@@ -4376,6 +4390,18 @@ impl ShellState {
         }
         self.request_refresh();
         self.dirty = true;
+    }
+
+    /// Look at the Properties page's code host off the UI thread. One that
+    /// doesn't start leaves the page without a warning.
+    fn check_code_host(&mut self) {
+        let Some((ticket, project)) = self.settings.begin_code_host_check() else { return };
+        let (tx, reader) = (self.settings_tx.clone(), self.code_host_reader.clone());
+        let _ = std::thread::Builder::new()
+            .name("shelbi-shell-settings-code-host".into())
+            .spawn(move || {
+                let _ = tx.send(SettingsMsg::CodeHostChecked(ticket, reader(&project)));
+            });
     }
 
     /// Save the Properties page's changes off the UI thread, through this
@@ -4903,6 +4929,7 @@ impl ShellState {
                     let action = self.settings.properties_loaded(&ticket, *config);
                     self.apply_settings_action(action);
                 }
+                SettingsMsg::CodeHostChecked(ticket, found) => self.settings.code_host_checked(&ticket, found),
                 SettingsMsg::IssuesLoaded(ticket, config) => {
                     let action = self.settings.issues_loaded(&ticket, *config);
                     self.apply_settings_action(action);
@@ -4949,6 +4976,7 @@ impl ShellState {
                     let action = self.settings.properties_saved(&ticket, *saved);
                     self.apply_settings_action(action);
                     if landed {
+                        self.check_code_host();
                         // A new name shows in the sidebar header once the
                         // snapshot reads the project again (the palette reads
                         // it each time it opens).
@@ -15516,6 +15544,53 @@ mod tests {
         draw_frame(&mut term, &mut st).unwrap();
         assert!(screen_text(&term).contains("Use 1 to 3600 seconds."));
         assert_eq!(std::fs::read_to_string(&yaml).unwrap(), before, "nothing was written");
+        drop(home);
+    }
+
+    #[test]
+    fn the_properties_page_warns_about_the_code_host_until_it_is_fixed() {
+        use shelbi_app::settings::properties::CodeHost;
+        use shelbi_state::git_host::{Capabilities, Cause, Problem};
+        let home = agents_home("properties-code-host");
+        let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
+        st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
+        let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gh = signed_in.clone();
+        st.code_host_reader = Arc::new(move |project: &str| {
+            assert_eq!(project, "proj");
+            let found = if gh.load(std::sync::atomic::Ordering::SeqCst) {
+                Capabilities::Github
+            } else {
+                Capabilities::Problem(Problem { cause: Cause::NotSignedIn, folder: "/work".into(), on_github: true })
+            };
+            Some(CodeHost { setting: None, found })
+        });
+        st.dispatch_effect(Effect::OpenSettings);
+        type_key(&mut st, '5');
+        let warned = |st: &ShellState| {
+            matches!(
+                st.settings.properties().form().git_host_note(),
+                shelbi_app::settings::properties::GitHostNote::Warning(_)
+            )
+        };
+        settle_agents(&mut st, "the config loads and the code host is looked at", |st| {
+            st.settings.properties().form().editable() && warned(st)
+        });
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(130, 60)).unwrap();
+        draw_frame(&mut term, &mut st).unwrap();
+        let text = screen_text(&term);
+        assert!(text.contains("⚠ Not signed in to GitHub. Run `gh auth login`, then check"), "{text}");
+        assert!(text.contains("Press r to check again."), "{text}");
+        assert!(!text.contains("Automatic reads the repository"), "it takes the help's place:\n{text}");
+
+        // Signed in since: r looks again.
+        signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+        press(&mut st, KeyCode::Tab);
+        type_key(&mut st, 'r');
+        settle_agents(&mut st, "the look lands", |st| !warned(st));
+        draw_frame(&mut term, &mut st).unwrap();
+        let text = screen_text(&term);
+        assert!(!text.contains('⚠') && text.contains("Automatic reads the repository"), "{text}");
         drop(home);
     }
 

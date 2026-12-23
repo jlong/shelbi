@@ -1,5 +1,6 @@
-//! Whether a project is on GitHub, decided once from its settings and its
-//! hub checkout.
+//! What a project has to work with: no Git, a local repository, GitHub, or
+//! one of those it expects and can't use. Decided once from its settings and
+//! its hub checkout, as one [`Capabilities`].
 //!
 //! Everything that would call `gh` (opening a PR at handoff, merging through
 //! `gh pr merge`, polling PRs and CI, Zen's `pr-create` / `ci-watch`) asks
@@ -11,36 +12,145 @@
 //! The project's `git.host` setting wins ([`Project::git_host`]). Without one,
 //! the hub checkout's `origin` decides: a URL on a GitHub host means GitHub,
 //! anything else (another host, a path on disk) or no `origin` at all means
-//! local. A hub checkout git can't read keeps the historical answer, GitHub,
-//! so a real failure still surfaces from the step that needed the repository.
+//! local.
+//!
+//! No Git is only ever chosen (`git.host: none`), never detected. A project
+//! that expects a repository and has none that git can read (a drive that
+//! isn't mounted, a deleted `.git`) is a [`Problem`], and behaves as it did
+//! when the repository was there: the historical answer, GitHub, or local for
+//! `git.host: local`. So an outage never changes what a project does, and a
+//! real failure still surfaces from the step that needed the repository.
+//!
+//! [`for_project`] only reads the checkout, so it's cheap enough to ask before
+//! every action. [`check`] also asks `gh` whether it's signed in; it's for
+//! telling the user (Settings ▸ Project), not for routing.
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use shelbi_core::{GitHost, MachineKind, Project};
 
-/// Where a project's repository lives, resolved against its hub checkout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GitHosting {
-    /// GitHub or local, after the `git.host` setting and auto-detection.
-    pub host: GitHost,
-    /// Whether the hub checkout has an `origin` remote to fetch from and push
-    /// to. Always `true` for a GitHub project (its `origin` is GitHub; a
-    /// missing one fails loudly at the step that needs it, as it always has).
-    pub origin: bool,
+use crate::issue_auth::{gh_sign_in, GhSignIn};
+
+/// What a project has, resolved against its hub checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capabilities {
+    /// A plain folder, set on purpose (`git.host: none`): no branches, pull
+    /// requests or merges.
+    NoGit,
+    /// A repository that isn't on GitHub. `origin` is whether it has an
+    /// `origin` remote to fetch from and push to.
+    LocalGit { origin: bool },
+    /// On GitHub: PRs, `gh` and CI apply.
+    Github,
+    /// Git or GitHub is expected and can't be used.
+    Problem(Problem),
 }
 
-impl GitHosting {
-    /// A project on GitHub.
-    pub const GITHUB: GitHosting = GitHosting { host: GitHost::Github, origin: true };
+/// Why a project can't use the Git or GitHub it expects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    pub cause: Cause,
+    /// The hub checkout.
+    pub folder: PathBuf,
+    /// Whether the project still counts as one on GitHub, so what it does
+    /// doesn't change while the problem lasts.
+    pub on_github: bool,
+}
 
-    /// Whether the project is on GitHub, so PRs, `gh` and CI apply.
-    pub fn on_github(self) -> bool {
-        self.host == GitHost::Github
+/// What's wrong, one cause per fix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// The hub checkout isn't there (a drive that isn't mounted).
+    FolderMissing,
+    /// The folder is there, with no repository in or around it.
+    NoRepository,
+    /// There is no `git` to run.
+    GitMissing,
+    /// Git refused the repository. Its own words.
+    Unreadable(String),
+    /// `git.host: github` on a repository with no `origin` remote.
+    NoOrigin,
+    /// `gh` has no login ([`check`] only).
+    NotSignedIn,
+    /// There is no `gh` to run ([`check`] only).
+    GhMissing,
+}
+
+impl Cause {
+    /// Whether the repository itself can't be used, so no branch can be cut.
+    /// The rest only stop what goes through `origin` or GitHub.
+    pub fn no_usable_repository(&self) -> bool {
+        matches!(self, Cause::FolderMissing | Cause::NoRepository | Cause::GitMissing | Cause::Unreadable(_))
+    }
+}
+
+impl Problem {
+    /// What's wrong and how to fix it, for the user. `offer_no_git` is
+    /// whether they can choose No Git where they read this.
+    pub fn message(&self, offer_no_git: bool) -> String {
+        let folder = shown(&self.folder);
+        match &self.cause {
+            Cause::FolderMissing => {
+                format!("{folder} isn't there. If it's on another drive, connect it, then check again.")
+            }
+            Cause::NoRepository if offer_no_git => {
+                format!("No Git repository found in {folder}. Initialize one, or choose No Git.")
+            }
+            Cause::NoRepository => {
+                format!("No Git repository found in {folder}. Run `git init` there and commit its files, then check again.")
+            }
+            Cause::GitMissing => "Git isn't installed. Install it, then check again.".into(),
+            Cause::Unreadable(why) => format!("Git can't read the repository in {folder}: {why}"),
+            Cause::NoOrigin => format!(
+                "The repository in {folder} has no `origin` remote. Add one that points at GitHub, or choose Local git."
+            ),
+            Cause::NotSignedIn => "Not signed in to GitHub. Run `gh auth login`, then check again.".into(),
+            Cause::GhMissing => {
+                "The GitHub CLI (gh) isn't installed. Install it from https://cli.github.com, then check again.".into()
+            }
+        }
+    }
+}
+
+/// `path` with the home folder as `~`.
+fn shown(path: &Path) -> String {
+    match shelbi_core::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+impl Capabilities {
+    /// Whether the project counts as on GitHub, so PRs, `gh` and CI apply.
+    /// One with a [`Problem`] keeps the answer it has without it.
+    pub fn on_github(&self) -> bool {
+        match self {
+            Capabilities::Github => true,
+            Capabilities::Problem(problem) => problem.on_github,
+            Capabilities::NoGit | Capabilities::LocalGit { .. } => false,
+        }
     }
 
-    /// Whether git work should fetch from and push to `origin`.
-    pub fn has_origin(self) -> bool {
-        self.origin
+    /// Whether git work should fetch from and push to `origin`. Always so
+    /// for a GitHub project: its `origin` is GitHub, and a missing one fails
+    /// loudly at the step that needs it.
+    pub fn has_origin(&self) -> bool {
+        match self {
+            Capabilities::LocalGit { origin } => *origin,
+            _ => self.on_github(),
+        }
+    }
+
+    /// What's wrong, when something is.
+    pub fn problem(&self) -> Option<&Problem> {
+        match self {
+            Capabilities::Problem(problem) => Some(problem),
+            _ => None,
+        }
     }
 }
 
@@ -54,44 +164,103 @@ pub fn hub_checkout(project: &Project) -> Option<PathBuf> {
         .map(|m| m.work_dir.clone())
 }
 
-/// Whether `project` is on GitHub, and whether its hub checkout has an
-/// `origin`. See the module docs for the rules.
-pub fn for_project(project: &Project) -> GitHosting {
+/// What `project` has, read from its settings and its hub checkout. See the
+/// module docs for the rules.
+pub fn for_project(project: &Project) -> Capabilities {
     match hub_checkout(project) {
         Some(dir) => for_repo(project.git_host(), &dir),
         // No local machine: nothing to read, and every hub-side action
         // already refuses such a project, so keep the historical answer.
         None => match project.git_host() {
-            Some(GitHost::Local) => GitHosting { host: GitHost::Local, origin: false },
-            _ => GitHosting::GITHUB,
+            Some(GitHost::NoGit) => Capabilities::NoGit,
+            Some(GitHost::Local) => Capabilities::LocalGit { origin: false },
+            Some(GitHost::Github) | None => Capabilities::Github,
         },
     }
 }
 
 /// [`for_project`] for a repository at `repo` with the `git.host` setting
 /// `setting` (`None` for auto).
-pub fn for_repo(setting: Option<GitHost>, repo: &Path) -> GitHosting {
-    if setting == Some(GitHost::Github) {
-        return GitHosting::GITHUB;
+pub fn for_repo(setting: Option<GitHost>, repo: &Path) -> Capabilities {
+    // Before anything runs: `git` in a plain folder would answer for a
+    // repository around it.
+    if setting == Some(GitHost::NoGit) {
+        return Capabilities::NoGit;
     }
-    let origin = origin_url(repo);
-    match (setting, origin) {
-        (Some(GitHost::Local), origin) => GitHosting {
-            host: GitHost::Local,
-            origin: matches!(origin, Origin::Url(_)),
-        },
-        (_, Origin::Unreadable) => GitHosting::GITHUB,
-        (_, Origin::Missing) => GitHosting { host: GitHost::Local, origin: false },
-        (_, Origin::Url(url)) if url_is_github(&url) => GitHosting::GITHUB,
-        (_, Origin::Url(_)) => GitHosting { host: GitHost::Local, origin: true },
+    let problem = |cause| {
+        Capabilities::Problem(Problem {
+            cause,
+            folder: repo.to_path_buf(),
+            on_github: setting != Some(GitHost::Local),
+        })
+    };
+    match (setting, origin_url(repo)) {
+        (_, Origin::Unreadable(cause)) => problem(cause),
+        (Some(GitHost::Github), Origin::Missing) => problem(Cause::NoOrigin),
+        (Some(GitHost::Github), Origin::Url(_)) => Capabilities::Github,
+        (Some(GitHost::Local), origin) => Capabilities::LocalGit { origin: origin != Origin::Missing },
+        (_, Origin::Missing) => Capabilities::LocalGit { origin: false },
+        (_, Origin::Url(url)) if url_is_github(&url) => Capabilities::Github,
+        (_, Origin::Url(_)) => Capabilities::LocalGit { origin: true },
     }
+}
+
+/// [`for_project`], and for a project on GitHub whether `gh` can reach it: a
+/// missing or signed-out `gh` is a [`Problem`] too. Starts `gh`, so it's for a
+/// screen that tells the user, off the UI thread. Never for routing: a
+/// signed-out `gh` has to fail the step that needs it, not skip it.
+pub fn check(project: &Project) -> Capabilities {
+    check_with(project, |repo| {
+        let host = match origin_url(repo) {
+            Origin::Url(url) => url_host(&url).map(str::to_string),
+            _ => None,
+        };
+        gh_sign_in(host.as_deref())
+    })
+}
+
+fn check_with(project: &Project, sign_in: impl FnOnce(&Path) -> GhSignIn) -> Capabilities {
+    let found = for_project(project);
+    let (Capabilities::Github, Some(folder)) = (&found, hub_checkout(project)) else {
+        return found;
+    };
+    let cause = match sign_in(&folder) {
+        GhSignIn::SignedIn => return found,
+        GhSignIn::SignedOut => Cause::NotSignedIn,
+        GhSignIn::NotInstalled => Cause::GhMissing,
+    };
+    Capabilities::Problem(Problem { cause, folder, on_github: true })
+}
+
+/// Why an issue can't be started in `project`, when it has no Git: its
+/// workspaces are worktrees, and can't work in a plain folder yet.
+pub fn no_git_start_message(project: &Project, issue: &str) -> Option<String> {
+    if !project.no_git() {
+        return None;
+    }
+    let folder = hub_checkout(project).map_or_else(|| "its folder".to_string(), |dir| shown(&dir));
+    Some(format!(
+        "can't start `{issue}`: project `{}` is set to No Git, and workspaces can't work in a plain \
+         folder yet. To start issues, run `git init` in {folder} and commit its files, then change \
+         Settings ▸ Project ▸ Code host to Automatic",
+        project.name
+    ))
+}
+
+/// What a Git step says on a project with no Git.
+pub fn no_git_message(project: &Project) -> String {
+    format!(
+        "project `{}` has no Git (its `git.host` setting is `none`), so it has no branches, pull \
+         requests or merges",
+        project.name
+    )
 }
 
 /// What the hub checkout says about `origin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
-    /// git couldn't read the checkout (missing, not a repository).
-    Unreadable,
+    /// git couldn't read the checkout, and why.
+    Unreadable(Cause),
     /// A repository with no `origin` remote.
     Missing,
     /// `origin`'s URL, after `insteadOf` rewrites.
@@ -99,27 +268,57 @@ enum Origin {
 }
 
 fn origin_url(repo: &Path) -> Origin {
-    let git = |args: &[&str]| {
-        shelbi_core::platform::command("git")
+    let git = |args: &[&str]| -> Result<String, Cause> {
+        let out = shelbi_core::platform::command("git")
             .arg("-C")
             .arg(repo)
             .args(args)
             .stdin(std::process::Stdio::null())
             .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Cause::GitMissing,
+                _ => Cause::Unreadable(e.to_string()),
+            })?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        Err(unreadable(repo, &String::from_utf8_lossy(&out.stderr)))
     };
-    let Some(remotes) = git(&["remote"]) else {
-        return Origin::Unreadable;
+    let remotes = match git(&["remote"]) {
+        Ok(remotes) => remotes,
+        Err(cause) => return Origin::Unreadable(cause),
     };
     if !remotes.lines().any(|r| r.trim() == "origin") {
         return Origin::Missing;
     }
     match git(&["remote", "get-url", "origin"]) {
-        Some(url) if !url.trim().is_empty() => Origin::Url(url.trim().to_string()),
-        _ => Origin::Unreadable,
+        Ok(url) if !url.trim().is_empty() => Origin::Url(url.trim().to_string()),
+        Ok(_) => Origin::Unreadable(Cause::Unreadable("its `origin` remote has no URL".into())),
+        Err(cause) => Origin::Unreadable(cause),
     }
+}
+
+/// Why git failed in `repo`, from what's on disk and what it said. The
+/// folder is looked at rather than git's words, which follow the user's
+/// language.
+fn unreadable(repo: &Path, stderr: &str) -> Cause {
+    match std::fs::metadata(repo) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Cause::FolderMissing,
+        Err(e) => return Cause::Unreadable(e.to_string()),
+        Ok(_) => {}
+    }
+    // git looks for a repository in the folder and then around it. With none
+    // anywhere there is nothing it could have failed to read.
+    if !repo.ancestors().any(|dir| dir.join(".git").exists()) {
+        return Cause::NoRepository;
+    }
+    let why = stderr
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("fatal: ").or(line.strip_prefix("error: ")))
+        .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("git didn't say why");
+    Cause::Unreadable(why.to_string())
 }
 
 /// Whether a remote URL points at GitHub: its host is `github.com` or any
@@ -137,12 +336,16 @@ pub fn url_is_github(url: &str) -> bool {
 
 /// What to call `repo`'s `origin` in a sentence ("Checking GitHub for …"):
 /// GitHub when [`for_repo`] says it is that, GitLab for a host of that name,
-/// else the URL's host, and `origin` itself for a path on disk or no remote.
+/// else the URL's host, and `origin` itself for a path on disk, no remote or
+/// no Git.
 pub fn origin_label(setting: Option<GitHost>, repo: &Path) -> String {
+    if setting == Some(GitHost::NoGit) {
+        return "origin".into();
+    }
     let host = match origin_url(repo) {
         Origin::Url(url) if setting != Some(GitHost::Local) && url_is_github(&url) => return "GitHub".into(),
         Origin::Url(url) => url_host(&url).map(str::to_string),
-        Origin::Missing | Origin::Unreadable => None,
+        Origin::Missing | Origin::Unreadable(_) => None,
     };
     match host {
         _ if setting == Some(GitHost::Github) => "GitHub".into(),
@@ -202,6 +405,9 @@ fn gh_logged_in_hosts() -> Vec<String> {
 
 /// What a GitHub-only command says on a project that isn't on GitHub.
 pub fn not_on_github_message(project: &Project) -> String {
+    if project.no_git() {
+        return no_git_message(project);
+    }
     let why = match project.git_host() {
         Some(GitHost::Local) => "its `git.host` setting is `local`".to_string(),
         _ => "its repository's `origin` doesn't point at GitHub".to_string(),
@@ -287,7 +493,7 @@ mod tests {
         let dir = repo();
         assert_eq!(
             for_repo(None, dir.path()),
-            GitHosting { host: GitHost::Local, origin: false }
+            Capabilities::LocalGit { origin: false }
         );
     }
 
@@ -298,7 +504,7 @@ mod tests {
         git(dir.path(), &["remote", "add", "origin", &bare.path().to_string_lossy()]);
         assert_eq!(
             for_repo(None, dir.path()),
-            GitHosting { host: GitHost::Local, origin: true }
+            Capabilities::LocalGit { origin: true }
         );
     }
 
@@ -315,7 +521,7 @@ mod tests {
         git(dir.path(), &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
         assert_eq!(
             for_repo(Some(GitHost::Local), dir.path()),
-            GitHosting { host: GitHost::Local, origin: true }
+            Capabilities::LocalGit { origin: true }
         );
         let bare = repo();
         assert!(for_repo(Some(GitHost::Github), bare.path()).on_github());
@@ -337,10 +543,121 @@ mod tests {
         assert_eq!(origin_label(None, repo().path()), "origin", "no remote");
     }
 
+    /// The problem for a repository at `dir`, and whether it still counts as
+    /// GitHub.
+    fn problem_at(setting: Option<GitHost>, dir: &Path) -> (Cause, bool) {
+        let found = for_repo(setting, dir);
+        let problem = found.problem().unwrap_or_else(|| panic!("a problem, got {found:?}"));
+        assert_eq!(problem.folder, dir);
+        assert_eq!((found.on_github(), found.has_origin()), (problem.on_github, problem.on_github));
+        (problem.cause.clone(), problem.on_github)
+    }
+
     #[test]
-    fn an_unreadable_checkout_keeps_github() {
+    fn a_missing_repository_is_a_problem_and_changes_no_routing() {
         let dir = Scratch::new();
         let missing = dir.path().join("nope");
-        assert_eq!(for_repo(None, &missing), GitHosting::GITHUB);
+        for (setting, on_github) in [(None, true), (Some(GitHost::Github), true), (Some(GitHost::Local), false)] {
+            assert_eq!(problem_at(setting, &missing), (Cause::FolderMissing, on_github), "{setting:?}");
+            assert_eq!(problem_at(setting, dir.path()), (Cause::NoRepository, on_github), "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn a_repository_git_refuses_is_a_problem_in_gits_words() {
+        let dir = Scratch::new();
+        std::fs::write(dir.path().join(".git"), "gitdir: /nowhere/at/all\n").unwrap();
+        let (cause, on_github) = problem_at(None, dir.path());
+        assert!(matches!(&cause, Cause::Unreadable(why) if !why.starts_with("fatal")), "{cause:?}");
+        assert!(on_github);
+    }
+
+    #[test]
+    fn github_without_an_origin_is_a_problem() {
+        let dir = repo();
+        assert_eq!(problem_at(Some(GitHost::Github), dir.path()), (Cause::NoOrigin, true));
+        assert!(!Cause::NoOrigin.no_usable_repository(), "branches can still be cut");
+    }
+
+    #[test]
+    fn no_git_ignores_the_repository_around_the_folder() {
+        let outer = repo();
+        git(outer.path(), &["remote", "add", "origin", "git@github.com:someone/else.git"]);
+        let folder = outer.path().join("handbook");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(for_repo(None, &folder).on_github(), "git itself looks around the folder");
+        for dir in [folder.as_path(), outer.path(), &outer.path().join("nope")] {
+            let found = for_repo(Some(GitHost::NoGit), dir);
+            assert_eq!(found, Capabilities::NoGit);
+            assert!(!found.on_github() && !found.has_origin() && found.problem().is_none());
+        }
+        assert_eq!(origin_label(Some(GitHost::NoGit), &folder), "origin");
+    }
+
+    fn project(dir: &Path, host: Option<&str>) -> Project {
+        let git = host.map(|h| format!("git:\n  host: {h}\n")).unwrap_or_default();
+        let dir = dir.display();
+        yaml_serde::from_str(&format!(
+            "name: handbook\nrepo: '{dir}'\n{git}machines:\n  - name: hub\n    kind: local\n    work_dir: '{dir}'\n\
+             orchestrator:\n  runner: claude\nagent_runners:\n  claude:\n    command: claude\nworkspaces: []\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn none_is_a_word_in_the_yaml_and_an_unknown_host_is_refused() {
+        let dir = Scratch::new();
+        let none = project(dir.path(), Some("none"));
+        assert!(none.no_git());
+        assert_eq!(for_project(&none), Capabilities::NoGit);
+        assert!(yaml_serde::to_string(&none).unwrap().contains("host: none"));
+        assert!(!project(dir.path(), None).no_git(), "an empty folder doesn't choose it");
+        assert!(yaml_serde::from_str::<GitHost>("elsewhere").is_err());
+    }
+
+    #[test]
+    fn only_a_github_project_is_asked_about_its_login() {
+        let github = repo();
+        git(github.path(), &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
+        let on_github = project(github.path(), None);
+        let cause = |answer| check_with(&on_github, |_| answer).problem().map(|p| (p.cause.clone(), p.on_github));
+        assert_eq!(cause(GhSignIn::SignedIn), None);
+        assert_eq!(cause(GhSignIn::SignedOut), Some((Cause::NotSignedIn, true)));
+        assert_eq!(cause(GhSignIn::NotInstalled), Some((Cause::GhMissing, true)));
+        assert_eq!(for_project(&on_github), Capabilities::Github, "routing never asks");
+
+        let plain = Scratch::new();
+        for (dir, host) in [(repo(), None), (repo(), Some("local")), (plain, Some("none"))] {
+            let project = project(dir.path(), host);
+            assert_eq!(check_with(&project, |_| panic!("gh was asked")), for_project(&project));
+        }
+    }
+
+    #[test]
+    fn a_problem_says_what_to_do_and_offers_no_git_only_where_it_can_be_picked() {
+        let problem = |cause| Problem { cause, folder: "/work/handbook".into(), on_github: true };
+        let missing = problem(Cause::NoRepository);
+        assert_eq!(
+            missing.message(true),
+            "No Git repository found in /work/handbook. Initialize one, or choose No Git."
+        );
+        assert!(!missing.message(false).contains("No Git."));
+        assert_eq!(
+            problem(Cause::NotSignedIn).message(false),
+            "Not signed in to GitHub. Run `gh auth login`, then check again."
+        );
+        let home = shelbi_core::home_dir().unwrap();
+        assert_eq!(shown(&home.join("Work/handbook")), "~/Work/handbook");
+    }
+
+    #[test]
+    fn a_no_git_project_says_so_in_its_own_words() {
+        let dir = Scratch::new();
+        // The loader names a project after its file.
+        let none = Project { name: "handbook".into(), ..project(dir.path(), Some("none")) };
+        let refused = no_git_start_message(&none, "fix-login").unwrap();
+        assert!(refused.starts_with("can't start `fix-login`: project `handbook` is set to No Git"), "{refused}");
+        assert!(not_on_github_message(&none).contains("has no Git"));
+        assert_eq!(no_git_start_message(&project(dir.path(), None), "fix-login"), None);
     }
 }

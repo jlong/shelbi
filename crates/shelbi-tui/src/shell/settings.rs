@@ -1666,6 +1666,18 @@ impl SettingsShell {
         SettingsAction::Stay
     }
 
+    /// Start a look at the Properties page's code host, for the shell to run.
+    pub(crate) fn begin_code_host_check(&mut self) -> Option<(Ticket, String)> {
+        self.properties.begin_check()
+    }
+
+    /// The look at the code host landed.
+    pub(crate) fn code_host_checked(&mut self, ticket: &Ticket, found: Option<shelbi_app::settings::properties::CodeHost>) {
+        if !self.properties.checked(ticket, found) {
+            self.dropped += 1;
+        }
+    }
+
     /// The Issues page's read landed: its Linear and GitHub reads start.
     pub(crate) fn issues_loaded(&mut self, ticket: &Ticket, read: Result<WorkflowConfig, String>) -> SettingsAction {
         if !self.issues.loaded(ticket, read) {

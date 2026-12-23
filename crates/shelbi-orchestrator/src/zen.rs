@@ -8156,6 +8156,7 @@ pub fn probe_in_workflow(
     branch: &str,
     policy: RebasePolicy,
 ) -> Result<ProbeReport> {
+    crate::git::require_git(project)?;
     let base_branch = resolve_probe_base(project, workflow, task)?;
     let (machine, workspace) = resolve_workspace(project, task)?;
     // Keep the assigned repository anchor stable while its Git common state
@@ -8169,7 +8170,7 @@ pub fn probe_in_workflow(
     let repository_anchor_string = repository_anchor.to_string_lossy();
     let hosting = shelbi_state::git_host::for_project(project);
     let (repository, origin_push_target) =
-        lookup_probe_repository_identity(hosting, &host, repository_anchor_string.as_ref())?;
+        lookup_probe_repository_identity(&hosting, &host, repository_anchor_string.as_ref())?;
     let shared_cargo_target = machine.work_dir.join("target");
     let shared_node_cache = machine.work_dir.join(".shelbi/cache/zen-node");
     let branch = normalize_probe_branch(branch)?;
@@ -9912,7 +9913,7 @@ fn resolve_probe_base(
 /// in `probe_in_workflow`), so it must be resolved once alongside the identity
 /// rather than re-derived from a mutable remote name later.
 fn lookup_probe_repository_identity(
-    hosting: shelbi_state::git_host::GitHosting,
+    hosting: &shelbi_state::git_host::Capabilities,
     host: &Host,
     repository_anchor: &str,
 ) -> Result<(RepositoryIdentity, String)> {

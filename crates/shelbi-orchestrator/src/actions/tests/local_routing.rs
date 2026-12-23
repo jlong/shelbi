@@ -56,7 +56,7 @@ fn the_hosting_follows_the_origin_and_the_setting() {
     let hosting = |p: &Project| hosting_at(p, &repo);
     assert_eq!(
         hosting(&auto_project(&repo)),
-        shelbi_state::git_host::GitHosting { host: shelbi_core::GitHost::Local, origin: false }
+        shelbi_state::git_host::Capabilities::LocalGit { origin: false }
     );
     run_git(&repo, &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
     assert!(hosting(&auto_project(&repo)).on_github(), "a GitHub origin is GitHub");

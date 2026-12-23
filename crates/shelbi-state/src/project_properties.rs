@@ -382,6 +382,11 @@ mod tests {
             yaml("git:\n  merge_strategy: merge\n  host: local\n")
         );
         assert_eq!(read(&Value::Mapping(shared.clone())).git_host, Some(GitHost::Local));
+        let no_git = Properties { git_host: Some(GitHost::NoGit), ..before.clone() };
+        let mut none = yaml(text).as_mapping().unwrap().clone();
+        assert!(apply(&mut none, &before, &no_git));
+        assert_eq!(Value::Mapping(none.clone()), yaml("git:\n  merge_strategy: merge\n  host: none\n"));
+        assert_eq!(read(&Value::Mapping(none)).git_host, Some(GitHost::NoGit));
         let mut bare = yaml("git:\n  host: github\n").as_mapping().unwrap().clone();
         let github = read(&Value::Mapping(bare.clone()));
         assert_eq!(github.git_host, Some(GitHost::Github));

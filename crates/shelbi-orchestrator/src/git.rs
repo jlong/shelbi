@@ -289,11 +289,28 @@ pub(crate) fn locate_workspace_worktree(project: &Project, task: &Issue) -> Resu
     Ok((machine.host(), workspace_worktree(machine, workspace)))
 }
 
+/// Refuse a project with no Git (`git.host: none`), before anything runs git
+/// in its folder: git would answer for a repository around it.
+pub(crate) fn require_git(project: &Project) -> Result<()> {
+    if project.no_git() {
+        return Err(Error::Other(shelbi_state::git_host::no_git_message(project)));
+    }
+    Ok(())
+}
+
+/// Refuse to start `issue` in a project with no Git, whose workspaces have no
+/// repository to be worktrees of.
+pub(crate) fn require_git_to_start(project: &Project, issue: &str) -> Result<()> {
+    shelbi_state::git_host::no_git_start_message(project, issue).map_or(Ok(()), |why| Err(Error::Other(why)))
+}
+
 /// The first local machine in the project — by convention the hub. The
 /// hub's `work_dir` is a clean checkout of the project repo, so gh / git
 /// commands routed through it have a remote to talk to without needing
-/// a workspace's worktree to exist yet.
+/// a workspace's worktree to exist yet. A project with no Git has no such
+/// checkout ([`require_git`]).
 pub(crate) fn locate_hub_workdir(project: &Project) -> Result<(Host, PathBuf)> {
+    require_git(project)?;
     let machine = project
         .machines
         .iter()

@@ -474,7 +474,12 @@ paths on every `cargo test`.
   when it changes, through the project's `WorkflowConfig` (the hash-checked
   project-YAML write, checked as `shelbi config lint` would). Neither shows
   the project's `editor:` (nothing reads it; `properties-drop-editor`), and
-  a save keeps it as the file has it. The desktop commits on Return or
+  a save keeps it as the file has it. The Code host's help line gives way to
+  a warning when the project's Git or GitHub can't be used
+  (`PropertiesForm::git_host_note`, over `CodeHost::read` on the project's
+  machine): the TUI draws it yellow after ⚠ and `r` looks again, the desktop
+  draws it in the warning color with a Check Again button. No Git is a choice
+  only where the project file already says it. The desktop commits on Return or
   focus leaving a field; the TUI types a field after Enter (Esc puts it
   back) and steps the Default workflow with ←/→. Leaving the TUI page mid-typing asks to save or discard, as
   General's command field does.

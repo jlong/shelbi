@@ -29,6 +29,9 @@
 //! form refuses keeps its text, shows its error in red under the field and
 //! isn't written.
 //!
+//! The Code host's help gives way to a yellow warning when the project's Git
+//! or GitHub can't be used; `r` looks again.
+//!
 //! The project's issue tracker has a page of its own, Settings ▸ Issues
 //! ([`super::issues`]).
 
@@ -37,8 +40,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use shelbi_app::settings::general::LineInput;
 use shelbi_app::settings::properties::{
-    git_host_label, PropertiesForm, Text, ADVANCED_LABEL, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
-    GIT_HOST_HELP, GIT_HOST_LABEL, SECONDS, TEXTS, TITLE,
+    git_host_label, CodeHost, GitHostNote, PropertiesForm, Text, ADVANCED_LABEL, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
+    GIT_HOST_LABEL, SECONDS, TEXTS, TITLE,
 };
 use shelbi_app::settings::{Job, Ticket};
 use shelbi_state::workflow_config::WorkflowConfig;
@@ -64,6 +67,8 @@ pub(crate) struct PropertiesPage {
     form: PropertiesForm,
     load: Job<()>,
     save: Job<()>,
+    /// The look at the project's code host.
+    check: Job<()>,
     cursor: usize,
     /// The field being typed, and what's typed.
     editing: Option<(Text, LineInput)>,
@@ -121,11 +126,29 @@ impl PropertiesPage {
         true
     }
 
+    /// Start a look at the shown project's code host (a visit, a save): the
+    /// ticket and project for the shell's reader. The last answer shows until
+    /// the new one lands.
+    pub(crate) fn begin_check(&mut self) -> Option<(Ticket, String)> {
+        let project = self.load.project()?.to_string();
+        Some((self.check.begin(Some(&project)), project))
+    }
+
+    /// The look landed. Returns whether it was taken.
+    pub(crate) fn checked(&mut self, ticket: &Ticket, found: Option<CodeHost>) -> bool {
+        let taken = self.check.complete(ticket, Ok(()));
+        if taken {
+            self.form.code_host_checked(found);
+        }
+        taken
+    }
+
     /// Another project is shown: everything goes.
     pub(crate) fn project_changed(&mut self) {
         self.form.reset();
         self.load.reset();
         self.save.reset();
+        self.check.reset();
         self.cursor = 0;
         self.editing = None;
     }
@@ -342,7 +365,13 @@ impl PropertiesPage {
                 }
                 Item::GitHost => {
                     picker_rows(&mut rows, GIT_HOST_LABEL, git_host_label(self.form.git_host()), on, false, Some(i), width);
-                    wrapped(&mut rows, GIT_HOST_HELP, width, muted);
+                    match self.form.git_host_note() {
+                        GitHostNote::Help(help) => wrapped(&mut rows, help, width, muted),
+                        GitHostNote::Warning(why) => {
+                            wrapped(&mut rows, &format!("⚠ {why}"), width, Style::default().fg(palette().yellow));
+                            wrapped(&mut rows, "Press r to check again.", width, muted);
+                        }
+                    }
                 }
                 Item::Advanced => {
                     let open = self.form.advanced_open();

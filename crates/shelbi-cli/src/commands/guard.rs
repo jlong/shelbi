@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 use shelbi_core::{MachineKind, Project};
 use shelbi_orchestrator::githook::{self, HookInstall, HookUninstall, InstallMode};
@@ -31,6 +31,10 @@ pub enum GuardCmd {
 pub fn run(project_opt: Option<String>, cmd: GuardCmd) -> Result<()> {
     let project_name = require_project(project_opt)?;
     let project = shelbi_state::load_project(&project_name).map_err(|e| anyhow!(e))?;
+    if project.no_git() {
+        // The hook would land in a repository around the folder.
+        bail!(shelbi_state::git_host::no_git_message(&project));
+    }
     let work_dir = hub_work_dir(&project)?;
     match cmd {
         GuardCmd::Install => {

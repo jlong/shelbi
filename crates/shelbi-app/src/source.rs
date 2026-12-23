@@ -63,6 +63,7 @@ use crate::layout_sub::LayoutSubscription;
 use crate::session::Connector;
 use crate::settings::store::WriteFailure;
 use crate::settings::summary::ProjectSummary;
+use crate::settings::properties::CodeHost;
 use crate::settings::workflow_editor::ProjectGit;
 use crate::settings::workspaces::PoolIndex;
 use crate::view::{MachinesModel, SidebarModel};
@@ -298,6 +299,11 @@ pub trait ProjectSource: Send + Sync {
     /// The project's git settings the workflow editor shows (read with the
     /// workflow config's project YAML).
     fn project_git(&self) -> ProjectGit;
+    /// What the project's Git and GitHub are, for Settings ▸ Project's Code
+    /// host ([`CodeHost::read`], on the project's machine). `None` when it
+    /// couldn't be looked at, which includes a far Shelbi too old to know the
+    /// question: the page then warns about nothing.
+    fn code_host(&self) -> Option<CodeHost>;
     /// The project's agents.
     fn agents_config(&self) -> Result<AgentsConfig, String>;
     /// The project's machines and workspaces (Settings ▸ Workspaces).
@@ -830,6 +836,9 @@ pub mod null {
         }
         fn project_git(&self) -> ProjectGit {
             ProjectGit::default()
+        }
+        fn code_host(&self) -> Option<CodeHost> {
+            None
         }
         fn agents_config(&self) -> Result<AgentsConfig, String> {
             Err(NOTHING.into())

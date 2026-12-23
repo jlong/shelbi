@@ -930,6 +930,9 @@ fn install_guard_at_scaffold(
     out: &mut dyn ScaffoldReporter,
 ) {
     use crate::githook::{self, HookInstall, InstallMode};
+    if project.no_git() {
+        return;
+    }
     let protected = crate::protected_default_branches(project);
     let refs: Vec<&str> = protected.iter().map(String::as_str).collect();
     match githook::install_hub_branch_guard(work_dir, &refs, InstallMode::CreateIfMissing) {

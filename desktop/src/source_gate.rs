@@ -92,6 +92,7 @@ const FORBIDDEN: &[&[&str]] = &[
     &["WorkflowConfig", "load"],
     &["AgentsConfig", "load"],
     &["ProjectGit", "load"],
+    &["CodeHost", "read"],
     &["workspaces", "read"],
     &["workflows", "load"],
     &["workflows_state", "load"],

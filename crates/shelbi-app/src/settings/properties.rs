@@ -17,6 +17,8 @@
 //!    Code host                                    [ Automatic           ⇅ ]
 //!    Automatic reads the repository's origin. Local git merges without
 //!    pull requests.
+//!    (or, in the help's place, what's wrong:
+//!    ⚠ Not signed in to GitHub. Run `gh auth login`, then check again.)
 //!
 //!  Polling
 //!    Check workspaces every                                   [   5   sec ]
@@ -60,7 +62,9 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use shelbi_core::GitHost;
+use shelbi_state::git_host::{self, Capabilities};
 use shelbi_state::project_properties::{self, Field, Properties};
 use shelbi_state::workflow_config::WorkflowConfig;
 
@@ -194,8 +198,15 @@ pub const GIT_HOST_LABEL: &str = "Code host";
 /// Its help line.
 pub const GIT_HOST_HELP: &str =
     "Automatic reads the repository’s origin. Local git merges without pull requests.";
+/// Its help line on a project with no Git.
+pub const NO_GIT_HELP: &str = "Workspaces share this folder. No branches, pull requests or merges.";
+/// The button that looks at the code host again (the desktop's; the TUI's
+/// `r` reads the page again).
+pub const CHECK_AGAIN: &str = "Check Again";
 /// The Code host picker's choices, in order: automatic (no `git.host:`),
-/// then the two hosts.
+/// then the two hosts. No Git joins them only on a project whose file says
+/// it ([`PropertiesForm::git_host_choices`]): workspaces can't work in a
+/// plain folder yet, so Settings doesn't offer it.
 pub const GIT_HOST_CHOICES: [Option<GitHost>; 3] = [None, Some(GitHost::Github), Some(GitHost::Local)];
 
 /// A Code host choice's name on the page.
@@ -204,7 +215,37 @@ pub fn git_host_label(choice: Option<GitHost>) -> &'static str {
         None => "Automatic",
         Some(GitHost::Github) => "GitHub",
         Some(GitHost::Local) => "Local git",
+        Some(GitHost::NoGit) => "No Git",
     }
+}
+
+/// What a project's Git and GitHub turned out to be when last looked at, for
+/// the Code host's warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeHost {
+    /// The `git.host:` it was looked at with. The answer says nothing about
+    /// another one.
+    pub setting: Option<GitHost>,
+    pub found: Capabilities,
+}
+
+impl CodeHost {
+    /// Look at `project`'s hub checkout, and for one on GitHub ask `gh`
+    /// whether it's signed in. `None` when the project doesn't load. Starts
+    /// `git` and `gh`: run it off the UI thread, on the project's machine.
+    pub fn read(project: &str) -> Option<CodeHost> {
+        let project = shelbi_state::load_project(project).ok()?;
+        Some(CodeHost { setting: project.git_host(), found: git_host::check(&project) })
+    }
+}
+
+/// The line under the Code host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitHostNote {
+    /// What the choice means.
+    Help(&'static str),
+    /// Why the choice doesn't work, and the fix. Takes the help's place.
+    Warning(String),
 }
 
 /// The Properties page's state: the project's config as read, the fields as
@@ -219,6 +260,11 @@ pub struct PropertiesForm {
     workflow: Option<String>,
     /// The Code host as picked, until it's saved.
     git_host: Option<Option<GitHost>>,
+    /// The file has said No Git while this project is shown, so the picker
+    /// lists it: a step off it can be taken back.
+    no_git_listed: bool,
+    /// What the last look at the code host found.
+    code_host: Option<CodeHost>,
     errors: HashMap<Text, String>,
     saving: bool,
     /// A commit came in while a save was in flight.
@@ -246,9 +292,7 @@ impl PropertiesForm {
                 if self.workflow.as_deref() == Some(config.default_workflow()) {
                     self.workflow = None;
                 }
-                if self.git_host == Some(config.properties().git_host) {
-                    self.git_host = None;
-                }
+                self.take_git_host(&config);
                 self.config = Some(config);
                 self.unreadable = None;
             }
@@ -257,6 +301,15 @@ impl PropertiesForm {
                 self.unreadable = Some(e);
             }
         }
+    }
+
+    /// The Code host `config`'s file has: a pick it already holds is saved.
+    fn take_git_host(&mut self, config: &WorkflowConfig) {
+        let host = config.properties().git_host;
+        if self.git_host == Some(host) {
+            self.git_host = None;
+        }
+        self.no_git_listed |= host == Some(GitHost::NoGit);
     }
 
     /// Forget everything (another project is shown). A save in flight is
@@ -393,9 +446,43 @@ impl PropertiesForm {
     /// The Code host `steps` places from the shown one, wrapping (a
     /// keyboard's ←/→).
     pub fn step_git_host(&mut self, steps: isize) -> Option<WorkflowConfig> {
-        let n = GIT_HOST_CHOICES.len() as isize;
-        let at = GIT_HOST_CHOICES.iter().position(|c| *c == self.git_host()).unwrap_or(0) as isize;
-        self.choose_git_host(GIT_HOST_CHOICES[(at + steps).rem_euclid(n) as usize])
+        let choices = self.git_host_choices();
+        let n = choices.len() as isize;
+        let at = choices.iter().position(|c| *c == self.git_host()).unwrap_or(0) as isize;
+        self.choose_git_host(choices[(at + steps).rem_euclid(n) as usize])
+    }
+
+    /// The Code hosts to pick from: [`GIT_HOST_CHOICES`], and No Git on a
+    /// project whose file says so.
+    pub fn git_host_choices(&self) -> Vec<Option<GitHost>> {
+        let mut choices = GIT_HOST_CHOICES.to_vec();
+        if self.no_git_listed {
+            choices.push(Some(GitHost::NoGit));
+        }
+        choices
+    }
+
+    /// The code host was looked at ([`CodeHost::read`]); `None` when it
+    /// couldn't be, which shows no warning.
+    pub fn code_host_checked(&mut self, found: Option<CodeHost>) {
+        self.code_host = found;
+    }
+
+    /// The line under the Code host: the last look's problem, or what the
+    /// choice means. A look made with another setting than the one shown says
+    /// nothing about it (a pick is being saved, the file was edited).
+    pub fn git_host_note(&self) -> GitHostNote {
+        let shown = self.git_host();
+        let problem = self
+            .code_host
+            .as_ref()
+            .filter(|host| host.setting == shown)
+            .and_then(|host| host.found.problem());
+        match problem {
+            Some(problem) => GitHostNote::Warning(problem.message(self.no_git_listed)),
+            None if shown == Some(GitHost::NoGit) => GitHostNote::Help(NO_GIT_HELP),
+            None => GitHostNote::Help(GIT_HOST_HELP),
+        }
     }
 
     /// Whether Advanced is open (it opens itself for an error inside it).
@@ -516,9 +603,7 @@ impl PropertiesForm {
                 if self.workflow.as_deref() == Some(config.default_workflow()) {
                     self.workflow = None;
                 }
-                if self.git_host == Some(config.properties().git_host) {
-                    self.git_host = None;
-                }
+                self.take_git_host(&config);
                 self.config = Some(config);
                 self.status = SaveStatus::Saved;
             }
@@ -810,6 +895,65 @@ mod tests {
         assert_eq!(form.status_message().as_deref(), Some("Changed since it was loaded"));
         assert_eq!(form.text(Text::Label), "Mine");
         assert!(form.dirty(Text::Label));
+        drop(home);
+    }
+
+    #[test]
+    fn no_git_is_listed_only_where_the_file_says_it() {
+        let (home, store) = home("props-no-git");
+        let mut form = PropertiesForm::default();
+        form.load(store.workflows());
+        assert_eq!(form.git_host_choices(), GIT_HOST_CHOICES);
+        assert_eq!(form.git_host_note(), GitHostNote::Help(GIT_HOST_HELP));
+
+        let path = shelbi_state::projects_dir().unwrap().join("props-no-git.yaml");
+        std::fs::write(&path, format!("{}git:\n  host: none\n", project_yaml("props-no-git"))).unwrap();
+        form.load(store.workflows());
+        assert_eq!(git_host_label(form.git_host()), "No Git");
+        assert_eq!(form.git_host_note(), GitHostNote::Help(NO_GIT_HELP));
+
+        // A step off it is saved, and can be taken back.
+        let next = form.step_git_host(1).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(shelbi_state::load_project("props-no-git").unwrap().git_host(), None);
+        let next = form.step_git_host(-1).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert!(shelbi_state::load_project("props-no-git").unwrap().no_git());
+        form.reset();
+        assert_eq!(form.git_host_choices(), GIT_HOST_CHOICES, "another project doesn't get it");
+        drop(home);
+    }
+
+    #[test]
+    fn a_code_host_problem_takes_the_helps_place_until_another_is_picked() {
+        let (home, store) = home("props-problem");
+        let mut form = PropertiesForm::default();
+        form.load(store.workflows());
+        let found = |setting, cause| {
+            let problem = git_host::Problem { cause, folder: "/work/handbook".into(), on_github: true };
+            Some(CodeHost { setting, found: Capabilities::Problem(problem) })
+        };
+        let warning = |form: &PropertiesForm| match form.git_host_note() {
+            GitHostNote::Warning(why) => why,
+            GitHostNote::Help(help) => panic!("no warning: {help}"),
+        };
+        form.code_host_checked(found(None, git_host::Cause::NoRepository));
+        let why = warning(&form);
+        assert!(why.starts_with("No Git repository found in /work/handbook."), "{why}");
+        assert!(!why.contains("choose No Git"), "it isn't among the choices: {why}");
+        form.code_host_checked(found(None, git_host::Cause::NotSignedIn));
+        assert_eq!(warning(&form), "Not signed in to GitHub. Run `gh auth login`, then check again.");
+
+        // The answer was for Automatic: it says nothing about Local git.
+        let next = form.choose_git_host(Some(GitHost::Local)).unwrap();
+        assert_eq!(form.git_host_note(), GitHostNote::Help(GIT_HOST_HELP));
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(form.git_host_note(), GitHostNote::Help(GIT_HOST_HELP));
+        form.code_host_checked(Some(CodeHost {
+            setting: Some(GitHost::Local),
+            found: Capabilities::LocalGit { origin: false },
+        }));
+        assert_eq!(form.git_host_note(), GitHostNote::Help(GIT_HOST_HELP));
         drop(home);
     }
 }
