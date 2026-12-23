@@ -10,10 +10,11 @@
 use std::sync::Arc;
 
 use gpui::TestAppContext;
-use shelbi_app::review::result::{ResultInfo, ResultRound, ACCEPT_FAILED_QUESTION};
+use shelbi_app::review::result::{FolderReview, ResultInfo, ResultRound, ACCEPT_FAILED_QUESTION};
 use shelbi_app::review::ReviewTarget;
 use shelbi_app::view::{ReviewRow, ReviewRowResult, ReviewState};
 use shelbi_core::ResultOutcome;
+use shelbi_state::folder_listing::{Change, ChangeKind, FolderChanges};
 
 use super::smoke::Harness;
 use super::*;
@@ -24,7 +25,6 @@ fn result_info(outcome: ResultOutcome) -> ResultInfo {
     ResultInfo {
         task_id: "t-9".into(),
         title: "Deploy v1.8.2".into(),
-        task: None,
         rounds: vec![ResultRound {
             round: 1,
             outcome,
@@ -33,6 +33,27 @@ fn result_info(outcome: ResultOutcome) -> ResultInfo {
             workspace: Some("bravo".into()),
             saved_at: chrono::Utc::now() - chrono::Duration::minutes(4),
         }],
+        ..Default::default()
+    }
+}
+
+/// The same issue in a project with No Git: `total` files changed in
+/// `/w/handbook`, `named` of them listed, and no result.
+fn folder_info(named: usize, total: usize) -> ResultInfo {
+    ResultInfo {
+        task_id: "t-9".into(),
+        title: "Update the onboarding checklist".into(),
+        result_optional: true,
+        folder: Some(FolderReview {
+            path: "/w/handbook".into(),
+            label: "~/Work/handbook".into(),
+            changes: Some(FolderChanges {
+                total,
+                files: (0..named).map(|n| Change { path: format!("notes/{n:03}.md"), kind: ChangeKind::Added }).collect(),
+                gave_up: false,
+            }),
+        }),
+        ..Default::default()
     }
 }
 
@@ -52,6 +73,7 @@ fn result_row(outcome: ResultOutcome) -> ReviewRow {
         result: Some(ReviewRowResult {
             outcome: Some(outcome),
             summary: info.rounds[0].summary().to_string(),
+            files: None,
         }),
     }
 }
@@ -105,6 +127,42 @@ impl Rig {
     fn tapped(&self) -> Vec<HostCall> {
         self.h.tap.borrow().clone()
     }
+}
+
+/// An issue of a project with No Git: its card lists the files it changed,
+/// with no result part, and Open Folder shows the folder.
+#[gpui::test]
+fn a_folder_issue_lists_its_changed_files_and_opens_the_folder(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx, ResultOutcome::Succeeded);
+    *r.ops.resolve_with.lock().unwrap() = Some(Ok(ReviewTarget::Result(Box::new(folder_info(3, 3)))));
+    r.open_review();
+    assert!(r.read(|w, _| matches!(w.route, Route::Result)), "the card is up");
+    assert!(r.drawn("result-files") && r.drawn("result-files-folder") && r.drawn("result-files-note"));
+    assert!(r.drawn("result-file-0") && r.drawn("result-file-2") && !r.drawn("result-file-3"));
+    for absent in ["result-heading", "result-body", "result-open-workspace"] {
+        assert!(!r.drawn(absent), "{absent} is drawn");
+    }
+    assert!(r.ops.ops.lock().unwrap().is_empty(), "no session op reached the hub");
+
+    let card = r.card();
+    let open = shelbi_app::review::result::ResultControl::OpenFolder;
+    r.update(|_, _, cx| card.update(cx, |c, cx| c.click(open, cx)));
+    assert_eq!(*r.ops.opened.lock().unwrap(), ["/w/handbook"]);
+    assert!(r.read(|w, _| matches!(w.route, Route::Result)), "the card stays");
+}
+
+/// A long list scrolls in its own box: the note and the buttons stay in the
+/// window.
+#[gpui::test]
+fn a_long_list_of_files_keeps_the_buttons_in_view(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx, ResultOutcome::Succeeded);
+    *r.ops.resolve_with.lock().unwrap() = Some(Ok(ReviewTarget::Result(Box::new(folder_info(500, 1_502)))));
+    r.open_review();
+    r.h.draw();
+    let bounds = |r: &mut Rig, id: &'static str| r.h.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn"));
+    let (card, note, accept) =
+        (bounds(&mut r, "result-review"), bounds(&mut r, "result-files-note"), bounds(&mut r, "result-accept"));
+    assert!(note.bottom() < accept.top() && accept.bottom() < card.bottom(), "{note:?} {accept:?} {card:?}");
 }
 
 #[gpui::test]

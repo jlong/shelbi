@@ -378,7 +378,7 @@ fn review_bump_notes(project: &str) -> Vec<shelbi_app::view::ReviewBumpNote> {
 /// `machine:port` location. A single flat vec is returned — the renderer
 /// partitions it by [`ReviewState`]. When the project can't load, every row
 /// falls back to Pending with no location.
-fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow> {
+pub(crate) fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow> {
     if !queue.is_empty() {
         shelbi_state::pr_status::fold(project_name, &mut queue);
     }
@@ -437,13 +437,11 @@ fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow
 
     let mut out = Vec::with_capacity(queue.len());
     for tf in &queue {
-        // A result issue needs no slot: it reads ready, its outcome and
-        // summary where the branch goes (`Plans/standalone-project-workflows.md`
-        // §3).
-        let result_workflow = load_task_workflow(project_name, &project, &tf.task)
-            .ok()
-            .filter(|wf| crate::result_handoff::is_result_issue(project_name, wf, &tf.task.id));
-        if result_workflow.is_some() {
+        // A result issue needs no slot, nor does one in a project with No Git:
+        // it reads ready, its outcome and summary (or how many files it
+        // changed) where the branch goes
+        // (`Plans/standalone-project-workflows.md` §3, §9).
+        if let Some(workflow) = crate::result_handoff::slotless_workflow(&project, &tf.task) {
             out.push(ReviewRow {
                 task_id: tf.task.id.clone(),
                 title: tf.task.title.clone(),
@@ -454,7 +452,7 @@ fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow
                 number: None,
                 pr: None,
                 review_path: None,
-                result: Some(crate::result_handoff::review_row_result(project_name, &tf.task.id)),
+                result: Some(crate::result_handoff::review_row_result(&project, &workflow, &tf.task.id)),
             });
             continue;
         }

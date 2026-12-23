@@ -6391,6 +6391,22 @@ impl ShelbiWindow {
             // registry's commands, through the same gates as the palette's.
             ResultEvent::Command(kind) => self.run(kind, window, cx),
             ResultEvent::OpenWorkspace(name) => self.perform(HostCall::ShowView(View::Session(name)), window, cx),
+            // Off the UI thread; a remote window's folder is on its machine,
+            // which the opener says.
+            ResultEvent::OpenFolder(path) => {
+                let ops = self.review_ops();
+                let work = cx.background_executor().spawn(async move { ops.reveal(&path) });
+                cx.spawn(async move |this, cx| {
+                    if let Err(why) = work.await {
+                        this.update(cx, |this, cx| {
+                            let why = format!("Couldn't open the folder: {why}");
+                            this.show_toast(Some(shelbi_app::toast::Toast::error(why)), cx);
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }
             ResultEvent::OpenUrl(url) => cx.open_url(&url),
             ResultEvent::OpenDoc(path) => self.open_doc(path, window, cx),
             ResultEvent::Copy(text) => {

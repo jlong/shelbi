@@ -8,10 +8,12 @@
 //! part of it. The user's own edits in the meantime are listed too: nothing
 //! can tell them apart.
 //!
-//! Saved on the hub, per issue, at `<project>/folder-listings/<issue>/`
-//! (`start.json` and `handoff.json`).
+//! Saved on the hub, per issue, at `<project>/folder-listings/<issue>/`:
+//! `start.json`, `handoff.json`, and `changes.json`, what differs between the
+//! two ([`FolderChanges`]), worked out once at the handoff so a sidebar row or a
+//! review never reads two whole listings. [`begin`] and [`finish`] keep them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -36,7 +38,13 @@ pub const SKIPPED_DIRS: &[&str] = &[
     ".cache",
 ];
 
+/// The most changed files [`FolderChanges`] names. A build or an unpacked
+/// archive can change thousands, which nobody reviews by name; the rest are
+/// counted.
+pub const MAX_NAMED_CHANGES: usize = 500;
+
 const DIR: &str = "folder-listings";
+const CHANGES_FILE: &str = "changes.json";
 
 /// One file in a listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +84,8 @@ impl Moment {
 }
 
 /// How a file differs between two listings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     Added,
     Modified,
@@ -84,10 +93,35 @@ pub enum ChangeKind {
 }
 
 /// One file that differs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub path: String,
     pub kind: ChangeKind,
+}
+
+/// What an issue's review shows of the folder: the files that differ between
+/// its start and its latest handoff.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderChanges {
+    /// How many files differ.
+    pub total: usize,
+    /// The first [`MAX_NAMED_CHANGES`] of them, by path.
+    pub files: Vec<Change>,
+    /// The folder had more than [`MAX_FILES`] files at one end, so nothing
+    /// could be compared.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gave_up: bool,
+}
+
+impl FolderChanges {
+    /// What differs from `before` to `after`.
+    pub fn between(before: &Listing, after: &Listing) -> FolderChanges {
+        let mut files = changes(before, after);
+        let total = files.len();
+        files.truncate(MAX_NAMED_CHANGES);
+        FolderChanges { total, files, gave_up: before.gave_up || after.gave_up }
+    }
 }
 
 /// List `folder`, skipping [`SKIPPED_DIRS`] and every path `skip` says to
@@ -158,25 +192,97 @@ pub fn changes(before: &Listing, after: &Listing) -> Vec<Change> {
     out
 }
 
-fn path(project: &str, issue: &str, moment: Moment) -> Result<PathBuf> {
+/// `start` for the next round of an issue that was handed off at `handoff` and
+/// starts again with the folder as it is `now`: what others changed while it was
+/// away (the user, or another issue in the same folder) moves into the start, so
+/// it isn't listed as this issue's. A file this issue had already changed keeps
+/// its entry, so every round's changes stay listed.
+fn next_round(mut start: Listing, handoff: &Listing, now: &Listing) -> Listing {
+    if start.gave_up {
+        return start;
+    }
+    let own: BTreeSet<String> = changes(&start, handoff).into_iter().map(|c| c.path).collect();
+    for Change { path, .. } in changes(handoff, now) {
+        if own.contains(&path) {
+            continue;
+        }
+        match now.files.get(&path) {
+            Some(entry) => {
+                start.files.insert(path, entry.clone());
+            }
+            None => {
+                start.files.remove(&path);
+            }
+        }
+    }
+    start
+}
+
+/// `issue` starts in the folder, which `scan` lists when that's needed. Its
+/// first start is kept through a restart, and through a bounce as
+/// [`next_round`] says. The last handoff's listing goes: it is what tells a
+/// new round from a restart in the middle of one.
+pub fn begin(project: &str, issue: &str, scan: impl FnOnce() -> Listing) -> Result<()> {
+    // One that can't be read is taken again, like one that isn't there.
+    let start = load(project, issue, Moment::Start).ok().flatten();
+    let handoff = load(project, issue, Moment::Handoff).ok().flatten();
+    match (start, handoff) {
+        (Some(_), None) => return Ok(()),
+        (Some(start), Some(handoff)) => save(project, issue, Moment::Start, &next_round(start, &handoff, &scan()))?,
+        (None, _) => save(project, issue, Moment::Start, &scan())?,
+    }
+    for name in [Moment::Handoff.file(), CHANGES_FILE] {
+        match std::fs::remove_file(file(project, issue, name)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(shelbi_core::Error::Io(e)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `issue` is handed off with the folder as `scan` lists it: save that and what
+/// changed since the start. Nothing for an issue that never started in the
+/// folder.
+pub fn finish(project: &str, issue: &str, scan: impl FnOnce() -> Listing) -> Result<()> {
+    let Some(start) = load(project, issue, Moment::Start)? else {
+        return Ok(());
+    };
+    let now = scan();
+    save(project, issue, Moment::Handoff, &now)?;
+    write(&file(project, issue, CHANGES_FILE)?, &FolderChanges::between(&start, &now))
+}
+
+/// What `issue` had changed at its latest handoff, if it was handed off from
+/// the folder.
+pub fn load_changes(project: &str, issue: &str) -> Result<Option<FolderChanges>> {
+    read(&file(project, issue, CHANGES_FILE)?)
+}
+
+fn file(project: &str, issue: &str, name: &str) -> Result<PathBuf> {
     crate::validate_task_id(issue)?;
-    Ok(crate::project_dir(project)?.join(DIR).join(issue).join(moment.file()))
+    Ok(crate::project_dir(project)?.join(DIR).join(issue).join(name))
 }
 
 /// Save `listing` as `issue`'s listing at `moment`, replacing any before it.
-pub fn save(project: &str, issue: &str, moment: Moment, listing: &Listing) -> Result<()> {
-    let path = path(project, issue, moment)?;
-    if let Some(dir) = path.parent() {
-        crate::ensure_dir(dir)?;
-    }
-    let body = serde_json::to_vec(listing).map_err(|e| shelbi_core::Error::Other(e.to_string()))?;
-    crate::atomic_write(&path, &body)
+fn save(project: &str, issue: &str, moment: Moment, listing: &Listing) -> Result<()> {
+    write(&file(project, issue, moment.file())?, listing)
 }
 
 /// `issue`'s listing at `moment`, if one was saved.
 pub fn load(project: &str, issue: &str, moment: Moment) -> Result<Option<Listing>> {
-    let path = path(project, issue, moment)?;
-    match std::fs::read(&path) {
+    read(&file(project, issue, moment.file())?)
+}
+
+fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        crate::ensure_dir(dir)?;
+    }
+    let body = serde_json::to_vec(value).map_err(|e| shelbi_core::Error::Other(e.to_string()))?;
+    crate::atomic_write(path, &body)
+}
+
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|e| shelbi_core::Error::Other(format!("{}: {e}", path.display()))),
@@ -257,5 +363,71 @@ mod tests {
             gave_up: false,
         };
         assert!(changes(&empty, &one).is_empty());
+    }
+
+    /// A listing of `files`, each `(path, its version)`.
+    fn listing(files: &[(&str, i64)]) -> Listing {
+        Listing {
+            taken_at: Utc::now(),
+            files: files.iter().map(|(p, v)| (p.to_string(), Entry { size: 1, modified_ns: *v })).collect(),
+            gave_up: false,
+        }
+    }
+
+    fn letters(c: &FolderChanges) -> Vec<(&str, ChangeKind)> {
+        c.files.iter().map(|c| (c.path.as_str(), c.kind)).collect()
+    }
+
+    #[test]
+    fn a_long_list_names_the_first_files_and_counts_them_all() {
+        let after = Listing {
+            files: (0..MAX_NAMED_CHANGES + 7).map(|n| (format!("f{n:05}"), Entry { size: 1, modified_ns: 1 })).collect(),
+            ..listing(&[])
+        };
+        let c = FolderChanges::between(&listing(&[]), &after);
+        assert_eq!((c.total, c.files.len(), c.gave_up), (MAX_NAMED_CHANGES + 7, MAX_NAMED_CHANGES, false));
+        assert_eq!(c.files[0].path, "f00000");
+        let gave_up = Listing { gave_up: true, ..listing(&[]) };
+        assert_eq!(
+            FolderChanges::between(&listing(&[("a", 1)]), &gave_up),
+            FolderChanges { gave_up: true, ..Default::default() }
+        );
+    }
+
+    #[test]
+    fn a_bounced_issue_keeps_its_changes_and_takes_nobody_elses() {
+        let _lock = crate::test_lock::LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = Tmp::new("rounds");
+        std::env::set_var("SHELBI_HOME", tmp.path());
+        let never = || -> Listing { panic!("not listed again") };
+
+        // Handed off without ever starting in the folder: nothing to compare.
+        finish("p", "t", never).unwrap();
+        assert_eq!(load_changes("p", "t").unwrap(), None);
+
+        begin("p", "t", || listing(&[("edited", 1), ("gone", 1), ("other", 1), ("kept", 1)])).unwrap();
+        // A restart in the middle of the round keeps the first start.
+        begin("p", "t", never).unwrap();
+        finish("p", "t", || listing(&[("edited", 2), ("other", 1), ("kept", 1)])).unwrap();
+        let first = load_changes("p", "t").unwrap().unwrap();
+        assert_eq!(letters(&first), [("edited", ChangeKind::Modified), ("gone", ChangeKind::Deleted)]);
+
+        // While it was in review, others edited, added and deleted files, and
+        // edited one of its own.
+        begin("p", "t", || listing(&[("edited", 3), ("other", 9), ("theirs", 9)])).unwrap();
+        assert_eq!(load_changes("p", "t").unwrap(), None, "the last round's list goes when a new one starts");
+        begin("p", "t", never).unwrap();
+        finish("p", "t", || listing(&[("edited", 3), ("other", 9), ("theirs", 10), ("new", 10)])).unwrap();
+        let second = load_changes("p", "t").unwrap().unwrap();
+        assert_eq!(
+            letters(&second),
+            [
+                ("edited", ChangeKind::Modified),
+                ("gone", ChangeKind::Deleted),
+                ("new", ChangeKind::Added),
+                ("theirs", ChangeKind::Modified),
+            ]
+        );
+        std::env::remove_var("SHELBI_HOME");
     }
 }

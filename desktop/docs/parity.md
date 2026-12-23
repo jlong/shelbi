@@ -858,6 +858,7 @@ A result issue's line on its review row (`Plans/standalone-project-workflows.md`
 |---|---|---|---|
 | `outcome` | the line's glyph (`✓` `✗` `◐`) and color: green, red, yellow; muted with no round yet (`overlay/result_review.rs` `outcome_color`) | the line's glyph and color (`views/result_review.rs` `tone_color` via `OutcomeTone::of`) | not exercised: no result issue |
 | `summary` | the line's text after the glyph, truncated with `…`; the outcome's word when empty, `No result yet` with no round (`shell/sidebar.rs` `render_row`) | the line's text, truncated (`views/sidebar.rs` `row_text`) | not exercised: no result issue |
+| `files` | with No Git and no result written, the line itself: `3 files changed`, `No files changed`, or `Changes not listed`, muted (`shell/sidebar.rs` `render_row`) | the same line, muted (`views/sidebar.rs` `row_text`) | not exercised: no No Git project |
 
 ### `WorkspaceDetailsInfo`
 The TUI never constructs this struct; its workspace panel reads the same facts from `workspace_session::workspace_details` into its own `WorkspacePanel` (`shell/mod.rs` `build_workspace_interface`). The TUI column describes that equivalent display.

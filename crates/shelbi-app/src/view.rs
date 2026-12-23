@@ -247,8 +247,9 @@ pub struct ReviewRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_path: Option<String>,
     /// What a result issue handed off, shown where the branch goes. `Some`
-    /// marks a result issue: it opens with no review slot, so its row reads
-    /// ready ([`ReviewState::Serving`]) with no location.
+    /// marks an issue that opens with no review slot (a result issue, or any
+    /// issue of a project with No Git), so its row reads ready
+    /// ([`ReviewState::Serving`]) with no location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ReviewRowResult>,
 }
@@ -262,15 +263,54 @@ pub struct ReviewRowResult {
     pub outcome: Option<shelbi_core::ResultOutcome>,
     /// The latest round's summary line; empty with no round.
     pub summary: String,
+    /// For an issue of a project with No Git that hands off changes and wrote
+    /// no result: how many files it changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesChanged>,
+}
+
+/// `50000` as `50,000`.
+pub(crate) fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How many files a No Git issue changed in the project's folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesChanged {
+    Count(usize),
+    /// The folder is too big to list, or wasn't listed.
+    Unknown,
+}
+
+impl FilesChanged {
+    /// `3 files changed`, `No files changed`, `Changes not listed`.
+    pub fn label(self) -> String {
+        match self {
+            FilesChanged::Count(0) => "No files changed".to_string(),
+            FilesChanged::Count(1) => "1 file changed".to_string(),
+            FilesChanged::Count(n) => format!("{} files changed", thousands(n)),
+            FilesChanged::Unknown => "Changes not listed".to_string(),
+        }
+    }
 }
 
 impl ReviewRowResult {
-    /// The row's second line: `✓ Deployed v1.8.2.`, or `No result yet`.
+    /// The row's second line: `✓ Deployed v1.8.2.`, `3 files changed`, or
+    /// `No result yet`.
     pub fn line(&self) -> String {
         match self.outcome {
             Some(o) if self.summary.is_empty() => format!("{} {o}", o.glyph()),
             Some(o) => format!("{} {}", o.glyph(), self.summary),
-            None => "No result yet".to_string(),
+            None => self.files.map_or_else(|| "No result yet".to_string(), FilesChanged::label),
         }
     }
 }
@@ -2421,6 +2461,19 @@ impl NewTaskMenu {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_no_git_issues_row_says_how_many_files_it_changed() {
+        let line = |files| ReviewRowResult { files, ..Default::default() }.line();
+        assert_eq!(line(None), "No result yet");
+        assert_eq!(line(Some(FilesChanged::Count(0))), "No files changed");
+        assert_eq!(line(Some(FilesChanged::Count(1))), "1 file changed");
+        assert_eq!(line(Some(FilesChanged::Count(1_234_567))), "1,234,567 files changed");
+        assert_eq!(line(Some(FilesChanged::Unknown)), "Changes not listed");
+        // A result from a hub that predates the field.
+        let older: ReviewRowResult = serde_json::from_str(r#"{"outcome":"succeeded","summary":"Done"}"#).unwrap();
+        assert_eq!((older.line().as_str(), older.files), ("✓ Done", None));
+    }
+
     #[test]
     fn a_tracked_issue_is_tagged_with_its_identifier_and_a_local_one_is_not() {
         use shelbi_core::IssueTrackerBackend::{Github, Linear};

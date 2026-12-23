@@ -62,7 +62,7 @@ fn muted(text: impl Into<String>) -> Span<'static> {
     Span::styled(text.into(), Style::default().fg(palette().muted))
 }
 
-fn wrap(text: &str, w: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
     let mut out = Vec::new();
     let mut line = String::new();

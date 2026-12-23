@@ -5293,6 +5293,8 @@ impl ShellState {
                 self.overlay = None;
                 self.show(RowTarget::Session(SessionRef::Workspace(name)));
             }
+            // The card stays: the folder opens in another app.
+            OverlayEvent::ResultOpenFolder(path) => self.open_folder(path),
             OverlayEvent::OpenDocPath(path) => {
                 self.overlay = None;
                 self.open_doc_path(&path);
@@ -5411,6 +5413,23 @@ impl ShellState {
             match crate::panel::spawn_opener(&prog, &args) {
                 Ok(()) => format!("opened {url}"),
                 Err(e) => format!("open browser failed: {e}"),
+            }
+        });
+    }
+
+    /// Show the folder at `path` in the system's file manager, off the UI
+    /// thread.
+    fn open_folder(&mut self, path: String) {
+        #[cfg(test)]
+        {
+            self.opened_urls.push(path);
+        }
+        #[cfg(not(test))]
+        self.spawn_job(move || {
+            let (prog, args) = crate::panel::reveal_command(crate::panel::current_os(), &path);
+            match crate::panel::spawn_opener(&prog, &args) {
+                Ok(()) => format!("opened {path}"),
+                Err(e) => format!("couldn't open the folder: {e}"),
             }
         });
     }
@@ -11934,7 +11953,6 @@ mod tests {
         let info = ResultInfo {
             task_id: "T-9".into(),
             title: "Deploy".into(),
-            task: None,
             rounds: vec![ResultRound {
                 round: 1,
                 outcome: shelbi_core::ResultOutcome::Failed,
@@ -11943,6 +11961,7 @@ mod tests {
                 workspace: Some("alpha".into()),
                 saved_at: chrono::Utc::now(),
             }],
+            ..Default::default()
         };
         stub.stage_resolve(Ok(ResolvedReview::Result(Box::new(info.clone()))));
         st.begin_review("T-9".into());
@@ -11982,6 +12001,45 @@ mod tests {
         pump_review(&mut st);
         st.apply_overlay_event(OverlayEvent::ResultSendBack { task_id: "T-9".into() });
         assert!(matches!(st.overlay, Some(ActiveOverlay::RejectReason { ref task_id, .. }) if task_id == "T-9"));
+    }
+
+    /// An issue of a project with No Git opens the same card, listing the
+    /// files it changed; Open Folder shows the folder and leaves the card up.
+    #[test]
+    fn a_folder_issue_opens_its_changed_files() {
+        use shelbi_app::review::result::{FolderReview, ResultInfo};
+        use shelbi_state::folder_listing::{Change, ChangeKind, FolderChanges};
+        let stub = Arc::new(StubReviewBackend::default());
+        let mut st = test_state();
+        st.review_backend = stub.clone();
+        stub.stage_resolve(Ok(ResolvedReview::Result(Box::new(ResultInfo {
+            task_id: "T-9".into(),
+            title: "Update the checklist".into(),
+            result_optional: true,
+            folder: Some(FolderReview {
+                path: "/w/handbook".into(),
+                label: "/w/handbook".into(),
+                changes: Some(FolderChanges {
+                    total: 1,
+                    files: vec![Change { path: "checklist.md".into(), kind: ChangeKind::Modified }],
+                    gave_up: false,
+                }),
+            }),
+            ..Default::default()
+        }))));
+        st.begin_review("T-9".into());
+        pump_review(&mut st);
+        assert!(stub.load_calls.lock().unwrap().is_empty(), "nothing loads onto a slot");
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        draw_frame(&mut term, &mut st).unwrap();
+        let screen = screen_text(&term);
+        assert!(screen.contains("Changed files · 1") && screen.contains("M  checklist.md"), "{screen}");
+
+        for code in [KeyCode::Right, KeyCode::Right, KeyCode::Enter] {
+            st.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        assert_eq!(st.opened_urls, ["/w/handbook"]);
+        assert!(matches!(st.overlay, Some(ActiveOverlay::ResultReview(_))), "the card stays");
     }
 
     #[test]

@@ -297,6 +297,13 @@ fn goes_from_todo_to_done(mut hub: Hub) {
         json["files"]["onboarding/checklist.md"]["size"].as_u64().unwrap()
     };
     assert_eq!((listing("start"), listing("handoff")), (13, 25));
+    let changes = std::fs::read(hub.root.join("home/projects/handbook/folder-listings/t/changes.json")).unwrap();
+    let changes: serde_json::Value = serde_json::from_slice(&changes).unwrap();
+    assert_eq!(
+        changes,
+        serde_json::json!({ "total": 1, "files": [{ "path": "onboarding/checklist.md", "kind": "modified" }] }),
+        "the review lists the agent's edit and none of Shelbi's own files"
+    );
     let result = ok(&hub.shelbi(&["-p", "handbook", "issue", "result", "t"]).output().unwrap());
     assert!(result.contains("Checked the laptop off"), "{result}");
 

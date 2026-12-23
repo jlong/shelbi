@@ -33,7 +33,12 @@
 //! - the overlays over the shell: `palette-entering.png` (the palette
 //!   sliding in), `palette.png`, `dialog-review-confirm.png`,
 //!   `dialog-reject.png`, `dialog-zen.png`, `dialog-zen-checked.png` (its
-//!   checkbox checked and focused) and `dialog-error-log.png`.
+//!   checkbox checked and focused) and `dialog-error-log.png`;
+//! - the result card: `result-succeeded.png`, `result-failed.png` and
+//!   `result-failed-confirm.png`, and an issue of a project with No Git,
+//!   which lists the files it changed: `folder-changes.png`,
+//!   `folder-changes-result.png` (with a result), `folder-changes-many.png`
+//!   (more than the list names) and `folder-changes-too-big.png`.
 
 use shelbi_app::review::diff_load::DiffLoad;
 use std::cell::Cell;
@@ -50,6 +55,7 @@ use shelbi_app::session::{self as app_session, ConnectFailure, ReconnectPolicy, 
 use shelbi_app::view::{ReviewRow, ReviewState, SidebarModel, WorkspaceBadge, WorkspaceRow};
 use shelbi_app::diff::{ImageMode, ViewMode};
 use shelbi_app::ReviewSessionOp;
+use shelbi_state::folder_listing::{Change, ChangeKind, FolderChanges};
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 use shelbi_client::SessionEvent;
 use shelbi_term::Size;
@@ -711,6 +717,22 @@ impl Run {
         self.results();
     }
 
+    /// An issue of a project with No Git: its card lists the files it changed
+    /// in the project's folder.
+    fn folder_changes(&mut self) {
+        for (name, changes, result) in folder_scenes() {
+            let info = folder_info(changes, result);
+            self.handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_set_reviews(vec![folder_row(&info), row(ReviewState::Serving)], cx);
+                    w.offscreen_open_result(info, window, cx)
+                })
+                .unwrap();
+            self.advance(SLIDE);
+            self.save(name);
+        }
+    }
+
     /// A result issue's review: its row's summary line, its card in the main
     /// area beside the sidebar (no review workspace), a failed one, and the
     /// failed one's Accept asking first.
@@ -743,6 +765,7 @@ impl Run {
             .unwrap();
         self.expect(ACCEPT_FAILED_QUESTION, asking);
         self.save("result-failed-confirm.png");
+        self.folder_changes();
         self.handle
             .update(&mut self.cx, |w, window, cx| {
                 w.offscreen_set_reviews(vec![row(ReviewState::Serving)], cx);
@@ -751,6 +774,32 @@ impl Run {
             .unwrap();
         self.settle();
     }
+}
+
+/// The changes the folder scenes show: the plan's three files, more than the
+/// list names, and a folder too big to list.
+fn folder_scenes() -> [(&'static str, FolderChanges, bool); 4] {
+    let change = |path: &str, kind| Change { path: path.into(), kind };
+    let three = FolderChanges {
+        total: 3,
+        files: vec![
+            change("onboarding/checklist.md", ChangeKind::Modified),
+            change("onboarding/laptop-setup.md", ChangeKind::Added),
+            change("onboarding/old-checklist.md", ChangeKind::Deleted),
+        ],
+        gave_up: false,
+    };
+    let many = FolderChanges {
+        total: 1_502,
+        files: (0..500).map(|n| change(&format!("exports/2026/page-{n:04}.html"), ChangeKind::Added)).collect(),
+        gave_up: false,
+    };
+    [
+        ("folder-changes.png", three.clone(), false),
+        ("folder-changes-result.png", three, true),
+        ("folder-changes-many.png", many, false),
+        ("folder-changes-too-big.png", FolderChanges { gave_up: true, ..Default::default() }, false),
+    ]
 }
 
 /// Result issue `deploy`, its one round `outcome`.
@@ -766,7 +815,6 @@ fn result_info(outcome: shelbi_core::ResultOutcome) -> shelbi_app::review::resul
     shelbi_app::review::result::ResultInfo {
         task_id: "deploy".into(),
         title: "Deploy v1.8.2".into(),
-        task: None,
         rounds: vec![shelbi_app::review::result::ResultRound {
             round: 1,
             outcome,
@@ -775,6 +823,51 @@ fn result_info(outcome: shelbi_core::ResultOutcome) -> shelbi_app::review::resul
             workspace: Some("bravo".into()),
             saved_at: chrono::Utc::now() - chrono::Duration::minutes(4),
         }],
+        ..Default::default()
+    }
+}
+
+/// Issue `checklist` of a project with No Git, which changed `changes` in
+/// `~/Work/handbook`; with `result`, the worker wrote one too.
+fn folder_info(changes: FolderChanges, result: bool) -> shelbi_app::review::result::ResultInfo {
+    let rounds = result.then(|| shelbi_app::review::result::ResultRound {
+        round: 1,
+        outcome: shelbi_core::ResultOutcome::Succeeded,
+        links: Vec::new(),
+        body: "Split laptop setup out of the checklist, and dropped the old one.".into(),
+        workspace: Some("alpha".into()),
+        saved_at: chrono::Utc::now() - chrono::Duration::minutes(4),
+    });
+    shelbi_app::review::result::ResultInfo {
+        task_id: "checklist".into(),
+        title: "Update the onboarding checklist".into(),
+        rounds: rounds.into_iter().collect(),
+        result_optional: true,
+        folder: Some(shelbi_app::review::result::FolderReview {
+            path: "/Users/ada/Work/handbook".into(),
+            label: "~/Work/handbook".into(),
+            changes: Some(changes),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Its sidebar row: the result's summary, or how many files it changed.
+fn folder_row(info: &shelbi_app::review::result::ResultInfo) -> ReviewRow {
+    use shelbi_app::view::{FilesChanged, ReviewRowResult};
+    let changes = info.folder.as_ref().and_then(|f| f.changes.as_ref());
+    ReviewRow {
+        task_id: info.task_id.clone(),
+        title: info.title.clone(),
+        state: ReviewState::Serving,
+        result: Some(match info.rounds.last() {
+            Some(r) => ReviewRowResult { outcome: Some(r.outcome), summary: r.summary().to_string(), files: None },
+            None => ReviewRowResult {
+                files: changes.map(|c| if c.gave_up { FilesChanged::Unknown } else { FilesChanged::Count(c.total) }),
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
     }
 }
 
@@ -794,6 +887,7 @@ fn result_row(outcome: shelbi_core::ResultOutcome) -> ReviewRow {
         result: Some(shelbi_app::view::ReviewRowResult {
             outcome: Some(outcome),
             summary: info.rounds[0].summary().to_string(),
+            files: None,
         }),
     }
 }

@@ -7,6 +7,11 @@
 //! and when, the round, the text, the links) with Accept, Send Back… and Open
 //! Workspace. There is no diff, branch or pull request to show.
 //!
+//! Every issue of a project with No Git opens the same way (§9): its changes
+//! are already in the project's folder, so the card lists the files that
+//! changed ([`ChangedFiles`]) and offers Open Folder, under the result when the
+//! worker wrote one.
+//!
 //! Both clients draw [`ResultReview`]: the TUI's `shell/result_review.rs` and
 //! the desktop's `views/result_review.rs`. It does no IO; the host resolves
 //! the review ([`crate::source::ReviewOpenTarget::Result`]) off its UI thread
@@ -14,9 +19,12 @@
 
 use chrono::{DateTime, Utc};
 use shelbi_core::ResultOutcome;
+use shelbi_state::folder_listing::{ChangeKind, MAX_FILES};
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 
-pub use crate::source::{ResultOpenInfo, ResultRound};
+use crate::diff::model::FileStatus;
+use crate::view::thousands;
+pub use crate::source::{FolderReview, ResultOpenInfo, ResultRound};
 
 /// What Accept asks first when the round on show says it failed.
 pub const ACCEPT_FAILED_QUESTION: &str = "This result says it failed. Accept it anyway?";
@@ -28,6 +36,21 @@ pub const ACCEPT_ANYWAY: &str = "Accept Anyway";
 /// hand).
 pub const NO_RESULT: &str = "No result was handed off. Send it back to ask for one.";
 
+/// Under a list of changed files: they were told by comparing the folder at
+/// the issue's start and at its handoff, which can't say who changed them.
+pub const INCLUDES_YOUR_EDITS: &str = "Includes any edits you made while this was in progress.";
+
+/// In place of the files when none were recorded for the issue.
+pub const CHANGES_NOT_RECORDED: &str = "Shelbi has no list of the files this issue changed.";
+
+/// In place of the files when the folder is too big to list.
+pub fn too_many_files() -> String {
+    format!(
+        "This folder has more than {} files, so Shelbi can't list the ones that changed.",
+        thousands(MAX_FILES)
+    )
+}
+
 /// A result review's inputs, read once when it opens.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResultInfo {
@@ -38,6 +61,10 @@ pub struct ResultInfo {
     pub task: Option<Box<shelbi_state::IssueFile>>,
     /// Every saved round, oldest first.
     pub rounds: Vec<ResultRound>,
+    /// The issue hands off changes: a missing result isn't one to ask for.
+    pub result_optional: bool,
+    /// What it changed in a No Git project's folder.
+    pub folder: Option<FolderReview>,
 }
 
 impl ResultInfo {
@@ -54,12 +81,68 @@ impl ResultInfo {
             title,
             task: open.task,
             rounds: open.rounds,
+            result_optional: open.result_optional,
+            folder: open.folder,
         }
     }
 
     /// The issue's description (its Markdown body), empty without one.
     pub fn body(&self) -> &str {
         self.task.as_ref().map(|t| t.body.as_str()).unwrap_or("")
+    }
+}
+
+/// One changed file, as the card lists it: `M  onboarding/checklist.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    /// How it changed, with the diff's letters and colors.
+    pub status: FileStatus,
+    /// Its path from the folder, on one line whatever its name holds.
+    pub path: String,
+}
+
+/// The card's changed files, for an issue of a project with No Git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFiles {
+    /// `Changed files · 3`, or `No files changed`.
+    pub heading: String,
+    /// The folder they're in (`~/Work/handbook`), shown after `Already in`.
+    pub folder: String,
+    pub files: Vec<ChangedFile>,
+    /// `and 312 more`, when there are more than the list names.
+    pub more: Option<String>,
+    /// The line under the list: that the user's own edits are in it, or why
+    /// there is no list.
+    pub note: String,
+}
+
+impl ChangedFiles {
+    fn of(folder: &FolderReview) -> ChangedFiles {
+        let (heading, files, more, note) = match &folder.changes {
+            None => ("Changed files".to_string(), Vec::new(), None, CHANGES_NOT_RECORDED.to_string()),
+            Some(c) if c.gave_up => ("Changed files".to_string(), Vec::new(), None, too_many_files()),
+            Some(c) => {
+                let files: Vec<ChangedFile> = c
+                    .files
+                    .iter()
+                    .map(|f| ChangedFile {
+                        status: match f.kind {
+                            ChangeKind::Added => FileStatus::Added,
+                            ChangeKind::Modified => FileStatus::Modified,
+                            ChangeKind::Deleted => FileStatus::Deleted,
+                        },
+                        path: f.path.replace(char::is_control, "\u{fffd}"),
+                    })
+                    .collect();
+                let rest = c.total.saturating_sub(files.len());
+                let more = (rest > 0).then(|| format!("and {} more", thousands(rest)));
+                match c.total {
+                    0 => ("No files changed".to_string(), files, more, String::new()),
+                    n => (format!("Changed files · {}", thousands(n)), files, more, INCLUDES_YOUR_EDITS.to_string()),
+                }
+            }
+        };
+        ChangedFiles { heading, folder: folder.label.clone(), files, more, note }
     }
 }
 
@@ -143,6 +226,9 @@ pub enum ResultControl {
     SendBack,
     /// Show the workspace that handed the round off (only when it says).
     OpenWorkspace,
+    /// Show the project's folder in the system's file manager (only for an
+    /// issue that worked in it, in place of Open Workspace).
+    OpenFolder,
     /// The failed-accept confirm's yes.
     AcceptAnyway,
     /// The failed-accept confirm's no.
@@ -158,9 +244,15 @@ impl ResultControl {
             ResultControl::Accept => "Accept",
             ResultControl::SendBack => "Send Back…",
             ResultControl::OpenWorkspace => "Open Workspace",
+            ResultControl::OpenFolder => "Open Folder",
             ResultControl::AcceptAnyway => ACCEPT_ANYWAY,
             ResultControl::Cancel => "Cancel",
         }
+    }
+
+    /// Whether it decides the issue, so it's held while a decision runs.
+    pub fn decides(self) -> bool {
+        matches!(self, ResultControl::Accept | ResultControl::SendBack | ResultControl::AcceptAnyway)
     }
 }
 
@@ -176,6 +268,8 @@ pub enum ResultEffect {
     SendBack,
     /// Show workspace `name`.
     OpenWorkspace(String),
+    /// Show this folder, on the hub's machine, in the file manager.
+    OpenFolder(String),
     /// Open a link.
     OpenLink(LinkTarget),
     /// Show the issue's full description.
@@ -306,6 +400,18 @@ impl ResultReview {
         }
     }
 
+    /// Whether the card has a result part: not for an issue that handed off
+    /// changes alone.
+    pub fn shows_result(&self) -> bool {
+        self.round().is_some() || !self.info.result_optional || self.info.folder.is_none()
+    }
+
+    /// The files the issue changed in a No Git project's folder. Every
+    /// round's: they don't follow the round on show.
+    pub fn changed_files(&self) -> Option<ChangedFiles> {
+        self.info.folder.as_ref().map(ChangedFiles::of)
+    }
+
     /// The round's Markdown, or [`NO_RESULT`].
     pub fn text(&self) -> &str {
         self.round().map(|r| r.body.as_str()).unwrap_or(NO_RESULT)
@@ -339,13 +445,16 @@ impl ResultReview {
     }
 
     /// The buttons along the bottom, left to right: Accept, Send Back… and
-    /// Open Workspace (when the round names one), or the confirm's two.
+    /// Open Folder (when the card lists its changes) or Open Workspace (when
+    /// the round names one), or the confirm's two.
     pub fn buttons(&self) -> Vec<ResultControl> {
         if self.confirming {
             return vec![ResultControl::AcceptAnyway, ResultControl::Cancel];
         }
         let mut out = vec![ResultControl::Accept, ResultControl::SendBack];
-        if self.workspace().is_some() {
+        if self.info.folder.is_some() {
+            out.push(ResultControl::OpenFolder);
+        } else if self.workspace().is_some() {
             out.push(ResultControl::OpenWorkspace);
         }
         out
@@ -423,11 +532,7 @@ impl ResultReview {
     }
 
     fn press(&mut self, control: ResultControl) -> ResultEffect {
-        let decides = matches!(
-            control,
-            ResultControl::Accept | ResultControl::SendBack | ResultControl::AcceptAnyway
-        );
-        if decides && self.deciding {
+        if control.decides() && self.deciding {
             return ResultEffect::None;
         }
         match control {
@@ -460,6 +565,10 @@ impl ResultReview {
             ResultControl::SendBack => ResultEffect::SendBack,
             ResultControl::OpenWorkspace => match self.workspace() {
                 Some(ws) => ResultEffect::OpenWorkspace(ws.to_string()),
+                None => ResultEffect::None,
+            },
+            ResultControl::OpenFolder => match &self.info.folder {
+                Some(f) => ResultEffect::OpenFolder(f.path.clone()),
                 None => ResultEffect::None,
             },
         }
@@ -519,6 +628,7 @@ impl ResultReview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shelbi_state::folder_listing::{Change, FolderChanges};
 
     fn at(min: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z").unwrap().to_utc() + chrono::Duration::minutes(min)
@@ -539,9 +649,29 @@ mod tests {
         ResultReview::new(ResultInfo {
             task_id: "deploy".into(),
             title: "Deploy v1.8.2".into(),
-            task: None,
             rounds,
+            ..Default::default()
         })
+    }
+
+    /// A No Git issue that hands off changes: `changes` in `~/Work/handbook`.
+    fn in_folder(rounds: Vec<ResultRound>, changes: Option<FolderChanges>) -> ResultReview {
+        ResultReview::new(ResultInfo {
+            task_id: "checklist".into(),
+            title: "Update the onboarding checklist".into(),
+            rounds,
+            result_optional: true,
+            folder: Some(FolderReview {
+                path: "/home/ada/Work/handbook".into(),
+                label: "~/Work/handbook".into(),
+                changes,
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn change(path: &str, kind: ChangeKind) -> Change {
+        Change { path: path.into(), kind }
     }
 
     fn key(code: Key) -> KeyChord {
@@ -670,13 +800,66 @@ mod tests {
         r.refresh(ResultInfo {
             task_id: "deploy".into(),
             title: "Deploy v1.8.2".into(),
-            task: None,
             rounds: vec![
                 round(1, ResultOutcome::Failed, "Deploy failed"),
                 round(2, ResultOutcome::Succeeded, "Deployed"),
             ],
+            ..Default::default()
         });
         assert_eq!(r.round_label(), "Round 2 of 2");
+    }
+
+    #[test]
+    fn a_folder_issue_lists_its_files_and_needs_no_result() {
+        let mut r = in_folder(
+            Vec::new(),
+            Some(FolderChanges {
+                total: 1_502,
+                files: vec![
+                    change("onboarding/checklist.md", ChangeKind::Modified),
+                    change("onboarding/laptop\nsetup.md", ChangeKind::Added),
+                    change("onboarding/old-checklist.md", ChangeKind::Deleted),
+                ],
+                gave_up: false,
+            }),
+        );
+        assert!(!r.shows_result(), "no result isn't something missing");
+        let f = r.changed_files().unwrap();
+        assert_eq!((f.heading.as_str(), f.folder.as_str()), ("Changed files · 1,502", "~/Work/handbook"));
+        let rows: Vec<String> = f.files.iter().map(|f| format!("{} {}", f.status.letter(), f.path)).collect();
+        assert_eq!(
+            rows,
+            ["M onboarding/checklist.md", "A onboarding/laptop\u{fffd}setup.md", "D onboarding/old-checklist.md"]
+        );
+        assert_eq!(f.more.as_deref(), Some("and 1,499 more"));
+        assert_eq!(f.note, INCLUDES_YOUR_EDITS);
+        assert_eq!(r.buttons(), [ResultControl::Accept, ResultControl::SendBack, ResultControl::OpenFolder]);
+        // The folder opens while a decision runs; the decision waits.
+        r.set_deciding(true);
+        assert_eq!(
+            r.click(ResultControl::OpenFolder),
+            ResultEffect::OpenFolder("/home/ada/Work/handbook".into())
+        );
+        assert_eq!(r.click(ResultControl::Accept), ResultEffect::None);
+
+        // A result the worker did write shows too.
+        let r = in_folder(vec![round(1, ResultOutcome::Succeeded, "Done")], Some(FolderChanges::default()));
+        assert!(r.shows_result());
+        let f = r.changed_files().unwrap();
+        assert_eq!((f.heading.as_str(), f.note.as_str(), f.more), ("No files changed", "", None));
+    }
+
+    #[test]
+    fn a_folder_with_no_list_says_why() {
+        let big = FolderChanges { gave_up: true, ..Default::default() };
+        let f = in_folder(Vec::new(), Some(big)).changed_files().unwrap();
+        assert_eq!(f.heading, "Changed files");
+        assert_eq!(
+            f.note,
+            "This folder has more than 50,000 files, so Shelbi can't list the ones that changed."
+        );
+        let f = in_folder(Vec::new(), None).changed_files().unwrap();
+        assert_eq!((f.heading.as_str(), f.note.as_str()), ("Changed files", CHANGES_NOT_RECORDED));
     }
 
     #[test]
