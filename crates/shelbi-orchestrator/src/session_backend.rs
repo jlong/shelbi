@@ -623,6 +623,14 @@ impl Backend {
         self.0.wait_bound(host, target, limit)
     }
 
+    /// Wait for a session of `target`'s that is already ending to be gone, ending
+    /// its process if it outlives `grace`. Returns at once when none is ending.
+    /// See [`SessionProcessBackend::wait_ended`](crate::session_process_backend::SessionProcessBackend::wait_ended).
+    pub fn wait_ended(&self, host: &Host, target: &SessionTarget, grace: Duration) -> bool {
+        self.0
+            .wait_ended(host, &crate::session_process_backend::session_name(target), grace)
+    }
+
     /// Whether a session for `target`'s slot is **wedged** — its process is
     /// still up but its socket does not answer the protocol — as opposed to
     /// genuinely gone (process exited). Local-only (a remote slot's wedge can't

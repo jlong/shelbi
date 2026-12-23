@@ -592,6 +592,16 @@ pub fn ensure_dashboard(project_name: &str) -> Result<BootstrapStatus> {
     // of scope.
     let _bootstrap_lock = shelbi_state::lock_dashboard(project_name)?;
 
+    // A quit signals the orchestrator and returns, so a quick reopen can find
+    // that session still shutting down. It reads as live until it is gone:
+    // attaching would hand the user an orchestrator about to disappear and leave
+    // its handoff unread. If it can't be ended, attach as before; the project is
+    // marked open below, so the supervisor replaces it once it dies.
+    let orchestrator = SessionTarget::session(session.as_str());
+    if !backend().wait_ended(&host, &orchestrator, ORCH_EXIT_TIMEOUT) {
+        tracing::warn!(project = project_name, "the previous orchestrator session is still ending");
+    }
+
     // The layout may have changed while this caller waited for the lock. A
     // vanished/missing second pane turns an attach into a replacement launch,
     // so re-run the transition guard before any mutation in that case.
@@ -727,7 +737,8 @@ pub fn relaunch_orchestrator_session(project_name: &str) -> Result<BootstrapStat
 }
 
 /// How long [`replace_orchestrator_session`] waits for the signalled
-/// orchestrator session to exit before bringing up its replacement.
+/// orchestrator session to exit before bringing up its replacement, and how
+/// long [`ensure_dashboard`] gives one a quit signalled before ending it harder.
 const ORCH_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const ORCH_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
