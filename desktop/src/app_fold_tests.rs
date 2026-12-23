@@ -265,6 +265,7 @@ fn a_row_arriving_mid_fold_doesnt_break_it(cx: &mut TestAppContext) {
             number: None,
             pr: None,
             review_path: None,
+            result: None,
         });
         cx.notify();
     });

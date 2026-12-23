@@ -332,6 +332,8 @@ enum ResolvedReview {
         title: String,
         slots: Vec<crate::overlay::review_confirm::Slot>,
     },
+    /// A result issue: the result card, with no slot to load.
+    Result(Box<shelbi_app::review::result::ResultInfo>),
 }
 
 /// The daemon-facing review operations the shell runs off its UI thread, behind
@@ -377,6 +379,9 @@ impl ReviewBackend for DaemonReviewBackend {
                 has_review_url: info.has_review_url,
                 task: info.task,
             })),
+            ReviewOpenTarget::Result(info) => Ok(ResolvedReview::Result(Box::new(
+                shelbi_app::review::result::ResultInfo::from_open(task, info),
+            ))),
             ReviewOpenTarget::Queued { title } => {
                 // Every review slot, with what it serves and whether its agent
                 // is busy: a free one loads, an occupied one bumps.
@@ -5265,6 +5270,50 @@ impl ShellState {
                 self.client.focus_main();
                 self.close_projects(closing);
             }
+            // A result review decides like any review: off the UI thread, the
+            // row and the status line carrying it from here.
+            OverlayEvent::ResultAccept { task_id } => {
+                self.overlay = None;
+                self.client.focus_main();
+                if let Some(project) = self.client.project().map(str::to_string) {
+                    let m = shelbi_app::Mutation::ApproveReview {
+                        project,
+                        id: task_id.clone(),
+                    };
+                    self.start_decision(task_id, Decision::Approve, m);
+                }
+            }
+            // The reject prompt takes the card's place.
+            OverlayEvent::ResultSendBack { task_id } => {
+                self.overlay = None;
+                self.client.focus_main();
+                self.ask_reject_reason(task_id);
+            }
+            OverlayEvent::ResultOpenWorkspace(name) => {
+                self.overlay = None;
+                self.show(RowTarget::Session(SessionRef::Workspace(name)));
+            }
+            OverlayEvent::OpenDocPath(path) => {
+                self.overlay = None;
+                self.open_doc_path(&path);
+            }
+            OverlayEvent::CopyText(text) => {
+                #[cfg(test)]
+                self.copied.push(text.clone());
+                #[cfg(not(test))]
+                copy_to_clipboard(&text);
+                self.toast.show(shelbi_app::toast::Toast::info(format!("Copied {text}")), Instant::now());
+            }
+            // The board's description popover takes the card's place.
+            OverlayEvent::ResultShowDescription => {
+                let task = match self.overlay.as_mut().and_then(|o| o.result_card_mut()) {
+                    Some(card) => card.review().info().task.clone(),
+                    None => None,
+                };
+                if let Some(tf) = task {
+                    self.overlay = Some(ActiveOverlay::task_description(*tf, self.keymaps.clone(), self.display_style));
+                }
+            }
         }
     }
 
@@ -5854,13 +5903,7 @@ impl ShellState {
             }
             // The palette's docs result: the Documentation, that document open (its
             // row selected) and the keys on it.
-            Effect::OpenDoc { path, .. } => {
-                self.show_view_effect(View::Docs);
-                if let Some(page) = self.ensure_docs() {
-                    page.reveal(&path);
-                }
-                self.client.focus_main();
-            }
+            Effect::OpenDoc { path, .. } => self.open_doc_path(&path),
             Effect::OpenEditor { target } => self.open_editor(&target),
             Effect::OpenSettings => self.open_settings(),
             // Contact Us, over everything, from the name and email given last.
@@ -6202,11 +6245,39 @@ impl ShellState {
         match result {
             Ok(ResolvedReview::Serving(p)) => self.build_review_interface(p),
             Ok(ResolvedReview::Queued { title, slots }) => self.open_review_picker(task, title, slots),
+            Ok(ResolvedReview::Result(info)) => self.open_result_card(*info),
             Err(e) => {
                 self.review_open_pending = None;
                 self.status = Some(format!("review failed: {e}"));
             }
         }
+    }
+
+    /// Show a result issue's review: the result card over the main area. It
+    /// needs no slot and no Review agent. A decision still running on it holds
+    /// its buttons, and one that was refused says why.
+    fn open_result_card(&mut self, info: shelbi_app::review::result::ResultInfo) {
+        let mut review = shelbi_app::review::result::ResultReview::new(info);
+        let task = review.task_id().to_string();
+        review.set_deciding(self.decisions.running(&task).is_some());
+        if let Some(line) = self.decisions.take_failure(&task) {
+            review.set_status(Some(line));
+        }
+        self.overlay = Some(ActiveOverlay::result_review(review));
+        self.review_open_pending = None;
+        self.status = None;
+        self.client.focus_main();
+        self.dirty = true;
+    }
+
+    /// The Documentation, with `path` open and the keys on it (a result's
+    /// `docs:` link, the palette's docs result).
+    fn open_doc_path(&mut self, path: &str) {
+        self.show_view_effect(View::Docs);
+        if let Some(page) = self.ensure_docs() {
+            page.reveal(path);
+        }
+        self.client.focus_main();
     }
 
     /// Build the native review interface from resolved params and switch the main
@@ -11478,6 +11549,7 @@ mod tests {
                 number: None,
                 pr: None,
                 review_path: None,
+                result: None,
             }];
         }
         st.apply_review_action(ReviewAction::Approve);
@@ -11842,6 +11914,68 @@ mod tests {
         assert!(matches!(st.main_view, MainView::Review(id) if id == "T-1"));
         assert_eq!(st.review.as_ref().map(|r| r.task_id()), Some("T-1"));
         assert!(st.review_open_pending.is_none());
+    }
+
+    /// A result issue opens its result card, with no slot, no picker and no
+    /// review interface. Accept on a failed result asks first, then reaches
+    /// the daemon as the review's approve; Send Back opens the reject prompt.
+    #[test]
+    fn a_result_issue_opens_its_card_and_decides_without_a_slot() {
+        use shelbi_app::review::result::{ResultInfo, ResultRound};
+        let stub = Arc::new(StubReviewBackend::default());
+        let mut st = test_state();
+        st.review_backend = stub.clone();
+        let info = ResultInfo {
+            task_id: "T-9".into(),
+            title: "Deploy".into(),
+            task: None,
+            rounds: vec![ResultRound {
+                round: 1,
+                outcome: shelbi_core::ResultOutcome::Failed,
+                links: Vec::new(),
+                body: "Health checks failed.".into(),
+                workspace: Some("alpha".into()),
+                saved_at: chrono::Utc::now(),
+            }],
+        };
+        stub.stage_resolve(Ok(ResolvedReview::Result(Box::new(info.clone()))));
+        st.begin_review("T-9".into());
+        pump_review(&mut st);
+        assert!(st.review.is_none() && !matches!(st.main_view, MainView::Review(_)), "no review interface");
+        assert!(stub.load_calls.lock().unwrap().is_empty(), "nothing loads onto a slot");
+        let Some(ActiveOverlay::ResultReview(_)) = &st.overlay else {
+            panic!("the result card is up");
+        };
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        draw_frame(&mut term, &mut st).unwrap();
+        let screen = screen_text(&term);
+        assert!(screen.contains("✗ Result · failed") && screen.contains("Health checks failed."), "{screen}");
+
+        // Accept asks first; Accept Anyway decides.
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        st.handle_event(enter.clone());
+        draw_frame(&mut term, &mut st).unwrap();
+        assert!(
+            screen_text(&term).contains(shelbi_app::review::result::ACCEPT_FAILED_QUESTION),
+            "the card asks"
+        );
+        assert!(stub.decided.lock().unwrap().is_empty());
+        st.handle_event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+        st.handle_event(enter);
+        assert!(st.overlay.is_none(), "the card closes on the decision");
+        pump_decision(&mut st);
+        let decided = stub.decided.lock().unwrap().clone();
+        assert!(
+            matches!(&decided[..], [Mutation::ApproveReview { id, .. }] if id == "T-9"),
+            "{decided:?}"
+        );
+
+        // Send Back: the reject prompt in the card's place.
+        stub.stage_resolve(Ok(ResolvedReview::Result(Box::new(info))));
+        st.begin_review("T-9".into());
+        pump_review(&mut st);
+        st.apply_overlay_event(OverlayEvent::ResultSendBack { task_id: "T-9".into() });
+        assert!(matches!(st.overlay, Some(ActiveOverlay::RejectReason { ref task_id, .. }) if task_id == "T-9"));
     }
 
     #[test]
@@ -12955,6 +13089,7 @@ mod tests {
                 number: None,
                 pr: None,
                 review_path: None,
+                result: None,
             }];
         }
         st.effect_tap = Some(Vec::new());

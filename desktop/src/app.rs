@@ -167,6 +167,7 @@ use crate::views::machines::{MachinesEvent, MachinesView};
 use crate::views::changelog::{ChangelogEvent, ChangelogView};
 use crate::views::docs::{DocsEvent, DocsView};
 use crate::views::diff_view::DiffKeys;
+use crate::views::result_review::{ResultEvent, ResultReviewView};
 use crate::views::review::{ReviewDeps, ReviewEvent, ReviewOps, ReviewView};
 use crate::views::overlay::{self, ActiveOverlay, OverlayEvent, OverlayHost};
 use crate::views::workspace::{WorkspaceDeps, WorkspaceEvent, WorkspaceView};
@@ -1192,6 +1193,9 @@ enum Route {
     /// The Review view (transient too: the `ClientState`'s view stays the
     /// one the review was opened over, so leaving it returns there).
     Review,
+    /// A result issue's review: its result card in the main area, the
+    /// sidebar staying (transient, as a review).
+    Result,
 }
 
 /// A command dispatch asked the window for, collected first and then carried
@@ -1945,6 +1949,9 @@ pub struct ShelbiWindow {
     workspace_return: Option<View>,
     /// The Review view, created the first time a review is opened.
     review: Option<Entity<ReviewView>>,
+    /// The result card, created the first time a result issue's review is
+    /// opened.
+    result_review: Option<Entity<ResultReviewView>>,
     /// The leading column's occupant (the sidebar, or the review or
     /// workspace panel in its place) and the push between them.
     column: ColumnSwap,
@@ -3589,6 +3596,7 @@ impl ShelbiWindow {
             workspace: None,
             workspace_return: None,
             review: None,
+            result_review: None,
             column: ColumnSwap::new(),
             column_moving: false,
             collapsed_panel_cols: None,
@@ -3963,6 +3971,7 @@ impl ShelbiWindow {
                     }
                     self.update_workspace_row(cx);
                     self.update_review_row(window, cx);
+                    self.update_result_card(window, cx);
                     self.update_task_rows(cx);
                     self.update_chat_supervisor_status(cx);
                     true
@@ -5101,6 +5110,8 @@ impl ShelbiWindow {
         match &self.route {
             Route::View => Shown::View(self.client.view().clone()),
             Route::Review => Shown::Review(self.review.as_ref().and_then(|r| r.read(cx).task_id().map(str::to_string))),
+            // The review row is selected as for any review.
+            Route::Result => Shown::Review(self.shown_result(cx)),
             Route::Settings(_) => Shown::Settings,
         }
     }
@@ -6330,6 +6341,102 @@ impl ShelbiWindow {
         review.is_shown().then(|| review.task_id().map(str::to_string)).flatten()
     }
 
+    /// The result issue whose card the main area shows.
+    fn shown_result(&self, cx: &App) -> Option<String> {
+        if !matches!(self.route, Route::Result) {
+            return None;
+        }
+        Some(self.result_review.as_ref()?.read(cx).task_id().to_string())
+    }
+
+    /// Open a result issue's review: its card in the main area, with no
+    /// review workspace, the sidebar staying where it is. A decision already
+    /// running on it holds the card's buttons; one refused shows on its
+    /// status line.
+    fn open_result(&mut self, info: shelbi_app::review::result::ResultInfo, window: &mut Window, cx: &mut Context<Self>) {
+        self.quiet_review = None;
+        self.status = None;
+        self.banner = None;
+        let task = info.task_id.clone();
+        let card = match self.result_review.clone() {
+            Some(card) => {
+                card.update(cx, |c, cx| c.show(info, cx));
+                card
+            }
+            None => {
+                let card = cx.new(|cx| ResultReviewView::new(info, cx));
+                let sub = cx.subscribe_in(&card, window, |this, _, ev: &ResultEvent, window, cx| {
+                    this.on_result_event(ev.clone(), window, cx)
+                });
+                self._view_subscriptions.push(sub);
+                self.result_review = Some(card.clone());
+                card
+            }
+        };
+        let running = self.decisions.running(&task).is_some();
+        let failure = self.decisions.take_failure(&task);
+        card.update(cx, |c, cx| c.set_decision(running, failure, cx));
+        self.set_route(Route::Result);
+        self.client.focus_main();
+        self.sync_chat(window, cx);
+        self.focus_main_view(window, cx);
+        cx.notify();
+    }
+
+    /// What the result card asked for.
+    fn on_result_event(&mut self, ev: ResultEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            ResultEvent::Back => self.leave_result(window, cx),
+            // Accept, or Send Back (which asks for the reason): the
+            // registry's commands, through the same gates as the palette's.
+            ResultEvent::Command(kind) => self.run(kind, window, cx),
+            ResultEvent::OpenWorkspace(name) => self.perform(HostCall::ShowView(View::Session(name)), window, cx),
+            ResultEvent::OpenUrl(url) => cx.open_url(&url),
+            ResultEvent::OpenDoc(path) => self.open_doc(path, window, cx),
+            ResultEvent::Copy(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.show_toast(Some(shelbi_app::toast::Toast::info("Copied.")), cx);
+            }
+            ResultEvent::OpenTask(id) => self.open_task_over(&id, window, cx),
+        }
+    }
+
+    /// Leave the result card for the view it was opened over (the client's
+    /// view never changed), the keys back on the sidebar.
+    fn leave_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.route, Route::Result) {
+            return;
+        }
+        if let Some(task) = self.shown_result(cx) {
+            self.review_loader.cancel(&task);
+        }
+        self.set_route(Route::View);
+        if !self.collapsed {
+            self.client.focus_sidebar();
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.focus_main_view(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The board changed under the shown result card: a new round shows;
+    /// the issue having left review (decided elsewhere) closes it.
+    fn update_result_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.shown_result(cx) else {
+            return;
+        };
+        let gone = self.review_row(&task).is_none() && !self.model.board_loading && self.model.config_error.is_none();
+        if gone {
+            if let Some(decision) = self.decisions.landed(&task) {
+                self.flash(decision.done(&task), cx);
+            } else {
+                self.flash(format!("Review {task} closed."), cx);
+            }
+            self.leave_result(window, cx);
+        }
+    }
+
     /// Open the review `info` describes in the main area. The review the
     /// main area already shows (its placeholder, put up the moment it was
     /// asked for) is filled in where it stands: the push it started runs on.
@@ -7074,6 +7181,13 @@ impl ShelbiWindow {
                     let target = review.read(cx).focus_target(cx);
                     window.focus(&target, cx);
                 }
+                None => self.focus_handle.focus(window, cx),
+            }
+            return;
+        }
+        if matches!(self.route, Route::Result) {
+            match &self.result_review {
+                Some(card) => window.focus(&gpui::Focusable::focus_handle(card.read(cx), cx), cx),
                 None => self.focus_handle.focus(window, cx),
             }
             return;
@@ -8797,8 +8911,16 @@ impl ShelbiWindow {
             self.open_overlay(ActiveOverlay::review_bump(task_id, dialog), window, cx);
             return;
         }
+        if self.shown_result(cx).as_deref() == Some(task_id.as_str()) {
+            self.focus_main_view(window, cx);
+            return;
+        }
         let step = self.review_loader.open(&task_id);
-        self.open_review_pending(&task_id, window, cx);
+        // A result issue opens its card in the main area, the sidebar
+        // staying: no review panel to push in while it resolves.
+        if self.review_row(&task_id).is_none_or(|r| r.result.is_none()) {
+            self.open_review_pending(&task_id, window, cx);
+        }
         self.run_load_step(step, window, cx);
     }
 
@@ -8848,6 +8970,7 @@ impl ShelbiWindow {
                 .detach();
             }
             LoadStep::Open(info) => self.open_review(*info, window, cx),
+            LoadStep::OpenResult(info) => self.open_result(*info, window, cx),
             // A review a switch reopened that would need a prompt (it left
             // its slot meanwhile): back out quietly instead.
             LoadStep::AskSlot { task, .. } | LoadStep::NoSlots { task, .. }
@@ -9017,6 +9140,9 @@ impl ShelbiWindow {
             return;
         }
         self.decisions.begin(&id, decision);
+        if self.shown_result(cx).as_deref() == Some(id.as_str()) {
+            self.leave_result(window, cx);
+        }
         if self.shown_review(cx).as_deref() == Some(id.as_str()) {
             if let Some(review) = self.review.clone() {
                 review.update(cx, |r, cx| r.hide(cx));
@@ -9641,6 +9767,13 @@ impl ShelbiWindow {
         });
         let body = match &self.route {
             Route::Settings(view) => div().size_full().child(view.clone()).into_any_element(),
+            Route::Result => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .children(self.result_review.clone())
+                .into_any_element(),
             Route::Review => div()
                 .relative()
                 .flex()
@@ -10771,6 +10904,38 @@ impl ShelbiWindow {
         self.open_review(info, window, cx);
     }
 
+    pub(crate) fn offscreen_open_result(
+        &mut self,
+        info: shelbi_app::review::result::ResultInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_result(info, window, cx);
+    }
+
+    /// The sidebar's review rows, as a board refresh would leave them.
+    pub(crate) fn offscreen_set_reviews(&mut self, reviews: Vec<shelbi_app::view::ReviewRow>, cx: &mut Context<Self>) {
+        self.model.reviews = reviews;
+        cx.notify();
+    }
+
+    /// The shown result card's heading.
+    pub(crate) fn offscreen_result_heading(&self, cx: &App) -> Option<String> {
+        self.shown_result(cx)?;
+        Some(self.result_review.as_ref()?.read(cx).review().heading())
+    }
+
+    /// Click `control` on the shown result card; whether it now asks first.
+    pub(crate) fn offscreen_result_click(&mut self, control: shelbi_app::review::result::ResultControl, cx: &mut Context<Self>) -> bool {
+        let Some(card) = self.result_review.clone() else {
+            return false;
+        };
+        card.update(cx, |c, cx| {
+            c.click(control, cx);
+            c.review().is_confirming()
+        })
+    }
+
     /// Open `overlay` (the palette when `None`) over the shell.
     pub(crate) fn offscreen_open_overlay(
         &mut self,
@@ -11060,6 +11225,8 @@ impl ShelbiWindow {
     pub(crate) fn bench_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.route, Route::Review) {
             self.leave_review(window, cx);
+        } else if matches!(self.route, Route::Result) {
+            self.leave_result(window, cx);
         } else {
             self.leave_workspace(window, cx);
         }
@@ -11092,6 +11259,10 @@ mod smoke;
 #[cfg(test)]
 #[path = "app_column_tests.rs"]
 mod column_tests;
+
+#[cfg(test)]
+#[path = "app_result_tests.rs"]
+mod result_tests;
 
 #[cfg(test)]
 #[path = "app_design_tests.rs"]

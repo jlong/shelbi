@@ -94,6 +94,51 @@ pub enum ReviewOpenTarget {
         #[serde(default)]
         title: String,
     },
+    /// The task hands off a written result (its workflow says `produces:
+    /// result`, or reads as one and a result was saved): it opens straight
+    /// away, with no review slot and no Review agent, even when its status is
+    /// tagged `review` (`Plans/standalone-project-workflows.md` §3).
+    Result(ResultOpenInfo),
+}
+
+/// A result issue's review, as the hub keeps it: the issue and every saved
+/// round of its result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResultOpenInfo {
+    /// The issue as read from the issue store, for the title and the
+    /// description. `None` when the store couldn't produce it.
+    pub task: Option<Box<shelbi_state::IssueFile>>,
+    /// Every saved round, oldest first. Empty when none was handed off (a
+    /// card moved into review by hand).
+    pub rounds: Vec<ResultRound>,
+}
+
+/// One saved round of an issue's result (`shelbi_state::SavedResult`), as a
+/// client reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultRound {
+    /// 1 for the first handoff, then one more per bounce.
+    pub round: u32,
+    #[serde(default)]
+    pub outcome: shelbi_core::ResultOutcome,
+    /// URLs or `docs:` references, as the worker wrote them.
+    #[serde(default)]
+    pub links: Vec<String>,
+    /// The result's Markdown; its first line is the summary.
+    #[serde(default)]
+    pub body: String,
+    /// The workspace that handed it off.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    pub saved_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl ResultRound {
+    /// The first line of the body, without a leading heading or list mark.
+    pub fn summary(&self) -> &str {
+        shelbi_core::result::summary_line(&self.body)
+    }
 }
 
 /// One review-tagged workspace and the active task (if any) currently loaded
@@ -188,5 +233,29 @@ mod tests {
         // A field added later is missing from an older answer: it decodes.
         let older: ReviewOpenTarget = serde_json::from_str(r#"{"serving":{"slot":"rev-2"}}"#).unwrap();
         assert!(matches!(older, ReviewOpenTarget::Serving(ref i) if i.slot == "rev-2"));
+    }
+
+    #[test]
+    fn result_targets_round_trip() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z").unwrap().to_utc();
+        let target = ReviewOpenTarget::Result(ResultOpenInfo {
+            task: None,
+            rounds: vec![ResultRound {
+                round: 1,
+                outcome: shelbi_core::ResultOutcome::Failed,
+                links: vec!["docs:Plans/auth.md".into()],
+                body: "# Deploy failed\n\nRolled back.".into(),
+                workspace: Some("bravo".into()),
+                saved_at: at,
+            }],
+        });
+        let decoded: ReviewOpenTarget = serde_json::from_str(&serde_json::to_string(&target).unwrap()).unwrap();
+        assert_eq!(decoded, target);
+        let ReviewOpenTarget::Result(info) = decoded else { unreachable!() };
+        assert_eq!(info.rounds[0].summary(), "Deploy failed");
+        // Only the round and its time are required.
+        let bare: ResultRound =
+            serde_json::from_str(r#"{"round":2,"saved_at":"2026-12-22T10:00:00Z"}"#).unwrap();
+        assert_eq!(bare.outcome, shelbi_core::ResultOutcome::Succeeded);
     }
 }

@@ -358,6 +358,7 @@ mod tests {
             number: None,
             pr: None,
             review_path: None,
+            result: None,
         }
     }
 

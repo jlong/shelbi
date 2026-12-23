@@ -345,6 +345,57 @@ pub(crate) fn retry_pending_result_comments(project: &Project) {
     }
 }
 
+/// Whether `task_id`, on `workflow`, is reviewed as a result
+/// (`Plans/standalone-project-workflows.md` §3): its workflow says `produces:
+/// result`, or reads as one and a round was saved. Such an issue opens with no
+/// review slot and no Review agent, even when its status is tagged `review`.
+///
+/// An inferred result workflow with no saved round reviews as before, since
+/// its handoff may have pushed commits ([`decide_result_handoff`] never refuses
+/// one).
+pub fn is_result_issue(project_name: &str, workflow: &Workflow, task_id: &str) -> bool {
+    if !workflow.produces_no_branch() {
+        return false;
+    }
+    workflow.produces == Some(Produces::Result)
+        || shelbi_state::latest_result(project_name, task_id).is_ok_and(|r| r.is_some())
+}
+
+/// Every saved round of `task_id`'s result, as a client reads them, oldest
+/// first. A round that can't be read is left out (and logged) rather than
+/// hiding the rest.
+pub fn result_rounds(project_name: &str, task_id: &str) -> Vec<shelbi_app::source::ResultRound> {
+    match shelbi_state::list_results(project_name, task_id) {
+        Ok(rounds) => rounds.into_iter().map(client_round).collect(),
+        Err(e) => {
+            tracing::warn!(task = %task_id, error = %e, "couldn't read the issue's saved results");
+            Vec::new()
+        }
+    }
+}
+
+fn client_round(saved: shelbi_state::SavedResult) -> shelbi_app::source::ResultRound {
+    shelbi_app::source::ResultRound {
+        round: saved.round,
+        outcome: saved.result.outcome,
+        links: saved.result.links,
+        body: saved.result.body,
+        workspace: saved.workspace,
+        saved_at: saved.saved_at,
+    }
+}
+
+/// A result issue's review row: its latest round's outcome and summary.
+pub fn review_row_result(project_name: &str, task_id: &str) -> shelbi_app::view::ReviewRowResult {
+    match shelbi_state::latest_result(project_name, task_id).ok().flatten() {
+        Some(saved) => shelbi_app::view::ReviewRowResult {
+            outcome: Some(saved.result.outcome),
+            summary: saved.result.summary().to_string(),
+        },
+        None => shelbi_app::view::ReviewRowResult::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

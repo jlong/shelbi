@@ -114,7 +114,7 @@ fn resolve_review_slot(project_name: &str, project: &Project, task_id: &str) -> 
 
 /// The review panel's inputs and how to open a review-column task; the types
 /// live in `shelbi_app::source` so a project source can return them.
-pub use shelbi_app::source::{ReviewOpenInfo, ReviewOpenTarget};
+pub use shelbi_app::source::{ResultOpenInfo, ReviewOpenInfo, ReviewOpenTarget};
 
 /// Resolve the panel inputs for `task_id`. Errors when the task is not loaded on
 /// a review slot (the interface can't open yet).
@@ -232,6 +232,9 @@ fn substitute_slot_url(template: &str, ws: &shelbi_core::WorkspaceSpec) -> Strin
 /// review-column task (nothing to open or load).
 pub fn review_open_target(project_name: &str, task_id: &str) -> Result<ReviewOpenTarget> {
     let project = shelbi_state::load_project(project_name)?;
+    if let Some(info) = result_open_info(project_name, &project, task_id)? {
+        return Ok(ReviewOpenTarget::Result(info));
+    }
     if let Some(slot) = resolve_review_slot(project_name, &project, task_id)? {
         let info = review_open_info_for_slot(project_name, &project, task_id, &slot)?;
         return Ok(ReviewOpenTarget::Serving(info));
@@ -251,6 +254,31 @@ pub fn review_open_target(project_name: &str, task_id: &str) -> Result<ReviewOpe
     Ok(ReviewOpenTarget::Queued {
         title: tf.task.title.clone(),
     })
+}
+
+/// A result issue's review ([`crate::result_handoff::is_result_issue`]): the
+/// issue and its saved rounds. `None` for any other issue, or one that isn't
+/// in review. It needs no slot, so it is checked before one is looked for: a
+/// result issue opens the same way whether or not its status is tagged
+/// `review`.
+fn result_open_info(project_name: &str, project: &Project, task_id: &str) -> Result<Option<ResultOpenInfo>> {
+    let store = shelbi_state::resolve_issue_store(project_name, &project.issue_tracker)?;
+    let Some(tf) = store.get(task_id)? else {
+        return Ok(None);
+    };
+    if tf.task.column != Column::review() {
+        return Ok(None);
+    }
+    let Ok(workflow) = shelbi_state::load_task_workflow(project_name, project, &tf.task) else {
+        return Ok(None);
+    };
+    if !crate::result_handoff::is_result_issue(project_name, &workflow, task_id) {
+        return Ok(None);
+    }
+    Ok(Some(ResultOpenInfo {
+        rounds: crate::result_handoff::result_rounds(project_name, task_id),
+        task: Some(Box::new(tf)),
+    }))
 }
 
 /// Ensure the `role` content session for `task_id`'s review slot is spawned and
@@ -865,6 +893,78 @@ mod tests {
             ReviewOpenTarget::Queued { title } => assert_eq!(title, "Unassigned"),
             other => panic!("an unassigned review task is queued, got {other:?}"),
         }
+
+        match prev_home {
+            Some(h) => std::env::set_var("SHELBI_HOME", h),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A result issue opens from its result with no slot, even on a status
+    /// tagged `review` and pinned to a review slot: it is never loaded onto
+    /// one, and its sidebar row carries the latest round's summary
+    /// (`Plans/standalone-project-workflows.md` §3).
+    #[test]
+    fn a_result_issue_opens_from_its_result_and_never_takes_a_review_slot() {
+        let _lock = crate::test_lock::acquire();
+        let proj = format!("rres-{}", std::process::id());
+        let home = std::env::temp_dir().join(format!("shelbi-rres-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let prev_home = std::env::var("SHELBI_HOME").ok();
+        std::env::set_var("SHELBI_HOME", &home);
+
+        shelbi_state::save_project(&demo_project(&proj)).unwrap();
+        let path = shelbi_state::workflow_path(&proj, "deploy").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "name: deploy\nproduces: result\nstatuses:\n  \
+             - { id: in-progress, owner: agent, agent: developer }\n  \
+             - { id: review, owner: user, tags: [review] }\n  - { id: done, owner: user }\n",
+        )
+        .unwrap();
+        let mut task = task_on("t-res", "Deploy v1.8.2", Some("review-1"), Column::review());
+        task.workflow = Some("deploy".into());
+        shelbi_state::save_task(&proj, &task, "Ship it.").unwrap();
+
+        // No round yet (a hand move into review): still a result review.
+        match review_open_target(&proj, "t-res").unwrap() {
+            ReviewOpenTarget::Result(info) => {
+                assert!(info.rounds.is_empty());
+                assert_eq!(info.task.unwrap().task.title, "Deploy v1.8.2");
+            }
+            other => panic!("expected Result, got {other:?}"),
+        }
+
+        let failed = shelbi_core::IssueResult::parse("---\noutcome: failed\n---\nHealth checks failed.\n").unwrap();
+        let fixed = shelbi_core::IssueResult::parse(
+            "---\nlinks:\n  - docs:Plans/auth.md\n---\nDeployed v1.8.2 to production.\n\nHealth checks pass.\n",
+        )
+        .unwrap();
+        shelbi_state::save_result(&proj, "t-res", Some("alpha"), &failed).unwrap();
+        shelbi_state::save_result(&proj, "t-res", Some("alpha"), &fixed).unwrap();
+        match review_open_target(&proj, "t-res").unwrap() {
+            ReviewOpenTarget::Result(info) => {
+                let rounds: Vec<_> = info.rounds.iter().map(|r| (r.round, r.outcome)).collect();
+                assert_eq!(
+                    rounds,
+                    [(1, shelbi_core::ResultOutcome::Failed), (2, shelbi_core::ResultOutcome::Succeeded)]
+                );
+                assert_eq!(info.rounds[1].links, ["docs:Plans/auth.md"]);
+                assert_eq!(info.rounds[1].workspace.as_deref(), Some("alpha"));
+            }
+            other => panic!("expected Result, got {other:?}"),
+        }
+
+        let row = crate::result_handoff::review_row_result(&proj, "t-res");
+        assert_eq!(row.line(), "✓ Deployed v1.8.2 to production.");
+
+        // The slot load refuses it before touching anything.
+        let err = crate::load::load_review_task_locked(&proj, "t-res", "review-1", crate::offline::StartedBy::User)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("opens without a review workspace"), "{err}");
 
         match prev_home {
             Some(h) => std::env::set_var("SHELBI_HOME", h),

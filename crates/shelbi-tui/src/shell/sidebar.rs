@@ -196,6 +196,8 @@ enum Row {
         /// A pending (or failed) bump of the task, in place of the branch:
         /// its note and whether it still waits (`bump-queued-review`).
         bump: Option<(String, bool)>,
+        /// A result issue's outcome and summary, in place of the branch.
+        result: Option<shelbi_app::view::ReviewRowResult>,
         target: RowTarget,
     },
 }
@@ -1018,8 +1020,10 @@ fn build_rows(model: &SidebarModel) -> Vec<Row> {
                 branch,
                 location,
                 state,
+                result,
             } => Row::Review {
                 bump: model.bump_for(&task_id).map(|b| (b.row_note(), b.is_waiting())),
+                result,
                 title,
                 branch,
                 location,
@@ -1160,6 +1164,7 @@ fn render_row(row: &Row, selected: bool, focused: bool, width: usize, bump_frame
             state,
             note,
             bump,
+            result,
             ..
         } => {
             let dec = state.decoration();
@@ -1212,6 +1217,15 @@ fn render_row(row: &Row, selected: bool, focused: bool, width: usize, bump_frame
                     Line::from(Span::styled(
                         format!("{BRANCH_INDENT}{mark} {}", truncate_ellipsis(text, room)),
                         Style::default().fg(color),
+                    ))
+                }
+                // A result issue: its outcome and summary where the branch goes.
+                (None, None) if result.is_some() => {
+                    let r = result.as_ref().expect("checked");
+                    let room = width.saturating_sub(BRANCH_INDENT.len());
+                    Line::from(Span::styled(
+                        format!("{BRANCH_INDENT}{}", truncate_ellipsis(&r.line(), room)),
+                        Style::default().fg(crate::overlay::result_review::outcome_color(r.outcome)),
                     ))
                 }
                 (None, None) => Line::from(Span::styled(
@@ -1546,6 +1560,7 @@ mod tests {
             number: None,
             pr: None,
             review_path: None,
+            result: None,
         }
     }
 

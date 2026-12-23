@@ -410,6 +410,16 @@ pub(crate) fn load_review_task_locked(
         .get(task_id)?
         .ok_or_else(|| Error::Other(format!("issue `{task_id}` not found")))?;
 
+    // Guard: a result issue has nothing for a review slot to serve. Its review
+    // opens from its result, with no workspace and no Review agent.
+    if shelbi_state::load_task_workflow(project_name, &project, &tf.task)
+        .is_ok_and(|wf| crate::result_handoff::is_result_issue(project_name, &wf, task_id))
+    {
+        return Err(Error::Other(format!(
+            "`{task_id}` hands off a result, so its review opens without a review workspace"
+        )));
+    }
+
     // Guard: this task is already assigned to a review slot *other than* the
     // target. A race (the auto-loader placed it between a human opening the
     // confirm and pressing Enter) must not re-dispatch it onto a *second*
@@ -583,7 +593,10 @@ pub(crate) fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Res
         .filter(|tf| {
             let workflow = shelbi_state::load_task_workflow(project_name, &project, &tf.task)
                 .unwrap_or_else(|_| shelbi_core::default_workflow());
+            // A result issue is reviewed from its result, with no slot, even
+            // in a status tagged `review`.
             status_routes_to_review(&workflow, tf.task.column.as_str())
+                && !crate::result_handoff::is_result_issue(project_name, &workflow, &tf.task.id)
         })
         .collect();
     // Idle review slots in declaration order (never lists a dev slot). One on
@@ -2298,6 +2311,42 @@ pub(crate) mod tests {
         assert!(shelbi_state::review_load_failures("demo").unwrap().is_empty());
         // Untouched on the dev slot.
         let after = shelbi_state::load_task("demo", "t-untagged").unwrap();
+        assert_eq!(after.task.assigned_to.as_deref(), Some("alpha"));
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A result issue in a `review`-tagged status is never auto-loaded: its
+    /// review needs no slot. A `changes` issue beside it in the same status is
+    /// (the attempt fails at dispatch here, which records it).
+    #[test]
+    fn autoload_leaves_a_result_issue_off_the_review_slots() {
+        let _g = crate::test_lock::acquire();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        shelbi_state::save_project(&tagged_project()).unwrap();
+        shelbi_state::scaffold_project_statuses("demo").unwrap();
+        shelbi_state::scaffold_project_workflow("demo").unwrap();
+        let path = shelbi_state::workflow_path("demo", "deploy").unwrap();
+        std::fs::write(
+            &path,
+            "name: deploy\nproduces: result\nstatuses:\n  \
+             - { id: in-progress, owner: agent, agent: developer }\n  \
+             - { id: review, owner: user, tags: [review] }\n  - { id: done, owner: user }\n",
+        )
+        .unwrap();
+        let mut result_task = review_task("t-result", "alpha");
+        result_task.workflow = Some("deploy".into());
+        shelbi_state::save_task("demo", &result_task, "body").unwrap();
+        shelbi_state::save_task("demo", &review_task("t-changes", "alpha"), "body").unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        assert!(autoload_review_queue_at("demo", now).unwrap().is_empty());
+        let failures = shelbi_state::review_load_failures("demo").unwrap();
+        assert!(!failures.contains_key("t-result"), "never attempted: {failures:?}");
+        assert!(failures.contains_key("t-changes"), "the changes issue was attempted: {failures:?}");
+        let after = shelbi_state::load_task("demo", "t-result").unwrap();
         assert_eq!(after.task.assigned_to.as_deref(), Some("alpha"));
 
         std::env::remove_var("SHELBI_HOME");

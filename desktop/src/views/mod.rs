@@ -146,6 +146,7 @@ pub mod properties;
 pub mod project_menu;
 pub mod reminders;
 pub mod remote_session;
+pub mod result_review;
 pub mod review;
 pub mod tab_bar;
 pub mod tab_drag;

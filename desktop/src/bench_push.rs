@@ -213,6 +213,7 @@ fn sidebar_model() -> SidebarModel {
         number: None,
         pr: None,
         review_path: None,
+        result: None,
     }];
     m.board_loading = false;
     m

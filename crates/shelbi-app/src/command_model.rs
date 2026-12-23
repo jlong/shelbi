@@ -371,6 +371,7 @@ mod tests {
             number: None,
             pr: None,
             review_path: None,
+            result: None,
         }];
         s.board_loading = false;
         s.zen_mode = shelbi_state::ZenModeState::On;

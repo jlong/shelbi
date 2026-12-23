@@ -111,6 +111,7 @@ fn sidebar_model_round_trips() {
             number: Some(401),
             pr: None,
             review_path: None,
+            result: None,
         }],
         config_error: Some("bad yaml".into()),
         board_loading: true,

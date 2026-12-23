@@ -85,6 +85,18 @@ pub enum OverlayEvent {
     OrchestratorSwitched(String),
     /// The load menu's pick, for the pane it was opened for.
     LoadPane(shelbi_app::panes::LaunchKind),
+    /// A result review's Accept (confirmed first when the result failed).
+    ResultAccept { task_id: String },
+    /// A result review's Send Back…: ask for the reason.
+    ResultSendBack { task_id: String },
+    /// A result review's Open Workspace: show this workspace.
+    ResultOpenWorkspace(String),
+    /// A result's `docs:` link: the Documentation, at this path.
+    OpenDocPath(String),
+    /// A result's link that is neither a URL nor a doc: copy it.
+    CopyText(String),
+    /// A result review's More: the issue's description, in its place.
+    ResultShowDescription,
 }
 
 /// The overlay currently drawn over the main area, with its runtime state.
@@ -136,6 +148,9 @@ pub enum ActiveOverlay {
     /// ([`crate::kanban::render_task_popover_into`]) so the board and the review
     /// show the same box; it owns its own copy of the task so the review content
     /// session keeps running underneath.
+    /// A result issue's review: the result card, where the diff would be
+    /// (`Plans/standalone-project-workflows.md` §3).
+    ResultReview(Box<overlay::result_review::ResultCard>),
     TaskDescription {
         /// Both the task and the keymaps are large; boxing them keeps the other
         /// `ActiveOverlay` variants from paying this variant's size. The keymaps
@@ -314,6 +329,19 @@ impl ActiveOverlay {
         }
     }
 
+    /// Open the result card for `review`.
+    pub fn result_review(review: shelbi_app::review::result::ResultReview) -> Self {
+        ActiveOverlay::ResultReview(Box::new(overlay::result_review::ResultCard::new(review)))
+    }
+
+    /// The result card, when it is the overlay up.
+    pub fn result_card_mut(&mut self) -> Option<&mut overlay::result_review::ResultCard> {
+        match self {
+            ActiveOverlay::ResultReview(card) => Some(card),
+            _ => None,
+        }
+    }
+
     /// Replace the palette's entry list on a background refresh (no-op for the
     /// other overlays).
     pub fn refresh_palette(&mut self, entries: Vec<Entry>) {
@@ -383,6 +411,10 @@ impl ActiveOverlay {
             ActiveOverlay::OrchestratorSwitch(dialog) => switch_event(dialog.handle_key(ev)),
             ActiveOverlay::Launch(screen) => OverlayEvent::Launch(screen.handle_key(ev)),
             ActiveOverlay::ConnectRemote(dialog) => connect_event(dialog.handle_key(ev)),
+            ActiveOverlay::ResultReview(card) => {
+                let effect = card.handle_key(ev);
+                result_event(card.review().task_id(), effect)
+            }
             ActiveOverlay::TaskDescription { scroll, task, .. } => {
                 // The popover is read-only here: Esc/q close it, j/k and the page
                 // chords scroll the body. The board's move / open-workspace
@@ -511,6 +543,10 @@ impl ActiveOverlay {
             // Both track the pointer themselves (their rows light under it).
             ActiveOverlay::Launch(screen) => OverlayEvent::Launch(screen.handle_mouse(m)),
             ActiveOverlay::ConnectRemote(dialog) => connect_event(dialog.handle_mouse(m)),
+            ActiveOverlay::ResultReview(card) => {
+                let effect = card.handle_mouse(m);
+                result_event(card.review().task_id(), effect)
+            }
             _ => OverlayEvent::Stay,
         }
     }
@@ -551,6 +587,8 @@ impl ActiveOverlay {
             // The same 80%×80% centered box the board's task popover uses, so
             // the review and the board show the task at the identical size.
             ActiveOverlay::TaskDescription { .. } => crate::kanban::popover_rect(area),
+            // The board's popover size: the card reads like the task's.
+            ActiveOverlay::ResultReview(_) => crate::kanban::popover_rect(area),
         }
     }
 
@@ -597,6 +635,7 @@ impl ActiveOverlay {
             ActiveOverlay::OrchestratorSwitch(dialog) => dialog.render(f, rect),
             ActiveOverlay::Launch(screen) => screen.render(f.buffer_mut(), rect),
             ActiveOverlay::ConnectRemote(dialog) => dialog.render(f, rect),
+            ActiveOverlay::ResultReview(card) => card.render(f, rect),
             ActiveOverlay::TaskDescription {
                 task,
                 scroll,
@@ -706,6 +745,23 @@ fn feedback_event(step: overlay::feedback::Step) -> OverlayEvent {
 
 
 /// What a palette step asks of the shell.
+/// The event a result card's `effect` asks the shell for.
+fn result_event(task_id: &str, effect: shelbi_app::review::result::ResultEffect) -> OverlayEvent {
+    use shelbi_app::review::result::{LinkTarget, ResultEffect};
+    let task_id = task_id.to_string();
+    match effect {
+        ResultEffect::None => OverlayEvent::Stay,
+        ResultEffect::Back => OverlayEvent::Close,
+        ResultEffect::Accept => OverlayEvent::ResultAccept { task_id },
+        ResultEffect::SendBack => OverlayEvent::ResultSendBack { task_id },
+        ResultEffect::OpenWorkspace(name) => OverlayEvent::ResultOpenWorkspace(name),
+        ResultEffect::OpenLink(LinkTarget::Url(url)) => OverlayEvent::OpenUrl(url),
+        ResultEffect::OpenLink(LinkTarget::Doc(path)) => OverlayEvent::OpenDocPath(path),
+        ResultEffect::OpenLink(LinkTarget::Text(text)) => OverlayEvent::CopyText(text),
+        ResultEffect::ShowDescription => OverlayEvent::ResultShowDescription,
+    }
+}
+
 fn palette_event(step: overlay::palette::PaletteStep) -> OverlayEvent {
     use overlay::palette::{MenuAction, PaletteStep};
     match step {
@@ -814,6 +870,14 @@ mod tests {
                 shelbi_app::launch::RecentRemotes::at("/tmp/shelbi-overlay-tests-recent.json"),
                 false,
             ),
+            ActiveOverlay::result_review(shelbi_app::review::result::ResultReview::new(
+                shelbi_app::review::result::ResultInfo {
+                    task_id: "t-1".into(),
+                    title: "Deploy".into(),
+                    task: None,
+                    rounds: Vec::new(),
+                },
+            )),
         ]
     }
 
@@ -979,6 +1043,7 @@ mod tests {
             ActiveOverlay::TaskDescription { .. } => "task-description",
             ActiveOverlay::ConnectRemote(_) => "connect-remote",
             ActiveOverlay::Launch(_) => "launch-screen",
+            ActiveOverlay::ResultReview(_) => "result-review",
         }
     }
 
@@ -988,7 +1053,7 @@ mod tests {
     fn every_overlay_draws_the_shared_dialog_border() {
         let names: std::collections::BTreeSet<_> = every_overlay().iter().map(overlay_name).collect();
         // Every variant but the launch screen ([`launch_overlay`]).
-        assert_eq!(names.len(), 13, "every variant is in every_overlay(): {names:?}");
+        assert_eq!(names.len(), 14, "every variant is in every_overlay(): {names:?}");
         for (w, h) in [(100, 30), (60, 20), (120, 40)] {
             for mut ov in every_overlay() {
                 let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -1241,6 +1306,7 @@ mod tests {
                 number: None,
                 pr: None,
                 review_path: None,
+                result: None,
             }],
             config_error: None,
             board_loading: false,

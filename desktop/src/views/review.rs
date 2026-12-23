@@ -184,6 +184,10 @@ impl ReviewOps for LiveOps {
                 let slots = self.project.source.review_slots()?;
                 Ok(ReviewTarget::Queued { title, slots })
             }
+            // A result issue: its card, with no slot to load it onto.
+            ReviewOpenTarget::Result(info) => Ok(ReviewTarget::Result(Box::new(
+                shelbi_app::review::result::ResultInfo::from_open(task, info),
+            ))),
         }
     }
 
@@ -2389,6 +2393,7 @@ pub(crate) mod tests {
             number: None,
             pr: None,
             review_path: None,
+            result: None,
         }
     }
 
