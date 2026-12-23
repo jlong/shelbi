@@ -320,7 +320,7 @@ pub fn run_edge_commands(
 ) -> Result<()> {
     match workflow.transition(from, to) {
         Some(edge) if !edge.run.is_empty() || edge.ready.is_some() => {
-            run_shell_commands(project, task, edge)
+            run_shell_commands(project, task, workflow, edge)
         }
         _ => Ok(()),
     }
@@ -466,7 +466,7 @@ fn run_transition_actions(
     // git side-effects done, exactly as a mid-list action failure would).
     if let Some(transition) = workflow.transition(from, to) {
         if !transition.run.is_empty() || transition.ready.is_some() {
-            run_shell_commands(project, task, transition).map_err(|e| (None, e))?;
+            run_shell_commands(project, task, workflow, transition).map_err(|e| (None, e))?;
         }
     }
 
@@ -498,11 +498,31 @@ fn resolve_effective_target(
 /// `shelbi_ssh::run` waits for each command to exit, so a long-running
 /// server must background itself; the `ready` probe is what confirms it is
 /// actually serving.
+///
+/// A workflow that says `produces: result` runs them on the hub instead, in
+/// the project's folder, with the issue's saved result in `$SHELBI_RESULT`
+/// (see [`result_env`]): its workspace may have moved on to another issue by
+/// the time the card is accepted, and the result is what the commands act on.
 fn run_shell_commands(
     project: &Project,
     task: &Issue,
+    workflow: &Workflow,
     transition: &shelbi_core::Transition,
 ) -> Result<()> {
+    if workflow.produces == Some(shelbi_core::Produces::Result) {
+        let (host, folder, result, machine) = result_env(project, task)?;
+        let folder = folder.to_string_lossy().into_owned();
+        let env = TransitionEnv {
+            project: &project.name,
+            slot: None,
+            task: &task.id,
+            branch: None,
+            worktree: &folder,
+            machine: &machine,
+            result: result.as_deref(),
+        };
+        return run_commands_in(&host, &env, task, transition);
+    }
     // Resolve the worktree/host/slot from the task's assigned workspace.
     // A transition with commands but no assignment can't know *where* to
     // run — surface that rather than silently running on the hub.
@@ -534,19 +554,49 @@ fn run_shell_commands(
 
     let env = TransitionEnv {
         project: &project.name,
-        slot,
+        slot: Some(slot),
         task: &task.id,
-        branch: &branch,
+        branch: Some(&branch),
         worktree: &worktree,
         machine: &workspace.machine,
+        result: None,
     };
+    run_commands_in(&host, &env, task, transition)
+}
 
+/// Where a `produces: result` workflow's `run:` commands run, and with what:
+/// the hub's host, the project's folder on it, the saved result's path (none
+/// before the first round is saved) and the hub machine's name.
+fn result_env(project: &Project, task: &Issue) -> Result<(Host, std::path::PathBuf, Option<String>, String)> {
+    let machine = project
+        .machines
+        .iter()
+        .find(|m| matches!(m.kind, shelbi_core::MachineKind::Local))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "task `{}`'s workflow runs its `run:` commands in the project's folder on the hub, \
+                 and project `{}` has no local machine",
+                task.id, project.name
+            ))
+        })?;
+    let result = shelbi_state::latest_result(&project.name, &task.id)?
+        .map(|saved| saved.path.to_string_lossy().into_owned());
+    Ok((machine.host(), machine.work_dir.clone(), result, machine.name.clone()))
+}
+
+/// Run `transition`'s `run:` commands, then poll its `ready` probe, in `env`.
+fn run_commands_in(
+    host: &Host,
+    env: &TransitionEnv<'_>,
+    task: &Issue,
+    transition: &shelbi_core::Transition,
+) -> Result<()> {
     for cmd in &transition.run {
         tracing::info!(
             task = %task.id, from = %transition.from, to = %transition.to,
             command = %cmd, "transition run"
         );
-        let out = shelbi_ssh::run(&host, ["sh", "-c", &env.script(cmd)]).map_err(Error::Io)?;
+        let out = shelbi_ssh::run(host, ["sh", "-c", &env.script(cmd)]).map_err(Error::Io)?;
         if !out.status.success() {
             // Short-circuit: mirror the git-action failure contract.
             return Err(Error::Command {
@@ -558,7 +608,7 @@ fn run_shell_commands(
     }
 
     if let Some(probe) = &transition.ready {
-        wait_ready(&host, &env, probe, transition.ready_timeout_or_default())?;
+        wait_ready(host, env, probe, transition.ready_timeout_or_default())?;
     }
 
     Ok(())
@@ -572,11 +622,17 @@ struct TransitionEnv<'a> {
     /// `shelbi` command in `run:` acts on it, never on whatever project the
     /// daemon's own environment happened to name.
     project: &'a str,
-    slot: u32,
+    /// The workspace's slot (`SLOT`). `None` on the hub for a result workflow.
+    slot: Option<u32>,
     task: &'a str,
-    branch: &'a str,
+    /// `None` for a result workflow, which hands off no branch.
+    branch: Option<&'a str>,
+    /// The directory the commands run in: the worktree, or the project's
+    /// folder for a result workflow.
     worktree: &'a str,
     machine: &'a str,
+    /// The saved result's path (`SHELBI_RESULT`), for a result workflow.
+    result: Option<&'a str>,
 }
 
 impl TransitionEnv<'_> {
@@ -587,21 +643,28 @@ impl TransitionEnv<'_> {
     /// metacharacters can't break out of the assignment.
     fn script(&self, command: &str) -> String {
         let esc = shelbi_core::shell_escape;
-        format!(
+        let mut exports = format!(
             "export SHELBI_PROJECT={project}\n\
-             export SHELBI_SESSION={session}\n\
-             export SLOT={slot}\n\
-             export SHELBI_TASK={task}\n\
-             export SHELBI_BRANCH={branch}\n\
+             export SHELBI_SESSION={session}\n",
+            project = esc(self.project),
+            session = esc(&format!("shelbi-{}", self.project)),
+        );
+        if let Some(slot) = self.slot {
+            exports.push_str(&format!("export SLOT={slot}\n"));
+        }
+        exports.push_str(&format!("export SHELBI_TASK={}\n", esc(self.task)));
+        if let Some(branch) = self.branch {
+            exports.push_str(&format!("export SHELBI_BRANCH={}\n", esc(branch)));
+        }
+        if let Some(result) = self.result {
+            exports.push_str(&format!("export {}={}\n", shelbi_core::RESULT_ENV_VAR, esc(result)));
+        }
+        format!(
+            "{exports}\
              export SHELBI_WORKTREE={worktree}\n\
              export SHELBI_MACHINE={machine}\n\
              cd {worktree} || exit 1\n\
              {command}",
-            project = esc(self.project),
-            session = esc(&format!("shelbi-{}", self.project)),
-            slot = self.slot,
-            task = esc(self.task),
-            branch = esc(self.branch),
             worktree = esc(self.worktree),
             machine = esc(self.machine),
             command = command,

@@ -217,10 +217,54 @@ transitions:
   - { from: in-progress, to: canceled, actions: [delete_branch] }
 ```
 
-A worker on this workflow writes the ready marker with no commits ahead of the
-base. The card moves to review with no PR and no branch on origin, and moving it
-to done merges nothing. If the worker does commit, those commits are still
-pushed at handoff.
+A worker on this workflow hands off a written result instead of commits. The
+card moves to review with no PR and no branch on origin, and moving it to done
+merges nothing.
+
+#### The result
+
+Before its ready marker, the worker writes `.shelbi/result.md` in its
+workspace. The dispatch prompt asks for it, so the agent's instructions don't
+need to:
+
+```markdown
+---
+outcome: succeeded            # succeeded | failed | partial
+links:
+  - https://status.example.com/deploys/812
+  - docs:Plans/auth.md
+---
+Deployed v1.8.2 to production. Health checks pass.
+
+- Previous version: v1.8.1 (roll back with `make rollback`)
+```
+
+The first line is the summary. The frontmatter is optional, and `outcome`
+defaults to `succeeded`. Long writing belongs in the project's
+[docs](/docs/concepts/docs); link to it from the result.
+
+At handoff the hub:
+
+1. **Checks it.** A workflow that says `produces: result` refuses the handoff
+   when there is no result (`no-result`), when it can't be read
+   (`invalid-result`), or when the workspace has changed files or commits
+   (`unexpected-changes`). The card stays in progress with the marker in place,
+   and the worker gets one message per reason saying what to fix. Nothing is
+   deleted. A workflow that is only *worked out* to be a result workflow is
+   asked for a result but never refused, and any commits its worker makes are
+   still pushed.
+2. **Saves it** at `~/.shelbi/projects/<name>/results/<issue>/<n>.md`, one file
+   per round, so an issue sent back keeps every round. `shelbi issue result`
+   prints it.
+3. **Posts it as a comment** when the issue lives in GitHub or Linear. If the
+   tracker can't be reached, the hub retries every few minutes and the handoff
+   goes ahead anyway. A comment is as public as the issue, and the prompt warns
+   the worker. An issue kept on Shelbi's own board (an untracked workflow's)
+   keeps its result on the hub.
+4. **Moves the card** to the workflow's review status. A workflow with no
+   review status sends a `succeeded` result straight to done. A `failed` or
+   `partial` one stays in progress, and a `result ... status=needs-attention`
+   line on [`events.log`](/docs/concepts/events-log) tells the orchestrator.
 
 ### run, ready, and teardown
 
@@ -234,7 +278,11 @@ server, warm a cache — and undo it on exit.
   short-circuit contract: the first non-zero exit aborts the edge. On a
   [hand move](#moving-a-card-by-hand) into a done or archived status along an
   edge that doesn't merge, they run **before** the move instead, so a failed
-  deploy keeps the card where it was.
+  deploy keeps the card where it was. On a
+  workflow that says `produces: result` they run on the hub instead, in the
+  project's folder, with the issue's saved [result](#the-result) in
+  `$SHELBI_RESULT`, because the workspace may have moved on to another issue
+  by the time the card is accepted.
 - **`ready`** is a single command polled until it exits 0, after `run`
   finishes. Use it to block until a server the `run` step launched actually
   answers. `ready_timeout` (seconds, default `90`) caps the wait; a timeout
@@ -419,9 +467,9 @@ What this workflow's issues hand off for review:
 
 - `changes`: changes to the project's files. The worker commits on a branch,
   and the handoff needs those commits.
-- `result`: a written result, with no branch, commit, PR, or merge. The handoff
-  needs no commits. Use it for research, planning, and other work that lands
-  outside the repo.
+- `result`: a written [result](#the-result), with no branch, commit, PR, or
+  merge. The handoff needs a result and no changes. Use it for research,
+  planning, deployments, and other work that lands outside the repo.
 
 ```yaml
 # workflows/research.yaml

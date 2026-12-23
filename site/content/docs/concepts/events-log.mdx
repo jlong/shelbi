@@ -95,6 +95,29 @@ carries:
   `actions=skipped` (the move ran with `--skip-transition-actions`), and
   `pr=<n> sha=<oid>` on `poller:github-merge-reconcile` lines.
 
+### Results
+
+An issue on a workflow that
+[produces a result](/docs/configuration/workflow#the-result) hands off
+`.shelbi/result.md` instead of commits. Each thing the hub does with it writes
+one line:
+
+```
+<rfc3339-timestamp> result project=<name> task=<id> workspace=<name> status=<status> [round=<n>] [outcome=<o>] [reason=<r>]
+```
+
+- `status=saved`: round `<n>` was saved, with its `outcome=`, and the card moves on.
+- `status=refused`: the handoff was refused, with `reason=no-result`,
+  `invalid-result` or `unexpected-changes`. Written once per reason; the card
+  waits in progress and the worker was told what to fix.
+- `status=needs-attention`: a `failed` or `partial` result on a workflow with no
+  review status (`reason=not-succeeded`), or any result on one with no done
+  status either (`reason=no-done-status`). The card stays in progress for the
+  orchestrator to decide.
+- `status=comment-posted` / `status=comment-failed`: posting round `<n>` to the
+  issue in its tracker. A failure is retried every few minutes and never holds
+  the handoff.
+
 ### Board rules
 
 On a project with [board rules](/docs/configuration/project#board-rules), an issue

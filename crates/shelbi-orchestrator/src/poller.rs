@@ -293,6 +293,9 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
     let mut next_opencode_archive: Option<Instant> = None;
     // When to next check the Codex event queue for a stall.
     let mut next_event_stall_check: Option<Instant> = None;
+    // When to next retry results whose tracker comment failed. `None` is due
+    // now, so a restart posts what an outage left behind.
+    let mut next_result_comment_retry: Option<Instant> = None;
 
     // External-issue reconcile state. Project-wide (one tracker per project), so
     // it lives on the supervisor tick. Holds the poll watermark + last-seen
@@ -468,6 +471,11 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
                 // records what was reported); a cheap no-op without a queue.
                 maybe_check_event_stall(&project, &mut next_event_stall_check);
 
+                // Results whose tracker comment failed at handoff (an outage,
+                // a rate limit): post them now. A cheap directory read when
+                // nothing is pending; its own slow cadence otherwise.
+                maybe_retry_result_comments(&project, &mut next_result_comment_retry);
+
                 // Scoped CI poll: for every in-review PR, sample its checks and
                 // emit a `ci` state-change on a pass/fail transition so CI flows
                 // through the same follower/reaction path as any other event.
@@ -557,6 +565,21 @@ fn maybe_check_event_stall(project: &Project, next_check: &mut Option<Instant>) 
     if let Err(e) = crate::wake::sync_event_stall_status(&project.name, chrono::Utc::now()) {
         tracing::debug!(project = %project.name, error = %e, "event-stall check failed");
     }
+}
+
+/// Run [`crate::result_handoff::retry_pending_result_comments`] on its own
+/// cadence ([`crate::result_handoff::RESULT_COMMENT_RETRY`]), and only while the
+/// hub looks online.
+fn maybe_retry_result_comments(project: &Project, next_check: &mut Option<Instant>) {
+    let now = Instant::now();
+    if next_check.is_some_and(|due| now < due) {
+        return;
+    }
+    *next_check = Some(now + crate::result_handoff::RESULT_COMMENT_RETRY);
+    if shelbi_state::results::pending_comments(&project.name).is_empty() || !online_probe() {
+        return;
+    }
+    crate::result_handoff::retry_pending_result_comments(project);
 }
 
 /// One workspace's persistent poll loop. Drives [`poll_one`] every
@@ -3335,6 +3358,17 @@ pub(crate) fn maybe_apply_ready_handoff(
             let workflow = shelbi_state::load_task_workflow(&project.name, project, &tf.task)
                 .unwrap_or_else(|_| default_workflow());
             let from_status = resolve_current_status_id(&workflow, Column::in_progress());
+            // A result workflow hands off `.shelbi/result.md` instead of
+            // commits. Read and check it first: a workflow that says `produces:
+            // result` refuses a handoff without one (or with changed files),
+            // and the result's outcome decides where a workflow with no review
+            // status goes. `None` for a workflow that hands off changes.
+            let handed_result = match crate::result_handoff::check_result_handoff(
+                project, workspace, machine, host, &workflow, &tf.task, &task_id,
+            ) {
+                crate::result_handoff::ResultCheck::Proceed(r) => r,
+                crate::result_handoff::ResultCheck::Hold => return true,
+            };
             // `is_merge_edge_advance` is true only when there is NO handoff
             // status and we're auto-advancing straight to a terminal status
             // along a `merge`-firing edge. In that case the merge is
@@ -3357,6 +3391,21 @@ pub(crate) fn maybe_apply_ready_handoff(
             } else if let Some(edge) = workflow.outgoing_merge_transitions(&from_status).first() {
                 tracing::info!(workspace = %workspace.name, task = %task_id, from = %from_status, to = %edge.to, "workflow declares no handoff status; auto-advancing along merge transition");
                 (edge.to.clone(), true)
+            } else if let Some(result) = &handed_result {
+                // A result with no review status to wait in: a success is the
+                // end of the issue; anything else stays in progress for the
+                // orchestrator, with the result saved and the marker consumed.
+                match workflow.statuses.iter().find(|s| s.category == StatusCategory::Done) {
+                    Some(done) if result.outcome == shelbi_core::ResultOutcome::Succeeded => {
+                        tracing::info!(workspace = %workspace.name, task = %task_id, to = %done.id, "workflow declares no handoff status; a succeeded result goes to done");
+                        (done.id.clone(), false)
+                    }
+                    done => {
+                        let reason = if done.is_some() { "not-succeeded" } else { "no-done-status" };
+                        hold_unsucceeded_result(project, workspace, machine, host, &tf, result, reason, &marker);
+                        return true;
+                    }
+                }
             } else {
                 tracing::warn!(workspace = %workspace.name, task = %task_id, "workflow declares no handoff status and no merge transition out of the active status; clearing ready marker");
                 if let Err(e) = shelbi_state::append_marker_skipped_event(
@@ -3439,6 +3488,23 @@ pub(crate) fn maybe_apply_ready_handoff(
             // earlier integration push, and before the edge's actions below,
             // which may run a `merge` that consults it.
             crate::zen_flow::forget_superseded(&project.name, &task_id);
+
+            // Save the result before the edge's actions, so a `run:` command on
+            // it reads the saved file (`SHELBI_RESULT`). Saving is idempotent
+            // per round, so a retry after a failed move reuses it. A failed
+            // save holds the handoff: the hub's copy is the record of the work.
+            let saved_result = match &handed_result {
+                Some(result) => {
+                    match crate::result_handoff::save_handoff_result(project, &tf, &workspace.name, result) {
+                        Ok(saved) => Some(saved),
+                        Err(e) => {
+                            tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "saving the handed-off result failed; leaving the marker in place");
+                            return true;
+                        }
+                    }
+                }
+                None => None,
+            };
 
             // Handoff-less workflow advancing straight to a terminal status
             // along a `merge` edge: the integration is load-bearing and must
@@ -3664,6 +3730,14 @@ pub(crate) fn maybe_apply_ready_handoff(
                 detach_workspace_worktree_after_handoff(workspace, machine, host, &task_id);
             }
 
+            if let Some(saved) = &saved_result {
+                crate::result_handoff::post_result_comment(project, &task_id, &workspace.name, saved.round, true);
+                crate::result_handoff::clear_worktree_result(
+                    host,
+                    &crate::workspace::workspace_worktree(machine, workspace),
+                );
+            }
+
             tracing::info!(workspace = %workspace.name, task = %task_id, to = %to_status, "advanced task via ready marker");
 
             // Close the dev session on completion (spec §16). Best-effort and
@@ -3758,6 +3832,48 @@ pub(crate) fn maybe_apply_ready_handoff(
         tracing::warn!(workspace = %workspace.name, error = %e, "clear_ready_marker failed");
     }
     true
+}
+
+/// A result that didn't succeed (or any result, on a workflow with no done
+/// status either), on a workflow with no review status to wait in: save it
+/// (and post it), tell the orchestrator with a `result status=needs-attention`
+/// line, and consume the marker. The card stays in progress and the worker's
+/// pane stays open, so the orchestrator decides what comes next. A failed save
+/// leaves the marker to retry.
+#[allow(clippy::too_many_arguments)]
+fn hold_unsucceeded_result(
+    project: &Project,
+    workspace: &shelbi_core::WorkspaceSpec,
+    machine: &shelbi_core::Machine,
+    host: &shelbi_core::Host,
+    tf: &shelbi_state::IssueFile,
+    result: &shelbi_core::IssueResult,
+    reason: &str,
+    marker: &std::path::Path,
+) {
+    let task_id = tf.task.id.as_str();
+    let saved = match crate::result_handoff::save_handoff_result(project, tf, &workspace.name, result) {
+        Ok(saved) => saved,
+        Err(e) => {
+            tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "saving the handed-off result failed; leaving the marker in place");
+            return;
+        }
+    };
+    if let Err(e) = shelbi_state::append_result_event(
+        &project.name,
+        task_id,
+        &workspace.name,
+        "needs-attention",
+        Some(saved.round),
+        Some(result.outcome.as_str()),
+        Some(reason),
+    ) {
+        tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "append_result_event failed");
+    }
+    crate::result_handoff::post_result_comment(project, task_id, &workspace.name, saved.round, true);
+    crate::result_handoff::clear_worktree_result(host, &crate::workspace::workspace_worktree(machine, workspace));
+    let _ = crate::workspace::clear_ready_marker(host, marker);
+    tracing::info!(workspace = %workspace.name, task = %task_id, outcome = %result.outcome, "result handed off with no review status and no success; left in progress for the orchestrator");
 }
 
 /// Classify a failed read or write of a task into a short, stable token for the
@@ -13126,6 +13242,183 @@ statuses:
             .collect()
     }
 
+    /// Write `text` as the worktree's result for `task`, stamped for it as
+    /// dispatch would.
+    fn write_worktree_result(wt: &std::path::Path, task: &str, text: &str) {
+        std::fs::create_dir_all(wt.join(".shelbi")).unwrap();
+        std::fs::write(wt.join(".shelbi/pr-body-task"), format!("{task}\n")).unwrap();
+        std::fs::write(wt.join(".shelbi/result.md"), text).unwrap();
+    }
+
+    /// A fresh home with the push fixture, its worktree reset to `main` (no
+    /// commits ahead), `workflow` saved as `plan` and `deploy` in progress on
+    /// it. Returns the project, the worktree and the home to remove.
+    fn result_fixture(tag: &str, workflow: &str) -> (Project, std::path::PathBuf, std::path::PathBuf) {
+        let home = std::env::temp_dir().join(format!(
+            "shelbi-poller-result-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+        let branch = "shelbi/deploy";
+        let (project, wt, _bare) = push_fixture(&home, branch);
+        assert!(git_in(&wt, &["reset", "-q", "--hard", "main"]).status.success());
+        shelbi_state::save_project(&project).unwrap();
+        write_project_workflow("plan", workflow);
+        let mut task = in_progress_task("deploy", "alpha");
+        task.workflow = Some("plan".into());
+        task.branch = Some(branch.into());
+        shelbi_state::save_task("demo", &task, "body").unwrap();
+        (project, wt, home)
+    }
+
+    fn handoff_tick(project: &Project) {
+        maybe_apply_ready_handoff(
+            project,
+            &project.workspaces[0],
+            &project.machines[0],
+            &Host::Local,
+            &SessionTarget::slot("s", "w"),
+        );
+    }
+
+    fn column_of(id: &str) -> Column {
+        shelbi_state::load_task("demo", id).unwrap().task.column
+    }
+
+    fn result_lines(task: &str, needle: &str) -> usize {
+        task_events(task).iter().filter(|l| l.contains(" result project=demo ") && l.contains(needle)).count()
+    }
+
+    #[test]
+    fn a_declared_result_handoff_is_refused_once_per_reason_and_deletes_nothing() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let (project, wt, home) = result_fixture("refuse", RESULT_WORKFLOW);
+        let marker = write_marker(&project, "deploy\n");
+
+        // No result: refused, once, however many ticks it waits.
+        handoff_tick(&project);
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::in_progress());
+        assert!(marker.exists(), "the marker waits for the result");
+        assert_eq!(result_lines("deploy", "status=refused reason=no-result"), 1, "{:?}", task_events("deploy"));
+        let messages = std::fs::read_to_string(wt.join(".shelbi/messages/deploy.log")).unwrap();
+        assert_eq!(messages.matches("has no `.shelbi/result.md`").count(), 1, "{messages}");
+
+        // A result, but a changed file too: refused for that, and the file stays.
+        write_worktree_result(&wt, "deploy", "---\noutcome: succeeded\n---\nDeployed v1.8.2.\n");
+        std::fs::write(wt.join("notes.txt"), "scratch\n").unwrap();
+        handoff_tick(&project);
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::in_progress());
+        assert_eq!(result_lines("deploy", "status=refused reason=unexpected-changes"), 1);
+        assert!(wt.join("notes.txt").exists(), "nothing is deleted");
+        assert!(wt.join(".shelbi/result.md").exists());
+        assert!(shelbi_state::latest_result("demo", "deploy").unwrap().is_none(), "nothing saved yet");
+
+        // Cleaned up: it hands off, saved as round 1, and the worktree copy goes.
+        std::fs::remove_file(wt.join("notes.txt")).unwrap();
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::review(), "{:?}", task_events("deploy"));
+        assert!(!marker.exists());
+        assert!(!wt.join(".shelbi/result.md").exists());
+        let saved = shelbi_state::latest_result("demo", "deploy").unwrap().unwrap();
+        assert_eq!(saved.round, 1);
+        assert_eq!(saved.workspace.as_deref(), Some("alpha"));
+        assert_eq!(saved.result.summary(), "Deployed v1.8.2.");
+        assert_eq!(result_lines("deploy", "status=saved round=1 outcome=succeeded"), 1);
+        // A local issue keeps its result on the hub: no comment to post.
+        assert!(shelbi_state::results::pending_comments("demo").is_empty());
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A result workflow with no review status: done is the next stop.
+    const RESULT_NO_REVIEW_WORKFLOW: &str = r#"
+name: plan
+produces: result
+statuses:
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+"#;
+
+    #[test]
+    fn with_no_review_status_a_failed_result_stays_and_a_succeeded_one_is_done() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let (project, wt, home) = result_fixture("no-review", RESULT_NO_REVIEW_WORKFLOW);
+
+        write_worktree_result(&wt, "deploy", "---\noutcome: failed\n---\nHealth checks failed.\n");
+        let marker = write_marker(&project, "deploy\n");
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::in_progress(), "a failure isn't done");
+        assert!(!marker.exists(), "the marker is consumed, so it doesn't loop");
+        assert!(!wt.join(".shelbi/result.md").exists());
+        assert_eq!(
+            result_lines("deploy", "status=needs-attention round=1 outcome=failed reason=not-succeeded"),
+            1,
+            "the orchestrator is told: {:?}",
+            task_events("deploy"),
+        );
+
+        write_worktree_result(&wt, "deploy", "Deployed on the second try.\n");
+        write_marker(&project, "deploy\n");
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::done(), "{:?}", task_events("deploy"));
+        let rounds = shelbi_state::list_results("demo", "deploy").unwrap();
+        assert_eq!(rounds.len(), 2);
+        assert_eq!(rounds[1].result.outcome, shelbi_core::ResultOutcome::Succeeded);
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_result_workflows_run_command_runs_in_the_project_folder_with_the_result() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        // The command writes to a relative path, so the file landing in the
+        // project folder is what proves the working directory. Comparing
+        // `$PWD` instead would need a path translation on Windows (Git Bash
+        // prints `/c/Users/...`), and a host path in the YAML would need its
+        // backslashes escaped.
+        let workflow = format!(
+            "{RESULT_WORKFLOW}transitions:\n  - from: in-progress\n    to: review\n    run:\n      \
+             - \"printf '%s\\\\n' \\\"$SHELBI_RESULT\\\" > run.out\"\n"
+        );
+        let (project, wt, home) = result_fixture("run", &workflow);
+        write_worktree_result(&wt, "deploy", "Ready to ship v1.8.2.\n");
+        write_marker(&project, "deploy\n");
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::review(), "{:?}", task_events("deploy"));
+
+        let out = project.machines[0].work_dir.join("run.out");
+        let ran = std::fs::read_to_string(&out).expect("the run: command ran in the project folder");
+        let saved = shelbi_state::latest_result("demo", "deploy").unwrap().unwrap();
+        assert_eq!(ran.lines().next(), Some(saved.path.to_str().unwrap()), "{ran}");
+        assert!(!wt.join("run.out").exists(), "it didn't run in the workspace");
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn a_no_branch_issue_reaches_review_with_zero_commits_and_done_without_a_merge() {
         zero_commits_reach_review_then_done(NO_BRANCH_WORKFLOW);
@@ -13163,6 +13456,7 @@ statuses:
         task.workflow = Some("plan".into());
         task.branch = Some(branch.into());
         shelbi_state::save_task("demo", &task, "body").unwrap();
+        write_worktree_result(&wt, "write-plan", "Plan written: docs:Plans/x.md\n");
         let marker = write_marker(&project, "write-plan\n");
 
         maybe_apply_ready_handoff(
@@ -13180,6 +13474,9 @@ statuses:
             task_events("write-plan"),
         );
         assert!(!marker.exists(), "the handoff consumes the marker");
+        let saved = shelbi_state::latest_result("demo", "write-plan").unwrap().expect("the result is saved");
+        assert_eq!((saved.round, saved.result.summary()), (1, "Plan written: docs:Plans/x.md"));
+        assert!(!wt.join(".shelbi/result.md").exists(), "the hub took the worktree's copy");
         let on_origin = std::process::Command::new("git")
             .arg("-C")
             .arg(&bare)

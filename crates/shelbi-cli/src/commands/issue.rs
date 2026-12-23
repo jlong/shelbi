@@ -207,6 +207,18 @@ pub enum IssueCmd {
     /// planned on GitHub) with a comment saying so, and hidden from the
     /// board. `shelbi issue track` moves it back.
     Untrack { id: String },
+    /// Print the written result an issue handed off (a workflow with
+    /// `produces: result`): its outcome, text and links. The latest round by
+    /// default.
+    Result {
+        id: String,
+        /// Print this round instead of the latest (1 is the first handoff).
+        #[arg(long, value_name = "N", conflicts_with = "all")]
+        round: Option<u32>,
+        /// Print every round, oldest first.
+        #[arg(long)]
+        all: bool,
+    },
     /// Post a comment on an issue. Works against whichever issue-tracker
     /// backend the project is configured for (`file_system` by default,
     /// `github` for issues in a repo).
@@ -458,7 +470,10 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
     // kept running across an upgrade) produce undiagnosable io errors —
     // refuse up front. Read-only views still work, with a warning.
     match &cmd {
-        IssueCmd::List { .. } | IssueCmd::Show { .. } | IssueCmd::Why { .. } => {
+        IssueCmd::List { .. }
+        | IssueCmd::Show { .. }
+        | IssueCmd::Why { .. }
+        | IssueCmd::Result { .. } => {
             super::hub_version::warn_on_mismatch()
         }
         _ => super::hub_version::ensure_daemon_matches_for_mutation()?,
@@ -537,7 +552,51 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
         IssueCmd::Track { id, rule } => move_home(&project, &id, IssueHomeTarget::Tracker, rule.ask()),
         IssueCmd::Untrack { id } => move_home(&project, &id, IssueHomeTarget::Local, RuleAsk::default()),
         IssueCmd::Comment { id, text } => comment(&project, &id, &text),
+        IssueCmd::Result { id, round, all } => {
+            print!("{}", result(&project, &id, round, all)?);
+            Ok(())
+        }
     }
+}
+
+/// `shelbi issue result`: the saved rounds of `id`'s result, rendered.
+fn result(project: &str, id: &str, round: Option<u32>, all: bool) -> Result<String> {
+    let rounds = shelbi_state::list_results(project, id).map_err(|e| anyhow!(e))?;
+    let total = rounds.len();
+    if total == 0 {
+        bail!("issue `{id}` has no result. Results are handed off by issues whose workflow says `produces: result`.");
+    }
+    let picked: Vec<&shelbi_state::SavedResult> = match (round, all) {
+        (_, true) => rounds.iter().collect(),
+        (Some(n), false) => vec![rounds
+            .iter()
+            .find(|r| r.round == n)
+            .ok_or_else(|| anyhow!("issue `{id}` has no round {n} (it has {total})"))?],
+        (None, false) => rounds.last().into_iter().collect(),
+    };
+    Ok(picked
+        .into_iter()
+        .map(|r| render_result(r, total))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// One saved round as `shelbi issue result` prints it.
+fn render_result(saved: &shelbi_state::SavedResult, total: usize) -> String {
+    let r = &saved.result;
+    let mut head = format!("Result · {} {} · round {} of {total}", r.outcome.glyph(), r.outcome, saved.round);
+    if let Some(ws) = &saved.workspace {
+        head.push_str(&format!(" · {ws}"));
+    }
+    head.push_str(&format!(" · {}", saved.saved_at.format("%Y-%m-%d %H:%M UTC")));
+    let mut out = format!("{head}\n\n{}\n", r.body);
+    if !r.links.is_empty() {
+        out.push_str("\nLinks\n");
+        for link in &r.links {
+            out.push_str(&format!("  {link}\n"));
+        }
+    }
+    out
 }
 
 /// After a successful `issue start`: record the explicit `--estimate`, else the
@@ -1637,6 +1696,41 @@ mod tests {
             updated_at: now,
             params: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn result_prints_the_latest_round_a_chosen_one_or_all() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+
+        let err = result("p", "deploy", None, false).unwrap_err().to_string();
+        assert!(err.contains("has no result"), "{err}");
+
+        let failed = shelbi_core::IssueResult::parse("---\noutcome: failed\n---\nBroke prod.\n").unwrap();
+        let fixed = shelbi_core::IssueResult::parse(
+            "---\nlinks:\n  - https://x.example/812\n---\nDeployed v1.8.2.\n\nHealth checks pass.\n",
+        )
+        .unwrap();
+        shelbi_state::save_result("p", "deploy", Some("bravo"), &failed).unwrap();
+        shelbi_state::save_result("p", "deploy", Some("bravo"), &fixed).unwrap();
+
+        let latest = result("p", "deploy", None, false).unwrap();
+        assert!(latest.starts_with("Result · ✓ succeeded · round 2 of 2 · bravo · "), "{latest}");
+        assert!(latest.contains("\n\nDeployed v1.8.2.\n\nHealth checks pass.\n"), "{latest}");
+        assert!(latest.ends_with("\nLinks\n  https://x.example/812\n"), "{latest}");
+
+        let first = result("p", "deploy", Some(1), false).unwrap();
+        assert!(first.starts_with("Result · ✗ failed · round 1 of 2"), "{first}");
+        assert!(!first.contains("Links"), "{first}");
+
+        let all = result("p", "deploy", None, true).unwrap();
+        assert!(all.find("round 1").unwrap() < all.find("round 2").unwrap(), "{all}");
+        let err = result("p", "deploy", Some(3), false).unwrap_err().to_string();
+        assert!(err.contains("no round 3 (it has 2)"), "{err}");
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn add_args(title: &str) -> AddArgs {

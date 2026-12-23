@@ -1,0 +1,429 @@
+//! The hub's half of an issue that hands off a written result instead of
+//! commits (`Plans/standalone-project-workflows.md` §2).
+//!
+//! A worker on a result workflow ([`Workflow::produces_no_branch`]) writes
+//! `.shelbi/result.md` ([`shelbi_core::RESULT_WORKTREE_PATH`]) in its
+//! workspace, then the ready marker. At handoff the poller:
+//!
+//! 1. reads the file ([`check_result_handoff`]). A workflow that *says*
+//!    `produces: result` refuses a handoff with no result (`no-result`), an
+//!    unreadable one (`invalid-result`), or a workspace with changed files or
+//!    commits (`unexpected-changes`): once per reason, with a message to the
+//!    worker, deleting nothing. A workflow that only reads as one is never
+//!    refused;
+//! 2. saves it in the hub's state ([`save_handoff_result`]), one file per round;
+//! 3. posts it as a comment when the issue lives in a tracker
+//!    ([`post_result_comment`]). A failed post is retried later
+//!    ([`retry_pending_result_comments`]) and never blocks the handoff;
+//! 4. moves the card, then removes the worktree's copy
+//!    ([`clear_worktree_result`]) so a bounced round starts without one.
+//!
+//! Every read and write of the workspace goes through the machine's host, so
+//! the same path works on a remote machine over SSH.
+
+use std::path::Path;
+
+use shelbi_core::{Host, IssueResult, Machine, Produces, Project, Workflow, WorkspaceSpec};
+
+/// What a workspace's `.shelbi/result.md` holds for a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorktreeResult {
+    /// No file, or one left by another task.
+    Missing,
+    /// A file that doesn't parse, and why.
+    Invalid(String),
+    Found(IssueResult),
+    /// The machine couldn't be asked.
+    Unreadable,
+}
+
+/// Read `worktree`'s result for `task_id`. The file counts only when the
+/// worktree's handoff stamp names this task (the stamp dispatch writes, see
+/// `git::claim_worktree_pr_body`), so a result another task left behind is
+/// never handed off as this one's.
+pub(crate) fn read_worktree_result(host: &Host, worktree: &Path, task_id: &str) -> WorktreeResult {
+    let wt = worktree.to_string_lossy().into_owned();
+    let out = match crate::git::run_in_dir(host, &wt, &["cat", shelbi_core::RESULT_WORKTREE_PATH]) {
+        Ok(out) => out,
+        Err(e) => {
+            tracing::debug!(worktree = %wt, error = %e, "reading the worktree result failed");
+            return WorktreeResult::Unreadable;
+        }
+    };
+    if !out.status.success() {
+        return WorktreeResult::Missing;
+    }
+    if crate::git::read_pr_body_task(host, &wt).as_deref() != Some(task_id) {
+        return WorktreeResult::Missing;
+    }
+    match IssueResult::parse(&String::from_utf8_lossy(&out.stdout)) {
+        Ok(r) => WorktreeResult::Found(r),
+        Err(why) => WorktreeResult::Invalid(why),
+    }
+}
+
+/// Remove the worktree's result once the hub has it. Best-effort.
+pub(crate) fn clear_worktree_result(host: &Host, worktree: &Path) {
+    let wt = worktree.to_string_lossy().into_owned();
+    if let Err(e) = crate::git::run_in_dir(host, &wt, &["rm", "-f", shelbi_core::RESULT_WORKTREE_PATH]) {
+        tracing::warn!(worktree = %wt, error = %e, "removing the worktree result failed");
+    }
+}
+
+/// Whether a ready handoff may go ahead, and with which result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResultCheck {
+    /// Go ahead. `Some` carries the result to save; `None` is a workflow
+    /// that hands off changes, or a result workflow by inference whose worker
+    /// wrote none.
+    Proceed(Option<IssueResult>),
+    /// Leave the card and the marker for the next tick: refused (the worker
+    /// was told) or the workspace couldn't be read.
+    Hold,
+}
+
+/// A handoff refusal: its `reason=` token and what the worker is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub reason: &'static str,
+    pub message: String,
+}
+
+/// Decide a result workflow's handoff from what its workspace holds
+/// (`read`) and what it changed (`changes`, asked only when needed). Pure, so
+/// the rules are testable without a workspace.
+pub(crate) fn decide_result_handoff(
+    workflow: &Workflow,
+    read: WorktreeResult,
+    changes: impl FnOnce() -> Option<crate::workspace::ResultHandoffChanges>,
+) -> std::result::Result<Option<IssueResult>, Option<Refusal>> {
+    if !workflow.produces_no_branch() {
+        return Ok(None);
+    }
+    let declared = workflow.produces == Some(Produces::Result);
+    let found = match read {
+        WorktreeResult::Unreadable => return Err(None),
+        WorktreeResult::Found(r) => r,
+        // A result workflow by inference is asked for a result, never refused
+        // one: it hands off as it did before the result existed.
+        WorktreeResult::Missing | WorktreeResult::Invalid(_) if !declared => return Ok(None),
+        WorktreeResult::Missing => {
+            return Err(Some(Refusal {
+                reason: "no-result",
+                message: no_result_message(),
+            }))
+        }
+        WorktreeResult::Invalid(why) => {
+            return Err(Some(Refusal {
+                reason: "invalid-result",
+                message: format!(
+                    "Handoff refused: `{path}` can't be read: {why}. Fix the file. The ready marker \
+                     is still in place, so the handoff goes ahead on the next poll once it reads.",
+                    path = shelbi_core::RESULT_WORKTREE_PATH,
+                ),
+            }))
+        }
+    };
+    if declared {
+        if let Some(c) = changes() {
+            return Err(Some(Refusal {
+                reason: "unexpected-changes",
+                message: unexpected_changes_message(c),
+            }));
+        }
+    }
+    Ok(Some(found))
+}
+
+fn no_result_message() -> String {
+    format!(
+        "Handoff refused: this issue's workflow hands off a written result, and your workspace \
+         has no `{path}`. Write it there: the first line is the summary, and optional frontmatter \
+         sets `outcome: succeeded | failed | partial` and `links:`. The ready marker is still in \
+         place, so the handoff goes ahead on the next poll once the file exists.",
+        path = shelbi_core::RESULT_WORKTREE_PATH,
+    )
+}
+
+fn unexpected_changes_message(c: crate::workspace::ResultHandoffChanges) -> String {
+    let mut what = Vec::new();
+    if c.files > 0 {
+        what.push(format!("{} changed file(s)", c.files));
+    }
+    if c.commits > 0 {
+        what.push(format!("{} commit(s)", c.commits));
+    }
+    format!(
+        "Handoff refused: this issue's workflow hands off a written result, not changes, but your \
+         workspace has {}. Nothing was deleted. Put what you made in `{path}` or in the project's \
+         docs (`shelbi docs`), then undo the changes yourself. If the issue really needs to change \
+         the project's files, ask for it to move to a workflow that produces changes. The ready \
+         marker is still in place, so the handoff goes ahead once the workspace is clean.",
+        what.join(" and "),
+        path = shelbi_core::RESULT_WORKTREE_PATH,
+    )
+}
+
+/// Read and check `workspace`'s result for `task` at a ready handoff (see
+/// [`decide_result_handoff`]). A refusal is recorded on `events.log` and sent
+/// to the worker once per reason, deduped with the same sidecar the commit
+/// checks use, so an idle worker isn't nudged every tick.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_result_handoff(
+    project: &Project,
+    workspace: &WorkspaceSpec,
+    machine: &Machine,
+    host: &Host,
+    workflow: &Workflow,
+    task: &shelbi_core::Issue,
+    task_id: &str,
+) -> ResultCheck {
+    if !workflow.produces_no_branch() {
+        return ResultCheck::Proceed(None);
+    }
+    let worktree = crate::workspace::workspace_worktree(machine, workspace);
+    let read = read_worktree_result(host, &worktree, task_id);
+    if let WorktreeResult::Invalid(why) = &read {
+        tracing::warn!(workspace = %workspace.name, task = %task_id, "worktree result doesn't parse: {why}");
+    }
+    let changes = || {
+        let branch = task
+            .branch
+            .clone()
+            .or_else(|| crate::branch::branch_name_for_task(project, Some(workflow), task).ok());
+        let base_branch = workflow
+            .resolve_git(&task.string_params())
+            .ok()
+            .flatten()
+            .and_then(|g| g.base_branch)
+            .unwrap_or_else(|| project.default_branch.clone());
+        let base_ref = crate::workspace::fetch_origin_base_ref(host, &worktree, &base_branch);
+        crate::workspace::result_handoff_changes(host, &worktree, branch.as_deref(), &base_ref)
+    };
+    let refused_marker = crate::workspace::workspace_ready_refused_marker(machine, workspace);
+    match decide_result_handoff(workflow, read, changes) {
+        Ok(result) => ResultCheck::Proceed(result),
+        Err(None) => ResultCheck::Hold,
+        Err(Some(refusal)) => {
+            let token = format!("{task_id}:{}", refusal.reason);
+            let already = matches!(
+                crate::workspace::read_deferred_marker(host, &refused_marker),
+                Ok(Some(prev)) if prev == token
+            );
+            if !already {
+                if let Err(e) = shelbi_state::append_result_event(
+                    &project.name,
+                    task_id,
+                    &workspace.name,
+                    "refused",
+                    None,
+                    None,
+                    Some(refusal.reason),
+                ) {
+                    tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "append_result_event failed");
+                }
+                crate::workspace::push_worker_directive(host, &worktree, task_id, &refusal.message);
+                if let Err(e) = crate::workspace::write_deferred_marker(host, &refused_marker, &token) {
+                    tracing::debug!(workspace = %workspace.name, task = %task_id, error = %e, "write refusal sidecar failed");
+                }
+            }
+            tracing::warn!(workspace = %workspace.name, task = %task_id, reason = refusal.reason, "result handoff refused; leaving the card and the marker in place");
+            ResultCheck::Hold
+        }
+    }
+}
+
+/// Save `result`, handed off by `workspace`, as `tf`'s next round. An issue
+/// that lives in a tracker is marked for a comment, posted after the move by
+/// [`post_result_comment`]; a local one (an untracked workflow's, or any
+/// issue of a project with no tracker) keeps its result on the hub only.
+pub(crate) fn save_handoff_result(
+    project: &Project,
+    tf: &shelbi_state::IssueFile,
+    workspace: &str,
+    result: &IssueResult,
+) -> shelbi_core::Result<shelbi_state::SavedResult> {
+    let id = &tf.task.id;
+    let had = shelbi_state::latest_result(&project.name, id)?.map(|s| s.round);
+    let saved = shelbi_state::save_result(&project.name, id, Some(workspace), result)?;
+    if had != Some(saved.round) {
+        if !tf.home.is_local() {
+            shelbi_state::results::mark_comment_pending(&project.name, id, saved.round)?;
+        }
+        if let Err(e) = shelbi_state::append_result_event(
+            &project.name,
+            id,
+            workspace,
+            "saved",
+            Some(saved.round),
+            Some(saved.result.outcome.as_str()),
+            None,
+        ) {
+            tracing::warn!(task = %id, error = %e, "append_result_event failed");
+        }
+    }
+    Ok(saved)
+}
+
+/// Post round `round` of `task_id`'s result to its tracker, if it's still
+/// waiting to be. `true` once nothing is left to post. A failure stays pending
+/// for [`retry_pending_result_comments`]; `announce` records it on
+/// `events.log` (the handoff's own attempt does, a retry only logs).
+pub(crate) fn post_result_comment(
+    project: &Project,
+    task_id: &str,
+    workspace: &str,
+    round: u32,
+    announce: bool,
+) -> bool {
+    let name = &project.name;
+    if !shelbi_state::results::comment_pending(name, task_id, round) {
+        return true;
+    }
+    let event = |status: &str, reason: Option<&str>| {
+        if let Err(e) =
+            shelbi_state::append_result_event(name, task_id, workspace, status, Some(round), None, reason)
+        {
+            tracing::warn!(task = %task_id, error = %e, "append_result_event failed");
+        }
+    };
+    let saved = match shelbi_state::list_results(name, task_id) {
+        Ok(all) => all.into_iter().find(|s| s.round == round),
+        Err(e) => {
+            tracing::warn!(task = %task_id, round, error = %e, "reading a saved result to post failed");
+            return false;
+        }
+    };
+    let Some(saved) = saved else {
+        // The round is gone: nothing to post.
+        let _ = shelbi_state::results::clear_comment_pending(name, task_id, round);
+        return true;
+    };
+    let posted = shelbi_state::issue_store_for_project(project).and_then(|store| {
+        match store.get(task_id)? {
+            Some(_) => store.add_comment(task_id, &saved.result.comment_body(round)).map(Some),
+            None => Ok(None),
+        }
+    });
+    match posted {
+        Ok(posted) => {
+            let _ = shelbi_state::results::clear_comment_pending(name, task_id, round);
+            if posted.is_some() {
+                event("comment-posted", None);
+            }
+            true
+        }
+        Err(e) => {
+            tracing::warn!(task = %task_id, round, error = %e, "posting the result to the tracker failed; retrying later");
+            if announce {
+                event("comment-failed", Some(&e.to_string()));
+            }
+            false
+        }
+    }
+}
+
+/// How often the poller retries results whose tracker comment failed.
+pub(crate) const RESULT_COMMENT_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Retry every result in `project` still waiting for its tracker comment.
+pub(crate) fn retry_pending_result_comments(project: &Project) {
+    for (task_id, round) in shelbi_state::results::pending_comments(&project.name) {
+        let workspace = shelbi_state::list_results(&project.name, &task_id)
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.round == round))
+            .and_then(|s| s.workspace)
+            .unwrap_or_default();
+        post_result_comment(project, &task_id, &workspace, round, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::ResultHandoffChanges;
+    use shelbi_core::ResultOutcome;
+
+    fn workflow(head: &str, edges: &str) -> Workflow {
+        Workflow::from_yaml_str(&format!(
+            "name: w\n{head}statuses:\n  \
+             - {{ id: in-progress, owner: agent, agent: developer }}\n  \
+             - {{ id: review, owner: user }}\n  - {{ id: done, owner: user }}\n{edges}"
+        ))
+        .unwrap()
+    }
+
+    fn declared() -> Workflow {
+        workflow("produces: result\n", "")
+    }
+
+    fn inferred() -> Workflow {
+        workflow("", "transitions:\n  - { from: in-progress, to: review }\n")
+    }
+
+    fn changes() -> Workflow {
+        workflow("", "transitions:\n  - { from: in-progress, to: review, actions: [push_branch] }\n")
+    }
+
+    fn found() -> WorktreeResult {
+        WorktreeResult::Found(IssueResult {
+            outcome: ResultOutcome::Succeeded,
+            links: vec![],
+            body: "Done.".into(),
+        })
+    }
+
+    fn no_changes() -> Option<ResultHandoffChanges> {
+        None
+    }
+
+    fn dirty() -> Option<ResultHandoffChanges> {
+        Some(ResultHandoffChanges { files: 2, commits: 1 })
+    }
+
+    fn reason(r: std::result::Result<Option<IssueResult>, Option<Refusal>>) -> &'static str {
+        r.unwrap_err().unwrap().reason
+    }
+
+    #[test]
+    fn a_workflow_that_hands_off_changes_reads_nothing() {
+        let asked = std::cell::Cell::new(false);
+        let r = decide_result_handoff(&changes(), WorktreeResult::Missing, || {
+            asked.set(true);
+            None
+        });
+        assert_eq!(r, Ok(None));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn a_declared_result_workflow_refuses_a_missing_or_broken_result() {
+        assert_eq!(reason(decide_result_handoff(&declared(), WorktreeResult::Missing, no_changes)), "no-result");
+        let r = decide_result_handoff(&declared(), WorktreeResult::Invalid("bad".into()), no_changes);
+        let refusal = r.unwrap_err().unwrap();
+        assert_eq!(refusal.reason, "invalid-result");
+        assert!(refusal.message.contains("bad"), "{}", refusal.message);
+    }
+
+    #[test]
+    fn a_declared_result_workflow_refuses_changes_and_names_them() {
+        let r = decide_result_handoff(&declared(), found(), dirty);
+        let refusal = r.unwrap_err().unwrap();
+        assert_eq!(refusal.reason, "unexpected-changes");
+        assert!(refusal.message.contains("2 changed file(s) and 1 commit(s)"), "{}", refusal.message);
+        assert!(refusal.message.contains("Nothing was deleted"), "{}", refusal.message);
+        assert!(matches!(decide_result_handoff(&declared(), found(), no_changes), Ok(Some(_))));
+    }
+
+    #[test]
+    fn an_inferred_result_workflow_is_never_refused() {
+        assert_eq!(decide_result_handoff(&inferred(), WorktreeResult::Missing, dirty), Ok(None));
+        assert_eq!(decide_result_handoff(&inferred(), WorktreeResult::Invalid("x".into()), dirty), Ok(None));
+        assert!(matches!(decide_result_handoff(&inferred(), found(), dirty), Ok(Some(_))));
+    }
+
+    #[test]
+    fn an_unreadable_workspace_holds_without_a_refusal() {
+        assert_eq!(decide_result_handoff(&declared(), WorktreeResult::Unreadable, no_changes), Err(None));
+    }
+}
