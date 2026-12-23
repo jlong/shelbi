@@ -21,7 +21,7 @@
 //! the `uncomment`-round-trip tests in this module enforce exactly that.
 
 use crate::statuses::default_project_statuses;
-use crate::workflow::{default_workflow, subtask_workflow, task_workflow};
+use crate::workflow::{default_workflow, research_workflow, subtask_workflow, task_workflow};
 use crate::Result;
 
 /// One optional, commented-out section: a short prose header (rendered as
@@ -460,6 +460,45 @@ pub fn subtask_workflow_yaml() -> Result<String> {
     ))
 }
 
+/// What `workflows/research.yaml` says above its fields: how the workflow
+/// differs, and why it lists edges that run nothing.
+const RESEARCH_NOTE: &str = "\
+## An issue on this workflow hands off a written result instead of a branch:
+## https://shelbi.dev/docs/guides/understanding-workflows/research
+## The transitions run nothing. They are listed so that a Shelbi too old to
+## know `produces:` still treats the file the same way, so keep them.
+
+";
+
+/// Commented optional blocks for the shipped `research` workflow: those of
+/// [`SHIPPED_WORKFLOW_SECTIONS`] that apply to a result. Zen's checks and CI
+/// wait act on a branch, so there is no `zen:` example.
+const RESEARCH_WORKFLOW_SECTIONS: &[Section] = &[
+    Section {
+        prose: &["Stable id a new task lands in. Defaults to the first status when unset."],
+        yaml: "initial_status: backlog\n",
+    },
+    Section {
+        prose: &[
+            "How long a task on this workflow should stay active when it is started",
+            "without `--estimate` (`45m`, `2h`, `1h30m`). Past it the hub tells the",
+            "orchestrator the task is overdue. Unset: no estimate.",
+        ],
+        yaml: "default_estimate: 2h\n",
+    },
+];
+
+/// The self-documenting `workflows/research.yaml` written for a new project:
+/// the serialized [`research_workflow`] plus a header, a note on what it hands
+/// off, and the commented blocks that apply to it.
+pub fn research_workflow_yaml() -> Result<String> {
+    let active = yaml_serde::to_string(&research_workflow())?;
+    Ok(format!(
+        "{WORKFLOW_HEADER}{RESEARCH_NOTE}{active}\n{}",
+        render_sections(RESEARCH_WORKFLOW_SECTIONS)
+    ))
+}
+
 /// A workflow file for `wf`, created outside `shelbi init` (the desktop's
 /// New workflow): the docs header over the serialized workflow. No commented
 /// sections, since which of them would collide depends on what `wf` sets.
@@ -718,6 +757,7 @@ agent_runners:
             default_workflow_yaml().unwrap(),
             task_workflow_yaml().unwrap(),
             subtask_workflow_yaml().unwrap(),
+            research_workflow_yaml().unwrap(),
             new_workflow_yaml(&crate::default_workflow()).unwrap(),
         ];
         for yaml in shipped {
@@ -791,6 +831,33 @@ agent_runners:
         // Uncomment round-trip still valid.
         Workflow::from_yaml_str(&uncomment(&yaml))
             .expect("uncommented subtask workflow parses without duplicate keys");
+    }
+
+    #[test]
+    fn research_workflow_yaml_hands_off_a_result_with_or_without_the_key() {
+        let yaml = research_workflow_yaml().unwrap();
+        let wf = Workflow::from_yaml_str(&yaml).expect("decorated research workflow parses");
+        assert_eq!(wf.name, "research");
+        assert_eq!(wf.produces, Some(crate::Produces::Result));
+        assert!(wf.produces_no_branch());
+        let edges = wf.transitions.as_ref().expect("transitions are active");
+        assert!(edges.iter().all(|t| t.actions.is_empty() && t.run.is_empty()), "{edges:?}");
+
+        // A Shelbi from before `produces:` ignores the key. Without it the file
+        // reads the same: no branch, and a declared flow, so its handoff isn't
+        // refused for having no commits.
+        let before = yaml.replace("produces: result\n", "");
+        assert_ne!(before, yaml, "{yaml}");
+        let old = Workflow::from_yaml_str(&before).expect("parses without the key");
+        assert_eq!(old.produces, None);
+        assert!(old.produces_no_branch());
+        assert!(!old.uses_implicit_flow());
+        assert!(!old.fires_merge_bar("review"));
+
+        let on = Workflow::from_yaml_str(&uncomment(&yaml))
+            .expect("uncommented research workflow parses without duplicate keys");
+        assert_eq!(on.initial_status.as_deref(), Some("backlog"));
+        assert_eq!(on.default_estimate, Some(std::time::Duration::from_secs(2 * 60 * 60)));
     }
 
     #[test]

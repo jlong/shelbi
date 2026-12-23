@@ -5,36 +5,44 @@
 Once the creation engine has created the project, the Add Project wizard
 used to show a stand-in "Your project is ready" screen (the checked list
 and Open Project). It now shows screen 04, "04 · Workflows · Project
-ready" (2484:8897): the two workflows the project was created with, then
+ready" (2484:8897): the workflows the project was created with, then
 Okay opens the project on its Orchestrator.
 
 ```
  ● ● ●
                          You’re all set!
-     Two workflows have been added to your project. Workflows
+    Three workflows have been added to your project. Workflows
                control how work gets done with Shelbi.
 
   ┌──────────────────────────────────────────────────────────────┐
-  │ Task [Default]                                               │
-  │ Work on a feature or fix, review the result, then merge it   │
-  │ into your project.                                           │
-  │ ◌ Backlog → ○ To do → ◐ In progress → ◑ Review → ● Done      │
+  │ Task [Default]   ◌ Backlog → ○ To do → ◐ In progress → ◑ … ● │
+  │ Work on a feature or fix, review the result, then merge it…  │
   └──────────────────────────────────────────────────────────────┘
   ┌──────────────────────────────────────────────────────────────┐
-  │ Subtask                                                      │
-  │ Break a task into smaller pieces. Completed work merges into │
-  │ its parent task.                                             │
-  │ ◌ Backlog → ○ To do → ◐ In progress → ● Done                 │
+  │ Subtask              ◌ Backlog → ○ To do → ◐ In progress → ● │
+  │ Break a task into smaller pieces. Completed work merges…     │
+  └──────────────────────────────────────────────────────────────┘
+  ┌──────────────────────────────────────────────────────────────┐
+  │ Research         ◌ Backlog → ○ To do → ◐ In progress → ◑ … ● │
+  │ Answer a question or write a plan. You review a written…     │
   └──────────────────────────────────────────────────────────────┘
 
   You can change workflows at any time in Workspace Settings.  [Okay]
 ```
 
+`result-shipped-workflow` added Research, for new projects only: a project
+picked up from its committed half keeps its own workflows, so its 04 says
+"Two workflows" and draws Task and Subtask. In the frame each card's
+statuses are a row of their own under the summary. Three such cards leave no
+room in the fixed 800 × 580 window for the commit guard's disclosure, so the
+statuses moved onto the name's row.
+
 ## How it is built
 
 - **Model (`shelbi_app::add_project_wizard`).** `created_workflows()`
   builds the cards from the definitions the scaffolder writes:
-  `shelbi_core::task_workflow()` and `subtask_workflow()`, resolved
+  `shelbi_core::task_workflow()`, `subtask_workflow()` and
+  `research_workflow()`, resolved
   against `default_project_statuses()` (the shipped `statuses.yaml`), so
   the names and categories are the ones on disk. The sequence drops the
   Archived status (Canceled, the way out). Task carries Default because it
@@ -98,11 +106,12 @@ Okay opens the project on its Orchestrator.
 
 - `add_project_wizard`: 04 waits for Okay and opens once (Return, a click
   and Esc while opening do nothing), a failed open stays and retries the
-  open only, the overview equals the shipped Task / Subtask workflows and
+  open only, the overview equals the shipped workflows and
   statuses (ids, order, categories, labels), sentence-case labels.
 - `projects`: `forget_view` clears and pins the default, `lists`.
-- Desktop wizard: 04 draws both cards, every status, the badge, the note
-  and Okay with focus, and no step count, Back or checklist; a failed
+- Desktop wizard: 04 draws its three cards, every status, the badge, the
+  note and Okay with focus, none of them overlapping under the commit guard's
+  disclosure or a failed open's reason, and no step count, Back or checklist; a failed
   creation never reaches 04; a failed open stays and Okay opens again with
   one creation; repeated presses while opening open once, with the
   spinner drawn.

@@ -260,7 +260,8 @@ pub use user_config::{
 pub use workflows::{
     list_workflows, load_project_statuses, load_task_workflow, load_workflow,
     resolve_task_workflow_name, save_project_statuses, scaffold_project_statuses,
-    scaffold_project_workflow, statuses_path, workflow_path, workflows_dir,
+    scaffold_new_project_workflows, scaffold_project_workflow, statuses_path, workflow_path,
+    workflows_dir,
 };
 pub use event_log::{
     append_board_rate_limited_event,
@@ -7102,6 +7103,41 @@ mod tests {
         let created = scaffold_project_workflow("myapp").unwrap();
         assert_eq!(created, vec![subtask_path.clone()]);
         assert!(std::fs::read_to_string(&task_path).unwrap().contains("id: done"));
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    #[test]
+    fn only_a_project_with_no_workflows_yet_gets_research() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let path = |name: &str| workflow_path("myapp", name).unwrap();
+        let (task, subtask, research) = (
+            path(shelbi_core::TASK_WORKFLOW_NAME),
+            path(shelbi_core::SUBTASK_WORKFLOW_NAME),
+            path(shelbi_core::RESEARCH_WORKFLOW_NAME),
+        );
+        save_project(&fixture_project("myapp", None)).unwrap();
+
+        // A new project gets all three, and they load.
+        let created = scaffold_new_project_workflows("myapp").unwrap();
+        assert_eq!(created, [task.clone(), subtask.clone(), research.clone()]);
+        scaffold_project_statuses("myapp").unwrap();
+        assert!(load_workflow("myapp", "research").unwrap().produces_no_branch());
+
+        // A creation stopped after its first write is finished by the next try.
+        std::fs::remove_file(&task).unwrap();
+        std::fs::remove_file(&subtask).unwrap();
+        assert_eq!(scaffold_new_project_workflows("myapp").unwrap(), [task.clone(), subtask.clone()]);
+        assert!(research.exists());
+
+        // An existing project is left as it is: by a second creation run, and
+        // by the `shelbi reload` repair, which does put `subtask` back.
+        std::fs::remove_file(&research).unwrap();
+        std::fs::remove_file(&subtask).unwrap();
+        assert_eq!(migrate_default_workflow_to_task("myapp").unwrap().created_workflows, std::slice::from_ref(&subtask));
+        assert!(scaffold_new_project_workflows("myapp").unwrap().is_empty());
+        assert!(!research.exists());
         std::env::remove_var("SHELBI_HOME");
     }
 

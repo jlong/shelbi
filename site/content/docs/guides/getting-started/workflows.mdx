@@ -6,13 +6,14 @@ summary: A per-project YAML that declares the statuses an issue moves through, w
 
 A **workflow** is a YAML file that declares the statuses an issue moves
 through, who owns each one, and what git side-effects fire on each
-transition. `shelbi init` ships two: **`task`**, the review-gated default
-(`Backlog → Todo → In Progress → Review → Done`, plus `Canceled`), and
+transition. `shelbi init` ships three: **`task`**, the review-gated default
+(`Backlog → Todo → In Progress → Review → Done`, plus `Canceled`),
 **`subtask`**, a lighter flow for a piece of a parent issue that opens no PR
-and has no review (see [Shipped workflows](#shipped-workflows-task-and-subtask)
-below). Drop another YAML next to them and you have a third pipeline:
-a docs-only flow, a research pipeline that never opens PRs, a
-feature-stacking flow whose issues branch off a long-lived feature
+and has no review, and **`research`**, for questions and plans that hand off a
+written result instead of a branch (see [Shipped workflows](#shipped-workflows)
+below). Drop another YAML next to them and you have another pipeline:
+a docs-only flow, a [deployment](/docs/guides/understanding-workflows/deployment),
+a feature-stacking flow whose issues branch off a long-lived feature
 branch.
 
 Status *names* are user-facing labels: what shows up on the Kanban
@@ -576,10 +577,12 @@ An issue is bound to its workflow at creation. To switch it to another
 one, run `shelbi issue edit <id> --workflow <name>` or change it in the
 issue editor; the target must name an existing `workflows/<name>.yaml`.
 
-## Shipped workflows: task and subtask
+## Shipped workflows
 
-Every new project ships two workflow files, and `default_workflow: task`
-is written into the project config so `task` is the default.
+Every new project ships three workflow files, `task`, `subtask` and
+`research`, and `default_workflow: task` is written into the project config so
+`task` is the default. A project created before `research` shipped keeps the
+workflows it has.
 
 ### task
 
@@ -686,6 +689,38 @@ transitions:
   - { from: in-progress, to: done,     actions: [push_branch, merge] }
   - { from: in-progress, to: canceled, actions: [delete_branch] }
 ```
+
+### research
+
+`workflows/research.yaml` is for an issue whose answer isn't a code change: a
+question, an investigation, a plan. It says
+[`produces: result`](/docs/configuration/workflow#produces), so starting an
+issue cuts no branch, the worker hands off a written result, and accepting it
+merges nothing.
+
+```yaml
+# workflows/research.yaml
+name: research
+description: 'Questions, investigations and plans: hands off a written result, with no branch, PR or merge.'
+produces: result
+
+statuses:
+  - { id: backlog,     owner: user,  agent: orchestrator }
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review,      owner: user }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+
+transitions:
+  - { from: in-progress, to: review }
+  - { from: review,      to: done }
+```
+
+The [research guide](/docs/guides/understanding-workflows/research) covers
+asking for research, reading the result, and adding the workflow to a project
+that doesn't have it. For shipping a revision that already exists, copy one of
+the two [deployment recipes](/docs/guides/understanding-workflows/deployment).
 
 Shipping these as editable files makes the default flow a thing you can
 read and change rather than implicit behavior. You can rename `Todo` to

@@ -55,9 +55,9 @@
 //!   finishes the partly created project rather than calling its own
 //!   registration a clash). Closing the window mid-run drops the run's
 //!   events and result; nothing restarts it.
-//! - **04**, once the engine has created the project, shows the two
-//!   workflows it was created with ([`wiz::created_workflows`]: the shipped
-//!   Task and Subtask definitions and statuses) and anything the engine
+//! - **04**, once the engine has created the project, shows the
+//!   workflows it was created with ([`Wizard::created_workflows`]: the shipped
+//!   Task, Subtask and Research definitions and statuses) and anything the engine
 //!   warned about, and waits for Okay. Okay re-reads the project catalog off
 //!   the UI thread ([`Engine::refresh`]), then opens the project on its
 //!   Orchestrator ([`crate::app::open_added_project`]) and closes. While
@@ -321,8 +321,6 @@ pub struct AddProjectView {
     /// The latest creation run; a report or result from an earlier one is
     /// dropped.
     run: u64,
-    /// Screen 04's cards.
-    workflows: Vec<WorkflowOverview>,
     /// The Agent defaults picker whose menu is open.
     menu: Option<Menu>,
     /// The Issues screen's Add API key field and open picker.
@@ -425,7 +423,6 @@ impl AddProjectView {
             engine,
             on_created,
             run: 0,
-            workflows: wiz::created_workflows(),
             menu: None,
             menu_anchor: Default::default(),
             notes_scroll: ScrollHandle::new(),
@@ -1403,9 +1400,10 @@ fn choice_card(
         )
 }
 
-/// One of screen 04's cards: the workflow's name (and Default badge), what
-/// it's for, and the statuses a task moves through, each with its status
-/// icon.
+/// One of screen 04's cards: the workflow's name (and Default badge) with the
+/// statuses a task moves through at the row's end, each with its status icon,
+/// then what it's for. The statuses share the name's row so that three cards
+/// and the commit guard's disclosure fit the fixed window.
 fn workflow_card(workflow: &WorkflowOverview, theme: &Theme) -> Div {
     let selector = format!("add-project-workflow-{}", workflow.name);
     let badge = workflow.default.then(|| {
@@ -1419,7 +1417,7 @@ fn workflow_card(workflow: &WorkflowOverview, theme: &Theme) -> Div {
             .text_color(theme.workflow_badge_text)
             .child("Default")
     });
-    let mut sequence = div().flex().flex_row().flex_wrap().items_center().gap(px(8.0)).w_full();
+    let mut sequence = div().ml_auto().flex().flex_row().flex_none().items_center().gap(px(8.0));
     for (i, status) in workflow.statuses.iter().enumerate() {
         if i > 0 {
             sequence = sequence.child(
@@ -1450,9 +1448,11 @@ fn workflow_card(workflow: &WorkflowOverview, theme: &Theme) -> Div {
         .debug_selector(move || selector)
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .flex_none()
+        .gap(px(4.0))
         .w_full()
-        .p(px(20.0))
+        .px(px(20.0))
+        .py(px(12.0))
         .rounded(px(12.0))
         // `surface/depth-10`, as screen 01's box.
         .bg(theme.toolbar)
@@ -1462,13 +1462,15 @@ fn workflow_card(workflow: &WorkflowOverview, theme: &Theme) -> Div {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .w_full()
                 .child(
                     div()
                         .type_style(Type::BaseSemibold)
                         .text_color(theme.text_loud)
                         .child(workflow.title.clone()),
                 )
-                .children(badge),
+                .children(badge)
+                .child(sequence),
         )
         .child(
             div()
@@ -1476,7 +1478,6 @@ fn workflow_card(workflow: &WorkflowOverview, theme: &Theme) -> Div {
                 .text_color(theme.foreground)
                 .child(workflow.summary.clone()),
         )
-        .child(div().pt(px(4.0)).child(sequence))
 }
 
 /// Screen 03's checklist: a row per stage, the failed one with its reason
@@ -1656,7 +1657,7 @@ impl Render for AddProjectView {
             Screen::Issues => Some(self.wizard.flow().subheading()),
             Screen::Settings => Some(wiz::SETTINGS_INTRO.to_string()),
             Screen::Creating => None,
-            Screen::Created => Some(wiz::CREATED_INTRO.to_string()),
+            Screen::Created => Some(self.wizard.created_intro().to_string()),
         };
         let details = div()
             .flex()
@@ -1708,7 +1709,7 @@ impl Render for AddProjectView {
             // guard it installed, a hook it left alone: its disclosure) and
             // why an open failed.
             Screen::Created => details
-                .children(self.workflows.iter().map(|w| workflow_card(w, &theme)))
+                .children(self.wizard.created_workflows().iter().map(|w| workflow_card(w, &theme)))
                 .children(self.wizard.created().filter(|c| !c.warnings.is_empty()).map(|c| {
                     div()
                         .debug_selector(|| "add-project-warnings".into())
@@ -1761,6 +1762,7 @@ impl Render for AddProjectView {
                     )
                     .children(intro.map(|intro| {
                         div()
+                            .debug_selector(|| "add-project-intro".into())
                             .w(px(INTRO_W))
                             .type_style(Type::Base)
                             .text_color(theme.foreground)
@@ -1835,7 +1837,8 @@ mod tests {
     /// there or returns `slug`. A retry always gets through.
     fn scripted(fail_at: Option<Stage>, slug: &'static str) -> Arc<CreateFn> {
         Arc::new(move |request, _, out| {
-            out.warn("shelbi: installed the commit guard");
+            // The engine's own words: the longest text screen 04 shows.
+            out.warn(&shelbi_orchestrator::githook::hub_branch_guard_disclosure(Path::new("/Users/someone/Projects/repo")));
             for stage in ScaffoldStage::ALL {
                 out.stage_started(stage);
                 if fail_at == Some(stage.into()) && request.attempt == Attempt::New {
@@ -1963,6 +1966,16 @@ mod tests {
         fn keys(&mut self, keys: &str) {
             self.cx.simulate_keystrokes(keys);
             self.cx.run_until_parked();
+        }
+
+        /// Screen 04 fits its fixed window: each of `parts` (top to bottom)
+        /// starts below the one before it.
+        fn stacked(&mut self, parts: &[&'static str]) {
+            for pair in parts.windows(2) {
+                let mut at = |s: &'static str| self.cx.debug_bounds(s).unwrap_or_else(|| panic!("{s} isn't drawn"));
+                let (above, below) = (at(pair[0]), at(pair[1]));
+                assert!(above.bottom() < below.top(), "{} overlaps {}: {above:?} {below:?}", pair[0], pair[1]);
+            }
         }
 
         fn drawn(&mut self, selector: &'static str) -> bool {
@@ -2132,6 +2145,7 @@ mod tests {
         for drawn in [
             "add-project-workflow-task",
             "add-project-workflow-subtask",
+            "add-project-workflow-research",
             "add-project-default-badge",
             "add-project-workflows-note",
             "add-project-primary",
@@ -2149,6 +2163,11 @@ mod tests {
             "add-project-workflow-subtask-status-todo",
             "add-project-workflow-subtask-status-in-progress",
             "add-project-workflow-subtask-status-done",
+            "add-project-workflow-research-status-backlog",
+            "add-project-workflow-research-status-todo",
+            "add-project-workflow-research-status-in-progress",
+            "add-project-workflow-research-status-review",
+            "add-project-workflow-research-status-done",
         ] {
             assert!(r.drawn(status), "{status}");
         }
@@ -2158,6 +2177,14 @@ mod tests {
         assert!(!r.drawn("add-project-back"));
         assert!(!r.drawn("add-project-checklist"));
         assert_eq!(r.wizard(|w| w.focus()), Focus::Primary, "Okay has focus, and Return");
+        r.stacked(&[
+            "add-project-intro",
+            "add-project-workflow-task",
+            "add-project-workflow-subtask",
+            "add-project-workflow-research",
+            "add-project-warnings",
+            "add-project-primary",
+        ]);
     }
 
     #[gpui::test]
@@ -2186,6 +2213,8 @@ mod tests {
         assert!(r.window_open(), "the wizard stays for another try");
         assert_eq!(r.wizard(|w| w.screen()), Screen::Created);
         assert!(r.drawn("add-project-open-error"));
+        r.stacked(&["add-project-intro", "add-project-workflow-task"]);
+        r.stacked(&["add-project-warnings", "add-project-open-error", "add-project-primary"]);
         assert!(!r.wizard(|w| w.opening()));
         r.click("add-project-primary");
         assert_eq!(*r.opened.borrow(), ["repo", "repo"]);
@@ -2239,7 +2268,7 @@ mod tests {
             step(&mut vcx, Focus::Card(mode));
             step(&mut vcx, Focus::Primary);
             let (screen, slug, shown) = view.read_with(&vcx, |v, _| {
-                (v.wizard().screen(), v.wizard().created().map(|c| c.slug.clone()), v.workflows.clone())
+                (v.wizard().screen(), v.wizard().created().map(|c| c.slug.clone()), v.wizard().created_workflows())
             });
             assert_eq!(screen, Screen::Created, "{mode:?}: {:?}", view.read_with(&vcx, |v, _| v.wizard().failure().map(|(s, m)| (s, m.to_string()))));
             let slug = slug.unwrap();
@@ -2315,10 +2344,9 @@ mod tests {
         for stage in Stage::ALL {
             assert_eq!(r.wizard(|w| w.row(stage)), RowState::Done, "{stage:?}");
         }
-        assert_eq!(
-            r.wizard(|w| w.created().map(|c| c.warnings.clone())),
-            Some(vec!["Installed the commit guard".to_string()])
-        );
+        let warnings = r.wizard(|w| w.created().map(|c| c.warnings.clone())).unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("Installed a git pre-commit hook at "), "{warnings:?}");
         assert!(r.drawn("add-project-warnings"));
     }
 

@@ -3361,7 +3361,8 @@ fn levenshtein(a: &str, b: &str) -> usize {
 /// is absent and the project declares no `default_workflow:`. Kept as the
 /// built-in fallback for legacy projects created before the two-workflow
 /// scaffold; fresh projects declare `default_workflow: task` explicitly and
-/// ship [`TASK_WORKFLOW_NAME`] + [`SUBTASK_WORKFLOW_NAME`] YAML files.
+/// ship [`TASK_WORKFLOW_NAME`], [`SUBTASK_WORKFLOW_NAME`] and
+/// [`RESEARCH_WORKFLOW_NAME`] YAML files.
 pub const DEFAULT_WORKFLOW_NAME: &str = "default";
 
 /// Name of the default shipped workflow: normal branch work with a review
@@ -3375,6 +3376,12 @@ pub const TASK_WORKFLOW_NAME: &str = "task";
 /// with no PR and no review. Scaffolded to `workflows/subtask.yaml`. See
 /// [`crate::workflow::subtask_workflow`].
 pub const SUBTASK_WORKFLOW_NAME: &str = "subtask";
+
+/// Name of the shipped research workflow: a question, an investigation or a
+/// plan, handed off as a written result with no branch, commit or PR. Written
+/// to `workflows/research.yaml` when a project is created, never into a project
+/// that already exists. See [`crate::workflow::research_workflow`].
+pub const RESEARCH_WORKFLOW_NAME: &str = "research";
 
 /// Max byte length of a task id. GitHub caps ref names at 255 bytes; we leave
 /// a small buffer so refs derived from the id plus a configured/user prefix

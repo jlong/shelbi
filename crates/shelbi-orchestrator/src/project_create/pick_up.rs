@@ -97,7 +97,12 @@ pub fn pick_up(root: &Path, alias: Option<&str>, out: &mut dyn ScaffoldReporter)
         // The committed config names the runner; the agents keep theirs.
         scaffold_agents(&alias, shelbi_core::RunnerKind::Claude, out)
     })?;
-    run_stage(out, ScaffoldStage::Workflows, |out| scaffold_workflows(&alias, out))?;
+    run_stage(out, ScaffoldStage::Workflows, |out| {
+        // The project already exists, so it gets the files every project needs
+        // and none that only a new one starts with.
+        let written = shelbi_state::scaffold_project_workflow(&alias).map_err(|e| anyhow!(e))?;
+        scaffold_workflows(&alias, &written, out)
+    })?;
 
     if suffixed_from.is_some() {
         out.note(&format!(

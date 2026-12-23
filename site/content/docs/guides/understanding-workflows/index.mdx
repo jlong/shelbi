@@ -1,7 +1,7 @@
 ---
 title: Understanding Workflows
 order: 30
-summary: Deep-dives that map a well-known git branching model — trunk-based, git-flow, feature-branch, or forking — onto a Shelbi Workflow. Assumes you already know what a workflow is; each guide gives the statuses, transitions, and orchestrator tweaks for one model.
+summary: Deep-dives that map a well-known git branching model (trunk-based, git-flow, feature-branch, or forking) onto a Shelbi Workflow, plus workflows for research and deployments, which hand off no branch. Assumes you already know what a workflow is; each guide gives the statuses, transitions, and orchestrator tweaks for one shape.
 ---
 
 These are reference deep-dives for readers who already know the workflow
@@ -30,6 +30,17 @@ the other three guides are described as deltas from it.
 | **Git-flow** | Long-lived `develop` integration branch with `feature`/`release`/`hotfix` branches. | [Git-flow →](/docs/guides/understanding-workflows/git-flow) |
 | **Feature-branch** (GitHub-flow) | Branch per issue off `main`, PR, merge. The default Shelbi shape. | [Feature-branch →](/docs/guides/understanding-workflows/feature-branch) |
 | **Forking** | Contributions arrive from forks; a review gate stands between them and `main`. | [Forking →](/docs/guides/understanding-workflows/forking) |
+
+## Work that isn't a branch
+
+Two guides cover issues with nothing to merge. Both use
+[`produces: result`](/docs/configuration/workflow#produces), so the worker hands
+off a written result instead of commits.
+
+| Kind of work | Shape | Guide |
+| ------------ | ----- | ----- |
+| **Research** | Questions, investigations and plans. You review the answer. Ships with every new project. | [Research →](/docs/guides/understanding-workflows/research) |
+| **Deployment** | Ship a revision that already exists: the agent deploys and you confirm, or you approve and Shelbi deploys. Two recipes to copy. | [Deployment →](/docs/guides/understanding-workflows/deployment) |
 
 <Callout type="note" title="Statuses are defined once, referenced by id">
 
