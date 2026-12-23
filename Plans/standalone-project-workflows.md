@@ -360,7 +360,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - CLI move, board drag and Accept into done or archived run the whole edge; a failed `run:` leaves the card in place.
   - Hand moves to other statuses still run nothing. `delete_branch` never removes the only copy of commits.
   - `WORKFLOW_TERMINAL_EDGE_ACTIONS` ships.
-- [ ] **A5. `result-no-branch`** (after A2)
+- [x] **A5. `result-no-branch`** (after A2)
   - No branch is created or saved; the worktree is detached at a fresh base.
   - Resume, provider switch and machine views work with no branch. Dependents use the normal base.
 - [ ] **A6. `result-zen-instructions`** (after A2, A4)
