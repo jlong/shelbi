@@ -366,7 +366,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
 - [x] **A6. `result-zen-instructions`** (after A2, A4)
   - The probe reports `kind: result`; Zen never accepts a failed result, or a `run:` edge without permission.
   - Orchestrator and Zen templates updated, with their two findings.
-- [ ] **A7. `result-shipped-workflow`** (after A3, A5, A6)
+- [x] **A7. `result-shipped-workflow`** (after A3, A5, A6)
   - New projects get `research`. The site has a guide for it and for both deployment shapes.
   - End-to-end test: deploy an existing revision, record it, accept, done, with no commit or branch.
 
