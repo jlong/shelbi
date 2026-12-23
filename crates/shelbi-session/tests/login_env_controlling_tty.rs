@@ -55,7 +55,7 @@ fn capture_under_a_controlling_tty_gets_path_without_timeout() {
         }
 
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let verdict = match shelbi_core::capture_env_bounded(&shell, Duration::from_secs(8)) {
+        let verdict = match shelbi_core::capture_env_bounded(&shell, Duration::from_secs(60)) {
             Some(env) => match env.get("PATH") {
                 Some(p) if !p.is_empty() => "ok".to_string(),
                 _ => "fail:no-path".to_string(),
@@ -78,8 +78,8 @@ fn capture_under_a_controlling_tty_gets_path_without_timeout() {
     });
 
     // Wait for the child with a hard ceiling so a wedged capture can't hang the
-    // suite (the capture's own deadline is 8s; give it generous headroom).
-    let exited = wait_for_child(pid, Duration::from_secs(25));
+    // suite (the capture's own deadline is 60s; give it generous headroom).
+    let exited = wait_for_child(pid, Duration::from_secs(90));
     if !exited {
         unsafe {
             libc::kill(pid, libc::SIGKILL);

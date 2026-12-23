@@ -139,7 +139,7 @@ fn target() -> SessionTarget {
 }
 
 fn wait_for_daemon_exit(sock: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + TEST_WAIT;
     while sock.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -239,4 +239,4 @@ fn reload_carries_the_handoff_to_the_replacement_orchestrator() {
 }
 
 mod common;
-use common::tmp_dir;
+use common::{tmp_dir, TEST_WAIT};

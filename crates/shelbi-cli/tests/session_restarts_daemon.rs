@@ -172,7 +172,7 @@ impl Drop for Home {
         if let Some(pid) = self.daemon_pid() {
             let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
         }
-        let _ = wait_until(Duration::from_secs(5), || !socket_answers(&self.sock()));
+        let _ = wait_until(TEST_WAIT, || !socket_answers(&self.sock()));
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -183,7 +183,7 @@ fn socket_answers(sock: &Path) -> bool {
     let Ok(stream) = UnixStream::connect(sock) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(TEST_WAIT));
     let _ = stream.shutdown(Shutdown::Write);
     let mut reader = std::io::BufReader::new(&stream);
     let mut line = Vec::new();
@@ -226,7 +226,7 @@ fn a_session_restarts_the_daemon_when_its_project_is_open() {
     let pid = home.daemon_pid().expect("a running daemon has a pid file");
     let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
     assert!(
-        wait_until(Duration::from_secs(5), || !socket_answers(&home.sock())),
+        wait_until(TEST_WAIT, || !socket_answers(&home.sock())),
         "the daemon must be gone after a SIGKILL"
     );
 
@@ -264,7 +264,7 @@ fn supervision_resumes_on_its_own_after_the_daemon_is_restarted() {
     let pid = home.daemon_pid().expect("a running daemon has a pid file");
     let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
     assert!(
-        wait_until(Duration::from_secs(5), || !socket_answers(&home.sock())),
+        wait_until(TEST_WAIT, || !socket_answers(&home.sock())),
         "the daemon must be gone after a SIGKILL"
     );
 
@@ -307,7 +307,7 @@ fn several_sessions_converge_on_exactly_one_daemon() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn second daemon");
-    let exited = wait_until(Duration::from_secs(5), || {
+    let exited = wait_until(TEST_WAIT, || {
         matches!(second.try_wait(), Ok(Some(_)))
     });
     if !exited {
@@ -340,4 +340,4 @@ fn a_closed_projects_session_never_starts_the_daemon() {
 }
 
 mod common;
-use common::tmp_dir;
+use common::{tmp_dir, TEST_WAIT};

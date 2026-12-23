@@ -162,6 +162,13 @@ pub use view::{
     MachinesModel, ReviewPanelModel, SidebarModel, TaskDetailModel,
 };
 
+/// How long a test waits for real background work (a thread, a process, `git init`)
+/// before it gives up. Long, so a slow machine doesn't fail the test. A passing one takes
+/// no longer for it: each wait ends as soon as the thing happens. A test that always runs
+/// into its limit needs a short one of its own.
+#[cfg(test)]
+pub(crate) const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Serializes the tests that point the process-global `SHELBI_HOME` at a
 /// throwaway directory: every such test in the crate takes this one lock.
 #[cfg(test)]

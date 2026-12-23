@@ -87,7 +87,7 @@ impl Drop for Home {
         // Best-effort: make sure no daemon lingers against this home, then
         // remove the dir.
         self.quit_project("p");
-        let _ = wait_until(Duration::from_secs(5), || !socket_answers(&self.sock()));
+        let _ = wait_until(TEST_WAIT, || !socket_answers(&self.sock()));
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -99,7 +99,7 @@ fn socket_answers(sock: &Path) -> bool {
     let Ok(stream) = UnixStream::connect(sock) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(TEST_WAIT));
     let _ = stream.shutdown(Shutdown::Write);
     let mut reader = std::io::BufReader::new(&stream);
     let mut line = Vec::new();
@@ -150,7 +150,7 @@ fn opening_a_project_starts_one_daemon_even_under_racing_clients() {
     // the single-instance lock is held (it errors before serving, so it does
     // not block).
     let mut second = home.spawn(&["daemon"]);
-    let got = wait_until(Duration::from_secs(5), || {
+    let got = wait_until(TEST_WAIT, || {
         matches!(second.try_wait(), Ok(Some(_)))
     });
     if !got {
@@ -202,16 +202,18 @@ fn worker_event_still_lands_over_hub_sock() {
         .write_all(b"{\"verb\":\"event\",\"project\":\"p\",\"line\":\"workspace=w note=hi\"}\n")
         .unwrap();
     stream.flush().unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut buf = Vec::new();
+    stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
+    // Only as much as is checked: the daemon keeps the connection open after its
+    // answer, so a longer read ends at the timeout.
+    let mut buf = [0u8; 2];
     use std::io::Read;
-    let _ = stream.take(16).read_to_end(&mut buf);
+    let read = stream.read_exact(&mut buf);
     assert!(
-        buf.starts_with(b"ok"),
-        "daemon must ack the event line, got {:?}",
+        read.is_ok() && &buf == b"ok",
+        "daemon must ack the event line, got {:?} ({read:?})",
         String::from_utf8_lossy(&buf)
     );
 }
 
 mod common;
-use common::tmp_dir;
+use common::{tmp_dir, TEST_WAIT};

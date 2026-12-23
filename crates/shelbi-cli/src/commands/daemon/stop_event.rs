@@ -82,7 +82,7 @@ mod tests {
         let ev = StopEvent::create_for_self().unwrap();
         assert!(!ev.wait(Duration::from_millis(10)));
         assert!(request(std::process::id()));
-        assert!(ev.wait(Duration::from_millis(1000)));
+        assert!(ev.wait(crate::TEST_WAIT));
     }
 
     #[test]

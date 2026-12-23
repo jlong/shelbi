@@ -1518,7 +1518,7 @@ pub(crate) mod tests {
     fn a_ready_frame_passes_once_the_session_is_live() {
         let probes = Cell::new(0u32);
         let ready = wait_for_ready_with(
-            std::time::Duration::from_secs(5),
+            crate::TEST_WAIT,
             std::time::Duration::from_millis(1),
             || IDLE_FRAME.to_string(),
             || {
@@ -2204,7 +2204,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
         let mut screens = [AUTO_MODE_SETUP, AUTO_MODE_SETUP, "❯\n  ? for shortcuts"].into_iter();
         let mut keys = Vec::new();
         let ready = wait_for_ready_with(
-            std::time::Duration::from_secs(5),
+            crate::TEST_WAIT,
             std::time::Duration::ZERO,
             || screens.next().unwrap_or_default().to_string(),
             || true,
@@ -2979,9 +2979,9 @@ Auto mode works better when it knows your environment. Takes about a minute.
         }
     }
 
-    fn wait_on(pane: &FakeTrustPane, timeout_ms: u64) -> bool {
+    fn wait_on(pane: &FakeTrustPane, timeout: std::time::Duration) -> bool {
         wait_for_ready_with(
-            std::time::Duration::from_millis(timeout_ms),
+            timeout,
             std::time::Duration::from_millis(1),
             || pane.screen(),
             || true,
@@ -2993,7 +2993,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
     #[test]
     fn wait_for_ready_moves_off_no_before_accepting_the_new_trust_prompt() {
         let pane = FakeTrustPane::new_layout(INPUT_BOX_SCREEN);
-        assert!(wait_on(&pane, 5_000));
+        assert!(wait_on(&pane, crate::TEST_WAIT));
         assert_eq!(pane.answered.get(), Some(true), "Claude never exits");
         assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
     }
@@ -3001,7 +3001,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
     #[test]
     fn wait_for_ready_accepts_the_old_trust_prompt_with_one_enter() {
         let pane = FakeTrustPane::old_layout(INPUT_BOX_SCREEN);
-        assert!(wait_on(&pane, 5_000));
+        assert!(wait_on(&pane, crate::TEST_WAIT));
         assert_eq!(pane.answered.get(), Some(true));
         assert_eq!(*pane.keys.borrow(), vec![Key::Enter]);
     }
@@ -3013,7 +3013,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             1,
             INPUT_BOX_SCREEN,
         );
-        assert!(wait_on(&pane, 5_000));
+        assert!(wait_on(&pane, crate::TEST_WAIT));
         assert_eq!(pane.answered.get(), Some(true));
         assert_eq!(*pane.keys.borrow(), vec![Key::Up, Key::Enter]);
     }
@@ -3025,7 +3025,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
         // would land after the first and could carry the cursor back) nor an
         // Enter.
         let pane = FakeTrustPane::new_layout(INPUT_BOX_SCREEN).lagging(5);
-        assert!(wait_on(&pane, 5_000));
+        assert!(wait_on(&pane, crate::TEST_WAIT));
         assert_eq!(pane.answered.get(), Some(true));
         assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
     }
@@ -3034,7 +3034,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
     fn an_arrow_that_does_not_move_the_cursor_leaves_the_prompt_blocking() {
         let pane = FakeTrustPane::new_layout(INPUT_BOX_SCREEN).dead_arrows();
         assert!(
-            !wait_on(&pane, 50),
+            !wait_on(&pane, std::time::Duration::from_millis(50)),
             "times out; the poller reports dialog:trust"
         );
         assert_eq!(pane.answered.get(), None, "never Enter on No");

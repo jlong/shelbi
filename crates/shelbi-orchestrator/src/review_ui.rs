@@ -1082,7 +1082,8 @@ mod tests {
 
         let _ = child.wait();
         let mut gone = false;
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + crate::TEST_WAIT;
+        while std::time::Instant::now() < deadline {
             if !pgroup_alive(pgid) {
                 gone = true;
                 break;

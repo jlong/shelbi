@@ -326,7 +326,7 @@ mod tests {
                 workspace: "rev".into(),
             },
         );
-        let got = recv_for(&sub, project, Duration::from_secs(1))
+        let got = recv_for(&sub, project, crate::TEST_WAIT)
             .expect("subscriber receives the layout change");
         assert_eq!(
             got.layout(),
@@ -346,7 +346,7 @@ mod tests {
             project: project.into(),
             workspace: "alpha".into(),
         });
-        let got = recv_for(&sub, project, Duration::from_secs(1))
+        let got = recv_for(&sub, project, crate::TEST_WAIT)
             .expect("subscriber receives the published change");
         assert_eq!(
             got,
@@ -372,7 +372,7 @@ mod tests {
             project: project.into(),
         });
         assert_eq!(
-            recv_for(&live, project, Duration::from_secs(1)),
+            recv_for(&live, project, crate::TEST_WAIT),
             Some(ChangeNotification::Board {
                 project: project.into()
             })

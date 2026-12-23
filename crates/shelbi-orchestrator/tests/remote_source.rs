@@ -18,6 +18,10 @@ use shelbi_app::source::{ActivityWindow, ProjectKey, ProjectSource};
 use shelbi_client::{QueryHandler, RelayChannel, RelayServices};
 use shelbi_orchestrator::source::{LocalSource, QueryAnswers};
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const PROJECT: &str = "far-project";
 
 /// This test binary's lock over `SHELBI_HOME` (one test, but the fixture
@@ -259,7 +263,8 @@ fn an_old_history_crosses_the_relay() {
 
     let remote = remote_for(project);
     let until = |what: &str, done: &dyn Fn(&shelbi_app::board::ClosedPage) -> bool| {
-        for _ in 0..500 {
+        let deadline = std::time::Instant::now() + TEST_WAIT;
+        while std::time::Instant::now() < deadline {
             let page = remote.closed_page().unwrap();
             assert_eq!(page.issues.len(), 1, "the saved card is always there");
             if done(&page) {

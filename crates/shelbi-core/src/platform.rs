@@ -1362,7 +1362,7 @@ mod tests {
                 libc::pthread_sigmask(libc::SIG_BLOCK, &term, std::ptr::null_mut());
             }
             let mut cmd = command("sleep");
-            cmd.arg("30");
+            cmd.arg("300");
             spawn_detached(&mut cmd, Detached::new()).unwrap()
         })
         .join()
@@ -1373,7 +1373,7 @@ mod tests {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if start.elapsed() > std::time::Duration::from_secs(5) {
+            if start.elapsed() > crate::TEST_WAIT {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("the child never heard SIGTERM");

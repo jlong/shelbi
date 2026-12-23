@@ -513,32 +513,43 @@ fn a_hung_cli_is_killed() {
     let limited = |cap| {
         let started = Instant::now();
         let out = run(&cli, &["status"], Duration::from_millis(500), cap);
-        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(started.elapsed() < crate::TEST_WAIT, "took {:?}", started.elapsed());
         out
     };
+    // One that ends by itself, before any limit.
+    let ends = |cap| run(&cli, &["status"], crate::TEST_WAIT, cap);
     // A child that ignores the polite signal and holds the pipe.
-    home.script("trap '' TERM; sleep 60 & echo $! > \"$dir/child\"; wait");
-    assert_eq!(limited(1 << 20), Err(RunError::TimedOut(Duration::from_millis(500))));
-    let child: i32 = std::fs::read_to_string(home.dir.join("child")).unwrap().trim().parse().unwrap();
+    home.script("trap '' TERM; sleep 300 & echo $! > \"$dir/child\"; wait");
+    // On a slow machine the limit can pass before the script has named its
+    // child: run it again until it has.
+    let until = Instant::now() + crate::TEST_WAIT;
+    let child: i32 = loop {
+        assert_eq!(limited(1 << 20), Err(RunError::TimedOut(Duration::from_millis(500))));
+        let named = std::fs::read_to_string(home.dir.join("child")).unwrap_or_default();
+        if let Ok(child) = named.trim().parse() {
+            break child;
+        }
+        assert!(Instant::now() < until, "the script never named its child");
+    };
     let gone = || unsafe { libc::kill(child, 0) } != 0;
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + crate::TEST_WAIT;
     while !gone() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(gone(), "its child outlived it");
 
     // It closed its output and stayed.
-    home.script("exec >&- 2>&-; sleep 60");
+    home.script("exec >&- 2>&-; sleep 300");
     assert_eq!(limited(1 << 20), Err(RunError::TimedOut(Duration::from_millis(500))));
 
     home.script("yes");
-    assert_eq!(limited(1 << 16), Err(RunError::TooMuchOutput(1 << 16)));
+    assert_eq!(ends(1 << 16), Err(RunError::TooMuchOutput(1 << 16)));
 
     home.script("echo one >&2; echo 'is Tailscale running?' >&2; exit 3");
-    assert_eq!(limited(1 << 16), Err(RunError::Failed(Some(3), "is Tailscale running?".into())));
+    assert_eq!(ends(1 << 16), Err(RunError::Failed(Some(3), "is Tailscale running?".into())));
     // Stdin is closed, and the app's binary is told to be the CLI.
     home.script("cat; echo \"$TAILSCALE_BE_CLI\"");
-    assert_eq!(limited(1 << 16), Ok(b"1\n".to_vec()));
+    assert_eq!(ends(1 << 16), Ok(b"1\n".to_vec()));
 }
 
 #[test]

@@ -711,7 +711,8 @@ pub(crate) mod tests {
     /// Drive `mgr.poll()` until it reports the connect settled (or the budget
     /// runs out), so a test can assert the resolved [`MainState`].
     fn poll_until_settled(mgr: &mut SessionManager) {
-        for _ in 0..400 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if mgr.poll() {
                 return;
             }
@@ -790,7 +791,8 @@ pub(crate) mod tests {
         // Release the worker; the next poll observes the (failed) outcome.
         drop(tx);
         let mut saw_change = false;
-        for _ in 0..200 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if mgr.poll() {
                 saw_change = true;
                 break;
@@ -990,7 +992,7 @@ pub(crate) mod tests {
         // A short backoff so the three "starting" attempts clear quickly; a
         // generous deadline so the real attach has room.
         mgr.retry = RetryPolicy {
-            deadline: Duration::from_secs(5),
+            deadline: crate::TEST_WAIT,
             backoff: Duration::from_millis(10),
         };
         mgr.show(SessionRef::Orchestrator);
@@ -1096,7 +1098,7 @@ pub(crate) mod tests {
         });
         let mut mgr = SessionManager::new("relaunch", connector.clone());
         mgr.retry = RetryPolicy {
-            deadline: Duration::from_secs(5),
+            deadline: crate::TEST_WAIT,
             backoff: Duration::from_millis(10),
         };
         mgr.show(SessionRef::Orchestrator);
@@ -1175,7 +1177,8 @@ pub(crate) mod tests {
     /// the budget runs out.
     fn wait_until_pane_size(mgr: &mut SessionManager, want: Size) -> bool {
         let mut ring = false;
-        for _ in 0..500 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             mgr.poll();
             mgr.pump_output(&mut ring);
             if let MainState::Live(pane) = mgr.state() {
@@ -1400,7 +1403,8 @@ pub(crate) mod tests {
         assert!(matches!(mgr.slot, Slot::Connecting { .. }));
         // The worker ran a reopen relaunch; wait briefly for it.
         let mut saw_reopen = false;
-        for _ in 0..200 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if relauncher.calls.lock().unwrap().iter().any(|&reopen| reopen) {
                 saw_reopen = true;
                 break;
@@ -1505,7 +1509,8 @@ pub(crate) mod tests {
         // kicked (a single `poll_at`), so once a call shows up the log is final.
         let calls = {
             let mut calls = Vec::new();
-            for _ in 0..500 {
+            let deadline = Instant::now() + crate::TEST_WAIT;
+            while Instant::now() < deadline {
                 calls = relauncher.calls.lock().unwrap().clone();
                 if !calls.is_empty() {
                     break;

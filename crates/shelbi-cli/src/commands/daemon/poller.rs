@@ -262,9 +262,9 @@ mod tests {
         // quit barrier for it (its poll threads drain — no thread survives),
         // while a sibling project's poller and jobs are untouched.
         let home = DaemonPollerHome::new("quit-barrier");
-        // A short barrier bound keeps the test snappy; local fixture threads
-        // drain near-instantly, so this only guards against a slow CI.
-        std::env::set_var("SHELBI_QUIT_BARRIER_MS", "4000");
+        // Local fixture threads drain near-instantly, so the bound only guards
+        // against a stuck one.
+        std::env::set_var("SHELBI_QUIT_BARRIER_MS", crate::TEST_WAIT.as_millis().to_string());
         std::env::set_var("SHELBI_POLL_SUBPROC_DEADLINE_MS", "200");
         home.open_project("alpha");
         home.open_project("beta");
@@ -272,7 +272,7 @@ mod tests {
         let mut running: HashMap<String, WorkspacePoller> = HashMap::new();
         reconcile(&mut running);
         // Both pollers have spun up their supervisor + per-workspace jobs.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + crate::TEST_WAIT;
         while std::time::Instant::now() < deadline
             && !(shelbi_orchestrator::cancel::live_job_count("alpha") > 0
                 && shelbi_orchestrator::cancel::live_job_count("beta") > 0)

@@ -833,7 +833,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Ok(SessionTarget::pane("%1"))).unwrap();
         assert!(matches!(
-            await_launch(&rx, Duration::from_secs(5), Duration::from_millis(10), || 0),
+            await_launch(&rx, crate::TEST_WAIT, Duration::from_millis(10), || 0),
             LaunchWait::Completed(_)
         ));
 
@@ -841,7 +841,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Err(shelbi_core::Error::Other("boom".into()))).unwrap();
         assert!(matches!(
-            await_launch(&rx, Duration::from_secs(5), Duration::from_millis(10), || 0),
+            await_launch(&rx, crate::TEST_WAIT, Duration::from_millis(10), || 0),
             LaunchWait::SpawnFailed(_)
         ));
 
@@ -849,7 +849,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<shelbi_core::Result<SessionTarget>>();
         drop(tx);
         assert!(matches!(
-            await_launch(&rx, Duration::from_secs(5), Duration::from_millis(10), || 0),
+            await_launch(&rx, crate::TEST_WAIT, Duration::from_millis(10), || 0),
             LaunchWait::Panicked
         ));
     }

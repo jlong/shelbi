@@ -13393,7 +13393,7 @@ pub(crate) mod tests {
                 if unsafe { libc::kill(pid, 0) } != 0 {
                     break true;
                 }
-                if start.elapsed() > Duration::from_secs(2) {
+                if start.elapsed() > crate::TEST_WAIT {
                     break false;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -13421,7 +13421,7 @@ pub(crate) mod tests {
         std::env::remove_var("GH_TOKEN");
         std::env::remove_var("GITHUB_TOKEN");
 
-        run_gh_with_deadline(&token, &["api", "-X", "GET", "rate_limit"], Duration::from_secs(5))
+        run_gh_with_deadline(&token, &["api", "-X", "GET", "rate_limit"], crate::TEST_WAIT)
             .expect("the stub exits 0");
 
         let logged = std::fs::read_to_string(&toklog).unwrap_or_default();

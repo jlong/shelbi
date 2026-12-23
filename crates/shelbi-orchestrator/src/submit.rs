@@ -1318,10 +1318,10 @@ mod tests {
         ));
     }
 
-    fn seed_verify_on(pane: &crate::ready::tests::FakeTrustPane, timeout_ms: u64) -> bool {
+    fn seed_verify_on(pane: &crate::ready::tests::FakeTrustPane) -> bool {
         verify_seeded_with(
             &PaneBaseline::fresh(SubmitProfile::ClaudeUi),
-            std::time::Duration::from_millis(timeout_ms),
+            crate::TEST_WAIT,
             std::time::Duration::from_millis(1),
             String::new,
             || pane.screen(),
@@ -1336,7 +1336,7 @@ mod tests {
         // cursor starts on "No, exit". The seed window answers it (Down, then
         // Enter on "Yes") and the seed goes busy inside the window.
         let pane = crate::ready::tests::FakeTrustPane::new_layout(BUSY_SCREEN_ESC_FOOTER);
-        assert!(seed_verify_on(&pane, 5_000));
+        assert!(seed_verify_on(&pane));
         assert_eq!(pane.answered.get(), Some(true), "Claude never exits");
         assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
     }
@@ -1344,7 +1344,7 @@ mod tests {
     #[test]
     fn seed_verify_accepts_the_old_trust_prompt() {
         let pane = crate::ready::tests::FakeTrustPane::old_layout(BUSY_SCREEN_ESC_FOOTER);
-        assert!(seed_verify_on(&pane, 5_000));
+        assert!(seed_verify_on(&pane));
         assert_eq!(pane.answered.get(), Some(true));
         assert_eq!(*pane.keys.borrow(), vec![Key::Enter]);
     }
@@ -1353,7 +1353,7 @@ mod tests {
     fn seed_verify_on_a_slow_pane_never_enters_on_no() {
         let pane =
             crate::ready::tests::FakeTrustPane::new_layout(BUSY_SCREEN_ESC_FOOTER).lagging(5);
-        assert!(seed_verify_on(&pane, 5_000));
+        assert!(seed_verify_on(&pane));
         assert_eq!(pane.answered.get(), Some(true));
         assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
     }

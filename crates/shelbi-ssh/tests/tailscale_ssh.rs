@@ -17,6 +17,10 @@ use shelbi_ssh::{
 use shelbi_state::tailnet::ssh::{set_connection, waiting_approval, Connection};
 use shelbi_state::test_support::{write_executable, write_tailscale_ssh};
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 /// Plays the machine. `up-<HostName>` is a shared connection to it, and a
 /// command that carries `-R` opens one. While `check` exists, opening one
 /// prints Tailscale's link and waits for the file to go. `refuses` is what it
@@ -168,8 +172,8 @@ fn every_command_that_shares_the_connection_passes_the_same_options() {
     assert!(master_alive(HOST));
     world.clear(&format!("up-{NAME}"));
     ensure_reverse_forward(&devbox(), None).unwrap();
-    run_with_deadline(&devbox(), ["true"], Duration::from_secs(5)).unwrap();
-    run_fresh_with_deadline(HOST, ["true"], Duration::from_secs(5), None).unwrap();
+    run_with_deadline(&devbox(), ["true"], TEST_WAIT).unwrap();
+    run_fresh_with_deadline(HOST, ["true"], TEST_WAIT, None).unwrap();
     close_shared(HOST, &over_tailscale());
     let log = world.log();
     assert!(log.iter().any(|l| l.contains("StreamLocalBindUnlink")) && log.iter().any(|l| l.contains("-O exit")));
@@ -226,7 +230,7 @@ fn a_check_prompt_is_shown_not_hung() {
 
         // Everything else says so without making another link.
         world.log();
-        assert_eq!(sign_in(&devbox(), None, Duration::from_secs(5)), Err(SignInError::NeedsApproval(LINK.into())));
+        assert_eq!(sign_in(&devbox(), None, TEST_WAIT), Err(SignInError::NeedsApproval(LINK.into())));
         assert!(ensure_reverse_forward(&devbox(), None).is_err());
         assert!(!run(&devbox(), ["true"]).unwrap().status.success());
         let dials: Vec<String> = world.log().into_iter().filter(|l| l.ends_with(" -- true")).collect();
@@ -254,11 +258,11 @@ fn a_refusal_reaches_every_command() {
     world.set("refuses", &format!("Warning: chatter\n{refusal}\n"));
     let out = run(&devbox(), ["true"]).unwrap();
     assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{refusal}\n"));
-    assert_eq!(sign_in(&devbox(), None, Duration::from_secs(5)), Err(SignInError::Auth(refusal.into())));
+    assert_eq!(sign_in(&devbox(), None, TEST_WAIT), Err(SignInError::Auth(refusal.into())));
     // And the plain `ssh` that says whose failure it is, also with the user's keys.
     for connection in [over_tailscale(), Connection::Plain] {
         set_connection(HOST, &connection, false).unwrap();
-        let out = run_fresh_with_deadline(HOST, ["true"], Duration::from_secs(5), None).unwrap();
+        let out = run_fresh_with_deadline(HOST, ["true"], TEST_WAIT, None).unwrap();
         assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{refusal}\n"), "{connection:?}");
     }
 }

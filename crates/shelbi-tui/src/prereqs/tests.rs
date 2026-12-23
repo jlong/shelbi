@@ -52,7 +52,7 @@ fn app(probe: Arc<Fake>) -> (PrereqApp, Rc<RefCell<Vec<String>>>) {
 
 /// Tick until the check run finishes (or the screen exits).
 fn settle(app: &mut PrereqApp) -> Option<PrereqExit> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     loop {
         let (_, exit) = app.tick();
         if exit.is_some() {

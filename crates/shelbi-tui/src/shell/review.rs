@@ -1734,7 +1734,8 @@ mod tests {
     /// Drive `it.poll()` until the content view leaves Connecting, or the budget
     /// runs out. Returns whether it settled.
     fn poll_content_until_settled(it: &mut ReviewInterface) -> bool {
-        for _ in 0..400 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             it.poll();
             if !matches!(it.content_state(), MainState::Connecting(_)) {
                 return true;

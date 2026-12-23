@@ -31,6 +31,10 @@ use shelbi_state::tailnet::policy::Suggestion;
 use shelbi_state::tailnet::ssh::{self, Connection, Use, WhyNot};
 use shelbi_state::test_support::write_executable;
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 const BIN: &str = env!("CARGO_BIN_EXE_shelbi");
 const HOST: &str = "devbox";
 const NAME: &str = "devbox.tail0000.ts.net";
@@ -487,7 +491,7 @@ fn a_holder_that_is_told_to_end_undoes_it_first() {
     let world = World::new("term");
     let request = world.request(Turn::On);
     let long = Request::new(Turn::On, Duration::from_secs(60), Duration::from_secs(60), 22).unwrap();
-    let say_to = |address, token: &str, word| say(address, &Message { token: token.into(), word }, Duration::from_secs(5));
+    let say_to = |address, token: &str, word| say(address, &Message { token: token.into(), word }, TEST_WAIT);
 
     let (mut holder, address) = world.holder(&long);
     // Another hub can't start one meanwhile, and nobody else is listened to.

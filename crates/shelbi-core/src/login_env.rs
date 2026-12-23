@@ -700,7 +700,7 @@ mod tests {
     fn bounded_capture_returns_stdout_for_a_quick_command() {
         let mut cmd = Command::new(crate::platform::posix_shell());
         cmd.args(["-c", "echo PATH=/usr/bin:/bin"]);
-        let out = bounded_capture_stdout(cmd, Duration::from_secs(5));
+        let out = bounded_capture_stdout(cmd, crate::TEST_WAIT);
         assert_eq!(out.as_deref().map(str::trim), Some("PATH=/usr/bin:/bin"));
     }
 
@@ -731,7 +731,7 @@ mod tests {
     fn bounded_capture_reports_failure_for_a_nonzero_exit() {
         let mut cmd = Command::new(crate::platform::posix_shell());
         cmd.args(["-c", "exit 3"]);
-        assert_eq!(bounded_capture_stdout(cmd, Duration::from_secs(5)), None);
+        assert_eq!(bounded_capture_stdout(cmd, crate::TEST_WAIT), None);
     }
 
     #[test]

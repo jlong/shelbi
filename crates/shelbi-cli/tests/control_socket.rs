@@ -471,7 +471,7 @@ fn a_mutation_finishes_after_the_client_disconnects() {
     }
 
     assert!(
-        wait_until(Duration::from_secs(5), || home.column_of("t1") == "todo"),
+        wait_until(TEST_WAIT, || home.column_of("t1") == "todo"),
         "the move must complete even though the client left (got `{}`)",
         home.column_of("t1")
     );
@@ -744,4 +744,4 @@ fn an_open_draft_survives_a_cli_edit_and_never_overwrites_it() {
 }
 
 mod common;
-use common::tmp_dir;
+use common::{tmp_dir, TEST_WAIT};

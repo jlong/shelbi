@@ -33,6 +33,10 @@ use shelbi_app::session::{
 };
 use shelbi_client::{PaneMeta, SessionEvent};
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 const BIN: &str = env!("CARGO_BIN_EXE_shelbi");
 
 /// The per-project state subdir of a Shelbi home (see `daemon_lifecycle.rs`
@@ -125,7 +129,7 @@ impl Drop for Home {
                 }
             }
         }
-        wait_until(Duration::from_secs(5), || !self.path.join("hub.sock").exists() || !answers(&self.path));
+        wait_until(TEST_WAIT, || !self.path.join("hub.sock").exists() || !answers(&self.path));
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&self.path);
     }
@@ -150,7 +154,7 @@ fn answers(home: &Path) -> bool {
     let Ok(stream) = std::os::unix::net::UnixStream::connect(home.join("hub.sock")) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(TEST_WAIT));
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut line = Vec::new();
     std::io::BufReader::new(&stream).read_until(b'\n', &mut line).is_ok_and(|n| n > 0)

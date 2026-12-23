@@ -809,7 +809,7 @@ mod tests {
             s.pump(&worker, ms(t0, 50 * i as u64 + 10));
         }
         assert!(s.pump(&worker, ms(t0, 500)), "sending the search changes the board");
-        let resp = worker.recv_timeout(Duration::from_secs(5)).expect("the worker answers");
+        let resp = worker.recv_timeout(crate::TEST_WAIT).expect("the worker answers");
         assert!(s.apply(resp, ms(t0, 600)));
         assert_eq!(*client.calls.lock().unwrap(), [("change".to_string(), 1)]);
         assert_eq!(s.hits()[0].task.id, "change-1");

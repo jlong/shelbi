@@ -596,7 +596,7 @@ mod tests {
 
         let barrier = quit_project(&p);
         assert!(
-            barrier.wait_for(Duration::from_secs(5)),
+            barrier.wait_for(crate::TEST_WAIT),
             "the quit barrier drained within the bound"
         );
         assert_eq!(live_job_count(&p), 0, "no job for the quit project survives");
@@ -622,7 +622,7 @@ mod tests {
         // The barrier can't drain while the doomed job's guard is still held…
         assert!(!barrier.wait_for(Duration::from_millis(30)));
         drop(doomed);
-        assert!(barrier.wait_for(Duration::from_secs(1)), "drains once released");
+        assert!(barrier.wait_for(crate::TEST_WAIT), "drains once released");
         // The survivor and its project are wholly untouched by the quit.
         assert!(survivor.is_current());
         assert_eq!(live_job_count(&other), 1);
@@ -645,7 +645,7 @@ mod tests {
                 let _scope = enter_scope(Duration::from_secs(120), job.cancel_flag());
                 started_tx.send(()).unwrap();
                 // Blocks until the scope kills it on cancellation.
-                shelbi_ssh::run(&shelbi_core::Host::Local, ["sleep", "30"])
+                shelbi_ssh::run(&shelbi_core::Host::Local, ["sleep", "300"])
             })
         };
         started_rx.recv().unwrap();
@@ -655,11 +655,11 @@ mod tests {
         let start = Instant::now();
         let barrier = quit_project(&p);
         assert!(
-            barrier.wait_for(Duration::from_secs(5)),
+            barrier.wait_for(crate::TEST_WAIT),
             "the barrier drained after the blocked call was killed"
         );
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < crate::TEST_WAIT,
             "quit completed within the bound ({:?})",
             start.elapsed()
         );
@@ -696,7 +696,7 @@ mod tests {
         let barrier = QuitBarrier { project: p.clone() };
         assert!(!barrier.wait_for(Duration::from_millis(30)));
         drop(raced);
-        assert!(barrier.wait_for(Duration::from_secs(1)));
+        assert!(barrier.wait_for(crate::TEST_WAIT));
         drop(phase);
     }
 

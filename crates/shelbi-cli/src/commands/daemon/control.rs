@@ -1396,7 +1396,7 @@ mod tests {
             thread::spawn(move || serve(listener, state, stop))
         };
         assert!(
-            wait_until(Duration::from_secs(5), || ControlClient::connect(
+            wait_until(crate::TEST_WAIT, || ControlClient::connect(
                 &sock,
                 "test"
             )
@@ -1571,7 +1571,7 @@ mod tests {
             raw.flush().unwrap();
             // Wait until the job is inside the (blocked) merge, then leave.
             assert!(
-                wait_until(Duration::from_secs(5), || rec.started.load(AOrd::SeqCst)),
+                wait_until(crate::TEST_WAIT, || rec.started.load(AOrd::SeqCst)),
                 "the job never started the merge"
             );
             raw.shutdown(Shutdown::Both).unwrap();
@@ -1581,11 +1581,11 @@ mod tests {
         // status must be written even though no one is listening.
         gate.wait();
         assert!(
-            wait_until(Duration::from_secs(5), || rec.finished.load(AOrd::SeqCst)),
+            wait_until(crate::TEST_WAIT, || rec.finished.load(AOrd::SeqCst)),
             "the merge did not finish after the client left"
         );
         assert!(
-            wait_until(Duration::from_secs(5), || home.column_of("t1") == "done"),
+            wait_until(crate::TEST_WAIT, || home.column_of("t1") == "done"),
             "the status was not written (got `{}`)",
             home.column_of("t1")
         );
@@ -1738,7 +1738,7 @@ mod tests {
         let mut client = ControlClient::connect(&served.sock, "v1").unwrap();
         client.quit_project("alpha").unwrap();
         assert!(
-            wait_until(Duration::from_secs(5), || life.calls()
+            wait_until(crate::TEST_WAIT, || life.calls()
                 == vec!["quit_project:alpha".to_string()]),
             "quit_project was invoked for the right project: {:?}",
             life.calls()
@@ -1755,7 +1755,7 @@ mod tests {
         let mut client = ControlClient::connect(&served.sock, "v1").unwrap();
         client.quit_shelbi().unwrap();
         assert!(
-            wait_until(Duration::from_secs(5), || life.calls()
+            wait_until(crate::TEST_WAIT, || life.calls()
                 == vec!["quit_shelbi".to_string(), "stop_daemon".to_string()]),
             "quit_shelbi then stop_daemon, in that order: {:?}",
             life.calls()
@@ -2000,7 +2000,7 @@ mod tests {
             c.list_clients().unwrap().len()
         };
         assert!(
-            wait_until(Duration::from_secs(5), || count() == 1),
+            wait_until(crate::TEST_WAIT, || count() == 1),
             "the subscribed client registers"
         );
 
@@ -2008,7 +2008,7 @@ mod tests {
         drop(sub);
 
         assert!(
-            wait_until(Duration::from_secs(5), || count() == 0),
+            wait_until(crate::TEST_WAIT, || count() == 0),
             "the dead client is reaped from the registry"
         );
     }
@@ -2025,7 +2025,7 @@ mod tests {
         let mut sub = a.subscribe_as(info("one")).unwrap();
         // Let the daemon register A before B detaches.
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 let mut c = ControlClient::connect(&served.sock, "v1").unwrap();
                 !c.list_clients().unwrap().is_empty()
             }),
@@ -2166,7 +2166,7 @@ mod tests {
 
         fn wait_began(&self) {
             assert!(
-                wait_until(Duration::from_secs(5), || self.began.load(AOrd::SeqCst)),
+                wait_until(crate::TEST_WAIT, || self.began.load(AOrd::SeqCst)),
                 "the job never started"
             );
         }
@@ -2217,7 +2217,7 @@ mod tests {
         assert!(!jobs.is_idle(), "the shutdown must wait for a running job");
 
         job.release.store(true, AOrd::SeqCst);
-        assert!(wait_until(Duration::from_secs(5), || jobs.is_idle()), "the job never drained");
+        assert!(wait_until(crate::TEST_WAIT, || jobs.is_idle()), "the job never drained");
         assert!(job.finished.load(AOrd::SeqCst));
         // Idle means the reply is written, not merely queued: this is the moment
         // the process would exit, and the client still gets its answer.
@@ -2282,7 +2282,7 @@ mod tests {
         assert_eq!(job.calls.load(AOrd::SeqCst), 1, "only the job from before the shutdown ran");
 
         job.release.store(true, AOrd::SeqCst);
-        assert!(wait_until(Duration::from_secs(5), || jobs.is_idle()));
+        assert!(wait_until(crate::TEST_WAIT, || jobs.is_idle()));
     }
 
     #[test]
@@ -2305,7 +2305,7 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert!(!jobs.is_idle(), "the client leaving doesn't end the job");
         job.release.store(true, AOrd::SeqCst);
-        assert!(wait_until(Duration::from_secs(5), || jobs.is_idle()));
+        assert!(wait_until(crate::TEST_WAIT, || jobs.is_idle()));
         assert!(job.finished.load(AOrd::SeqCst));
     }
 
@@ -2324,7 +2324,7 @@ mod tests {
         raw.write_all(&control::encode(&hello).unwrap()).unwrap();
         raw.write_all(&control::encode(&ClientMsg::Mutate(unassign(1))).unwrap()).unwrap();
         thread::sleep(Duration::from_millis(50));
-        assert!(wait_until(Duration::from_secs(5), || jobs.is_idle()));
+        assert!(wait_until(crate::TEST_WAIT, || jobs.is_idle()));
     }
 
     #[test]
@@ -2338,7 +2338,7 @@ mod tests {
         let mut client = ControlClient::connect(&served.sock, "v1").unwrap();
         client.quit_project("p").expect("a quit isn't refused");
         assert!(life.calls().iter().any(|c| c.contains("quit_project")), "{:?}", life.calls());
-        assert!(wait_until(Duration::from_secs(5), || jobs.is_idle()));
+        assert!(wait_until(crate::TEST_WAIT, || jobs.is_idle()));
     }
 
     #[test]

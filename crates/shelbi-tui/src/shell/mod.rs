@@ -10213,7 +10213,8 @@ mod tests {
 
     /// Wait for the pending off-thread job to land.
     fn land_job(st: &mut ShellState) {
-        for _ in 0..400 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if st.poll_job() {
                 return;
             }
@@ -10815,7 +10816,8 @@ mod tests {
     /// Poll the main-area session manager until its in-flight connect settles,
     /// so a test can assert the resolved [`MainState`].
     fn settle_sessions(st: &mut ShellState) {
-        for _ in 0..400 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if st.sessions.poll() {
                 return;
             }
@@ -11470,7 +11472,8 @@ mod tests {
 
     /// Wait for the daemon's answer to the decision in flight, and apply it.
     fn pump_decision(st: &mut ShellState) {
-        for _ in 0..1000 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if st.poll_decisions() {
                 return;
             }
@@ -11481,7 +11484,8 @@ mod tests {
 
     /// The closes asked for by now (they run on a thread of their own).
     fn closed_within_a_moment(stub: &StubReviewBackend) -> Vec<String> {
-        for _ in 0..1000 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if !stub.closed.lock().unwrap().is_empty() {
                 break;
             }
@@ -11642,7 +11646,8 @@ mod tests {
     /// Pump the off-thread review job to completion (the stub is instant, so the
     /// bounded wait never spins long).
     fn pump_review(st: &mut ShellState) {
-        for _ in 0..1000 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             if st.poll_review() {
                 return;
             }
@@ -11800,7 +11805,8 @@ mod tests {
 
     /// The unbumps asked for by now (they run on a thread of their own).
     fn unbumps(stub: &StubReviewBackend, n: usize) -> Vec<(String, String, String)> {
-        for _ in 0..1000 {
+        let deadline = Instant::now() + crate::TEST_WAIT;
+        while Instant::now() < deadline {
             let calls = stub.unbump_calls.lock().unwrap().clone();
             if calls.len() >= n {
                 return calls;
@@ -12198,7 +12204,7 @@ mod tests {
 
         st.spawn_startup();
         // The bootstrap thread is running (and now wedged on the gate).
-        let ran = wait_until(Duration::from_secs(2), || started.load(Ordering::SeqCst));
+        let ran = wait_until(crate::TEST_WAIT, || started.load(Ordering::SeqCst));
         assert!(ran, "the bootstrap runs off the UI thread");
 
         // Polling it does not block, and reports not-yet-done while wedged.
@@ -12213,7 +12219,7 @@ mod tests {
 
         // Release the gate; the job completes and poll_startup folds it in.
         open_gate.send(()).unwrap();
-        let done = wait_until(Duration::from_secs(2), || st.poll_startup());
+        let done = wait_until(crate::TEST_WAIT, || st.poll_startup());
         assert!(done, "poll_startup reports completion once the bootstrap returns");
     }
 
@@ -12254,7 +12260,7 @@ mod tests {
         );
         st.show(RowTarget::Session(SessionRef::Orchestrator));
         st.spawn_startup();
-        assert!(wait_until(Duration::from_secs(2), || st.poll_startup()));
+        assert!(wait_until(crate::TEST_WAIT, || st.poll_startup()));
         assert!(st.onboarding_shown(), "the Orchestrator view shows the onboarding");
         assert!(boot.launched.lock().unwrap().is_empty(), "no orchestrator started on its own");
         assert_eq!(*boot.held_open.lock().unwrap(), ["proj"], "recorded open, so the daemon stays up");
@@ -12275,7 +12281,7 @@ mod tests {
         // Launch Orchestrator's save landed: the startup launches it now.
         boot.set_up.store(true, Ordering::SeqCst);
         st.apply_onboarding_action(onboarding::PageAction::Launch);
-        assert!(wait_until(Duration::from_secs(2), || st.poll_startup()));
+        assert!(wait_until(crate::TEST_WAIT, || st.poll_startup()));
         assert_eq!(*boot.launched.lock().unwrap(), ["proj"]);
         assert!(st.onboarding.is_none() && !st.onboarding_shown(), "the terminal shows");
     }
@@ -12350,13 +12356,13 @@ mod tests {
         st.switch_project("beta");
         // The switch returned while beta's bootstrap is still wedged on its gate:
         // it runs off the UI thread, and the starting status shows meanwhile.
-        let ran = wait_until(Duration::from_secs(2), || boot.calls() == ["beta"]);
+        let ran = wait_until(crate::TEST_WAIT, || boot.calls() == ["beta"]);
         assert!(ran, "a switch bootstraps the target project: {:?}", boot.calls());
         assert_eq!(st.status.as_deref(), Some(STARTUP_STATUS));
         assert!(!st.poll_startup(), "the pending bootstrap never blocks the UI");
 
         release_beta.send(Ok(())).unwrap();
-        let done = wait_until(Duration::from_secs(2), || st.poll_startup());
+        let done = wait_until(crate::TEST_WAIT, || st.poll_startup());
         assert!(done, "beta's bootstrap result is folded in");
         assert_eq!(st.status, None, "the starting status clears once it is up");
 
@@ -12365,7 +12371,7 @@ mod tests {
         // idempotent for a live orchestrator, so this never double-launches).
         st.switch_project("beta");
         st.switch_project("proj");
-        let ran = wait_until(Duration::from_secs(2), || boot.calls() == ["beta", "proj"]);
+        let ran = wait_until(crate::TEST_WAIT, || boot.calls() == ["beta", "proj"]);
         assert!(ran, "one bootstrap per real switch: {:?}", boot.calls());
     }
 
@@ -12381,14 +12387,14 @@ mod tests {
         // The launch project's bootstrap is in flight...
         st.status = Some(STARTUP_STATUS.to_string());
         st.spawn_startup();
-        assert!(wait_until(Duration::from_secs(2), || boot.calls() == ["proj"]));
+        assert!(wait_until(crate::TEST_WAIT, || boot.calls() == ["proj"]));
         // ...when the user switches to beta (whose bootstrap is also pending).
         st.switch_project("beta");
-        assert!(wait_until(Duration::from_secs(2), || boot.calls() == ["proj", "beta"]));
+        assert!(wait_until(crate::TEST_WAIT, || boot.calls() == ["proj", "beta"]));
 
         // proj's bootstrap now fails late. Its result must never surface.
         release_proj.send(Err("proj failed".into())).unwrap();
-        assert!(wait_until(Duration::from_secs(2), || boot.finished("proj")));
+        assert!(wait_until(crate::TEST_WAIT, || boot.finished("proj")));
         for _ in 0..20 {
             assert!(!st.poll_startup(), "a stale result is not folded into beta");
             std::thread::sleep(Duration::from_millis(2));
@@ -12401,7 +12407,7 @@ mod tests {
 
         // beta's own result still lands.
         release_beta.send(Err("beta failed".into())).unwrap();
-        assert!(wait_until(Duration::from_secs(2), || st.poll_startup()));
+        assert!(wait_until(crate::TEST_WAIT, || st.poll_startup()));
         assert_eq!(st.status.as_deref(), Some("beta failed"));
     }
 
@@ -12550,7 +12556,7 @@ mod tests {
 
         // Bounded wait (no fixed sleep) for a snapshot to become available; it can
         // only come from beta's refresher, never proj's dropped one.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         let snap = loop {
             if let Some(s) = st.latest_snapshot() {
                 break s;
@@ -12605,7 +12611,7 @@ mod tests {
     /// Bounded wait (no fixed sleep) for the current project's activity refresher
     /// to publish its first read, returning its [`ActivityData::tag_for_test`] tag.
     fn wait_for_activity_tag(st: &ShellState) -> Option<String> {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         loop {
             if let Some(a) = st.latest_activity() {
                 return a.tag_for_test().map(str::to_string);
@@ -12808,7 +12814,7 @@ mod tests {
         st.make_workers = factory;
         st.start_project_workers();
         assert!(
-            wait_until(Duration::from_secs(5), || in_flight.load(Ordering::SeqCst) == 3),
+            wait_until(crate::TEST_WAIT, || in_flight.load(Ordering::SeqCst) == 3),
             "all three launch-project reads are in flight (and wedged)"
         );
         st.skeletons
@@ -12975,7 +12981,7 @@ mod tests {
         st.dispatch_effect(Effect::CloseOtherProjects { keep: "proj".into() });
         st.handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
         assert!(st.overlay.is_none());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         while !st.poll_close_others_job() {
             assert!(Instant::now() < deadline, "the quits come back");
             std::thread::sleep(Duration::from_millis(5));
@@ -13111,7 +13117,7 @@ mod tests {
 
     /// Wait (bounded) for an editor launch's failure to reach the toast.
     fn await_toast_change(st: &mut ShellState) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         while !st.poll_toast(Instant::now()) {
             assert!(Instant::now() < deadline, "the launch never reported back");
             std::thread::sleep(Duration::from_millis(5));
@@ -13686,7 +13692,7 @@ mod tests {
         }
         let enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         st.handle_event(enter());
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         let choosing = |st: &ShellState| {
             matches!(&st.overlay, Some(ActiveOverlay::ConnectRemote(d)) if d.flow().stage() == shelbi_app::launch::connect::Stage::Choose)
         };
@@ -13737,7 +13743,7 @@ mod tests {
 
         // Return on the project: it opens, and the shell switches to it.
         st.handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         while st.overlay.is_some() && Instant::now() < deadline {
             st.poll_launch();
             std::thread::sleep(Duration::from_millis(5));
@@ -13787,7 +13793,7 @@ mod tests {
     /// Drain Settings' background loads until its General page has loaded.
     fn settle_settings(st: &mut ShellState) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings.general().done().is_some()
             }),
@@ -14275,7 +14281,7 @@ mod tests {
         settle_settings(&mut st);
         release.send(()).unwrap();
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings.dropped() == 1
             }),
@@ -14447,7 +14453,7 @@ mod tests {
         press(&mut st, KeyCode::Esc);
         type_key(&mut st, 's');
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 !st.settings_open()
             }),
@@ -14461,7 +14467,7 @@ mod tests {
     /// Drain Settings' background work until `done` holds.
     fn settle_until(st: &mut ShellState, what: &str, mut done: impl FnMut(&ShellState) -> bool) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 done(st)
             }),
@@ -14842,7 +14848,7 @@ mod tests {
     /// runs.
     fn settle_workflows(st: &mut ShellState) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings
                     .workflows()
@@ -15042,7 +15048,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap().replace("name: To Do", "name: Next up");
         std::fs::write(&path, text).unwrap();
         st.load_settings(true);
-        assert!(wait_until(Duration::from_secs(5), || {
+        assert!(wait_until(crate::TEST_WAIT, || {
             st.poll_settings();
             st.settings
                 .workflows()
@@ -15110,7 +15116,7 @@ mod tests {
     /// Drain Settings until the editor's draft is loaded and nothing runs.
     fn settle_editor(st: &mut ShellState) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings.editor().is_some_and(|e| e.state().is_some() && !e.busy())
             }),
@@ -15170,7 +15176,7 @@ mod tests {
         press(&mut st, KeyCode::Esc);
         assert!(st.settings_open() && st.settings.editor().is_none());
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings.workflows().state().is_some_and(|s| {
                     s.workflows().into_iter().any(|w| w.name == "subtask" && w.description.is_some_and(|d| d.ends_with("Saved.")))
@@ -15192,7 +15198,7 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         // The run loop's return path.
         st.load_settings(true);
-        assert!(wait_until(Duration::from_secs(5), || {
+        assert!(wait_until(crate::TEST_WAIT, || {
             st.poll_settings();
             st.settings
                 .editor()
@@ -15219,7 +15225,7 @@ mod tests {
         // Save: it saves, then switches; the editor (the old project's) goes.
         st.dispatch_effect(Effect::SwitchProject { project: "beta".into() });
         type_key(&mut st, 's');
-        assert!(wait_until(Duration::from_secs(5), || {
+        assert!(wait_until(crate::TEST_WAIT, || {
             st.poll_settings();
             st.client.project() == Some("beta")
         }));
@@ -16527,7 +16533,7 @@ workspaces:
         st.apply_settings_action(open);
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Workspaces);
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings.workspaces().state().and_then(|s| s.index()).is_some()
             }),
@@ -16540,7 +16546,7 @@ workspaces:
     /// Drain Settings until the page's form or confirmation has an answer.
     fn settle_pool(st: &mut ShellState) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 let page = st.settings.workspaces();
                 !page.form().is_some_and(|f| f.busy()) && !page.confirm().is_some_and(|c| c.busy())
@@ -16552,7 +16558,7 @@ workspaces:
     /// Wait for the page's rows to show `name` (or, `present` false, not).
     fn settle_rows(st: &mut ShellState, name: &str, present: bool) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings
                     .workspaces()
@@ -16736,7 +16742,7 @@ workspaces:
             cv.notify_all();
         }
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings.dropped() > 0
             }),
@@ -16761,7 +16767,7 @@ workspaces:
     /// Drain Settings until the machine form's save lands.
     fn settle_machine(st: &mut ShellState) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 !st.settings.workspaces().machine_form().is_some_and(|f| f.saving())
             }),
@@ -16772,7 +16778,7 @@ workspaces:
     /// Wait for the page's machine rows to show `name`.
     fn settle_machine_rows(st: &mut ShellState, name: &str) {
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings
                     .workspaces()
@@ -16854,7 +16860,7 @@ workspaces:
         let mut st = machines_state(Arc::new(FakeOps::default()));
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 50)).unwrap();
         let mut pick = |st: &mut ShellState| {
-            let hinted = wait_until(Duration::from_secs(5), || {
+            let hinted = wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.poll_launch();
                 draw_frame(&mut term, st).unwrap();
@@ -16943,7 +16949,7 @@ workspaces:
 
         script.hold.store(false, Ordering::Release);
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 !st.settings.workspaces().checking()
             }),
@@ -16964,7 +16970,7 @@ workspaces:
         press(&mut st, KeyCode::Tab); // Set Up
         press(&mut st, KeyCode::Enter);
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 !st.settings.workspaces().checking()
             }),
@@ -16987,7 +16993,7 @@ workspaces:
         assert!(st.settings.workspaces().machine_form().is_none(), "saved");
         assert!(home.text().contains("host: gpu.lan"), "{}", home.text());
         assert!(
-            wait_until(Duration::from_secs(5), || records.lock().unwrap().len() == 1),
+            wait_until(crate::TEST_WAIT, || records.lock().unwrap().len() == 1),
             "the verified binary is recorded"
         );
         let record = records.lock().unwrap()[0].clone();
@@ -17142,7 +17148,7 @@ workspaces:
             cv.notify_all();
         }
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_settings();
                 st.settings.dropped() > 0
             }),
@@ -17420,7 +17426,7 @@ workspaces:
             press(st, KeyCode::Char(c));
         }
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            wait_until(crate::TEST_WAIT, || {
                 st.poll_palette_search();
                 matches!(&st.overlay, Some(ActiveOverlay::Palette(p)) if !p.inner().search_pending())
             }),

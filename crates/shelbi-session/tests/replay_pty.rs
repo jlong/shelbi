@@ -13,6 +13,10 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use shelbi_session::emulator::Emulator;
 use shelbi_session::output_split::RestSplitter;
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 const COLS: u16 = 80;
 const ROWS: u16 = 24;
 
@@ -127,7 +131,7 @@ impl PtySession {
     #[cfg_attr(windows, allow(dead_code))]
     fn wait_ready(&mut self) {
         const SENTINEL: &str = "RT_REPLAY_READY";
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + TEST_WAIT;
         loop {
             self.emit(format!("{SENTINEL}\r\n").as_bytes());
             let _ = self.pump_until(Duration::from_millis(300), |t| t.contains(SENTINEL));
@@ -193,7 +197,7 @@ fn real_pty_fullscreen_reattach_reproduces_screen() {
     s.emit(b"\x1b[?1049h\x1b[2J\x1b[H");
     s.emit(b"ALT_SCREEN_TOP\r\n");
     s.emit(b"\x1b[12;30HMIDDLE_MARKER");
-    let _ = s.pump_until(Duration::from_secs(5), |t| t.contains("MIDDLE_MARKER"));
+    let _ = s.pump_until(TEST_WAIT, |t| t.contains("MIDDLE_MARKER"));
 
     assert!(s.session.alt_screen_active(), "program is on the alternate screen");
     let client = client_from_replay(&s.session);
@@ -214,10 +218,10 @@ fn real_pty_quit_fullscreen_reveals_shell_underneath() {
     let mut s = PtySession::start();
     s.wait_ready();
     s.emit(b"UNDERNEATH_abc123\r\n");
-    let _ = s.pump_until(Duration::from_secs(5), |t| t.contains("UNDERNEATH_abc123"));
+    let _ = s.pump_until(TEST_WAIT, |t| t.contains("UNDERNEATH_abc123"));
     // Now open a full-screen program over it.
     s.emit(b"\x1b[?1049h\x1b[2J\x1b[HFULLSCREEN_VIEW");
-    let _ = s.pump_until(Duration::from_secs(5), |t| t.contains("FULLSCREEN_VIEW"));
+    let _ = s.pump_until(TEST_WAIT, |t| t.contains("FULLSCREEN_VIEW"));
     assert!(s.session.alt_screen_active());
 
     // A client attaches now (mid-full-screen) and gets the replay.
@@ -227,7 +231,7 @@ fn real_pty_quit_fullscreen_reveals_shell_underneath() {
     // Quit the full-screen program on both sides.
     client.feed(b"\x1b[?1049l");
     s.emit(b"\x1b[?1049l");
-    let _ = s.pump_until(Duration::from_secs(5), |t| t.contains("UNDERNEATH_abc123"));
+    let _ = s.pump_until(TEST_WAIT, |t| t.contains("UNDERNEATH_abc123"));
 
     assert!(
         client.visible_text().contains("UNDERNEATH_abc123"),
@@ -246,7 +250,7 @@ fn real_pty_keyboard_protocol_survives_replay() {
     s.wait_ready();
     s.emit(b"\x1b[>1u"); // push kitty "disambiguate escape codes"
     s.emit(b"KBD_READY\r\n");
-    let _ = s.pump_until(Duration::from_secs(5), |t| t.contains("KBD_READY"));
+    let _ = s.pump_until(TEST_WAIT, |t| t.contains("KBD_READY"));
     assert!(
         s.session.kitty_disambiguate_active(),
         "precondition: session has the kitty flag active"
@@ -292,12 +296,13 @@ fn real_pty_no_loss_or_duplication_across_replay_live_boundary() {
 
     // Pump the first portion into the session, then snapshot a replay — this is
     // the moment a client attaches.
+    // Not TEST_WAIT: the row can scroll off within one read, and then this runs out.
     let _ = s.pump_until(Duration::from_secs(5), |t| t.contains("row-050-"));
     let mut client = client_from_replay(&s.session);
 
     // Apply the remaining live frames to both the session and the attached
     // client, exactly as the broadcast path would.
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + TEST_WAIT;
     while Instant::now() < deadline {
         if s.session.visible_text().contains("STREAM_DONE") {
             break;

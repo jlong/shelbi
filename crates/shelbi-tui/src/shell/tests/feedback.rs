@@ -59,7 +59,8 @@ fn type_text(st: &mut ShellState, text: &str) {
 
 /// Poll the send until it lands (it runs on its own thread).
 fn land(st: &mut ShellState) {
-    for _ in 0..400 {
+    let deadline = Instant::now() + crate::TEST_WAIT;
+    while Instant::now() < deadline {
         if st.poll_feedback_job() {
             return;
         }

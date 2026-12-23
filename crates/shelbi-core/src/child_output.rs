@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(Drain::spawn(read).finish(Instant::now()), b"said");
         // The reader's end is gone, so a write now fails (soon: a child another
         // test is just starting can have a copy until it runs its command).
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + crate::TEST_WAIT;
         let error = loop {
             match write.write_all(b"more") {
                 Err(e) => break e,

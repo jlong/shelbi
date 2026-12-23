@@ -205,7 +205,7 @@ fn tmux_capture(bytes: &[u8], cols: u16, rows: u16, history: Option<u32>) -> Str
             .expect("capture-pane");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut last = capture();
     loop {
         std::thread::sleep(Duration::from_millis(60));

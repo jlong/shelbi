@@ -3130,7 +3130,7 @@ mod tests {
             reader(plan_peers())
         });
         page.open(Intent::AddMachine);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         while !page.poll_tailnet(Instant::now()) {
             assert!(Instant::now() < deadline, "the machines are read");
             std::thread::sleep(Duration::from_millis(2));

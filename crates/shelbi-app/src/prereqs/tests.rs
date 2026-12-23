@@ -452,16 +452,16 @@ fn locate_copy() {
 fn the_bounded_runner_reads_output_and_failures() {
     let mut ok = Command::new(shelbi_core::platform::posix_shell());
     ok.args(["-c", "echo 'tool 1.2.3'"]);
-    assert_eq!(run_bounded_for_test(ok, Duration::from_secs(5)).unwrap(), "tool 1.2.3");
+    assert_eq!(run_bounded_for_test(ok, crate::TEST_WAIT).unwrap(), "tool 1.2.3");
     let mut stderr_only = Command::new(shelbi_core::platform::posix_shell());
     stderr_only.args(["-c", "echo 'v 9.9' >&2"]);
-    assert_eq!(run_bounded_for_test(stderr_only, Duration::from_secs(5)).unwrap(), "v 9.9");
+    assert_eq!(run_bounded_for_test(stderr_only, crate::TEST_WAIT).unwrap(), "v 9.9");
     let mut fails = Command::new(shelbi_core::platform::posix_shell());
     fails.args(["-c", "echo 'bad thing' >&2; exit 3"]);
-    assert_eq!(run_bounded_for_test(fails, Duration::from_secs(5)).unwrap_err(), "bad thing");
+    assert_eq!(run_bounded_for_test(fails, crate::TEST_WAIT).unwrap_err(), "bad thing");
     let mut quiet = Command::new(shelbi_core::platform::posix_shell());
     quiet.args(["-c", "exit 4"]);
-    assert_eq!(run_bounded_for_test(quiet, Duration::from_secs(5)).unwrap_err(), "exited with status 4");
+    assert_eq!(run_bounded_for_test(quiet, crate::TEST_WAIT).unwrap_err(), "exited with status 4");
     let mut slow = Command::new(shelbi_core::platform::posix_shell());
     slow.args(["-c", "sleep 5"]);
     assert!(run_bounded_for_test(slow, Duration::from_millis(100)).unwrap_err().starts_with("no answer"));

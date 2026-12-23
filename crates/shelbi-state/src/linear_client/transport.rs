@@ -364,7 +364,7 @@ mod tests {
             http_response("200 OK", &[], r#"{"data":{"n":1}}"#),
             http_response("500 Internal Server Error", &[], "oops"),
         ]);
-        let agent = new_agent(Duration::from_secs(5));
+        let agent = new_agent(crate::TEST_WAIT);
         let first = run_http(&agent, &url, &viewer(), &key()).unwrap();
         let second = run_http(&agent, &url, &viewer(), &key()).unwrap();
         assert_eq!((first.status, first.body.as_str()), (200, r#"{"data":{"n":1}}"#));
@@ -403,7 +403,7 @@ mod tests {
         // A port that was just free: nothing listens there now.
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let url = format!("http://127.0.0.1:{port}/graphql");
-        match run_http(&new_agent(Duration::from_secs(5)), &url, &viewer(), &key()) {
+        match run_http(&new_agent(crate::TEST_WAIT), &url, &viewer(), &key()) {
             Err(failure @ TransportFailure::Connect(_)) => {
                 let shown = format!("{failure} {failure:?}");
                 assert!(!shown.contains("SECRET"), "{shown}");
@@ -440,7 +440,7 @@ mod tests {
     fn a_key_a_header_cannot_carry_fails_without_quoting_it() {
         let bad = SecretToken::new("lin_api_SE\nCRET".into(), TokenSource::Env("LINEAR_API_KEY"));
         // Never sent: the URL doesn't matter.
-        match run_http(&new_agent(Duration::from_secs(1)), "http://127.0.0.1:9/", &viewer(), &bad) {
+        match run_http(&new_agent(crate::TEST_WAIT), "http://127.0.0.1:9/", &viewer(), &bad) {
             Err(failure @ TransportFailure::Other(_)) => {
                 assert!(!format!("{failure} {failure:?}").contains("CRET"), "{failure:?}");
             }
