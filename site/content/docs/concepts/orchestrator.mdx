@@ -281,7 +281,10 @@ statuses:
 - `task=<id> overdue` → an issue ran past its estimate. The orchestrator
   checks for a missed review marker (branch ahead of `main`, clean worktree,
   idle prompt) and recovers it, nudges an idle worker, or revises the estimate
-  with `shelbi issue estimate` when the work is legitimately bigger.
+  with `shelbi issue estimate` when the work is legitimately bigger. In a
+  project [without Git](/docs/cli/init#without-git) there is no branch to check:
+  an idle prompt, plus a written result or the finished files, tells it the work
+  is done, and it asks the worker to hand off.
 - `job id=<j> overdue` → a job ran past its `--estimate`. The orchestrator
   reads its last output with `shelbi job log`, revises the estimate with
   `shelbi job estimate` when the job is still making progress, and cancels it

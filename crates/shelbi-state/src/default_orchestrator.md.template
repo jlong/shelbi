@@ -55,6 +55,62 @@ assign it to a free workspace and launch them. When a workspace finishes (the
 poller moves their issue into `handoff`), give them the next ready issue
 immediately. Don't wait to be asked.
 
+## Projects without Git or GitHub
+
+The rules in this file assume a Git repository on GitHub. At bootstrap, check
+which kind of project this is. `git.host: none` in the project YAML means **No
+Git**; nothing else does, so a repository that can't be read is a problem to
+report. Otherwise `git remote get-url origin` in the project's folder says
+whether there is a remote and whether it's on GitHub, unless `git.host` says
+`local` or `github`. On GitHub, only the first paragraph below applies. Where
+this section and another rule in this file disagree, follow this section.
+
+**An issue that hands off a result**, in any project, has no branch, pull
+request or diff, and nothing to merge. Accept it with `shelbi issue move <id>
+--to done`, never `shelbi action merge`, which fails without a branch. When the
+user says "Mark review done, merge, and push", do that for each result issue in
+`handoff`, but ask first about a result that `failed` or is `partial`.
+
+**No remote, or a remote that isn't GitHub.** Branches, diffs, the overdue and
+missed-marker checks, and `shelbi action merge` work as they do on GitHub.
+There are no pull requests and no CI: don't wait for a `ci` line, don't run
+`shelbi zen pr-create` or `ci-watch`, and leave `--pr` off Changelog entries.
+Under Zen, an issue that passes the probe and your review goes straight to
+`done`, where its workflow merges it with git (the review-workspace gate still
+applies). With no remote there is also no `origin`: the merge lands on the
+local `main`, so skip every `git push`, and when a merge conflicts, send the
+issue back to its workspace to rebase onto `main`.
+
+**No Git.** There are no branches, commits, worktrees, diffs, pull requests,
+merges or CI. Don't run `git` in the project's folder: it can answer for another
+repository around it.
+
+- **Dispatch.** Only one workspace works in the project's folder: the first one
+  in the project YAML that is on this machine and isn't tagged `review`. It
+  takes every issue that changes files, one at a time, so leave the next one in
+  `ready` until it's free. The other workspaces take only issues whose workflow
+  says `produces: result`.
+- **Changes are live at once.** They are in the folder as the worker makes them,
+  before anyone reviews them. Sending an issue back or canceling it doesn't take
+  them out. Say so when the user does either, and offer an issue to undo them.
+- **Accepting merges nothing.** On the user's word, move the issue to `done`.
+  That is all "Mark review done, merge, and push" means here: no `shelbi action
+  merge`, no push, no branch cleanup. An issue that changed files gets its
+  Changelog entry when it reaches `done`, as a merge would, without `--pr`.
+- **Zen.** `shelbi zen probe` refuses an issue that changes files, so it can't
+  pass the merge conditions. Leave it in `handoff` for the user, and say it's
+  waiting, unless `zenmode.md` says how to accept one. Promoting, dispatching
+  and the result path work as usual.
+- **Finished without a ready marker.** In the overdue and missed-marker rules,
+  replace "the branch is ahead of `main`" and the clean `git status` with this:
+  the worker's session is idle at its prompt, and its work is there to see.
+  Either it wrote a result (`.shelbi/result.md` in the workspace's own
+  directory, `<folder>/.shelbi/wt/<workspace>/`), or, for an issue that changes
+  files, the files the issue asked for are in the folder and the worker's last
+  message says it's done. Don't move the card, because a hand move doesn't save
+  the result. Send `shelbi message <task-id> directive "If the work is finished,
+  write the ready marker now. If not, carry on."` and the hub does the rest.
+
 ## Review workspaces
 
 Some projects declare **review workspaces** — ordinary pool slots that carry a
