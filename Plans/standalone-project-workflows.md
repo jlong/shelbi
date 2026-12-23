@@ -392,7 +392,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - `docs.source: state` works in the CLI and both clients, with history and sync hidden.
 - [x] **B7. `create-without-git`** (after B1, B4, B6)
   - The new choice in the desktop app, the TUI and the CLI, plus `--no-git`.
-- [ ] **B8. `optional-tools`** (after B7)
+- [x] **B8. `optional-tools`** (after B7)
   - Missing Git or GitHub CLI doesn't hold up startup, and is asked for when needed.
 - [ ] **B9. `standalone-qa`** (after everything)
   - One workflow file run in a plain folder, a local repository and a GitHub project, on macOS, Linux and Windows.
