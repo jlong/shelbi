@@ -401,6 +401,7 @@ fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow
                     number: None,
                     pr: shelbi_app::board::task_pr(&tf.task),
                     review_path: tf.task.review_path(),
+                    result: None,
                 })
                 .collect();
         }
@@ -430,11 +431,33 @@ fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow
             number: None,
             pr: shelbi_app::board::task_pr(task),
             review_path: task.review_path(),
+            result: None,
         }
     };
 
     let mut out = Vec::with_capacity(queue.len());
     for tf in &queue {
+        // A result issue needs no slot: it reads ready, its outcome and
+        // summary where the branch goes (`Plans/standalone-project-workflows.md`
+        // §3).
+        let result_workflow = load_task_workflow(project_name, &project, &tf.task)
+            .ok()
+            .filter(|wf| crate::result_handoff::is_result_issue(project_name, wf, &tf.task.id));
+        if result_workflow.is_some() {
+            out.push(ReviewRow {
+                task_id: tf.task.id.clone(),
+                title: tf.task.title.clone(),
+                branch: String::new(),
+                location: None,
+                workspace: None,
+                state: ReviewState::Serving,
+                number: None,
+                pr: None,
+                review_path: None,
+                result: Some(crate::result_handoff::review_row_result(project_name, &tf.task.id)),
+            });
+            continue;
+        }
         let loaded_on = tf
             .task
             .assigned_to

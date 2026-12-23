@@ -258,7 +258,7 @@ impl ShelbiWindow {
         match &self.route {
             Route::Review => self.review.as_ref().and_then(|r| r.read(cx).info()).map(|i| i.slot),
             Route::View => workspace_name(self.client.view()).map(str::to_string),
-            Route::Settings(_) => None,
+            Route::Settings(_) | Route::Result => None,
         }
     }
 

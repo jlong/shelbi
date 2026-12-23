@@ -295,6 +295,38 @@ At handoff the hub:
    `partial` one stays in progress, and a `result ... status=needs-attention`
    line on [`events.log`](/docs/concepts/events-log) tells the orchestrator.
 
+#### Reviewing a result
+
+A result issue in review opens from its sidebar row like any review, but it
+takes no [review workspace](/docs/concepts/review-workspaces) and starts no
+Review agent, even when its review status is tagged `review`. The hub's review
+auto-loader leaves it alone too. The row's second line shows the result's
+summary where a branch name would go:
+
+```
+ READY FOR REVIEW
+ ▸ Deploy v1.8.2                          #412
+   ✓ Deployed v1.8.2 to production.
+```
+
+Opening it shows the result where the diff would be: the outcome, the
+workspace that handed it off and how long ago, the round (`Round 2 of 2`, with
+`[` and `]` to step through earlier ones), the result's text and its links.
+There is no View Diff, branch row or pull request row. A `docs:` link opens
+the doc, a web link opens in the browser, and anything else is copied.
+
+The card has three buttons:
+
+- **Accept** moves the card to done along its edge. A `failed` result asks
+  first: "This result says it failed. Accept it anyway?"
+- **Send Back…** asks for a reason and returns the issue to its worker, which
+  hands off its next round.
+- **Open Workspace** shows the workspace that did the work.
+
+A workflow only worked out to produce a result (no `produces:` key) reviews
+as a branch would until its worker has handed off a result, since it may have
+pushed commits.
+
 ### run, ready, and teardown
 
 Beyond the six git actions, an edge can run arbitrary shell commands. This is

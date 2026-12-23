@@ -178,6 +178,7 @@ fn row(state: ReviewState) -> ReviewRow {
         number: None,
         pr: None,
         review_path: Some("/about".into()),
+        result: None,
     }
 }
 
@@ -707,6 +708,93 @@ impl Run {
                 .update(&mut self.cx, |w, window, cx| w.offscreen_close_overlay(window, cx))
                 .unwrap();
         }
+        self.results();
+    }
+
+    /// A result issue's review: its row's summary line, its card in the main
+    /// area beside the sidebar (no review workspace), a failed one, and the
+    /// failed one's Accept asking first.
+    fn results(&mut self) {
+        use shelbi_app::review::result::ACCEPT_FAILED_QUESTION;
+        use shelbi_core::ResultOutcome;
+        for (outcome, name) in [
+            (ResultOutcome::Succeeded, "result-succeeded.png"),
+            (ResultOutcome::Failed, "result-failed.png"),
+        ] {
+            self.handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_set_reviews(vec![result_row(outcome), row(ReviewState::Serving)], cx);
+                    w.offscreen_open_result(result_info(outcome), window, cx)
+                })
+                .unwrap();
+            self.advance(SLIDE);
+            let shown = self.handle.update(&mut self.cx, |w, _, cx| w.offscreen_result_heading(cx)).unwrap();
+            let want = if outcome == ResultOutcome::Failed { "✗ Result · failed" } else { "✓ Result · succeeded" };
+            self.expect(&format!("the {outcome} result's card is up"), shown.as_deref() == Some(want));
+            let column = self.column();
+            self.expect("the sidebar keeps its column", column == (true, false));
+            self.save(name);
+        }
+        // The failed one's Accept: the question in place of the buttons'
+        // status line, Accept Anyway and Cancel.
+        let asking = self
+            .handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_result_click(shelbi_app::review::result::ResultControl::Accept, cx))
+            .unwrap();
+        self.expect(ACCEPT_FAILED_QUESTION, asking);
+        self.save("result-failed-confirm.png");
+        self.handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.offscreen_set_reviews(vec![row(ReviewState::Serving)], cx);
+                w.bench_back(window, cx)
+            })
+            .unwrap();
+        self.settle();
+    }
+}
+
+/// Result issue `deploy`, its one round `outcome`.
+fn result_info(outcome: shelbi_core::ResultOutcome) -> shelbi_app::review::result::ResultInfo {
+    use shelbi_core::ResultOutcome;
+    let body = match outcome {
+        ResultOutcome::Failed => "Deploy of v1.8.2 failed: health checks never passed.\n\n\
+            - `api-3` returned 502 for 4 minutes after the swap\n\
+            - Rolled back to v1.8.1 (`make rollback`), which is serving again\n",
+        _ => "Deployed v1.8.2 to production. Health checks pass.\n\n\
+            - Previous version: v1.8.1 (roll back with `make rollback`)\n",
+    };
+    shelbi_app::review::result::ResultInfo {
+        task_id: "deploy".into(),
+        title: "Deploy v1.8.2".into(),
+        task: None,
+        rounds: vec![shelbi_app::review::result::ResultRound {
+            round: 1,
+            outcome,
+            links: vec!["https://status.example.com/deploys/812".into(), "docs:Plans/auth.md".into()],
+            body: body.into(),
+            workspace: Some("bravo".into()),
+            saved_at: chrono::Utc::now() - chrono::Duration::minutes(4),
+        }],
+    }
+}
+
+/// Its sidebar row, as the hub builds it.
+fn result_row(outcome: shelbi_core::ResultOutcome) -> ReviewRow {
+    let info = result_info(outcome);
+    ReviewRow {
+        task_id: "deploy".into(),
+        title: info.title.clone(),
+        branch: String::new(),
+        location: None,
+        workspace: None,
+        state: ReviewState::Serving,
+        number: Some(412),
+        pr: None,
+        review_path: None,
+        result: Some(shelbi_app::view::ReviewRowResult {
+            outcome: Some(outcome),
+            summary: info.rounds[0].summary().to_string(),
+        }),
     }
 }
 

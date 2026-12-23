@@ -14,6 +14,7 @@
 //! results back in.
 
 pub mod diff_load;
+pub mod result;
 
 use shelbi_core::IssuePr;
 use shelbi_state::keymap::{Key, KeyChord, Mods};
@@ -908,7 +909,7 @@ impl ReviewPanelState {
 /// How a review task resolved (the host reads it off its UI thread from
 /// `shelbi_orchestrator::review_session::review_open_target` and the review
 /// slots).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ReviewTarget {
     /// Loaded on a review slot: open it.
     Serving(Box<ReviewInfo>),
@@ -917,6 +918,8 @@ pub enum ReviewTarget {
     /// loads, an occupied one bumps (`bump-queued-review`). None means no
     /// review workspace is configured.
     Queued { title: String, slots: Vec<ReviewSlot> },
+    /// A result issue: it opens with no slot ([`result::ResultReview`]).
+    Result(Box<result::ResultInfo>),
 }
 
 /// The "Load for review" dialog's rows for `task` over `slots`: each slot with
@@ -960,13 +963,15 @@ pub enum Bumped {
 }
 
 /// What the host should do next.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LoadStep {
     None,
     /// Resolve `task` off the UI thread, then call [`ReviewLoader::resolved`].
     Resolve(String),
     /// Open the review view.
     Open(Box<ReviewInfo>),
+    /// Open a result issue's review: no slot, no load.
+    OpenResult(Box<result::ResultInfo>),
     /// Ask which slot to load `task` onto (the "Load for review" dialog over
     /// every review slot).
     AskSlot {
@@ -1034,6 +1039,12 @@ impl ReviewLoader {
                     self.pending = None;
                 }
                 LoadStep::Open(info)
+            }
+            Ok(ReviewTarget::Result(info)) => {
+                if self.pending.as_deref() == Some(task) {
+                    self.pending = None;
+                }
+                LoadStep::OpenResult(info)
             }
             Ok(ReviewTarget::Queued { title, slots }) => {
                 let task = task.to_string();
@@ -1185,6 +1196,7 @@ mod tests {
             number: None,
             pr: None,
             review_path: None,
+            result: None,
         }
     }
 

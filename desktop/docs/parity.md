@@ -849,6 +849,15 @@ GitHub, an error), with why.
 | `review_path` | not in the row: keeps the open Review panel's Open Browser label current, `Open Browser · /about` (`shell/review.rs` `set_server`); the click reads the URL fresh (`review_panel.rs` `review_url`) | not in the row: keeps the open Review panel's Web Browser row current, its label (`Web Browser · /about`) and the URL it opens (`ReviewPanelModel::build`, via `views/review.rs` `update_row`) | not exercised: no task had a review path |
 | `number` | not shown | `#401` before the branch on the row's second line (`views/sidebar.rs` `row_text`); filled from the board index for a GitHub-backed project (`shelbi-orchestrator` `sidebar_model`) | not exercised: no GitHub |
 | `state` | section split (Ready vs Queued, via `rows()`) and the badge glyph, bold cyan ✓ when serving (`shell/sidebar.rs` `render_row`) | section split (via `rows()`) and the component's glyph: the cyan check when serving, a quiet dot when queued (`views/sidebar.rs` `review_glyph`); the review panel's Web Browser row, inert with "loading…" until serving, the sub-state and detail in its tooltip (`views/review.rs` `render_waiting_browser`) | ✓ |
+| `result` | a result issue's second line in place of the branch, `✓ Deployed v1.8.2 to production.` in the outcome's color (`shell/sidebar.rs` `render_row`, `overlay/result_review.rs` `outcome_color`); a decision note or bump still takes the line | the same line in place of the branch, in the outcome's color (`views/sidebar.rs` `row_text`, `render_row`, `views/result_review.rs` `tone_color`) | not exercised: no result issue |
+
+### `ReviewRowResult`
+A result issue's line on its review row (`Plans/standalone-project-workflows.md` §3). Both clients show it through `ReviewRowResult::line`.
+
+| Field | TUI | Desktop | Omarchy |
+|---|---|---|---|
+| `outcome` | the line's glyph (`✓` `✗` `◐`) and color: green, red, yellow; muted with no round yet (`overlay/result_review.rs` `outcome_color`) | the line's glyph and color (`views/result_review.rs` `tone_color` via `OutcomeTone::of`) | not exercised: no result issue |
+| `summary` | the line's text after the glyph, truncated with `…`; the outcome's word when empty, `No result yet` with no round (`shell/sidebar.rs` `render_row`) | the line's text, truncated (`views/sidebar.rs` `row_text`) | not exercised: no result issue |
 
 ### `WorkspaceDetailsInfo`
 The TUI never constructs this struct; its workspace panel reads the same facts from `workspace_session::workspace_details` into its own `WorkspacePanel` (`shell/mod.rs` `build_workspace_interface`). The TUI column describes that equivalent display.

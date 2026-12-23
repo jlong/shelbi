@@ -248,7 +248,11 @@ See [agents](/docs/concepts/agents).
 ## The review sidebar
 
 Review-status issues surface in the sidebar under two dedicated sections, split
-by whether an issue is loaded on a review slot yet:
+by whether an issue is loaded on a review slot yet. An issue whose workflow
+hands off a written result instead of commits is the exception: it never takes
+a slot, shows under Ready for Review with its result's summary on line 2, and
+opens its result card straight from the row (see
+[Reviewing a result](/docs/configuration/workflow#reviewing-a-result)):
 
 <Tui>
 

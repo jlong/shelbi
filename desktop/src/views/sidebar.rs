@@ -598,6 +598,7 @@ pub fn row_text(row: &SidebarRow, model: &SidebarModel) -> RowText {
             task_id,
             title,
             branch,
+            result,
             ..
         } => RowText {
             label: title.clone(),
@@ -608,7 +609,9 @@ pub fn row_text(row: &SidebarRow, model: &SidebarModel) -> RowText {
                 .find(|r| &r.task_id == task_id)
                 .and_then(|r| r.number)
                 .map(|n| format!("#{n}")),
-            branch: Some(branch.clone()),
+            // A result issue hands off no branch: its result's summary
+            // takes the line (`✓ Deployed v1.8.2 to production.`).
+            branch: Some(result.as_ref().map_or_else(|| branch.clone(), |r| r.line())),
         },
     }
 }
@@ -1468,7 +1471,13 @@ fn render_row<H: SidebarHost>(
                 .children(shortcut)
                 .into_any_element()
         }
-        SidebarRow::Review { task_id, state, .. } => {
+        SidebarRow::Review {
+            task_id, state, result, ..
+        } => {
+            let result_tone = result.as_ref().map(|r| {
+                let tone = shelbi_app::review::result::OutcomeTone::of(r.outcome);
+                crate::views::result_review::tone_color(tone, theme)
+            });
             let deciding = props.decisions.running(task_id).map(Decision::row_note);
             // A pending bump: the spinner (or a failure's red mark) for the
             // glyph, its note for the branch, the sentence in the tooltip.
@@ -1508,6 +1517,10 @@ fn render_row<H: SidebarHost>(
                         })
                         .when(plain, |line| {
                             line.child(text.branch.unwrap_or_default())
+                        })
+                        .when_some(result_tone.filter(|_| plain), |line, tone| {
+                            let selector = format!("sidebar-review-result-{task_id}");
+                            line.debug_selector(move || selector).text_color(tone)
                         }),
                 );
             let glyph = match bump {
@@ -1784,6 +1797,7 @@ mod tests {
             number,
             pr: None,
             review_path: None,
+            result: None,
         }
     }
 
@@ -2268,6 +2282,7 @@ mod render_tests {
             number: Some(401),
             pr: None,
             review_path: None,
+            result: None,
         }];
         model.zen_mode = ZenModeState::On;
         model.unread_errors = 2;

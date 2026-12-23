@@ -49,7 +49,9 @@ use shelbi_state::keymap::{KeymapDiagnostic, Keymaps};
 use shelbi_state::workflow_config::WorkflowConfig;
 use shelbi_state::{ErrorLogEntry, LayoutEvent, ZenModeState};
 
-pub use answers::{ReviewOpenInfo, ReviewOpenTarget, ReviewSlot, ReviewSlotOccupant, WorkspaceDetails};
+pub use answers::{
+    ResultOpenInfo, ResultRound, ReviewOpenInfo, ReviewOpenTarget, ReviewSlot, ReviewSlotOccupant, WorkspaceDetails,
+};
 
 use crate::activity::{ActivityData, ProjectInfo};
 use crate::board::{BoardRead, ClosedPage};

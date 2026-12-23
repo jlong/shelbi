@@ -1813,6 +1813,7 @@ fn review_row(id: &str, title: &str, branch: &str, state: ReviewState) -> Review
         number: Some(401),
         pr: None,
         review_path: None,
+        result: None,
     }
 }
 

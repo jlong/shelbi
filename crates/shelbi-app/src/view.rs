@@ -246,6 +246,33 @@ pub struct ReviewRow {
     /// board read: what keeps an open Review panel's Open Browser current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_path: Option<String>,
+    /// What a result issue handed off, shown where the branch goes. `Some`
+    /// marks a result issue: it opens with no review slot, so its row reads
+    /// ready ([`ReviewState::Serving`]) with no location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ReviewRowResult>,
+}
+
+/// A result issue's review row: the latest round's outcome and summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewRowResult {
+    /// The latest round's outcome. `None` when no result was handed off (a
+    /// card moved into review by hand).
+    pub outcome: Option<shelbi_core::ResultOutcome>,
+    /// The latest round's summary line; empty with no round.
+    pub summary: String,
+}
+
+impl ReviewRowResult {
+    /// The row's second line: `✓ Deployed v1.8.2.`, or `No result yet`.
+    pub fn line(&self) -> String {
+        match self.outcome {
+            Some(o) if self.summary.is_empty() => format!("{} {o}", o.glyph()),
+            Some(o) => format!("{} {}", o.glyph(), self.summary),
+            None => "No result yet".to_string(),
+        }
+    }
 }
 
 /// Per-workspace state glyph shown in the sidebar's badge column. The plain
@@ -709,6 +736,9 @@ pub enum SidebarRow {
         branch: String,
         location: Option<String>,
         state: ReviewState,
+        /// A result issue's outcome and summary, drawn in place of the
+        /// branch.
+        result: Option<ReviewRowResult>,
     },
 }
 
@@ -879,6 +909,7 @@ impl SidebarModel {
             branch: r.branch.clone(),
             location: r.location.clone(),
             state: r.state,
+            result: r.result.clone(),
         };
         // Ready for Review: Serving / Loading rows (already on a slot).
         let ready: Vec<&ReviewRow> = self
@@ -943,6 +974,7 @@ impl SidebarModel {
                 number: None,
                 pr: None,
                 review_path: f.task.review_path(),
+                result: None,
             })
             .collect();
 
@@ -2505,6 +2537,7 @@ mod tests {
             number: None,
             pr: None,
             review_path: None,
+            result: None,
         }
     }
 
