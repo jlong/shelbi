@@ -347,7 +347,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - Files without the key behave exactly as before (tests for all three existing shapes).
   - The workflow editor shows it in both clients. `WORKFLOW_PRODUCES_UNDECLARED` and `WORKFLOW_TRANSITIONS_MISSING` ship.
   - Site docs and `Plans/workflows.md` corrected.
-- [ ] **A2. `result-handoff`** (after A1)
+- [x] **A2. `result-handoff`** (after A1)
   - The prompt asks for a result; the hub reads, saves and comments, locally and over SSH.
   - A declared workflow refuses `no-result` and `unexpected-changes` once per reason, deleting nothing.
   - With no review status, a succeeded result reaches done; a failed one stays and tells the orchestrator.
