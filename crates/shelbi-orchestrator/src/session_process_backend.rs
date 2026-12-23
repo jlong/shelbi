@@ -665,6 +665,47 @@ impl SessionProcessBackend {
         }
     }
 
+    /// The live sessions carrying `name` that are on their way out: Shelbi
+    /// recorded why it ended them ([`KillReason`]), or their child is already
+    /// gone. Empty as soon as another live session carries the name, because that
+    /// one is the slot's session now. A dying session reads as alive
+    /// ([`probe`](SessionBackend::probe)) until it has written its exit record.
+    fn ending_sessions(&self, name: &str) -> Vec<DiscoveredSession> {
+        let (ending, staying): (Vec<_>, Vec<_>) = self
+            .discover()
+            .into_iter()
+            .filter(|s| s.alive && s.meta.name == name)
+            .partition(|s| s.exiting() || s.kill_reason().is_some());
+        if staying.is_empty() {
+            ending
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Wait for a session `name` that is already ending to be gone, so a launch
+    /// replaces it instead of attaching to it. A kill only signals, and an agent
+    /// can take seconds to shut down. One still there after `grace` ignored the
+    /// signal, so its session process is asked to end, which kills the agent
+    /// outright, and gets `grace` once more. Returns whether the name is free of
+    /// ending sessions; at once when there are none. Local only: the caller's
+    /// session (the orchestrator) runs on the hub.
+    pub(crate) fn wait_ended(&self, host: &Host, name: &str, grace: Duration) -> bool {
+        if host.is_ssh() {
+            return true;
+        }
+        let gone = || self.ending_sessions(name).is_empty();
+        if wait_until_found(grace, ATTACH_POLL, gone) {
+            return true;
+        }
+        for session in self.ending_sessions(name) {
+            tracing::warn!(session = %name, pid = session.meta.pid, "a session outlived its kill; ending its process");
+            // It holds its lock, so the recorded pid is really its own.
+            terminate_pid(session.meta.pid);
+        }
+        wait_until_found(grace, ATTACH_POLL, gone)
+    }
+
     /// The logical names of every live session. Stands in for the tmux backend's
     /// `live_pane_ids` (there are no panes): a caller confirming a specific
     /// handle still gets a definitive membership answer.
@@ -1011,6 +1052,51 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
     const EXIT_1: &str = r#"{"code":1,"exited_at":"2026-11-05T10:00:00Z"}"#;
     const EXIT_143: &str = r#"{"code":143,"exited_at":"2026-11-05T10:00:00Z"}"#;
     const SIGTERMED: &str = r#"{"signal":15,"exited_at":"2026-11-05T10:00:00Z"}"#;
+
+    #[test]
+    fn a_wait_for_an_ending_session_lasts_until_it_is_gone() {
+        let _g = crate::test_lock::isolated_home();
+        let sessions = shelbi_state::sessions_dir().unwrap();
+        let name = "demo/orch";
+        let b = SessionProcessBackend;
+        let short = Duration::from_millis(60);
+        let ended = |grace| b.wait_ended(&Host::Local, name, grace);
+
+        assert!(ended(short), "no session at all");
+        let (old_lock, _old) =
+            write_session_dir(&sessions, "aaaa1111", name, "2026-12-23T08:00:00Z", false);
+        assert!(ended(short), "a session nobody ended is left to attach to");
+
+        // Killed but not gone yet: it still holds its lock and answers.
+        b.record_kill_reason(&Host::Local, name, KillReason::Quit);
+        let target = SessionTarget::session("shelbi-demo");
+        assert_eq!(b.probe(&Host::Local, &target, None), Liveness::Alive);
+        assert!(!ended(short), "it is still there");
+
+        // A replacement is the slot's session now, whatever the old one does.
+        {
+            let _new = write_session_dir(&sessions, "bbbb2222", name, "2026-12-23T08:01:00Z", false);
+            assert!(ended(short));
+        }
+        std::fs::remove_dir_all(sessions.join("bbbb2222")).unwrap();
+        assert!(!ended(short));
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(old_lock);
+        });
+        assert!(ended(Duration::from_secs(60)), "it went away during the wait");
+        assert_eq!(b.probe(&Host::Local, &target, None), Liveness::Dead);
+    }
+
+    #[test]
+    fn a_session_whose_child_is_gone_counts_as_ending_with_no_kill_recorded() {
+        let _g = crate::test_lock::isolated_home();
+        let sessions = shelbi_state::sessions_dir().unwrap();
+        let _s = write_session_dir(&sessions, "aaaa1111", "demo/orch", "2026-12-23T08:00:00Z", false);
+        std::fs::write(sessions.join("aaaa1111/exiting"), b"").unwrap();
+        assert!(!SessionProcessBackend.wait_ended(&Host::Local, "demo/orch", Duration::from_millis(60)));
+    }
 
     #[test]
     fn slot_death_tells_a_crash_from_a_deliberate_end() {
