@@ -18,6 +18,8 @@ other tool-specific coupling to Shelbi (Shelbi stays plain-file, runner-agnostic
 
 ## Decision Summary
 
+> **Superseded in part, 2026-12-22.** Decision 1 is now three default workflows: the user approved shipping `research` (`produces: result`, a written result with no branch) beside `task` and `subtask`, for new projects only. Existing projects are not changed. Deployment stays a documented recipe, because its commands differ in every project. See `docs:Plans/standalone-project-workflows.md`, decision 7 and issue A7.
+
 1. Ship two default workflows: **`task`** (the default) and **`subtask`**.
 2. `task` is normal branch work with a review gate: backlog to done through a
    `review` status served on a `review`-tagged workspace; branch off the default
