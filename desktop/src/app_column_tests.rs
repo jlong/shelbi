@@ -781,7 +781,7 @@ fn a_bump_onto_a_busy_slot_waits_and_its_row_offers_to_stop(cx: &mut TestAppCont
     c.h.draw();
     let bumps: Vec<_> = c.ops.ops.lock().unwrap().iter().map(|(_, op)| op.clone()).collect();
     assert_eq!(bumps, vec![ReviewSessionOp::Bump { workspace: "review".into() }]);
-    let toast = c.read(|w, _| w.toast_showing().map(|t| t.text)).unwrap_or_default();
+    let toast = c.read(|w, cx| w.toast_showing(cx).map(|t| t.text)).unwrap_or_default();
     assert_eq!(toast, "Waiting for review to finish its turn, then loading \"Session reconnect\"…");
     c.advance(SLIDE);
     assert!(c.drawn("sidebar") && !c.drawn("column-review"));

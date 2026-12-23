@@ -57,12 +57,12 @@ fn a_failed_launch_replaces_the_toast_and_outlives_its_timer(cx: &mut TestAppCon
     advance(&mut h, Duration::from_secs(1));
     let failed = Toast::editor_launch_failed("Zed", "Unable to find application named 'Zed'");
     h.window.update(&mut h.cx, |w, cx| w.show_toast(Some(failed.clone()), cx));
-    assert_eq!(h.window.read_with(&h.cx, |w, _| w.toast_showing()), Some(failed.clone()));
+    assert_eq!(h.window.read_with(&h.cx, |w, cx| w.toast_showing(cx)), Some(failed.clone()));
 
     // The launching toast's timer fires; the error stays.
     advance(&mut h, TOAST_LIFETIME);
     assert!(toast_drawn(&mut h).is_some());
-    assert_eq!(h.window.read_with(&h.cx, |w, _| w.toast_showing()), Some(failed));
+    assert_eq!(h.window.read_with(&h.cx, |w, cx| w.toast_showing(cx)), Some(failed));
     advance(&mut h, ERROR_TOAST_LIFETIME);
     assert!(toast_drawn(&mut h).is_none());
 }

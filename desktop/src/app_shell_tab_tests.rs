@@ -20,7 +20,6 @@
 //! home.
 
 use std::sync::Mutex;
-use std::time::Instant;
 
 use gpui::{Modifiers, TestAppContext};
 use shelbi_app::panes::PaneId;
@@ -110,9 +109,9 @@ fn setup(cx: &mut TestAppContext) -> (Fixture, Arc<FakeShells>) {
 /// Let shell tab `id`'s programs have run past the quick-exit window (a
 /// clean exit then closes the pane, not a card).
 fn age(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) {
-    update(cx, h, |w, _, _| {
+    update(cx, h, |w, _, cx| {
         for s in w.panes.get_mut(id).unwrap().sessions.values_mut() {
-            s.started = Instant::now() - std::time::Duration::from_secs(10);
+            s.started = cx.background_executor().now() - std::time::Duration::from_secs(10);
         }
     });
 }
@@ -370,7 +369,7 @@ fn a_shell_place_that_cant_be_found_opens_nothing(cx: &mut TestAppContext) {
     assert_eq!(tabs_of(cx, h), ["alpha"]);
     assert_eq!(shown(cx, h), "alpha");
     assert_eq!(shells.connects(), 0);
-    let toast = read(cx, h, |w, _| w.toast.current(Instant::now()).map(|t| t.text.clone()));
+    let toast = read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text));
     assert!(toast.is_some_and(|t| t.contains("devbox")), "says why");
 }
 

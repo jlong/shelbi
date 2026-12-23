@@ -463,7 +463,7 @@ impl ShelbiWindow {
                 view,
                 launch,
                 spawn,
-                started: Instant::now(),
+                started: cx.background_executor().now(),
                 ended,
                 bell_until: None,
                 card_focus: cx.focus_handle(),
@@ -508,7 +508,7 @@ impl ShelbiWindow {
                     return;
                 }
                 if let Some(s) = set.sessions.get_mut(id) {
-                    s.bell_until = Some(Instant::now() + BELL_FLASH);
+                    s.bell_until = Some(cx.background_executor().now() + BELL_FLASH);
                 }
                 let timer = cx.background_executor().timer(BELL_FLASH);
                 cx.spawn(async move |this, cx| {
@@ -537,7 +537,7 @@ impl ShelbiWindow {
         let closes = shelbi_app::panes::ExitRule::default().closes(
             &session.launch.kind,
             exit.exited.as_ref(),
-            session.started.elapsed(),
+            cx.background_executor().now().saturating_duration_since(session.started),
         );
         if closes {
             self.pane_close(tab, id, window, cx);
@@ -696,7 +696,7 @@ impl ShelbiWindow {
             return false;
         }
         let id = set.layout.focused().clone();
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         let confirmed = matches!(&set.close_confirm, Some((p, at)) if *p == id && now.duration_since(*at) < CLOSE_CONFIRM);
         if !confirmed {
             if let Some(what) = self.pane_busy(&tab, &id, cx) {

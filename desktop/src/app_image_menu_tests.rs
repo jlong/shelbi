@@ -57,7 +57,7 @@ fn lightbox_open(h: &Harness) -> bool {
 }
 
 fn toast(h: &Harness) -> Option<shelbi_app::toast::Toast> {
-    h.window.read_with(&h.cx, |w, _| w.toast_showing())
+    h.window.read_with(&h.cx, |w, cx| w.toast_showing(cx))
 }
 
 /// The menu is drawn just under and right of `at`, with its one row.
