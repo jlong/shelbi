@@ -285,6 +285,20 @@ pub enum ZenCmd {
     },
 }
 
+/// End a `zen probe` whose own setup failed (canonically a git fetch/rebase
+/// against the SSH `origin` timing out during a network blip), so there is no
+/// report. Emits a structured JSON error on *stdout* (never a bare empty
+/// stdout) naming the failing step, mirrors it on stderr, and exits on a
+/// dedicated code. That lets an orchestrator distinguish "probe could not run"
+/// from "probe ran, a local check failed" (which exits 0 with the failure in
+/// the report's `local_checks`). `zen pr-create` has the same emit-then-exit
+/// shape.
+fn probe_could_not_run(e: &shelbi_core::Error) -> ! {
+    eprintln!("zen probe: {e}");
+    println!("{}", probe_error_json(e));
+    std::process::exit(PROBE_COULD_NOT_RUN_EXIT);
+}
+
 /// Render the structured JSON error `zen probe` prints to stdout when the
 /// probe could not run (see [`PROBE_COULD_NOT_RUN_EXIT`]). Building it through
 /// serde guarantees valid escaping, so a stderr tail full of quotes or
@@ -372,6 +386,13 @@ pub fn run(project_opt: Option<String>, cmd: ZenCmd) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
+            // Say there's no Git before working out the branch's name, which can
+            // ask GitHub who the user is.
+            if project.no_git() {
+                probe_could_not_run(&shelbi_core::Error::Other(
+                    shelbi_state::git_host::no_git_message(&project),
+                ));
+            }
             // Use the same explicit/workflow/project/login fallback chain as
             // dispatch and PR creation. A hard-coded fallback here could
             // probe one ref and later ask `pr-create` to publish another.
@@ -397,20 +418,7 @@ pub fn run(project_opt: Option<String>, cmd: ZenCmd) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                     Ok(())
                 }
-                // The probe's own setup failed (canonically a git fetch/rebase
-                // against the SSH `origin` timing out during a network blip), so
-                // there is no report. Emit a structured JSON error on *stdout* —
-                // never a bare empty stdout — naming the failing step, mirror it
-                // on stderr, and exit on a dedicated code. That lets an
-                // orchestrator distinguish "probe could not run" from "probe
-                // ran, a local check failed" (which exits 0 with the failure in
-                // the report's `local_checks`). See `zen pr-create` above for
-                // the same emit-then-exit shape.
-                Err(e) => {
-                    eprintln!("zen probe: {e}");
-                    println!("{}", probe_error_json(&e));
-                    std::process::exit(PROBE_COULD_NOT_RUN_EXIT);
-                }
+                Err(e) => probe_could_not_run(&e),
             }
         }
         ZenCmd::PrCreate { task_id, identity } => {

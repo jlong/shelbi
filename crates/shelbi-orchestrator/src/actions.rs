@@ -488,11 +488,13 @@ pub fn open_pr(
     task_body: &str,
     target_override: Option<&str>,
 ) -> Result<Option<u64>> {
-    let branch = require_branch(task)?;
+    // What the project is comes first: with No Git, or off GitHub, filling in
+    // a missing `branch:` wouldn't help.
     let (_, hub) = locate_hub_workdir(project)?;
     if !hosting_at(project, &hub).on_github() {
         return Ok(None);
     }
+    let branch = require_branch(task)?;
     let (host, worktree) = locate_workspace_worktree(project, task)?;
     let wt = worktree.to_string_lossy().into_owned();
 
@@ -658,6 +660,7 @@ pub fn merge(
     task: &Issue,
     target_override: Option<&str>,
 ) -> Result<MergeResult> {
+    crate::git::require_git(project)?;
     let branch = require_branch(task)?;
     let strategy = require_supported_strategy(project.merge_strategy())?;
     let target = match target_override {
@@ -1787,12 +1790,12 @@ fn run_capture_stdout(host: &Host, wt: &str, argv: &[&str]) -> Result<String> {
 /// Returns `Some(pr_number)` when a PR was closed, `None` when no open PR
 /// existed for the branch (the spec's "no-op if none open" case).
 pub fn close_pr(project: &Project, task: &Issue) -> Result<Option<u64>> {
-    let branch = require_branch(task)?;
     let (host, dir) = locate_hub_workdir(project)?;
     let wt = dir.to_string_lossy().into_owned();
     if !hosting_at(project, &dir).on_github() {
         return Ok(None);
     }
+    let branch = require_branch(task)?;
 
     let Some(num) = lookup_open_pr(&host, &wt, &branch)? else {
         return Ok(None);
@@ -1850,6 +1853,7 @@ pub fn delete_branch_keeping_only_copy(project: &Project, task: &Issue) -> Resul
 }
 
 fn delete_branch_with(project: &Project, task: &Issue, keep_only_copy: bool) -> Result<DeleteOutcome> {
+    crate::git::require_git(project)?;
     let branch = require_branch(task)?;
 
     let holder = workspace_holding_branch(project, &branch)?;

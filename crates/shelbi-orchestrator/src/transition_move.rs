@@ -227,6 +227,9 @@ pub enum MoveWarning {
     /// The merge landed and the issue moved, but a remaining edge action
     /// (`delete_branch`, a `run:` command) failed.
     PostMergeCleanup { id: String, error: Error },
+    /// The issue moved along an edge whose merge was skipped (No Git), but a
+    /// `run:` command or `ready:` probe on the edge failed.
+    EdgeCommand { id: String, from: String, to: String, error: Error },
     /// The issue moved into a done or archived status, but one of the edge's
     /// actions after the move (`close_pr`, `delete_branch`) failed.
     EdgeCleanup { id: String, to: String, error: Error },
@@ -245,6 +248,10 @@ impl fmt::Display for MoveWarning {
             MoveWarning::PostMergeCleanup { id, error } => write!(
                 f,
                 "post-merge cleanup for `{id}` failed (merge already landed): {error}"
+            ),
+            MoveWarning::EdgeCommand { id, from, to, error } => write!(
+                f,
+                "`{id}` moved to `{to}`, but the `{from} -> {to}` edge's command failed: {error}"
             ),
             MoveWarning::EdgeCleanup { id, to, error } => write!(
                 f,
@@ -625,9 +632,17 @@ pub fn move_issue_with(
                 to: &to_status,
             };
             if let Err(error) = runner.remaining_actions(&edge, &skip) {
-                warn(MoveWarning::PostMergeCleanup {
-                    id: id.to_string(),
-                    error,
+                let id = id.to_string();
+                warn(match &gated_merge {
+                    // Every git action was skipped with the merge, so what
+                    // failed is a command.
+                    Some(gm) if !gm.merged() => MoveWarning::EdgeCommand {
+                        id,
+                        from: from_status.clone(),
+                        to: to_status.clone(),
+                        error,
+                    },
+                    _ => MoveWarning::PostMergeCleanup { id, error },
                 });
             }
         }

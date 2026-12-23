@@ -1440,7 +1440,7 @@ mod tests {
         let mut f = form();
         f.set_detected("/tmp/alpha", Detected::GitRepo);
         let facts = Facts {
-            pick_up: Some(PickUp { name: "team".into(), config: "/tmp/alpha/.shelbi/project.yaml".into() }),
+            pick_up: Some(PickUp { name: "team".into(), config: "/tmp/alpha/.shelbi/project.yaml".into(), no_git: false }),
             ..Facts::default()
         };
         let clone = checked("/tmp/alpha", Repo::Git, facts);

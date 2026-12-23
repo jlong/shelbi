@@ -197,7 +197,27 @@ fn a_git_action_called_directly_says_there_is_no_git() {
     says("merge", crate::actions::merge(&project, "notes", &task, None).map(drop));
     says("delete", crate::actions::delete_branch(&project, &task).map(drop));
     says("cut", crate::lifecycle::cut_branch_on_hub(&project, "x", "main"));
+    // An issue here never has a branch, so a missing one isn't what's wrong.
+    task.branch = None;
+    says("merge", crate::actions::merge(&project, "notes", &task, None).map(drop));
+    says("open", crate::actions::open_pr(&project, "notes", &task, "", None).map(drop));
+    says("close", crate::actions::close_pr(&project, &task).map(drop));
+    says("delete", crate::actions::delete_branch(&project, &task).map(drop));
     assert_eq!(folder.around(), before);
+}
+
+/// Off GitHub there's no pull request to open or close, whether or not the
+/// issue has a branch yet; a merge does need one.
+#[test]
+fn a_local_project_says_it_is_not_on_github_before_asking_for_a_branch() {
+    let folder = Folder::new();
+    write_project(&folder.repo, None);
+    let project = folder.project();
+    let task = issue(Column::review());
+    assert_eq!(crate::actions::open_pr(&project, "notes", &task, "", None).unwrap(), None);
+    assert_eq!(crate::actions::close_pr(&project, &task).unwrap(), None);
+    let why = crate::actions::merge(&project, "notes", &task, None).unwrap_err().to_string();
+    assert!(why.contains("task `t` has no branch"), "{why}");
 }
 
 #[test]
@@ -370,6 +390,37 @@ fn an_edges_run_commands_run_in_the_folder() {
     assert!(outcome.moved && warnings.is_empty(), "{warnings:?}");
     assert_eq!(std::fs::read_to_string(notes.join("published.md")).unwrap(), "changed\nbranch=\n");
     assert_eq!(folder.around(), before);
+}
+
+/// A `run:` that fails after a skipped merge: the warning names the command
+/// and the edge, and nothing says anything merged.
+#[test]
+fn a_failed_command_after_a_skipped_merge_claims_no_merge() {
+    let _folder = Folder::new();
+    write_workflow(
+        "publish",
+        "transitions:\n  - from: review\n    to: done\n    actions: [merge]\n    run: ['exit 3']\n",
+    );
+    let mut task = issue(Column::review());
+    task.workflow = Some("publish".into());
+    task.assigned_to = Some("dev".into());
+    shelbi_state::save_task("notes", &task, "body").unwrap();
+
+    let (outcome, warnings) = move_by_hand("done");
+    assert!(outcome.moved);
+    assert!(!outcome.merge.expect("the edge has a merge").merged());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with(
+            "`t` moved to `done`, but the `review -> done` edge's command failed: \
+             external command failed: exit 3: "
+        ),
+        "{warnings:?}"
+    );
+    assert!(!warnings[0].contains("merge"), "{warnings:?}");
+    assert_eq!(skip_lines().len(), 1);
+    let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+    assert!(!log.contains(" merge "), "{log}");
 }
 
 /// A repository with no remote: the shipped task workflow's handoff skips the

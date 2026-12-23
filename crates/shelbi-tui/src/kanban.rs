@@ -3423,6 +3423,7 @@ fn persist_move_step(
                 tracing::warn!(task = %id, "{w}");
             }
             MoveWarning::PostMergeCleanup { .. }
+            | MoveWarning::EdgeCommand { .. }
             | MoveWarning::EdgeCleanup { .. }
             | MoveWarning::ZenDemotion { .. } => {
                 cleanup_error = Some(w.to_string());
@@ -3444,7 +3445,8 @@ fn persist_move_step(
         e @ (MoveError::Move(_) | MoveError::EventAppend { .. }) => format!("move failed: {e}"),
     })?;
     Ok(PersistedMove {
-        merged: outcome.merge.map(|gm| gm.detail),
+        // A skipped merge (No Git) has nothing to say it merged.
+        merged: outcome.merge.filter(|gm| gm.merged()).map(|gm| gm.detail),
         cleanup_error,
     })
 }

@@ -3591,16 +3591,22 @@ pub(crate) fn maybe_apply_ready_handoff(
                             .as_ref()
                             .map(|o| o.line.replace('\n', "; "))
                             .unwrap_or_else(|| "no-merge-action".into());
-                        if let Err(e) = shelbi_state::append_merge_event(
-                            &task_id,
-                            &workspace.name,
-                            &merge_base,
-                            "ok",
-                            &detail,
-                        ) {
-                            tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "append_merge_event failed");
+                        // A skipped merge merged nothing, so nothing says it
+                        // did: the edge's `actions-skipped` line is its record.
+                        if outcome.as_ref().is_some_and(|o| o.skipped().is_some()) {
+                            tracing::info!(workspace = %workspace.name, task = %task_id, detail = %detail, "ready-handoff merge skipped");
+                        } else {
+                            if let Err(e) = shelbi_state::append_merge_event(
+                                &task_id,
+                                &workspace.name,
+                                &merge_base,
+                                "ok",
+                                &detail,
+                            ) {
+                                tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "append_merge_event failed");
+                            }
+                            tracing::info!(workspace = %workspace.name, task = %task_id, base = %merge_base, detail = %detail, "ready-handoff merge landed");
                         }
-                        tracing::info!(workspace = %workspace.name, task = %task_id, base = %merge_base, detail = %detail, "ready-handoff merge landed");
                     }
                     Err(e) => {
                         // The parent moved under the subtask (a sibling merged)
@@ -3764,7 +3770,7 @@ pub(crate) fn maybe_apply_ready_handoff(
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "ready-handoff cleanup/command failed after merge");
+                        tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "ready-handoff cleanup/command failed (the task already moved)");
                     }
                 }
             } else {

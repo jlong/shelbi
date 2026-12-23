@@ -1,10 +1,12 @@
 //! The same workflow files in every kind of project: a plain folder, a local
 //! repository and a GitHub project. In each, over the real binary, `shelbi init`
 //! makes the project, a real `shelbi daemon` watches it, and a stub agent takes
-//! four issues: one goes all the way through a workflow that lists every built-in
-//! action and a `run:`, one is canceled on the shipped `task`, one is answered on
-//! the shipped `research`, and one is on a workflow that needs GitHub
-//! (`Plans/standalone-project-workflows.md`, issue B9).
+//! six issues: one goes all the way through a workflow that lists every built-in
+//! action and a `run:`, one is canceled on the shipped `task`, one finishes on the
+//! shipped `subtask`, one is accepted on an edge whose `run:` fails, one is
+//! answered on the shipped `research`, and one is on a workflow that needs GitHub
+//! (`Plans/standalone-project-workflows.md`, issue B9). Another, never started, is
+//! what the commands that act on a branch are asked about.
 //!
 //! Runs on macOS, Linux and Windows. GitHub is a stand-in: `gh` is a script that
 //! keeps one pull request in files, and `git@github.com:acme/widgets.git` reaches
@@ -16,6 +18,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use shelbi_app::activity;
 use shelbi_core::platform::{ipc::UnixStream, send_signal, signal};
 use shelbi_state::test_support::write_executable;
 
@@ -59,6 +62,22 @@ statuses:
 transitions:
   - { from: in-progress, to: review, actions: [push_branch, open_pr] }
   - { from: review, to: done, actions: [merge] }
+";
+
+/// An accept whose `run:` fails after its merge.
+const DEPLOY: &str = "\
+name: deploy
+statuses:
+  - { id: todo, owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review, owner: user }
+  - { id: done, owner: user }
+transitions:
+  - { from: in-progress, to: review, actions: [push_branch, open_pr] }
+  - { from: review, to: done, actions: [merge], run: ['echo no deploy key >&2; exit 3'] }
+git:
+  base_branch: main
+  branch: deploy/{{id}}
 ";
 
 /// The agent. An issue whose workflow hands off a result gets one; any other
@@ -191,7 +210,10 @@ impl Hub {
         if kind == Kind::Folder {
             init.push("--no-git");
         }
-        ok(&init, &hub.command(BIN, &init).output().unwrap());
+        let said = ok(&init, &hub.command(BIN, &init).output().unwrap());
+        if kind == Kind::Folder {
+            assert!(!said.to_lowercase().contains("merg"), "there is nothing to merge: {said}");
+        }
         // The login shell a worker starts in may put another `claude` first.
         let config = hub.root.join("home/projects/demo.yaml");
         let text = std::fs::read_to_string(&config).unwrap();
@@ -200,6 +222,7 @@ impl Hub {
         std::fs::write(&config, named).unwrap();
         std::fs::write(hub.workflow("ship"), SHIP).unwrap();
         std::fs::write(hub.workflow("release"), RELEASE).unwrap();
+        std::fs::write(hub.workflow("deploy"), DEPLOY).unwrap();
         if kind != Kind::Folder {
             hub.shelbi(&["workspace", "add", "dev"]);
         }
@@ -329,9 +352,29 @@ impl Hub {
             .collect()
     }
 
+    /// What Activity says about `id`, a "verb title" a row, oldest first.
+    fn activity(&self, id: &str) -> Vec<String> {
+        let events = std::fs::read_to_string(self.root.join("home/events.log")).unwrap_or_default();
+        let about = [format!(" task={id} "), format!(" task_transition id={id} ")];
+        let events: Vec<_> = events
+            .lines()
+            .filter(|l| about.iter().any(|a| l.contains(a.as_str())))
+            .map(activity::parse_event_line)
+            .collect();
+        let feed = activity::build_feed(&events, &Default::default(), &Default::default(), chrono::Utc::now());
+        let mut rows: Vec<String> = feed.rows().map(|r| format!("{} {}", r.verb, r.title)).collect();
+        rows.reverse();
+        rows
+    }
+
+    /// Everything `gh` was asked, its reads included.
+    fn gh_calls(&self) -> String {
+        std::fs::read_to_string(self.root.join("gh/calls")).unwrap_or_default()
+    }
+
     /// The pull requests' life so far: what `gh` was told to do, less its reads.
     fn pull_request(&self) -> Vec<String> {
-        let calls = std::fs::read_to_string(self.root.join("gh/calls")).unwrap_or_default();
+        let calls = self.gh_calls();
         let done = |l: &str| ["pr create", "pr merge", "pr close"].into_iter().find(|verb| l.starts_with(verb));
         calls.lines().filter_map(done).map(str::to_string).collect()
     }
@@ -456,6 +499,70 @@ fn runs_every_workflow(mut hub: Hub) {
         )
     );
     assert_eq!(hub.pull_request().len(), by(kind, 0, 0, 4), "opened, and closed: {:?}", hub.pull_request());
+
+    // The shipped `subtask`, done with no review. Activity says it merged only
+    // where it did.
+    match kind {
+        Kind::Folder => {}
+        Kind::Local => drop(hub.git(&["branch", "task/parent", "main"])),
+        Kind::Github => drop(hub.git(&["push", "-q", "origin", "origin/main:refs/heads/task/parent"])),
+    }
+    let piece = ["issue", "add", "piece", "--id", "piece", "--workflow", "subtask", "--status", "todo"];
+    hub.shelbi(&piece);
+    hub.shelbi(&["issue", "edit", "piece", "--param", "task=parent"]);
+    hub.shelbi(&["issue", "start", "piece", "--workspace", "dev"]);
+    wait_for("the subtask to finish", || (hub.field("piece", "column").as_deref() == Some("done")).then_some(()));
+    assert_eq!(
+        hub.skipped("piece"),
+        by(kind, vec!["push_branch:no-git,merge:no-git"], vec!["push_branch:no-remote"], vec![])
+    );
+    let said = hub.activity("piece");
+    let says = |what: &str| said.iter().any(|row| row.to_lowercase().contains(what));
+    assert_eq!(says("merged"), by(kind, false, true, true), "{said:?}");
+    assert_eq!(says("skipped"), by(kind, true, true, false), "{said:?}");
+
+    // An accept whose `run:` fails: the issue is done, and the warning names the
+    // command, and a merge only where there was one.
+    hub.hand_off("ship-it", "deploy");
+    let accepted = hub.try_shelbi(&["issue", "move", "ship-it", "--to", "done"]);
+    let warned = String::from_utf8_lossy(&accepted.stderr);
+    assert!(accepted.status.success(), "{warned}");
+    assert_eq!(hub.field("ship-it", "column").as_deref(), Some("done"));
+    assert!(warned.contains("echo no deploy key >&2; exit 3"), "it names the command: {warned}");
+    match kind {
+        Kind::Folder => {
+            assert!(warned.contains("`ship-it` moved to `done`, but the `review -> done` edge's command failed"), "{warned}");
+            assert!(!warned.contains("merge"), "{warned}");
+        }
+        _ => assert!(warned.contains("post-merge cleanup for `ship-it` failed (merge already landed)"), "{warned}"),
+    }
+
+    // The commands that act on a branch, on an issue that has none.
+    hub.shelbi(&["issue", "add", "idle", "--id", "idle", "--workflow", "task", "--status", "todo"]);
+    let asked = hub.gh_calls();
+    let refusal = |args: &[&str]| {
+        let out = hub.try_shelbi(args);
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let no_git = "project `demo` has no Git";
+    let no_branch = "task `idle` has no branch";
+    let merge = refusal(&["action", "merge", "idle"]);
+    assert!(merge.contains(by(kind, no_git, no_branch, no_branch)), "{merge}");
+    match kind {
+        // Off GitHub there is no pull request to open, branch or not.
+        Kind::Local => assert_eq!(hub.shelbi(&["action", "open-pr", "idle"]).trim(), "skipped:not-on-github"),
+        _ => {
+            let open = refusal(&["action", "open-pr", "idle"]);
+            assert!(open.contains(by(kind, no_git, "", no_branch)), "{open}");
+        }
+    }
+    if kind == Kind::Folder {
+        let probe = refusal(&["zen", "probe", "idle"]);
+        assert!(probe.starts_with(&format!("zen probe: {no_git}")), "nothing comes before it: {probe}");
+        assert_eq!(hub.gh_calls(), asked, "GitHub isn't asked");
+        assert_eq!(asked, "", "nor was it for anything else");
+    }
 
     // The shipped `research`: a written result, and nothing else.
     let branches = || if kind == Kind::Folder { Vec::new() } else { hub.branches() };

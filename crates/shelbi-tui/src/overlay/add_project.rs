@@ -1024,6 +1024,7 @@ mod tests {
             let shown = text(&draw(&mut f));
             assert!(shown.contains("Step 3 of 3") && shown.contains("no Git to share settings"), "{shown}");
             assert!(!shown.contains("your team") && !shown.contains("repository"), "{shown}");
+            assert!(!shown.to_lowercase().contains("merg"), "nothing merges without Git: {shown}");
             assert_eq!(f.handle_key(key(KeyCode::Enter)), Step::Submit);
             assert_eq!(f.plan().unwrap().git, GitSetup::Without);
         });

@@ -187,7 +187,10 @@ pub fn detect_pick_up(path: &Path) -> Option<PickUp> {
     match shelbi_state::resolve_project_for_cwd(path) {
         // Already registered here: nothing to pick up.
         Ok(Some(_)) => None,
-        _ => Some(PickUp { name, config }),
+        _ => {
+            let no_git = says_no_git(&config);
+            Some(PickUp { name, config, no_git })
+        }
     }
 }
 
@@ -202,6 +205,20 @@ pub fn read_in_repo_name(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let head: Head = yaml_serde::from_str(&text).ok()?;
     head.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// Whether the committed config at `path` is a project's without Git
+/// (`git.host: none`). A file it can't read isn't.
+fn says_no_git(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        #[serde(default)]
+        git: shelbi_core::GitConfig,
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| yaml_serde::from_str::<Head>(&text).ok())
+        .is_some_and(|head| head.git.host == Some(shelbi_core::GitHost::NoGit))
 }
 
 /// How far back the committer scan walks: two distinct emails is all
@@ -367,6 +384,22 @@ mod tests {
         // The gate is OpenCode's alone.
         assert!(runner(RunnerKind::Claude, "1.0.0").supported());
         assert_eq!(runner(RunnerKind::OpenCode, "2.4.1").unsupported_reason(), None);
+    }
+
+    #[test]
+    fn a_committed_config_says_whether_its_project_has_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("project.yaml");
+        for (text, no_git) in [
+            ("name: a\ngit:\n  host: none\n", true),
+            ("name: a\ngit:\n  host: github\n", false),
+            ("name: a\n", false),
+            ("name: a\ngit: [\n", false),
+        ] {
+            std::fs::write(&p, text).unwrap();
+            assert_eq!(says_no_git(&p), no_git, "{text}");
+        }
+        assert!(!says_no_git(&dir.path().join("missing.yaml")));
     }
 
     #[test]
