@@ -196,10 +196,11 @@ fn an_automatic_dispatch_refuses_at_once() {
 
     // Every other way Shelbi starts something ends in this call.
     let project = shelbi_state::load_project("s").unwrap();
+    let checkout = crate::branch::Checkout::Branch("fix-login".into());
     let spec = |started_by| crate::workspace::StartSpec {
         project: &project,
         workspace: &project.workspaces[0],
-        branch: "fix-login",
+        checkout: &checkout,
         task_id: "fix-login",
         task_body: "body",
         agent: None,

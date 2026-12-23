@@ -319,7 +319,9 @@ fn local_is_ancestor_of(host: &Host, wt: &str, local: &str, other: &str) -> Resu
 
 /// Prepare a task for the `Todo -> InProgress` transition: pick a
 /// branch name, resolve a base, cut the branch on hub, and persist the
-/// branch onto the task file.
+/// branch onto the task file. An issue whose workflow says `produces:
+/// result` gets no branch: only the dependency check runs, and the file is
+/// returned as it is.
 ///
 /// Returns the updated [`IssueFile`] so callers can read the post-cut
 /// state without a second `load_task`. Idempotent: re-running on a task
@@ -345,8 +347,14 @@ pub fn ensure_branch_for_in_progress(project: &Project, task_id: &str) -> Result
     let all_tasks = store.list()?;
     let workflow = shelbi_state::load_task_workflow(&project.name, project, &tf.task)
         .unwrap_or_else(|_| shelbi_core::default_workflow());
-    let branch = branch::branch_name_for_task(project, Some(&workflow), &tf.task)?;
     let base = resolve_base_branch(project, &workflow, &tf.task, &all_tasks)?;
+    // A `produces: result` issue has no branch: nothing is cut or saved, and
+    // its workspace checks out the base detached (`branch::Checkout`). The
+    // base was still resolved above, so a dependency that hasn't started
+    // refuses the start the same way it does for any other issue.
+    let Some(branch) = branch::task_branch(project, Some(&workflow), &tf.task)? else {
+        return Ok(tf);
+    };
     cut_branch_on_hub(project, &branch, &base)?;
     if tf.task.branch.as_deref() != Some(branch.as_str()) {
         // Targeted, locked set-fields instead of writing the whole task back
@@ -1523,6 +1531,95 @@ mod tests {
         assert!(msg.contains("`b`"), "msg: {msg}");
         assert!(msg.contains("not yet started: a"), "msg: {msg}");
         assert!(!branch_exists(&repo, "shelbi/b"));
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // ----- `produces: result` issues get no branch ----------------------
+
+    /// Install a `result` workflow (`produces: result`) for project `p` in the
+    /// current `SHELBI_HOME`, and return a task on it.
+    fn result_task(p: &Project, id: &str, column: Column, deps: &[&str]) -> Issue {
+        let dir = shelbi_state::workflows_dir(&p.name).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        shelbi_state::save_project_statuses(&p.name, &shelbi_core::default_project_statuses()).unwrap();
+        std::fs::write(
+            dir.join("result.yaml"),
+            "name: result\nproduces: result\nstatuses:\n  \
+             - { id: todo,        owner: agent, agent: orchestrator }\n  \
+             - { id: in-progress, owner: agent, agent: developer }\n  \
+             - { id: review,      owner: user }\n  \
+             - { id: done,        owner: user }\n",
+        )
+        .unwrap();
+        let task = Issue {
+            workflow: Some("result".into()),
+            ..task_with(id, column, None, deps)
+        };
+        let loaded = shelbi_state::load_task_workflow(&p.name, p, &task).unwrap();
+        assert!(branch::workflow_has_no_branch(Some(&loaded)));
+        task
+    }
+
+    #[test]
+    fn ensure_cuts_and_saves_no_branch_for_a_result_issue() {
+        let _g = test_lock::acquire();
+        let home = fresh_home("ensure-result");
+        let (_tmp, repo) = fixture_repo();
+        let p = project_at(&repo, None);
+        std::env::set_var("SHELBI_HOME", &home);
+        shelbi_state::save_task(&p.name, &result_task(&p, "plan", Column::todo(), &[]), "").unwrap();
+        let before = std::fs::read_to_string(shelbi_state::task_path(&p.name, "plan").unwrap()).unwrap();
+
+        let tf = ensure_branch_for_in_progress(&p, "plan").unwrap();
+        assert_eq!(tf.task.branch, None);
+        assert!(!branch_exists(&repo, "shelbi/plan"), "no branch may be cut");
+        assert_eq!(
+            std::fs::read_to_string(shelbi_state::task_path(&p.name, "plan").unwrap()).unwrap(),
+            before,
+            "nothing is saved on the issue"
+        );
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_result_issue_still_waits_for_a_dependency_that_has_not_started() {
+        let _g = test_lock::acquire();
+        let home = fresh_home("ensure-result-blocked");
+        let (_tmp, repo) = fixture_repo();
+        let p = project_at(&repo, None);
+        std::env::set_var("SHELBI_HOME", &home);
+        shelbi_state::save_task(&p.name, &task_with("a", Column::todo(), None, &[]), "").unwrap();
+        shelbi_state::save_task(&p.name, &result_task(&p, "plan", Column::todo(), &["a"]), "").unwrap();
+
+        let err = ensure_branch_for_in_progress(&p, "plan").unwrap_err().to_string();
+        assert!(err.contains("dep(s) not yet started: a"), "{err}");
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_issue_that_depends_on_a_result_issue_is_cut_from_the_normal_base() {
+        let _g = test_lock::acquire();
+        let home = fresh_home("ensure-after-result");
+        let (_tmp, repo) = fixture_repo();
+        let p = project_at(&repo, None);
+        std::env::set_var("SHELBI_HOME", &home);
+        // The result issue is in progress with no branch, as dispatch left it.
+        shelbi_state::save_task(&p.name, &result_task(&p, "plan", Column::in_progress(), &[]), "").unwrap();
+        shelbi_state::save_task(&p.name, &task_with("build", Column::todo(), None, &["plan"]), "").unwrap();
+
+        let tf = ensure_branch_for_in_progress(&p, "build").unwrap();
+        assert_eq!(tf.task.branch.as_deref(), Some("shelbi/build"));
+        let sha = |r: &str| {
+            let out = Command::new("git").current_dir(&repo).args(["rev-parse", r]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_eq!(sha("shelbi/build"), sha("main"), "cut from the project base");
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);

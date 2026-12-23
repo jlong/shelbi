@@ -6,10 +6,16 @@
 //! config, project config, or the authenticated GitHub username. The GitHub
 //! lookup is cached per process so branch creation does not pay a `gh` call
 //! every time.
+//!
+//! An issue whose workflow says `produces: result` has no branch at all
+//! ([`task_branch`] is `None`): its workspace checks out the base detached
+//! ([`Checkout::Detached`]).
 
 use std::sync::OnceLock;
 
-use shelbi_core::{substitute_placeholders, validate_branch, Error, Project, Result, Issue, Workflow};
+use shelbi_core::{
+    substitute_placeholders, validate_branch, Error, Issue, Produces, Project, Result, Workflow,
+};
 
 const FALLBACK_BRANCH_PREFIX: &str = "user";
 
@@ -107,6 +113,78 @@ where
     let branch = format!("{prefix}/{}", task.id);
     validate_branch(&branch).map_err(|e| Error::Other(format!("task `{}`: {e}", task.id)))?;
     Ok(branch)
+}
+
+/// What a workspace checks out for an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checkout {
+    /// The issue's branch, cut off the project base when it doesn't exist yet.
+    Branch(String),
+    /// No branch: the workflow hands off a result (`produces: result`), so the
+    /// worktree's HEAD is detached at the freshly-fetched tip of `base`, the way
+    /// a review slot's is. The worker can read the code and run tools, and
+    /// nothing is left to clean up after the issue is accepted.
+    Detached { base: String },
+}
+
+impl Checkout {
+    /// The branch the issue works on, `None` when it has none.
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            Checkout::Branch(b) => Some(b),
+            Checkout::Detached { .. } => None,
+        }
+    }
+
+    /// The ref the worktree is on: the branch, or the base a detached
+    /// checkout was taken from.
+    pub fn label(&self) -> &str {
+        match self {
+            Checkout::Branch(b) => b,
+            Checkout::Detached { base } => base,
+        }
+    }
+}
+
+/// Whether `workflow` says its issues hand off a result (`produces: result`),
+/// so no branch is cut for them. Only the declared key counts: a workflow that
+/// merely reads as a result ([`Workflow::produces_no_branch`] by inference)
+/// keeps its branch, as it did before the key existed.
+pub fn workflow_has_no_branch(workflow: Option<&Workflow>) -> bool {
+    workflow.is_some_and(|wf| wf.produces == Some(Produces::Result))
+}
+
+/// The branch `task` works on, or `None` when its workflow hands off a result
+/// ([`workflow_has_no_branch`]). For display and for the paths that only read
+/// a branch; dispatch resolves a [`Checkout`] ([`checkout_for_task`]).
+pub fn task_branch(project: &Project, workflow: Option<&Workflow>, task: &Issue) -> Result<Option<String>> {
+    if workflow_has_no_branch(workflow) {
+        return Ok(None);
+    }
+    branch_name_for_task(project, workflow, task).map(Some)
+}
+
+/// What a workspace checks out for `task`: its branch
+/// ([`branch_name_for_task`]), or for a `produces: result` workflow the base
+/// detached ([`no_branch_base`]).
+pub fn checkout_for_task(project: &Project, workflow: &Workflow, task: &Issue) -> Result<Checkout> {
+    match task_branch(project, Some(workflow), task)? {
+        Some(branch) => Ok(Checkout::Branch(branch)),
+        None => Ok(Checkout::Detached {
+            base: no_branch_base(project, workflow, task)?,
+        }),
+    }
+}
+
+/// The base a branchless issue's worktree is checked out at: the workflow's
+/// resolved `git.base_branch`, else the project base. Dependencies are not
+/// stacked on: nothing is built on top of the checkout, and a dependency's
+/// branch may exist only on the hub.
+pub fn no_branch_base(project: &Project, workflow: &Workflow, task: &Issue) -> Result<String> {
+    Ok(workflow
+        .resolve_git(&task.string_params())?
+        .and_then(|g| g.base_branch)
+        .unwrap_or_else(|| project.base_branch().to_string()))
 }
 
 fn github_login() -> Option<String> {
@@ -488,6 +566,50 @@ mod tests {
         let t = task("fix-login", None, Some("app"));
         assert!(
             branch_name_for_task_with_login(&p, Some(&wf), &t, || Some("bad user".into())).is_err()
+        );
+    }
+
+    #[test]
+    fn a_result_workflow_has_no_branch_and_checks_out_its_base_detached() {
+        let p = project(Some("shelbi"));
+        let mut result = workflow_with_base("feature/{{feature}}");
+        result.produces = Some(Produces::Result);
+        let mut t = task("plan", None, Some("app"));
+        t.params.insert("feature".into(), yaml_serde::Value::from("dashboard"));
+        assert_eq!(task_branch(&p, Some(&result), &t).unwrap(), None);
+        // Even a `branch:` the issue carries from an earlier workflow.
+        let carried = task("plan", Some("shelbi/plan"), Some("app"));
+        assert_eq!(task_branch(&p, Some(&result), &carried).unwrap(), None);
+        let checkout = checkout_for_task(&p, &result, &t).unwrap();
+        assert_eq!(checkout, Checkout::Detached { base: "feature/dashboard".into() });
+        assert_eq!((checkout.branch(), checkout.label()), (None, "feature/dashboard"));
+
+        // No `git.base_branch`: the project base.
+        let mut plain = shelbi_core::default_workflow();
+        plain.produces = Some(Produces::Result);
+        assert_eq!(
+            checkout_for_task(&p, &plain, &t).unwrap(),
+            Checkout::Detached { base: "main".into() }
+        );
+    }
+
+    #[test]
+    fn only_a_declared_result_drops_the_branch() {
+        // `produces: changes`, no key, and a workflow that only reads as a
+        // result (no edge needs a branch) all keep theirs.
+        let p = project(Some("shelbi"));
+        let t = task("fix", None, None);
+        let mut changes = shelbi_core::default_workflow();
+        changes.produces = Some(Produces::Changes);
+        let mut inferred = shelbi_core::default_workflow();
+        inferred.transitions = Some(Vec::new());
+        assert!(inferred.produces_no_branch());
+        for wf in [None, Some(&changes), Some(&inferred)] {
+            assert_eq!(task_branch(&p, wf, &t).unwrap().as_deref(), Some("shelbi/fix"));
+        }
+        assert_eq!(
+            checkout_for_task(&p, &changes, &t).unwrap(),
+            Checkout::Branch("shelbi/fix".into())
         );
     }
 }

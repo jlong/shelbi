@@ -953,7 +953,9 @@ fn dispatch_task_onto(
         workflow.resolve_git(&tf.task.string_params())?;
     }
 
-    let branch = branch::branch_name_for_task(project, Some(workflow), &tf.task)?;
+    // A `produces: result` issue has no branch: the slot checks out the base
+    // detached and nothing is saved on the issue.
+    let checkout = branch::checkout_for_task(project, workflow, &tf.task)?;
 
     let agent = dispatch_agent_for(project, ws, agent);
     let store = shelbi_state::issue_store_for_project(project)?;
@@ -964,12 +966,14 @@ fn dispatch_task_onto(
     // field on the same card can't be clobbered by this assignment.
     let original = tf.task.clone();
     tf.task.assigned_to = Some(ws.name.clone());
-    tf.task.branch = Some(branch.clone());
+    if let Some(b) = checkout.branch() {
+        tf.task.branch = Some(b.to_string());
+    }
     store.set_fields(
         &tf.task.id,
         shelbi_state::IssueFields {
             assigned_to: Some(Some(ws.name.clone())),
-            branch: Some(Some(branch.clone())),
+            branch: checkout.branch().map(|b| Some(b.to_string())),
             ..Default::default()
         },
     )?;
@@ -984,7 +988,7 @@ fn dispatch_task_onto(
         project,
         workspace: ws,
         task_id: &tf.task.id,
-        branch: &branch,
+        checkout: &checkout,
         task_body: &tf.body,
         agent: agent.as_deref(),
         launch_override: tf.task.launch.as_ref(),

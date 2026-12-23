@@ -411,13 +411,15 @@ fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow
                  workspace: Option<String>,
                  state: ReviewState| {
         let workflow = load_task_workflow(project_name, &project, task).ok();
-        let branch =
-            crate::branch::branch_name_for_task(&project, workflow.as_ref(), task)
-                .unwrap_or_else(|_| {
-                    task.branch
-                        .clone()
-                        .unwrap_or_else(|| format!("user/{}", task.id))
-                });
+        // A `produces: result` issue has no branch: an empty one, which the
+        // row leaves out.
+        let branch = crate::branch::task_branch(&project, workflow.as_ref(), task)
+            .map(Option::unwrap_or_default)
+            .unwrap_or_else(|_| {
+                task.branch
+                    .clone()
+                    .unwrap_or_else(|| format!("user/{}", task.id))
+            });
         ReviewRow {
             task_id: task.id.clone(),
             title: task.title.clone(),

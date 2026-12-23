@@ -580,13 +580,13 @@ fn relaunch_worker(project_name: &str, w: &WorkerSession, continue_conversation:
         .get(&w.task)?
         .ok_or_else(|| Error::Other(format!("issue `{}` isn't on the board any more", w.task)))?;
     let workflow = shelbi_state::load_task_workflow(&project.name, &project, &tf.task)?;
-    let branch = crate::branch::branch_name_for_task(&project, Some(&workflow), &tf.task)?;
+    let checkout = crate::branch::checkout_for_task(&project, &workflow, &tf.task)?;
     crate::workspace::resume_workspace_on_task_with(
         crate::workspace::StartSpec {
             project: &project,
             workspace: &w.workspace,
             task_id: &w.task,
-            branch: &branch,
+            checkout: &checkout,
             task_body: &tf.body,
             agent: Some(&w.agent),
             launch_override: tf.task.launch.as_ref(),

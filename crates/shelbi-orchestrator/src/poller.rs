@@ -5888,16 +5888,15 @@ pub(crate) fn redispatch_workspace(
     }
     let workflow = shelbi_state::load_task_workflow(&project.name, project, &tf.task)
         .map_err(|e| e.to_string())?;
-    let branch =
-        crate::branch::branch_name_for_task(project, Some(&workflow), &tf.task)
-            .map_err(|e| e.to_string())?;
+    let checkout = crate::branch::checkout_for_task(project, &workflow, &tf.task)
+        .map_err(|e| e.to_string())?;
     let agent = crate::dispatch::resolve_active_agent(&project.name, &tf.task);
     let started = crate::workspace::start_workspace_on_task(
         crate::workspace::StartSpec {
             project,
             workspace,
             task_id,
-            branch: &branch,
+            checkout: &checkout,
             task_body: &tf.body,
             agent: Some(&agent),
             launch_override: tf.task.launch.as_ref(),
@@ -7072,16 +7071,15 @@ pub(crate) fn resume_dev_workspace(
     let tf = load_issue(project, task_id).map_err(|e| e.to_string())?;
     let workflow = shelbi_state::load_task_workflow(&project.name, project, &tf.task)
         .map_err(|e| e.to_string())?;
-    let branch =
-        crate::branch::branch_name_for_task(project, Some(&workflow), &tf.task)
-            .map_err(|e| e.to_string())?;
+    let checkout = crate::branch::checkout_for_task(project, &workflow, &tf.task)
+        .map_err(|e| e.to_string())?;
     let agent = crate::dispatch::resolve_active_agent(&project.name, &tf.task);
     crate::workspace::resume_workspace_on_task(
         crate::workspace::StartSpec {
             project,
             workspace,
             task_id,
-            branch: &branch,
+            checkout: &checkout,
             task_body: &tf.body,
             agent: Some(&agent),
             launch_override: tf.task.launch.as_ref(),
@@ -13346,6 +13344,33 @@ statuses:
         assert_eq!(result_lines("deploy", "status=saved round=1 outcome=succeeded"), 1);
         // A local issue keeps its result on the hub: no comment to post.
         assert!(shelbi_state::results::pending_comments("demo").is_empty());
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_commit_on_a_branchless_issues_detached_checkout_is_refused() {
+        // A `produces: result` issue's worktree is detached at the base, so a
+        // commit the worker makes anyway is on `HEAD`, not on any branch.
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let (project, wt, home) = result_fixture("detached-commit", RESULT_WORKFLOW);
+        assert!(git_in(&wt, &["checkout", "-q", "--detach", "main"]).status.success());
+        std::fs::write(wt.join("plan.md"), "a plan\n").unwrap();
+        assert!(git_in(&wt, &["add", "plan.md"]).status.success());
+        assert!(git_in(&wt, &["commit", "-q", "-m", "a plan"]).status.success());
+        write_worktree_result(&wt, "deploy", "Planned it.\n");
+        write_marker(&project, "deploy\n");
+
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::in_progress());
+        assert_eq!(result_lines("deploy", "status=refused reason=unexpected-changes"), 1, "{:?}", task_events("deploy"));
+        let messages = std::fs::read_to_string(wt.join(".shelbi/messages/deploy.log")).unwrap();
+        assert!(messages.contains("1 commit(s)"), "{messages}");
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);

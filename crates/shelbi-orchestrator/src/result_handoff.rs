@@ -186,20 +186,7 @@ pub(crate) fn check_result_handoff(
     if let WorktreeResult::Invalid(why) = &read {
         tracing::warn!(workspace = %workspace.name, task = %task_id, "worktree result doesn't parse: {why}");
     }
-    let changes = || {
-        let branch = task
-            .branch
-            .clone()
-            .or_else(|| crate::branch::branch_name_for_task(project, Some(workflow), task).ok());
-        let base_branch = workflow
-            .resolve_git(&task.string_params())
-            .ok()
-            .flatten()
-            .and_then(|g| g.base_branch)
-            .unwrap_or_else(|| project.default_branch.clone());
-        let base_ref = crate::workspace::fetch_origin_base_ref(host, &worktree, &base_branch);
-        crate::workspace::result_handoff_changes(host, &worktree, branch.as_deref(), &base_ref)
-    };
+    let changes = || worktree_result_changes(project, workflow, task, host, &worktree);
     let refused_marker = crate::workspace::workspace_ready_refused_marker(machine, workspace);
     match decide_result_handoff(workflow, read, changes) {
         Ok(result) => ResultCheck::Proceed(result),
@@ -231,6 +218,26 @@ pub(crate) fn check_result_handoff(
             ResultCheck::Hold
         }
     }
+}
+
+/// What the worker changed in `worktree`: uncommitted files, and commits over
+/// the base the worktree was checked out at. A `produces: result` issue has no
+/// branch, so its commits are on the detached `HEAD`, counted from
+/// [`crate::branch::no_branch_base`], the same rule dispatch checks it out by
+/// (a project whose `git.base_branch` is ahead of its `default_branch` would
+/// otherwise count the base's own commits as the worker's).
+pub(crate) fn worktree_result_changes(
+    project: &Project,
+    workflow: &Workflow,
+    task: &shelbi_core::Issue,
+    host: &Host,
+    worktree: &Path,
+) -> Option<crate::workspace::ResultHandoffChanges> {
+    let branch = crate::branch::task_branch(project, Some(workflow), task).ok().flatten();
+    let base_branch = crate::branch::no_branch_base(project, workflow, task)
+        .unwrap_or_else(|_| project.base_branch().to_string());
+    let base_ref = crate::workspace::fetch_origin_base_ref(host, worktree, &base_branch);
+    crate::workspace::result_handoff_changes(host, worktree, branch.as_deref(), &base_ref)
 }
 
 /// Save `result`, handed off by `workspace`, as `tf`'s next round. An issue
@@ -425,5 +432,88 @@ mod tests {
     #[test]
     fn an_unreadable_workspace_holds_without_a_refusal() {
         assert_eq!(decide_result_handoff(&declared(), WorktreeResult::Unreadable, no_changes), Err(None));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Shelbi Test")
+            .env("GIT_AUTHOR_EMAIL", "test@shelbi.local")
+            .env("GIT_COMMITTER_NAME", "Shelbi Test")
+            .env("GIT_COMMITTER_EMAIL", "test@shelbi.local")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git failed to spawn");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn commit(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), name).unwrap();
+        git(dir, &["add", name]);
+        git(dir, &["commit", "-q", "-m", name]);
+    }
+
+    #[test]
+    fn changes_count_from_the_base_the_worktree_was_checked_out_at() {
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "shelbi-result-base-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let (origin, wt) = (root.join("origin.git"), root.join("wt"));
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+        git(&wt, &["init", "-q", "-b", "main"]);
+        git(&wt, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        commit(&wt, "a");
+        git(&wt, &["push", "-q", "origin", "main"]);
+        // `develop` is two commits ahead of `main`.
+        git(&wt, &["checkout", "-q", "-b", "develop"]);
+        commit(&wt, "b");
+        commit(&wt, "c");
+        git(&wt, &["push", "-q", "origin", "develop"]);
+        git(&wt, &["checkout", "-q", "--detach", "origin/develop"]);
+
+        let mut project = crate::transition::fixture_project();
+        project.git.base_branch = Some("develop".into());
+        let wf = declared();
+        let now = chrono::Utc::now();
+        let task = shelbi_core::Issue {
+            id: "plan".into(),
+            title: "plan".into(),
+            column: shelbi_core::Column::todo(),
+            priority: 0,
+            assigned_to: None,
+            workflow: Some("w".into()),
+            branch: None,
+            pr: None,
+            depends_on: Vec::new(),
+            prefers_machine: None,
+            zen: None,
+            launch: None,
+            created_at: now,
+            updated_at: now,
+            params: Default::default(),
+        };
+        assert_eq!(crate::branch::no_branch_base(&project, &wf, &task).unwrap(), "develop");
+
+        // An untouched checkout of the base hands off nothing.
+        let changes = || worktree_result_changes(&project, &wf, &task, &Host::Local, &wt);
+        assert_eq!(changes(), None);
+        assert!(matches!(decide_result_handoff(&wf, found(), changes), Ok(Some(_))));
+
+        // One commit of the worker's own is still refused, as one commit.
+        commit(&wt, "d");
+        assert_eq!(changes(), Some(ResultHandoffChanges { files: 0, commits: 1 }));
+        assert_eq!(reason(decide_result_handoff(&wf, found(), changes)), "unexpected-changes");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

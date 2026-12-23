@@ -52,11 +52,11 @@ pub fn read_machines_input(project_name: &str) -> anyhow::Result<MachinesInput> 
     let in_progress: Vec<IssueFile> = occupancy.working().cloned().collect();
     let review: Vec<IssueFile> = occupancy.serving().cloned().collect();
 
+    // A `produces: result` issue has no branch, so its row shows none.
     let branch_of = |tf: &IssueFile| {
         let workflow = load_task_workflow(project_name, &project, &tf.task).ok();
-        crate::branch::branch_name_for_task(&project, workflow.as_ref(), &tf.task)
-            .ok()
-            .or_else(|| tf.task.branch.clone())
+        crate::branch::task_branch(&project, workflow.as_ref(), &tf.task)
+            .unwrap_or_else(|_| tf.task.branch.clone())
     };
     // The runner a task's agent launches on, through the same seam dispatch
     // uses (task `launch:` -> project `agents.<name>.runner` -> the agent's
