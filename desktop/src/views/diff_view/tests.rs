@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowAppearance};
-use shelbi_app::diff::{HunkFilter, ImageMode, TargetKind, ThreadPart, ViewMode};
+use shelbi_app::diff::{HunkFilter, ImageMode, NoticeKind, TargetKind, ThreadPart, ViewMode};
 use shelbi_app::theme::ThemePreference;
 
 use super::canned::{Opened, SAMPLE_PATCH};
@@ -32,12 +32,16 @@ fn target() -> DiffTarget {
 }
 
 fn open_with(cx: &mut TestAppContext, patch: &str, place: FilePlace) -> Harness {
+    open_deps(cx, place, |opened| DiffDeps::canned(patch, opened))
+}
+
+fn open_deps(cx: &mut TestAppContext, place: FilePlace, deps: impl FnOnce(Opened) -> DiffDeps) -> Harness {
     cx.update(|cx| {
         cx.set_global(Theme::resolve(ThemePreference::Dark, WindowAppearance::Dark));
         gpui_kit::init(cx);
     });
     let opened: Opened = Arc::default();
-    let deps = DiffDeps::canned(patch, opened.clone());
+    let deps = deps(opened.clone());
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {
             let view = cx.new(|cx| DiffView::new(target(), place.clone(), &deps, cx));
@@ -545,6 +549,36 @@ fn visual_lines_yank_to_the_clipboard(cx: &mut TestAppContext) {
     h.keys("j");
     h.keys("y");
     assert_eq!(h.mode(), "NORMAL");
+    let clip = h.cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert_eq!(clip, "        self.task = Some(id);\n        let fresh = self.running.insert(id.to_string());");
+}
+
+/// The patch's changed icon is read in the background, and its answer lays the
+/// rows out again. This one lands after `v` every time.
+#[gpui::test]
+fn a_selection_survives_an_image_read_that_finishes_after_it(cx: &mut TestAppContext) {
+    let hold = super::canned::Hold::default();
+    let reads = hold.clone();
+    let held = hold.lock().unwrap();
+    let mut h = open_deps(cx, FilePlace::Local("/wt".into()), move |opened| {
+        DiffDeps::over(move || super::canned::Canned::new(SAMPLE_PATCH).holding_images(reads.clone()), opened)
+    });
+    let icon = |s: &DiffState| {
+        s.table().rows.iter().find_map(|r| match *r {
+            Row::Notice { file, kind: kind @ NoticeKind::Binary } => Some(s.notice_text(file, kind)),
+            _ => None,
+        })
+    };
+    h.keys("l");
+    h.keys("] h");
+    h.keys("v");
+    let asked = h.read(|v| icon(v.state())).unwrap();
+    assert!(asked.contains("loading the preview"), "{asked}");
+    drop(held);
+    h.wait(|s| icon(s).is_some_and(|text| !text.contains("loading the preview")));
+    assert_eq!(h.mode(), "VISUAL");
+    h.keys("j");
+    h.keys("y");
     let clip = h.cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
     assert_eq!(clip, "        self.task = Some(id);\n        let fresh = self.running.insert(id.to_string());");
 }

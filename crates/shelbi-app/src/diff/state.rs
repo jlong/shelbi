@@ -32,6 +32,7 @@ use super::pr::{place_threads, PrDetails, PrPart, PrSpan, PrThread, PrTone, PrVi
 use super::revert::{RevertPlan, RevertSpec};
 use super::rows::{build_rows, Folds, HunkFilter, NoticeKind, Row, RowInput, RowTable, ThreadPart, Threads, ViewMode};
 use super::search::{matches_on, search, SearchMatch};
+use super::selection::Selection;
 use super::store::{ViewedDoc, ViewedOp};
 
 /// What a client (or the session's workers) has to do.
@@ -128,6 +129,15 @@ enum Spot {
     Image { path: String, line: u16 },
     Pr(PrPart),
     Nothing,
+}
+
+/// What the cursor and a selection were on before the rows changed.
+struct Held {
+    cursor: Spot,
+    /// In VISUAL.
+    selection: Option<Selection>,
+    /// The cursor was at the selection's first row, not its last.
+    upwards: bool,
 }
 
 /// The bytes of pictures held before the ones far from view are let go of.
@@ -859,9 +869,9 @@ impl DiffState {
     }
 
     /// A new changeset arrived: the rows change under the cursor, which stays
-    /// on the same line if it's still there.
+    /// on the same line if it's still there. So does a selection.
     pub fn set_changeset(&mut self, changeset: Arc<Changeset>) {
-        let spot = self.spot();
+        let held = self.hold();
         let (top_offset, had_rows) = (self.cursor.saturating_sub(self.top), !self.table.is_empty());
         let same_files = self.changeset.files.len() == changeset.files.len();
         self.changeset = changeset;
@@ -881,15 +891,11 @@ impl DiffState {
             self.current_match = None;
         }
         self.rebuild();
-        self.restore(&spot);
+        self.put_back(&held);
         if had_rows && same_files {
             self.top = self.cursor.saturating_sub(top_offset).min(self.max_top());
         }
         self.keep_cursor_in_view();
-        // A selection's anchor is a row of the old table.
-        if matches!(self.mode, Mode::Visual { .. }) {
-            self.mode = Mode::Normal;
-        }
     }
 
     /// Reading failed, with why. What's on show stays. A read against a newly
@@ -974,16 +980,12 @@ impl DiffState {
         if doc == self.comments {
             return;
         }
-        let spot = self.spot();
+        let held = self.hold();
         self.comments = doc;
         self.place_threads();
         self.rebuild();
-        self.restore(&spot);
+        self.put_back(&held);
         self.keep_cursor_in_view();
-        // A selection's anchor is a row of the old table.
-        if matches!(self.mode, Mode::Visual { .. }) {
-            self.mode = Mode::Normal;
-        }
     }
 
     /// What looking up the task's pull request found.
@@ -1017,23 +1019,20 @@ impl DiffState {
     }
 
     /// Change what the rows are built from and build them again, with the
-    /// cursor on the same text at the same height in the view.
+    /// cursor and a selection on the same text at the same height in the view.
     fn keeping_rows(&mut self, change: impl FnOnce(&mut Self)) {
-        let spot = self.spot();
+        let held = self.hold();
         let offset = self.cursor.saturating_sub(self.top);
         // Nobody has moved yet: the block that just came is what they should see.
-        let at_start = self.cursor == 0 && self.top == 0;
+        let at_start = self.cursor == 0 && self.top == 0 && held.selection.is_none();
         change(self);
         self.rebuild();
         if at_start {
             return;
         }
-        self.restore(&spot);
+        self.put_back(&held);
         self.top = self.cursor.saturating_sub(offset).min(self.max_top());
         self.keep_cursor_in_view();
-        if matches!(self.mode, Mode::Visual { .. }) {
-            self.mode = Mode::Normal;
-        }
     }
 
     /// How a change to the pull request went. Words GitHub refused aren't lost:
@@ -1407,11 +1406,11 @@ impl DiffState {
 
     /// Apply `op` here. The rows change with it.
     fn apply_comment_op(&mut self, op: &CommentOp) {
-        let spot = self.spot();
+        let held = self.hold();
         self.comments.apply(op);
         self.place_threads();
         self.rebuild();
-        self.restore(&spot);
+        self.put_back(&held);
         self.keep_cursor_in_view();
     }
 
@@ -1866,7 +1865,7 @@ impl DiffState {
             let hunk = hunk.clone();
             self.folds.set_hunk(&path, &hunk, false);
             self.folds.set_file(&path, false);
-            self.rebuild();
+            self.reflow();
         }
         let row = self.table.rows.iter().position(|r| match *r {
             Row::Line { file, hunk, line } => (file, hunk, line) == (m.file, m.hunk, m.line),
@@ -2228,11 +2227,11 @@ impl DiffState {
             .position(|r| matches!(r, Row::Thread { thread: t, part: ThreadPart::Head, .. } if *t == thread))
     }
 
-    /// Rebuild keeping the cursor where it is in the text.
+    /// Rebuild keeping the cursor and a selection where they are in the text.
     fn reflow(&mut self) {
-        let spot = self.spot();
+        let held = self.hold();
         self.rebuild();
-        self.restore(&spot);
+        self.put_back(&held);
         self.keep_cursor_in_view();
     }
 
@@ -2282,6 +2281,36 @@ impl DiffState {
             pr: &pr,
             images: &images,
         });
+    }
+
+    /// What the cursor and a selection are on, for [`Self::put_back`] once the
+    /// rows have changed. Every rebuild goes between the two.
+    fn hold(&self) -> Held {
+        let selection = self.selection().map(|(first, last)| {
+            let rows = self.table.slice(first, last - first + 1);
+            Selection::new(&self.changeset, rows, |t| self.thread_id(t))
+        });
+        let upwards = matches!(self.mode, Mode::Visual { anchor } if anchor > self.cursor);
+        Held { cursor: self.spot(), selection, upwards }
+    }
+
+    /// Put the cursor and a selection back on what they were on. A selection
+    /// whose lines have gone ends.
+    fn put_back(&mut self, held: &Held) {
+        self.restore(&held.cursor);
+        let Some(selection) = &held.selection else { return };
+        self.mode = match selection.find(&self.changeset, &self.table, |t| self.thread_id(t)) {
+            Some((first, last)) => {
+                let (anchor, cursor) = if held.upwards { (last, first) } else { (first, last) };
+                self.cursor = cursor;
+                Mode::Visual { anchor }
+            }
+            None => Mode::Normal,
+        };
+    }
+
+    fn thread_id(&self, thread: u32) -> Option<String> {
+        self.thread(thread).map(|comment| comment.id.clone())
     }
 
     fn spot(&self) -> Spot {
