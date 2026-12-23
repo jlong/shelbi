@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cases: ["0,3", "1", "4", "2,5,6"]
+        cases: [0, 1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,4 +19,4 @@ jobs:
           save-if: false
       - run: cargo test -p shelbi-session --test diag_resize diag_resize -- --ignored --nocapture
         env:
-          DIAG_CASES: ${{ matrix.cases }}
+          DIAG_CASE: ${{ matrix.cases }}

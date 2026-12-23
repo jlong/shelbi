@@ -84,75 +84,66 @@ fn has(p: &Pty, what: &[u8]) -> bool {
 #[ignore]
 fn diag_resize() {
     let shift_up: &[u8] = b"\x1b[16;42;0;0;0;1_";
-    let vk0_up: &[u8] = b"\x1b[0;0;0;0;0;1_";
-    let cases: [(&str, bool, &[u8], u64); 7] = [
-        ("msys, bare key, 10ms after the resize", false, b"", 10),
-        ("msys, bare key, 1000ms after", false, b"", 1000),
-        ("native, bare key, 10ms after", true, b"", 10),
+    let cases: [(&str, bool, &[u8], u64); 5] = [
+        ("msys, bare key, 10ms after", false, b"", 10),
         ("msys, shift-up before the key, 10ms after", false, shift_up, 10),
-        ("msys, shift-up before the key, 1000ms after", false, shift_up, 1000),
-        ("msys, vk0-up before the key, 10ms after", false, vk0_up, 10),
-        ("native, shift-up before the key, 10ms after", true, shift_up, 10),
+        ("native, bare key, 10ms after", true, b"", 10),
+        ("msys, bare key, 1500ms after", false, b"", 1500),
+        ("msys, shift-up before the key, 1500ms after", false, shift_up, 1500),
     ];
+    let (what, native, before, delay) = cases[std::env::var("DIAG_CASE").unwrap().parse::<usize>().unwrap()];
     let dir = tempfile::tempdir().unwrap();
     let ids = Arc::new(AtomicUsize::new(0));
-    let pick: Vec<usize> = std::env::var("DIAG_CASES").unwrap().split(',').map(|c| c.parse().unwrap()).collect();
-    for (what, native, before, delay) in pick.into_iter().map(|i| cases[i]) {
-        let secs = if delay >= 1000 { 60 } else { 30 };
-        let end = Instant::now() + Duration::from_secs(secs);
-        let (tries, lost, odd) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
-        let threads: Vec<_> = (0..if delay >= 1000 { 16 } else { 8 })
-            .map(|_| {
-                let (dir, ids, tries, lost, odd) = (dir.path().to_path_buf(), ids.clone(), tries.clone(), lost.clone(), odd.clone());
-                std::thread::spawn(move || {
+    // Per resize of a fresh console, in order: tries and keys lost.
+    let tally: Arc<Mutex<[(usize, usize); 4]>> = Arc::default();
+    let odd: Arc<Mutex<Vec<String>>> = Arc::default();
+    let end = Instant::now() + Duration::from_secs(100);
+    let threads: Vec<_> = (0..if delay > 1000 { 12 } else { 4 })
+        .map(|_| {
+            let (dir, ids, tally, odd) = (dir.path().to_path_buf(), ids.clone(), tally.clone(), odd.clone());
+            std::thread::spawn(move || {
+                while Instant::now() < end {
                     let id = ids.fetch_add(1, Ordering::SeqCst);
                     let mut p = start(native, &dir, id);
                     let wait = Instant::now() + Duration::from_secs(20);
-                    while !has(&p, b"ready") && Instant::now() < wait {
+                    while !(has(&p, b"ready") && p.log.exists()) && Instant::now() < wait {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    if id == 0 {
-                        println!("DIAG first output: {}", p.out.lock().unwrap().escape_ascii());
-                    }
-                    std::thread::sleep(Duration::from_millis(300));
-                    let mut seen = std::fs::read(&p.log).unwrap_or_default().len();
-                    let mut round = 0u16;
-                    while Instant::now() < end {
-                        round += 1;
-                        p.master.resize(PtySize { rows: 24 + round % 2 * 6, cols: 60 + round % 7, pixel_width: 0, pixel_height: 0 }).unwrap();
+                    std::thread::sleep(Duration::from_millis(40 + (id as u64 * 37) % 400));
+                    let mut seen = 0;
+                    for (nth, (cols, rows)) in [(40, 24), (100, 48), (40, 24), (100, 48)].into_iter().enumerate() {
+                        p.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
                         std::thread::sleep(Duration::from_millis(delay));
-                        let mut key = before.to_vec();
-                        key.push(b'X');
-                        p.writer.lock().unwrap().write_all(&key).unwrap();
+                        p.writer.lock().unwrap().write_all(&[before, b"X"].concat()).unwrap();
                         std::thread::sleep(Duration::from_millis(4));
                         p.writer.lock().unwrap().write_all(b"yz").unwrap();
-                        let wait = Instant::now() + Duration::from_secs(5);
+                        let wait = Instant::now() + Duration::from_secs(4);
                         let got = loop {
                             let all = std::fs::read(&p.log).unwrap_or_default();
-                            let got = all[seen.min(all.len())..].to_vec();
+                            let got = all[seen..].to_vec();
                             if got.ends_with(b"yz") || Instant::now() > wait {
                                 seen = all.len();
                                 break got;
                             }
-                            std::thread::sleep(Duration::from_millis(5));
+                            std::thread::sleep(Duration::from_millis(3));
                         };
-                        tries.fetch_add(1, Ordering::SeqCst);
-                        if got == b"yz" {
-                            lost.fetch_add(1, Ordering::SeqCst);
-                        } else if got != b"Xyz" {
-                            odd.lock().unwrap().push(got.escape_ascii().to_string());
+                        let mut t = tally.lock().unwrap();
+                        t[nth].0 += 1;
+                        t[nth].1 += usize::from(got == b"yz");
+                        if got != b"yz" && got != b"Xyz" {
+                            odd.lock().unwrap().push(format!("{nth}:{}", got.escape_ascii()));
                         }
                     }
                     let _ = p.child.kill();
-                    std::mem::forget(p);
-                })
+                    std::thread::spawn(move || drop(p));
+                }
             })
-            .collect();
-        for t in threads {
-            let _ = t.join();
-        }
-        let odd = odd.lock().unwrap();
-        println!("DIAG {what}: {} resizes, {} lost the key, {} other {:?}", tries.load(Ordering::SeqCst), lost.load(Ordering::SeqCst), odd.len(), odd.iter().take(5).collect::<Vec<_>>());
+        })
+        .collect();
+    for t in threads {
+        let _ = t.join();
     }
+    let odd = odd.lock().unwrap();
+    println!("DIAG fresh console, {what}: (tries, lost) by resize {:?}; other {} {:?}", tally.lock().unwrap(), odd.len(), odd.iter().take(6).collect::<Vec<_>>());
     std::process::exit(0);
 }
