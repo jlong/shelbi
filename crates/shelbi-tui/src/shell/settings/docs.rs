@@ -10,6 +10,7 @@
 //!  Source
 //!  (•) Orphan branch
 //!  ( ) Repo folder
+//!  ( ) Shelbi's folder
 //!  Branch
 //!  ┌──────────────────────────────┐
 //!  │ docs/planning                │
@@ -26,6 +27,10 @@
 //! a failed setup has Back and Try Again. The page's reads, saves,
 //! Sync now and Set up run off the UI thread
 //! ([`DocsPage::take_docs_work`]).
+//!
+//! Docs in Shelbi's folder have no history or sync: once they're set up the
+//! page says where the folder is, in place of the field, Auto-sync and the
+//! status.
 
 use std::time::Instant;
 
@@ -86,12 +91,22 @@ impl DocsPage {
             return Vec::new();
         }
         let mut items: Vec<Item> = wk::SOURCES.into_iter().map(Item::Source).collect();
-        items.extend([Item::Location, Item::AutoSync]);
+        if self.form.in_git() {
+            items.extend([Item::Location, Item::AutoSync]);
+        }
         if self.form.progress().failed() {
             items.push(Item::SetupBack);
         }
-        items.push(Item::Button);
+        if self.shows_status() {
+            items.push(Item::Button);
+        }
         items
+    }
+
+    /// Whether the status and its button show ([`DocsForm::shows_status`]).
+    /// The status is also where a hub out of reach is said.
+    fn shows_status(&self) -> bool {
+        self.form.shows_status() || matches!(self.form.hub(), Some(Err(_)))
     }
 
     fn clamp_cursor(&mut self) {
@@ -317,13 +332,6 @@ impl DocsPage {
         let items = self.items();
         let at = |item: Item| items.iter().position(|i| *i == item);
         let on = |item: Item| focused && at(item) == Some(self.cursor);
-        let label_style = |item: Item, enabled: bool| {
-            let mut style = Style::default().fg(if enabled { palette().white } else { palette().muted });
-            if on(item) {
-                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            }
-            style
-        };
         let editable = f.editable();
 
         // Source.
@@ -339,49 +347,20 @@ impl DocsPage {
                         if picked { "(•) " } else { "( ) " },
                         Style::default().fg(if picked { palette().cyan } else { palette().gray }),
                     ),
-                    Span::styled(wk::source_label(source), label_style(item, editable)),
+                    Span::styled(wk::source_label(source), label_style(on(item), editable)),
                 ]))
             });
             wrapped(&mut rows, &format!("    {}", wk::source_help(source)), width, muted);
         }
         rows.push(Row::blank());
 
-        // The branch or the folder.
-        let source = f.source();
-        let shown = self.typing.as_ref().map(LineInput::text).unwrap_or_else(|| f.text());
-        let mut field = Textbox::new(&shown).placeholder(wk::placeholder(source)).focused(on(Item::Location));
-        if let Some(input) = &self.typing {
-            field = field.caret(Some(input.caret()));
+        if f.in_git() {
+            self.git_rows(&mut rows, focused, width);
+        } else if let Some(folder) = f.state_folder() {
+            rows.push(Row::text(Line::from(Span::styled(wk::STATE_FOLDER_LABEL, bold))));
+            wrapped(&mut rows, &folder, width, muted);
+            rows.push(Row::blank());
         }
-        field_rows(
-            &mut rows,
-            wk::location_label(source),
-            field,
-            on(Item::Location),
-            !editable,
-            at(Item::Location),
-            width,
-        );
-        match f.error() {
-            Some(e) => wrapped(&mut rows, &format!("✗ {e}"), width, red),
-            None => wrapped(&mut rows, wk::location_help(source), width, muted),
-        }
-        if self.typing.is_some() {
-            wrapped(&mut rows, "Enter saves it; Esc puts it back.", width, muted);
-        }
-        rows.push(Row::blank());
-
-        // Auto-sync.
-        rows.push(Row {
-            action: at(Item::AutoSync),
-            focus: on(Item::AutoSync),
-            ..Row::text(Line::from(vec![
-                Span::styled(if f.auto() { "[x] " } else { "[ ] " }, Style::default().fg(palette().cyan)),
-                Span::styled(wk::AUTO_SYNC_LABEL, label_style(Item::AutoSync, editable)),
-            ]))
-        });
-        wrapped(&mut rows, &format!("    {}", wk::AUTO_SYNC_HELP), width, muted);
-        rows.push(Row::blank());
 
         // The setup's steps, while there is one.
         if f.progress().shows() {
@@ -413,7 +392,77 @@ impl DocsPage {
             return rows;
         }
 
-        // Status, and its button on the same line.
+        if self.shows_status() {
+            self.status_rows(&mut rows, focused, width);
+        }
+        if let Some(msg) = f.status_message() {
+            let style = match f.status() {
+                SaveStatus::Failed(_) => red,
+                _ => Style::default().fg(palette().green),
+            };
+            rows.push(Row::blank());
+            wrapped(&mut rows, &msg, width, style);
+        }
+        rows
+    }
+
+    /// The branch or folder field and Auto-sync, for docs in git.
+    fn git_rows(&self, rows: &mut Vec<Row>, focused: bool, width: usize) {
+        let f = &self.form;
+        let muted = Style::default().fg(palette().muted);
+        let red = Style::default().fg(palette().red);
+        let items = self.items();
+        let at = |item: Item| items.iter().position(|i| *i == item);
+        let on = |item: Item| focused && at(item) == Some(self.cursor);
+        let editable = f.editable();
+        // The branch or the folder.
+        let source = f.source();
+        let label = wk::location_label(source).unwrap_or_default();
+        let shown = self.typing.as_ref().map(LineInput::text).unwrap_or_else(|| f.text());
+        let mut field = Textbox::new(&shown).placeholder(wk::placeholder(source)).focused(on(Item::Location));
+        if let Some(input) = &self.typing {
+            field = field.caret(Some(input.caret()));
+        }
+        field_rows(
+            rows,
+            label,
+            field,
+            on(Item::Location),
+            !editable,
+            at(Item::Location),
+            width,
+        );
+        match f.error() {
+            Some(e) => wrapped(rows, &format!("✗ {e}"), width, red),
+            None => wrapped(rows, wk::location_help(source), width, muted),
+        }
+        if self.typing.is_some() {
+            wrapped(rows, "Enter saves it; Esc puts it back.", width, muted);
+        }
+        rows.push(Row::blank());
+
+        // Auto-sync.
+        rows.push(Row {
+            action: at(Item::AutoSync),
+            focus: on(Item::AutoSync),
+            ..Row::text(Line::from(vec![
+                Span::styled(if f.auto() { "[x] " } else { "[ ] " }, Style::default().fg(palette().cyan)),
+                Span::styled(wk::AUTO_SYNC_LABEL, label_style(on(Item::AutoSync), editable)),
+            ]))
+        });
+        wrapped(rows, &format!("    {}", wk::AUTO_SYNC_HELP), width, muted);
+        rows.push(Row::blank());
+    }
+
+    /// The status with its button (Sync now, or Set up docs), and where the
+    /// docs are.
+    fn status_rows(&self, rows: &mut Vec<Row>, focused: bool, width: usize) {
+        let f = &self.form;
+        let muted = Style::default().fg(palette().muted);
+        let red = Style::default().fg(palette().red);
+        let bold = Style::default().fg(palette().white).add_modifier(Modifier::BOLD);
+        let button_at = self.items().iter().position(|i| *i == Item::Button);
+        let on_button = focused && button_at == Some(self.cursor);
         let line = f.status_line(Utc::now());
         let tone = match line.tone {
             Tone::Good => palette().green,
@@ -428,13 +477,13 @@ impl DocsPage {
         let x = (panel::display_width(&lead) + panel::display_width(&status)) as u16;
         let w = panel::display_width(&text) as u16;
         let mut style = Style::default().fg(if enabled { palette().cyan } else { palette().muted });
-        if on(Item::Button) {
+        if on_button {
             style = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
         }
-        let targets = at(Item::Button).map(|i| vec![(x, w, Hit::Action(i))]).unwrap_or_default();
+        let targets = button_at.map(|i| vec![(x, w, Hit::Action(i))]).unwrap_or_default();
         rows.push(Row {
             targets,
-            focus: on(Item::Button),
+            focus: on_button,
             ..Row::text(Line::from(vec![
                 Span::styled(lead, bold),
                 Span::styled(status, Style::default().fg(tone)),
@@ -442,23 +491,24 @@ impl DocsPage {
             ]))
         });
         if let Some((location, root)) = f.root_line() {
-            wrapped(&mut rows, &format!("{location}, at {root}"), width, muted);
+            wrapped(rows, &format!("{location}, at {root}"), width, muted);
         }
         if let Some(pr) = f.pull_request() {
-            wrapped(&mut rows, &format!("{}: {pr}", wk::pull_request_label(pr)), width, muted);
+            wrapped(rows, &format!("{}: {pr}", wk::pull_request_label(pr)), width, muted);
         }
         if let Some(e) = f.sync_error() {
-            wrapped(&mut rows, &format!("✗ {e}"), width, red);
+            wrapped(rows, &format!("✗ {e}"), width, red);
         }
-        if let Some(msg) = f.status_message() {
-            let style = match f.status() {
-                SaveStatus::Failed(_) => red,
-                _ => Style::default().fg(palette().green),
-            };
-            rows.push(Row::blank());
-            wrapped(&mut rows, &msg, width, style);
-        }
-        rows
+    }
+}
+
+/// A row's label, underlined while the keys are on it.
+fn label_style(on: bool, enabled: bool) -> Style {
+    let style = Style::default().fg(if enabled { palette().white } else { palette().muted });
+    if on {
+        style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        style
     }
 }
 

@@ -5,8 +5,9 @@
 //!
 //! 1. **Intro** ("Your project’s docs"): Get started.
 //! 2. **Choose** ("Where do you want to store your docs?"): a separate
-//!    branch (default `docs/planning`) or a folder of the repo (default
-//!    `docs/`), each with its own field. Set up docs writes the project
+//!    branch (default `docs/planning`), a folder of the repo (default
+//!    `docs/`), each with its own field, or Shelbi's folder for the project,
+//!    which has none and needs no repo. Set up docs writes the project
 //!    YAML's `docs:` block and asks the hub to set the docs up, the same
 //!    [`DocsWork::SetUp`] Settings ▸ Documentation's Set up docs runs.
 //!
@@ -60,13 +61,14 @@ pub const LOADING: &str = "Loading…";
 pub const DEFAULT_FOLDER_TEXT: &str = "docs/";
 
 /// The sources, in the order the choices list them.
-pub const SOURCES: [DocsSource; 2] = DocsSource::ALL;
+pub const SOURCES: [DocsSource; 3] = DocsSource::ALL;
 
 /// A choice's title.
 pub fn option_title(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => "A separate branch in this repo",
         DocsSource::Folder => "A folder in the repo",
+        DocsSource::State => "Shelbi’s folder for the project",
     }
 }
 
@@ -75,11 +77,13 @@ pub fn option_body(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => "Kept on their own orphan branch, so docs commits never mix with code or need a PR.",
         DocsSource::Folder => "Kept beside the code on the default branch, and reviewed in pull requests like any other change.",
+        DocsSource::State => "Kept on the project’s machine only, with no repo needed. There’s no history, and nothing is synced.",
     }
 }
 
-/// A choice's field label: Branch or Folder.
-pub fn field_label(source: DocsSource) -> &'static str {
+/// A choice's field label: Branch or Folder. `None` for a choice with no
+/// field.
+pub fn field_label(source: DocsSource) -> Option<&'static str> {
     crate::settings::docs::location_label(source)
 }
 
@@ -88,6 +92,7 @@ pub fn placeholder(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => DEFAULT_DOCS_BRANCH,
         DocsSource::Folder => DEFAULT_FOLDER_TEXT,
+        DocsSource::State => "",
     }
 }
 
@@ -168,11 +173,12 @@ impl DocsOnboarding {
         self.source
     }
 
-    /// `source`'s field as typed.
+    /// `source`'s field as typed (empty for one with no field).
     pub fn text(&self, source: DocsSource) -> &str {
         match source {
             DocsSource::Branch => &self.branch,
             DocsSource::Folder => &self.folder,
+            DocsSource::State => "",
         }
     }
 
@@ -320,6 +326,7 @@ impl DocsOnboarding {
         match source {
             DocsSource::Branch => self.branch = text.to_string(),
             DocsSource::Folder => self.folder = text.to_string(),
+            DocsSource::State => return,
         }
         self.touched = true;
     }
@@ -334,6 +341,7 @@ impl DocsOnboarding {
         let checked = match source {
             DocsSource::Branch => check_branch(text),
             DocsSource::Folder => check_path(text),
+            DocsSource::State => Ok(()),
         };
         checked.err().map(|e| sentence(&e))
     }
@@ -360,6 +368,7 @@ impl DocsOnboarding {
                 let folder = typed.trim_end_matches(['/', '\\']);
                 block.path = (!folder.is_empty()).then(|| folder.to_string());
             }
+            DocsSource::State => {}
         }
         filled(block)
     }

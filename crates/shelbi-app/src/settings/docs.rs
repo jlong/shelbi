@@ -9,9 +9,13 @@
 //!  Sync       ● Synced · 2m ago   [ Sync now ]
 //!             docs/planning, at ~/.shelbi/projects/shelbi/docs
 //!  Auto-sync  ( ●)
-//!  Storage    (•) Orphan branch  ( ) Repo folder
+//!  Storage    (•) Orphan branch  ( ) Repo folder  ( ) Shelbi's folder
 //!  Branch     [ docs/planning              ]
 //! ```
+//!
+//! Docs in Shelbi's folder (`source: state`) aren't in git
+//! ([`DocsForm::in_git`]): the page then shows no sync, no Auto-sync and no
+//! location to edit, only where the folder is ([`DocsForm::state_folder`]).
 //!
 //! The block lives beside `orchestrator.awareness:` in the project YAML, so
 //! the form loads and saves it through the project's [`WorkflowConfig`]
@@ -93,13 +97,14 @@ pub const HUB_UNREACHABLE: &str = "Couldn't reach the hub.";
 pub const BLOCK_UNREADABLE: &str = "The docs settings don't read, so a change here replaces them.";
 
 /// The sources, in the order the radio lists them.
-pub const SOURCES: [DocsSource; 2] = DocsSource::ALL;
+pub const SOURCES: [DocsSource; 3] = DocsSource::ALL;
 
 /// A source's radio label.
 pub fn source_label(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => "Orphan branch",
         DocsSource::Folder => "Repo folder",
+        DocsSource::State => "Shelbi's folder",
     }
 }
 
@@ -108,22 +113,28 @@ pub fn source_help(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => "A branch with no history shared with the code, checked out beside the repo.",
         DocsSource::Folder => "A folder of the main repo. Edits go to one rolling pull request.",
+        DocsSource::State => "A plain folder on the project's machine. It needs no repo; there's no history, and nothing is synced.",
     }
 }
 
-/// The location field's label for `source`.
-pub fn location_label(source: DocsSource) -> &'static str {
+/// The location field's label for `source`; `None` when it has no field.
+pub fn location_label(source: DocsSource) -> Option<&'static str> {
     match source {
-        DocsSource::Branch => "Branch",
-        DocsSource::Folder => "Folder",
+        DocsSource::Branch => Some("Branch"),
+        DocsSource::Folder => Some("Folder"),
+        DocsSource::State => None,
     }
 }
+
+/// The label of the row saying where [`DocsForm::state_folder`] is.
+pub const STATE_FOLDER_LABEL: &str = "Location";
 
 /// The location field's help for `source`.
 pub fn location_help(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => "Created and pushed if origin doesn't have it.",
         DocsSource::Folder => "Relative to the repo's root.",
+        DocsSource::State => "",
     }
 }
 
@@ -132,6 +143,7 @@ pub fn placeholder(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => DEFAULT_DOCS_BRANCH,
         DocsSource::Folder => DEFAULT_DOCS_PATH,
+        DocsSource::State => "",
     }
 }
 
@@ -156,6 +168,7 @@ pub fn filled(mut cfg: DocsConfig) -> DocsConfig {
         DocsSource::Folder => {
             cfg.path.get_or_insert_with(|| DEFAULT_DOCS_PATH.to_string());
         }
+        DocsSource::State => {}
     }
     cfg
 }
@@ -165,6 +178,7 @@ fn location(cfg: &DocsConfig) -> Option<&str> {
     match cfg.source {
         DocsSource::Branch => cfg.branch.as_deref(),
         DocsSource::Folder => cfg.path.as_deref(),
+        DocsSource::State => None,
     }
 }
 
@@ -543,6 +557,19 @@ impl DocsForm {
         self.shown().source
     }
 
+    /// Whether the source shown keeps the docs in git. Without it there's
+    /// nothing to sync: no status, Sync now or Auto-sync, and no location
+    /// field.
+    pub fn in_git(&self) -> bool {
+        self.source().is_git()
+    }
+
+    /// Whether the page has a status and its button (Sync now, or Set up
+    /// docs). Docs outside git have them only until they're set up.
+    pub fn shows_status(&self) -> bool {
+        self.in_git() || self.progress().shows() || matches!(&self.hub, Some(Ok(s)) if !s.set_up)
+    }
+
     pub fn auto(&self) -> bool {
         self.shown().sync == DocsSyncMode::Auto
     }
@@ -604,7 +631,7 @@ impl DocsForm {
     /// Type into the location field. Its last error goes until it's
     /// checked again.
     pub fn set_text(&mut self, text: &str) {
-        if !self.editable() {
+        if !self.editable() || !self.in_git() {
             return;
         }
         self.text = Some(text.to_string());
@@ -630,12 +657,13 @@ impl DocsForm {
         match next.source {
             DocsSource::Branch => next.branch = value,
             DocsSource::Folder => next.path = value,
+            DocsSource::State => return,
         }
         // The field names the value, so its error is the message alone.
         let checked = match (next.source, location(&next)) {
             (DocsSource::Branch, Some(b)) => shelbi_core::docs::check_branch(b),
             (DocsSource::Folder, Some(p)) => shelbi_core::docs::check_path(p),
-            (_, None) => Ok(()),
+            (DocsSource::State, _) | (_, None) => Ok(()),
         };
         let checked = checked.map_err(|e| sentence(&e));
         if let Err(e) = checked.and_then(|()| next.validate().map_err(|e| sentence(&e.to_string()))) {
@@ -702,7 +730,7 @@ impl DocsForm {
     /// The status row's button, and whether it takes a press now.
     pub fn button(&self) -> (Button, bool) {
         if self.set_up() {
-            (Button::SyncNow, !self.syncing)
+            (Button::SyncNow, !self.syncing && self.in_git())
         } else {
             let ready = self.config.is_some() && !self.setting_up() && self.pending.is_none() && self.hub.is_some();
             (Button::SetUp, ready && !matches!(self.hub, Some(Err(_))))
@@ -811,16 +839,30 @@ impl DocsForm {
 
     /// Where the docs are, once set up: the branch or the folder, and the
     /// docs' root on the project's machine (`~` for the home folder). The
-    /// pages read "{location}, at {root}".
+    /// pages read "{location}, at {root}". `None` for docs outside git, which
+    /// have [`Self::state_folder`].
     pub fn root_line(&self) -> Option<(String, String)> {
+        if !self.in_git() {
+            return None;
+        }
         let root = self.root()?;
         Some((self.location_shown(), display_path(std::path::Path::new(root))))
     }
 
-    /// Where the docs are on the project's machine, once set up.
+    /// The folder docs outside git are in on the project's machine (`~` for
+    /// the home folder), once set up.
+    pub fn state_folder(&self) -> Option<String> {
+        if self.in_git() {
+            return None;
+        }
+        Some(display_path(std::path::Path::new(self.root()?)))
+    }
+
+    /// Where the docs are on the project's machine, once set up. Not the old
+    /// place, while the hub hasn't said it took a change into or out of git.
     pub fn root(&self) -> Option<&str> {
         match &self.hub {
-            Some(Ok(s)) if s.set_up && !s.root.is_empty() => Some(s.root.as_str()),
+            Some(Ok(s)) if s.set_up && !s.root.is_empty() && s.in_git() == self.in_git() => Some(s.root.as_str()),
             _ => None,
         }
     }
@@ -892,8 +934,8 @@ mod tests {
 
     #[test]
     fn the_labels_match_the_wireframe() {
-        assert_eq!(SOURCES.map(source_label), ["Orphan branch", "Repo folder"]);
-        assert_eq!(location_label(DocsSource::Branch), "Branch");
+        assert_eq!(SOURCES.map(source_label), ["Orphan branch", "Repo folder", "Shelbi's folder"]);
+        assert_eq!(SOURCES.map(location_label), [Some("Branch"), Some("Folder"), None]);
         assert_eq!(placeholder(DocsSource::Branch), "docs/planning");
         assert_eq!(placeholder(DocsSource::Folder), "docs");
         assert_eq!((AUTO_SYNC_LABEL, STATUS_LABEL, SYNC_NOW_LABEL), ("Auto-sync", "Status", "Sync now"));
@@ -1080,6 +1122,51 @@ mod tests {
         drain(&mut form, store.as_ref(), &ask);
         assert!(!form.syncing());
         assert_eq!(asked.lock().unwrap().as_slice(), [DocsRequest::Sync(SyncOp::Now)]);
+        drop(home);
+    }
+
+    /// Shelbi's folder: the source saves alone, and once the hub has the docs
+    /// there, there's no status, no Sync now and no field, only the folder.
+    #[test]
+    fn docs_outside_git_have_no_sync_and_no_location_to_edit() {
+        let lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = crate::settings::agents::fixture::Home::new("docs", "docs-state", lock);
+        let store = crate::settings::store::Disk::store("docs-state");
+        let hub_status = Arc::new(Mutex::new(status(true, SyncState::Synced)));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let ask = hub(hub_status.clone(), asked.clone());
+        let mut form = DocsForm::default();
+        form.visit();
+        drain(&mut form, store.as_ref(), &ask);
+        assert!(form.in_git() && form.shows_status() && form.state_folder().is_none());
+
+        form.choose_source(DocsSource::State);
+        // The hub hasn't answered for the new source yet: the folder it last
+        // named isn't this one.
+        assert_eq!((form.state_folder(), form.root_line()), (None, None));
+        {
+            let mut s = hub_status.lock().unwrap();
+            (s.source, s.branch, s.last_synced) = ("state".into(), String::new(), None);
+            s.root = "/srv/demo/docs-state".into();
+        }
+        drain(&mut form, store.as_ref(), &ask);
+        let block = shelbi_state::load_project("docs-state").unwrap().docs.unwrap();
+        assert_eq!((block.source, block.path), (DocsSource::State, None));
+        form.visit();
+        drain(&mut form, store.as_ref(), &ask);
+        assert!(form.set_up() && !form.in_git() && !form.shows_status());
+        assert_eq!(form.state_folder().as_deref(), Some("/srv/demo/docs-state"));
+        assert_eq!(form.root_line(), None);
+
+        asked.lock().unwrap().clear();
+        assert_eq!(form.button(), (Button::SyncNow, false));
+        form.press();
+        form.set_text("typed");
+        form.commit_text();
+        assert!(!form.work_due() && form.error().is_none());
+        assert!(asked.lock().unwrap().is_empty());
         drop(home);
     }
 

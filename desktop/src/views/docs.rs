@@ -1861,13 +1861,14 @@ impl DocsView {
 
     fn render_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let line = match &self.status {
-            None => wk::StatusLine { tone: Tone::Busy, text: "Checking…".into() },
-            Some(Err(e)) => wk::StatusLine { tone: Tone::Bad, text: format!("Couldn't reach the hub: {e}") },
-            Some(Ok(s)) if s.setting_up => wk::StatusLine { tone: Tone::Busy, text: wk::SETTING_UP.into() },
-            Some(Ok(s)) if !s.set_up => wk::StatusLine { tone: Tone::Muted, text: "Not set up".into() },
-            Some(Ok(s)) => wk::status_line(s, chrono::Utc::now()),
+            None => Some(wk::StatusLine { tone: Tone::Busy, text: "Checking…".into() }),
+            Some(Err(e)) => Some(wk::StatusLine { tone: Tone::Bad, text: format!("Couldn't reach the hub: {e}") }),
+            Some(Ok(s)) if s.setting_up => Some(wk::StatusLine { tone: Tone::Busy, text: wk::SETTING_UP.into() }),
+            Some(Ok(s)) if !s.set_up => Some(wk::StatusLine { tone: Tone::Muted, text: "Not set up".into() }),
+            // Nothing syncs, so there's nothing to say.
+            Some(Ok(s)) if !s.in_git() => None,
+            Some(Ok(s)) => Some(wk::status_line(s, chrono::Utc::now())),
         };
-        let color = tone_color(line.tone, theme);
         let undo = self.undo.as_ref().map(|u| {
             div()
                 .debug_selector(|| "docs-undo".into())
@@ -1897,6 +1898,21 @@ impl DocsView {
                 .text_color(theme.error)
                 .child(n.clone())
         });
+        let sync = line.map(|line| {
+            div()
+                .debug_selector(|| "docs-footer".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(36.0))
+                .px(px(20.0))
+                .border_t_1()
+                .border_color(theme.divider)
+                .type_style(Type::XSmall)
+                .child(div().size(px(8.0)).rounded_full().flex_none().bg(tone_color(line.tone, theme)))
+                .child(div().debug_selector(|| "docs-sync-status".into()).min_w_0().truncate().text_color(theme.muted).child(line.text))
+        });
         div()
             .flex()
             .flex_col()
@@ -1904,21 +1920,7 @@ impl DocsView {
             .children(notice)
             .children(self.render_conflict_notice(theme, cx))
             .children(undo)
-            .child(
-                div()
-                    .debug_selector(|| "docs-footer".into())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .h(px(36.0))
-                    .px(px(20.0))
-                    .border_t_1()
-                    .border_color(theme.divider)
-                    .type_style(Type::XSmall)
-                    .child(div().size(px(8.0)).rounded_full().flex_none().bg(color))
-                    .child(div().debug_selector(|| "docs-sync-status".into()).min_w_0().truncate().text_color(theme.muted).child(line.text)),
-            )
+            .children(sync)
             .into_any_element()
     }
 }

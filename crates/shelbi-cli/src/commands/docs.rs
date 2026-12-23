@@ -65,7 +65,7 @@ TASKS
 SYNC
   sync        Show the sync's status, or sync now, pause, resume
   resolve     Settle a document the sync couldn't merge (--ours, --theirs)
-  init        Set up the docs (an orphan branch, or a repo folder)
+  init        Set up the docs (an orphan branch, a repo folder, or Shelbi's folder)
 
 APP INTEGRATION
   open        Show the docs (or a document) in the desktop app
@@ -94,7 +94,7 @@ EXAMPLES
 Paths are relative to the docs' root. A document's file is named after its
 title, so a new title renames it: use the path a command prints. Every read and
 write goes through the hub, the docs' single writer, which commits and syncs on
-its own.
+its own. Docs kept in Shelbi's folder (`source: state`) have no history or sync.
 Exit codes: 0 ok, 1 error, 2 not found, 3 invalid, 4 conflict.
 
 Run `shelbi docs <command> --help` for a command's flags and examples.
@@ -304,8 +304,8 @@ EXAMPLES
     Cp { source: String, destination: String },
     /// Remove a document or folder, or one section of a document.
     #[command(after_help = "\
-Removed files stay in the docs' history (`shelbi docs log`); nothing goes to
-the system Trash.
+Removed files stay in the docs' history (`shelbi docs log`), except in docs
+with `source: state`, which have none. Nothing goes to the system Trash.
 
 EXAMPLES
   shelbi docs rm Plans/old.md                          A document
@@ -459,18 +459,22 @@ EXAMPLES
 By default the docs are the orphan branch docs/planning, checked out by the hub
 beside the repo and created (and pushed) when origin doesn't have it. With
 --source folder it's a folder of the repo (docs unless --path says), whose
-edits go to one rolling pull request. Run it again to change the source,
-branch or folder; flags left out keep what the block already says.
+edits go to one rolling pull request. With --source state it's a plain folder
+Shelbi keeps on this machine, outside git: it needs no repository, and has no
+history and no sync. Run it again to change the source, branch or folder; flags
+left out keep what the block already says. Documents aren't moved: those in the
+old place stay there.
 
 EXAMPLES
   shelbi docs init                           The orphan branch docs/planning
   shelbi docs init --branch docs             Another orphan branch
   shelbi docs init --source folder           The repo's docs/ folder
-  shelbi docs init --path handbook           The repo's handbook/ folder")]
+  shelbi docs init --path handbook           The repo's handbook/ folder
+  shelbi docs init --source state            Shelbi's own folder, no repo needed")]
     Init {
-        /// Where the docs live: `branch` (an orphan branch) or `folder` (a
-        /// folder of the repo). Inferred from --branch or --path when left
-        /// out.
+        /// Where the docs live: `branch` (an orphan branch), `folder` (a
+        /// folder of the repo) or `state` (Shelbi's own folder, outside git).
+        /// Inferred from --branch or --path when left out.
         #[arg(long, value_enum)]
         source: Option<SourceArg>,
         /// The orphan branch (`--source branch`; default docs/planning).
@@ -487,6 +491,7 @@ EXAMPLES
 pub enum SourceArg {
     Branch,
     Folder,
+    State,
 }
 
 impl From<SourceArg> for DocsSource {
@@ -494,6 +499,7 @@ impl From<SourceArg> for DocsSource {
         match s {
             SourceArg::Branch => DocsSource::Branch,
             SourceArg::Folder => DocsSource::Folder,
+            SourceArg::State => DocsSource::State,
         }
     }
 }
@@ -1212,6 +1218,9 @@ fn init(
         Some(DocsSource::Branch) if path.is_some() => {
             return Err(Failure::invalid("--path is for --source folder; branch docs take --branch"))
         }
+        Some(DocsSource::State) if branch.is_some() || path.is_some() => {
+            return Err(Failure::invalid("--source state takes no --branch or --path: Shelbi picks the folder"))
+        }
         _ => {}
     }
     let existing = hub.docs_block()?;
@@ -1250,16 +1259,16 @@ fn init(
         return Ok(pretty(&value));
     }
     let place = match block.source {
-        DocsSource::Branch => format!("the orphan branch {}", block.worktree_branch()),
-        DocsSource::Folder => format!("the repo folder {}/", block.folder().unwrap_or("docs")),
+        DocsSource::Branch | DocsSource::Folder => format!("on {}", block.describe()),
+        DocsSource::State => format!("in {}", block.describe()),
     };
     if status.setting_up {
-        return Ok(format!("The docs are being set up on {place}; `shelbi docs sync status` says when they're ready.\n"));
+        return Ok(format!("The docs are being set up {place}; `shelbi docs sync status` says when they're ready.\n"));
     }
     let lead = if wrote {
-        format!("The docs are set up on {place}.\n")
+        format!("The docs are set up {place}.\n")
     } else {
-        format!("The docs were already set up on {place}.\n")
+        format!("The docs were already set up {place}.\n")
     };
     Ok(format!("{lead}{}", render_status(&status, false)))
 }
@@ -1664,6 +1673,9 @@ pub fn render_status(s: &DocsStatus, json: bool) -> String {
     if !s.set_up {
         return "This project has no docs yet; `shelbi docs init` sets them up.\n".into();
     }
+    if !s.in_git() {
+        return format!("Source:       Shelbi's project state folder (no history or sync)\nRoot:         {}\n", s.root);
+    }
     let mut state = s.state.to_string();
     if s.paused {
         state.push_str(" (paused)");
@@ -1893,6 +1905,27 @@ mod tests {
     }
 
     #[test]
+    fn init_source_state_needs_no_branch_or_path() {
+        let hub = ConfigHub {
+            inner: FakeHub::new(|_| {
+                DocsReply::Status(DocsStatus {
+                    set_up: true,
+                    source: "state".into(),
+                    root: "/s/docs-state".into(),
+                    ..DocsStatus::not_set_up()
+                })
+            }),
+            ..config_hub(None)
+        };
+        let out = exec_on(&hub, &["init", "--source", "state"]).unwrap();
+        assert!(out.starts_with("The docs are set up in Shelbi's project state folder.\n"), "{out}");
+        assert!(out.contains("/s/docs-state") && out.contains("no history or sync"), "{out}");
+        assert!(!out.contains("Status:") && !out.contains("Last synced"), "{out}");
+        let block = hub.block.borrow().clone().unwrap();
+        assert_eq!((block.source, block.branch, block.path), (DocsSource::State, None, None));
+    }
+
+    #[test]
     fn init_refuses_a_bad_value_or_mixed_flags_before_writing() {
         for argv in [
             &["init", "--path", "/abs"][..],
@@ -1901,6 +1934,8 @@ mod tests {
             &["init", "--source", "folder", "--branch", "docs"],
             &["init", "--source", "branch", "--path", "docs"],
             &["init", "--branch", "docs", "--path", "docs"],
+            &["init", "--source", "state", "--path", "docs"],
+            &["init", "--source", "state", "--branch", "docs"],
         ] {
             let hub = config_hub(None);
             let err = exec_on(&hub, argv).unwrap_err();

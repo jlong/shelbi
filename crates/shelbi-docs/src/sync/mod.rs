@@ -15,6 +15,10 @@
 //!   (`docs/`), and only that folder is committed. Each sync also merges the
 //!   base branch in, so the docs shows the base's docs plus the pending edits.
 //!
+//! Docs can also be a plain directory with no git at all ([`Layout::plain`]):
+//! the engine then only sets the directory up and remembers renames, and runs
+//! no git command.
+//!
 //! [`Engine`] does the git work; the service ([`crate::service`]) decides
 //! when. A file a pull can't merge is held (see [`conflicts`]).
 
@@ -68,11 +72,13 @@ fn io(context: &str, e: impl std::fmt::Display) -> SyncError {
 /// Where docs lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
-    /// The project repo the worktree belongs to (the hub's checkout).
+    /// The project repo the worktree belongs to (the hub's checkout); the
+    /// directory itself for [`Self::plain`] docs.
     pub repo: PathBuf,
-    /// The docs' worktree.
+    /// The docs' worktree, or their directory.
     pub worktree: PathBuf,
-    /// The branch the worktree has checked out.
+    /// The branch the worktree has checked out; empty for [`Self::plain`]
+    /// docs.
     pub branch: String,
     /// Folder mode: the docs' folder in the worktree, and the base branch
     /// the rolling branch is cut from and kept merged with.
@@ -80,6 +86,9 @@ pub struct Layout {
     /// What the worktree holds: the docs, or the project's changelog (which
     /// rides the same sync with its own starter files).
     pub content: Content,
+    /// Whether the docs live in git. A plain directory has no history and no
+    /// sync.
+    git: bool,
 }
 
 /// What a synced worktree holds, for the files and commit a new orphan
@@ -119,6 +128,20 @@ impl Layout {
             branch: branch.to_string(),
             folder: None,
             content: Content::Docs,
+            git: true,
+        }
+    }
+
+    /// Docs in a plain directory, `dir`, outside git.
+    pub fn plain(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        Self {
+            repo: dir.clone(),
+            worktree: dir,
+            branch: String::new(),
+            folder: None,
+            content: Content::Docs,
+            git: false,
         }
     }
 
@@ -140,6 +163,7 @@ impl Layout {
                 base: base.to_string(),
             }),
             content: Content::Docs,
+            git: true,
         }
     }
 
@@ -147,6 +171,21 @@ impl Layout {
     pub fn with_content(mut self, content: Content) -> Self {
         self.content = content;
         self
+    }
+
+    /// Whether the docs live in git, which their history and sync come from.
+    pub fn is_git(&self) -> bool {
+        self.git
+    }
+
+    /// Whether the docs are there already: their worktree is checked out, or
+    /// their directory has the docs' settings.
+    pub fn is_set_up(&self) -> bool {
+        if self.git {
+            is_worktree(&self.worktree)
+        } else {
+            crate::fs::settings::space_settings_path(&self.worktree).is_file()
+        }
     }
 
     /// The docs' root: the worktree, or its folder.
@@ -195,7 +234,8 @@ pub enum Setup {
     /// The branch existed (on origin or locally) and was checked out.
     CheckedOut,
     /// There was no such branch anywhere: it was created as an orphan with
-    /// starter files (branch mode), and is pushed by the first sync.
+    /// starter files (branch mode), and is pushed by the first sync. Or, for
+    /// a plain directory: it was made, with those files.
     Created,
 }
 
@@ -299,8 +339,12 @@ impl Engine {
         report: SetupReport<'_>,
     ) -> Result<(Self, Setup), SyncError> {
         let repo_git = Git::new(&layout.repo).with_env(env);
-        let outcome = if is_worktree(&layout.worktree) {
+        let outcome = if layout.is_set_up() {
             Setup::Existing
+        } else if !layout.is_git() {
+            report(&[SetupStep::StarterFiles], 0);
+            write_starter_files(&layout.worktree, name, &plain_starter_readme(name))?;
+            Setup::Created
         } else {
             clear_empty_dir(&layout.worktree)?;
             if let Some(parent) = layout.worktree.parent() {
@@ -323,11 +367,20 @@ impl Engine {
 
     /// Open a worktree that is already set up.
     pub fn open(layout: Layout, conflicts_file: &Path, env: &[(String, String)]) -> Result<Self, SyncError> {
-        if !is_worktree(&layout.worktree) {
+        if !layout.is_set_up() {
             return Err(SyncError::Setup(format!(
                 "the docs at {} aren't set up",
                 layout.worktree.display()
             )));
+        }
+        if !layout.is_git() {
+            // The holds on file are of docs that were in git before.
+            return Ok(Self {
+                git: Git::none(&layout.worktree),
+                layout,
+                conflicts: ConflictStore::empty(conflicts_file),
+                renames: Default::default(),
+            });
         }
         let mut git = Git::new(&layout.worktree).with_env(env);
         git.ensure_identity();
@@ -375,6 +428,9 @@ impl Engine {
     /// [`Engine::log`] reads back, so a client can say who last edited a
     /// document (every commit is the hub's, in the user's name).
     pub fn commit_pending_by(&mut self, by: &[&str]) -> Result<Option<Committed>, SyncError> {
+        if !self.layout.is_git() {
+            return Ok(None);
+        }
         let scope = self.layout.scope().to_string();
         if self.layout.folder.is_some() && !self.layout.docs_root().exists() && self.git.ok(&["ls-files", "--", &scope])?.trim().is_empty() {
             return Ok(None);
@@ -940,7 +996,7 @@ fn setup_branch(
     }
     report(&steps, 2);
     match layout.content {
-        Content::Docs => write_starter_files(&layout.worktree, name)?,
+        Content::Docs => write_starter_files(&layout.worktree, name, &starter_readme(name))?,
         Content::Changelog => write_changelog_starter_files(&layout.worktree, name)?,
     }
     let mut wt_git = Git::new(&layout.worktree).with_env(env).within(steps[2].limit());
@@ -985,13 +1041,22 @@ pub fn starter_readme(name: &str) -> String {
     )
 }
 
-/// The files a new branch-mode docs starts with: a ContextStore space's
-/// settings, ignore files and template, and a README.
-pub fn write_starter_files(root: &Path, name: &str) -> Result<(), SyncError> {
+/// The README docs in a plain directory start with.
+pub fn plain_starter_readme(name: &str) -> String {
+    format!(
+        "# {name}\n\nThese are the project's docs: its plans, decisions and notes.\n\
+         Shelbi keeps them in this folder, on this machine only, with no history. Edit them from Documentation in \
+         Shelbi, with `shelbi docs`, or in this folder.\n"
+    )
+}
+
+/// The files a new docs branch or directory starts with: a ContextStore
+/// space's settings, ignore files and template, and a README.
+fn write_starter_files(root: &Path, name: &str, readme_text: &str) -> Result<(), SyncError> {
     crate::fs::settings::initialize_as_space(root, name, None, None).map_err(|e| io("writing the docs' settings", e))?;
     let readme = root.join("README.md");
     if !readme.exists() {
-        write_file(&readme, &starter_readme(name))?;
+        write_file(&readme, readme_text)?;
     }
     Ok(())
 }

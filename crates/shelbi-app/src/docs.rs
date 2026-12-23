@@ -308,9 +308,9 @@ pub struct DocsStatus {
     pub paused: bool,
     /// `sync: auto`.
     pub auto: bool,
-    /// `branch` or `folder`.
+    /// `branch`, `folder` or `state`.
     pub source: String,
-    /// The branch the docs' worktree has checked out.
+    /// The branch the docs' worktree has checked out (none for `state`).
     pub branch: String,
     /// The docs' root folder on the project's machine.
     pub root: String,
@@ -338,6 +338,12 @@ impl DocsStatus {
             last_synced: None,
             pull_request: None,
         }
+    }
+
+    /// Whether the docs live in git, which their history and sync come from.
+    /// Clients show neither for docs that don't (`source: state`).
+    pub fn in_git(&self) -> bool {
+        self.source != shelbi_core::DocsSource::State.as_str()
     }
 
     /// The answer while the hub sets the docs up.

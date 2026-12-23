@@ -967,17 +967,21 @@ impl DocsPage {
     // ---- drawing -----------------------------------------------------------
 
     /// The sync status line: a dot in the state's color, the state, and how
-    /// long ago the last clean sync was.
-    pub(crate) fn status_line(&self, now: chrono::DateTime<chrono::Utc>) -> Line<'static> {
+    /// long ago the last clean sync was. `None` for docs outside git, which
+    /// don't sync.
+    pub(crate) fn status_line(&self, now: chrono::DateTime<chrono::Utc>) -> Option<Line<'static>> {
         let p = palette();
         let Some(status) = self.status.as_ref() else {
-            return Line::from(Span::styled("○ Reading the docs…", Style::default().fg(p.ansi_gray)));
+            return Some(Line::from(Span::styled("○ Reading the docs…", Style::default().fg(p.ansi_gray))));
         };
         if status.setting_up {
-            return Line::from(Span::styled("● Setting up", Style::default().fg(p.ansi_yellow)));
+            return Some(Line::from(Span::styled("● Setting up", Style::default().fg(p.ansi_yellow))));
         }
         if !status.set_up {
-            return Line::from(Span::styled("○ Not set up", Style::default().fg(p.ansi_gray)));
+            return Some(Line::from(Span::styled("○ Not set up", Style::default().fg(p.ansi_gray))));
+        }
+        if !status.in_git() {
+            return None;
         }
         let (color, word) = match &status.state {
             SyncState::Synced => (p.ansi_green, "Synced".to_string()),
@@ -997,7 +1001,7 @@ impl DocsPage {
         if let Some(ago) = status.last_synced.as_deref().and_then(|t| ago(t, now)) {
             spans.push(Span::styled(format!(" · {ago}"), Style::default().fg(p.ansi_gray)));
         }
-        Line::from(spans)
+        Some(Line::from(spans))
     }
 
     /// Draw the tree into the sidebar's column.
@@ -1037,7 +1041,7 @@ impl DocsPage {
             footer.push(Line::from(Span::styled(note.clone(), Style::default().fg(p.ansi_gray))));
         }
         footer.extend(self.conflict_notice());
-        footer.push(self.status_line(chrono::Utc::now()));
+        footer.extend(self.status_line(chrono::Utc::now()));
         let footer_h = (footer.len() as u16 + 1).min(area.height.saturating_sub(y - area.y));
         let footer_top = bottom.saturating_sub(footer_h) + 1;
         for (i, line) in footer.iter().enumerate() {

@@ -27,6 +27,9 @@ pub enum GitError {
     /// `git` couldn't be started.
     #[error("couldn't run git: {0}")]
     Spawn(String),
+    /// The docs aren't kept in git, so nothing was run ([`Git::none`]).
+    #[error("these docs aren't kept in git")]
+    NoRepository,
     /// It ran past its deadline and was stopped.
     #[error("git {command} took longer than {}s", .after.as_secs())]
     Timeout { command: String, after: Duration },
@@ -56,7 +59,7 @@ impl GitError {
     pub fn is_offline(&self) -> bool {
         match self {
             GitError::Timeout { .. } => true,
-            GitError::Spawn(_) => false,
+            GitError::Spawn(_) | GitError::NoRepository => false,
             GitError::Failed { stderr, .. } => {
                 let m = stderr.to_ascii_lowercase();
                 [
@@ -128,9 +131,21 @@ pub struct Git {
     /// When every command from here on must be over, and how long that was
     /// from the start ([`Self::within`]).
     until: Option<(Instant, Duration)>,
+    /// Every command is refused ([`Self::none`]).
+    none: bool,
 }
 
 impl Git {
+    /// For docs kept in a plain directory: every command answers
+    /// [`GitError::NoRepository`]. The directory may well be inside a
+    /// repository (a home folder kept in git), which must never be touched.
+    pub fn none(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            none: true,
+            ..Self::new(dir)
+        }
+    }
+
     /// Git in `dir`, with the process's own environment.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -138,6 +153,7 @@ impl Git {
             env: Vec::new(),
             config: Vec::new(),
             until: None,
+            none: false,
         }
     }
 
@@ -154,6 +170,7 @@ impl Git {
             env: self.env.clone(),
             config: self.config.clone(),
             until: self.until,
+            none: self.none,
         }
     }
 
@@ -250,6 +267,9 @@ impl Git {
         input: Option<&[u8]>,
         deadline: Duration,
     ) -> Result<Raw, GitError> {
+        if self.none {
+            return Err(GitError::NoRepository);
+        }
         // What's left of a shared limit, when that is the shorter one. Past
         // it, the error names the limit, not what was left for this command.
         let (deadline, after) = match self.until {

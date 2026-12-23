@@ -2199,6 +2199,21 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     s.click("docs-sync-button");
     s.saved();
     assert_eq!(asked.lock().unwrap().first(), Some(&DocsRequest::Sync(SyncOp::Now)));
+
+    // Shelbi's folder: once the hub has the docs there, the Sync section goes
+    // and Storage says where the folder is, with nothing to edit.
+    {
+        let mut st = status.lock().unwrap();
+        (st.source, st.root) = ("state".into(), "/srv/alpha/docs-state".into());
+    }
+    s.click("docs-source-state");
+    s.saved();
+    assert_eq!(shelbi_state::load_project("alpha").unwrap().docs.unwrap().source, DocsSource::State);
+    assert_eq!(form(&s).state_folder().as_deref(), Some("/srv/alpha/docs-state"));
+    for gone in ["settings-docs-sync", "docs-status", "docs-auto-sync", "docs-sync-button", "docs-location-field"] {
+        assert!(!s.drawn(gone), "{gone}");
+    }
+    assert!(s.above("docs-source-state", "docs-location-row"));
 }
 
 /// A setup that fails says where and why in the Sync card, over Back and Try

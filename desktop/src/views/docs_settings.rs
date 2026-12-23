@@ -30,6 +30,9 @@
 //! setup's steps, as the Documentation shows them), and Storage is the setup's
 //! draft: nothing is written until it's pressed.
 //!
+//! Docs in Shelbi's folder have no history or sync: once they're set up there
+//! is no Sync section, and Storage's card says where the folder is.
+//!
 //! The project's config is read off the UI thread through the window's
 //! config store (the project's daemon, here or on the far machine), and the
 //! status from that machine's hub docs service through the window's link
@@ -82,6 +85,7 @@ pub fn source_selector(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => "docs-source-branch",
         DocsSource::Folder => "docs-source-folder",
+        DocsSource::State => "docs-source-state",
     }
 }
 
@@ -500,6 +504,9 @@ impl DocsSettingsPage {
     /// block to save it in.
     fn sync_section(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let f = &self.form;
+        if !f.shows_status() {
+            return None;
+        }
         let section = ui::section("settings-docs-sync", theme).title(SYNC_TITLE);
         let content = match f.hub() {
             _ if f.progress().shows() => ui::card("docs-sync", theme).child(self.setup_steps(theme, cx)).into_any_element(),
@@ -610,13 +617,34 @@ impl DocsSettingsPage {
             .on_select(move |ix, window, cx| {
                 let _ = this.update(cx, |this, cx| this.choose_source(SOURCES[ix], window, cx));
             });
-        let label = wk::location_label(current);
-        // `docs-location-error` is its error line.
-        let location = ui::row_inline("docs-location", label, theme)
-            .description(wk::location_help(current))
-            .control(self.location_field(theme, window, cx))
-            .error(f.error().map(str::to_string))
-            .disabled(!editable);
+        let location = match wk::location_label(current) {
+            Some(label) => {
+                // `docs-location-error` is its error line.
+                let row = ui::row_inline("docs-location", label, theme)
+                    .description(wk::location_help(current))
+                    .control(self.location_field(theme, window, cx))
+                    .error(f.error().map(str::to_string))
+                    .disabled(!editable);
+                Some((label, row))
+            }
+            // Nothing to edit: only where the folder is, once there is one.
+            None => f.state_folder().map(|folder| {
+                let label = wk::STATE_FOLDER_LABEL;
+                (label, ui::row_inline("docs-state-folder", label, theme).description(folder))
+            }),
+        };
+        let location = location.map(|(label, row)| {
+            div().mt(px(CARD_GAP)).child(
+                ui::card("docs-location-card", theme).child(
+                    div()
+                        .id("docs-location-row")
+                        .debug_selector(|| "docs-location-row".into())
+                        .role(Role::Group)
+                        .aria_label(label)
+                        .child(row),
+                ),
+            )
+        });
         ui::section("settings-docs-storage", theme)
             .title(STORAGE_TITLE)
             .child(
@@ -628,18 +656,7 @@ impl DocsSettingsPage {
                     .w_full()
                     .child(sources),
             )
-            .child(
-                div().mt(px(CARD_GAP)).child(
-                    ui::card("docs-location-card", theme).child(
-                        div()
-                            .id("docs-location-row")
-                            .debug_selector(|| "docs-location-row".into())
-                            .role(Role::Group)
-                            .aria_label(label)
-                            .child(location),
-                    ),
-                ),
-            )
+            .children(location)
             .into_any_element()
     }
 }
