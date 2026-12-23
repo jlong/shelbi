@@ -226,6 +226,9 @@ pub struct Shared {
     pub clients: ClientRegistry,
     /// The opt-in PTY capture (see [`crate::capture`]).
     pub capture: crate::capture::Capture,
+    /// Keeps a resize from costing the child its next key (Windows).
+    #[cfg(windows)]
+    resize_spacer: crate::resize_spacer::ResizeSpacer,
 }
 
 impl Shared {
@@ -233,6 +236,15 @@ impl Shared {
     /// Each call is whole and ordered relative to others (input arbitration).
     pub fn write_to_child(&self, bytes: &[u8]) {
         let mut w = self.writer.lock().unwrap();
+        // One write with the input, so no resize can land between the two.
+        // (An empty input types nothing: it only claims the size.)
+        #[cfg(windows)]
+        let spaced = match bytes {
+            [] => Vec::new(),
+            _ => [self.resize_spacer.before_input(), bytes].concat(),
+        };
+        #[cfg(windows)]
+        let bytes = &spaced[..];
         // Under the writer lock, so the capture has inputs in the order the
         // child got them.
         self.capture.record(crate::capture::kind::INPUT, bytes);
@@ -327,7 +339,7 @@ impl Shared {
         if st.active != Some(client_id) {
             st.active = Some(client_id);
             if let Some(&size) = st.per_client.get(&client_id) {
-                request_resize(&mut st, &self.sizing_cv, size);
+                self.request_resize(&mut st, size);
             }
         }
     }
@@ -338,8 +350,23 @@ impl Shared {
         let mut st = self.sizing.lock().unwrap();
         st.per_client.insert(client_id, (cols, rows));
         if st.active.is_none() || st.active == Some(client_id) {
-            request_resize(&mut st, &self.sizing_cv, (cols, rows));
+            self.request_resize(&mut st, (cols, rows));
         }
+    }
+
+    /// Request that the PTY settle on `size`, waking the debouncer. A no-op if
+    /// it already matches the applied size.
+    fn request_resize(&self, st: &mut Sizing, size: (u16, u16)) {
+        if st.applied == size && st.target.is_none() {
+            return;
+        }
+        st.target = Some(size);
+        st.generation += 1;
+        // From here, not from when it is applied: conhost can still be reading
+        // a key typed just before the resize when the resize reaches it.
+        #[cfg(windows)]
+        self.resize_spacer.resized();
+        self.sizing_cv.notify_one();
     }
 
     /// Forget a disconnected client's sizing state.
@@ -365,6 +392,8 @@ impl Shared {
                 });
             }
         }
+        #[cfg(windows)]
+        self.resize_spacer.resized();
         // Resize the emulator and emit the in-band marker under the output gate
         // (lock order gate -> emu, as in `emit_and_feed`), so the emulator
         // reflows at exactly the `seq` the marker carries and output/resize stay
@@ -496,17 +525,6 @@ impl Shared {
             }
         }
     }
-}
-
-/// Request that the PTY settle on `size`, waking the debouncer. A no-op if it
-/// already matches the applied size.
-fn request_resize(st: &mut Sizing, cv: &Condvar, size: (u16, u16)) {
-    if st.applied == size && st.target.is_none() {
-        return;
-    }
-    st.target = Some(size);
-    st.generation += 1;
-    cv.notify_one();
 }
 
 /// Run the session to completion. Returns when the child has exited (or a
@@ -681,6 +699,8 @@ pub fn run(args: RunArgs) -> Result<()> {
         job,
         clients: ClientRegistry::default(),
         capture,
+        #[cfg(windows)]
+        resize_spacer: Default::default(),
     });
 
     // Optional raw output log (owned by the reader thread).
@@ -940,6 +960,9 @@ fn process_output(
     raw_log: &mut RawLog,
     data: &[u8],
 ) {
+    #[cfg(windows)]
+    shared.resize_spacer.output(data);
+
     // Feed the emulator and emit the output frame atomically under the output
     // gate; the returned cursor is current, so the responder's replies are too.
     let (cursor, events) = shared.emit_and_feed(data);

@@ -14,7 +14,8 @@ shelbi_nc_parse() {
       -U*) SOCK=${1#-U} ;;
       -h) WANT_HELP=1 ;;
       # Flags a hub send may carry that change nothing here: this always
-      # half-closes after stdin (-N), never lingers (-q), and has no timeout.
+      # half-closes after stdin (-N), never lingers (-q), and has its own time
+      # limit (-w).
       -N|-d|-v) ;;
       -q|-w) shift ;;
       -q*|-w*) ;;
