@@ -388,7 +388,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - A second `changes` issue waits; `result` issues run alongside. Remote machines are refused.
 - [ ] **B5. `folder-review`** (after A3, B4)
   - The changed-files list in both clients, with its limits and the note about your own edits.
-- [ ] **B6. `docs-state-source`** (no dependencies)
+- [x] **B6. `docs-state-source`** (no dependencies)
   - `docs.source: state` works in the CLI and both clients, with history and sync hidden.
 - [ ] **B7. `create-without-git`** (after B1, B4, B6)
   - The new choice in the desktop app, the TUI and the CLI, plus `--no-git`.
