@@ -516,6 +516,11 @@ across an edge with `run:` commands unless that workflow's `zen:` block says
 `accept_run: true`. The default `zenmode.md` accepts only research and
 planning results, after reading them.
 
+In a project [without Git](/docs/cli/init#without-git), `shelbi zen probe`
+can't check an issue that changes files, so the orchestrator leaves it in review
+for you. Zen still promotes and starts issues there, and accepts results as
+above. To let it accept changed files too, say how in `zenmode.md`.
+
 The mechanical layer is in Rust. The judgment layer is in
 `zenmode.md`, which means **you own it** and can tune it per project. That's the most important point on this page.
 

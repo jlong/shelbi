@@ -448,6 +448,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_local_issues(entry, &text, out);
         sniff_orchestrator_board_rules(entry, &text, out);
         sniff_orchestrator_result_issues(entry, &text, out);
+        sniff_orchestrator_project_kinds(entry, &text, out);
         sniff_orchestrator_zen_carveouts(entry, &text, out);
         sniff_orchestrator_changelog(entry, &text, out);
         sniff_orchestrator_docs(entry, &text, out);
@@ -1837,6 +1838,102 @@ fn sniff_orchestrator_result_issues(entry: &InventoryEntry, text: &str, out: &mu
          `run:` commands unless the workflow's `zen:` block says `accept_run: true`. Mirror \
          the shipped default template.",
         locate_line_containing(text, anchor),
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator guidance on projects without Git or GitHub
+// (`Plans/standalone-project-workflows.md`)
+
+/// Heading of the orchestrator's section on projects without Git or GitHub.
+pub(crate) const ORCH_PROJECT_KINDS_HEADING: &str = "## Projects without Git or GitHub";
+
+/// Code for orchestrator instructions with nothing on those projects. An
+/// auto-heal: the shipped section is appended, never interleaved.
+pub(crate) const ORCH_PROJECT_KINDS_CODE: &str = "ORCH_PROJECT_KINDS_MISSING";
+
+/// Code for a copy where the project wrote its own words on them, which the
+/// shipped section could contradict: handed to the orchestrator for judgment.
+pub(crate) const ORCH_PROJECT_KINDS_EDITED_CODE: &str = "ORCH_PROJECT_KINDS_EDITED";
+
+/// The setting the shipped section tells a No Git project by. A copy that
+/// names it knows about No Git, whatever its section is called.
+const ORCH_PROJECT_KINDS_MARKER: &str = "git.host: none";
+
+/// The shipped section (heading and body), read out of the default template so
+/// the appended copy is always the current wording.
+pub(crate) fn shipped_project_kinds_section() -> String {
+    let body = markdown_section(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, ORCH_PROJECT_KINDS_HEADING)
+        .expect("the shipped orchestrator template says what differs without Git or GitHub");
+    format!("{ORCH_PROJECT_KINDS_HEADING}\n{}", body.trim_end())
+}
+
+/// Whether `text` has a rule the section corrects: it reacts to handoffs, or
+/// checks a branch for a missed marker. Others have nothing to correct.
+fn assumes_a_branch(text: &str) -> bool {
+    text.contains("to_category=handoff") || text.contains("git status --porcelain")
+}
+
+fn has_project_kinds(text: &str) -> bool {
+    text.lines().any(|l| l.trim_end() == ORCH_PROJECT_KINDS_HEADING) || text.contains(ORCH_PROJECT_KINDS_MARKER)
+}
+
+/// The first of the project's own words on a project with No Git. "no GitHub"
+/// isn't one.
+fn own_words_on_no_git(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    ["no git", "without git", "git.host"].iter().find_map(|words| {
+        lower.match_indices(words).find_map(|(at, _)| {
+            let end = at + words.len();
+            let whole = !lower[end..].starts_with(|c: char| c.is_ascii_alphanumeric());
+            whole.then(|| &text[at..end])
+        })
+    })
+}
+
+/// Append the shipped section to orchestrator instructions that say nothing
+/// about these projects; any other text comes back unchanged. Purely additive.
+/// The healer's write-back, on the same conditions as the sniffer.
+pub(crate) fn append_project_kinds_section(text: &str) -> String {
+    if !assumes_a_branch(text) || has_project_kinds(text) || own_words_on_no_git(text).is_some() {
+        return text.to_string();
+    }
+    append_section(text, &shipped_project_kinds_section())
+}
+
+/// Flag orchestrator instructions with nothing on projects without Git or
+/// GitHub. Such a copy recovers a missed marker only when a branch is ahead of
+/// `main`, which never happens with No Git, and follows merge, pull request and
+/// CI steps that can't work there.
+///
+/// The section stands on its own and says which rules it replaces, so a copy
+/// silent on the subject gets it appended ([`Classification::AutoHeal`]) and
+/// keeps every byte it had. A copy with its own words on No Git is never
+/// written ([`Classification::NeedsJudgment`]). Idempotent: the heading, or the
+/// setting's name, marks a current copy.
+fn sniff_orchestrator_project_kinds(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !assumes_a_branch(text) || has_project_kinds(text) {
+        return;
+    }
+    let own = own_words_on_no_git(text);
+    out.push(finding(
+        entry,
+        if own.is_some() { Classification::NeedsJudgment } else { Classification::AutoHeal },
+        if own.is_some() { ORCH_PROJECT_KINDS_EDITED_CODE } else { ORCH_PROJECT_KINDS_CODE },
+        "orchestrator instructions don't say what differs in a project without Git, with no \
+         remote, or not on GitHub: the overdue and missed-marker rules wait for a branch ahead \
+         of `main`, and the merge, pull request and CI steps can't work there",
+        "Add the shipped `## Projects without Git or GitHub` section: which kind of project this \
+         is (`git.host: none` means No Git); a result issue is accepted with `shelbi issue move`, \
+         never `shelbi action merge`; with no remote or no GitHub, skip the pull request, CI and \
+         push steps; with No Git, one workspace changes files, changes are in the folder at once \
+         and canceling doesn't take them out, accepting merges nothing, and an overdue worker is \
+         finished when it is idle and its result or its files show it. Keep any customization. \
+         Mirror the shipped default template.",
+        match own {
+            Some(words) => locate_line_containing(text, words),
+            None => Location { line: text.lines().count().max(1), column: 1 },
+        },
     ));
 }
 
@@ -4770,6 +4867,11 @@ fn append_docs_section(text: &str, section: &str) -> String {
     if text.trim().is_empty() || has_docs_section(text) {
         return text.to_string();
     }
+    append_section(text, section)
+}
+
+/// `text`, a blank line, then `section`. `text` is a byte prefix of the result.
+fn append_section(text: &str, section: &str) -> String {
     let mut out = text.to_string();
     if !out.ends_with('\n') {
         out.push('\n');
@@ -5436,6 +5538,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              reaction rule), and they decide when a handoff is accepted, so the result-issue \
              rules can't be merged in mechanically without risking local edits; the \
              orchestrator refreshes its own copy instead."
+        }
+        ORCH_PROJECT_KINDS_EDITED_CODE => {
+            "The project already has its own words on working without Git, which the shipped \
+             section could contradict, so it isn't appended; the orchestrator reconciles the two \
+             in its own copy instead."
         }
         ZEN_RESULT_ISSUES_CODE => {
             "`zenmode.md` is the project's own Zen policy, and the result path changes what \
@@ -8652,6 +8759,69 @@ My own rule: keep bodies short.
             assert!(text.contains("a result file"), "{mode:?}");
             assert!(text.contains("Your result is"), "{mode:?}");
             assert!(text.contains(ORCH_RESULT_ISSUES_MARKER), "{mode:?}");
+        }
+    }
+
+    // ---- projects without Git or GitHub -----------------------------------
+
+    #[test]
+    fn project_kinds_sniffer_heals_silence_and_leaves_own_words() {
+        let rule = "# Orchestrator\n\n- `to_category=handoff` → hand off.\n";
+        for (extra, code, class) in [
+            ("", ORCH_PROJECT_KINDS_CODE, Classification::AutoHeal),
+            ("\nWe have no GitHub Actions.\n", ORCH_PROJECT_KINDS_CODE, Classification::AutoHeal),
+            ("\nThis project has No Git.\n", ORCH_PROJECT_KINDS_EDITED_CODE, Classification::NeedsJudgment),
+            ("\nWorks without Git, in the folder.\n", ORCH_PROJECT_KINDS_EDITED_CODE, Classification::NeedsJudgment),
+        ] {
+            let text = format!("{rule}{extra}");
+            let mut out = Vec::new();
+            sniff_orchestrator_project_kinds(&orch_entry(), &text, &mut out);
+            assert_eq!(codes(&out), vec![code], "{text}");
+            assert_eq!(out[0].classification, class, "{text}");
+            // The write-back agrees with the sniffer.
+            assert_eq!(append_project_kinds_section(&text) != text, class == Classification::AutoHeal, "{text}");
+        }
+        assert_ne!(
+            needs_judgment_rationale(ORCH_PROJECT_KINDS_EDITED_CODE),
+            needs_judgment_rationale("NO_SUCH_CODE"),
+            "the code has its own rationale"
+        );
+
+        // Covered already, or nothing in it assumes a branch: clean.
+        for text in [
+            shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(),
+            format!("{rule}\n{ORCH_PROJECT_KINDS_HEADING}\n\nAsk me.\n"),
+            format!("{rule}\n## Plain folders\n\nWith `git.host: none`, read the files.\n"),
+            "# Orchestrator\n".to_string(),
+        ] {
+            let mut out = Vec::new();
+            sniff_orchestrator_project_kinds(&orch_entry(), &text, &mut out);
+            assert!(out.is_empty(), "{text}: {:?}", codes(&out));
+            assert_eq!(append_project_kinds_section(&text), text);
+        }
+    }
+
+    /// Both awareness variants read the section, and it names what each kind of
+    /// project needs, including how to tell finished work with no branch.
+    #[test]
+    fn project_kinds_section_reaches_both_awareness_variants() {
+        let section = shipped_project_kinds_section();
+        for mode in [shelbi_core::AwarenessMode::Heartbeat, shelbi_core::AwarenessMode::Awareness] {
+            let text = shelbi_state::select_awareness_variant(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, mode);
+            assert!(text.contains(&section), "{mode:?}");
+        }
+        let words = section.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            ORCH_PROJECT_KINDS_MARKER,
+            "**An issue that hands off a result**",
+            "**No remote, or a remote that isn't GitHub.**",
+            "**No Git.**",
+            "canceling it doesn't take them out",
+            "idle at its prompt",
+            ".shelbi/result.md",
+            "the files the issue asked for are in the folder",
+        ] {
+            assert!(words.contains(needle), "the section lacks {needle:?}");
         }
     }
 

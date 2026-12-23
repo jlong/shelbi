@@ -383,6 +383,18 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
         heal_docs_section(entry, applied, SHARED_PREAMBLE_DOCS_MISSING, append_preamble_docs_section);
     }
 
+    // Append the orchestrator's section on projects without Git or GitHub.
+    // Additive like the `## Docs` one, and it re-reads the file.
+    if codes.contains(super::config_upgrade::ORCH_PROJECT_KINDS_CODE) {
+        heal_section(
+            entry,
+            applied,
+            super::config_upgrade::ORCH_PROJECT_KINDS_CODE,
+            "append-project-kinds-section",
+            super::config_upgrade::append_project_kinds_section,
+        );
+    }
+
     // Append the orchestrator's `## Changelog` rule to instructions that lack
     // it. Purely additive Markdown, handled independently like the ones above;
     // it runs after the in-place tracker rewrite and re-reads the file.
@@ -1590,6 +1602,18 @@ fn heal_docs_section(
     code: &str,
     append: fn(&str) -> String,
 ) {
+    heal_section(entry, applied, code, "docs-section", append);
+}
+
+/// Write `append`'s result over the entry's file, recording `code` with
+/// `change`. A no-op when `append` leaves the text as it is.
+fn heal_section(
+    entry: &InventoryEntry,
+    applied: &mut Vec<AppliedChange>,
+    code: &str,
+    change: &str,
+    append: fn(&str) -> String,
+) {
     let path = &entry.canonical_path;
     let Ok(text) = fs::read_to_string(path) else {
         return;
@@ -1602,7 +1626,7 @@ fn heal_docs_section(
         eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
         return;
     }
-    record(applied, entry, code, path, "docs-section".into());
+    record(applied, entry, code, path, change.into());
 }
 
 /// Append the shipped `## Jobs` section to a shared preamble that lacks it,
@@ -3078,6 +3102,61 @@ zen:
                 "an edited Changelog rule was auto-applied: {applied:?}",
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "file was modified");
+        }
+    }
+
+    /// A forked copy that says nothing on projects without Git or GitHub gets
+    /// the shipped section after its own text, which stays byte for byte.
+    #[test]
+    fn a_forked_copy_gets_the_project_kinds_section_and_keeps_its_edits() {
+        use crate::commands::config_upgrade::{shipped_project_kinds_section, ORCH_PROJECT_KINDS_CODE};
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        let section = shipped_project_kinds_section();
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let forked = format!(
+            "{}\n## House rules\n\nWe have no GitHub Actions. Ping me before every merge.",
+            shipped.replace(&format!("{section}\n\n"), "")
+        );
+        assert!(!forked.contains("git.host"), "the section was cut");
+        let (_home, path) = home_with_orchestrator_instructions(&guard, &forked);
+
+        let report = detect(&["demo".to_string()]).unwrap();
+        assert!(has_code(&report, ORCH_PROJECT_KINDS_CODE), "{report:?}");
+        let applied = apply_auto_heal(&["demo".to_string()], &report);
+        assert!(applied.iter().any(|c| c.code == ORCH_PROJECT_KINDS_CODE), "{applied:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{forked}\n\n{section}\n"));
+
+        // Idempotent.
+        let again = detect(&["demo".to_string()]).unwrap();
+        assert!(!has_code(&again, ORCH_PROJECT_KINDS_CODE), "{again:?}");
+        assert!(apply_auto_heal(&["demo".to_string()], &again).is_empty());
+    }
+
+    /// The shipped copy, a section the project rewrote, and a project's own
+    /// words on No Git are never written. Only the last is a finding.
+    #[test]
+    fn a_projects_own_words_on_no_git_are_left_to_the_orchestrator() {
+        use crate::commands::config_upgrade::{ORCH_PROJECT_KINDS_CODE, ORCH_PROJECT_KINDS_EDITED_CODE};
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        let rest = "\n\n## Changelog\n\nOne per merge.\n\n## Docs\n\nNo docs here.\n";
+        let own = format!("# Orchestrator\n\n- `to_category=handoff` → tell me.\n\nThis folder has no Git. Read the files.{rest}");
+        let rewritten = format!(
+            "# Orchestrator\n\n- `to_category=handoff` → tell me.\n\n## Projects without Git or GitHub\n\nAsk me.{rest}"
+        );
+        for (text, flagged) in [
+            (shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, false),
+            (rewritten.as_str(), false),
+            (own.as_str(), true),
+        ] {
+            let (_home, path) = home_with_orchestrator_instructions(&guard, text);
+            let report = detect(&["demo".to_string()]).unwrap();
+            assert!(!has_code(&report, ORCH_PROJECT_KINDS_CODE), "{report:?}");
+            assert_eq!(has_code(&report, ORCH_PROJECT_KINDS_EDITED_CODE), flagged, "{report:?}");
+            let applied = apply_auto_heal(&["demo".to_string()], &report);
+            assert!(!applied.iter().any(|c| c.code.starts_with("ORCH_PROJECT_KINDS")), "{applied:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "file was modified");
         }
     }
 
