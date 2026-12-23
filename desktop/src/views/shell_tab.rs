@@ -9,7 +9,7 @@
 //! It is no project and needs no daemon. Since `sp-desktop-restore` it is a
 //! tab of split panes with no main pane (`Plans/split-panes.md` 2.4): its
 //! first pane is a Shell pane in the shell's folder, and it splits like a
-//! project tab. Each pane is a local Shelbi session named `/pane/<id>`, kept
+//! project tab. Each pane is a Shelbi session on the tab's machine named `/pane/<id>`, kept
 //! by the window's [`crate::panes::PaneSet`] for the tab, attached the whole
 //! time the tab is open, shown or not, so a shell's exit is seen wherever
 //! the window is: a pane closes on its clean exit, and the tab with its last
@@ -22,6 +22,10 @@
 //! has its dot, labelled with the shell's name (`zsh`) until the user renames
 //! it (`crate::app`'s `rename_host`). The label is saved with the layout.
 //!
+//! In a window on another machine the shell opens on that machine
+//! (`remote-shells`, `crate::app`'s `far_shells`): the tab is the same, and
+//! until its machine is up it has no panes yet ([`Waiting`]).
+//!
 //! Tests set where a shell opens ([`TestShellPlaces`]) and the panes' fakes
 //! (`crate::panes::TestPanes`); with none set a test window runs no shell at
 //! all.
@@ -30,10 +34,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui::App;
+use shelbi_app::launch::machines::MachineId;
 use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 use shelbi_app::panes::{LaunchKind, PaneLaunch};
 
 use crate::project_tabs::shell_tab_id;
+use crate::window_state::SavedShellTab;
+
+/// What a new shell's tab says until its machine names the shell.
+pub const UNKNOWN_SHELL: &str = "Shell";
 
 /// Where a test's shells open: what [`spec_at`] answers in place of the
 /// project's config.
@@ -64,15 +73,38 @@ pub fn next_id() -> String {
     shell_tab_id(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// One open shell tab: what its tab says. Its panes are the window's
-/// `PaneSet` for the tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a shell tab on another machine waits for that machine to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Waiting {
+    /// Open a new login shell at `place` in `project` there (empty for the
+    /// home folder).
+    Open {
+        project: String,
+        place: ShellPlace,
+        /// It took the New tab's place: it gives it back if no shell opens.
+        from_new_tab: bool,
+        /// The machine is being asked where that is.
+        asking: bool,
+    },
+    /// Bring the tab's panes back as they were saved.
+    Restore(Box<SavedShellTab>),
+}
+
+/// One open shell tab: its machine, and what its tab says. Its panes are the
+/// window's `PaneSet` for the tab, once its machine is up.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShellTab {
     label: String,
+    /// The user gave it its label.
+    named: bool,
+    /// Where its shells run: the machine whose tab set it is in.
+    machine: MachineId,
+    /// It has no panes yet, and this is why (never on this Mac).
+    waiting: Option<Waiting>,
 }
 
 impl ShellTab {
-    /// A tab for `spec`'s shell.
+    /// A tab on this Mac for `spec`'s shell.
     pub fn for_spec(spec: &ShellSpec) -> ShellTab {
         // A test's names the same shell on every machine.
         #[cfg(test)]
@@ -80,12 +112,78 @@ impl ShellTab {
             shell: "/bin/zsh".into(),
             ..spec.clone()
         };
-        ShellTab { label: spec.label() }
+        ShellTab::labelled(spec.label())
     }
 
-    /// A restored tab, saying `label`.
+    /// A restored tab on this Mac, saying `label`.
     pub fn labelled(label: impl Into<String>) -> ShellTab {
-        ShellTab { label: label.into() }
+        ShellTab {
+            label: label.into(),
+            named: false,
+            machine: MachineId::Local,
+            waiting: None,
+        }
+    }
+
+    /// A tab on `machine`, another one, that waits for it. Until a new
+    /// shell's machine says which shell it is, the tab says Shell.
+    pub fn waiting(machine: MachineId, waiting: Waiting) -> ShellTab {
+        let label = match &waiting {
+            Waiting::Open { .. } => UNKNOWN_SHELL.to_string(),
+            Waiting::Restore(saved) => saved.label.clone(),
+        };
+        ShellTab {
+            label,
+            named: false,
+            machine,
+            waiting: Some(waiting),
+        }
+    }
+
+    pub fn machine(&self) -> &MachineId {
+        &self.machine
+    }
+
+    /// What it waits for its machine to do, while it has no panes.
+    pub fn waits_for(&self) -> Option<&Waiting> {
+        self.waiting.as_ref()
+    }
+
+    /// It waits, and its machine isn't being asked already.
+    pub fn is_ready_to_ask(&self) -> bool {
+        match &self.waiting {
+            Some(Waiting::Open { asking, .. }) => !asking,
+            Some(Waiting::Restore(_)) => true,
+            None => false,
+        }
+    }
+
+    /// Its machine is up: what to ask it, once.
+    pub fn ask(&mut self) -> Option<Waiting> {
+        if let Some(Waiting::Open { asking, .. }) = &mut self.waiting {
+            *asking = true;
+        }
+        self.waiting.clone()
+    }
+
+    /// Its machine went away before it answered: it can be asked again.
+    pub fn asked(&mut self) {
+        if let Some(Waiting::Open { asking, .. }) = &mut self.waiting {
+            *asking = false;
+        }
+    }
+
+    /// It has its panes, and says `label` unless the user named it.
+    pub fn opened(&mut self, label: String) {
+        self.waiting = None;
+        if !self.named {
+            self.label = label;
+        }
+    }
+
+    /// Its machine was let go: it waits for `waiting`.
+    pub fn wait_for(&mut self, waiting: Waiting) {
+        self.waiting = Some(waiting);
     }
 
     /// What its tab says: the shell's name, or the one the user gave it.
@@ -97,6 +195,7 @@ impl ShellTab {
     /// shell or a program in it does (a terminal title) changes it.
     pub fn rename(&mut self, name: String) {
         self.label = name;
+        self.named = true;
     }
 
     /// Its first pane: a Shell in `spec`'s folder.

@@ -8,9 +8,10 @@
 //! its first visit, and the saved shape of the away sets
 //! ([`crate::window_state::SavedMachineTabs`]).
 //!
-//! A shell tab and the New tab belong to the set they were opened in: a
-//! local shell keeps running (its `ShellTab` stays attached in the window)
-//! while the window is on a remote, and comes back with the local set.
+//! A shell tab and the New tab belong to the set they were opened in, and a
+//! shell runs on that set's machine (`remote-shells`): it keeps running (its
+//! `ShellTab` stays attached in the window) while the window is on another,
+//! and comes back with its set.
 
 use std::collections::BTreeMap;
 

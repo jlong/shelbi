@@ -19,17 +19,27 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use shelbi_app::launch::link::HostLink;
+use shelbi_app::launch::remote::{RemoteError, RemoteSession};
+use shelbi_app::launch::FakeRemote;
 use shelbi_app::panes::launch::Availability;
-use shelbi_app::panes::remote::FarProbe;
+use shelbi_app::panes::remote::{FarPlace, FarProbe};
 use shelbi_app::panes::{LaunchKind, PaneId, PaneLaunch};
 use shelbi_app::session::remote::{
-    attach_pane_over, end_pane_over, ensure_pane_over, pane_menu_over, probe_pane_over,
+    attach_pane_over, end_pane_over, ensure_pane_over, pane_menu_over, probe_pane_over, RemotePaneConnector,
+    RemotePaneError, RemoteSessionConnector,
 };
-use shelbi_app::session::{Connected, GridSize};
+use shelbi_app::session::{ConnectFailure, Connected, Connector, GridSize, SessionRef};
 use shelbi_app::source::remote::{ChannelLink, RelayLink};
 use shelbi_client::{RelayChannel, SessionEvent};
+
+/// The tests set this process's `SHELBI_HOME` (the near side), so they run
+/// one at a time.
+static NEAR_HOME: Mutex<()> = Mutex::new(());
 
 /// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
 /// a stuck test gets there.
@@ -133,9 +143,15 @@ fn far_shelbi(far: &Root) -> (PathBuf, PathBuf) {
 /// `shelbi relay` serving `far`, as the far machine's `ssh` would start it,
 /// and a link to it.
 fn relay_to(far: &Root) -> (ChannelLink, Relay) {
+    relay_at(&far.path)
+}
+
+fn relay_at(far: &Path) -> (ChannelLink, Relay) {
     let mut child = Command::new(BIN)
         .arg("relay")
-        .env("SHELBI_HOME", &far.path)
+        .env("SHELBI_HOME", far)
+        // The far user's own home folder and login shell.
+        .env("HOME", far)
         .env("SHELL", "/bin/sh")
         .env_remove("SHELBI_ROOT")
         .env_remove("SHELBI_HUB_SOCK")
@@ -155,7 +171,7 @@ fn relay_to(far: &Root) -> (ChannelLink, Relay) {
 }
 
 /// Read `connected`'s output until it holds `want`.
-fn read_until(connected: &Connected, want: &str, deadline: Duration) -> Result<(), String> {
+fn read_until(connected: &Connected, want: &str, deadline: Duration) -> Result<String, String> {
     let start = Instant::now();
     let mut seen = Vec::new();
     while start.elapsed() < deadline {
@@ -165,8 +181,9 @@ fn read_until(connected: &Connected, want: &str, deadline: Duration) -> Result<(
             Some(_) => {}
             None => std::thread::sleep(Duration::from_millis(20)),
         }
-        if String::from_utf8_lossy(&seen).contains(want) {
-            return Ok(());
+        let text = String::from_utf8_lossy(&seen);
+        if text.contains(want) {
+            return Ok(text.into_owned());
         }
     }
     Err(String::from_utf8_lossy(&seen).into_owned())
@@ -187,6 +204,7 @@ fn wait_for<T>(deadline: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T
 
 #[test]
 fn a_far_pane_spawns_on_the_far_machine_with_far_config() {
+    let _near_home = NEAR_HOME.lock().unwrap_or_else(|p| p.into_inner());
     // The near side: a home of its own, with another editor and no project.
     let near = Root::new("n");
     std::fs::write(near.path.join("config.yaml"), "editor: near-edit\n").unwrap();
@@ -202,7 +220,10 @@ fn a_far_pane_spawns_on_the_far_machine_with_far_config() {
 
     // The far load menu: the far editor, the far project's agents (no
     // orchestrator), the CLIs.
-    let menu = pane_menu_over(&link, "demo").expect("the far menu");
+    let far_menu = pane_menu_over(&link, "demo").expect("the far menu");
+    assert_eq!(far_menu.checkout.as_deref(), Some(work.as_path()), "the far checkout");
+    assert_eq!(far_menu.home.as_deref(), Some(far.path.as_path()), "the far home folder");
+    let menu = far_menu.menu;
     assert!(menu.has_project);
     assert_eq!(menu.editor.detail, "Far-edit", "{menu:?}");
     assert_eq!(menu.editor.available, Availability::Ready);
@@ -287,6 +308,7 @@ fn a_far_pane_spawns_on_the_far_machine_with_far_config() {
 #[test]
 #[ignore = "reaches a real machine over ssh"]
 fn a_real_far_pane_reconnects_without_a_respawn() {
+    let _near_home = NEAR_HOME.lock().unwrap_or_else(|p| p.into_inner());
     let (Ok(host), Ok(root), Ok(project)) = (
         std::env::var("SHELBI_REAL_RELAY_HOST"),
         std::env::var("SHELBI_REAL_RELAY_ROOT"),
@@ -323,7 +345,7 @@ fn a_real_far_pane_reconnects_without_a_respawn() {
     eprintln!("linked to {host} in {:?}", started.elapsed());
 
     // The far load menu, from the far config.
-    let menu = pane_menu_over(&link, &project).expect("the far menu");
+    let menu = pane_menu_over(&link, &project).expect("the far menu").menu;
     eprintln!("far menu: editor {:?}, agents {:?}, runners {:?}", menu.editor.detail,
         menu.agents.iter().map(|a| (&a.name, &a.available)).collect::<Vec<_>>(),
         menu.runners.iter().map(|r| (&r.name, &r.available)).collect::<Vec<_>>());
@@ -378,5 +400,180 @@ fn a_real_far_pane_reconnects_without_a_respawn() {
         eprintln!("{id}: {}", ended.how());
         assert!(ended.found);
     }
+    std::env::remove_var("SHELBI_HOME");
+}
+
+/// The near side's home: its own, so anything resolved here would show.
+fn near_home(tag: &str) -> Root {
+    let near = Root::new(tag);
+    std::env::set_var("SHELBI_HOME", &near.path);
+    for var in ["SHELBI_ROOT", "SHELBI_HUB_SOCK", "SHELBI_HUB_ADDR", "SHELBI_CONTROL_SOCK"] {
+        std::env::remove_var(var);
+    }
+    near
+}
+
+/// The near side only knows far folders as the far listing writes them
+/// (`~/Workspaces/api`), or not at all (`~`): a split starting in one opens
+/// there, without saying the folder was deleted.
+#[test]
+fn a_far_pane_opens_in_a_folder_written_from_the_far_home() {
+    let _near_home = NEAR_HOME.lock().unwrap_or_else(|p| p.into_inner());
+    let _near = near_home("hn");
+    let far = Root::new("hf");
+    far_shelbi(&far);
+    let api = far.path.join("Workspaces").join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    let (link, _relay) = relay_to(&far);
+    for (id, dir, want) in [("k3v7q2xa", "~/Workspaces/api", &api), ("b4v7q2xa", "~", &far.path)] {
+        let id = PaneId::parse(id).unwrap();
+        let launch = PaneLaunch { kind: LaunchKind::Shell, dir: dir.into() };
+        assert!(ensure_pane_over(&link, "", &id, &launch, GridSize::new(100, 30)).expect("ensure"));
+        let connected = attach_pane_over(&link, "", &id, true).expect("attach");
+        connected.conn.input(b"echo IN:$(pwd -P):\r").unwrap();
+        let want = format!("IN:{}:", want.canonicalize().unwrap().display());
+        let seen = read_until(&connected, &want, TEST_WAIT).unwrap_or_else(|seen| panic!("never saw {want:?}; saw {seen:?}"));
+        assert!(!seen.contains("deleted"), "{dir}: {seen:?}");
+    }
+    std::env::remove_var("SHELBI_HOME");
+}
+
+/// The host's link as a window holds it: every open starts a real relay
+/// child, and the test takes the host off the network and back.
+struct Network {
+    link: Arc<HostLink>,
+    up: Arc<AtomicBool>,
+    relays: Arc<Mutex<Vec<Relay>>>,
+}
+
+impl Network {
+    fn to(far: &Root) -> Network {
+        let up = Arc::new(AtomicBool::new(true));
+        let relays: Arc<Mutex<Vec<Relay>>> = Arc::default();
+        let link = HostLink::new("devbox", {
+            let (up, relays, far) = (up.clone(), relays.clone(), far.path.clone());
+            move |host: &str| -> Result<Arc<dyn RelayLink>, RemoteError> {
+                if !up.load(Ordering::SeqCst) {
+                    return Err(RemoteError::Unreachable { host: host.into(), reason: "Network is unreachable".into() });
+                }
+                let (link, relay) = relay_at(&far);
+                relays.lock().unwrap().push(relay);
+                Ok(Arc::new(link))
+            }
+        })
+        .with_pause(Duration::ZERO);
+        Network { link: Arc::new(link), up, relays }
+    }
+
+    /// The connection drops: the relay goes, and no new one starts.
+    fn drop_link(&self) {
+        self.up.store(false, Ordering::SeqCst);
+        self.relays.lock().unwrap().clear();
+        assert!(wait_for(TEST_WAIT, || (!self.link.is_up()).then_some(())).is_some(), "the link noticed");
+    }
+
+    fn restore_link(&self) {
+        self.up.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A shell tab in a window on another machine, end to end over real relays
+/// (`remote-shells`), on the connectors the desktop's tab uses: the far side
+/// says where it opens, its shell runs there, a split starts in its folder,
+/// a dropped connection leaves both running and picks them up where they
+/// were, and closing the tab ends both, or says so when it can't.
+#[test]
+fn a_far_shell_tab_opens_splits_survives_a_drop_and_closes() {
+    let _near_home = NEAR_HOME.lock().unwrap_or_else(|p| p.into_inner());
+    let near = near_home("sn");
+    let far = Root::new("sf");
+    let (work, _) = far_shelbi(&far);
+    let project = shelbi_state::projects_dir_in(&far.path).join("demo.yaml");
+    let config = std::fs::read_to_string(&project).unwrap();
+    std::fs::write(&project, format!("{config}workspaces:\n  - {{ name: alpha, machine: local, runner: claude }}\n")).unwrap();
+    std::fs::create_dir_all(far.path.join("notes")).unwrap();
+
+    let net = Network::to(&far);
+    let machine = RemoteSession {
+        host: "devbox".into(),
+        user: String::new(),
+        project: String::new(),
+        label: None,
+        path: String::new(),
+    };
+    let remote = Arc::new(FakeRemote::new().with_host("devbox", "me", &[("demo", "~/work")]));
+    let sessions = Arc::new(RemoteSessionConnector::new(net.link.clone(), machine, remote));
+
+    // Where each command opens, by the far config.
+    let place = |project: &str, place| sessions.place_shell(project, place).expect("a place");
+    let home = place("", FarPlace::Home);
+    assert_eq!((home.label.as_str(), &home.dir), ("sh", &far.path));
+    let checkout = place("demo", FarPlace::Project);
+    assert_eq!((checkout.label.as_str(), &checkout.dir), ("sh · demo", &work));
+    let worktree = place("demo", FarPlace::Workspace { name: "alpha".into() });
+    assert_eq!(worktree.label, "sh · alpha");
+    assert_eq!(worktree.dir, work.join(".shelbi/wt/alpha"));
+    let missing = sessions.place_shell("demo", FarPlace::Workspace { name: "beta".into() });
+    assert_eq!(missing.unwrap_err().to_string(), "There's no workspace named beta.");
+
+    // The tab's shell, then a split from the folder it moved to.
+    let size = GridSize::new(100, 30);
+    let pane = |id: &str, dir: PathBuf| {
+        let launch = PaneLaunch { kind: LaunchKind::Shell, dir };
+        RemotePaneConnector::attach_or_spawn(sessions.clone(), PaneId::parse(id).unwrap(), launch, size)
+    };
+    let connect = |pane: &RemotePaneConnector| pane.connect("", &SessionRef::Pane(pane.id().clone()));
+    let first = pane("k3v7q2xa", home.dir.clone());
+    let shell = connect(&first).expect("the shell opens");
+    shell.conn.input(b"cd notes && echo FIRST:$(pwd -P):\r").unwrap();
+    let notes = far.path.join("notes").canonicalize().unwrap();
+    let said = format!("FIRST:{}:", notes.display());
+    read_until(&shell, &said, TEST_WAIT).unwrap_or_else(|seen| panic!("never saw {said:?}; saw {seen:?}"));
+    let dir = wait_for(TEST_WAIT, || shell.conn.cwd().filter(|d| d.ends_with("notes"))).expect("its folder follows cd");
+    let second = pane("b4v7q2xa", dir);
+    let split = connect(&second).expect("the split opens");
+    split.conn.input(b"echo SPLIT:$(pwd -P):\r").unwrap();
+    let said_split = format!("SPLIT:{}:", notes.display());
+    read_until(&split, &said_split, TEST_WAIT).unwrap_or_else(|seen| panic!("never saw {said_split:?}; saw {seen:?}"));
+
+    // Both run on the far machine, under a shell tab's names; none here.
+    let live = || -> Vec<String> {
+        let mut names: Vec<String> = shelbi_client::list(&far.sessions())
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.alive)
+            .map(|s| s.meta.name)
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(live(), ["/pane/b4v7q2xa", "/pane/k3v7q2xa"]);
+    assert!(shelbi_client::list(&near.sessions()).unwrap_or_default().is_empty(), "nothing ran here");
+
+    // The connection drops: both keep running, and a connect waits.
+    drop((shell, split));
+    net.drop_link();
+    assert!(matches!(connect(&first), Err(ConnectFailure::Unreachable(_))));
+    // Closing one now can't end it, and says so.
+    assert!(matches!(second.end(""), Err(RemotePaneError::Unreachable(_))));
+    assert_eq!(live().len(), 2, "a drop ends nothing");
+
+    // Back: the same shell, where it was, with what it had said.
+    net.restore_link();
+    let again = connect(&first).expect("it reconnects");
+    read_until(&again, &said, TEST_WAIT).unwrap_or_else(|seen| panic!("the replay lacks {said:?}; saw {seen:?}"));
+    again.conn.input(b"echo AGAIN:$(pwd -P):\r").unwrap();
+    let said_again = format!("AGAIN:{}:", notes.display());
+    read_until(&again, &said_again, TEST_WAIT).unwrap_or_else(|seen| panic!("never saw {said_again:?}; saw {seen:?}"));
+
+    // Closing the tab ends both there, by name as well as by connector.
+    drop(again);
+    first.end("").expect("the first ends");
+    sessions.end_pane("", second.id()).expect("the split ends");
+    assert!(wait_for(TEST_WAIT, || live().is_empty().then_some(())).is_some(), "left running: {:?}", live());
+    // Ended already is no error, and a closed pane never starts again.
+    sessions.end_pane("", second.id()).expect("nothing left to end");
+    assert!(connect(&first).is_err());
+    assert!(live().is_empty());
     std::env::remove_var("SHELBI_HOME");
 }

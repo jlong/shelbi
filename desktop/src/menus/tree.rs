@@ -1195,6 +1195,7 @@ mod tests {
             }],
             // The desktop draws shell tabs (the palette's Open shell).
             shell_tabs: true,
+            shell_host: None,
             shell_workspace: Some("alpha".into()),
             // Workspace alpha's Developer shows: View ▸ Switch Provider… is its.
             switch_session: Some(SessionSwitchItem {

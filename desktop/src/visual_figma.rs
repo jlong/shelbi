@@ -1665,7 +1665,7 @@ impl crate::panes::PaneEnv for VisualPanes {
     ) -> crate::panes::PaneLink {
         crate::panes::PaneLink {
             connector: Arc::new(ShellPane(app_session::pane_session_name(project, id))),
-            end: Arc::new(|| {}),
+            end: Arc::new(|| Ok(())),
             end_in_background: false,
         }
     }
@@ -2676,6 +2676,57 @@ impl Run {
         self.capture(handle, "shell-tab");
         split(self, handle, PaneCommand::SplitRight);
         self.capture(handle, "shell-tab-split");
+    }
+
+    /// Shells on another machine (`remote-shells`; no Figma frame draws
+    /// them, checked by eye against the plan's wireframe): the window on
+    /// mac2, held green, nothing reaching it.
+    ///
+    /// - `remote-shell-new-tab`: its New tab, Open Shell naming mac2;
+    /// - `remote-shell-tab`: a shell open there; `remote-shell-split`: that
+    ///   tab split.
+    ///
+    /// `SHELBI_VISUAL_ONLY=remote-shell` renders just these.
+    fn remote_shells(&mut self) {
+        use crate::views::sidebar::SidebarHost;
+        use shelbi_app::launch::machines::{Dot, MachineId};
+        use shelbi_app::panes::{LaunchKind, PaneCommand};
+        let _ = crate::app::THIS_MAC.set("mac1".into());
+        self.cx.update(|cx| {
+            let registry = crate::machine_registry::registry(cx);
+            registry.update(cx, |r, cx| r.stage("mac2", Dot::Green, cx));
+        });
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle.update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+            run.settle(handle);
+        };
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.switch_machine(MachineId::Host("mac2".into()), window, cx);
+                w.open_new_tab(window, cx);
+            })
+            .unwrap();
+        self.capture(handle, "remote-shell-new-tab");
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_far_shell("zsh", "/Users/jlong", window, cx))
+            .unwrap();
+        settle(self, handle);
+        self.capture(handle, "remote-shell-tab");
+        handle
+            .update(&mut self.cx, |w, window, cx| w.run_pane_command(PaneCommand::SplitRight, window, cx))
+            .unwrap();
+        settle(self, handle);
+        handle
+            .update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx))
+            .unwrap();
+        settle(self, handle);
+        self.save(handle, "remote-shell-split");
+        self.cx.update(|cx| {
+            let registry = crate::machine_registry::registry(cx);
+            registry.update(cx, |r, cx| r.stage("mac2", Dot::Hollow, cx));
+        });
     }
 
     /// The palette's search (no Figma frame draws it; checked by eye): `zen`
@@ -7023,6 +7074,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "remote-shell") {
+            self.remote_shells();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "rename") {
             self.rename(&orch);
             return;
@@ -7056,6 +7112,7 @@ impl Run {
         self.terminal_states(&orch);
         self.split_panes(&orch);
         self.rename(&orch);
+        self.remote_shells();
         self.focus_backgrounds(&orch);
         self.orchestrator_onboarding(&orch);
 

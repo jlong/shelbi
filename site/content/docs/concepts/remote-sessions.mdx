@@ -63,6 +63,22 @@ patch release (0.13.0 and 0.13.1) or a Shelbi from before the full window
 opens the terminal view. Update both machines to the same release to get the
 full window.
 
+**Shells open there too.** In a full window on another machine, **Open Shell** on
+the **+** tab (it reads **Open Shell (on devbox)**) opens your login shell on
+that machine, in your home folder there. In the command palette, **Open shell**
+does the same, **Open shell in current project** opens one in the project's
+folder there, and **Open shell in current workspace** opens one in the
+workspace's worktree. A shell tab there renames, [splits](/docs/concepts/panes)
+and closes like one on this Mac. For a shell on this Mac, switch the window back
+to it.
+
+- If the connection drops, the shell keeps running on the other machine and
+  picks up where it was when the connection returns.
+- Shell tabs come back when you reopen Shelbi, each on its own machine. If a
+  machine can't be reached, its tabs wait until it can.
+- If you close a shell while its machine can't be reached, Shelbi says that it's
+  still running there, and ends it the next time it connects to that machine.
+
 From a full window you can still use the terminal view: choose
 **View ▸ Open in Terminal View**, or **Open in Terminal View** in the command
 palette. It opens in a window beside the full one, on the same project.

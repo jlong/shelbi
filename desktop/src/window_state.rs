@@ -150,8 +150,19 @@ pub struct WindowState {
     /// tab back and its panes reattach; after a reboot or a full quit
     /// (`restore-session`) each gone shell starts afresh in its directory.
     /// An older build ignores it (and never saved a shell tab).
+    ///
+    /// These are this Mac's: every one's [`SavedShellTab::set`] is `None`. A
+    /// build from before remote shells put a shell opened in a window on a
+    /// remote here too, naming that set, though it ran on this Mac:
+    /// [`Self::upgraded`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shell_tabs: Vec<SavedShellTab>,
+    /// The shell tabs on other machines (`remote-shells`), each naming its
+    /// machine ([`SavedShellTab::set`]). Apart from this Mac's, so an older
+    /// build, which would open them here, leaves them alone (and drops them
+    /// on its next save).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub far_shell_tabs: Vec<SavedShellTab>,
 }
 
 /// One shell tab, as a window saves it.
@@ -162,9 +173,8 @@ pub struct SavedShellTab {
     /// What its tab says (`zsh`, `zsh · alpha`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
-    /// The machine whose tab set it is in (it belongs to the set it was
-    /// opened in; its sessions are on this Mac whatever the set): `None`
-    /// is this Mac's.
+    /// The machine whose tab set it is in, where its sessions run: `None`
+    /// is this Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<String>,
     pub layout: shelbi_app::panes::SavedLayout,
@@ -267,11 +277,45 @@ impl Default for WindowState {
             machine: None,
             away: Vec::new(),
             shell_tabs: Vec::new(),
+            far_shell_tabs: Vec::new(),
         }
     }
 }
 
 impl WindowState {
+    /// Every shell tab, this Mac's first.
+    pub fn all_shell_tabs(&self) -> impl Iterator<Item = &SavedShellTab> {
+        self.shell_tabs.iter().chain(&self.far_shell_tabs)
+    }
+
+    /// Keep `tabs` as the window's shell tabs. Whether that changed any.
+    pub fn set_shell_tabs(&mut self, tabs: Vec<SavedShellTab>) -> bool {
+        let (far, here): (Vec<_>, Vec<_>) = tabs.into_iter().partition(|t| t.set.is_some());
+        if self.shell_tabs == here && self.far_shell_tabs == far {
+            return false;
+        }
+        self.shell_tabs = here;
+        self.far_shell_tabs = far;
+        true
+    }
+
+    /// A state saved before remote shells, whose shells all ran on this Mac
+    /// whichever machine's tabs they sat among: they go with this Mac's. A
+    /// window left on one of those comes back on this Mac, showing it.
+    fn upgraded(mut self) -> WindowState {
+        let mut left_on = false;
+        for tab in &mut self.shell_tabs {
+            if tab.set.is_some() {
+                left_on |= tab.selected && tab.set == self.machine;
+                tab.set = None;
+            }
+        }
+        if left_on {
+            self = split_by_machine(self, None);
+        }
+        self
+    }
+
     /// The pre-slot state file for `project`.
     pub fn legacy_path(project: &str) -> Option<PathBuf> {
         shelbi_state::project_dir(project)
@@ -383,15 +427,14 @@ fn reopens_on(slot: &Slot, exists: &dyn Fn(&ProjectKey) -> bool) -> Option<Optio
     if let Some(project) = slot.project.as_ref().filter(|p| exists(p)) {
         return Some(Some(project.clone()));
     }
-    let shells = &slot.state.shell_tabs;
-    if shells.iter().any(|s| s.selected && s.set == slot.state.machine) {
+    if slot.state.all_shell_tabs().any(|s| s.selected && s.set == slot.state.machine) {
         return Some(None);
     }
     let tabs = slot.state.tabs.iter().chain(slot.state.away.iter().flat_map(|set| set.tabs.iter()));
     if let Some(project) = tabs.into_iter().find(|p| exists(p)) {
         return Some(Some(project.clone()));
     }
-    (!shells.is_empty()).then_some(None)
+    slot.state.all_shell_tabs().next().map(|_| None)
 }
 
 /// The windows a launch opens:
@@ -415,6 +458,12 @@ pub fn launch_plan(
     legacy: &dyn Fn(&str) -> WindowState,
 ) -> Vec<LaunchWindow> {
     let named = named.map(ProjectKey::local);
+    let session = session.cloned().map(|mut session| {
+        for slot in &mut session.slots {
+            slot.state = std::mem::take(&mut slot.state).upgraded();
+        }
+        session
+    });
     let Some(session) = session else {
         return named
             .map(|n| n.name)
@@ -461,6 +510,7 @@ pub fn launch_plan(
                     let mut state = s.state.clone();
                     if !s.open {
                         state.shell_tabs.clear();
+                        state.far_shell_tabs.clear();
                     }
                     state
                 });
@@ -588,7 +638,7 @@ fn load_json<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
 /// Write `value` to `path` atomically (a temp file renamed over the target),
 /// so a crash mid-write never leaves a torn file. One write at a time: two
 /// windows saving at once never share a temp file.
-fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITING.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(dir) = path.parent() {
@@ -656,6 +706,10 @@ mod tests {
                 .save(),
                 cwds: BTreeMap::new(),
                 selected: false,
+            }],
+            far_shell_tabs: vec![SavedShellTab {
+                set: Some("devbox".into()),
+                ..shell_tab(1, false)
             }],
         };
         state.save_to(&path).unwrap();
@@ -777,6 +831,7 @@ mod tests {
             machine: None,
             away: Vec::new(),
             shell_tabs: Vec::new(),
+            far_shell_tabs: Vec::new(),
         }
     }
 
@@ -954,6 +1009,71 @@ mod tests {
         // A project named on the command line still takes the first window.
         let plan = launch_plan(Some(&session), Some("web"), None, &exists, &never);
         assert_eq!(plan[0].project, Some(ProjectKey::local("web")));
+    }
+
+    /// Before remote shells, a shell opened in a window on a remote ran on
+    /// this Mac, saved among this Mac's with the remote's name as its set. It
+    /// comes back on this Mac, and a window left on it comes back here.
+    #[test]
+    fn a_shell_saved_in_a_remotes_tabs_before_remote_shells_is_this_macs() {
+        let never = |_: &str| -> WindowState { panic!("a session never reads the legacy file") };
+        let json = |selected: bool| {
+            let (here, there) = (shell_tab(1, false), shell_tab(1, selected));
+            let there = SavedShellTab { set: Some("devbox".into()), label: "mine".into(), ..there };
+            serde_json::json!({"slots": [{
+                "project": if selected { None } else { Some(ProjectKey::remote("devbox", "api")) },
+                "open": true, "machine": "devbox",
+                "tabs": [{"host": "devbox", "name": "api"}],
+                "away": [{"tabs": ["web"], "selected": "web"}],
+                "shell_tabs": [here, there],
+            }]})
+        };
+        // Left on the remote's project: both shells wait with this Mac's.
+        let session: WindowSession = serde_json::from_value(json(false)).unwrap();
+        let plan = launch_plan(Some(&session), None, None, &all_exist, &never);
+        assert_eq!(plan[0].project, Some(ProjectKey::remote("devbox", "api")));
+        let state = &plan[0].state;
+        assert_eq!(state.machine.as_deref(), Some("devbox"));
+        assert_eq!(state.shell_tabs.len(), 2);
+        assert!(state.shell_tabs.iter().all(|t| t.set.is_none()));
+        assert_eq!(state.shell_tabs[1].label, "mine");
+        assert!(state.far_shell_tabs.is_empty(), "none becomes a shell on devbox");
+        // Left on that shell: the window is on this Mac, on it.
+        let session: WindowSession = serde_json::from_value(json(true)).unwrap();
+        let plan = launch_plan(Some(&session), None, None, &all_exist, &never);
+        assert_eq!((plan[0].project.clone(), plan[0].state.machine.clone()), (None, None));
+        assert_eq!(plan[0].state.tabs, [ProjectKey::local("web")]);
+        assert_eq!(plan[0].state.away[0].tabs, [ProjectKey::remote("devbox", "api")]);
+        assert!(plan[0].state.shell_tabs[1].selected);
+    }
+
+    /// The other machines' shell tabs are apart from this Mac's, so a build
+    /// from before them opens none of them here.
+    #[test]
+    fn a_remotes_shell_tabs_are_saved_where_an_older_build_ignores_them() {
+        let far = SavedShellTab { set: Some("devbox".into()), ..shell_tab(1, true) };
+        let mut state = state(10.0);
+        state.machine = Some("devbox".into());
+        assert!(state.set_shell_tabs(vec![shell_tab(1, false), far.clone()]));
+        let same = state.all_shell_tabs().cloned().collect();
+        assert!(!state.set_shell_tabs(same), "no change");
+        assert_eq!((state.shell_tabs.len(), state.far_shell_tabs.clone()), (1, vec![far]));
+        let session = WindowSession {
+            slots: vec![Slot { project: None, open: true, state }],
+        };
+        let saved = serde_json::to_value(&session).unwrap();
+        assert!(saved["slots"][0]["shell_tabs"][0].get("set").is_none());
+        assert_eq!(saved["slots"][0]["far_shell_tabs"][0]["set"], "devbox");
+
+        // A window left on it comes back on its machine, on no project.
+        let never = |_: &str| -> WindowState { panic!("a session never reads the legacy file") };
+        let plan = launch_plan(Some(&session), None, None, &all_exist, &never);
+        assert_eq!((plan[0].project.clone(), plan[0].state.machine.as_deref()), (None, Some("devbox")));
+        // One that was closed doesn't bring its shells back.
+        let mut closed = session;
+        closed.slots[0].open = false;
+        let plan = launch_plan(Some(&closed), None, Some("web"), &all_exist, &never);
+        assert_eq!(plan[0].state.all_shell_tabs().count(), 0);
     }
 
     #[test]

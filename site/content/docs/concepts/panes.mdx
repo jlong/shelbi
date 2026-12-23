@@ -175,7 +175,7 @@ when Shelbi quits.
 - **Quit Shelbi and reopen** (⌘Q in the desktop app, or leaving the TUI):
   every pane's session kept running, so the layout, sizes, focus and zoom come
   back, and each pane reattaches with its recent output replayed. In the
-  desktop app, shell tabs come back too.
+  desktop app, shell tabs come back too, each on the machine it was opened on.
 - **A pane's session is gone** when you reopen: a shell that exited cleanly
   while you were away closes; any other pane shows its ended card. Nothing
   relaunches on its own.
@@ -195,10 +195,10 @@ Restarting the daemon doesn't disturb the panes: they stay attached.
 
 ## Remote tabs
 
-A tab on another machine (see [remote sessions](/docs/concepts/remote-sessions))
-splits the same way. Its panes run on that machine, the load menu lists that
-machine's agents and installed runners, and each pane starts in that
-machine's directory. When the connection drops, the panes say they are
+A tab on another machine (see [remote sessions](/docs/concepts/remote-sessions)),
+a project's or a shell's, splits the same way. Its panes run on that machine, the load menu lists that
+machine's agents and installed runners, and each pane starts in the focused
+pane's directory there. When the connection drops, the panes say they are
 reconnecting and reattach when it returns; nothing is relaunched. If the other
 machine runs an older Shelbi that can't open panes, the split is refused and
 says so.

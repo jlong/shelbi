@@ -42,6 +42,8 @@ use std::sync::{Arc, Mutex};
 use shelbi_app::launch::link::HostLink;
 use shelbi_app::launch::remote::{RemoteError, RemoteSession};
 use shelbi_app::launch::{FakeRemote, RemoteConnector, RemoteListing};
+use shelbi_app::panes::remote::FarPlace;
+use shelbi_app::panes::{PaneId, PaneLaunch};
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_app::source::remote::{ChannelLink, RelayLink};
 use shelbi_client::{ClientError, QueryStream, RelayChannel, RelayServices, RelayStream};
@@ -105,28 +107,70 @@ pub struct FarHost {
 pub struct FarPanes {
     /// Each session an ensure started: its name and socket.
     pub started: Mutex<Vec<(String, PathBuf)>>,
+    /// Each place a shell asked for, with its project (empty for none).
+    pub placed: Mutex<Vec<(String, FarPlace)>>,
+    /// What each started session was asked to run, and in which folder.
+    pub launched: Mutex<Vec<(PaneId, PaneLaunch)>>,
+    /// The far folders that are gone.
+    pub gone: Mutex<Vec<PathBuf>>,
+    /// A far Shelbi from before remote shells: it doesn't know a place.
+    pub placeless: AtomicBool,
 }
+
+/// The far user's home folder.
+pub const FAR_HOME: &str = "/home/jlong";
+/// The far project's folder.
+pub const FAR_CHECKOUT: &str = "/home/jlong/Workspaces/far";
 
 impl FarPanes {
     /// The relay's handler over these panes.
     fn handler(self: &Arc<Self>) -> shelbi_client::PaneHandler {
-        use shelbi_app::panes::remote::{FarProbe, PaneReply, PaneRequest};
+        use shelbi_app::panes::remote::{FarProbe, PaneReply, PaneRequest, PlacedShell, UNKNOWN_REQUEST};
         use shelbi_app::session::{pane_session_name, probe_pane, PaneProbe};
         let me = self.clone();
         Arc::new(move |project: &str, payload: &[u8], reply: &mut dyn FnMut(Vec<u8>)| {
             let root = shelbi_state::sessions_dir().expect("the fixture's home");
             let answer = match serde_json::from_slice::<PaneRequest>(payload) {
-                Ok(PaneRequest::Menu) => PaneReply::Menu { menu: far_menu() },
+                Ok(PaneRequest::Menu) => PaneReply::Menu {
+                    menu: far_menu(),
+                    home: Some(FAR_HOME.into()),
+                    checkout: (!project.is_empty()).then(|| FAR_CHECKOUT.into()),
+                },
+                Ok(PaneRequest::Place { .. }) if me.placeless.load(Ordering::SeqCst) => {
+                    PaneReply::Failed { message: UNKNOWN_REQUEST.into() }
+                }
+                Ok(PaneRequest::Place { place }) => {
+                    me.placed.lock().unwrap().push((project.to_string(), place.clone()));
+                    let at = |label: &str, dir: String| PaneReply::Placed {
+                        shell: PlacedShell { label: label.into(), dir: dir.into() },
+                    };
+                    match place {
+                        FarPlace::Home => at("bash", FAR_HOME.into()),
+                        FarPlace::Project => at("bash · Far", FAR_CHECKOUT.into()),
+                        FarPlace::Workspace { name } if name == "gone" => {
+                            PaneReply::Failed { message: "There's no workspace named gone.".into() }
+                        }
+                        FarPlace::Workspace { name } => {
+                            at(&format!("bash · {name}"), format!("{FAR_CHECKOUT}/.shelbi/wt/{name}"))
+                        }
+                        FarPlace::Folder { dirs } => {
+                            let gone = me.gone.lock().unwrap();
+                            let dir = dirs.into_iter().find(|d| !gone.contains(d)).unwrap_or(FAR_HOME.into());
+                            at("bash", dir.to_string_lossy().into_owned())
+                        }
+                    }
+                }
                 Ok(PaneRequest::Probe { id }) => PaneReply::Probed {
                     probe: FarProbe::from(probe_pane(&root, &pane_session_name(project, &id))),
                 },
-                Ok(PaneRequest::Ensure { id, cols, rows, .. }) => {
+                Ok(PaneRequest::Ensure { id, cols, rows, launch }) => {
                     let name = pane_session_name(project, &id);
                     if matches!(probe_pane(&root, &name), PaneProbe::Live(_)) {
                         PaneReply::Ensured { name, spawned: false }
                     } else {
                         let sock = run_session(&root, &name, cols, rows);
                         me.started.lock().unwrap().push((name.clone(), sock));
+                        me.launched.lock().unwrap().push((id, launch));
                         PaneReply::Ensured { name, spawned: true }
                     }
                 }
@@ -139,6 +183,26 @@ impl FarPanes {
     /// The names of the sessions started, in order.
     pub fn names(&self) -> Vec<String> {
         self.started.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// The names of the sessions running now, in the order they started.
+    pub fn running(&self) -> Vec<String> {
+        use shelbi_app::session::{probe_pane, PaneProbe};
+        let root = shelbi_state::sessions_dir().expect("the fixture's home");
+        self.names().into_iter().filter(|n| matches!(probe_pane(&root, n), PaneProbe::Live(_))).collect()
+    }
+
+    /// The folder each started session was asked to open in, in order.
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        self.launched.lock().unwrap().iter().map(|(_, l)| l.dir.clone()).collect()
+    }
+
+    /// End session `name`, as its machine restarting would.
+    pub fn kill(&self, name: &str) {
+        let sock = self.started.lock().unwrap().iter().rev().find(|(n, _)| n == name).map(|(_, s)| s.clone());
+        if let Ok((conn, _)) = shelbi_client::Connection::open(&sock.expect("started"), None, shelbi_proto::capability::ALL) {
+            let _ = conn.kill(None);
+        }
     }
 
     /// End every session started (the fixture is done with them).
@@ -185,8 +249,12 @@ fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> PathBuf {
         child_argv: far_cat(),
         manage_daemon: false,
     };
-    std::thread::spawn(move || shelbi_session::run(args));
     let sock = paths.sock();
+    // macOS's `sun_path`: past it the session never binds, and a test only
+    // sees a pane that never attaches.
+    let len = sock.as_os_str().len();
+    assert!(!cfg!(unix) || len < 104, "a {len} byte socket path: give the FarHost a shorter tag ({})", sock.display());
+    std::thread::spawn(move || shelbi_session::run(args));
     for _ in 0..3000 {
         if sock.exists() {
             break;

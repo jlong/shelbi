@@ -14,13 +14,18 @@
 //!   where.
 //! - [`ShellPlace`] is where the palette's Open shell commands open one
 //!   (`desktop-palette-open-shell`): the home folder, the current project's
-//!   root, or a workspace's worktree on this machine; [`shell_dir`] finds
+//!   root, or a workspace's worktree there; [`shell_dir`] finds
 //!   the folder in the project's config.
 //! - [`ShellConnector`] spawns the session on its first connect and attaches
 //!   to it; once [`ShellConnector::end`]ed (its tab closed), it ends the
 //!   session and never spawns another, even one whose spawn was still in
 //!   flight. It is a [`PaneConnector`] under a shell tab's name, the same
 //!   attach-or-spawn a split pane's session uses.
+//!
+//! In a window on another machine the shell opens on that machine. Its far
+//! relay finds the place with this same code ([`ShellSpec::at`], run there by
+//! [`crate::panes::remote::FarPanes`]), so "this machine" below is the one
+//! the code runs on, and the messages name no "here".
 //!
 //! The session's name starts with a `/` ([`session_name`]): no project id can
 //! (a project's first name component is its id), so nothing that walks a
@@ -36,6 +41,15 @@ use crate::session::{ConnectFailure, Connected, Connector, GridSize, PaneConnect
 
 /// The launch screen's button.
 pub const OPEN_SHELL_LABEL: &str = "Open Shell";
+
+/// What the button says in a window on `host` (`None`: this machine), where
+/// its shell opens: `Open Shell (on devbox)`.
+pub fn open_shell_label(host: Option<&str>) -> String {
+    match host {
+        Some(host) => format!("{OPEN_SHELL_LABEL} (on {})", crate::remote_window::bare_host(host)),
+        None => OPEN_SHELL_LABEL.to_string(),
+    }
+}
 
 /// The shell when `$SHELL` names none (on Windows, when neither
 /// `$SHELBI_SHELL` nor `pwsh.exe` on PATH does).
@@ -95,7 +109,7 @@ pub fn shell_dir(
             .iter()
             .find(|m| m.kind == MachineKind::Local)
             .map(|m| Some(m.work_dir.clone()))
-            .ok_or_else(|| "This project has no folder on this machine.".to_string()),
+            .ok_or_else(|| "The project has no local machine, so no folder.".to_string()),
         ShellPlace::Workspace(name) => {
             let ws = workspaces
                 .iter()
@@ -106,7 +120,7 @@ pub fn shell_dir(
                 .find(|m| m.name == ws.machine)
                 .ok_or_else(|| format!("{name}'s machine, {}, isn't set up.", ws.machine))?;
             if machine.kind != MachineKind::Local {
-                return Err(format!("{name}'s worktree is on {}, not this machine.", machine.name));
+                return Err(format!("{name}'s worktree is on another machine, {}.", machine.name));
             }
             Ok(Some(shelbi_core::pool::workspace_worktree(machine, ws)))
         }
@@ -290,6 +304,12 @@ mod tests {
         assert!(!offers_shell(false, LaunchState::Projects), "the launch window");
         assert!(!offers_shell(true, LaunchState::NoProjects), "first run");
         assert!(!offers_shell(false, LaunchState::NoProjects));
+    }
+
+    #[test]
+    fn the_button_names_the_machine_it_opens_on() {
+        assert_eq!(open_shell_label(None), "Open Shell");
+        assert_eq!(open_shell_label(Some("jlong@devbox")), "Open Shell (on devbox)");
     }
 
     #[test]
