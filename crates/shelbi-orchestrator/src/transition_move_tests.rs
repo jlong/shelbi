@@ -28,9 +28,23 @@ statuses:
   - { id: in-progress, owner: agent, agent: developer     }
   - { id: review,      owner: user                        }
   - { id: done,        owner: user                        }
+  - { id: canceled,    owner: user                        }
 transitions:
   - { from: in-progress, to: review, actions: [push_branch, open_pr] }
   - { from: review, to: done, actions: [push_branch, merge, delete_branch] }
+  - { from: review, to: canceled, actions: [close_pr, delete_branch] }
+  - { from: todo, to: canceled, run: [./note.sh], actions: [delete_branch] }
+"#;
+
+/// Approve, then deploy: an accept edge that runs a command and doesn't merge.
+const DEPLOY_WORKFLOW: &str = r#"name: deploywf
+statuses:
+  - { id: todo,        owner: agent, agent: orchestrator  }
+  - { id: in-progress, owner: agent, agent: developer     }
+  - { id: review,      owner: user                        }
+  - { id: done,        owner: user                        }
+transitions:
+  - { from: review, to: done, run: [./deploy.sh] }
 "#;
 
 type CallLog = Arc<Mutex<Vec<String>>>;
@@ -61,6 +75,7 @@ impl Fixture {
         let wf_dir = shelbi_state::workflows_dir(PROJECT).unwrap();
         std::fs::create_dir_all(&wf_dir).unwrap();
         std::fs::write(wf_dir.join("mergewf.yaml"), WORKFLOW).unwrap();
+        std::fs::write(wf_dir.join("deploywf.yaml"), DEPLOY_WORKFLOW).unwrap();
         Self {
             home,
             log: CallLog::default(),
@@ -89,6 +104,13 @@ impl Fixture {
             issue: Mutex::new(task),
             log: self.log.clone(),
         }
+    }
+
+    /// The deploy workflow's task, assigned to `alpha`, in `column`.
+    fn deploy_store(&self, column: Column) -> StubStore {
+        let store = self.store_assigned(column, "alpha");
+        store.issue.lock().unwrap().workflow = Some("deploywf".into());
+        store
     }
 
     fn runner(&self) -> StubRunner {
@@ -286,6 +308,33 @@ impl TransitionRunner for StubRunner {
                 edge.from,
                 edge.to,
                 remaining.join(", ")
+            ),
+        )?;
+        Ok(Vec::new())
+    }
+
+    fn edge_commands(&self, edge: &TransitionEdge<'_>) -> Result<()> {
+        self.record(
+            "edge_commands",
+            format!("edge_commands {} {} -> {}", edge.issue.task.id, edge.from, edge.to),
+        )
+    }
+
+    fn terminal_actions(&self, edge: &TransitionEdge<'_>) -> Result<Vec<ActionOutcome>> {
+        let actions: Vec<String> = edge
+            .workflow
+            .actions_for_transition(edge.from, edge.to)
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        self.record(
+            "terminal_actions",
+            format!(
+                "terminal_actions {} {} -> {} run=[{}]",
+                edge.issue.task.id,
+                edge.from,
+                edge.to,
+                actions.join(", ")
             ),
         )?;
         Ok(Vec::new())
@@ -513,6 +562,130 @@ fn edge_without_a_merge_fires_no_actions_from_either_surface() {
 }
 
 #[test]
+fn cancel_runs_the_whole_edge_after_the_status_write() {
+    // A cancel edge doesn't merge, but it lands the card in an archived
+    // status, so its `close_pr` and `delete_branch` run, after the move.
+    for req in [cli_request("canceled"), board_request("canceled")] {
+        let fx = Fixture::new("cancel");
+        let store = fx.store_assigned(Column::review(), "alpha");
+
+        let outcome = move_issue_with(&store, &fx.runner(), &req, &mut no_warnings).unwrap();
+
+        assert_eq!(
+            fx.calls(),
+            vec![
+                format!("move_status t -> canceled reason={}", req.reason),
+                "terminal_actions t review -> canceled run=[close_pr, delete_branch]".to_string(),
+            ],
+        );
+        assert!(outcome.moved);
+        assert_eq!(outcome.merge, None);
+    }
+}
+
+#[test]
+fn a_run_only_accept_edge_runs_its_commands_before_the_status_write() {
+    // Approve, then deploy: the `run:` gates the move, and with no git
+    // actions on the edge there's nothing to run after it.
+    let fx = Fixture::new("deploy");
+    let store = fx.deploy_store(Column::review());
+
+    move_issue_with(&store, &fx.runner(), &board_request("done"), &mut no_warnings).unwrap();
+
+    assert_eq!(
+        fx.calls(),
+        vec![
+            "edge_commands t review -> done",
+            "move_status t -> done reason=user:tui",
+        ],
+    );
+    assert_eq!(store.column(), Column::done());
+}
+
+#[test]
+fn a_terminal_edge_runs_commands_first_and_git_actions_last() {
+    let fx = Fixture::new("commands-and-actions");
+    let store = fx.store(Column::todo());
+
+    move_issue_with(&store, &fx.runner(), &cli_request("canceled"), &mut no_warnings).unwrap();
+
+    assert_eq!(
+        fx.calls(),
+        vec![
+            "edge_commands t todo -> canceled",
+            "move_status t -> canceled reason=user:cli",
+            "terminal_actions t todo -> canceled run=[delete_branch]",
+        ],
+    );
+}
+
+#[test]
+fn a_failed_terminal_edge_command_leaves_the_card_in_place() {
+    for req in [cli_request("done"), board_request("done")] {
+        let fx = Fixture::new("deploy-fails");
+        let store = fx.deploy_store(Column::review());
+        let runner = fx.runner().failing("edge_commands");
+
+        let err = move_issue_with(&store, &runner, &req, &mut no_warnings).unwrap_err();
+
+        assert!(matches!(err, MoveError::Run { .. }), "err: {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "`t` stays in `review`: the `review -> done` edge's command failed: \
+             edge_commands exploded. To move it without running the edge, add \
+             --skip-transition-actions",
+        );
+        assert_eq!(fx.calls(), vec!["edge_commands t review -> done"]);
+        assert_eq!(store.column(), Column::review());
+        assert!(fx.events().is_empty(), "no move event for a move that didn't happen");
+    }
+}
+
+#[test]
+fn a_failed_terminal_edge_action_warns_but_the_move_stands() {
+    let fx = Fixture::new("cancel-cleanup-fails");
+    let store = fx.store(Column::review());
+    let runner = fx.runner().failing("terminal_actions");
+
+    let mut warnings = Vec::new();
+    let outcome = move_issue_with(&store, &runner, &cli_request("canceled"), &mut |w| {
+        warnings.push(w.to_string())
+    })
+    .unwrap();
+
+    assert!(outcome.moved);
+    assert_eq!(store.column(), Column::from_status_id("canceled"));
+    assert_eq!(
+        warnings,
+        vec!["`t` moved to `canceled`, but the edge's cleanup failed: terminal_actions exploded"],
+    );
+}
+
+#[test]
+fn skip_transition_actions_cancels_without_running_the_edge() {
+    let fx = Fixture::new("cancel-skip");
+    let store = fx.store(Column::todo());
+    let req = MoveRequest {
+        skip_transition_actions: true,
+        ..cli_request("canceled")
+    };
+
+    move_issue_with(&store, &fx.runner(), &req, &mut no_warnings).unwrap();
+
+    assert_eq!(fx.calls(), vec!["move_status t -> canceled reason=user:cli"]);
+}
+
+#[test]
+fn a_move_into_a_terminal_status_along_an_undeclared_edge_runs_nothing() {
+    let fx = Fixture::new("cancel-undeclared");
+    let store = fx.store(Column::in_progress());
+
+    move_issue_with(&store, &fx.runner(), &cli_request("canceled"), &mut no_warnings).unwrap();
+
+    assert_eq!(fx.calls(), vec!["move_status t -> canceled reason=user:cli"]);
+}
+
+#[test]
 fn move_into_in_progress_cuts_the_branch_before_the_status_write() {
     let fx = Fixture::new("cut");
     let store = fx.store(Column::todo());
@@ -552,7 +725,7 @@ fn undeclared_target_errors_before_any_side_effect() {
     assert_eq!(
         err.to_string(),
         "`qa` is not a status in workflow `mergewf` \
-         (valid: backlog, todo, in-progress, review, done)",
+         (valid: backlog, todo, in-progress, review, done, canceled)",
     );
     assert!(fx.calls().is_empty(), "calls: {:?}", fx.calls());
 }

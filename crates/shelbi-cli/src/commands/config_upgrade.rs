@@ -2675,6 +2675,7 @@ fn sniff_workflow(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFindi
     }
 
     sniff_workflow_produces(entry, text, out);
+    sniff_workflow_terminal_edge_commands(entry, text, out);
 }
 
 /// A workflow that hands off no branch only by inference (it has a
@@ -2728,6 +2729,91 @@ fn sniff_workflow_produces(entry: &InventoryEntry, text: &str, out: &mut Vec<Upg
             locate_key(text, "transitions"),
         ));
     }
+}
+
+/// A workflow edge into a done or archived status that declares `run:`
+/// commands (or a `ready:` probe) but no `merge`.
+pub(crate) const WORKFLOW_TERMINAL_EDGE_ACTIONS_CODE: &str = "WORKFLOW_TERMINAL_EDGE_ACTIONS";
+
+/// The comment that confirms a workflow's terminal-edge commands should run on
+/// a hand move, and silences [`WORKFLOW_TERMINAL_EDGE_ACTIONS_CODE`] for the
+/// file.
+pub(crate) const TERMINAL_EDGE_CONFIRMED_MARKER: &str = "shelbi: terminal edges run on hand moves";
+
+/// Flag each edge into a done or archived status that has `run:` commands (or
+/// a `ready:` probe) and no `merge`.
+///
+/// A hand move, a board drag or an Accept used to run an edge's actions only
+/// when the edge merged, so these commands never ran that way. They do now,
+/// before the card moves: a deploy on an accept edge, a teardown on a cancel
+/// edge. Whether a command written under the old behavior should start running
+/// is the user's call, so this is [`Classification::NeedsJudgment`]. Confirming
+/// adds [`TERMINAL_EDGE_CONFIRMED_MARKER`] as a comment, which silences it.
+///
+/// `close_pr` and `delete_branch` on a cancel edge aren't flagged: the user
+/// approved those for every project, and `delete_branch` keeps a branch holding
+/// the only copy of its commits.
+fn sniff_workflow_terminal_edge_commands(
+    entry: &InventoryEntry,
+    text: &str,
+    out: &mut Vec<UpgradeFinding>,
+) {
+    if text.contains(TERMINAL_EDGE_CONFIRMED_MARKER) {
+        return;
+    }
+    let Ok(workflow) = shelbi_core::Workflow::from_yaml_str(text) else {
+        return;
+    };
+    // Reference-only status entries carry no category: read it from the
+    // project's catalogue next to the workflow file (the defaults without one).
+    let statuses = sibling_statuses(&entry.canonical_path);
+    let workflow = workflow.clone().resolve_against(&statuses).unwrap_or(workflow);
+    for edge in workflow.transitions.iter().flatten() {
+        let Some(edge) = workflow.non_merge_terminal_edge(&edge.from, &edge.to) else {
+            continue;
+        };
+        let what = match (edge.run.first(), &edge.ready) {
+            (Some(cmd), _) => format!("runs `{cmd}`"),
+            (None, Some(probe)) => format!("polls `{probe}`"),
+            (None, None) => continue,
+        };
+        let needle = edge
+            .run
+            .first()
+            .or(edge.ready.as_ref())
+            .map(String::as_str)
+            .unwrap_or("run:");
+        out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            WORKFLOW_TERMINAL_EDGE_ACTIONS_CODE,
+            &format!(
+                "the `{} -> {}` edge {what} and doesn't merge. Moving a card there by hand, \
+                 dragging it or accepting it never ran these commands; now they run before \
+                 the card moves, and a failure keeps it where it was",
+                edge.from, edge.to
+            ),
+            &format!(
+                "Ask whether the edge's commands should run when a card is accepted, canceled or \
+                 moved there by hand. If yes, add the comment `# {TERMINAL_EDGE_CONFIRMED_MARKER}` \
+                 to the workflow file. If not, move the commands to another edge or remove them."
+            ),
+            locate_line_containing(text, needle),
+        ));
+    }
+}
+
+/// The status catalogue in `statuses.yaml` (or a legacy `statuses.yml`) beside
+/// a workflow file, or the default catalogue when there's none to read.
+fn sibling_statuses(workflow_path: &Path) -> ProjectStatuses {
+    let Some(dir) = workflow_path.parent() else {
+        return shelbi_core::default_project_statuses();
+    };
+    ["statuses.yaml", "statuses.yml"]
+        .iter()
+        .find_map(|name| std::fs::read_to_string(dir.join(name)).ok())
+        .and_then(|text| ProjectStatuses::from_yaml_str(&text).ok())
+        .unwrap_or_else(shelbi_core::default_project_statuses)
 }
 
 fn sniff_workflow_status(
@@ -5054,6 +5140,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              Setting both is contradictory, and resolving it depends on whether you \
              meant to keep or drop the defaults — a security-relevant choice."
         }
+        "WORKFLOW_TERMINAL_EDGE_ACTIONS" => {
+            "These commands were written when a hand move or an Accept never ran them. Whether \
+             a deploy or teardown should now run when a card is accepted or canceled is the \
+             project's decision, and running one it didn't expect can't be undone."
+        }
         "WORKFLOW_OWNER_AGENT_CONFLICT" => {
             "A legacy named `owner:` conflicts with an explicit `agent:`; which agent \
              should own the status is a decision, not a mechanical rewrite."
@@ -5787,6 +5878,53 @@ mod tests {
                 .classification,
             Classification::NeedsJudgment
         );
+    }
+
+    #[test]
+    fn workflow_terminal_edge_commands_without_merge_need_judgment() {
+        let e = entry(
+            "project.demo.workflow.deploy",
+            "project:demo",
+            SurfaceFormat::Yaml,
+        );
+        let yaml = "name: deploy\n\
+                    statuses:\n\
+                    - { id: in-progress, owner: agent, agent: developer }\n\
+                    - { id: review, owner: user }\n\
+                    - { id: done, owner: user }\n\
+                    - { id: canceled, owner: user }\n\
+                    transitions:\n\
+                    - { from: in-progress, to: review, run: [./serve.sh] }\n\
+                    - { from: review, to: done, run: [./deploy.sh] }\n\
+                    - { from: review, to: canceled, actions: [close_pr, delete_branch] }\n";
+        let mut out = Vec::new();
+        sniff_workflow(&e, yaml, &mut out);
+        let flagged: Vec<_> = out
+            .iter()
+            .filter(|f| f.code == WORKFLOW_TERMINAL_EDGE_ACTIONS_CODE)
+            .collect();
+        // Only the deploy: `in-progress -> review` isn't terminal, and the
+        // cancel edge has no commands.
+        assert_eq!(flagged.len(), 1, "{out:#?}");
+        assert_eq!(flagged[0].classification, Classification::NeedsJudgment);
+        assert!(flagged[0].message.contains("`review -> done` edge runs `./deploy.sh`"));
+        assert_eq!(flagged[0].location.line, 9);
+        assert!(!flagged[0].rationale.is_empty());
+
+        // A merge edge's commands already ran on Accept.
+        let merged = yaml.replace(
+            "{ from: review, to: done, run: [./deploy.sh] }",
+            "{ from: review, to: done, actions: [merge], run: [./deploy.sh] }",
+        );
+        let mut out = Vec::new();
+        sniff_workflow(&e, &merged, &mut out);
+        assert!(find(&out, WORKFLOW_TERMINAL_EDGE_ACTIONS_CODE).is_none(), "{out:#?}");
+
+        // Confirmed.
+        let confirmed = format!("# {TERMINAL_EDGE_CONFIRMED_MARKER}\n{yaml}");
+        let mut out = Vec::new();
+        sniff_workflow(&e, &confirmed, &mut out);
+        assert!(find(&out, WORKFLOW_TERMINAL_EDGE_ACTIONS_CODE).is_none(), "{out:#?}");
     }
 
     #[test]

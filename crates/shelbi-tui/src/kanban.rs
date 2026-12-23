@@ -3422,7 +3422,9 @@ fn persist_move_step(
             MoveWarning::WorkflowFallback { .. } => {
                 tracing::warn!(task = %id, "{w}");
             }
-            MoveWarning::PostMergeCleanup { .. } | MoveWarning::ZenDemotion { .. } => {
+            MoveWarning::PostMergeCleanup { .. }
+            | MoveWarning::EdgeCleanup { .. }
+            | MoveWarning::ZenDemotion { .. } => {
                 cleanup_error = Some(w.to_string());
             }
         },
@@ -3435,6 +3437,9 @@ fn persist_move_step(
         }
         MoveError::Push { from, error, .. } => {
             format!("push failed: {id} stays in {from}: {error}")
+        }
+        MoveError::Run { from, error, .. } => {
+            format!("run failed: {id} stays in {from}: {error}")
         }
         e @ (MoveError::Move(_) | MoveError::EventAppend { .. }) => format!("move failed: {e}"),
     })?;
@@ -5387,6 +5392,25 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
                 edge.from,
                 edge.to,
                 run.join(", ")
+            ));
+            Ok(Vec::new())
+        }
+
+        fn edge_commands(&self, edge: &shelbi_orchestrator::transition::TransitionEdge<'_>) -> shelbi_core::Result<()> {
+            self.calls.lock().unwrap().push(format!(
+                "edge_commands {} {} -> {}",
+                edge.issue.task.id, edge.from, edge.to
+            ));
+            Ok(())
+        }
+
+        fn terminal_actions(
+            &self,
+            edge: &shelbi_orchestrator::transition::TransitionEdge<'_>,
+        ) -> shelbi_core::Result<Vec<shelbi_orchestrator::transition::ActionOutcome>> {
+            self.calls.lock().unwrap().push(format!(
+                "terminal_actions {} {} -> {}",
+                edge.issue.task.id, edge.from, edge.to
             ));
             Ok(Vec::new())
         }

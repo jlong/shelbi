@@ -368,6 +368,11 @@ pub(crate) fn remote_diff_session_command(
 /// (`delete_branch`, its `run:` commands, …) is returned for the caller to run:
 /// the decision has landed by then, so a reviewer needn't wait on it. The
 /// teardown half is [`close_review_window`], also the caller's.
+///
+/// An accept edge into a done or archived status that doesn't merge
+/// ([`shelbi_core::Workflow::non_merge_terminal_edge`]) runs too, the way a
+/// hand move runs it: its `run:` commands (a deploy) gate the move, and its git
+/// actions are the returned cleanup.
 pub fn approve_review_task(project_name: &str, task_id: &str) -> Result<AcceptCleanup> {
     let project = shelbi_state::load_project(project_name)?;
     let store = shelbi_state::resolve_issue_store(project_name, &project.issue_tracker)?;
@@ -407,6 +412,22 @@ pub fn approve_review_task(project_name: &str, task_id: &str) -> Result<AcceptCl
         &ws_label,
     )?;
 
+    // A non-merge terminal edge's `run:` commands gate the move like a merge:
+    // a failed deploy leaves the task in review with the error.
+    let terminal = merged.is_none()
+        && workflow
+            .non_merge_terminal_edge(&from_status, &to_status)
+            .is_some();
+    if terminal {
+        crate::transition::run_edge_commands(
+            &project,
+            &tf.task,
+            &workflow,
+            &from_status,
+            &to_status,
+        )?;
+    }
+
     if let Some(mv) = store.move_status(task_id, &target, "user:review")? {
         let _ = shelbi_state::append_task_event(
             project_name,
@@ -420,8 +441,14 @@ pub fn approve_review_task(project_name: &str, task_id: &str) -> Result<AcceptCl
 
     // The edge's remaining actions (delete_branch, …) fire after the move,
     // skipping the actions the gate already ran (the pre-merge prefix plus
-    // `merge`) so none is re-run.
-    Ok(AcceptCleanup(merged.map(|gm| PostMerge {
+    // `merge`) so none is re-run. A non-merge terminal edge's are its git
+    // actions; its commands ran above.
+    let after = match merged {
+        Some(gm) => AfterMove::Merged { ran: gm.ran },
+        None if terminal => AfterMove::TerminalEdge,
+        None => return Ok(AcceptCleanup(None)),
+    };
+    Ok(AcceptCleanup(Some(PostMove {
         project,
         project_name: project_name.to_string(),
         task: tf.task,
@@ -429,16 +456,17 @@ pub fn approve_review_task(project_name: &str, task_id: &str) -> Result<AcceptCl
         workflow,
         from: from_status,
         to: to_status,
-        ran: gm.ran,
+        after,
     })))
 }
 
 /// What an accept still has to do once its task has moved: the rest of the
-/// edge's actions, when it merged. See [`approve_review_task`].
+/// edge's actions, when it merged or landed in a terminal status. See
+/// [`approve_review_task`].
 #[must_use = "the accept's branch cleanup hasn't run yet"]
-pub struct AcceptCleanup(Option<PostMerge>);
+pub struct AcceptCleanup(Option<PostMove>);
 
-struct PostMerge {
+struct PostMove {
     project: shelbi_core::Project,
     project_name: String,
     task: shelbi_core::Issue,
@@ -446,7 +474,15 @@ struct PostMerge {
     workflow: shelbi_core::Workflow,
     from: String,
     to: String,
-    ran: Vec<shelbi_core::TransitionAction>,
+    after: AfterMove,
+}
+
+/// Which of the edge's actions are left once the accept has moved the task.
+enum AfterMove {
+    /// Everything but `ran`: the pre-merge prefix and the merge.
+    Merged { ran: Vec<shelbi_core::TransitionAction> },
+    /// A non-merge terminal edge's git actions.
+    TerminalEdge,
 }
 
 impl AcceptCleanup {
@@ -455,17 +491,29 @@ impl AcceptCleanup {
         let Some(m) = self.0 else {
             return;
         };
-        if let Err(e) = crate::transition::execute_transition_except(
-            &m.project,
-            &m.project_name,
-            &m.task,
-            &m.body,
-            &m.workflow,
-            &m.from,
-            &m.to,
-            &m.ran,
-        ) {
-            tracing::warn!(task = %m.task.id, error = %e, "post-merge accept cleanup failed (merge already landed)");
+        let result = match &m.after {
+            AfterMove::Merged { ran } => crate::transition::execute_transition_except(
+                &m.project,
+                &m.project_name,
+                &m.task,
+                &m.body,
+                &m.workflow,
+                &m.from,
+                &m.to,
+                ran,
+            ),
+            AfterMove::TerminalEdge => crate::transition::execute_terminal_edge_actions(
+                &m.project,
+                &m.project_name,
+                &m.task,
+                &m.body,
+                &m.workflow,
+                &m.from,
+                &m.to,
+            ),
+        };
+        if let Err(e) = result {
+            tracing::warn!(task = %m.task.id, error = %e, "accept cleanup failed (the task already moved)");
         }
     }
 }
@@ -647,6 +695,85 @@ pub fn review_layout_state(project_name: &str) -> Result<Vec<ReviewSlotLayout>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- accept along an edge that doesn't merge -----------------------------
+
+    /// An accept edge that deploys instead of merging: `review -> done` runs
+    /// `command` in the assigned workspace's worktree.
+    fn deploy_fixture(command: &str) -> (crate::test_lock::IsolatedHome, tempfile::TempDir) {
+        let home = crate::test_lock::isolated_home();
+        let work = tempfile::tempdir().unwrap();
+        let mut project = crate::transition::fixture_project();
+        project.machines[0].work_dir = work.path().to_path_buf();
+        project.workspaces = vec![shelbi_core::WorkspaceSpec {
+            name: "alpha".into(),
+            machine: project.machines[0].name.clone(),
+            tags: Vec::new(),
+            slot: None,
+        }];
+        std::fs::create_dir_all(work.path().join(".shelbi/wt/alpha")).unwrap();
+        shelbi_state::save_project(&project).unwrap();
+        let wf_dir = shelbi_state::workflows_dir("fixture").unwrap();
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(
+            wf_dir.join("deploy.yaml"),
+            format!(
+                "name: deploy\n\
+                 statuses:\n\
+                 \x20 - {{ id: in-progress, owner: agent, agent: developer }}\n\
+                 \x20 - {{ id: review, owner: user }}\n\
+                 \x20 - {{ id: done, owner: user }}\n\
+                 transitions:\n\
+                 \x20 - {{ from: review, to: done, run: [{command:?}] }}\n"
+            ),
+        )
+        .unwrap();
+        let store = shelbi_state::issue_store_for("fixture").unwrap();
+        let mut issue = shelbi_state::NewIssue::new("t", "t", Column::review(), "body");
+        issue.workflow = Some("deploy".into());
+        store.add(issue).unwrap();
+        store
+            .set_fields(
+                "t",
+                shelbi_state::IssueFields {
+                    assigned_to: Some(Some("alpha".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        (home, work)
+    }
+
+    fn column_of(id: &str) -> Column {
+        shelbi_state::issue_store_for("fixture")
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .task
+            .column
+    }
+
+    #[test]
+    fn accept_runs_a_deploy_edge_before_moving_the_task() {
+        let (_home, work) = deploy_fixture("echo \"$SHELBI_TASK\" > deployed");
+
+        approve_review_task("fixture", "t").unwrap().run();
+
+        assert_eq!(column_of("t"), Column::done());
+        let deployed = std::fs::read_to_string(work.path().join(".shelbi/wt/alpha/deployed"));
+        assert_eq!(deployed.unwrap().trim(), "t");
+    }
+
+    #[test]
+    fn a_failed_deploy_leaves_the_accepted_task_in_review() {
+        let (_home, _work) = deploy_fixture("echo nope >&2; exit 3");
+
+        let err = approve_review_task("fixture", "t").err().expect("the deploy fails");
+
+        assert!(err.to_string().contains("nope"), "{err}");
+        assert_eq!(column_of("t"), Column::review());
+    }
 
     // -- diff pane command construction -------------------------------------
 

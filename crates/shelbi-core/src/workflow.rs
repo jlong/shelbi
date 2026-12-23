@@ -340,6 +340,28 @@ impl Workflow {
             .contains(&TransitionAction::Merge)
     }
 
+    /// The declared `from -> to` edge when a hand move across it runs the whole
+    /// edge although it doesn't merge: the edge leads into a done or archived
+    /// status, declares no `merge`, and has something to run (an action, a
+    /// `run:` command or a `ready:` probe).
+    ///
+    /// A move made by hand (`shelbi issue move`, a board drag, Accept) only
+    /// fires an edge's actions when the edge merges, or when it lands the card
+    /// in a terminal status: canceling a card closes its PR and deletes its
+    /// branch, and an accept can run a deploy. A merge edge is `None` here,
+    /// because the gated merge already runs it in full.
+    pub fn non_merge_terminal_edge(&self, from: &str, to: &str) -> Option<&Transition> {
+        let edge = self.transition(from, to)?;
+        let terminal = matches!(
+            self.status(to).map(|s| s.category),
+            Some(StatusCategory::Done | StatusCategory::Archived)
+        );
+        let runs_something =
+            !edge.actions.is_empty() || !edge.run.is_empty() || edge.ready.is_some();
+        (terminal && runs_something && !edge.actions.contains(&TransitionAction::Merge))
+            .then_some(edge)
+    }
+
     /// All outgoing edges from `from` that fire `merge`. The orchestrator
     /// uses this to ask "if I'm in status X, is there a merge target I
     /// should be probing toward?" — useful for the dry-run preview and
@@ -1608,7 +1630,9 @@ pub struct Transition {
     /// `$SHELBI_WORKTREE` / `$SHELBI_MACHINE` exported. They compose with —
     /// and run after — this edge's git [`actions`](Self::actions); a
     /// non-zero exit short-circuits the edge just as a failing action does.
-    /// Teardown is expressed as the `run:` of an exit transition; there is
+    /// On a hand move along a [non-merge terminal
+    /// edge](Workflow::non_merge_terminal_edge) they run first instead, and
+    /// gate the move. Teardown is expressed as the `run:` of an exit transition; there is
     /// no separate teardown hook. Empty (omitted on the wire) means no
     /// commands.
     ///
@@ -2668,6 +2692,45 @@ statuses:
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn non_merge_terminal_edge_picks_the_edges_a_hand_move_runs_in_full() {
+        let wf = task_workflow();
+        // Canceling runs `close_pr` and `delete_branch`.
+        for from in ["in-progress", "review"] {
+            let edge = wf
+                .non_merge_terminal_edge(from, "canceled")
+                .expect("cancel edge runs in full");
+            assert_eq!(
+                edge.actions,
+                vec![TransitionAction::ClosePr, TransitionAction::DeleteBranch]
+            );
+        }
+        // The accept edge merges, so the gated merge runs it instead.
+        assert!(wf.non_merge_terminal_edge("review", "done").is_none());
+        // A handoff isn't terminal: a hand move there still runs nothing.
+        assert!(wf.non_merge_terminal_edge("in-progress", "review").is_none());
+        // An undeclared edge has nothing to run.
+        assert!(wf.non_merge_terminal_edge("todo", "canceled").is_none());
+
+        // A `run:`-only accept edge (approve, then deploy) runs too, and an
+        // edge that declares nothing at all doesn't.
+        let wf = Workflow::from_yaml_str(
+            "name: deploy\n\
+             statuses:\n\
+             \x20 - { id: todo, category: ready, owner: agent, agent: orchestrator }\n\
+             \x20 - { id: review, category: handoff, owner: user }\n\
+             \x20 - { id: done, category: done, owner: user }\n\
+             \x20 - { id: canceled, category: archived, owner: user }\n\
+             transitions:\n\
+             \x20 - { from: review, to: done, run: [./deploy.sh] }\n\
+             \x20 - { from: review, to: canceled }\n",
+        )
+        .unwrap();
+        let edge = wf.non_merge_terminal_edge("review", "done").expect("deploy edge");
+        assert_eq!(edge.run, vec!["./deploy.sh".to_string()]);
+        assert!(wf.non_merge_terminal_edge("review", "canceled").is_none());
     }
 
     #[test]

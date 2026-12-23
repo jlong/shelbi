@@ -144,7 +144,7 @@ is also a command you can run by hand: see [`shelbi action`](/docs/cli/action).
 | `to` | string | yes | — | Status `id` the task moves into. Must be a declared status. |
 | `actions` | list of [action](#actions) | no | `[]` | Ordered git side-effects to run on this edge. Failures short-circuit the rest. |
 | `target` | string | no | resolved `base_branch` | Overrides where `merge` / `open_pr` land for this edge only. Supports `{{var}}` placeholders resolved from task params. |
-| `run` | list of string | no | `[]` | Ordered [shell commands](#run-ready-and-teardown) to run on this edge, in the task's worktree. Compose with — and run *after* — this edge's `actions`. |
+| `run` | list of string | no | `[]` | Ordered [shell commands](#run-ready-and-teardown) to run on this edge, in the task's worktree. Compose with — and run *after* — this edge's `actions`, except on a [hand move into done or canceled](#moving-a-card-by-hand) that doesn't merge, where they run first. |
 | `ready` | string | no | — | Shell command polled until it exits 0 (or `ready_timeout` elapses) after `run`. Confirms a launched server is up. |
 | `ready_timeout` | duration (seconds) | no | `90` | How long to poll `ready` before failing the edge. Ignored when `ready` is unset. |
 | `url` | string | no | — | Reviewable URL for a server this edge's `run:` starts (`$PORT` / `$SLOT` substituted). Used by Open Browser when the workflow has no [`review.url`](#review). |
@@ -169,6 +169,31 @@ transitions:
     target: develop            # this edge merges into develop, not base_branch
     actions: [push_branch, merge]
 ```
+
+### Moving a card by hand
+
+The worker's handoff runs every edge it crosses. A move you make yourself, with
+`shelbi issue move`, a drag on the board or Accept, runs an edge only when it
+lands somewhere final:
+
+- **An edge that merges** runs in full. Its actions before `merge` and the
+  merge itself go first; if any fails, the card stays where it was. The rest of
+  its actions and its `run:` commands follow the move.
+- **An edge into a done or archived status that doesn't merge** (canceling a
+  card, or an accept that deploys) also runs in full. Its `run:` commands and
+  `ready:` probe go first, and a failure leaves the card where it was, with
+  the error. Its actions, such as `close_pr` and `delete_branch`, run after the
+  move.
+- **Any other edge** runs nothing. Dragging a card to review doesn't push or
+  open a PR; that belongs to the worker's handoff.
+
+`delete_branch` on an edge that doesn't merge keeps a branch whose commits
+exist nowhere else: on no other branch, remote branch or tag. It leaves a
+comment on the issue saying so, and you can delete the branch yourself once you
+no longer need those commits.
+
+To move a card without running its edge, pass `--skip-transition-actions` to
+`shelbi issue move`.
 
 ### Work with no branch
 
@@ -206,7 +231,10 @@ server, warm a cache — and undo it on exit.
 - **`run`** is a list of commands executed in order, in the task's worktree,
   on the assigned workspace's machine (host-routed over SSH for remote
   machines). They run **after** this edge's git `actions`, sharing the same
-  short-circuit contract: the first non-zero exit aborts the edge.
+  short-circuit contract: the first non-zero exit aborts the edge. On a
+  [hand move](#moving-a-card-by-hand) into a done or archived status along an
+  edge that doesn't merge, they run **before** the move instead, so a failed
+  deploy keeps the card where it was.
 - **`ready`** is a single command polled until it exits 0, after `run`
   finishes. Use it to block until a server the `run` step launched actually
   answers. `ready_timeout` (seconds, default `90`) caps the wait; a timeout

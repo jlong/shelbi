@@ -87,6 +87,10 @@ pub enum DeleteOutcome {
     /// [`DeleteOutcome::Skipped`], which touches nothing: on the accept path a
     /// held review branch must still leave `origin/<branch>` gone.
     RemoteDeletedLocalDeferred { workspace: String },
+    /// The branch holds `commits` commits that no other branch, remote branch
+    /// or tag reaches, so deleting it would lose them: nothing was touched.
+    /// Only [`delete_branch_keeping_only_copy`] reports this.
+    KeptOnlyCopy { commits: usize },
     /// Branch wasn't present in either location — there was nothing to do.
     NotPresent,
 }
@@ -105,6 +109,7 @@ impl DeleteOutcome {
             DeleteOutcome::RemoteDeletedLocalDeferred { workspace } => {
                 format!("remote-deleted-local-deferred:{workspace}")
             }
+            DeleteOutcome::KeptOnlyCopy { commits } => format!("kept:only-copy:commits={commits}"),
             DeleteOutcome::NotPresent => "not-present".to_string(),
         }
     }
@@ -1821,6 +1826,25 @@ pub fn close_pr(project: &Project, task: &Issue) -> Result<Option<u64>> {
 ///   task's branch stayed on origin forever (`gh` warned `cannot delete
 ///   branch … used by worktree` and the whole delete no-op'd).
 pub fn delete_branch(project: &Project, task: &Issue) -> Result<DeleteOutcome> {
+    delete_branch_with(project, task, false)
+}
+
+/// [`delete_branch`], unless the branch holds the only copy of some commits:
+/// commits that no other branch, remote branch or tag reaches. Then nothing is
+/// deleted and the outcome is [`DeleteOutcome::KeptOnlyCopy`].
+///
+/// For an edge that deletes a branch without merging it first (canceling a
+/// card), where the branch's commits may exist nowhere else. A merge edge uses
+/// [`delete_branch`]: a squash merge leaves the branch's commits reachable from
+/// nothing but the branch, though their change is on the target.
+///
+/// When origin has the branch it's fetched first, so commits pushed from
+/// another machine count. A check that can't finish keeps the branch.
+pub fn delete_branch_keeping_only_copy(project: &Project, task: &Issue) -> Result<DeleteOutcome> {
+    delete_branch_with(project, task, true)
+}
+
+fn delete_branch_with(project: &Project, task: &Issue, keep_only_copy: bool) -> Result<DeleteOutcome> {
     let branch = require_branch(task)?;
 
     let holder = workspace_holding_branch(project, &branch)?;
@@ -1854,6 +1878,13 @@ pub fn delete_branch(project: &Project, task: &Issue) -> Result<DeleteOutcome> {
         hosting_at(project, &dir).has_origin() && remote_branch_exists(&host, &wt, &branch)?;
     if !local_present && !remote_present {
         return Ok(DeleteOutcome::NotPresent);
+    }
+
+    if keep_only_copy {
+        let commits = commits_only_on_branch(&host, &wt, &branch, local_present, remote_present)?;
+        if commits > 0 {
+            return Ok(DeleteOutcome::KeptOnlyCopy { commits });
+        }
     }
 
     if remote_present {
@@ -1899,6 +1930,70 @@ pub fn delete_branch(project: &Project, task: &Issue) -> Result<DeleteOutcome> {
     }
 
     Ok(DeleteOutcome::Deleted)
+}
+
+/// How many commits on `branch` (the hub's ref and origin's) no other branch,
+/// remote branch or tag reaches: the commits deleting the branch would lose.
+///
+/// Origin's copy is fetched into `refs/remotes/origin/<branch>` first. A
+/// worktree's detached `HEAD` doesn't count as a copy: it moves on with the
+/// workspace's next issue.
+fn commits_only_on_branch(
+    host: &Host,
+    wt: &str,
+    branch: &str,
+    local_present: bool,
+    remote_present: bool,
+) -> Result<usize> {
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    if remote_present {
+        let refspec = format!("+refs/heads/{branch}:{remote_ref}");
+        let out = run_in_dir(host, wt, &["git", "fetch", "--quiet", "origin", &refspec])?;
+        if !out.status.success() {
+            return Err(Error::Command {
+                cmd: format!("git -C {wt} fetch origin {refspec}"),
+                status: out.status.to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+    }
+    let mut tips = Vec::new();
+    if local_present {
+        tips.push(format!("refs/heads/{branch}"));
+    }
+    if remote_present {
+        tips.push(remote_ref);
+    }
+    if tips.is_empty() {
+        return Ok(0);
+    }
+    // `--exclude` takes the short name for `--branches` / `--remotes`, and
+    // applies only to the option right after it. A ref name can't hold a glob
+    // character, so the branch name matches only itself.
+    let not_local = format!("--exclude={branch}");
+    let not_remote = format!("--exclude=origin/{branch}");
+    let mut argv = vec!["git", "rev-list", "--count"];
+    argv.extend(tips.iter().map(String::as_str));
+    argv.extend([
+        "--not",
+        &not_local,
+        "--branches",
+        &not_remote,
+        "--remotes",
+        "--tags",
+    ]);
+    let out = run_in_dir(host, wt, &argv)?;
+    if !out.status.success() {
+        return Err(Error::Command {
+            cmd: format!("git -C {wt} {}", argv[1..].join(" ")),
+            status: out.status.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().parse().map_err(|_| {
+        Error::Other(format!("git rev-list --count printed `{}`, not a count", text.trim()))
+    })
 }
 
 fn deferred_multi_parent_child_needing_branch(
@@ -2863,6 +2958,100 @@ mod tests {
         // Idempotent — second call sees nothing to do.
         let again = delete_branch(&project, &task_on_branch("t", "feature")).unwrap();
         assert!(matches!(again, DeleteOutcome::NotPresent), "{again:?}");
+    }
+
+    /// Commit a new file on `branch` in `repo` (checked out, then back to main).
+    fn commit_on(repo: &std::path::Path, branch: &str, file: &str) {
+        run_git(repo, &["checkout", "-q", branch]);
+        std::fs::write(repo.join(file), "work\n").unwrap();
+        run_git(repo, &["add", file]);
+        run_git(repo, &["commit", "-q", "-m", file]);
+        run_git(repo, &["checkout", "-q", "main"]);
+    }
+
+    #[test]
+    fn keeping_delete_keeps_a_branch_holding_the_only_copy_of_its_commits() {
+        let _home = crate::test_lock::isolated_home();
+        let (_tmp, _remote, local) = fixture_repo_with_origin();
+        commit_on(&local, "feature", "a.txt");
+        commit_on(&local, "feature", "b.txt");
+        run_git(&local, &["push", "-q", "origin", "feature"]);
+        let project = project_with_workspace(&local, "never-spawned");
+        let wt = local.to_string_lossy().into_owned();
+
+        let out = delete_branch_keeping_only_copy(&project, &task_on_branch("t", "feature"))
+            .unwrap();
+
+        // Origin's copy is the same branch, so it doesn't count as elsewhere.
+        assert_eq!(out, DeleteOutcome::KeptOnlyCopy { commits: 2 });
+        assert_eq!(out.as_line(), "kept:only-copy:commits=2");
+        assert!(local_branch_exists(&Host::Local, &wt, "feature").unwrap());
+        assert!(remote_branch_exists(&Host::Local, &wt, "feature").unwrap());
+    }
+
+    #[test]
+    fn keeping_delete_counts_commits_only_origin_has() {
+        // Pushed from another clone: the hub's own refs have never seen them.
+        let _home = crate::test_lock::isolated_home();
+        let (tmp, remote, local) = fixture_repo_with_origin();
+        let other = tmp.path().join("other");
+        run_git(
+            tmp.path(),
+            &["clone", "-q", remote.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        run_git(&other, &["config", "user.email", "test@example.com"]);
+        run_git(&other, &["config", "user.name", "Test"]);
+        run_git(&other, &["checkout", "-q", "feature"]);
+        commit_on(&other, "feature", "remote.txt");
+        run_git(&other, &["push", "-q", "origin", "feature"]);
+        let project = project_with_workspace(&local, "never-spawned");
+
+        let out = delete_branch_keeping_only_copy(&project, &task_on_branch("t", "feature"))
+            .unwrap();
+
+        assert_eq!(out, DeleteOutcome::KeptOnlyCopy { commits: 1 });
+        let wt = local.to_string_lossy().into_owned();
+        assert!(remote_branch_exists(&Host::Local, &wt, "feature").unwrap());
+    }
+
+    #[test]
+    fn keeping_delete_deletes_a_branch_whose_commits_exist_elsewhere() {
+        let _home = crate::test_lock::isolated_home();
+        let (_tmp, _remote, local) = fixture_repo_with_origin();
+        let wt = local.to_string_lossy().into_owned();
+        let project = project_with_workspace(&local, "never-spawned");
+
+        // No commits of its own: everything is on main.
+        let out = delete_branch_keeping_only_copy(&project, &task_on_branch("t", "feature"))
+            .unwrap();
+        assert_eq!(out, DeleteOutcome::Deleted);
+        assert!(!local_branch_exists(&Host::Local, &wt, "feature").unwrap());
+        assert!(!remote_branch_exists(&Host::Local, &wt, "feature").unwrap());
+
+        // Its commits are also on another branch (a child cut from it).
+        run_git(&local, &["branch", "work", "main"]);
+        commit_on(&local, "work", "c.txt");
+        run_git(&local, &["branch", "child", "work"]);
+        let out = delete_branch_keeping_only_copy(&project, &task_on_branch("t", "work"))
+            .unwrap();
+        assert_eq!(out, DeleteOutcome::Deleted);
+        assert!(!local_branch_exists(&Host::Local, &wt, "work").unwrap());
+        assert!(local_branch_exists(&Host::Local, &wt, "child").unwrap());
+    }
+
+    #[test]
+    fn keeping_delete_ignores_a_detached_worktree_at_the_branch_tip() {
+        // A handoff leaves the worker's worktree detached at the tip; it moves
+        // on with its next issue, so it's no copy.
+        let _home = crate::test_lock::isolated_home();
+        let (_tmp, repo) = fixture_repo_with_feature();
+        commit_on(&repo, "feature", "a.txt");
+        let project = project_with_detached_workspace(&repo, "alpha", "feature");
+
+        let out = delete_branch_keeping_only_copy(&project, &task_on_branch("t", "feature"))
+            .unwrap();
+
+        assert_eq!(out, DeleteOutcome::KeptOnlyCopy { commits: 1 });
     }
 
     #[test]
