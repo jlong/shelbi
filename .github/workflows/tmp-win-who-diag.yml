@@ -9,9 +9,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        child: [msys, native]
-        pause: [0, 1500]
-        shard: [1, 2]
+        include:
+          - { child: native, pause: 0, fix: without, shard: 1 }
+          - { child: native, pause: 0, fix: without, shard: 2 }
+          - { child: native, pause: 0, fix: without, shard: 3 }
+          - { child: native, pause: 1500, fix: without, shard: 1 }
+          - { child: msys, pause: 1500, fix: with, shard: 1 }
+          - { child: msys, pause: 1500, fix: with, shard: 2 }
+          - { child: msys, pause: 1500, fix: with, shard: 3 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +28,7 @@ jobs:
           save-if: false
       - run: git config --global core.autocrlf false
       - name: Take the fix out
+        if: matrix.fix == 'without'
         run: git checkout 7247a8a4 -- crates/shelbi-session/src
       - name: Loop
         shell: bash
@@ -31,7 +37,7 @@ jobs:
           DIAG_PAUSE_MS: ${{ matrix.pause }}
         run: |
           if [ ${{ matrix.child }} = native ]; then
-            exe=$(cargo test -p shelbi-session --test diag_resize --no-run 2>&1 | tee /dev/stderr | sed -n 's/.*(\(target[^)]*exe\)).*/\1/p' | tr '\\' '/' | tail -1)
+            exe=$(cargo test -p shelbi-session --test diag_resize --no-run 2>&1 | sed -n 's/.*(\(target[^)]*exe\)).*/\1/p' | tr '\\' '/' | tail -1)
             export DIAG_NATIVE_EXE="$(cygpath -w "$PWD/$exe")"; echo "native: $DIAG_NATIVE_EXE"
           fi
           cargo test -p shelbi-tui --lib diag_restored -- --ignored --nocapture
