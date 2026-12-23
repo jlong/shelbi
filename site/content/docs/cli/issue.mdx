@@ -283,11 +283,15 @@ must match exactly. An issue pinned to a workflow with no YAML on disk falls
 back to the built-in `default` (with a warning), so projects keep moving while
 the workflows directory is empty.
 
-Moving across an edge that declares
-[transition actions](/docs/configuration/workflow#actions) runs them. A `merge`
+A move runs the edge's [transition actions](/docs/configuration/workflow#actions)
+when the edge merges or lands the issue in a done or archived status. A `merge`
 action is gated: the branch is merged before the card moves, and a failed merge
-leaves the issue where it was. A move into `in_progress` also cuts the issue's
-branch on the hub first.
+leaves the issue where it was. On an edge into done or canceled that doesn't
+merge, the `run:` commands go first and a failure leaves the issue where it was;
+`close_pr` and `delete_branch` follow the move, and a branch whose commits exist
+nowhere else is kept. See
+[moving a card by hand](/docs/configuration/workflow#moving-a-card-by-hand). A
+move into `in_progress` also cuts the issue's branch on the hub first.
 
 A move from active work to review pushes the assigned workspace's branch to
 `origin` first, over SSH when the workspace is on another machine. If the branch

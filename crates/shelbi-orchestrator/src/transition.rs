@@ -307,6 +307,95 @@ pub fn execute_transition_except(
         .map_err(|(_, e)| e)
 }
 
+/// Run the `from -> to` edge's `run:` commands and `ready:` probe, and nothing
+/// else: the half of a non-merge terminal edge that gates a hand move (see
+/// [`Workflow::non_merge_terminal_edge`]). A failure means the card must stay
+/// where it is. A no-op for an edge with no commands.
+pub fn run_edge_commands(
+    project: &Project,
+    task: &Issue,
+    workflow: &Workflow,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    match workflow.transition(from, to) {
+        Some(edge) if !edge.run.is_empty() || edge.ready.is_some() => {
+            run_shell_commands(project, task, edge)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Fire the `from -> to` edge's git actions, in order, after a hand move has
+/// landed the card in a done or archived status along an edge that doesn't
+/// merge ([`Workflow::non_merge_terminal_edge`]). Its `run:` commands already
+/// ran before the move ([`run_edge_commands`]), so they don't run here.
+///
+/// `delete_branch` keeps a branch that holds the only copy of some commits
+/// ([`actions::delete_branch_keeping_only_copy`]), and says so on the issue: a
+/// comment, plus a `branch-kept` line on `events.log`. Short-circuits on the
+/// first failing action, like every edge.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_terminal_edge_actions(
+    project: &Project,
+    project_name: &str,
+    task: &Issue,
+    task_body: &str,
+    workflow: &Workflow,
+    from: &str,
+    to: &str,
+) -> Result<Vec<ActionOutcome>> {
+    let target = resolve_effective_target(workflow, task, from, to)?;
+    let mut outcomes = Vec::new();
+    for &action in workflow.actions_for_transition(from, to) {
+        let line = match action {
+            TransitionAction::DeleteBranch => {
+                let outcome = actions::delete_branch_keeping_only_copy(project, task)?;
+                if let actions::DeleteOutcome::KeptOnlyCopy { commits } = outcome {
+                    note_kept_branch(project_name, task, commits);
+                }
+                outcome.as_line()
+            }
+            // `non_merge_terminal_edge` never hands over a merge edge; the
+            // gated merge runs those.
+            TransitionAction::Merge => continue,
+            _ => run_action(project, project_name, task, task_body, action, target.as_deref())?,
+        };
+        tracing::info!(task = %task.id, action = %action, line = %line, "terminal edge action fired");
+        outcomes.push(ActionOutcome { action, line });
+    }
+    Ok(outcomes)
+}
+
+/// Tell the issue's readers that its branch was kept, and why. Best effort:
+/// the branch is safe either way.
+fn note_kept_branch(project_name: &str, task: &Issue, commits: usize) {
+    let branch = task.branch.as_deref().unwrap_or_default();
+    if let Err(e) = shelbi_state::append_branch_kept_event(project_name, &task.id, branch, commits)
+    {
+        tracing::warn!(task = %task.id, error = %e, "append_branch_kept_event failed");
+    }
+    let body = kept_branch_comment(branch, commits);
+    match shelbi_state::issue_store_for(project_name).and_then(|s| s.add_comment(&task.id, &body)) {
+        Ok(_) => {}
+        Err(e) => tracing::warn!(task = %task.id, error = %e, "couldn't comment that the branch was kept"),
+    }
+}
+
+/// The comment left on an issue whose branch was kept.
+fn kept_branch_comment(branch: &str, commits: usize) -> String {
+    let what = if commits == 1 {
+        "1 commit that exists".to_string()
+    } else {
+        format!("{commits} commits that exist")
+    };
+    format!(
+        "Shelbi kept the branch `{branch}`: it has {what} nowhere else, so deleting it \
+         would lose them. Delete it yourself once you no longer need them \
+         (`git branch -D {branch}`, and `git push origin --delete {branch}` if it's on origin)."
+    )
+}
+
 /// Which transition action failed, paired with the error it raised — the
 /// error half of [`execute_transition_reporting`]. `action` is `None` when the
 /// failure came from target resolution or a `run:`/`ready:` shell command
@@ -709,6 +798,72 @@ transitions:
 "#
         );
         Workflow::from_yaml_str(&yaml).expect("workflow parses")
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn a_cancel_keeps_a_branch_with_unique_commits_and_says_so_on_the_issue() {
+        let _home = crate::test_lock::isolated_home();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+        git(repo, &["init", "-q", "-b", "main", "."]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Test"]);
+        git(repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(repo, &["checkout", "-q", "-b", "shelbi/t"]);
+        git(repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        git(repo, &["checkout", "-q", "main"]);
+
+        let mut project = bare_project();
+        project.repo = repo.to_string_lossy().into_owned();
+        project.machines[0].work_dir = repo.to_path_buf();
+        shelbi_state::save_project(&project).unwrap();
+        let store = shelbi_state::issue_store_for("fixture").unwrap();
+        store
+            .add(shelbi_state::NewIssue::new("t", "t", shelbi_core::Column::review(), "body"))
+            .unwrap();
+
+        let wf = Workflow::from_yaml_str(
+            r#"
+name: task
+statuses:
+  - { id: review,   category: handoff,  owner: user }
+  - { id: canceled, category: archived, owner: user }
+transitions:
+  - { from: review, to: canceled, actions: [delete_branch] }
+"#,
+        )
+        .unwrap();
+        let task = bare_task("t");
+        let out =
+            execute_terminal_edge_actions(&project, "fixture", &task, "body", &wf, "review", "canceled")
+                .unwrap();
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].line, "kept:only-copy:commits=1");
+        git(repo, &["rev-parse", "--verify", "--quiet", "refs/heads/shelbi/t"]);
+        let comments = store.list_comments("t").unwrap();
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert!(
+            comments[0].body.starts_with("Shelbi kept the branch `shelbi/t`: it has 1 commit that exists nowhere else"),
+            "{}",
+            comments[0].body
+        );
+        let events = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+        assert!(
+            events.contains(
+                " project=fixture branch-kept task=t branch=shelbi/t commits=1 reason=only-copy"
+            ),
+            "{events}"
+        );
     }
 
     #[test]

@@ -16,14 +16,22 @@
 //! 3. An edge that declares `merge` runs its gated merge (the pre-merge prefix
 //!    plus `merge`). A failure aborts here: nothing is written and the issue
 //!    stays where it was.
-//! 4. A move from active work to a handoff status (`in-progress -> review`)
+//! 4. An edge into a done or archived status that doesn't merge (canceling a
+//!    card, an accept that deploys) runs its `run:` commands and `ready:`
+//!    probe. A failure aborts here, like a failed merge.
+//! 5. A move from active work to a handoff status (`in-progress -> review`)
 //!    pushes the assigned workspace's branch, so what is handed off is on
 //!    origin. A failure aborts here too.
-//! 5. Write the status and append the move event (an event that can't be
+//! 6. Write the status and append the move event (an event that can't be
 //!    appended rolls the status back), then record the move's effect on the
 //!    card's Zen demotion.
-//! 6. Fire the merge edge's remaining actions (`delete_branch`, `run:` /
-//!    `ready:`), best-effort — the move already landed.
+//! 7. Fire the edge's remaining actions, best-effort — the move already
+//!    landed: a merge edge's (`delete_branch`, `run:` / `ready:`), or a
+//!    non-merge terminal edge's git actions (`close_pr`, a `delete_branch`
+//!    that keeps a branch holding the only copy of its commits).
+//!
+//! Any other edge's actions don't run on a hand move: dragging a card to
+//! review doesn't open a PR. Those belong to the worker's ready-marker handoff.
 //!
 //! This function never prints: a caller's surface may be a full-screen TUI.
 //! Non-fatal conditions are handed to the `warn` callback as they occur and
@@ -77,6 +85,14 @@ pub trait TransitionRunner {
         edge: &TransitionEdge<'_>,
         skip: &[TransitionAction],
     ) -> Result<Vec<ActionOutcome>>;
+
+    /// Run a non-merge terminal edge's `run:` commands and `ready:` probe,
+    /// before the move is written ([`super::run_edge_commands`]).
+    fn edge_commands(&self, edge: &TransitionEdge<'_>) -> Result<()>;
+
+    /// After a move along a non-merge terminal edge lands, fire the edge's git
+    /// actions ([`super::execute_terminal_edge_actions`]).
+    fn terminal_actions(&self, edge: &TransitionEdge<'_>) -> Result<Vec<ActionOutcome>>;
 
     /// Before an active→handoff move is written, put the assigned workspace's
     /// branch on origin, where the review checkout, the Zen probe and the PR
@@ -138,6 +154,22 @@ impl TransitionRunner for GitTransitionRunner {
         )
     }
 
+    fn edge_commands(&self, edge: &TransitionEdge<'_>) -> Result<()> {
+        super::run_edge_commands(edge.project, &edge.issue.task, edge.workflow, edge.from, edge.to)
+    }
+
+    fn terminal_actions(&self, edge: &TransitionEdge<'_>) -> Result<Vec<ActionOutcome>> {
+        super::execute_terminal_edge_actions(
+            edge.project,
+            edge.project_name,
+            &edge.issue.task,
+            &edge.issue.body,
+            edge.workflow,
+            edge.from,
+            edge.to,
+        )
+    }
+
     fn publish_branch(&self, edge: &TransitionEdge<'_>) -> Result<()> {
         crate::poller::publish_branch_for_hand_move(edge.project, edge.workflow, &edge.issue.task)
             .map_err(Error::Other)
@@ -195,6 +227,9 @@ pub enum MoveWarning {
     /// The merge landed and the issue moved, but a remaining edge action
     /// (`delete_branch`, a `run:` command) failed.
     PostMergeCleanup { id: String, error: Error },
+    /// The issue moved into a done or archived status, but one of the edge's
+    /// actions after the move (`close_pr`, `delete_branch`) failed.
+    EdgeCleanup { id: String, to: String, error: Error },
     /// The move landed, but its effect on the card's Zen demotion couldn't be
     /// saved, so Zen may treat the card as if the move hadn't happened.
     ZenDemotion { id: String, error: Error },
@@ -210,6 +245,10 @@ impl fmt::Display for MoveWarning {
             MoveWarning::PostMergeCleanup { id, error } => write!(
                 f,
                 "post-merge cleanup for `{id}` failed (merge already landed): {error}"
+            ),
+            MoveWarning::EdgeCleanup { id, to, error } => write!(
+                f,
+                "`{id}` moved to `{to}`, but the edge's cleanup failed: {error}"
             ),
             MoveWarning::ZenDemotion { id, error } => write!(
                 f,
@@ -233,6 +272,14 @@ pub enum MoveError {
     BranchCut(Error),
     /// The edge's gated merge failed. Nothing merged, nothing written.
     Merge {
+        id: String,
+        from: String,
+        to: String,
+        error: Box<Error>,
+    },
+    /// A `run:` command or `ready:` probe on an edge into a done or archived
+    /// status failed. Nothing written.
+    Run {
         id: String,
         from: String,
         to: String,
@@ -271,6 +318,16 @@ impl fmt::Display for MoveError {
                 f,
                 "merge for `{id}` failed; leaving it in `{from}` \
                  (NOT advancing to `{to}`): {error}"
+            ),
+            MoveError::Run {
+                id,
+                from,
+                to,
+                error,
+            } => write!(
+                f,
+                "`{id}` stays in `{from}`: the `{from} -> {to}` edge's command failed: \
+                 {error}. To move it without running the edge, add --skip-transition-actions"
             ),
             MoveError::Push { id, from, error } => write!(
                 f,
@@ -370,6 +427,15 @@ pub fn move_issue_with(
             .actions_for_transition(&from_status, &to_status)
             .contains(&TransitionAction::Merge);
 
+    // A move into a done or archived status runs the whole edge, merge or not:
+    // canceling closes the PR and deletes the branch, and an accept can deploy.
+    // (A merge edge is the gated merge's, above.)
+    let terminal_edge = !skip_transition_actions
+        && column != tf.task.column
+        && workflow
+            .non_merge_terminal_edge(&from_status, &to_status)
+            .is_some();
+
     // Lifecycle hook: a move INTO `in_progress` cuts the issue's branch on
     // the hub (with depends_on awareness — see `crate::lifecycle`) and
     // persists `branch:` onto the issue. Skip when the destination matches the
@@ -416,6 +482,34 @@ pub fn move_issue_with(
                 error: Box::new(error),
             })?;
         Some((project_yaml, merge))
+    } else {
+        None
+    };
+
+    // The terminal edge's `run:` commands gate the move, as a merge does: a
+    // failed deploy leaves the card where it was, with the error.
+    let terminal = if terminal_edge {
+        let project_yaml = shelbi_state::load_project(project).map_err(MoveError::LoadProject)?;
+        let edge = TransitionEdge {
+            project: &project_yaml,
+            project_name: project,
+            issue: &tf,
+            workflow: &workflow,
+            from: &from_status,
+            to: &to_status,
+        };
+        let has_commands = workflow
+            .transition(&from_status, &to_status)
+            .is_some_and(|t| !t.run.is_empty() || t.ready.is_some());
+        if has_commands {
+            runner.edge_commands(&edge).map_err(|error| MoveError::Run {
+                id: id.to_string(),
+                from: from_status.clone(),
+                to: to_status.clone(),
+                error: Box::new(error),
+            })?;
+        }
+        Some(project_yaml)
     } else {
         None
     };
@@ -538,6 +632,31 @@ pub fn move_issue_with(
             }
         }
         merge = gated_merge;
+    }
+
+    // The terminal edge's git actions (`close_pr`, `delete_branch`), after the
+    // move. Best-effort, like a merge edge's cleanup.
+    if let (Some(project_yaml), Some(_)) = (terminal, &moved) {
+        if !workflow
+            .actions_for_transition(&from_status, &to_status)
+            .is_empty()
+        {
+            let edge = TransitionEdge {
+                project: &project_yaml,
+                project_name: project,
+                issue: &tf,
+                workflow: &workflow,
+                from: &from_status,
+                to: &to_status,
+            };
+            if let Err(error) = runner.terminal_actions(&edge) {
+                warn(MoveWarning::EdgeCleanup {
+                    id: id.to_string(),
+                    to: to_status.clone(),
+                    error,
+                });
+            }
+        }
     }
 
     Ok(MoveOutcome {

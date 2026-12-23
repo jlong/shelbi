@@ -2535,6 +2535,37 @@ pub fn append_issue_comment_event(
     }
 }
 
+/// Append a kept-branch notice to `~/.shelbi/events.log`:
+///
+/// ```text
+/// <rfc3339> project=<p> branch-kept task=<id> branch=<branch> commits=<n> reason=only-copy
+/// ```
+///
+/// Emitted when an edge into a done or archived status that doesn't merge
+/// (canceling a card) would have deleted a branch holding the only copy of
+/// `commits` commits, and kept it instead. The verb leads, after the project
+/// scope, so the activity feed doesn't read it as a status transition.
+pub fn append_branch_kept_event(
+    project: &str,
+    task_id: &str,
+    branch: &str,
+    commits: usize,
+) -> Result<()> {
+    let ts = Utc::now().to_rfc3339();
+    let body = format!(
+        "project={} branch-kept task={} branch={} commits={commits} reason=only-copy",
+        sanitize_field(project),
+        sanitize_field(task_id),
+        sanitize_reason(branch),
+    );
+    let line = format!("{ts} {body}");
+    match append_event_line(&line) {
+        Ok(()) => Ok(()),
+        Err(e) if is_permission_denied(&e) => emit_event_body(&body),
+        Err(e) => Err(e),
+    }
+}
+
 /// Append a non-interactive `task edit` event to `~/.shelbi/events.log`:
 ///
 /// ```text
