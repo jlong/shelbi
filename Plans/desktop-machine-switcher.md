@@ -307,7 +307,7 @@ One renderer, `bootstrap::render_machine_screen(machine, status, tab)`, in place
 - **Right list**: "Remote machines": one row per recent machine (2.6), the window's current remote excluded, with **This Mac** first when the window is on a remote.
 - **Picking a local project from a remote window's New tab**: the remote New tab doesn't list local projects. Picking **This Mac** switches the window to local, and the local New tab is one ⌘T away. A ⌥-click or the row's context menu **Open in New Window** opens a new window on that machine instead. This keeps one meaning for a pick ("this window goes there").
 - **Connect to remote** (left column) behaves as the switcher's (3.2).
-- **Open Shell** is local-only: hidden on a remote New tab, and its palette commands are refused on a remote with the reason (open question 6 covers a far shell).
+- **Open Shell** opens on the window's machine (`remote-shells`, 2026-12-23): on a remote it reads "Open Shell (on devbox)", and the palette's three Open shell commands open there too (open question 6).
 - The launch window (`Host::Window`, no project window yet) shows the same "Remote machines" list; picking one opens or raises a window on that machine.
 - New Window (⌘N) from a remote window opens a window **on the same machine** on its New tab. ⌘T adds the New tab to the current machine's set.
 
@@ -350,7 +350,7 @@ On this Mac:
 - Row context menu: Open in New Window, Disconnect (held), Remove from Recents (not held).
 - Empty: with no recent machines the section is just the heading and one line, "Machines you connect to show here.", under it.
 
-On devbox (a remote window's New tab): the left column hides Open Shell; the right panel reads
+On devbox (a remote window's New tab): the left column's Open Shell reads "Open Shell (on devbox)"; the right panel reads
 
 ```
 │  Projects on devbox                                 │
@@ -609,7 +609,7 @@ ms-listing-open ─────────────────────�
 3. **This Mac's dot.** *Recommend: always green; local daemon trouble keeps bootstrap's own screens.*
 4. **Disconnect affordance.** The Figma menu has none. *Recommend: a row context menu plus the palette, no visible button, so the menu stays as drawn.*
 5. **The launch window drops per-project "Recent remote sessions"** for machine rows. *Recommend: yes, for one model in both places; the TUI launch screen keeps sessions.*
-6. **Open Shell on a remote.** *Recommend: local-only for now (refused with the reason on a remote); a far shell over the link is its own feature.*
+6. **Open Shell on a remote.** *Decided and built (`remote-shells`, 2026-12-23): in a window on a remote, every shell opens on that remote.* For a shell on this Mac, switch the window to this Mac. The far side finds the folder and the login shell from its own config, over the relay's `pane` service (`Place`). Shell tabs belong to their machine's tab set, are saved apart from this Mac's (`WindowState::far_shell_tabs`), and keep that machine connected while one is open. Closing one while its machine can't be reached says it's still running there, and ends it on the next connect. Record: `desktop/docs/status/remote-shells.md`.
 7. **The chord.** *Recommend: ⇧⌘M (Ctrl+Shift+M on Linux), free in today's bindings.*
 8. **Two aliases for one box.** *Recommend: show them as two machines for now; a follow-up dedupes recents by `ssh -G` (resolved user, host, port) without touching link keying.*
 9. **The red threshold for a dropped link.** *Recommend: 60s of yellow, then red while still retrying.*
