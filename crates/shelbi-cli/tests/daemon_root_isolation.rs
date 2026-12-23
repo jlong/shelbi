@@ -342,16 +342,13 @@ fn a_signalled_session_records_the_signal_and_its_sender() {
     let session = new_session(&root, "q/ws/sig");
     let host_pid = session_pid(&session);
 
-    // A sender that stays alive past the signal, so its command is resolvable.
-    // The trailing `exit 0` keeps the shell itself the sender on every
-    // `/bin/sh`: bash (Arch's `/bin/sh`) execs the last command of `sh -c`,
-    // which would turn the sender into `sleep 5`.
-    let mut sender = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("kill -TERM {host_pid}; sleep 5; exit 0"))
-        .spawn()
-        .unwrap();
-    let sender_pid = sender.id() as i64;
+    // This process is the sender: it outlives the signal, so its command can be
+    // looked up, and it knows its own name. A `/bin/sh` sender doesn't: macOS
+    // reports the executable that is really running, which there is bash.
+    let sender_pid = std::process::id() as i64;
+    // SAFETY: plain kill(2) on the session host this test started.
+    let rc = unsafe { libc::kill(host_pid, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill {host_pid}: {}", std::io::Error::last_os_error());
 
     let exit = session.join("exit.json");
     assert!(
@@ -361,8 +358,6 @@ fn a_signalled_session_records_the_signal_and_its_sender() {
     );
     let rec: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&exit).unwrap()).unwrap();
-    let _ = sender.kill();
-    let _ = sender.wait();
 
     assert_eq!(rec["signal"], libc::SIGTERM, "{rec}");
     assert_eq!(rec["sender_pid"].as_i64(), Some(sender_pid), "{rec}");
@@ -371,9 +366,12 @@ fn a_signalled_session_records_the_signal_and_its_sender() {
         reason.contains("SIGTERM") && reason.contains(&format!("pid {sender_pid}")),
         "{reason}"
     );
+    // The file name only: Linux records the argv, macOS the executable's path.
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.file_name().unwrap().to_str().unwrap();
     assert!(
-        rec["sender"].as_str().is_some_and(|s| s.starts_with("/bin/sh")),
-        "sender command not resolved: {rec}"
+        rec["sender"].as_str().is_some_and(|s| s.contains(exe)),
+        "sender command not resolved to {exe}: {rec}"
     );
 }
 
