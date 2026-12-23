@@ -196,6 +196,11 @@ fn snapshot_path(project: &str) -> Option<PathBuf> {
         .map(|dir| dir.join(BOARD_SNAPSHOT_FILE))
 }
 
+/// See [`CachedIssueStore::key`].
+fn cache_key(project: &str, snapshot: Option<&Path>) -> String {
+    snapshot.map_or_else(|| project.to_string(), |path| path.to_string_lossy().into_owned())
+}
+
 /// Read and parse the on-disk snapshot. A missing file, an unreadable file, or
 /// a torn/corrupt one (truncated mid-write, invalid JSON) all resolve to
 /// `None` — a cache miss the caller recovers from with a live read, never an
@@ -264,6 +269,10 @@ pub fn seed_board_snapshot_for_test(project: &str, board: &[IssueFile]) {
 pub(crate) struct CachedIssueStore {
     inner: Box<dyn IssueStore>,
     project: String,
+    /// This board's entry in the process cache: its snapshot path, so the same
+    /// project name under two Shelbi homes (one test after another in a
+    /// process) is two boards. The project name when there is no path.
+    key: String,
     cfg: IssueTrackerConfig,
     /// Where the persisted open-board snapshot lives, resolved once at
     /// construction. `None` when the shelbi root can't be resolved — the store
@@ -276,11 +285,13 @@ pub(crate) struct CachedIssueStore {
 
 impl CachedIssueStore {
     pub(crate) fn new(inner: Box<dyn IssueStore>, project: &str, cfg: &IssueTrackerConfig) -> Self {
+        let snapshot = snapshot_path(project);
         Self {
             inner,
             project: project.to_string(),
+            key: cache_key(project, snapshot.as_deref()),
             cfg: cfg.clone(),
-            snapshot: snapshot_path(project),
+            snapshot,
             history: DoneHistoryCache::new(project, cfg),
         }
     }
@@ -292,7 +303,7 @@ impl CachedIssueStore {
     /// blocking sweep). Only a genuinely cold process with no snapshot at all
     /// reads live and publishes, so a CLI one-shot never prints an empty board.
     fn serve_open(&self) -> Result<Vec<IssueFile>> {
-        if let Some((board, stale)) = snapshot(&self.project, TTL) {
+        if let Some((board, stale)) = snapshot(&self.key, TTL) {
             if stale {
                 self.kick_refresh();
             }
@@ -300,15 +311,20 @@ impl CachedIssueStore {
         }
         if let Some(path) = &self.snapshot {
             if let Some(board) = read_tracker_snapshot(path, self.cfg.backend) {
-                seed_stale_from_disk(&self.project, board.clone(), TTL);
+                seed_stale_from_disk(&self.key, board.clone(), TTL);
                 self.kick_refresh();
                 return Ok(board);
             }
         }
-        // Genuinely cold: read live so a one-shot is correct, and publish to
-        // warm the next process (memory + disk).
+        // Genuinely cold: read live so a one-shot is correct.
+        self.read_open()
+    }
+
+    /// Read the open board from the backend and publish it, warming this
+    /// process and the next one (memory + disk).
+    fn read_open(&self) -> Result<Vec<IssueFile>> {
         let board = self.inner.list_open()?;
-        publish(&self.project, board.clone(), self.snapshot.as_deref());
+        publish(&self.key, board.clone(), self.snapshot.as_deref());
         Ok(board)
     }
 
@@ -342,11 +358,12 @@ impl CachedIssueStore {
     /// advancing beats one that renders an error or empties out because GitHub
     /// was slow for a moment.
     fn kick_refresh(&self) {
-        let flag = refresh_flag(&self.project);
+        let flag = refresh_flag(&self.key);
         if flag.swap(true, Ordering::AcqRel) {
             return; // already refreshing
         }
         let project = self.project.clone();
+        let key = self.key.clone();
         let cfg = self.cfg.clone();
         let disk = self.snapshot.clone();
         let thread_flag = Arc::clone(&flag);
@@ -357,7 +374,7 @@ impl CachedIssueStore {
                     // `state=open` for the open board — never the full
                     // `state=all` sweep this cache exists to eliminate.
                     match store.list_open() {
-                        Ok(board) => publish(&project, board, disk.as_deref()),
+                        Ok(board) => publish(&key, board, disk.as_deref()),
                         Err(e) => {
                             tracing::debug!(project = %project, error = %e, "board refresh failed")
                         }
@@ -379,7 +396,7 @@ impl CachedIssueStore {
     /// so a `state=open` sweep whose result no renderer reads would be pure
     /// duplicate work.
     fn invalidate(&self) {
-        mark_stale(&self.project, TTL);
+        mark_stale(&self.key, TTL);
     }
 }
 
@@ -401,6 +418,10 @@ impl IssueStore for CachedIssueStore {
         // process-local open snapshot, refreshed via `inner.list_open()`
         // (`state=open`), never the full sweep.
         self.serve_open()
+    }
+
+    fn list_open_live(&self) -> Result<Vec<IssueFile>> {
+        self.read_open()
     }
 
     fn list_closed(&self) -> Result<Vec<IssueFile>> {
@@ -425,7 +446,7 @@ impl IssueStore for CachedIssueStore {
         // design: the sidebar and `shelbi status` filter it to the non-terminal
         // columns they show, and the Kanban merges the terminal columns from
         // its own `list_in_status(done|canceled)` reads.
-        if let Some((board, stale)) = snapshot(&self.project, TTL) {
+        if let Some((board, stale)) = snapshot(&self.key, TTL) {
             if stale {
                 self.kick_refresh();
                 return Ok(BoardState::Stale((*board).clone()));
@@ -438,7 +459,7 @@ impl IssueStore for CachedIssueStore {
         // kick a refresh — a cold process can't trust the snapshot's TTL.
         if let Some(path) = &self.snapshot {
             if let Some(board) = read_tracker_snapshot(path, self.cfg.backend) {
-                seed_stale_from_disk(&self.project, board.clone(), TTL);
+                seed_stale_from_disk(&self.key, board.clone(), TTL);
                 self.kick_refresh();
                 return Ok(BoardState::Stale(board));
             }
@@ -772,6 +793,7 @@ mod tests {
             CachedIssueStore {
                 inner: Box::new(inner),
                 project: project.to_string(),
+                key: cache_key(project, snapshot.as_deref()),
                 cfg: offline_cfg(),
                 snapshot,
                 history: DoneHistoryCache::new(project, &offline_cfg()),
@@ -810,6 +832,17 @@ mod tests {
             1,
             "warm reads must not touch the backend — this is the whole point"
         );
+    }
+
+    #[test]
+    fn one_project_name_under_two_homes_is_two_boards() {
+        let (a, b) = (temp_snapshot_path("cache-home-a"), temp_snapshot_path("cache-home-b"));
+        let (one, ..) = cached_with_snapshot("cache-homes", vec![issue("a", "todo")], Some(a.clone()));
+        let (two, ..) = cached_with_snapshot("cache-homes", vec![issue("b", "todo")], Some(b.clone()));
+        assert_eq!(one.list_open().unwrap()[0].task.id, "a");
+        assert_eq!(two.list_open().unwrap()[0].task.id, "b", "never the other home's board");
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
     }
 
     #[test]
@@ -1026,6 +1059,7 @@ mod tests {
             CachedIssueStore {
                 inner: Box::new(gh),
                 project: project.to_string(),
+                key: project.to_string(),
                 cfg: offline_cfg(),
                 snapshot: None,
                 history: DoneHistoryCache::new(project, &offline_cfg()),
@@ -1098,6 +1132,7 @@ mod tests {
         let store = CachedIssueStore {
             inner: Box::new(gh),
             project: "gh-done".into(),
+            key: "gh-done".into(),
             cfg: offline_cfg(),
             snapshot: None,
             history: DoneHistoryCache::new("gh-done", &offline_cfg()),
