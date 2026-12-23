@@ -363,7 +363,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
 - [x] **A5. `result-no-branch`** (after A2)
   - No branch is created or saved; the worktree is detached at a fresh base.
   - Resume, provider switch and machine views work with no branch. Dependents use the normal base.
-- [ ] **A6. `result-zen-instructions`** (after A2, A4)
+- [x] **A6. `result-zen-instructions`** (after A2, A4)
   - The probe reports `kind: result`; Zen never accepts a failed result, or a `run:` edge without permission.
   - Orchestrator and Zen templates updated, with their two findings.
 - [ ] **A7. `result-shipped-workflow`** (after A3, A5, A6)
