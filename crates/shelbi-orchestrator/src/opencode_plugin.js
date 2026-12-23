@@ -567,12 +567,15 @@ export default {
     // paths) and resolve with its stdout. Output still counts on a failed
     // exit: `stop.sh` advances its cursor last, so a batch it printed before
     // failing is delivered again next time, never lost.
+    // `stop.sh` prints to stderr when Claude Code runs it, which it tells by
+    // this variable. OpenCode may have inherited it from a Claude session.
+    const { CLAUDE_PROJECT_DIR: _claude, ...hookEnv } = process.env;
     const run = (name, input = "") =>
       new Promise((resolve) => {
         const child = execFile(
           path.join(root, HOOKS, name),
           [],
-          { cwd: root, env: process.env, timeout: HOOK_TIMEOUT_MS, maxBuffer: 1 << 20 },
+          { cwd: root, env: hookEnv, timeout: HOOK_TIMEOUT_MS, maxBuffer: 1 << 20 },
           (_err, stdout) => resolve(String(stdout ?? "")),
         );
         child.stdin?.on("error", () => {});

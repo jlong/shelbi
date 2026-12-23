@@ -775,6 +775,8 @@ One bullet per event prefix. React to every matching line.
 
 - `send project=<you> workspace=<name> status=<status> detail=<reason>` →
   `submitted` and `queued` are informational; the delivery was accepted.
+  `queued` with `detail=dialog_open_<kind>` means the worker is stopped on a
+  dialog and gets the text once it closes; don't send it again.
   `unverified` is the safe capability fallback for a custom runner: text
   and a separate Enter were delivered, but consumption was not proven. Do not
   retry it blindly; mention the uncertainty when the instruction is material.
@@ -890,7 +892,11 @@ One bullet per event prefix. React to every matching line.
   the worker is stopped on a dialog only a keypress clears. Read it with
   `shelbi session snapshot <name>`. `dialog:notice` is a one-time Claude Code
   notice or settings choice, not a permission prompt: close it with
-  `shelbi session key <name> Escape`, which keeps the current setting. Any
+  `shelbi session key <name> Escape`, which keeps the current setting.
+  `dialog:auto-mode-setup` is Claude Code's offer to set up auto mode: Shelbi
+  declines it itself within a poll and sends on anything that was waiting, so do
+  nothing. Only if no `:cleared` line follows after a minute, tell the user. Never
+  press Enter or Space on it: accepting can scan the user's shell history. Any
   other kind (`permission`, `reads-outside`, `question`, `trust`, `unknown`)
   is a decision, so tell the user rather than answering it yourself. Both
   commands reach a workspace on a remote machine too.

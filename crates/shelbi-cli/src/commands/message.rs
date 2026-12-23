@@ -5,7 +5,9 @@
 //! communication: it appends one JSON message per line to an append-only log
 //! in the assigned workspace's worktree at
 //! `<worktree>/.shelbi/messages/<task-id>.log`. The worker reads that file from
-//! a persisted cursor at the end of each turn and acks by `msg_id`. The log and
+//! a persisted cursor at the end of each turn and acks by `msg_id`. For a Claude
+//! worker already idle at its prompt, the hub's poller sends the unread lines as a
+//! prompt instead (`shelbi_orchestrator::idle_messages`). The log and
 //! the cursor persist in the worktree, so an unread message survives a pane
 //! restart.
 //!
@@ -333,7 +335,8 @@ fn run_send(
     // so the success signal can't be misread as "the worker read it".
     println!(
         "queued {msg_id} → {id} ({}) — durable, and a worker session is running, but NOT yet \
-         confirmed delivered. Delivery lands when the worker next ends a turn; confirm with \
+         confirmed delivered. Delivery lands when the worker next ends a turn, or within a few \
+         polls if it is idle at its prompt; confirm with \
          `shelbi message status {msg_id}` or re-send with `--wait`.",
         kind.as_str(),
     );

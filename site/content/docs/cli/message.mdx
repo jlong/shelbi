@@ -19,12 +19,14 @@ there is a runtime error.
 line (`msg_id`, `ts`, `kind`, an optional `in_response_to`, and `body`) and
 prints `queued <msg-id> → <task> (<kind>)` followed by a note that delivery is
 not yet confirmed. The worker reads the log from where it left off at the end of
-each turn and folds any new messages into what it's doing. The `msg-id` (shaped `m-<millis>-<pid>`) is what
+each turn and folds any new messages into what it's doing. A Claude worker that
+is already idle at its prompt has no turn to end, so the hub sends it the
+unread messages as a prompt within a few seconds. The `msg-id` (shaped `m-<millis>-<pid>`) is what
 `shelbi message status` takes.
 
-`shelbi message` does not type text or Enter into the session, so the session's
-verified-submit mechanism intentionally does not apply. Runner hooks consume
-the file record. Keeping this path file-based avoids duplicate delivery and lets
+`shelbi message` itself does not type text or Enter into the session. Runner
+hooks consume the file record, or the hub does for an idle Claude worker, and
+both move the same read position. Keeping this path file-based avoids duplicate delivery and lets
 the message survive a session restart.
 
 ### Queued is not delivered
@@ -43,7 +45,7 @@ To learn the real outcome, either block on it or query it:
   events stream, exiting 0 only when the worker has acked.
 
 A message queued while the worker is running is delivered at the worker's next
-turn end, however many messages came before it. If the session dies first, it is
+turn end (or as a prompt, if it is idle), however many messages came before it. If the session dies first, it is
 delivered at the next turn end after that task's session resumes.
 
 ### Undeliverable messages

@@ -53,6 +53,9 @@ carries:
 - Blocking-dialog and usage-limit transitions append a reason:
   `reason=dialog:<kind>` (and `reason=dialog:<kind>:cleared` when it goes
   away), or `reason=usage-limit` with an optional `reset=<hint>`.
+- `dialog:auto-mode-setup` is Claude Code's offer to set up auto mode. Shelbi
+  closes it with Escape, which declines it, so a `:cleared` line follows. To
+  accept it, run `/auto-mode-setup` in a Claude Code session outside Shelbi.
 - The `workspace=` token names the [workspace](/docs/concepts/workspaces) whose state changed.
 - Written by the hub-side poller every time it observes a state change
   (not on every tick, only on actual transitions).

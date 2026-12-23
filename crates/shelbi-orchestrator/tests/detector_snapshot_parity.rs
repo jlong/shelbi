@@ -108,6 +108,31 @@ Do you trust the files in this folder?
 }
 
 #[test]
+fn auto_mode_setup_prompt_survives_the_emulator() {
+    let fixture = "\
+⏺ Waiting on the build job.
+
+  Teach auto mode about your environment?
+    How you use Claude here     Mixed
+  ❯ Also scan shell history     on
+    Also scan your other repos  off
+    Continue
+  ↑/↓ to navigate · space to toggle · esc to cancel";
+    assert_detector(
+        "is_auto_mode_setup_prompt",
+        fixture,
+        ready::is_auto_mode_setup_prompt,
+        true,
+    );
+    assert_detector(
+        "is_unknown_selection_dialog",
+        fixture,
+        ready::is_unknown_selection_dialog,
+        true,
+    );
+}
+
+#[test]
 fn trust_cursor_survives_the_emulator() {
     // Claude Code 2.1.286: unnumbered, cursor on "No, exit".
     let fixture = "\
