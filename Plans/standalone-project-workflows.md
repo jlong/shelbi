@@ -394,7 +394,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - The new choice in the desktop app, the TUI and the CLI, plus `--no-git`.
 - [x] **B8. `optional-tools`** (after B7)
   - Missing Git or GitHub CLI doesn't hold up startup, and is asked for when needed.
-- [ ] **B9. `standalone-qa`** (after everything)
+- [x] **B9. `standalone-qa`** (after everything)
   - One workflow file run in a plain folder, a local repository and a GitHub project, on macOS, Linux and Windows.
 
 Suggested order: B1, A1, A2, A3, A4, A5, A6, A7, then B2, B3, B4, B5, B6, B7, B8, B9. A4, B2 and B6 can run in parallel with anything.
