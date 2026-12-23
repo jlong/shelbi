@@ -65,6 +65,21 @@ pub struct ActionOutcome {
     pub line: String,
 }
 
+impl ActionOutcome {
+    /// Why the project couldn't run the action, when it was skipped
+    /// ([`Capabilities::skips`]) and so did nothing.
+    pub fn skipped(&self) -> Option<SkipReason> {
+        skip_reason(&self.line)
+    }
+}
+
+/// The reason in an action's `skipped:<reason>` line, `None` for one that ran.
+/// (`delete_branch` has reasons of its own for leaving a branch alone, which
+/// aren't [`SkipReason`]s.)
+fn skip_reason(line: &str) -> Option<SkipReason> {
+    line.strip_prefix("skipped:").and_then(SkipReason::parse)
+}
+
 /// The result of a successful [`run_gated_merge`]: the merged detail line
 /// (the same text the `merge … status=ok` event carries) plus the list of
 /// actions the gate already ran — the edge's pre-merge prefix (e.g.
@@ -79,6 +94,14 @@ pub struct ActionOutcome {
 pub struct GatedMerge {
     pub detail: String,
     pub ran: Vec<TransitionAction>,
+}
+
+impl GatedMerge {
+    /// Whether anything merged. False when the project can't merge (No Git):
+    /// the gate passed, and there was nothing to land.
+    pub fn merged(&self) -> bool {
+        skip_reason(&self.detail).is_none()
+    }
 }
 
 /// Walk the `from -> to` transition's declared actions and fire each one
@@ -211,8 +234,9 @@ fn merge_action(
 /// Returns:
 /// - `Ok(Some(gm))` — the edge declared `merge` and the prefix + merge all
 ///   succeeded; a `merge … status=ok` event carrying the integration SHA was
-///   emitted. The caller should proceed with the column move, then fire the
-///   edge's remaining actions with [`execute_transition_except`] skipping
+///   emitted, unless the merge was skipped ([`GatedMerge::merged`]). The
+///   caller should proceed with the column move, then fire the edge's
+///   remaining actions with [`execute_transition_except`] skipping
 ///   [`gm.ran`](GatedMerge::ran) (the prefix plus `merge`, so neither is
 ///   re-run).
 /// - `Ok(None)` — the edge declares no `merge`; nothing ran and no event was
@@ -287,7 +311,7 @@ pub fn run_gated_merge(
         Ok(Some(outcome)) => {
             let detail = outcome.line.replace('\n', "; ");
             // A skipped merge merged nothing, so nothing says it did.
-            if caps.skips(TransitionAction::Merge).is_none() {
+            if outcome.skipped().is_none() {
                 if let Err(e) =
                     shelbi_state::append_merge_event(&task.id, workspace_label, &base, "ok", &detail)
                 {

@@ -95,8 +95,8 @@
 //! Agent defaults (`add-project-defaults`), 02,
 //! 03 (`add-project-writing-config`, `-creating-agents`,
 //! `-adding-workflows`) and 04 (`add-project-ready`) at 800 × 580;
-//! `add-project-git-init`, `-git-without` and `-settings-without-git` are a
-//! plain folder's choice about Git; `SHELBI_VISUAL_ONLY=add-project` renders
+//! `add-project-git-init`, `-git-without`, `-settings-without-git` and
+//! `-ready-without-git` are a plain folder's choice about Git; `SHELBI_VISUAL_ONLY=add-project` renders
 //! just those.
 //! `launch-projects` and `launch-empty-<theme>.png` are the launch window
 //! (900 × 620, Figma 2539:10949 and 2544:10318), and `connect-host`,
@@ -6107,8 +6107,9 @@ impl Run {
         // 2484:8897 with a third card (Research), so each card's statuses
         // share its name's row; and with no frames `-ready-warned` (the commit
         // guard's disclosure under the cards), `-opening` (Okay pressed, the
-        // project opening) and `-open-failed` (the open failed, Okay to try
-        // again). Reduce Motion holds the spinners at their drawn angle.
+        // project opening), `-open-failed` (the open failed, Okay to try
+        // again) and `-ready-without-git` (a folder used without Git, whose
+        // cards say nothing about merging). Reduce Motion holds the spinners at their drawn angle.
         use crate::views::add_project::Report;
         use shelbi_app::add_project_wizard::Stage;
         use shelbi_orchestrator::project_create::AddProjectError;
@@ -6140,7 +6141,8 @@ impl Run {
         let ready = || -> Run { (up_to(3), Some(Ok("my-project".into()))) };
         // Okay pressed: `None` still opening, `Some` the open's failure.
         let open_failed: Option<Option<&str>> = Some(Some("Shelbi couldn’t open a window for “my-project”."));
-        let frames: [(&str, Run, Option<Option<&str>>); 8] = [
+        let without_git = "add-project-ready-without-git";
+        let frames: [(&str, Run, Option<Option<&str>>); 9] = [
             ("add-project-writing-config", running(0), None),
             ("add-project-creating-agents", running(1), None),
             ("add-project-adding-workflows", running(2), None),
@@ -6149,10 +6151,15 @@ impl Run {
             ("add-project-ready-warned", (created, Some(Ok("my-project".into()))), None),
             ("add-project-opening", ready(), Some(None)),
             ("add-project-open-failed", ready(), open_failed),
+            (without_git, ready(), None),
         ];
         self.cx.update(|cx| cx.set_reduce_motion(true));
         for (screen, (reports, result), open) in frames {
-            let engine = engine.clone();
+            let mut engine = engine.clone();
+            if screen == without_git {
+                let git = engine.check.clone();
+                engine.check = Arc::new(move |cwd, root, name| FolderCheck { repo: Some(Repo::NotGit), ..git(cwd, root, name) });
+            }
             let handle = self
                 .cx
                 .open_offscreen_window(size(px(SIZE.0), px(SIZE.1)), |window, cx| {
@@ -6171,7 +6178,12 @@ impl Run {
             self.settle_sheet(window);
             self.cx
                 .update_window(window, |_, window, cx| {
-                    view.update(cx, |v, cx| v.preview_creating(reports, result, window, cx))
+                    view.update(cx, |v, cx| {
+                        if screen == without_git {
+                            v.click(Focus::Git(GitSetup::Without), window, cx);
+                        }
+                        v.preview_creating(reports, result, window, cx)
+                    })
                 })
                 .unwrap();
             if let Some(failure) = open {

@@ -37,6 +37,11 @@ statuses are a row of their own under the summary. Three such cards leave no
 room in the fixed 800 × 580 window for the commit guard's disclosure, so the
 statuses moved onto the name's row.
 
+`no-git-messages` gave a project without Git its own three summaries, which say
+its changes are already in the folder and nothing about merging. That covers the
+"Use it without Git" choice and a picked-up config with `git.host: none`
+(`add-project-ready-without-git`).
+
 ## How it is built
 
 - **Model (`shelbi_app::add_project_wizard`).** `created_workflows()`

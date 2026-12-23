@@ -189,6 +189,8 @@ pub struct PickUp {
     pub name: String,
     /// The committed file.
     pub config: PathBuf,
+    /// The committed `git.host` is `none`: the project has no Git.
+    pub no_git: bool,
 }
 
 /// What detection found in and around the chosen folder: the defaults every

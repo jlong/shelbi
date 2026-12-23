@@ -95,6 +95,14 @@ pub const SUBTASK_SUMMARY: &str =
     "Break a task into smaller pieces. Completed work merges into its parent task.";
 pub const RESEARCH_SUMMARY: &str =
     "Answer a question or write a plan. You review a written result, with nothing to merge.";
+/// The same three for a project without Git, where nothing merges: an issue's
+/// changes are in the folder as soon as they're made.
+pub const TASK_IN_FOLDER_SUMMARY: &str =
+    "Work on a feature or fix, then review changes already made in your folder.";
+pub const SUBTASK_IN_FOLDER_SUMMARY: &str =
+    "Break a task into smaller pieces. Completed work is already in your folder.";
+pub const RESEARCH_IN_FOLDER_SUMMARY: &str =
+    "Answer a question or write a plan. You review a written result.";
 
 /// Screen 01's box before a folder is chosen.
 pub const CHOOSE_PROMPT: &str = "Choose your local project folder.";
@@ -261,8 +269,8 @@ pub struct OverviewStatus {
 /// (`shelbi_core::task_workflow`, `subtask_workflow`, `research_workflow`),
 /// their statuses named from the shipped `statuses.yaml`
 /// (`default_project_statuses`), and Task marked as the default (the project's
-/// `default_workflow`).
-fn created_workflows(picked_up: bool) -> Vec<WorkflowOverview> {
+/// `default_workflow`). `no_git` picks the summaries for a project without Git.
+fn created_workflows(picked_up: bool, no_git: bool) -> Vec<WorkflowOverview> {
     let catalog = shelbi_core::default_project_statuses();
     let research = (!picked_up).then(shelbi_core::research_workflow);
     [shelbi_core::task_workflow(), shelbi_core::subtask_workflow()]
@@ -270,16 +278,19 @@ fn created_workflows(picked_up: bool) -> Vec<WorkflowOverview> {
         .chain(research)
         .map(|wf| {
             let wf = wf.clone().resolve_against(&catalog).unwrap_or(wf);
-            overview(&wf)
+            overview(&wf, no_git)
         })
         .collect()
 }
 
-fn overview(wf: &Workflow) -> WorkflowOverview {
-    let summary = match wf.name.as_str() {
-        shelbi_core::TASK_WORKFLOW_NAME => TASK_SUMMARY.to_string(),
-        shelbi_core::SUBTASK_WORKFLOW_NAME => SUBTASK_SUMMARY.to_string(),
-        shelbi_core::RESEARCH_WORKFLOW_NAME => RESEARCH_SUMMARY.to_string(),
+fn overview(wf: &Workflow, no_git: bool) -> WorkflowOverview {
+    let summary = match (wf.name.as_str(), no_git) {
+        (shelbi_core::TASK_WORKFLOW_NAME, false) => TASK_SUMMARY.to_string(),
+        (shelbi_core::TASK_WORKFLOW_NAME, true) => TASK_IN_FOLDER_SUMMARY.to_string(),
+        (shelbi_core::SUBTASK_WORKFLOW_NAME, false) => SUBTASK_SUMMARY.to_string(),
+        (shelbi_core::SUBTASK_WORKFLOW_NAME, true) => SUBTASK_IN_FOLDER_SUMMARY.to_string(),
+        (shelbi_core::RESEARCH_WORKFLOW_NAME, false) => RESEARCH_SUMMARY.to_string(),
+        (shelbi_core::RESEARCH_WORKFLOW_NAME, true) => RESEARCH_IN_FOLDER_SUMMARY.to_string(),
         _ => wf.description.clone().unwrap_or_default(),
     };
     WorkflowOverview {
@@ -781,9 +792,19 @@ impl Wizard {
         self.offers().1 == Some(true)
     }
 
+    /// Whether the project has no Git: the choice, or what the config being
+    /// picked up says.
+    fn no_git(&self) -> bool {
+        let committed = self.check().and_then(|c| c.facts.pick_up.as_ref());
+        match committed {
+            Some(pick_up) if self.picking_up() => pick_up.no_git,
+            _ => self.git() == GitSetup::Without,
+        }
+    }
+
     /// Screen 04's cards: the workflows the project was created with.
     pub fn created_workflows(&self) -> Vec<WorkflowOverview> {
-        created_workflows(self.picking_up())
+        created_workflows(self.picking_up(), self.no_git())
     }
 
     /// Screen 04's line over them.
@@ -2246,7 +2267,8 @@ mod tests {
         let mut w = wizard(Origin::Workspace);
         w.folder_picked(Some(Path::new("/Users/me/Projects/clone")));
         let mut check = found("/Users/me/Projects/clone", "team", Repo::Git);
-        check.facts.pick_up = Some(PickUp { name: "team".into(), config: "/Users/me/Projects/clone/.shelbi/project.yaml".into() });
+        let config = PathBuf::from("/Users/me/Projects/clone/.shelbi/project.yaml");
+        check.facts.pick_up = Some(PickUp { name: "team".into(), config, no_git: false });
         answer(&mut w, check);
         assert_eq!(w.offers(), (None, Some(true)));
         let Action::Create(request) = w.primary() else { panic!("a pick-up creates from screen 01") };
@@ -2257,6 +2279,23 @@ mod tests {
         let names: Vec<String> = w.created_workflows().into_iter().map(|o| o.name).collect();
         assert_eq!(names, ["task", "subtask"]);
         assert!(w.created_intro().starts_with("Two "));
+        assert_eq!(w.created_workflows()[0].summary, TASK_SUMMARY);
+    }
+
+    /// A config committed by a project without Git says so itself: the folder
+    /// isn't asked about.
+    #[test]
+    fn a_picked_up_project_without_git_says_nothing_about_merging() {
+        let mut w = wizard(Origin::Workspace);
+        w.folder_picked(Some(Path::new("/Users/me/Projects/shared")));
+        let mut check = found("/Users/me/Projects/shared", "shared", Repo::NotGit);
+        let config = PathBuf::from("/Users/me/Projects/shared/.shelbi/project.yaml");
+        check.facts.pick_up = Some(PickUp { name: "shared".into(), config, no_git: true });
+        answer(&mut w, check);
+        assert!(matches!(w.primary(), Action::Create(_)));
+        w.creation_succeeded("shared");
+        let summaries: Vec<String> = w.created_workflows().into_iter().map(|o| o.summary).collect();
+        assert_eq!(summaries, [TASK_IN_FOLDER_SUMMARY, SUBTASK_IN_FOLDER_SUMMARY]);
     }
 
     #[test]
@@ -2299,6 +2338,19 @@ mod tests {
         let Action::Create(request) = w.primary() else { panic!("Create Project") };
         assert_eq!(request.plan.git, GitSetup::Without);
         assert_eq!(request.plan.issue_tracker, IssueTrackerConfig::default());
+
+        // The last screen: the same workflows, and nothing merges.
+        w.creation_succeeded("plain");
+        assert_eq!(w.screen(), Screen::Created);
+        let workflows = w.created_workflows();
+        let names: Vec<&str> = workflows.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["task", "subtask", "research"]);
+        for o in &workflows {
+            assert!(!o.summary.to_lowercase().contains("merg"), "{}: {}", o.name, o.summary);
+        }
+        for o in &workflows[..2] {
+            assert!(o.summary.contains("already") && o.summary.contains("in your folder"), "{}: {}", o.name, o.summary);
+        }
     }
 
     #[test]
