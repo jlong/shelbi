@@ -204,10 +204,10 @@ pub const NO_GIT_HELP: &str = "Workspaces share this folder. No branches, pull r
 /// `r` reads the page again).
 pub const CHECK_AGAIN: &str = "Check Again";
 /// The Code host picker's choices, in order: automatic (no `git.host:`),
-/// then the two hosts. No Git joins them only on a project whose file says
-/// it ([`PropertiesForm::git_host_choices`]): workspaces can't work in a
-/// plain folder yet, so Settings doesn't offer it.
-pub const GIT_HOST_CHOICES: [Option<GitHost>; 3] = [None, Some(GitHost::Github), Some(GitHost::Local)];
+/// the two hosts, then No Git (`git.host: none`), where one workspace works
+/// right in the project's folder.
+pub const GIT_HOST_CHOICES: [Option<GitHost>; 4] =
+    [None, Some(GitHost::Github), Some(GitHost::Local), Some(GitHost::NoGit)];
 
 /// A Code host choice's name on the page.
 pub fn git_host_label(choice: Option<GitHost>) -> &'static str {
@@ -260,9 +260,6 @@ pub struct PropertiesForm {
     workflow: Option<String>,
     /// The Code host as picked, until it's saved.
     git_host: Option<Option<GitHost>>,
-    /// The file has said No Git while this project is shown, so the picker
-    /// lists it: a step off it can be taken back.
-    no_git_listed: bool,
     /// What the last look at the code host found.
     code_host: Option<CodeHost>,
     errors: HashMap<Text, String>,
@@ -309,7 +306,6 @@ impl PropertiesForm {
         if self.git_host == Some(host) {
             self.git_host = None;
         }
-        self.no_git_listed |= host == Some(GitHost::NoGit);
     }
 
     /// Forget everything (another project is shown). A save in flight is
@@ -452,14 +448,9 @@ impl PropertiesForm {
         self.choose_git_host(choices[(at + steps).rem_euclid(n) as usize])
     }
 
-    /// The Code hosts to pick from: [`GIT_HOST_CHOICES`], and No Git on a
-    /// project whose file says so.
+    /// The Code hosts to pick from: [`GIT_HOST_CHOICES`].
     pub fn git_host_choices(&self) -> Vec<Option<GitHost>> {
-        let mut choices = GIT_HOST_CHOICES.to_vec();
-        if self.no_git_listed {
-            choices.push(Some(GitHost::NoGit));
-        }
-        choices
+        GIT_HOST_CHOICES.to_vec()
     }
 
     /// The code host was looked at ([`CodeHost::read`]); `None` when it
@@ -479,7 +470,7 @@ impl PropertiesForm {
             .filter(|host| host.setting == shown)
             .and_then(|host| host.found.problem());
         match problem {
-            Some(problem) => GitHostNote::Warning(problem.message(self.no_git_listed)),
+            Some(problem) => GitHostNote::Warning(problem.message(true)),
             None if shown == Some(GitHost::NoGit) => GitHostNote::Help(NO_GIT_HELP),
             None => GitHostNote::Help(GIT_HOST_HELP),
         }
@@ -874,14 +865,18 @@ mod tests {
         assert_eq!(form.default_workflow(), other);
         assert_eq!(store.workflows().unwrap().default_workflow(), other);
 
-        // The Code host steps Automatic -> GitHub -> Local git -> Automatic,
-        // each step a save of `git.host:`.
+        // The Code host steps Automatic -> GitHub -> Local git -> No Git ->
+        // Automatic, each step a save of `git.host:`.
         assert_eq!(form.git_host(), None);
         assert_eq!(git_host_label(form.git_host()), "Automatic");
         let next = form.step_git_host(2).unwrap();
         assert_eq!(form.git_host(), Some(GitHost::Local), "the pick shows while it saves");
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(shelbi_state::load_project("props-pick").unwrap().git_host(), Some(GitHost::Local));
+        let next = form.step_git_host(1).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(form.git_host(), Some(GitHost::NoGit));
+        assert!(shelbi_state::load_project("props-pick").unwrap().no_git());
         let next = form.step_git_host(1).unwrap();
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.git_host(), None);
@@ -899,11 +894,12 @@ mod tests {
     }
 
     #[test]
-    fn no_git_is_listed_only_where_the_file_says_it() {
+    fn no_git_is_offered_and_read_from_the_file() {
         let (home, store) = home("props-no-git");
         let mut form = PropertiesForm::default();
         form.load(store.workflows());
         assert_eq!(form.git_host_choices(), GIT_HOST_CHOICES);
+        assert_eq!(form.git_host_choices().last(), Some(&Some(GitHost::NoGit)));
         assert_eq!(form.git_host_note(), GitHostNote::Help(GIT_HOST_HELP));
 
         let path = shelbi_state::projects_dir().unwrap().join("props-no-git.yaml");
@@ -920,7 +916,7 @@ mod tests {
         form.saved_result(save(store.as_ref(), &next));
         assert!(shelbi_state::load_project("props-no-git").unwrap().no_git());
         form.reset();
-        assert_eq!(form.git_host_choices(), GIT_HOST_CHOICES, "another project doesn't get it");
+        assert_eq!(form.git_host_choices(), GIT_HOST_CHOICES);
         drop(home);
     }
 
@@ -939,8 +935,7 @@ mod tests {
         };
         form.code_host_checked(found(None, git_host::Cause::NoRepository));
         let why = warning(&form);
-        assert!(why.starts_with("No Git repository found in /work/handbook."), "{why}");
-        assert!(!why.contains("choose No Git"), "it isn't among the choices: {why}");
+        assert_eq!(why, "No Git repository found in /work/handbook. Initialize one, or choose No Git.");
         form.code_host_checked(found(None, git_host::Cause::NotSignedIn));
         assert_eq!(warning(&form), "Not signed in to GitHub. Run `gh auth login`, then check again.");
 

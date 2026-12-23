@@ -59,7 +59,6 @@ pub(crate) fn start(
     if let Ok(workflow) = shelbi_state::load_task_workflow(project, &project_yaml, &tf.task) {
         crate::git::require_workflow_needs(&project_yaml, &workflow, id).map_err(MutateError::backend)?;
     }
-    crate::git::require_git_to_start(&project_yaml, id).map_err(MutateError::backend)?;
 
     let workspace_name = workspace_arg
         .map(str::to_string)
@@ -81,6 +80,10 @@ pub(crate) fn start(
                 .join(", ")
         ))
     })?;
+
+    // With No Git, only the folder workspace takes an issue that changes
+    // files, and only local workspaces take any.
+    crate::folder::require_admission(&project_yaml, workspace, id).map_err(MutateError::backend)?;
 
     // Before anything below reaches the machine or writes a line.
     crate::offline::check_before_start(
@@ -246,6 +249,7 @@ pub(crate) fn start(
     let on = match &checkout {
         crate::branch::Checkout::Branch(b) => format!("branch: {b}"),
         crate::branch::Checkout::Detached { base } => format!("no branch, {base} detached"),
+        crate::branch::Checkout::NoGit => "no Git".to_string(),
     };
     sink.out(&format!("→ launching {workspace_name} on {id} ({on}, agent: {agent_name})"));
 

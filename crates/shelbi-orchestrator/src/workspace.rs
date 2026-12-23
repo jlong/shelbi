@@ -20,6 +20,9 @@ use shelbi_core::{
     WorkspaceSpec,
 };
 
+use shelbi_core::pool::WorkspaceDir;
+
+use crate::folder::AgentDir;
 use crate::offline::StartedBy;
 use crate::session_backend::{backend, KillReason, Liveness, SessionBackend, SessionTarget};
 
@@ -147,7 +150,7 @@ pub fn resolve_idle_workspace(project: &str, workspace: &str) -> Option<IdleWork
     let machine = p.machine(&spec.machine)?;
     let host = machine.host();
     let is_remote = !host.is_local();
-    let branch = if is_remote {
+    let branch = if is_remote || p.no_git() {
         None
     } else {
         worktree_current_branch(&host, &workspace_worktree(machine, spec))
@@ -2853,7 +2856,7 @@ fn restore_session_handoff(project: &str, workspace: &str, task_id: &str, text: 
 /// worktree so the user doesn't silently lose work.
 pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     // Every dispatch comes through here, whoever asked for it.
-    crate::git::require_git_to_start(spec.project, spec.task_id)?;
+    crate::folder::require_admission(spec.project, spec.workspace, spec.task_id)?;
     if spec.started_by == StartedBy::Shelbi {
         crate::offline::refuse_if_not_ready(spec.project, spec.workspace, spec.task_id)?;
     }
@@ -2891,7 +2894,11 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     } = resolve_session_launch(spec.project, spec.workspace, spec.agent, spec.task_id, spec.launch_override)?;
 
     let host = machine.host();
-    let worktree = workspace_worktree(&machine, spec.workspace);
+    // The workspace's own directory (`worktree`: its markers, PR body and
+    // result) and, for a No Git project's folder workspace, the folder the
+    // agent works in instead (`dir.cwd()`).
+    let dir = shelbi_core::pool::workspace_dir(spec.project, &machine, spec.workspace);
+    let worktree = dir.own().path().to_path_buf();
     let addr = workspace_target(spec.project, spec.workspace)?;
 
     // Register this launch with the cancellation registry, scoped to its
@@ -3005,6 +3012,19 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         crate::branch::Checkout::Detached { base } => {
             sync_detached_worktree(&host, &machine, &worktree, base).map(Some)
         }
+        // No Git: nothing to check out, only the workspace's own directory
+        // to make, and for the folder workspace a listing of what the folder
+        // holds as the issue starts. The folder itself is never touched here.
+        crate::branch::Checkout::NoGit => crate::folder::ensure_scratch(&host, dir.own()).map(|()| {
+            crate::folder::record_listing(
+                spec.project,
+                spec.workspace,
+                &machine,
+                spec.task_id,
+                shelbi_state::folder_listing::Moment::Start,
+            );
+            None
+        }),
     };
     let served = match synced {
         Ok(served) => served,
@@ -3030,9 +3050,10 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     //     commits would land on the wrong ref. A review slot, and a
     //     branchless issue, are checked by the commit checked out instead,
     //     since they are detached by design.
-    let verified = match &served {
-        Some(sha) => verify_worktree_at_commit(&host, &worktree, sha),
-        None => verify_worktree_on_branch(&host, &worktree, spec.checkout.label()),
+    let verified = match (&served, spec.checkout) {
+        (_, crate::branch::Checkout::NoGit) => Ok(()),
+        (Some(sha), _) => verify_worktree_at_commit(&host, &worktree, sha),
+        (None, _) => verify_worktree_on_branch(&host, &worktree, spec.checkout.label()),
     };
     if let Err(e) = verified {
         if let Err(log_err) = shelbi_state::append_dispatch_event(
@@ -3124,7 +3145,7 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         runner: &runner,
         permission_mode: permission_mode.as_deref(),
         host: &host,
-        worktree: &worktree,
+        dir: &dir,
         addr: &addr,
         task_id: spec.task_id,
         agent: spec.agent,
@@ -3194,7 +3215,7 @@ pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
 /// conversation last ran in this worktree, not this session's. The switch's
 /// handoff carries the context instead.
 pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation: bool) -> Result<SessionTarget> {
-    crate::git::require_git_to_start(spec.project, spec.task_id)?;
+    crate::folder::require_admission(spec.project, spec.workspace, spec.task_id)?;
     // Cutover gate (`rt-cutover-migration`), same as `start_workspace_on_task`:
     // a resume is still a fresh agent in the worktree, so a pending workspace is
     // refused until its tmux session is confirmed gone.
@@ -3219,7 +3240,8 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
     } = resolve_session_launch(spec.project, spec.workspace, spec.agent, spec.task_id, spec.launch_override)?;
 
     let host = machine.host();
-    let worktree = workspace_worktree(&machine, spec.workspace);
+    let dir = shelbi_core::pool::workspace_dir(spec.project, &machine, spec.workspace);
+    let worktree = dir.own().path().to_path_buf();
     let addr = workspace_target(spec.project, spec.workspace)?;
 
     // Same cancellation registration as the dev-start path: a resume that was
@@ -3267,13 +3289,12 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
     // Lock order is workspace -> Git worktrees/refs. Drop the inner lock
     // before pane startup for the same wrapper-reentry reason as start.
     let git_worktree_lock = shelbi_state::lock_git_worktrees(&spec.project.name)?;
-    if let Err(e) = sync_worktree_for_resume(
-        &host,
-        &machine,
-        &worktree,
-        spec.checkout,
-        spec.project.base_branch(),
-    ) {
+    let resynced = match spec.checkout {
+        // No Git: only the workspace's own directory, made again if it went.
+        crate::branch::Checkout::NoGit => crate::folder::ensure_scratch(&host, dir.own()),
+        _ => sync_worktree_for_resume(&host, &machine, &worktree, spec.checkout, spec.project.base_branch()),
+    };
+    if let Err(e) = resynced {
         if let Err(log_err) = shelbi_state::append_dispatch_event(
             &spec.project.name,
             spec.task_id,
@@ -3325,7 +3346,7 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
         runner: &runner,
         permission_mode: permission_mode.as_deref(),
         host: &host,
-        worktree: &worktree,
+        dir: &dir,
         addr: &addr,
         task_id: spec.task_id,
         agent: spec.agent,
@@ -3358,7 +3379,10 @@ struct SpawnArgs<'a> {
     /// request reaches the launch command.
     permission_mode: Option<&'a str>,
     host: &'a Host,
-    worktree: &'a Path,
+    /// Where the agent works ([`WorkspaceDir::cwd`]), which is where its
+    /// runner's settings, hooks and skills are deployed, and the workspace's
+    /// own directory.
+    dir: &'a WorkspaceDir,
     addr: &'a SessionTarget,
     task_id: &'a str,
     /// Agent whose context is deployed + wired as the runner's system
@@ -3396,6 +3420,13 @@ const NON_CLAUDE_PASTE_STARTUP_SETTLE: std::time::Duration = std::time::Duration
 /// dispatch event and returns `Err`, so the caller can leave the task put
 /// for a retry.
 fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
+    let agent_dir = AgentDir::of(a.project, a.dir);
+    let worktree = agent_dir.path();
+    // The folder workspace's own directory, when the agent works in the
+    // project's folder instead: its messages live there, and its hooks are
+    // pointed at it (`SHELBI_WORKSPACE_DIR`).
+    let scratch = a.dir.folder().map(|_| a.dir.own().path());
+
     // 1. Refuse to launch a new agent when the daemon has lost its macOS login
     //    session: every session spawned from that dead bootstrap context
     //    inherits broken DNS, user lookups, and a stale SSH agent, so starting
@@ -3430,7 +3461,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //    human/orchestrator resolves it (see `wire_settings_local`).
     if shelbi_agent::RunnerAdapter::for_spec(a.runner).is_claude() {
         let block = render_workspace_settings_preferring_agent(a.project, a.agent)?;
-        match wire_settings_local(a.host, a.worktree, &a.workspace.name, &block)? {
+        match wire_settings_local(a.host, agent_dir, &a.workspace.name, &block)? {
             SettingsWireResult::Wired => {}
             SettingsWireResult::SelfHealed => disclose_settings_selfheal(&a.workspace.name),
             SettingsWireResult::MergeRequired { message } => {
@@ -3445,7 +3476,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
             }
         }
     }
-    deploy_runner_hooks(a.host, a.worktree)?;
+    deploy_runner_hooks(a.host, worktree)?;
     // OpenCode reaches the same hook scripts through Shelbi's plugin, which
     // its config layer (written below, once the agent context is staged)
     // loads from `.shelbi/opencode/plugins/shelbi/`.
@@ -3484,7 +3515,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         "message-channel",
         &format!("mode={} runner={}", channel.as_str(), runner_name),
     );
-    reset_message_session_beacon(a.host, a.worktree, a.task_id, channel);
+    reset_message_session_beacon(a.host, scratch.unwrap_or(worktree), a.task_id, channel);
 
     // 2b. Compose the dispatched agent's `instructions.md` (+ preamble) and
     //     mount its skills into the worktree's `.claude/` footprint. The skills
@@ -3509,7 +3540,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         Some(agent) if opencode => {
             opencode_context = Some(opencode::compose_and_stage_opencode_context(
                 a.host,
-                a.worktree,
+                agent_dir,
                 &a.project.name,
                 agent,
             )?);
@@ -3517,7 +3548,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         }
         Some(agent) => Some(compose_and_mount_agent_context(
             a.host,
-            a.worktree,
+            agent_dir,
             &a.project.name,
             agent,
         )?),
@@ -3534,7 +3565,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     let submit_profile = crate::submit::SubmitProfile::for_runner(a.runner);
     let launch_seed = prompt_injection.kind != PromptInjectionKind::Paste;
     let startup_prompt_rel = if launch_seed {
-        deploy_startup_prompt(a.host, a.worktree, &startup_prompt)?;
+        deploy_startup_prompt(a.host, worktree, &startup_prompt)?;
         Some(WORKTREE_STARTUP_PROMPT_REL)
     } else {
         None
@@ -3577,7 +3608,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     if opencode {
         opencode::deploy_opencode_layer(opencode::OpenCodeLayerArgs {
             host: a.host,
-            worktree: a.worktree,
+            dir: agent_dir,
             runner: &shelbi_agent::with_permission_mode(&runner, a.permission_mode),
             agent: a.agent.zip(opencode_context.as_ref()),
             project: &a.project.name,
@@ -3603,7 +3634,8 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
                 agent: a.agent,
                 project: &a.project.name,
                 hub_sock: &hub_sock.to_string_lossy(),
-                worktree: a.worktree,
+                worktree,
+                scratch,
                 launch: &launch,
                 port: a.port,
                 review_pgid_file: a.review_pgid_file,
@@ -3625,13 +3657,13 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
                 task_id: a.task_id,
                 agent: a.agent,
             };
-            let cd_launch = remote_cd_launch(a.host, pin, &identity, a.worktree, &launch, a.port);
+            let cd_launch = remote_cd_launch(a.host, pin, &identity, worktree, &launch, a.port);
             let bin = crate::remote_session::resolve_remote_bin(&a.workspace.machine).map_err(
                 |e| Error::Other(format!("remote dispatch for workspace `{}`: {e}", a.workspace.name)),
             )?;
             let spec = crate::remote_session::remote_launch_spec(
                 crate::session_process_backend::session_name(a.addr),
-                a.worktree.to_path_buf(),
+                worktree.to_path_buf(),
                 Some(a.task_id.to_string()),
                 cd_launch,
             );
@@ -3659,7 +3691,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     if opencode {
         opencode::observe_opencode_plugin(
             a.host,
-            a.worktree,
+            worktree,
             &a.project.name,
             a.task_id,
             &a.workspace.name,
@@ -4607,7 +4639,7 @@ pub const WORKTREE_SETTINGS_LOCAL_REL: &str = ".claude/settings.local.json";
 /// mid-string there, not at the head. Refreshing the block never depends on
 /// byte-for-byte template equality, so template changes across shelbi versions
 /// don't misclassify.
-const SHELBI_HOOK_COMMAND_PREFIX: &str = ".shelbi/hooks/";
+pub(crate) const SHELBI_HOOK_COMMAND_PREFIX: &str = ".shelbi/hooks/";
 
 /// Outcome of [`wire_settings_local`].
 pub enum SettingsWireResult {
@@ -4655,25 +4687,28 @@ pub enum SettingsWireResult {
 /// `shelbi_block` is the rendered hooks JSON (see
 /// [`render_workspace_settings_preferring_agent`]). Only Claude Code reads this
 /// file — callers gate on the runner being Claude.
-pub fn wire_settings_local(
+pub(crate) fn wire_settings_local(
     host: &Host,
-    worktree: &std::path::Path,
+    dir: AgentDir<'_>,
     workspace_name: &str,
     shelbi_block: &str,
 ) -> Result<SettingsWireResult> {
-    let settings_local = worktree.join(WORKTREE_SETTINGS_LOCAL_REL);
+    let settings_local = dir.path().join(WORKTREE_SETTINGS_LOCAL_REL);
+    // In the user's own folder their file is kept as it was, so removing the
+    // workspace can put it back.
+    dir.keep_users_settings()?;
     match read_worktree_text(host, &settings_local)? {
         None => {
             // Case 1: absent → write our block directly.
             write_worktree_text(host, &settings_local, shelbi_block, "settings-local")?;
-            cleanup_legacy_shelbi_settings_json(host, worktree)?;
+            cleanup_legacy_shelbi_settings_json(host, dir)?;
             Ok(SettingsWireResult::Wired)
         }
         Some(content) => match serde_json::from_str::<serde_json::Value>(&content) {
             Ok(value) if is_shelbi_only_settings(&value) => {
                 // Case 2: Shelbi-only → refresh in place.
                 write_worktree_text(host, &settings_local, shelbi_block, "settings-local")?;
-                cleanup_legacy_shelbi_settings_json(host, worktree)?;
+                cleanup_legacy_shelbi_settings_json(host, dir)?;
                 Ok(SettingsWireResult::Wired)
             }
             Ok(value) if settings_contain_shelbi_hooks(&value) => {
@@ -4692,11 +4727,11 @@ pub fn wire_settings_local(
                 if shelbi_hooks_need_reheal(&value) {
                     if let Some(healed) = reheal_shelbi_hooks_into(&value, shelbi_block) {
                         write_worktree_text(host, &settings_local, &healed, "settings-local")?;
-                        cleanup_legacy_shelbi_settings_json(host, worktree)?;
+                        cleanup_legacy_shelbi_settings_json(host, dir)?;
                         return Ok(SettingsWireResult::SelfHealed);
                     }
                 }
-                cleanup_legacy_shelbi_settings_json(host, worktree)?;
+                cleanup_legacy_shelbi_settings_json(host, dir)?;
                 Ok(SettingsWireResult::Wired)
             }
             // Case 4: user-authored content without our block. If it's a plain
@@ -4708,7 +4743,7 @@ pub fn wire_settings_local(
             Ok(value) => match merge_shelbi_hooks_into(&value, shelbi_block) {
                 Some(merged) => {
                     write_worktree_text(host, &settings_local, &merged, "settings-local")?;
-                    cleanup_legacy_shelbi_settings_json(host, worktree)?;
+                    cleanup_legacy_shelbi_settings_json(host, dir)?;
                     Ok(SettingsWireResult::SelfHealed)
                 }
                 // Case 5: a shape we can't reason about (non-object root, or a
@@ -4999,7 +5034,13 @@ preserving the user's content, then re-run `shelbi workspace add {ws}` \
 /// `settings.json` keeps it verbatim. Without this, Claude would merge the
 /// stale `settings.json` hooks with the new `settings.local.json` hooks and run
 /// each twice. Best-effort: a removal failure is not fatal to wiring.
-fn cleanup_legacy_shelbi_settings_json(host: &Host, worktree: &std::path::Path) -> Result<()> {
+///
+/// Only in a worktree: no Shelbi ever wrote one in a No Git project's folder, so
+/// one there is the user's.
+fn cleanup_legacy_shelbi_settings_json(host: &Host, dir: AgentDir<'_>) -> Result<()> {
+    let AgentDir::Checkout(worktree) = dir else {
+        return Ok(());
+    };
     let settings = worktree.join(".claude").join("settings.json");
     let Some(content) = read_worktree_text(host, &settings)? else {
         return Ok(());
@@ -5018,7 +5059,9 @@ fn cleanup_legacy_shelbi_settings_json(host: &Host, worktree: &std::path::Path) 
 
 /// True iff `rel` (worktree-relative) is tracked in the worktree's git index.
 /// A non-git worktree or any git failure reports `false` (treat as untracked).
-fn git_tracks_path(host: &Host, worktree: &std::path::Path, rel: &str) -> bool {
+/// Only for a worktree: whether an entry is the user's in any directory an
+/// agent works in is [`AgentDir::is_users`]'s to say.
+pub(crate) fn git_tracks_path(host: &Host, worktree: &std::path::Path, rel: &str) -> bool {
     let wt = worktree.to_string_lossy();
     shelbi_ssh::run(host, ["git", "-C", &wt, "ls-files", "--error-unmatch", rel])
         .map(|o| o.status.success())
@@ -5118,6 +5161,11 @@ pub(crate) const GROK_STOP_HOOK_BODY: &str = r#"{
 "#;
 pub const WORKTREE_STARTUP_PROMPT_REL: &str = ".shelbi/startup-prompt.md";
 
+/// The folder workspace's own directory, for its hook scripts: they keep the
+/// workspace's messages there rather than in the project's folder, where the
+/// agent works. Unset for every other workspace, whose hooks run in it.
+pub const WORKSPACE_DIR_ENV: &str = "SHELBI_WORKSPACE_DIR";
+
 /// Relative path (from the worktree root) where the dispatched agent's
 /// `skills/` directory is mounted. Claude Code auto-loads any
 /// `.claude/skills/` entries on launch.
@@ -5153,6 +5201,7 @@ const SHELBI_EXCLUDE_HEADER: &str = "# shelbi-mounted, never-committed agent con
 // can be read, so the beacon says `unverified`, and `shelbi message` takes the
 // session's word for it rather than refusing every message on that host.
 const MESSAGE_SESSION_START_SH: &str = r#"#!/bin/sh
+if [ -n "${SHELBI_WORKSPACE_DIR:-}" ]; then cd "$SHELBI_WORKSPACE_DIR" || exit 0; fi
 mkdir -p .shelbi/messages
 if [ -z "${TASK_ID:-}" ]; then
   printf '%s no TASK_ID in env; message channel not started (sidebar-click pane, or dispatch env leak)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> .shelbi/messages/.no-task-id.log
@@ -5216,6 +5265,7 @@ echo "$SESSION" > "$BEACON.tmp" && mv "$BEACON.tmp" "$BEACON"
 // `CLAUDE_PROJECT_DIR` for the hooks it runs; Shelbi's OpenCode plugin, which
 // runs the script itself and reads its stdout, removes it.
 const MESSAGE_DRAIN_STOP_SH: &str = r#"#!/bin/sh
+if [ -n "${SHELBI_WORKSPACE_DIR:-}" ]; then cd "$SHELBI_WORKSPACE_DIR" || exit 0; fi
 [ -n "${TASK_ID:-}" ] || exit 0
 LOG=.shelbi/messages/$TASK_ID.log
 CURSOR=.shelbi/messages/$TASK_ID.cursor
@@ -5457,9 +5507,9 @@ fn set_executable(_path: &Path) -> Result<()> {
 ///
 /// Sharing this composition keeps the two paths from drifting without forcing a
 /// worker to emit an otherwise-unused file.
-fn compose_and_mount_agent_context(
+pub(crate) fn compose_and_mount_agent_context(
     host: &Host,
-    worktree: &Path,
+    dir: AgentDir<'_>,
     project_name: &str,
     agent: &str,
 ) -> Result<String> {
@@ -5472,11 +5522,11 @@ fn compose_and_mount_agent_context(
         .map_err(|e| Error::Other(format!("{e}")))?;
 
     let skills_src = shelbi_state::agent_skills_dir(project_name, agent)?;
-    refresh_agent_skills(host, worktree, &skills_src)?;
+    refresh_agent_skills(host, dir, &skills_src)?;
     if agent == shelbi_state::ORCHESTRATOR_AGENT {
-        deploy_orchestrator_system_skill(host, worktree, &skills_src)?;
+        deploy_orchestrator_system_skill(host, dir, &skills_src)?;
     }
-    deploy_docs_skill(host, worktree, &skills_src)?;
+    deploy_docs_skill(host, dir, &skills_src)?;
 
     // Best-effort: nudge the user toward the new agents/ layout the
     // first time a dispatch lands while a legacy CLAUDE.md is still on
@@ -5512,7 +5562,8 @@ pub fn deploy_agent_context(
     awareness: shelbi_core::AwarenessMode,
     handoff: Option<&str>,
 ) -> Result<()> {
-    let composed = compose_and_mount_agent_context(host, worktree, project_name, agent)?;
+    let dir = AgentDir::orchestrators(project_name, worktree);
+    let composed = compose_and_mount_agent_context(host, dir, project_name, agent)?;
     let mut composed = shelbi_state::select_awareness_variant(&composed, awareness);
     if let Some(handoff) = handoff {
         composed = splice_orchestrator_handoff(&composed, handoff);
@@ -5527,7 +5578,7 @@ pub fn deploy_agent_context(
 /// operational safety workflow.
 fn deploy_orchestrator_system_skill(
     host: &Host,
-    worktree: &Path,
+    dir: AgentDir<'_>,
     role_skills: &Path,
 ) -> Result<()> {
     let plugin = crate::system_plugin::resolve_system_plugin();
@@ -5560,7 +5611,7 @@ fn deploy_orchestrator_system_skill(
             plugin.skill.as_str(),
         ),
     ] {
-        write_worktree_text(host, &worktree.join(rel), body, "system-plugin")?;
+        write_worktree_text(host, &dir.path().join(rel), body, "system-plugin")?;
     }
 
     // Keep the reserved discovery copies installed last as a compatibility
@@ -5568,12 +5619,12 @@ fn deploy_orchestrator_system_skill(
     // bundle above remains the authoritative source used by built-in sessions.
     mount_reserved_skill_copies(
         host,
-        worktree,
+        dir,
         reserved,
         &plugin.skill,
         "Shelbi's version is served via --plugin-dir",
     )?;
-    let _ = gitignore_worktree_paths(host, worktree, &[".claude/shelbi-system-plugins/".to_string()]);
+    let _ = gitignore_worktree_paths(host, dir, &[".claude/shelbi-system-plugins/".to_string()]);
     Ok(())
 }
 
@@ -5582,7 +5633,7 @@ fn deploy_orchestrator_system_skill(
 /// `.claude/skills/shelbi-docs/` for Claude Code and `.agents/skills/
 /// shelbi-docs/` for Codex. OpenCode workers get theirs in
 /// `.shelbi/opencode/skills/` instead ([`opencode`]).
-fn deploy_docs_skill(host: &Host, worktree: &Path, role_skills: &Path) -> Result<()> {
+fn deploy_docs_skill(host: &Host, dir: AgentDir<'_>, role_skills: &Path) -> Result<()> {
     let plugin = crate::docs_plugin::resolve_docs_plugin();
     for warning in &plugin.warnings {
         eprintln!("shelbi: warning: {warning}");
@@ -5590,10 +5641,10 @@ fn deploy_docs_skill(host: &Host, worktree: &Path, role_skills: &Path) -> Result
     }
     let reserved = crate::docs_plugin::DOCS_PLUGIN_NAME;
     warn_reserved_role_skill(role_skills, reserved, "Shelbi's docs skill");
-    clear_legacy_docs_skill(host, worktree)?;
+    clear_legacy_docs_skill(host, dir)?;
     mount_reserved_skill_copies(
         host,
-        worktree,
+        dir,
         reserved,
         plugin.skill(),
         "Shelbi's docs skill is not mounted for Claude Code or Codex",
@@ -5604,12 +5655,13 @@ fn deploy_docs_skill(host: &Host, worktree: &Path, role_skills: &Path) -> Result
 /// pre-rename name ([`crate::docs_plugin::LEGACY_DOCS_PLUGIN_NAME`]), so an
 /// agent has `shelbi-docs` only, never both. A git-tracked one is the
 /// user's and stays.
-pub(crate) fn clear_legacy_docs_skill(host: &Host, worktree: &Path) -> Result<()> {
+pub(crate) fn clear_legacy_docs_skill(host: &Host, dir: AgentDir<'_>) -> Result<()> {
     let legacy = crate::docs_plugin::LEGACY_DOCS_PLUGIN_NAME;
     for rel in [format!(".claude/skills/{legacy}"), format!(".agents/skills/{legacy}")] {
-        let path = worktree.join(&rel);
-        if worktree_entry_exists(host, &path) && !git_tracks_path(host, worktree, &rel) {
+        let path = dir.path().join(&rel);
+        if worktree_entry_exists(host, &path) && !dir.is_users(host, &rel) {
             remove_worktree_entry(host, &path)?;
+            dir.forget(&rel)?;
         }
     }
     Ok(())
@@ -5641,7 +5693,7 @@ fn warn_reserved_role_skill(role_skills: &Path, reserved: &str, what: &str) {
 /// never write *through* a symlink into the source tree.
 fn mount_reserved_skill_copies(
     host: &Host,
-    worktree: &Path,
+    dir: AgentDir<'_>,
     reserved: &str,
     skill: &str,
     tracked_note: &str,
@@ -5651,17 +5703,17 @@ fn mount_reserved_skill_copies(
         format!(".claude/skills/{reserved}"),
         format!(".agents/skills/{reserved}"),
     ] {
-        let dir_dest = worktree.join(&dir_rel);
+        let dir_dest = dir.path().join(&dir_rel);
         let skill_dest = dir_dest.join("SKILL.md");
-        if git_tracks_path(host, worktree, &dir_rel) {
+        if dir.is_users(host, &dir_rel) {
             eprintln!(
-                "shelbi: warning: reserved skill `{reserved}` collides with a git-tracked user skill at {}; leaving it in place ({tracked_note})",
+                "shelbi: warning: reserved skill `{reserved}` collides with the user's own skill at {}; leaving it in place ({tracked_note})",
                 dir_dest.display()
             );
             tracing::warn!(
                 skill = reserved,
                 path = %dir_dest.display(),
-                "reserved system skill collides with git-tracked user skill; not overwriting on disk",
+                "reserved system skill collides with the user's own skill; not overwriting on disk",
             );
             continue;
         }
@@ -5675,7 +5727,11 @@ fn mount_reserved_skill_copies(
         // real copy, so a symlink mounted by `refresh_agent_skills` doesn't
         // relay the write into its source.
         remove_worktree_entry(host, &dir_dest)?;
+        if let Some(parent) = Path::new(&dir_rel).parent() {
+            dir.note_dirs(&parent.to_string_lossy())?;
+        }
         write_worktree_text(host, &skill_dest, skill, "system-skill")?;
+        dir.record(&dir_rel)?;
         owned_reserved.push(dir_rel);
     }
 
@@ -5686,9 +5742,9 @@ fn mount_reserved_skill_copies(
         .iter()
         .any(|r| r == &format!(".claude/skills/{reserved}"))
     {
-        add_owned_skill(host, worktree, reserved)?;
+        add_owned_skill(host, dir.path(), reserved)?;
     }
-    let _ = gitignore_worktree_paths(host, worktree, &owned_reserved);
+    let _ = gitignore_worktree_paths(host, dir, &owned_reserved);
     Ok(())
 }
 
@@ -5880,20 +5936,20 @@ fn deploy_startup_prompt(host: &Host, worktree: &Path, prompt: &str) -> Result<(
 ///
 /// A non-existent or empty `skills_src` just produces no Shelbi mounts — the
 /// v1 default agents ship with no skills, so this is the normal happy path.
-pub fn refresh_agent_skills(host: &Host, worktree: &Path, skills_src: &Path) -> Result<()> {
+pub(crate) fn refresh_agent_skills(host: &Host, dir: AgentDir<'_>, skills_src: &Path) -> Result<()> {
+    let worktree = dir.path();
     let skills_dir = worktree.join(".claude").join("skills");
 
     // Remove ONLY the entries Shelbi mounted on a previous dispatch (a
     // carry-over from a different agent on the same workspace). We never touch
     // entries Shelbi didn't place, and never remove the dir itself.
-    let prev_owned = read_owned_skills(host, worktree)?;
-    for name in &prev_owned {
-        remove_worktree_entry(host, &skills_dir.join(name))?;
-    }
+    unmount_owned_skills(host, dir)?;
 
     // Always ensure the destination exists — even with no skills we want
     // `.claude/skills/` present so the runner's skill loader doesn't trip on a
-    // missing path.
+    // missing path. In the user's own folder, the directories made here are
+    // recorded so removing the workspace takes them out again.
+    dir.note_dirs(WORKTREE_AGENT_SKILLS_REL)?;
     let skills_str = skills_dir.to_string_lossy().into_owned();
     let mkdir = shelbi_ssh::run(host, ["mkdir", "-p", &skills_str]).map_err(Error::Io)?;
     if !mkdir.status.success() {
@@ -5911,18 +5967,19 @@ pub fn refresh_agent_skills(host: &Host, worktree: &Path, skills_src: &Path) -> 
             let name = entry.file_name().to_string_lossy().into_owned();
             let dest = skills_dir.join(&name);
             // After removing prev-owned entries above, anything still present at
-            // this name is user content Shelbi didn't place — a collision.
+            // this name is user content Shelbi didn't place — a collision. In the
+            // user's own folder every such entry is theirs.
+            let rel = format!(".claude/skills/{name}");
             if worktree_entry_exists(host, &dest) {
-                let rel = format!(".claude/skills/{name}");
-                if git_tracks_path(host, worktree, &rel) {
+                if dir.is_users(host, &rel) {
                     eprintln!(
-                        "shelbi: warning: skill `{name}` collides with a git-tracked user skill at {}; leaving the user's version in place (Shelbi's skill is not mounted for this name)",
+                        "shelbi: warning: skill `{name}` collides with the user's own skill at {}; leaving the user's version in place (Shelbi's skill is not mounted for this name)",
                         dest.display()
                     );
                     tracing::warn!(
                         skill = %name,
                         path = %dest.display(),
-                        "skipping Shelbi skill mount over a git-tracked user skill",
+                        "skipping Shelbi skill mount over the user's own skill",
                     );
                     continue;
                 }
@@ -5938,6 +5995,7 @@ pub fn refresh_agent_skills(host: &Host, worktree: &Path, skills_src: &Path) -> 
                 remove_worktree_entry(host, &dest)?;
             }
             mount_skill_entry(host, &entry.path(), &dest)?;
+            dir.record(&rel)?;
             owned.push(name);
         }
     }
@@ -5951,7 +6009,22 @@ pub fn refresh_agent_skills(host: &Host, worktree: &Path, skills_src: &Path) -> 
         .map(|n| format!(".claude/skills/{n}"))
         .collect();
     ignore_rels.push(".shelbi/".to_string());
-    let _ = gitignore_worktree_paths(host, worktree, &ignore_rels);
+    let _ = gitignore_worktree_paths(host, dir, &ignore_rels);
+    Ok(())
+}
+
+/// Remove the `.claude/skills/` entries Shelbi mounted on an earlier dispatch,
+/// by its manifest. In the user's own folder, one they have changed or put
+/// their own in place of is theirs now, and stays.
+fn unmount_owned_skills(host: &Host, dir: AgentDir<'_>) -> Result<()> {
+    for name in &read_owned_skills(host, dir.path())? {
+        let rel = format!("{WORKTREE_AGENT_SKILLS_REL}/{name}");
+        let theirs = matches!(dir, AgentDir::Folder(_)) && dir.is_users(host, &rel);
+        if !theirs {
+            remove_worktree_entry(host, &dir.path().join(&rel))?;
+        }
+        dir.forget(&rel)?;
+    }
     Ok(())
 }
 
@@ -5972,14 +6045,7 @@ fn mount_skill_entry(host: &Host, src: &Path, dest: &Path) -> Result<()> {
             #[cfg(unix)]
             std::os::unix::fs::symlink(src, dest).map_err(Error::Io)?;
             #[cfg(not(unix))]
-            {
-                if src.is_dir() {
-                    std::fs::create_dir_all(dest).map_err(Error::Io)?;
-                    copy_dir_contents_local(src, dest)?;
-                } else {
-                    std::fs::copy(src, dest).map_err(Error::Io)?;
-                }
-            }
+            copy_skill_local(src, dest)?;
             Ok(())
         }
         Host::Ssh { host: ssh_host } => {
@@ -6088,7 +6154,13 @@ fn add_owned_skill(host: &Host, worktree: &Path, name: &str) -> Result<()> {
 /// Fully best-effort: a non-git worktree or any git/IO failure is swallowed
 /// (callers invoke via `let _ =`), because a dirty `git status` is a cosmetic
 /// nuisance, not a reason to fail a dispatch.
-fn gitignore_worktree_paths(host: &Host, worktree: &Path, rels: &[String]) -> Result<()> {
+///
+/// Only in a worktree: nothing runs git in a No Git project's folder, and its
+/// exclude file, if it has one, is the user's.
+fn gitignore_worktree_paths(host: &Host, dir: AgentDir<'_>, rels: &[String]) -> Result<()> {
+    let AgentDir::Checkout(worktree) = dir else {
+        return Ok(());
+    };
     if rels.is_empty() {
         return Ok(());
     }
@@ -6143,14 +6215,31 @@ fn gitignore_worktree_paths(host: &Host, worktree: &Path, rels: &[String]) -> Re
 /// writes the same entry again from the skill-mount step. Best-effort, like
 /// [`gitignore_worktree_paths`].
 pub fn exclude_shelbi_scratch(host: &Host, worktree: &Path) {
-    let _ = gitignore_worktree_paths(host, worktree, &[".shelbi/".to_string()]);
+    let _ = gitignore_worktree_paths(host, AgentDir::Checkout(worktree), &[".shelbi/".to_string()]);
 }
 
-/// Recursively copy the contents of `src` (a directory) into `dest`. The
-/// destination must already exist. Local hosts mount skills via symlink
-/// ([`mount_skill_entry`]), so this copy fallback is only reached on non-unix
+/// Copy the skill `src` (a directory or a file) to `dest`, where nothing is
+/// yet. A copy that fails partway is taken out again: a No Git project's folder
+/// records a skill once it's mounted, so part of one left there would count as
+/// the user's from then on. Local hosts mount skills via symlink
+/// ([`mount_skill_entry`]), so this fallback is only reached on non-unix
 /// targets where symlinks aren't available.
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
+fn copy_skill_local(src: &Path, dest: &Path) -> Result<()> {
+    let copied = if src.is_dir() {
+        std::fs::create_dir_all(dest).map_err(Error::Io).and_then(|()| copy_dir_contents_local(src, dest))
+    } else {
+        std::fs::copy(src, dest).map(drop).map_err(Error::Io)
+    };
+    if copied.is_err() {
+        let _ = remove_worktree_entry(&Host::Local, dest);
+    }
+    copied
+}
+
+/// Recursively copy the contents of `src` (a directory) into `dest`, which
+/// must already exist ([`copy_skill_local`]).
+#[cfg(any(not(unix), test))]
 fn copy_dir_contents_local(src: &Path, dest: &Path) -> Result<()> {
     for entry in std::fs::read_dir(src).map_err(Error::Io)? {
         let entry = entry.map_err(Error::Io)?;
@@ -6252,6 +6341,10 @@ pub struct LocalDispatchArgs<'a> {
     workspace: &'a str,
     /// The worktree the agent starts in (the session's cwd).
     worktree: &'a Path,
+    /// The workspace's own directory when the agent starts in a No Git
+    /// project's folder instead, given to its hooks as
+    /// `SHELBI_WORKSPACE_DIR` ([`WORKSPACE_DIR_ENV`]).
+    scratch: Option<&'a Path>,
     /// The agent launch command line (runner invocation with its startup-prompt
     /// seeding), as built by [`workspace_launch_command_with_startup_prompt`] —
     /// the same builder the remote path uses, so the two can't drift.
@@ -6297,6 +6390,12 @@ impl LocalDispatchArgs<'_> {
         );
         if let Some(port) = self.port {
             env_prefix.push_str(&format!(" PORT={port}"));
+        }
+        if let Some(scratch) = self.scratch {
+            env_prefix.push_str(&format!(
+                " {WORKSPACE_DIR_ENV}={}",
+                shelbi_agent::shell_escape(&scratch.to_string_lossy()),
+            ));
         }
         if let Some(pgid_file) = self.review_pgid_file {
             env_prefix.push_str(&format!(
@@ -6740,10 +6839,48 @@ enum HandoffPlan {
         /// Human-facing name of the reject target, for the prompt prose.
         reject_name: String,
     },
+    /// A project with No Git (`git.host: none`): there is no branch, commit or
+    /// rebase to ask for, and the ready marker alone hands off.
+    NoGit {
+        /// The project's folder.
+        folder: String,
+        /// The agent works in the folder (the folder workspace), rather than
+        /// in a scratch directory of its own.
+        in_folder: bool,
+        /// The workspace's own directory, where its messages are kept, when
+        /// the agent works in the folder instead.
+        messages_in: Option<String>,
+        /// The workflow says `produces: result`: a result is required, and
+        /// the folder stays as it is. Otherwise the issue changes the folder,
+        /// and a result is asked for but not required.
+        result: bool,
+        /// The issue lives in a tracker, where a result is posted.
+        tracked: bool,
+    },
     /// No forward handoff: a `review`-tagged human-serve slot (the serve recipe
     /// is appended by the caller), or a gate we couldn't resolve targets for.
     /// The prompt is the task body plus the message-polling contract only.
     Serve,
+}
+
+/// [`HandoffPlan::NoGit`] for `workspace` of a project with No Git.
+fn no_git_plan(
+    project: &Project,
+    workspace: &WorkspaceSpec,
+    workflow: Option<&shelbi_core::Workflow>,
+    tf: Option<&shelbi_state::IssueFile>,
+) -> HandoffPlan {
+    let machine = project.machine(&workspace.machine);
+    let in_folder = project.folder_workspace().is_some_and(|f| f.name == workspace.name);
+    HandoffPlan::NoGit {
+        folder: machine.map(|m| m.work_dir.to_string_lossy().into_owned()).unwrap_or_default(),
+        in_folder,
+        messages_in: machine
+            .filter(|_| in_folder)
+            .map(|m| workspace_worktree(m, workspace).to_string_lossy().into_owned()),
+        result: workflow.is_some_and(|w| w.produces == Some(shelbi_core::Produces::Result)),
+        tracked: tf.is_some_and(|tf| !tf.home.is_local()),
+    }
 }
 
 /// Classify the completion contract for a dispatch onto `workspace` for
@@ -6759,6 +6896,8 @@ enum HandoffPlan {
 ///   ([`HandoffPlan::Developer`]), so the common path is byte-identical and
 ///   degradations are safe. The one exception is a workflow that produces no
 ///   branch, whose worker gets [`HandoffPlan::NoBranch`].
+/// - A project with No Git gets [`HandoffPlan::NoGit`] outside a gate, even
+///   when its task or workflow can't be read.
 fn classify_handoff(project: &Project, workspace: &WorkspaceSpec, task_id: &str) -> HandoffPlan {
     if project.effective_tags(workspace).contains("review") {
         return HandoffPlan::Serve;
@@ -6766,14 +6905,25 @@ fn classify_handoff(project: &Project, workspace: &WorkspaceSpec, task_id: &str)
     // Load the task + its workflow to read the status the card is sitting in.
     // Any read failure degrades to the developer contract (the historical
     // behavior for every non-review dispatch), so a transient store hiccup
-    // never blocks or mis-shapes a normal dev handoff.
-    let Some(tf) = shelbi_state::issue_store_for_project(project)
+    // never blocks or mis-shapes a normal dev handoff. With No Git there is
+    // no developer contract to fall back on: it degrades to an issue that
+    // changes files.
+    let tf = shelbi_state::issue_store_for_project(project)
         .ok()
-        .and_then(|store| store.get(task_id).ok().flatten())
-    else {
-        return HandoffPlan::Developer;
-    };
-    let Ok(workflow) = shelbi_state::load_task_workflow(&project.name, project, &tf.task) else {
+        .and_then(|store| store.get(task_id).ok().flatten());
+    let workflow = tf
+        .as_ref()
+        .and_then(|tf| shelbi_state::load_task_workflow(&project.name, project, &tf.task).ok());
+    if project.no_git() {
+        let at_gate = tf
+            .as_ref()
+            .zip(workflow.as_ref())
+            .is_some_and(|(tf, w)| w.is_agent_active_gate(tf.task.column.as_str()));
+        if !at_gate {
+            return no_git_plan(project, workspace, workflow.as_ref(), tf.as_ref());
+        }
+    }
+    let (Some(tf), Some(workflow)) = (tf, workflow) else {
         return HandoffPlan::Developer;
     };
     let current = tf.task.column.as_str();
@@ -6832,10 +6982,12 @@ fn compose_prompt(
         trimmed.to_string()
     };
     let id_esc = shelbi_agent::shell_escape(task_id);
-    let polling_section = if polls_messages {
-        message_polling_section(task_id, project, &id_esc)
-    } else {
-        String::new()
+    let polling_section = match handoff {
+        _ if !polls_messages => String::new(),
+        HandoffPlan::NoGit { messages_in: Some(dir), .. } => {
+            message_polling_section_in(task_id, project, &id_esc, Some(dir))
+        }
+        _ => message_polling_section(task_id, project, &id_esc),
     };
     // A `review`-tagged serve slot (or an unresolvable gate) gets no forward
     // handoff — the Review agent installs/builds/boots the branch and
@@ -6895,6 +7047,24 @@ fn compose_prompt(
         PathBuf::from(s)
     };
     let marker_tmp_esc = shelbi_agent::shell_escape(&marker_tmp.to_string_lossy());
+    let marker_line = format!(
+        "mkdir -p {marker_dir_esc} && printf '%s\\n' {id_esc} > {marker_tmp_esc} && mv {marker_tmp_esc} {marker_esc}"
+    );
+    if let HandoffPlan::NoGit { folder, in_folder, result, tracked, .. } = handoff {
+        let result_path = sibling_on_worker(&marker.to_string_lossy(), "result.md")
+            .unwrap_or_else(|| shelbi_core::RESULT_WORKTREE_PATH.to_string());
+        return compose_no_git_prompt(&NoGitPrompt {
+            task_id,
+            body: &body_section,
+            folder,
+            in_folder: *in_folder,
+            result: *result,
+            tracked: *tracked,
+            result_path: &result_path,
+            marker_line: &marker_line,
+            polling: &polling_section,
+        });
+    }
     if let HandoffPlan::NoBranch { declared, tracked } = *handoff {
         let result_path = sibling_on_worker(&marker.to_string_lossy(), "result.md")
             .unwrap_or_else(|| shelbi_core::RESULT_WORKTREE_PATH.to_string());
@@ -6982,6 +7152,96 @@ fn compose_prompt(
          column on its next poll. Write the marker once; you can keep \
          working in this pane and talk to the user afterward without \
          affecting the handoff.{polling_section}"
+    )
+}
+
+/// What [`compose_no_git_prompt`] needs.
+struct NoGitPrompt<'a> {
+    task_id: &'a str,
+    body: &'a str,
+    folder: &'a str,
+    in_folder: bool,
+    result: bool,
+    tracked: bool,
+    result_path: &'a str,
+    marker_line: &'a str,
+    polling: &'a str,
+}
+
+/// The completion section for an issue of a project with No Git
+/// ([`HandoffPlan::NoGit`]): nothing to commit or rebase. An issue that
+/// changes files works live in the folder and is asked for a result; one
+/// whose workflow hands off a result must write one and leave the folder as
+/// it is.
+fn compose_no_git_prompt(p: &NoGitPrompt<'_>) -> String {
+    let NoGitPrompt { task_id, body, folder, result_path, marker_line, polling, .. } = *p;
+    let place = if p.in_folder {
+        format!("You are working directly in the project's folder, `{folder}`.")
+    } else {
+        format!(
+            "You are working in a scratch directory of your own; the project's folder is \
+             `{folder}`, and you can read it from there. Nothing you leave in the scratch \
+             directory is part of your handoff."
+        )
+    };
+    let scope = if p.result {
+        "Its workflow hands off a written result, not changes: read the folder, but don't change \
+         anything in it. A handoff without a result is refused."
+    } else {
+        "Your changes are live in the folder as you make them. There is nothing to commit, branch \
+         or rebase, and nothing can undo a change for you, so change only what the task needs."
+    };
+    let visibility = if p.tracked {
+        "The hub also posts your result as a comment on the issue in its tracker, where everyone \
+         who can see the issue can read it, so leave out secrets, credentials and anything private."
+    } else {
+        "Your result stays on this Shelbi hub and isn't posted anywhere."
+    };
+    let result_step = if p.result {
+        format!(
+            "1. Write your result to `{result_path}`. Its first line is the summary a reviewer \
+             sees on the board; the rest is Markdown. Optional frontmatter says how it went and \
+             links to what you made:\n\
+             \n\
+             ---\n\
+             outcome: succeeded   # succeeded | failed | partial\n\
+             links:\n  \
+               - docs:Plans/auth.md\n\
+             ---\n\
+             <one-line summary>\n\
+             \n\
+             <details>\n\
+             \n\
+             Say plainly when it failed or only partly worked. {visibility}"
+        )
+    } else {
+        format!(
+            "1. Write a short result to `{result_path}`: its first line is the summary a reviewer \
+             sees on the board, then say what you changed and anything they should check. It's \
+             asked for, not required. {visibility}"
+        )
+    };
+    let after = if p.result {
+        "The hub reads and saves your result and moves your task on its next poll."
+    } else {
+        "The hub lists what changed in the folder for the reviewer and moves your task on its \
+         next poll."
+    };
+    format!(
+        "{body}\n\n\
+         ---\n\
+         You are working on task `{task_id}`. This project has no Git. {place} {scope}\n\
+         \n\
+         When the work is finished, do these two things in order:\n\
+         \n\
+         {result_step}\n\
+         \n\
+         2. Signal that it's ready for handoff by writing the task id to the ready marker file:\n\
+         \n\
+         {marker_line}\n\
+         \n\
+         {after} Write the marker once; you can keep working in this pane and talk to the user \
+         afterward without affecting the handoff.{polling}"
     )
 }
 
@@ -7227,7 +7487,22 @@ fn compose_resume_prompt(
     } else {
         format!("branch `{branch}`")
     };
-    let banner = if conversation_resumed {
+    // With No Git there are no commits to look back on: what was done is in
+    // the folder.
+    let banner = if let HandoffPlan::NoGit { in_folder, .. } = handoff {
+        let kept = if *in_folder { "the project's folder" } else { "the folder and your scratch directory" };
+        let look = if conversation_resumed {
+            "the conversation above is your own prior work on it. Pick up where you left off and \
+             finish the task; the original instructions follow for reference."
+        } else {
+            "look at what's already there to re-establish context, then continue and finish the \
+             task. The original instructions follow."
+        };
+        format!(
+            "**Resumed.** You are being resumed on task `{task_id}`. What you changed before is \
+             still in {kept}: {look}\n\n"
+        )
+    } else if conversation_resumed {
         format!(
             "**Resumed.** You are being resumed on task `{task_id}` ({on}) \
              — the conversation above is your own prior work on it. \
@@ -7280,17 +7555,32 @@ fn compose_resume_prompt(
 /// redirect there would print a `No such file` diagnostic every poll
 /// until the hub's first write.
 fn message_polling_section(task_id: &str, project: &str, id_esc: &str) -> String {
+    message_polling_section_in(task_id, project, id_esc, None)
+}
+
+/// [`message_polling_section`] for a log kept in `dir` (the folder
+/// workspace's own directory) rather than in the worktree the agent works in.
+fn message_polling_section_in(task_id: &str, project: &str, id_esc: &str, dir: Option<&str>) -> String {
+    let (shown, at) = match dir {
+        None => (
+            format!("`.shelbi/messages/{task_id}.log` (relative to this worktree)"),
+            ".shelbi/messages/".to_string(),
+        ),
+        Some(dir) => {
+            let messages = format!("{}/.shelbi/messages/", dir.trim_end_matches(['/', '\\']));
+            (format!("`{messages}{task_id}.log`"), shelbi_agent::shell_escape(&messages))
+        }
+    };
     format!(
         "\n\n\
          ---\n\
-         Your message log is at `.shelbi/messages/{task_id}.log` (relative to \
-         this worktree). The orchestrator appends directives there while you \
+         Your message log is at {shown}. The orchestrator appends directives there while you \
          work, and you must pull them yourself. **After every shell command \
          you run**, check the log for new lines:\n\
          \n\
-         CURSOR=$(cat .shelbi/messages/{id_esc}.cursor 2>/dev/null || echo 1)\n\
-         tail -n +\"$CURSOR\" .shelbi/messages/{id_esc}.log 2>/dev/null\n\
-         echo $(($([ -f .shelbi/messages/{id_esc}.log ] && wc -l < .shelbi/messages/{id_esc}.log || echo 0) + 1)) > .shelbi/messages/{id_esc}.cursor\n\
+         CURSOR=$(cat {at}{id_esc}.cursor 2>/dev/null || echo 1)\n\
+         tail -n +\"$CURSOR\" {at}{id_esc}.log 2>/dev/null\n\
+         echo $(($([ -f {at}{id_esc}.log ] && wc -l < {at}{id_esc}.log || echo 0) + 1)) > {at}{id_esc}.cursor\n\
          \n\
          Act on any new messages before continuing your current work. Each \
          line is one JSON message with a `msg_id`; for every new message, ack \
@@ -7374,8 +7664,21 @@ pub fn worktree_add_with_recovery(
             host,
             ["git", "-C", repo, "worktree", "remove", "--force", wt_str],
         );
-        let _ = shelbi_ssh::run_no_multiplex(host, ["rm", "-rf", wt_str]);
+        if let Some(dir) = workspace_dir_under(repo, wt_str) {
+            crate::folder::remove_shelbi_dir_no_multiplex(host, &dir);
+        }
     })
+}
+
+/// `wt_str` as a workspace directory of the machine whose `work_dir` is
+/// `repo`, the only kind of path the worktree repairs delete. `None` (with a
+/// warning) for anything else, the project's folder among them.
+fn workspace_dir_under(repo: &str, wt_str: &str) -> Option<shelbi_core::pool::ShelbiDir> {
+    let dir = shelbi_core::pool::ShelbiDir::under(Path::new(repo), Path::new(wt_str));
+    if dir.is_none() {
+        tracing::warn!(path = wt_str, work_dir = repo, "not deleting a directory outside the workspaces' `.shelbi/wt/`");
+    }
+    dir
 }
 
 /// Ensure the worktree exists and is checked out on `branch`. Creates the
@@ -7530,7 +7833,9 @@ fn prune_and_heal_worktree_dir(host: &Host, repo: &str, wt_str: &str) -> Result<
                 host,
                 ["git", "-C", repo, "worktree", "remove", "--force", wt_str],
             );
-            let _ = shelbi_ssh::run(host, ["rm", "-rf", wt_str]);
+            if let Some(dir) = workspace_dir_under(repo, wt_str) {
+                crate::folder::remove_shelbi_dir(host, &dir);
+            }
         }
     }
     Ok(has_git)
@@ -7924,6 +8229,13 @@ fn sync_worktree_for_resume(
     checkout: &crate::branch::Checkout,
     default_branch: &str,
 ) -> Result<()> {
+    // No Git: no git to run, only the workspace's own directory to make again.
+    if let crate::branch::Checkout::NoGit = checkout {
+        let dir = shelbi_core::pool::ShelbiDir::within(machine, worktree).ok_or_else(|| {
+            Error::Other(format!("{} isn't a workspace directory of machine `{}`", worktree.display(), machine.name))
+        })?;
+        return crate::folder::ensure_scratch(host, &dir);
+    }
     let repo = machine.work_dir.to_string_lossy().into_owned();
     let wt_str = worktree.to_string_lossy().into_owned();
 
@@ -7953,7 +8265,7 @@ fn sync_worktree_for_resume(
         // detached by design, so there is nothing to reattach.
         return match checkout {
             crate::branch::Checkout::Branch(branch) => reattach_detached_resume_head(host, &wt_str, branch),
-            crate::branch::Checkout::Detached { .. } => Ok(()),
+            crate::branch::Checkout::Detached { .. } | crate::branch::Checkout::NoGit => Ok(()),
         };
     }
 
@@ -7968,7 +8280,9 @@ fn sync_worktree_for_resume(
             host,
             ["git", "-C", &repo, "worktree", "remove", "--force", &wt_str],
         );
-        let _ = shelbi_ssh::run(host, ["rm", "-rf", &wt_str]);
+        if let Some(dir) = workspace_dir_under(&repo, &wt_str) {
+            crate::folder::remove_shelbi_dir(host, &dir);
+        }
     }
 
     // A branchless issue gets its detached checkout of the fresh base back.
@@ -7978,6 +8292,7 @@ fn sync_worktree_for_resume(
             sync_detached_worktree(host, machine, worktree, base)?;
             return Ok(());
         }
+        crate::branch::Checkout::NoGit => unreachable!("returned above"),
     };
 
     // Recreate the worktree on the task's existing branch. A resume always
@@ -8185,7 +8500,7 @@ pub fn materialize_idle_worktree(
             &host,
             ["git", "-C", &repo, "worktree", "remove", "--force", &wt_str],
         );
-        let _ = shelbi_ssh::run(&host, ["rm", "-rf", &wt_str]);
+        crate::folder::remove_shelbi_dir(&host, &shelbi_core::pool::ShelbiDir::of(machine, workspace));
     }
 
     // A repository with no commits fails both steps below with git's own
@@ -8227,17 +8542,18 @@ pub fn remove_workspace_worktree(
     workspace: &WorkspaceSpec,
 ) -> Result<()> {
     let host = machine.host();
-    let worktree = workspace_worktree(machine, workspace);
+    let dir = shelbi_core::pool::ShelbiDir::of(machine, workspace);
     let _git_worktree_lock = shelbi_state::lock_git_worktrees(&project.name)?;
 
     let repo = machine.work_dir.to_string_lossy().into_owned();
-    let wt_str = worktree.to_string_lossy().into_owned();
+    let wt_str = dir.path().to_string_lossy().into_owned();
 
-    // With no Git there is only a directory. Git run from the folder would
-    // prune the worktrees of a repository around it.
+    // With no Git there is only a directory, and for the folder workspace
+    // what Shelbi added to the folder, which comes back out. The folder itself
+    // stays. Git run from the folder would prune the worktrees of a repository
+    // around it.
     if project.no_git() {
-        let _ = shelbi_ssh::run(&host, ["rm", "-rf", &wt_str]);
-        return Ok(());
+        return crate::folder::remove_workspace(project, machine, workspace);
     }
 
     // Best-effort git deregistration — a `remove` that finds nothing
@@ -8247,9 +8563,11 @@ pub fn remove_workspace_worktree(
         &host,
         ["git", "-C", &repo, "worktree", "remove", "--force", &wt_str],
     );
-    let _ = shelbi_ssh::run(&host, ["rm", "-rf", &wt_str]);
+    crate::folder::remove_shelbi_dir(&host, &dir);
     let _ = shelbi_ssh::run(&host, ["git", "-C", &repo, "worktree", "prune"]);
-    Ok(())
+    // What Shelbi added to the folder while the project had no Git, if it did,
+    // comes out with the workspace too.
+    crate::folder::clear_folder(project, machine, workspace)
 }
 
 /// If a workspace worktree on this machine is currently on `branch`, switch
@@ -8583,6 +8901,11 @@ pub fn detach_assigned_worktree_on_handoff(project: &Project, task: &Issue) {
         tracing::debug!(task = %task.id, workspace = %ws_name, machine = %spec.machine, "handoff detach: workspace names an unknown machine");
         return;
     };
+    // With No Git there is no branch to free, and git run in the workspace's
+    // directory would answer for a repository around it.
+    if project.no_git() {
+        return;
+    }
     let host = machine.host();
     let worktree = workspace_worktree(machine, spec);
 
@@ -10743,7 +11066,7 @@ statuses:
         )
         .unwrap();
         let res =
-            wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK_ANCHORED).unwrap();
+            wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK_ANCHORED).unwrap();
         assert!(matches!(res, SettingsWireResult::Wired));
         let written = std::fs::read_to_string(&path).unwrap();
         assert_eq!(written, TEST_SHELBI_BLOCK_ANCHORED);
@@ -10754,7 +11077,7 @@ statuses:
         // Idempotent: re-wiring the now-anchored file is a clean refresh, not a
         // duplicating re-merge.
         let res2 =
-            wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK_ANCHORED).unwrap();
+            wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK_ANCHORED).unwrap();
         assert!(matches!(res2, SettingsWireResult::Wired));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), TEST_SHELBI_BLOCK_ANCHORED);
         let _ = std::fs::remove_dir_all(wt.parent().unwrap());
@@ -10802,7 +11125,7 @@ statuses:
     #[test]
     fn wire_settings_local_writes_when_absent() {
         let wt = wiring_tmp_worktree("absent");
-        let res = wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK).unwrap();
+        let res = wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK).unwrap();
         assert!(matches!(res, SettingsWireResult::Wired));
         let written =
             std::fs::read_to_string(wt.join(".claude/settings.local.json")).unwrap();
@@ -10821,7 +11144,7 @@ statuses:
             r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":".shelbi/hooks/stop.sh"}]}]}}"#,
         )
         .unwrap();
-        let res = wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK).unwrap();
+        let res = wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK).unwrap();
         assert!(matches!(res, SettingsWireResult::Wired));
         // Refreshed in place to the current block — exactly once, no append.
         let written = std::fs::read_to_string(&path).unwrap();
@@ -10840,7 +11163,7 @@ statuses:
         let merged = r#"{"permissions":{"defaultMode":"auto"},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"\"$CLAUDE_PROJECT_DIR/.shelbi/hooks/session-start.sh\""}]},{"hooks":[{"type":"command","command":"./my-hook.sh"}]}]}}"#;
         std::fs::write(&path, merged).unwrap();
         let res =
-            wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK_QUOTED).unwrap();
+            wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK_QUOTED).unwrap();
         assert!(matches!(res, SettingsWireResult::Wired));
         // Left byte-for-byte untouched — the user's hook survives.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), merged);
@@ -10872,7 +11195,7 @@ statuses:
 }"#;
         std::fs::write(&path, stale).unwrap();
         let res =
-            wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK_QUOTED).unwrap();
+            wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK_QUOTED).unwrap();
         // A real write the caller should disclose.
         assert!(matches!(res, SettingsWireResult::SelfHealed));
 
@@ -10910,7 +11233,7 @@ statuses:
 
         // Idempotent: a second wire is a clean case-3 no-op, no second write.
         let res2 =
-            wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK_QUOTED).unwrap();
+            wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK_QUOTED).unwrap();
         assert!(matches!(res2, SettingsWireResult::Wired));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -10933,7 +11256,7 @@ statuses:
         // Production always renders the anchored + quoted block, so the merged
         // file is CWD-safe from the first write — and the re-wire below is a
         // genuine case-3 no-op (nothing stale to re-heal).
-        let res = wire_settings_local(&Host::Local, &wt, "myws", TEST_SHELBI_BLOCK_QUOTED).unwrap();
+        let res = wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "myws", TEST_SHELBI_BLOCK_QUOTED).unwrap();
         // Case 4: a real self-heal WRITE — distinct from a no-op wiring so the
         // caller can disclose it.
         assert!(matches!(res, SettingsWireResult::SelfHealed));
@@ -10951,7 +11274,7 @@ statuses:
         // Idempotent: a second wire is a no-op (case 3), no duplicate hook and
         // — critically — no second self-heal disclosure.
         let res2 =
-            wire_settings_local(&Host::Local, &wt, "myws", TEST_SHELBI_BLOCK_QUOTED).unwrap();
+            wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "myws", TEST_SHELBI_BLOCK_QUOTED).unwrap();
         assert!(matches!(res2, SettingsWireResult::Wired));
         let written2 = std::fs::read_to_string(&path).unwrap();
         assert_eq!(written2, written, "re-wire must not change the file");
@@ -10967,7 +11290,7 @@ statuses:
         let path = wt.join(".claude/settings.local.json");
         let user = r#"{"permissions":{"defaultMode":"plan"},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"./my-hook.sh"}]}]}}"#;
         std::fs::write(&path, user).unwrap();
-        let res = wire_settings_local(&Host::Local, &wt, "myws", TEST_SHELBI_BLOCK).unwrap();
+        let res = wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "myws", TEST_SHELBI_BLOCK).unwrap();
         assert!(matches!(res, SettingsWireResult::SelfHealed));
         let written = std::fs::read_to_string(&path).unwrap();
         // Both the user's hook and Shelbi's hook are present under SessionStart.
@@ -10988,7 +11311,7 @@ statuses:
         let path = wt.join(".claude/settings.local.json");
         let garbage = "{ this is not valid json";
         std::fs::write(&path, garbage).unwrap();
-        let res = wire_settings_local(&Host::Local, &wt, "myws", TEST_SHELBI_BLOCK).unwrap();
+        let res = wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "myws", TEST_SHELBI_BLOCK).unwrap();
         assert!(matches!(res, SettingsWireResult::MergeRequired { .. }));
         // Unparseable content is never touched.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), garbage);
@@ -11003,7 +11326,7 @@ statuses:
         let path = wt.join(".claude/settings.local.json");
         let user = r#"["not", "an", "object"]"#;
         std::fs::write(&path, user).unwrap();
-        let res = wire_settings_local(&Host::Local, &wt, "myws", TEST_SHELBI_BLOCK).unwrap();
+        let res = wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "myws", TEST_SHELBI_BLOCK).unwrap();
         assert!(matches!(res, SettingsWireResult::MergeRequired { .. }));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
         let _ = std::fs::remove_dir_all(wt.parent().unwrap());
@@ -11018,7 +11341,7 @@ statuses:
         let wt = wiring_tmp_worktree("legacy");
         let legacy = wt.join(".claude/settings.json");
         std::fs::write(&legacy, TEST_SHELBI_BLOCK).unwrap();
-        let res = wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK).unwrap();
+        let res = wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK).unwrap();
         assert!(matches!(res, SettingsWireResult::Wired));
         assert!(
             !legacy.exists(),
@@ -11036,7 +11359,7 @@ statuses:
         let user_json = wt.join(".claude/settings.json");
         let body = r#"{"permissions":{"defaultMode":"auto"}}"#;
         std::fs::write(&user_json, body).unwrap();
-        wire_settings_local(&Host::Local, &wt, "alpha", TEST_SHELBI_BLOCK).unwrap();
+        wire_settings_local(&Host::Local, AgentDir::Checkout(&wt), "alpha", TEST_SHELBI_BLOCK).unwrap();
         assert_eq!(std::fs::read_to_string(&user_json).unwrap(), body);
         let _ = std::fs::remove_dir_all(wt.parent().unwrap());
     }
@@ -12140,7 +12463,7 @@ statuses:
         // Refresh must still leave `.claude/skills/` in place (empty) so
         // the runner's loader doesn't trip on a missing path.
         let missing_src = tmp.join("agent-with-no-skills/skills");
-        refresh_agent_skills(&Host::Local, &worktree, &missing_src).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&worktree), &missing_src).unwrap();
         let dest = worktree.join(".claude/skills");
         assert!(dest.is_dir(), "skills dest must exist even with no source");
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
@@ -12151,7 +12474,7 @@ statuses:
         std::fs::write(src.join("greet.md"), "say hi\n").unwrap();
         std::fs::create_dir_all(src.join("nested")).unwrap();
         std::fs::write(src.join("nested/inner.md"), "inner skill\n").unwrap();
-        refresh_agent_skills(&Host::Local, &worktree, &src).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&worktree), &src).unwrap();
         assert_eq!(
             std::fs::read_to_string(dest.join("greet.md")).unwrap(),
             "say hi\n",
@@ -12178,7 +12501,7 @@ statuses:
         let agent_a_skills = tmp.join("agent-a/skills");
         std::fs::create_dir_all(&agent_a_skills).unwrap();
         std::fs::write(agent_a_skills.join("a-tool.md"), "agent A skill\n").unwrap();
-        refresh_agent_skills(&Host::Local, &worktree, &agent_a_skills).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&worktree), &agent_a_skills).unwrap();
         let dest = worktree.join(".claude/skills");
         assert!(dest.join("a-tool.md").exists());
 
@@ -12186,7 +12509,7 @@ statuses:
         let agent_b_skills = tmp.join("agent-b/skills");
         std::fs::create_dir_all(&agent_b_skills).unwrap();
         std::fs::write(agent_b_skills.join("b-tool.md"), "agent B skill\n").unwrap();
-        refresh_agent_skills(&Host::Local, &worktree, &agent_b_skills).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&worktree), &agent_b_skills).unwrap();
         assert!(
             !dest.join("a-tool.md").exists(),
             "agent A's skill must be cleared on dispatch B"
@@ -12197,7 +12520,7 @@ statuses:
         // — the dest must be empty afterwards.
         let agent_c_skills = tmp.join("agent-c/skills");
         std::fs::create_dir_all(&agent_c_skills).unwrap();
-        refresh_agent_skills(&Host::Local, &worktree, &agent_c_skills).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&worktree), &agent_c_skills).unwrap();
         assert!(dest.is_dir(), "skills dir must persist (just empty)");
         assert_eq!(
             std::fs::read_dir(&dest).unwrap().count(),
@@ -12277,8 +12600,8 @@ statuses:
         .unwrap();
 
         // Two back-to-back dispatches — idempotent, non-destructive.
-        refresh_agent_skills(&Host::Local, &repo, &src).unwrap();
-        refresh_agent_skills(&Host::Local, &repo, &src).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&repo), &src).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&repo), &src).unwrap();
 
         // User content survives byte-for-byte.
         assert_eq!(
@@ -12334,7 +12657,7 @@ statuses:
         std::fs::create_dir_all(src.join("shared")).unwrap();
         std::fs::write(src.join("shared/SKILL.md"), "SHELBI\n").unwrap();
 
-        refresh_agent_skills(&Host::Local, &repo, &src).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&repo), &src).unwrap();
 
         let target = repo.join(".claude/skills/shared/SKILL.md");
         assert_eq!(
@@ -12376,7 +12699,7 @@ statuses:
         std::fs::create_dir_all(src.join("shared")).unwrap();
         std::fs::write(src.join("shared/SKILL.md"), "SHELBI\n").unwrap();
 
-        refresh_agent_skills(&Host::Local, &worktree, &src).unwrap();
+        refresh_agent_skills(&Host::Local, AgentDir::Checkout(&worktree), &src).unwrap();
 
         let mounted = worktree.join(".claude/skills/shared");
         // A copy on Windows (see `mount_skill_entry`); its content is checked below.
@@ -12389,6 +12712,32 @@ statuses:
             std::fs::read_to_string(mounted.join("SKILL.md")).unwrap(),
             "SHELBI\n",
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Where a skill is copied (Windows), one that can't be copied whole leaves
+    /// nothing behind: in a No Git project's folder, part of one would read as
+    /// the user's own from then on.
+    #[cfg(unix)] // the source that can't be read is a dangling link
+    #[test]
+    fn a_skill_copy_that_fails_partway_leaves_nothing() {
+        let tmp = agent_test_tmpdir("skills-copy-fails");
+        let src = tmp.join("skills/extra");
+        std::fs::create_dir_all(src.join("scripts")).unwrap();
+        std::fs::write(src.join("SKILL.md"), "an agent skill\n").unwrap();
+        std::fs::write(src.join("scripts/run.sh"), "echo hi\n").unwrap();
+        let dest = tmp.join("folder/extra");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+
+        copy_skill_local(&src, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("scripts/run.sh")).unwrap(), "echo hi\n");
+        std::fs::remove_dir_all(&dest).unwrap();
+
+        std::os::unix::fs::symlink(tmp.join("nowhere"), src.join("broken")).unwrap();
+        copy_skill_local(&src, &dest).unwrap_err();
+        assert!(dest.symlink_metadata().is_err(), "part of the skill is left");
+        assert!(src.join("SKILL.md").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -12464,6 +12813,7 @@ statuses:
             target: &target,
             workspace: "alpha",
             worktree: &wt,
+            scratch: None,
             launch: "env",
             task_id: "t-7",
             agent: Some("developer"),
@@ -12560,6 +12910,7 @@ statuses:
             target: &target,
             workspace: "alpha",
             worktree: &wt,
+            scratch: None,
             launch: "claude",
             task_id: "t-7",
             agent: None,
@@ -13008,7 +13359,7 @@ statuses:
         std::fs::create_dir_all(&worktree).unwrap();
 
         let composed =
-            compose_and_mount_agent_context(&Host::Local, &worktree, "p", "developer").unwrap();
+            compose_and_mount_agent_context(&Host::Local, AgentDir::Checkout(&worktree), "p", "developer").unwrap();
 
         // The composed charter is returned for inlining.
         assert_eq!(composed, "# developer\nfix the bug\n");
@@ -13062,7 +13413,7 @@ statuses:
 
         let skill = crate::docs_plugin::resolve_docs_plugin().skill().to_string();
         for _ in 0..2 {
-            compose_and_mount_agent_context(&Host::Local, &worktree, "p", "developer").unwrap();
+            compose_and_mount_agent_context(&Host::Local, AgentDir::Checkout(&worktree), "p", "developer").unwrap();
             for rel in [".claude/skills/shelbi-docs", ".agents/skills/shelbi-docs"] {
                 let dir = worktree.join(rel);
                 assert!(!dir.symlink_metadata().unwrap().file_type().is_symlink(), "{rel} is Shelbi's copy");
@@ -13116,7 +13467,7 @@ statuses:
         // (task #1315).
         deploy_runner_hooks(&Host::Local, &worktree).unwrap();
         let instructions =
-            compose_and_mount_agent_context(&Host::Local, &worktree, "myapp", shelbi_state::REVIEW_AGENT)
+            compose_and_mount_agent_context(&Host::Local, AgentDir::Checkout(&worktree), "myapp", shelbi_state::REVIEW_AGENT)
                 .unwrap();
 
         // The Review charter is composed — not the developer's. It serves; it
@@ -13137,7 +13488,7 @@ statuses:
         let block =
             render_workspace_settings_preferring_agent(&project, Some(shelbi_state::REVIEW_AGENT))
                 .unwrap();
-        wire_settings_local(&Host::Local, &worktree, "review", &block).unwrap();
+        wire_settings_local(&Host::Local, AgentDir::Checkout(&worktree), "review", &block).unwrap();
 
         let deployed =
             std::fs::read_to_string(worktree.join(".claude/settings.local.json")).unwrap();

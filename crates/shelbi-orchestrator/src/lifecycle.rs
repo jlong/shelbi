@@ -42,7 +42,7 @@ use shelbi_core::{Error, Host, Project, Result, StatusCategory, Issue, Workflow}
 use shelbi_state::IssueFile;
 
 use crate::branch;
-use crate::git::{locate_hub_workdir, require_git_to_start, run_in_dir};
+use crate::git::{locate_hub_workdir, run_in_dir};
 
 /// Resolve the base branch a task's feature branch should be cut from.
 ///
@@ -164,7 +164,7 @@ pub fn cut_branch_on_hub(project: &Project, branch: &str, base: &str) -> Result<
             .problem()
             .filter(|p| p.cause.no_usable_repository())
         {
-            return Err(Error::Other(format!("can't cut `{branch}`: {}", problem.message(false))));
+            return Err(Error::Other(format!("can't cut `{branch}`: {}", problem.message(true))));
         }
         if has_no_commits(&host, &wt) {
             return Err(Error::Other(format!("{NO_COMMITS} Commit your files, then start the issue again.")));
@@ -334,7 +334,6 @@ fn local_is_ancestor_of(host: &Host, wt: &str, local: &str, other: &str) -> Resu
 /// git refs stay in sync); callers translate the error into their own
 /// surface.
 pub fn ensure_branch_for_in_progress(project: &Project, task_id: &str) -> Result<IssueFile> {
-    require_git_to_start(project, task_id)?;
     // This function creates the git ref before persisting `branch:`, so the
     // compatibility gate must precede both side effects. Callers also gate
     // their surrounding transition, while this shared boundary protects any
@@ -352,6 +351,11 @@ pub fn ensure_branch_for_in_progress(project: &Project, task_id: &str) -> Result
     // its workspace checks out the base detached (`branch::Checkout`). The
     // base was still resolved above, so a dependency that hasn't started
     // refuses the start the same way it does for any other issue.
+    // With No Git there is nothing to cut either: the dependency check above
+    // is all that applies.
+    if project.no_git() {
+        return Ok(tf);
+    }
     let Some(branch) = branch::task_branch(project, Some(&workflow), &tf.task)? else {
         return Ok(tf);
     };

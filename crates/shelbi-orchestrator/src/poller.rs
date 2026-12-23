@@ -3478,10 +3478,14 @@ pub(crate) fn maybe_apply_ready_handoff(
             // to once per distinct reason via the refusal sidecar. Only runs for
             // a workflow whose forward edge actually touches git; a pure
             // status-move workflow has nothing to push and is never blocked.
-            if !verify_handoff_or_refuse(
-                project, workspace, machine, host, &workflow, &tf.task, &from_status, &to_status,
-                &task_id,
-            ) {
+            // With No Git there are no commits to check: the marker is the
+            // handoff.
+            if !project.no_git()
+                && !verify_handoff_or_refuse(
+                    project, workspace, machine, host, &workflow, &tf.task, &from_status, &to_status,
+                    &task_id,
+                )
+            {
                 return true;
             }
 
@@ -3489,8 +3493,12 @@ pub(crate) fn maybe_apply_ready_handoff(
             // it, has no git work to hand off: publishing it would only leave
             // an empty branch on origin. Real commits still go through the
             // rebase and push below, so nothing a worker committed is stranded.
-            let no_branch_work =
-                handoff_has_no_branch_work(project, workspace, machine, host, &workflow, &tf.task);
+            let no_branch_work = project.no_git()
+                || handoff_has_no_branch_work(project, workspace, machine, host, &workflow, &tf.task);
+
+            // The folder workspace's handoff is what the folder holds now, for
+            // the review to compare with what it held at the start.
+            crate::folder::record_listing(project, workspace, machine, &task_id, shelbi_state::folder_listing::Moment::Handoff);
 
             // Auto-rebase the workspace's branch onto its base branch (the
             // branch the work merges into — see
@@ -3566,7 +3574,9 @@ pub(crate) fn maybe_apply_ready_handoff(
                     .flatten()
                     .and_then(|g| g.base_branch)
                     .unwrap_or_else(|| project.base_branch().to_string());
-                detach_workspace_worktree_after_handoff(workspace, machine, host, &task_id);
+                if !project.no_git() {
+                    detach_workspace_worktree_after_handoff(workspace, machine, host, &task_id);
+                }
                 match crate::transition::execute_merge_action(
                     project,
                     &project.name,
@@ -3770,8 +3780,11 @@ pub(crate) fn maybe_apply_ready_handoff(
                 // rolls the handoff back (the promoted task is the source of
                 // truth). This is also the missed-marker recovery path (this
                 // whole function runs on later ticks even after the pane has
-                // died), so both routes leave the branch free.
-                detach_workspace_worktree_after_handoff(workspace, machine, host, &task_id);
+                // died), so both routes leave the branch free. With No Git
+                // there is no branch to free.
+                if !project.no_git() {
+                    detach_workspace_worktree_after_handoff(workspace, machine, host, &task_id);
+                }
             }
 
             if let Some(saved) = &saved_result {
@@ -5172,6 +5185,9 @@ pub(crate) fn publish_branch_for_hand_move(
     task: &shelbi_core::Issue,
 ) -> std::result::Result<(), String> {
     use crate::workspace::PushOutcome;
+    if project.no_git() {
+        return Ok(());
+    }
     let Some(workspace) = task.assigned_to.as_deref().and_then(|name| project.workspace(name)) else {
         return Ok(());
     };

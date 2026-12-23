@@ -602,6 +602,11 @@ pub(crate) fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Res
     // Idle review slots in declaration order (never lists a dev slot). One on
     // an offline machine can't take a load, so it isn't offered, and the issue
     // can go to another.
+    // With No Git a review slot has no branch to serve: the issue's changes
+    // are already in the project's folder (`crate::folder::require_load`).
+    if project.no_git() {
+        return Ok(Vec::new());
+    }
     let mut free = free_review_workspaces(project_name)?;
     let offline = shelbi_state::tailnet::offline_machines(&project);
     free.retain(|w| !offline.contains_key(&w.machine));
@@ -945,7 +950,7 @@ fn dispatch_task_onto(
     fresh_dispatch: bool,
     started_by: StartedBy,
 ) -> Result<String> {
-    crate::git::require_git_to_start(project, &tf.task.id)?;
+    crate::folder::require_load(project, ws, &tf.task.id)?;
     if started_by == StartedBy::Shelbi {
         refuse_if_not_ready(project, ws, &tf.task.id)?;
     }
@@ -1111,7 +1116,6 @@ pub fn dispatch_active_gate(project_name: &str, task_id: &str) -> Result<Dispatc
             "issue `{task_id}` is not parked in an agent-owned active gate (status `{status_id}`)"
         )));
     }
-    crate::git::require_git_to_start(&project, task_id)?;
     // Ownership gate: on a shared remote tracker a teammate's card can sit in
     // a gate too; only the user's own issues are dispatched. Never takes.
     shelbi_state::ownership::ensure_owned_for_dispatch(

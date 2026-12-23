@@ -2503,7 +2503,7 @@ fn the_properties_code_host_warns_and_lists_no_git_only_where_the_file_says_it(c
     assert!(s.drawn("properties-git-host-description"));
 
     s.click("properties-git-host-button");
-    assert!(s.drawn("properties-git-host-option-2") && !s.drawn("properties-git-host-option-3"), "No Git isn't offered");
+    assert!(s.drawn("properties-git-host-option-3") && !s.drawn("properties-git-host-option-4"), "No Git is offered");
     s.click("properties-git-host-option-0");
 
     let yaml = home.root.join("projects").join("alpha.yaml");
@@ -2513,7 +2513,7 @@ fn the_properties_code_host_warns_and_lists_no_git_only_where_the_file_says_it(c
     s.saved();
     assert_eq!(s.read(|_, cx| page.read(cx).form().git_host()), Some(shelbi_core::GitHost::NoGit));
     s.click("properties-git-host-button");
-    assert!(s.drawn("properties-git-host-option-3"), "the file says it, so it's there to go back to");
+    assert!(s.drawn("properties-git-host-option-3"));
 }
 
 #[gpui::test]

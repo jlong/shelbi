@@ -153,20 +153,24 @@ pub fn remote_refusal(role: ReviewContentRole, cfg: &UserConfig, machine: &str) 
     )
 }
 
-/// Open `role`'s app on the local `worktree` (`base_branch` is what the diff
-/// compares against) and return the status line to show. Blocking for up to
+/// Open `role`'s app on `project`'s local `worktree` (the diff compares against
+/// the project's base branch) and return the status line to show. A diff of a
+/// project with No Git is refused. Blocking for up to
 /// [`EARLY_EXIT`] (it watches the launch for an early failure), so call it
 /// off the UI thread. The launch runs with the login shell's environment,
 /// detached from the caller: a diff app's `git difftool` keeps running until
 /// the comparison is closed.
-pub fn open_in_app(role: ReviewContentRole, worktree: &Path, base_branch: &str) -> Result<String> {
+pub fn open_in_app(role: ReviewContentRole, project: &Project, worktree: &Path) -> Result<String> {
+    if role == ReviewContentRole::Diff {
+        shelbi_state::git_host::require_git_for_diff(project)?;
+    }
     let cfg = shelbi_state::load_user_config()?;
     let path_dirs = shelbi_state::tools::login_path_dirs();
     let argv = app_launch_argv(
         role,
         &cfg,
         worktree,
-        || crate::review_ui::merge_base(worktree, base_branch),
+        || crate::review_ui::merge_base(worktree, project.base_branch()),
         &path_dirs,
     )?;
     spawn_watched(&argv, worktree)?;

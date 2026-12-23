@@ -120,6 +120,7 @@ pub(crate) fn resume(
     let on = match &checkout {
         crate::branch::Checkout::Branch(b) => format!("branch: {b}"),
         crate::branch::Checkout::Detached { base } => format!("no branch, {base} detached"),
+        crate::branch::Checkout::NoGit => "no Git".to_string(),
     };
     sink.out(&format!("→ resuming {workspace_name} on {id} ({on}, agent: {agent_name})"));
 

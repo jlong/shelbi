@@ -33,6 +33,7 @@ pub mod diagnosis;
 pub mod dispatch;
 pub mod far;
 mod danger_glob;
+pub mod folder;
 mod git;
 pub mod githook;
 pub mod handoff;

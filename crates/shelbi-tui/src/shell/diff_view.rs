@@ -447,8 +447,12 @@ impl DiffView {
 }
 
 /// Wait for a review's worktree to be checked out. Runs on the session's loader
-/// thread: "Loading diff…" shows meanwhile.
+/// thread: "Loading diff…" shows meanwhile. A project with No Git is refused at
+/// once: no wait brings its diff.
 fn wait_for_review(target: &DiffTarget) -> Result<(), String> {
+    if let Ok(project) = shelbi_state::load_project(&target.project) {
+        shelbi_state::git_host::require_git_for_diff(&project).map_err(|e| e.to_string())?;
+    }
     let Some(task) = target.task.as_deref() else { return Ok(()) };
     let deadline = Instant::now() + READY_LIMIT;
     loop {

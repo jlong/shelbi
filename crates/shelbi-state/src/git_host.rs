@@ -394,21 +394,6 @@ fn check_with(project: &Project, sign_in: impl FnOnce(&Path) -> GhSignIn) -> Cap
     Capabilities::Problem(Problem { cause, folder, on_github: true })
 }
 
-/// Why an issue can't be started in `project`, when it has no Git: its
-/// workspaces are worktrees, and can't work in a plain folder yet.
-pub fn no_git_start_message(project: &Project, issue: &str) -> Option<String> {
-    if !project.no_git() {
-        return None;
-    }
-    let folder = hub_checkout(project).map_or_else(|| "its folder".to_string(), |dir| shown(&dir));
-    Some(format!(
-        "can't start `{issue}`: project `{}` is set to No Git, and workspaces can't work in a plain \
-         folder yet. To start issues, run `git init` in {folder} and commit its files, then change \
-         Settings ▸ Project ▸ Code host to Automatic",
-        project.name
-    ))
-}
-
 /// What a Git step says on a project with no Git.
 pub fn no_git_message(project: &Project) -> String {
     format!(
@@ -416,6 +401,21 @@ pub fn no_git_message(project: &Project) -> String {
          requests or merges",
         project.name
     )
+}
+
+/// What every way of opening a diff says for a project with No Git. A diff is
+/// read, and reverted, by git in the workspace's directory, and git run there
+/// would act on a repository in or around the user's folder.
+pub const NO_GIT_DIFF: &str =
+    "This project has no Git, so there's no diff to show. Its changes are already in the project's folder.";
+
+/// Refuse to open a diff of a workspace of `project` when it has No Git
+/// ([`NO_GIT_DIFF`]).
+pub fn require_git_for_diff(project: &Project) -> shelbi_core::Result<()> {
+    if project.no_git() {
+        return Err(shelbi_core::Error::Other(NO_GIT_DIFF.into()));
+    }
+    Ok(())
 }
 
 /// What the hub checkout says about `origin`.
@@ -817,10 +817,8 @@ mod tests {
         let dir = Scratch::new();
         // The loader names a project after its file.
         let none = Project { name: "handbook".into(), ..project(dir.path(), Some("none")) };
-        let refused = no_git_start_message(&none, "fix-login").unwrap();
-        assert!(refused.starts_with("can't start `fix-login`: project `handbook` is set to No Git"), "{refused}");
         assert!(not_on_github_message(&none).contains("has no Git"));
-        assert_eq!(no_git_start_message(&project(dir.path(), None), "fix-login"), None);
+        assert!(no_git_message(&none).starts_with("project `handbook` has no Git"));
     }
 
     fn problem_with(cause: Cause, on_github: bool) -> Capabilities {

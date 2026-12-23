@@ -125,9 +125,10 @@ pub struct HostBackend {
 
 impl HostBackend {
     /// `target`'s backend, from its project's config: the worktree, its
-    /// machine, the base branch.
+    /// machine, the base branch. Refused for a project with No Git.
     pub fn for_target(target: &DiffTarget, agent: AgentSend) -> Result<HostBackend, String> {
         let project = shelbi_state::load_project(&target.project).map_err(|e| e.to_string())?;
+        shelbi_state::git_host::require_git_for_diff(&project).map_err(|e| e.to_string())?;
         let spec = project
             .workspace(&target.workspace)
             .ok_or_else(|| format!("`{}` isn't a workspace in `{}`", target.workspace, target.project))?;

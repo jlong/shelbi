@@ -15658,17 +15658,17 @@ mod tests {
         });
         assert_eq!(shelbi_state::load_project("proj").unwrap().default_workflow.as_deref(), Some("subtask"));
 
-        // Code host is next: ← from Automatic wraps to Local git and saves
-        // `git.host: local`.
+        // Code host is next: ← from Automatic wraps to No Git and saves
+        // `git.host: none`.
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Left);
         settle_agents(&mut st, "the code host saves", |st| {
             st.settings.properties().form().status() == &SaveStatus::Saved
-                && st.settings.properties().form().git_host() == Some(shelbi_core::GitHost::Local)
+                && st.settings.properties().form().git_host() == Some(shelbi_core::GitHost::NoGit)
         });
-        assert_eq!(shelbi_state::load_project("proj").unwrap().git_host(), Some(shelbi_core::GitHost::Local));
+        assert!(shelbi_state::load_project("proj").unwrap().no_git());
         draw_frame(&mut term, &mut st).unwrap();
-        assert!(screen_text(&term).contains("Local git"));
+        assert!(screen_text(&term).contains("No Git"));
 
         // Advanced is the next stop after Code host; it opens, and a bad
         // interval is refused in red and not written.

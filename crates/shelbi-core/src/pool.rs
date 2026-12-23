@@ -386,6 +386,102 @@ pub fn workspace_worktree(machine: &Machine, workspace: &WorkspaceSpec) -> PathB
         .join(&workspace.name)
 }
 
+/// A directory Shelbi made for a workspace, and so the only kind of path a
+/// workspace's teardown or repair may delete: `<machine.work_dir>/.shelbi/wt/
+/// <name>` on the workspace's machine. A Git worktree, or with No Git a
+/// scratch directory.
+///
+/// Its path is private, and the only ways to get one are [`ShelbiDir::of`]
+/// and [`ShelbiDir::within`], which both give a path under the machine's
+/// `.shelbi/wt/`. A No Git project's folder is the machine's `work_dir`
+/// itself, which neither can give, so a function that takes a `ShelbiDir` can
+/// never be handed the user's folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelbiDir(PathBuf);
+
+impl ShelbiDir {
+    /// `workspace`'s directory on `machine`.
+    pub fn of(machine: &Machine, workspace: &WorkspaceSpec) -> Self {
+        ShelbiDir(workspace_worktree(machine, workspace))
+    }
+
+    /// `path`, when it is a workspace directory of `machine`: exactly
+    /// `<work_dir>/.shelbi/wt/<one name>`. Anything else, the machine's
+    /// `work_dir` included, is `None`.
+    pub fn within(machine: &Machine, path: &std::path::Path) -> Option<Self> {
+        Self::under(&machine.work_dir, path)
+    }
+
+    /// [`ShelbiDir::within`] for the machine whose `work_dir` is `work_dir`.
+    pub fn under(work_dir: &std::path::Path, path: &std::path::Path) -> Option<Self> {
+        use std::path::Component;
+        let wt = work_dir.join(".shelbi").join("wt");
+        let name = path.strip_prefix(&wt).ok()?;
+        let mut parts = name.components();
+        match (parts.next(), parts.next()) {
+            (Some(Component::Normal(_)), None) => Some(ShelbiDir(path.to_path_buf())),
+            _ => None,
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+/// Where a workspace's agent works, and what of that Shelbi owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceDir {
+    /// The workspace has a directory of its own: a Git worktree of the
+    /// project, or in a project with No Git a scratch directory. The agent
+    /// works in it, and all of it is Shelbi's.
+    Worktree(ShelbiDir),
+    /// The folder workspace of a project with No Git
+    /// ([`Project::folder_workspace`]): the agent works in the project's
+    /// folder, which is the user's and never deleted, cleaned or reset.
+    /// Shelbi's own files for the workspace (its ready marker, result and
+    /// messages) stay in `scratch`, inside the folder's `.shelbi/`.
+    Folder { folder: PathBuf, scratch: ShelbiDir },
+}
+
+impl WorkspaceDir {
+    /// The directory the agent starts in.
+    pub fn cwd(&self) -> &std::path::Path {
+        match self {
+            WorkspaceDir::Worktree(dir) => dir.path(),
+            WorkspaceDir::Folder { folder, .. } => folder,
+        }
+    }
+
+    /// The workspace's own directory: everything in it is Shelbi's.
+    pub fn own(&self) -> &ShelbiDir {
+        match self {
+            WorkspaceDir::Worktree(dir) => dir,
+            WorkspaceDir::Folder { scratch, .. } => scratch,
+        }
+    }
+
+    /// The project folder the agent works in, for the folder workspace.
+    pub fn folder(&self) -> Option<&std::path::Path> {
+        match self {
+            WorkspaceDir::Worktree(_) => None,
+            WorkspaceDir::Folder { folder, .. } => Some(folder),
+        }
+    }
+}
+
+/// Where `workspace` of `p`, on `machine`, works ([`WorkspaceDir`]).
+pub fn workspace_dir(p: &Project, machine: &Machine, workspace: &WorkspaceSpec) -> WorkspaceDir {
+    let own = ShelbiDir::of(machine, workspace);
+    match p.folder_workspace() {
+        Some(w) if w.name == workspace.name => WorkspaceDir::Folder {
+            folder: machine.work_dir.clone(),
+            scratch: own,
+        },
+        _ => WorkspaceDir::Worktree(own),
+    }
+}
+
 /// `p` with its workspaces replaced by `workspaces`.
 pub fn with_workspaces(p: &Project, workspaces: Vec<WorkspaceSpec>) -> Project {
     let mut c = p.clone();
@@ -398,4 +494,36 @@ pub fn with_workspaces(p: &Project, workspaces: Vec<WorkspaceSpec>) -> Project {
 pub fn machine_of<'a>(p: &'a Project, name: &str) -> Result<&'a Machine> {
     p.machine(name)
         .ok_or_else(|| PoolError::NotFound(format!("workspace references unknown machine `{name}`")))
+}
+
+#[cfg(test)]
+mod shelbi_dir_tests {
+    use super::ShelbiDir;
+    use std::path::Path;
+
+    /// Only a workspace's own directory, `<work_dir>/.shelbi/wt/<name>`, is
+    /// one: never the folder, Shelbi's directory in it, or anything that
+    /// reaches out of `wt/`.
+    #[test]
+    fn a_shelbi_dir_is_one_name_under_wt_and_nothing_else() {
+        let work = Path::new("/home/me/handbook");
+        let dir = ShelbiDir::under(work, Path::new("/home/me/handbook/.shelbi/wt/dev")).unwrap();
+        assert_eq!(dir.path(), Path::new("/home/me/handbook/.shelbi/wt/dev"));
+        for path in [
+            "/home/me/handbook",
+            "/home/me/handbook/",
+            "/home/me/handbook/.shelbi",
+            "/home/me/handbook/.shelbi/wt",
+            "/home/me/handbook/.shelbi/wt/",
+            "/home/me/handbook/.shelbi/wt/..",
+            "/home/me/handbook/.shelbi/wt/../..",
+            "/home/me/handbook/.shelbi/wt/dev/..",
+            "/home/me/handbook/.shelbi/wt/dev/notes",
+            "/home/me/handbook/notes",
+            "/home/me/other/.shelbi/wt/dev",
+            "/",
+        ] {
+            assert!(ShelbiDir::under(work, Path::new(path)).is_none(), "{path}");
+        }
+    }
 }

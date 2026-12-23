@@ -310,6 +310,9 @@ pub fn ensure_content_session_with(
     spawn: impl FnOnce(shelbi_session::SpawnSpec) -> Result<()>,
 ) -> Result<()> {
     let project = shelbi_state::load_project(project_name)?;
+    if role == ReviewContentRole::Diff {
+        shelbi_state::git_host::require_git_for_diff(&project)?;
+    }
     let Some(slot) = resolve_review_slot(project_name, &project, task_id)? else {
         return Err(Error::Other(format!(
             "`{task_id}` is not loaded on a review slot"
@@ -465,6 +468,7 @@ fn worktree_ready_for_diff(worktree: &Path, branch: Option<&str>, slot_alive: bo
 /// machine has no local worktree to look at, so it's taken as ready.
 pub fn diff_ready(project_name: &str, task_id: &str) -> Result<()> {
     let project = shelbi_state::load_project(project_name)?;
+    shelbi_state::git_host::require_git_for_diff(&project)?;
     let Some(slot) = resolve_review_slot(project_name, &project, task_id)? else {
         return Err(Error::Other(format!("`{task_id}` is not loaded on a review slot")));
     };
@@ -519,7 +523,7 @@ pub fn open_in_app(project_name: &str, task_id: &str, role: ReviewContentRole) -
         return Err(Error::Other(crate::tools::remote_refusal(role, &cfg, &ws.machine)));
     }
     let worktree = crate::workspace::workspace_worktree(machine, ws);
-    crate::tools::open_in_app(role, &worktree, project.base_branch())
+    crate::tools::open_in_app(role, &project, &worktree)
 }
 
 /// End every content session of review slot `slot`, whichever task it was
