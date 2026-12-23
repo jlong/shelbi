@@ -147,15 +147,24 @@ impl DiffDeps {
         opened: canned::Opened,
     ) -> Self {
         let patch = patch.to_string();
+        let backend = move || {
+            let canned = canned::Canned::new(&patch).with_files(files.clone());
+            match pr.clone() {
+                Some(pr) => canned.with_pr(pr),
+                None => canned,
+            }
+        };
+        Self::over(backend, opened)
+    }
+
+    /// Over the backend `canned` makes for each view.
+    #[cfg(any(test, feature = "visual-check"))]
+    fn over(canned: impl Fn() -> canned::Canned + 'static, opened: canned::Opened) -> Self {
         DiffDeps {
             // No wake: a gpui test scheduler refuses one from another thread.
             // A test or a visual check looks with `poll_now`.
             open: Rc::new(move |target, _wake| {
-                let mut canned = canned::Canned::new(&patch).with_files(files.clone());
-                if let Some(pr) = pr.clone() {
-                    canned = canned.with_pr(pr);
-                }
-                let backend = Arc::new(canned);
+                let backend = Arc::new(canned());
                 let options = shelbi_app::diff::DiffOptions {
                     author: Author::human("jlong"),
                     target,

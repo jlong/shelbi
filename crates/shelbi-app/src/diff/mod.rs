@@ -53,6 +53,7 @@ pub mod pr;
 pub mod revert;
 pub mod rows;
 pub mod search;
+mod selection;
 pub mod session;
 pub mod state;
 pub mod store;

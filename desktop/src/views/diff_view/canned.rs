@@ -166,7 +166,12 @@ pub struct Canned {
     viewed: Mutex<ViewedDoc>,
     pr: Option<Result<PrDetails, String>>,
     files: Files,
+    /// While a test has this locked, image reads wait for it.
+    image_reads: Hold,
 }
+
+/// A lock a test takes to say when the reads behind it finish.
+pub type Hold = std::sync::Arc<Mutex<()>>;
 
 impl Canned {
     pub fn new(patch: &str) -> Self {
@@ -196,7 +201,15 @@ impl Canned {
             viewed: Mutex::default(),
             pr: None,
             files: Files::default(),
+            image_reads: Hold::default(),
         }
+    }
+
+    /// With image reads that wait while `hold` is locked.
+    #[cfg(test)]
+    pub fn holding_images(mut self, hold: Hold) -> Self {
+        self.image_reads = hold;
+        self
     }
 
     pub fn with_files(mut self, files: Files) -> Self {
@@ -246,6 +259,7 @@ impl DiffBackend for Canned {
 
     /// A version is the one after the change when it's read at the head.
     fn image(&self, spec: &ImageSpec) -> Result<Vec<u8>, String> {
+        drop(self.image_reads.lock());
         let after = spec.rev.as_ref().is_none_or(|rev| *rev == self.raw.head);
         let found = self.files.iter().find(|(path, new, _)| *path == spec.path && *new == after);
         found.map(|(_, _, bytes)| bytes.clone()).ok_or_else(|| "it isn't in this repository".to_string())

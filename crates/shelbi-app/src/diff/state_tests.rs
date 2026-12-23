@@ -1727,3 +1727,315 @@ diff --git a/z.rs b/z.rs
         assert!(d.s.image_preview(BOTH as u32).is_none());
     }
 }
+
+/// A selection while what's read in the background lands.
+mod selection {
+    use shelbi_core::{IssuePr, PrState};
+
+    use super::super::comments::{Anchor, Comment};
+    use super::super::image::{ImageFormat, ImageSetup, ImageVersion};
+    use super::super::model::Side;
+    use super::super::pr::{PrDetails, PrThread, PrThreadComment, PrWrite};
+    use super::*;
+
+    /// The rows selected, as text.
+    fn selected(d: &Driver) -> Vec<String> {
+        let (first, last) = d.s.selection().unwrap_or_else(|| panic!("in {}", d.s.mode().label()));
+        d.s.table().rows[first..=last]
+            .iter()
+            .map(|row| match *row {
+                Row::Line { file, hunk, line } => d.s.line(file, hunk, line).unwrap().text.clone(),
+                Row::Split { file, hunk, old, new } => {
+                    d.s.line(file, hunk, new.or(old).unwrap()).unwrap().text.clone()
+                }
+                Row::Thread { .. } => "(thread)".to_string(),
+                Row::File { .. } => "(file)".to_string(),
+                Row::Hunk { .. } => "(hunk)".to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    const CHOSEN: [&str; 2] = ["new thing", "another thing"];
+
+    /// [`CHOSEN`] selected, with the cursor on the last.
+    fn chosen() -> Driver {
+        let mut d = Driver::new();
+        d.goto_text("new thing");
+        d.press("v j");
+        assert_eq!(selected(&d), CHOSEN);
+        d
+    }
+
+    /// [`CHOSEN`] selected from the last line up.
+    fn chosen_upwards() -> Driver {
+        let mut d = Driver::new();
+        d.goto_text("another thing");
+        d.press("v k");
+        assert_eq!(selected(&d), CHOSEN);
+        d
+    }
+
+    fn comment_at(id: &str, line: u32, code: &str) -> Comment {
+        Comment {
+            id: id.into(),
+            anchor: Anchor {
+                path: "a.rs".into(),
+                side: Side::New,
+                start: line,
+                end: line,
+                code: vec![code.into()],
+            },
+            author: Author::human("ada"),
+            body: "look here".into(),
+            created_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            replies: Vec::new(),
+            sent: false,
+        }
+    }
+
+    fn pull() -> PrDetails {
+        let at = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let said = PrThreadComment {
+            id: "C1".into(),
+            author: "bob".into(),
+            body: "why?".into(),
+            created_at: at,
+            pending: false,
+        };
+        PrDetails {
+            number: 7,
+            title: "A change".into(),
+            url: "https://github.com/o/r/pull/7".into(),
+            body: "Line one.\n\nLine two.".into(),
+            author: "ada".into(),
+            head: "topic".into(),
+            base: "main".into(),
+            state: PrState::Open,
+            draft: false,
+            reviews: Vec::new(),
+            checks: Vec::new(),
+            threads: vec![PrThread {
+                id: "T1".into(),
+                path: "a.rs".into(),
+                side: Side::New,
+                line: Some(1),
+                original_line: Some(1),
+                start_line: None,
+                code: Some("first(foo, bar);".into()),
+                resolved: false,
+                outdated: false,
+                file_level: false,
+                comments: vec![said],
+            }],
+            threads_cut: false,
+        }
+    }
+
+    #[test]
+    fn a_changeset_that_moves_the_lines_moves_the_selection() {
+        let moved = PATCH.replace(
+            "@@ -1,6 +1,7 @@ fn one\n first(foo, bar);\n",
+            "@@ -1,6 +1,9 @@ fn one\n+an import\n+one more\n first(foo, bar);\n",
+        );
+        for mut d in [chosen(), chosen_upwards()] {
+            let (cursor, on) = (d.s.cursor(), d.text());
+            d.s.set_changeset(changeset(&moved));
+            assert_eq!(selected(&d), CHOSEN);
+            assert_eq!((d.s.cursor(), d.text()), (cursor + 2, on), "the cursor's end is still its end");
+        }
+    }
+
+    #[test]
+    fn a_changeset_that_changes_nothing_here_keeps_the_selection() {
+        let mut d = chosen();
+        d.s.set_changeset(changeset(PATCH));
+        assert_eq!(selected(&d), CHOSEN);
+        // The next move extends it.
+        d.press("j");
+        assert_eq!(d.press("y"), [DiffEffect::Yank("new thing\nanother thing\n".into())]);
+    }
+
+    #[test]
+    fn a_changeset_without_the_lines_ends_the_selection() {
+        let edited = PATCH.replace("+new thing\n+another thing\n", "+something else\n");
+        let gone = PATCH.split("diff --git").filter(|f| !f.contains("a.rs")).collect::<Vec<_>>().join("diff --git");
+        assert!(!gone.contains("new thing"));
+        for patch in [edited.as_str(), gone.as_str(), ""] {
+            let mut d = chosen();
+            d.s.set_changeset(changeset(patch));
+            assert!(matches!(d.s.mode(), Mode::Normal), "{patch}");
+            assert_eq!(d.s.selection(), None);
+        }
+    }
+
+    #[test]
+    fn what_is_left_of_the_lines_stays_selected() {
+        let last_gone = PATCH.replace("+another thing\n", "");
+        let first_gone = PATCH.replace("+new thing\n", "");
+        for mut d in [chosen(), chosen_upwards()] {
+            d.s.set_changeset(changeset(&last_gone));
+            assert_eq!(selected(&d), ["new thing"]);
+        }
+        for mut d in [chosen(), chosen_upwards()] {
+            d.s.set_changeset(changeset(&first_gone));
+            assert_eq!(selected(&d), ["another thing"]);
+        }
+    }
+
+    /// A deleted line isn't mistaken for another that reads the same.
+    #[test]
+    fn a_line_that_reads_the_same_isnt_the_same_line() {
+        let with = |second: &str| {
+            changeset(&format!(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,9 @@\n one\n+if a {{\n+    b();\n+}}\n{second} two\n"
+            ))
+        };
+        let mut d = Driver::new();
+        d.s.set_changeset(with("+if c {\n+    d();\n+}\n"));
+        d.goto_text("    d();");
+        d.press("j v");
+        assert_eq!(selected(&d), ["}"]);
+        d.s.set_changeset(with(""));
+        assert!(matches!(d.s.mode(), Mode::Normal), "the other block's brace isn't what was selected");
+    }
+
+    #[test]
+    fn comments_that_arrive_keep_the_selection() {
+        for mut d in [chosen(), chosen_upwards()] {
+            let above = comment_at("theirs", 1, "first(foo, bar);");
+            d.s.set_comments(CommentDoc { comments: vec![above.clone()] });
+            assert_eq!(selected(&d), CHOSEN);
+            // One on a selected line has its row among them, and goes again.
+            let within = comment_at("more", 3, "new thing");
+            d.s.set_comments(CommentDoc { comments: vec![above, within] });
+            assert_eq!(selected(&d), ["new thing", "(thread)", "another thing"]);
+            d.s.set_comments(CommentDoc::default());
+            assert_eq!(selected(&d), CHOSEN);
+        }
+    }
+
+    #[test]
+    fn a_thread_at_the_end_of_a_selection_can_go() {
+        let mut d = Driver::new();
+        d.s.set_comments(CommentDoc { comments: vec![comment_at("theirs", 4, "another thing")] });
+        d.goto_text("new thing");
+        d.press("v j j");
+        assert_eq!(selected(&d), ["new thing", "another thing", "(thread)"]);
+        // It stays while the thread does.
+        d.s.set_pr_lookup(Ok(None));
+        assert_eq!(selected(&d), ["new thing", "another thing", "(thread)"]);
+        d.s.set_comments(CommentDoc::default());
+        assert_eq!(selected(&d), CHOSEN);
+        assert_eq!(d.text(), "another thing");
+    }
+
+    #[test]
+    fn each_pull_request_answer_keeps_the_selection() {
+        for mut d in [chosen(), chosen_upwards()] {
+            let on = d.text();
+            // None of these changes a row.
+            d.s.set_pr_lookup(Ok(None));
+            assert_eq!(selected(&d), CHOSEN);
+            // These add the block, its description and a thread, all above.
+            d.s.set_pr_lookup(Ok(Some(IssuePr::new(7, None))));
+            assert_eq!(selected(&d), CHOSEN);
+            d.s.set_pr_details(Ok(Arc::new(pull())));
+            assert!(d.s.table().rows.iter().any(|r| matches!(r, Row::Thread { .. })));
+            assert_eq!(selected(&d), CHOSEN);
+            d.s.set_pr_details(Err("GitHub is down".into()));
+            assert_eq!(selected(&d), CHOSEN);
+            // And this takes them away.
+            d.s.set_pr_lookup(Ok(None));
+            assert_eq!(selected(&d), CHOSEN);
+            assert_eq!(d.text(), on);
+        }
+    }
+
+    /// With nothing moved yet the view shows a block that arrives, but not
+    /// when that would leave a selection behind.
+    #[test]
+    fn a_selection_on_the_first_row_stays_there() {
+        let mut d = Driver::new();
+        d.press("v");
+        assert_eq!((d.s.cursor(), selected(&d)), (0, vec!["(file)".to_string()]));
+        d.s.set_pr_lookup(Ok(Some(IssuePr::new(7, None))));
+        d.s.set_pr_details(Ok(Arc::new(pull())));
+        assert_eq!(selected(&d), ["(file)"]);
+        assert!(d.s.cursor() > 0);
+    }
+
+    #[test]
+    fn a_comment_github_refused_keeps_the_selection() {
+        let mut d = chosen();
+        let anchor = comment_at("", 1, "first(foo, bar);").anchor;
+        d.s.pr_written(PrWrite::AddThread { anchor, body: "mine".into() }, Err("no network".into()));
+        assert_eq!(d.s.comments().len(), 1);
+        assert_eq!(selected(&d), CHOSEN);
+    }
+
+    #[test]
+    fn an_image_read_keeps_the_selection() {
+        let setup = |width| {
+            Some(ImageSetup { width, row: 10.0, gap: 10.0, max_side: 4_000, formats: &[ImageFormat::Png] })
+        };
+        let png = || {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            b.extend([0, 0, 0, 100, 0, 0, 0, 100]);
+            ImageVersion::Image(super::super::image::DiffImage::read(b).unwrap())
+        };
+        // The picture comes before the lines, so its rows push them down.
+        let patch = PATCH.replace("a.rs", "d.rs");
+        let (rest, picture) = patch.split_at(patch.find("diff --git a/c.png").unwrap());
+        let mut d = Driver::new();
+        d.s.set_changeset(changeset(&format!("{picture}{rest}")));
+        d.s.set_image_setup(setup(410.0));
+        assert_eq!(d.s.wanted_images().len(), 1);
+        d.goto_text("new thing");
+        d.press("v j");
+        let (at, fingerprint) = (d.s.cursor(), d.s.changeset().files[0].fingerprint);
+        d.s.set_images("c.png", fingerprint, [png(), png()]);
+        assert!(d.s.cursor() > at, "the preview has more rows than its notice");
+        assert_eq!(selected(&d), CHOSEN);
+        // A window resized, and a picture the client can't decode.
+        d.s.set_image_setup(setup(100.0));
+        assert_eq!(selected(&d), CHOSEN);
+        let ids: Vec<u64> = {
+            let preview = d.s.image_preview(0).unwrap();
+            [preview.old, preview.new].into_iter().filter_map(|v| v.image()).map(|i| i.id).collect()
+        };
+        for id in ids {
+            d.s.image_failed(id);
+            assert_eq!(selected(&d), CHOSEN);
+        }
+        // Back to the one row that says why.
+        assert_eq!(d.s.cursor(), at);
+    }
+
+    /// The split view lays the rows out again too.
+    #[test]
+    fn a_new_layout_keeps_the_lines() {
+        let mut d = Driver::new();
+        d.goto_text("old thing");
+        d.press("v j");
+        assert_eq!(selected(&d), ["old thing", "new thing"]);
+        let shown = d.s.view();
+        d.s.apply(DiffAction::ToggleSplit, None);
+        assert_ne!(d.s.view(), shown);
+        assert_eq!(selected(&d), ["new thing"], "one row for the pair");
+        d.s.apply(DiffAction::ToggleSplit, None);
+        assert_eq!(selected(&d), ["old thing", "new thing"]);
+    }
+
+    #[test]
+    fn lines_folded_away_leave_their_header_and_lines_filtered_out_leave_nothing() {
+        let mut d = chosen();
+        d.s.apply(DiffAction::CloseAllFolds, None);
+        assert_eq!(selected(&d), ["(file)"]);
+        let mut d = chosen();
+        while d.s.filter() != HunkFilter::Deletions {
+            d.s.apply(DiffAction::NextHunkFilter, None);
+        }
+        assert!(matches!(d.s.mode(), Mode::Normal));
+    }
+}
