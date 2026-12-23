@@ -1560,3 +1560,194 @@ fn capture_restore() {
     r.until("every card", |r| panes.iter().all(|id| matches!(r.view(id), Some(PaneView::Ended(_)))));
     save(&r, "after-reopen-quit-relaunch-all");
 }
+
+// ----- TEMPORARY DIAGNOSTICS (never merged) ----------------------------------
+
+fn diag_dump(home: &Path, name_part: &str, since: u64) -> String {
+    use shelbi_session::capture;
+    let mut out = String::new();
+    let Ok(dir) = std::fs::read_dir(home.join("captures")) else { return "no captures".into() };
+    for f in dir.flatten() {
+        let Ok(recs) = capture::read_file(&f.path()) else { continue };
+        let head = recs.iter().find(|r| r.kind == b'h').map(|r| String::from_utf8_lossy(&r.payload).into_owned()).unwrap_or_default();
+        if !head.contains(name_part) {
+            continue;
+        }
+        out.push_str(&format!("  capture {head}\n"));
+        let mut t0 = None;
+        for r in recs.iter().filter(|r| r.at >= since && r.kind != b'h') {
+            let t0 = *t0.get_or_insert(r.at);
+            let p = r.payload.escape_ascii().to_string();
+            let p = if p.len() > 700 { format!("{}...", &p[..700]) } else { p };
+            out.push_str(&format!("  {:>9}us {} {}\n", r.at - t0, r.kind as char, p));
+        }
+    }
+    out
+}
+
+fn diag_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64
+}
+
+fn diag_secs() -> u64 {
+    std::env::var("DIAG_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20)
+}
+
+fn diag_tee(text: &str, log: &Path) -> Vec<String> {
+    let log = log.to_string_lossy().replace('\\', "/");
+    sh(&format!("stty raw -echo 2>/dev/null; printf '{text}'; exec tee '{log}'"))
+}
+
+/// One fresh session per try: attach, resize, wait `delay`, type.
+#[test]
+#[ignore]
+fn diag_fresh() {
+    let _lock = crate::test_support::ENV_LOCK.lock().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("SHELBI_HOME", home.path());
+    std::env::set_var("SHELBI_PTY_CAPTURE", "1");
+    std::env::set_var("SHELBI_PTY_CAPTURE_CHECK", "0");
+    let end = Instant::now() + Duration::from_secs(diag_secs());
+    let n = Arc::new(AtomicUsize::new(0));
+    let tally: Arc<Mutex<HashMap<String, (usize, usize)>>> = Arc::default();
+    let shown = Arc::new(AtomicUsize::new(0));
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let (home, n, tally, shown) = (home.path().to_path_buf(), n.clone(), tally.clone(), shown.clone());
+            std::thread::spawn(move || {
+                while Instant::now() < end {
+                    let i = n.fetch_add(1, Ordering::SeqCst);
+                    let resize = i % 4 != 0;
+                    let delay = (i / 4 % 14) as u64 * 3;
+                    let gap = [0u64, 2, 5][i / 56 % 3];
+                    let name = format!("diag-{i:05}-end");
+                    let log = home.join(format!("{name}.log"));
+                    let sock = spawn_session(&home, &name, diag_tee("pane-1-here", &log), GridSize::new(171, 48));
+                    let open = || loop {
+                        if let Ok(c) = Connection::open(&sock, None, capability::ALL) {
+                            return c;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    let (conn, _ev) = open();
+                    conn.attach(None).unwrap();
+                    let line = |conn: &Connection| {
+                        conn.snapshot(None).map(|s| s.text.lines().next().unwrap_or("").trim_end().to_string()).unwrap_or_default()
+                    };
+                    let wait = Instant::now() + Duration::from_secs(20);
+                    while line(&conn) != "pane-1-here" && Instant::now() < wait {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(conn);
+                    let (conn, _ev) = open();
+                    conn.attach(None).unwrap();
+                    conn.resize(171, 48).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    let t = diag_now();
+                    if resize {
+                        conn.resize(40, 24).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(delay));
+                    for b in b"after-reopen" {
+                        conn.input(&[*b]).unwrap();
+                        if gap > 0 {
+                            std::thread::sleep(Duration::from_millis(gap));
+                        }
+                    }
+                    let wait = Instant::now() + Duration::from_secs(4);
+                    while line(&conn) != "pane-1-hereafter-reopen" && Instant::now() < wait {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let got = line(&conn);
+                    let read = std::fs::read(&log).unwrap_or_default().escape_ascii().to_string();
+                    let ok = got == "pane-1-hereafter-reopen";
+                    {
+                        let mut t = tally.lock().unwrap();
+                        let e = t.entry(format!("resize={resize} delay={delay:02} gap={gap}")).or_default();
+                        e.0 += 1;
+                        e.1 += usize::from(!ok);
+                    }
+                    if !ok && shown.fetch_add(1, Ordering::SeqCst) < 12 {
+                        println!(
+                            "DIAG LOST #{i} resize={resize} delay={delay} gap={gap}\n  screen {got:?}\n  program read {read:?}\n{}",
+                            diag_dump(&home, &name, t)
+                        );
+                    }
+                    let _ = conn.kill(Some(shelbi_core::platform::signal::SIGKILL));
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let tally = tally.lock().unwrap();
+    let mut keys: Vec<_> = tally.iter().filter(|(_, v)| v.1 > 0).collect();
+    keys.sort();
+    println!("DIAG by case (tries, lost): {keys:#?}");
+    let sum = |r: &str| tally.iter().filter(|(k, _)| k.starts_with(r)).fold((0, 0), |a, (_, v)| (a.0 + v.0, a.1 + v.1));
+    println!("DIAG TOTAL with resize {:?}, without {:?}", sum("resize=true"), sum("resize=false"));
+    std::env::remove_var("SHELBI_PTY_CAPTURE");
+    std::env::remove_var("SHELBI_HOME");
+}
+
+/// The failing test's own steps, its second pane teed, captured.
+#[test]
+#[ignore]
+fn diag_restored() {
+    std::env::set_var("SHELBI_PTY_CAPTURE", "1");
+    std::env::set_var("SHELBI_PTY_CAPTURE_CHECK", "0");
+    let end = Instant::now() + Duration::from_secs(diag_secs());
+    let (mut tries, mut lost) = (0, 0);
+    while Instant::now() < end {
+        tries += 1;
+        let mut r = Rig::new(200, 50);
+        let home = r.env.0.home.clone();
+        let mut panes = Vec::new();
+        for (i, how) in [SplitDir::Right, SplitDir::Down, SplitDir::Right, SplitDir::Down].into_iter().enumerate() {
+            r.env.runs("shell", diag_tee(&format!("pane-{i}-here"), &home.join(format!("{i}.log"))));
+            panes.push(r.split_and_load(how, LaunchKind::Shell));
+        }
+        for (i, id) in panes.iter().enumerate() {
+            r.until("its greeting", |r| r.pane_text(id).contains(&format!("pane-{i}-here")));
+        }
+        r.key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT | KeyModifiers::SHIFT));
+        let (x, y) = centre(r.rect(&panes[1]));
+        r.mouse(press(x, y));
+        r.mouse(release(x, y));
+        r.alt('m');
+        let want = r.st.panes.layout().save();
+        r.until("the layout's save", |r| saved_layout(r).as_ref() == Some(&want));
+        r.quit();
+        let t = diag_now();
+        r.open();
+        r.until("every pane to reattach", Rig::all_live);
+        r.alt('m');
+        for (i, id) in panes.iter().enumerate() {
+            r.until("its replayed screen", |r| r.pane_text(id).contains(&format!("pane-{i}-here")));
+        }
+        r.type_text("after-reopen");
+        let wait = Instant::now() + Duration::from_secs(4);
+        while !r.pane_text(&panes[1]).contains("after-reopen") && Instant::now() < wait {
+            r.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = r.pane_text(&panes[1]);
+        if !text.contains("after-reopen") {
+            lost += 1;
+            let live = r.session_of(&panes[1]).unwrap();
+            let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+            let host = conn.snapshot(None).map(|s| s.text.lines().next().unwrap_or("").to_string()).unwrap_or_default();
+            let read = std::fs::read(home.join("1.log")).unwrap_or_default().escape_ascii().to_string();
+            if lost <= 12 {
+                println!(
+                    "DIAG LOST try {tries}\n  client {:?}\n  session {host:?}\n  program read {read:?}\n{}",
+                    text.lines().next().unwrap_or("").trim_end(),
+                    diag_dump(&home, "pane-1-here", t)
+                );
+            }
+        }
+    }
+    println!("DIAG TOTAL restored: {tries} tries, {lost} lost");
+    std::env::remove_var("SHELBI_PTY_CAPTURE");
+}
