@@ -375,7 +375,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
 - [x] **B1. `first-commit`** (no dependencies; a bug fix that can go first)
   - "Initialize Git" commits the existing files, after the check for secrets and large files.
   - A repository with no commits gives the clear message at dispatch.
-- [ ] **B2. `project-capabilities`** (no dependencies)
+- [x] **B2. `project-capabilities`** (no dependencies)
   - The four states, `git.host: none`, and the Settings messages in both clients.
   - A missing or unreadable repository is reported as a problem and never read as No Git. A No Git folder inside someone else's repository doesn't pick up that repository.
   - GitHub and local Git routing tests pass unchanged.
