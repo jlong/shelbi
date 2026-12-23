@@ -379,7 +379,7 @@ Each issue merges on its own. Work on shared crates runs the root and the deskto
   - The four states, `git.host: none`, and the Settings messages in both clients.
   - A missing or unreadable repository is reported as a problem and never read as No Git. A No Git folder inside someone else's repository doesn't pick up that repository.
   - GitHub and local Git routing tests pass unchanged.
-- [ ] **B3. `skipped-and-required-actions`** (after A1, B2)
+- [x] **B3. `skipped-and-required-actions`** (after A1, B2)
   - Skips are recorded once per edge. `requires:` is checked at start, with the message above.
   - A GitHub sign-in or network failure is never recorded as a skip.
 - [ ] **B4. `folder-workspace`** (after A2, B3)
