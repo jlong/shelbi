@@ -65,6 +65,7 @@ pub mod meta;
 pub mod output_split;
 pub mod procinfo;
 pub mod replay;
+pub mod resize_spacer;
 pub mod responder;
 pub mod session;
 pub mod spawn;
