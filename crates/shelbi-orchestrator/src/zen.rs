@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use shelbi_core::{
     checks_for_task_in_workflow, danger_paths_for_workflow, Column, Error, Host, Machine,
-    MergeStrategy, PrState, Project, Result, StatusCategory, Issue, TransitionAction, Workflow, WorkflowStatus,
+    MergeStrategy, PrState, Project, Result, ResultOutcome, StatusCategory, Issue, TransitionAction, Workflow, WorkflowStatus,
     WorkspaceSpec,
 };
 
@@ -8102,6 +8102,117 @@ pub struct ProbeReport {
     /// issue straight to done, where the workflow's `merge` integrates it
     /// with git, locally.
     pub on_github: bool,
+}
+
+/// What `shelbi zen probe` reports for an issue whose workflow produces a
+/// result ([`Workflow::produces_no_branch`]): there is no branch to rebase,
+/// build or diff, so the report is the issue's latest saved result and
+/// whether Zen may accept it.
+///
+/// `zen_may_accept` is the mechanical half of the rule in `zenmode.md`: only a
+/// `succeeded` result, and never across an edge that runs commands unless the
+/// workflow's `zen:` block says `accept_run: true`. When it is `true` Zen
+/// still reads the result (and anything it links to) before accepting.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResultProbeReport {
+    /// Always `"result"`. A branch report has no `kind`.
+    pub kind: &'static str,
+    pub issue: String,
+    /// The issue's status id now.
+    pub status: String,
+    /// The latest saved round, 1 for the first handoff. `None` with no result.
+    pub round: Option<u32>,
+    pub outcome: Option<ResultOutcome>,
+    /// The result's first line.
+    pub summary: Option<String>,
+    pub links: Vec<String>,
+    /// The saved round's file on the hub; read it for the whole result.
+    pub path: Option<String>,
+    /// The status Zen accepts into ([`Workflow::accept_status`]).
+    pub accept_to: Option<String>,
+    /// The `run:` commands on the `status -> accept_to` edge, which an accept
+    /// runs. Empty when the edge runs none.
+    pub accept_run: Vec<String>,
+    /// True iff Zen may accept the issue after reading the result.
+    pub zen_may_accept: bool,
+    /// Why Zen may not accept, when `zen_may_accept` is `false`.
+    pub refusal: Option<ResultRefusal>,
+}
+
+/// Why [`ResultProbeReport::zen_may_accept`] is `false`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResultRefusal {
+    /// `no-result`, `outcome-failed`, `outcome-partial`, `run-not-allowed` or
+    /// `no-done-status`.
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// The [`ResultProbeReport`] for `task` on `workflow`, read from the hub's
+/// saved results for `project`.
+pub fn probe_result(project: &str, workflow: &Workflow, task: &Issue) -> Result<ResultProbeReport> {
+    let saved = shelbi_state::results::latest_result(project, &task.id)?;
+    Ok(result_probe_report(workflow, task, saved.as_ref()))
+}
+
+/// [`probe_result`] without the state read: `saved` is the latest round.
+pub fn result_probe_report(
+    workflow: &Workflow,
+    task: &Issue,
+    saved: Option<&shelbi_state::results::SavedResult>,
+) -> ResultProbeReport {
+    let status = task.column.as_str().to_string();
+    let accept_to = workflow.accept_status().map(|s| s.id.clone());
+    let accept_run = accept_to
+        .as_deref()
+        .and_then(|to| workflow.transition(&status, to))
+        .map(|t| t.run.clone())
+        .unwrap_or_default();
+    let runs_commands = accept_to
+        .as_deref()
+        .is_some_and(|to| workflow.edge_runs_commands(&status, to));
+    let refuse = |code, detail: String| Some(ResultRefusal { code, detail });
+    let refusal = match (saved, accept_to.as_deref()) {
+        (None, _) => refuse(
+            "no-result",
+            "the issue has no saved result; leave it for the user".into(),
+        ),
+        (Some(r), _) if r.result.outcome == ResultOutcome::Failed => refuse(
+            "outcome-failed",
+            "the result says it failed; Zen never accepts a failed result".into(),
+        ),
+        (Some(r), _) if r.result.outcome == ResultOutcome::Partial => refuse(
+            "outcome-partial",
+            "the result says it is partial; Zen never accepts a partial result".into(),
+        ),
+        (Some(_), None) => refuse(
+            "no-done-status",
+            format!("workflow `{}` has no done status to accept into", workflow.name),
+        ),
+        (Some(_), Some(to)) if runs_commands && !workflow.zen_accepts_run() => refuse(
+            "run-not-allowed",
+            format!(
+                "accepting moves `{status} -> {to}`, which runs commands; workflow `{}` \
+                 doesn't set `zen: {{ accept_run: true }}`, so leave it for the user",
+                workflow.name
+            ),
+        ),
+        _ => None,
+    };
+    ResultProbeReport {
+        kind: "result",
+        issue: task.id.clone(),
+        status,
+        round: saved.map(|r| r.round),
+        outcome: saved.map(|r| r.result.outcome),
+        summary: saved.map(|r| r.result.summary().to_string()),
+        links: saved.map(|r| r.result.links.clone()).unwrap_or_default(),
+        path: saved.map(|r| r.path.to_string_lossy().into_owned()),
+        accept_to,
+        accept_run,
+        zen_may_accept: refusal.is_none(),
+        refusal,
+    }
 }
 
 /// Whether [`probe_in_workflow`] rebases the branch onto its current resolved
@@ -17090,5 +17201,139 @@ mod dry_run_tests {
         );
         let t = task_in_column("t", Column::review());
         assert!(resolve_task_status(&t, &wf).is_none());
+    }
+}
+
+#[cfg(test)]
+mod result_probe_tests {
+    use std::collections::BTreeMap;
+
+    use shelbi_core::IssueResult;
+    use shelbi_state::results::SavedResult;
+
+    use super::*;
+
+    fn issue(status: &str) -> Issue {
+        let now = chrono::Utc::now();
+        Issue {
+            id: "plan-auth".into(),
+            title: "Plan auth".into(),
+            column: Column::from_status_id(status),
+            priority: 0,
+            assigned_to: Some("ws1".into()),
+            workflow: Some("research".into()),
+            branch: None,
+            pr: None,
+            depends_on: Vec::new(),
+            prefers_machine: None,
+            zen: None,
+            launch: None,
+            created_at: now,
+            updated_at: now,
+            params: BTreeMap::new(),
+        }
+    }
+
+    fn saved(text: &str) -> SavedResult {
+        SavedResult {
+            round: 2,
+            path: PathBuf::from("/state/results/plan-auth/2.md"),
+            result: IssueResult::parse(text).unwrap(),
+            workspace: Some("ws1".into()),
+            saved_at: chrono::Utc::now(),
+        }
+    }
+
+    fn workflow(extra: &str) -> Workflow {
+        Workflow::from_yaml_str(&format!(
+            "name: research\n\
+             produces: result\n\
+             statuses:\n\
+             \x20 - {{ id: todo, category: ready, owner: agent, agent: orchestrator }}\n\
+             \x20 - {{ id: in-progress, category: active, owner: agent, agent: developer }}\n\
+             \x20 - {{ id: review, category: handoff, owner: user }}\n\
+             \x20 - {{ id: done, category: done, owner: user }}\n\
+             {extra}"
+        ))
+        .unwrap()
+    }
+
+    const DEPLOY_EDGE: &str = "transitions:\n  - { from: review, to: done, run: [./deploy.sh] }\n";
+
+    #[test]
+    fn a_succeeded_result_may_be_accepted_and_serializes_as_kind_result() {
+        let r = saved("---\noutcome: succeeded\nlinks: [docs:Plans/auth.md]\n---\nWrote the auth plan.\n\nMore.\n");
+        let report = result_probe_report(&workflow(""), &issue("review"), Some(&r));
+        assert!(report.zen_may_accept, "{report:?}");
+        assert_eq!(report.refusal, None);
+        assert_eq!(report.round, Some(2));
+        assert_eq!(report.summary.as_deref(), Some("Wrote the auth plan."));
+        assert_eq!(report.accept_to.as_deref(), Some("done"));
+        assert!(report.accept_run.is_empty());
+
+        let json: serde_json::Value = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["kind"], "result");
+        assert_eq!(json["outcome"], "succeeded");
+        assert_eq!(json["links"][0], "docs:Plans/auth.md");
+        assert_eq!(json["path"], "/state/results/plan-auth/2.md");
+        assert_eq!(json["refusal"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn zen_never_accepts_a_failed_or_partial_result_or_none() {
+        let wf = workflow("");
+        for (text, code) in [
+            ("---\noutcome: failed\n---\nThe deploy failed.\n", "outcome-failed"),
+            ("---\noutcome: partial\n---\nHalf the plan.\n", "outcome-partial"),
+        ] {
+            let r = saved(text);
+            let report = result_probe_report(&wf, &issue("review"), Some(&r));
+            assert!(!report.zen_may_accept, "{text}");
+            assert_eq!(report.refusal.as_ref().map(|r| r.code), Some(code));
+        }
+        // Even an accept_run workflow never takes a failed result.
+        let r = saved("---\noutcome: failed\n---\nNope.\n");
+        let wf = workflow(&format!("{DEPLOY_EDGE}zen:\n  accept_run: true\n"));
+        let report = result_probe_report(&wf, &issue("review"), Some(&r));
+        assert_eq!(report.refusal.map(|r| r.code), Some("outcome-failed"));
+
+        let report = result_probe_report(&workflow(""), &issue("review"), None);
+        assert!(!report.zen_may_accept);
+        assert_eq!(report.refusal.map(|r| r.code), Some("no-result"));
+        assert_eq!(report.outcome, None);
+        assert_eq!(report.kind, "result");
+    }
+
+    #[test]
+    fn a_run_edge_needs_the_workflows_permission() {
+        let r = saved("Deploy plan checked.\n");
+        let report = result_probe_report(&workflow(DEPLOY_EDGE), &issue("review"), Some(&r));
+        assert!(!report.zen_may_accept);
+        assert_eq!(report.accept_run, vec!["./deploy.sh".to_string()]);
+        let refusal = report.refusal.expect("refusal");
+        assert_eq!(refusal.code, "run-not-allowed");
+        assert!(refusal.detail.contains("accept_run: true"), "{}", refusal.detail);
+
+        let allowed = workflow(&format!("{DEPLOY_EDGE}zen:\n  accept_run: true\n"));
+        let report = result_probe_report(&allowed, &issue("review"), Some(&r));
+        assert!(report.zen_may_accept, "{report:?}");
+        assert_eq!(report.accept_run, vec!["./deploy.sh".to_string()]);
+
+        // The edge is the issue's own: from another status nothing runs.
+        let report = result_probe_report(&workflow(DEPLOY_EDGE), &issue("in-progress"), Some(&r));
+        assert!(report.zen_may_accept, "{report:?}");
+        assert!(report.accept_run.is_empty());
+    }
+
+    #[test]
+    fn a_workflow_with_no_done_status_has_nothing_to_accept_into() {
+        let wf = Workflow::from_yaml_str(
+            "name: research\nproduces: result\nstatuses:\n  - { id: review, category: handoff, owner: user }\n",
+        )
+        .unwrap();
+        let r = saved("Done.\n");
+        let report = result_probe_report(&wf, &issue("review"), Some(&r));
+        assert_eq!(report.accept_to, None);
+        assert_eq!(report.refusal.map(|r| r.code), Some("no-done-status"));
     }
 }

@@ -197,7 +197,9 @@ pub enum ZenCmd {
     Status,
     /// Run every probe primitive for `task` and print the JSON report.
     /// The task must be assigned to a workspace so we can locate the
-    /// repository containing its named branch.
+    /// repository containing its named branch. An issue whose workflow
+    /// produces a result gets a `kind: result` report instead: its saved
+    /// result and whether Zen may accept it.
     Probe { task_id: String },
     /// Push the task's named branch and open a PR. Idempotent: reuses an
     /// existing open PR only after its head matches the pushed task ref.
@@ -362,6 +364,14 @@ pub fn run(project_opt: Option<String>, cmd: ZenCmd) -> Result<()> {
             let workflow =
                 shelbi_state::load_task_workflow(&project_name, &project, &tf.task)
                     .map_err(|e| anyhow!(e))?;
+            // A result issue has no branch to rebase, build or diff: report
+            // its saved result and whether Zen may accept it instead.
+            if workflow.produces_no_branch() {
+                let report = zen::probe_result(&project_name, &workflow, &tf.task)
+                    .map_err(|e| anyhow!(e))?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
             // Use the same explicit/workflow/project/login fallback chain as
             // dispatch and PR creation. A hard-coded fallback here could
             // probe one ref and later ask `pr-create` to publish another.

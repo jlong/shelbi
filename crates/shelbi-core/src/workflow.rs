@@ -369,6 +369,29 @@ impl Workflow {
             .then_some(edge)
     }
 
+    /// The status Zen accepts an issue into: the first
+    /// [`StatusCategory::Done`] status in declared order (`done` in the
+    /// default workflow). `None` when the workflow declares no done status.
+    pub fn accept_status(&self) -> Option<&Status> {
+        self.statuses
+            .iter()
+            .find(|s| s.category == StatusCategory::Done)
+    }
+
+    /// True iff the declared `from -> to` edge runs commands of its own (a
+    /// `run:` list or a `ready:` probe), so accepting across it can deploy or
+    /// change something outside the project. Git actions don't count.
+    pub fn edge_runs_commands(&self, from: &str, to: &str) -> bool {
+        self.transition(from, to)
+            .is_some_and(|t| !t.run.is_empty() || t.ready.is_some())
+    }
+
+    /// True iff the workflow's `zen:` block says `accept_run: true`: Zen may
+    /// accept across an edge that [runs commands](Self::edge_runs_commands).
+    pub fn zen_accepts_run(&self) -> bool {
+        self.zen.as_ref().is_some_and(|z| z.accept_run)
+    }
+
     /// All outgoing edges from `from` that fire `merge`. The orchestrator
     /// uses this to ask "if I'm in status X, is there a merge target I
     /// should be probing toward?" — useful for the dry-run preview and
@@ -1859,6 +1882,15 @@ pub struct WorkflowZenConfig {
     /// semantics) when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub danger_paths: Option<ZenDangerPaths>,
+
+    /// `accept_run: true` lets Zen accept a result issue across an edge that
+    /// runs commands (`run:` or `ready:`), such as an approve-then-deploy
+    /// `review -> done` edge. Unset (the default), Zen leaves such a card for
+    /// a person to accept, because accepting it runs the commands. It has no
+    /// project-level counterpart: whether an accept may deploy is the
+    /// workflow's call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_run: bool,
 }
 
 impl WorkflowZenConfig {
@@ -1867,7 +1899,10 @@ impl WorkflowZenConfig {
     /// the block entirely, but cheap to detect for diagnostics ("you
     /// declared `zen:` but didn't override anything").
     pub fn is_empty(&self) -> bool {
-        self.checks.is_none() && self.ci_timeout.is_none() && self.danger_paths.is_none()
+        self.checks.is_none()
+            && self.ci_timeout.is_none()
+            && self.danger_paths.is_none()
+            && !self.accept_run
     }
 }
 
@@ -4276,6 +4311,54 @@ zen:
             serialized.contains("ci_timeout: 600"),
             "expected `ci_timeout: 600` in serialized form, got:\n{serialized}"
         );
+    }
+
+    #[test]
+    fn workflow_zen_accept_run_parses_round_trips_and_defaults_off() {
+        let off = Workflow::from_yaml_str(
+            "name: research\nstatuses:\n  - { id: todo, category: ready, owner: user }\nzen:\n  ci_timeout: 60\n",
+        )
+        .unwrap();
+        assert!(!off.zen_accepts_run());
+        let y = yaml_serde::to_string(&off).unwrap();
+        assert!(!y.contains("accept_run"), "unset accept_run stays off the wire: {y}");
+
+        let on = Workflow::from_yaml_str(
+            "name: deploy\nstatuses:\n  - { id: todo, category: ready, owner: user }\nzen:\n  accept_run: true\n",
+        )
+        .unwrap();
+        assert!(on.zen_accepts_run());
+        assert!(!on.zen.as_ref().unwrap().is_empty(), "accept_run alone is an override");
+        let y = yaml_serde::to_string(&on).unwrap();
+        assert!(y.contains("accept_run: true"), "{y}");
+        assert_eq!(Workflow::from_yaml_str(&y).unwrap().zen, on.zen);
+    }
+
+    #[test]
+    fn accept_status_and_edge_runs_commands() {
+        let wf = Workflow::from_yaml_str(
+            "name: deploy\n\
+             statuses:\n\
+             \x20 - { id: todo, category: ready, owner: agent, agent: orchestrator }\n\
+             \x20 - { id: review, category: handoff, owner: user }\n\
+             \x20 - { id: done, category: done, owner: user }\n\
+             \x20 - { id: canceled, category: archived, owner: user }\n\
+             transitions:\n\
+             \x20 - { from: review, to: done, run: [./deploy.sh] }\n\
+             \x20 - { from: review, to: canceled, actions: [delete_branch] }\n",
+        )
+        .unwrap();
+        assert_eq!(wf.accept_status().map(|s| s.id.as_str()), Some("done"));
+        assert!(wf.edge_runs_commands("review", "done"));
+        // Git actions alone aren't commands; an undeclared edge runs nothing.
+        assert!(!wf.edge_runs_commands("review", "canceled"));
+        assert!(!wf.edge_runs_commands("todo", "done"));
+
+        let no_done = Workflow::from_yaml_str(
+            "name: x\nstatuses:\n  - { id: todo, category: ready, owner: user }\n",
+        )
+        .unwrap();
+        assert!(no_done.accept_status().is_none());
     }
 
     // ---------------------------------------------------------------------

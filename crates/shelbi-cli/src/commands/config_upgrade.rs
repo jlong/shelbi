@@ -447,6 +447,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_claim_on_start_dispatch(entry, &text, out);
         sniff_orchestrator_local_issues(entry, &text, out);
         sniff_orchestrator_board_rules(entry, &text, out);
+        sniff_orchestrator_result_issues(entry, &text, out);
         sniff_orchestrator_zen_carveouts(entry, &text, out);
         sniff_orchestrator_changelog(entry, &text, out);
         sniff_orchestrator_docs(entry, &text, out);
@@ -477,6 +478,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_deprecated_task_command(entry, &text, out);
         sniff_zen_pr_create_published_head(entry, &text, out);
         sniff_zen_local_project(entry, &text, out);
+        sniff_zen_result_issues(entry, &text, out);
         sniff_zen_merge_reason_format(entry, &text, out);
         sniff_zen_assignee_scope(entry, &text, out);
     }
@@ -1766,6 +1768,75 @@ pub(crate) fn pre_board_rules_template() -> String {
             acc.replacen(&after, anchor, 1)
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator and Zen guidance on issues that hand off a result
+// (`produces: result`, `Plans/standalone-project-workflows.md` §6)
+
+/// Code for an orchestrator copy that predates issues that hand off a result.
+pub(crate) const ORCH_RESULT_ISSUES_CODE: &str = "ORCH_RESULT_ISSUES_MISSING";
+
+/// What the shipped result rules carry; a copy containing it has them.
+pub(crate) const ORCH_RESULT_ISSUES_MARKER: &str = "shelbi issue result";
+
+/// The missed-marker condition from before result issues. The shipped rules
+/// say "the branch is ahead of `main` ..., or ... a result file exists", so a
+/// copy still carrying this exact line hasn't fixed its missed-marker rules,
+/// even if it has the result rules.
+pub(crate) const ORCH_MISSED_MARKER_BRANCH_ONLY: &str = "Branch is ahead of `main` (any number of commits).";
+
+/// Flag orchestrator instructions that don't know about issues that hand off a
+/// result. Without the rules the orchestrator reviews a result issue as an
+/// empty branch, has no reaction to the hub's `result` lines (a failed result
+/// on a workflow with no review status sits in progress unnoticed), and its
+/// missed-marker rules require a branch ahead of `main`, which a result issue
+/// never has, so its missed marker is never recovered.
+///
+/// The fix spans user-forkable prose (the reaction rules, the heartbeat and
+/// overdue missed-marker rules, the command reference, and the Zen reaction
+/// rule), so it routes to [`Classification::NeedsJudgment`]. Only copies that
+/// react to handoffs are in scope; a copy with the marker and without the old
+/// missed-marker line never fires, so the sniff is idempotent.
+fn sniff_orchestrator_result_issues(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains("to_category=handoff") && !text.contains(ORCH_MISSED_MARKER_BRANCH_ONLY) {
+        return;
+    }
+    let has_rules = text.contains(ORCH_RESULT_ISSUES_MARKER);
+    let old_missed_marker = text.contains(ORCH_MISSED_MARKER_BRANCH_ONLY);
+    if has_rules && !old_missed_marker {
+        return;
+    }
+    let anchor = if old_missed_marker { ORCH_MISSED_MARKER_BRANCH_ONLY } else { "to_category=handoff" };
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_RESULT_ISSUES_CODE,
+        "orchestrator instructions predate issues that hand off a result (`produces: \
+         result`): a result issue is reviewed as an empty branch, the hub's `result` lines \
+         (a failed result left in progress) get no reaction, and the missed-marker rules \
+         require a branch ahead of `main`, which a result issue never has",
+        "In the heartbeat and overdue missed-marker rules, replace the condition `Branch is \
+         ahead of `main`` with: the branch is ahead of `main`, or, on a workflow that produces \
+         a result, a result file exists (`.shelbi/result.md` in the worktree); and for a result \
+         issue, tell the worker to write the ready marker (`shelbi message <task-id> directive \
+         ...`) instead of moving the card, because a hand move skips saving the result. After \
+         the `to_category=handoff reason=workspace:ready-marker` rule, add that a result issue \
+         has no branch, PR or diff (read it with `shelbi issue result <id>`), the \
+         review-workspace gate doesn't apply, and under Zen it takes the result path in \
+         `zenmode.md`; then add a rule for `result project=<you> ... status=<s>` lines: \
+         `saved` needs nothing, `refused` is the worker's to fix (ask the user before moving \
+         the issue to a workflow that produces changes), `needs-attention` means read the \
+         result and ask the user whether to send it back, accept it or cancel it, and \
+         `comment-posted` / `comment-failed` are ignored. In `## Tool surface`, say `shelbi \
+         zen probe` reports `kind: result` (outcome, summary, `accept_to`, `accept_run`, \
+         `zen_may_accept`, `refusal`) for a result issue, and list `shelbi issue result \
+         <id>`. In the Zen ready-marker reaction, send a result issue through the result path \
+         in `zenmode.md`: never accept a `failed` or `partial` result, or across an edge with \
+         `run:` commands unless the workflow's `zen:` block says `accept_run: true`. Mirror \
+         the shipped default template.",
+        locate_line_containing(text, anchor),
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -3705,6 +3776,50 @@ fn sniff_zen_local_project(entry: &InventoryEntry, text: &str, out: &mut Vec<Upg
     ));
 }
 
+/// Code for a `zenmode.md` without the path for issues that hand off a result.
+pub(crate) const ZEN_RESULT_ISSUES_CODE: &str = "ZEN_RESULT_ISSUES_MISSING";
+
+/// What the shipped result path carries; a copy containing it has the path.
+pub(crate) const ZEN_RESULT_ISSUES_MARKER: &str = "kind: result";
+
+/// Flag a `zenmode.md` whose merge-conditions flow has no path for an issue
+/// that hands off a result (`produces: result`).
+///
+/// Such an issue has no branch to probe, build or merge: `shelbi zen probe`
+/// reports `kind: result` for it, with `zen_may_accept`. A copy forked before
+/// that leaves the orchestrator to improvise, and nothing in it says Zen never
+/// accepts a `failed` or `partial` result, or a move across an edge that runs
+/// commands (a deploy) unless the workflow's `zen:` block says `accept_run:
+/// true`. The repair is a prose edit to a file users customize, so it is
+/// [`Classification::NeedsJudgment`]. Only copies that run `zen probe` are in
+/// scope; a copy with the marker never fires.
+fn sniff_zen_result_issues(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains("zen probe") || text.contains(ZEN_RESULT_ISSUES_MARKER) {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ZEN_RESULT_ISSUES_CODE,
+        "the merge-conditions flow has no path for an issue that hands off a result \
+         (`produces: result`): there is no branch to probe or merge, and nothing says Zen \
+         never accepts a `failed` or `partial` result, or a move across an edge with `run:` \
+         commands (a deploy) the workflow didn't allow",
+        "Before `## Merge conditions`, add the shipped default's `## Issues that hand off a \
+         result` section: run `shelbi zen probe`, which reports `kind: result`; if its \
+         `zen_may_accept` is `false`, leave the issue for the user and emit \
+         `reason=zen:result-held` with the `refusal.code`; accept only research and planning \
+         results; read the result in full (`shelbi issue result <task-id>`) and check it \
+         against the issue's acceptance criteria, sending it back with \
+         `reason=zen:review-reject` if it falls short; otherwise accept with `shelbi issue \
+         move <task-id> --to <accept_to> --reason \"orchestrator:zen-accept-result\"`. Say the \
+         review-workspace gate doesn't apply to a result. Under `## Customization`, add the \
+         `Results` bullet (accepting across a `run:` edge also needs `accept_run: true` in \
+         the workflow's `zen:` block). Mirror the shipped default `zenmode.md`.",
+        locate_line_containing(text, "zen probe"),
+    ));
+}
+
 /// Detect an agent prose copy (orchestrator `instructions.md` or `zenmode.md`)
 /// that emits the Zen auto-merge reason in a pre-canonical format the activity
 /// feed can't render as a merge.
@@ -5278,6 +5393,18 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              new-work rule, the reaction rules and the command reference), so the board-rules \
              guidance can't be merged in mechanically without risking local edits; the \
              orchestrator refreshes its own copy instead."
+        }
+        ORCH_RESULT_ISSUES_CODE => {
+            "These are prose instructions a project may have forked and customized (the \
+             reaction rules, the missed-marker rules, the command reference and the Zen \
+             reaction rule), and they decide when a handoff is accepted, so the result-issue \
+             rules can't be merged in mechanically without risking local edits; the \
+             orchestrator refreshes its own copy instead."
+        }
+        ZEN_RESULT_ISSUES_CODE => {
+            "`zenmode.md` is the project's own Zen policy, and the result path changes what \
+             Zen accepts on its own, so it can't be merged in mechanically without risking \
+             local edits; the orchestrator refreshes its own copy instead."
         }
         ORCH_LOCAL_ISSUES_CODE => {
             "These are prose instructions a project may have forked and customized (the \
@@ -8368,6 +8495,158 @@ My own rule: keep bodies short.
         let mut out = Vec::new();
         sniff_zen_local_project(&zen_entry(), shelbi_state::DEFAULT_ZENMODE, &mut out);
         assert!(find(&out, "ZEN_LOCAL_PROJECT_STEPS_MISSING").is_none(), "{:?}", codes(&out));
+    }
+
+    // ---- issues that hand off a result ------------------------------------
+
+    /// The shipped orchestrator template with its result rules taken out and
+    /// the old missed-marker condition put back: what a copy forked before
+    /// result issues looks like.
+    fn pre_result_orchestrator_template() -> String {
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let heartbeat = "1. The work is handed in: the branch is ahead of `main` (any number of\n\
+                         \x20       commits), or, on a workflow that produces a result, a result file\n\
+                         \x20       exists (`.shelbi/result.md` in the worktree).";
+        let overdue = "1. The work is handed in: the branch is ahead of `main` (any number of\n\
+                       \x20    commits), or, on a workflow that produces a result, a result file exists\n\
+                       \x20    (`.shelbi/result.md` in the worktree).";
+        for passage in [heartbeat, overdue] {
+            assert_eq!(shipped.matches(passage).count(), 1, "shipped template lacks: {passage}");
+        }
+        shipped
+            .replace(heartbeat, &format!("1. {ORCH_MISSED_MARKER_BRANCH_ONLY}"))
+            .replace(overdue, &format!("1. {ORCH_MISSED_MARKER_BRANCH_ONLY}"))
+            .replace(ORCH_RESULT_ISSUES_MARKER, "shelbi issue show")
+    }
+
+    #[test]
+    fn result_issues_sniffer_fires_until_both_parts_are_fixed() {
+        let old_rule = format!("# Orchestrator\n\n- `to_category=handoff` → hand off.\n\n  1. {ORCH_MISSED_MARKER_BRANCH_ONLY}\n");
+        let with_rules_old_rule = format!("{old_rule}\n- `shelbi issue result <id>` prints it.\n");
+        let no_rules = "# Orchestrator\n\n- `to_category=handoff` → hand off.\n";
+        for (text, line) in [(old_rule.as_str(), 5), (with_rules_old_rule.as_str(), 5), (no_rules, 3)] {
+            let mut out = Vec::new();
+            sniff_orchestrator_result_issues(&orch_entry(), text, &mut out);
+            assert_eq!(codes(&out), vec![ORCH_RESULT_ISSUES_CODE], "{text}");
+            assert_eq!(out[0].classification, Classification::NeedsJudgment);
+            assert_eq!(out[0].location.line, line, "{text}");
+        }
+        // The finding names every edit.
+        let mut out = Vec::new();
+        sniff_orchestrator_result_issues(&orch_entry(), no_rules, &mut out);
+        let fix = out[0].proposed_fix.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "a result file exists",
+            "write the ready marker",
+            "shelbi issue result <id>",
+            "needs-attention",
+            "kind: result",
+            "accept_run: true",
+        ] {
+            assert!(fix.contains(needle), "proposed fix doesn't name {needle:?}: {fix}");
+        }
+        assert_ne!(
+            needs_judgment_rationale(ORCH_RESULT_ISSUES_CODE),
+            needs_judgment_rationale("NO_SUCH_CODE"),
+            "the code has its own rationale"
+        );
+
+        // Both parts fixed, or out of scope: clean.
+        for text in [
+            "- `to_category=handoff` → read it with `shelbi issue result <id>`.\n",
+            "# Orchestrator\n",
+        ] {
+            let mut out = Vec::new();
+            sniff_orchestrator_result_issues(&orch_entry(), text, &mut out);
+            assert!(out.is_empty(), "{text}: {:?}", codes(&out));
+        }
+    }
+
+    /// Drift guard and wiring: the orchestrator pass raises the finding on a
+    /// copy forked before result issues, and not on the shipped template.
+    #[test]
+    fn result_issues_finding_comes_from_the_orchestrator_pass() {
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        assert!(!shipped.contains(ORCH_MISSED_MARKER_BRANCH_ONLY));
+        let dir = std::env::temp_dir().join(format!("shelbi-result-issues-sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instructions.md");
+        let fires = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let mut e = orch_entry();
+            e.canonical_path = path.clone();
+            let mut out = Vec::new();
+            sniff_entry(&e, &mut out);
+            find(&out, ORCH_RESULT_ISSUES_CODE).is_some()
+        };
+        assert!(fires(&pre_result_orchestrator_template()));
+        assert!(!fires(shipped));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Both awareness variants read the fixed missed-marker rules: the heartbeat
+    /// rule (v1) and the overdue rule (v2) each say a result file counts.
+    #[test]
+    fn result_missed_marker_rules_reach_both_awareness_variants() {
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        for mode in [shelbi_core::AwarenessMode::Heartbeat, shelbi_core::AwarenessMode::Awareness] {
+            let text = shelbi_state::select_awareness_variant(shipped, mode);
+            assert!(text.contains("a result file"), "{mode:?}");
+            assert!(text.contains("Your result is"), "{mode:?}");
+            assert!(text.contains(ORCH_RESULT_ISSUES_MARKER), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn zenmode_without_the_result_path_is_needs_judgment() {
+        let text = "# Zen\n\nline\n\nRun `shelbi zen probe <task-id>` and apply the conditions.\n";
+        let mut out = Vec::new();
+        sniff_zen_result_issues(&zen_entry(), text, &mut out);
+        let f = find(&out, ZEN_RESULT_ISSUES_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert_eq!(f.location.line, 5);
+        let fix = f.proposed_fix.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in ["kind: result", "zen_may_accept", "accept_run: true", "zen-accept-result"] {
+            assert!(fix.contains(needle), "proposed fix doesn't name {needle:?}: {fix}");
+        }
+        assert_ne!(
+            needs_judgment_rationale(ZEN_RESULT_ISSUES_CODE),
+            needs_judgment_rationale("NO_SUCH_CODE"),
+        );
+
+        for text in [
+            "Run `shelbi zen probe`. A report with `kind: result` takes the result path.\n",
+            "# Zen\n\nWe merge by hand.\n",
+        ] {
+            let mut out = Vec::new();
+            sniff_zen_result_issues(&zen_entry(), text, &mut out);
+            assert!(find(&out, ZEN_RESULT_ISSUES_CODE).is_none(), "{text}");
+        }
+    }
+
+    /// Drift guard: the shipped default carries the result path, and the
+    /// zenmode pass is wired to the sniffer.
+    #[test]
+    fn shipped_zenmode_default_has_the_result_path() {
+        let shipped = shelbi_state::DEFAULT_ZENMODE;
+        let mut out = Vec::new();
+        sniff_zen_result_issues(&zen_entry(), shipped, &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
+
+        let dir = std::env::temp_dir().join(format!("shelbi-zen-result-sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zenmode.md");
+        let fires = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let mut e = zen_entry();
+            e.canonical_path = path.clone();
+            let mut out = Vec::new();
+            sniff_entry(&e, &mut out);
+            find(&out, ZEN_RESULT_ISSUES_CODE).is_some()
+        };
+        assert!(fires(&shipped.replace(ZEN_RESULT_ISSUES_MARKER, "kind: other")));
+        assert!(!fires(shipped));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ---- zen-merge reason format ----------------------------------------
