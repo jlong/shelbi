@@ -31,6 +31,10 @@ use shelbi_orchestrator::session_backend::{
 use shelbi_session::SpawnSpec;
 use shelbi_state::{parse_pane_title_marker, PaneMarker};
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 /// These tests mutate process-global env (`SHELBI_HOME`, `SHELL`), so they
 /// serialize against each other through this lock.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -135,7 +139,7 @@ fn local_dispatch_to_handoff_cycle_on_the_session_backend() {
         "is_input_ready should fire on the session snapshot; last screen: {:?}",
         backend().snapshot(&Host::Local, &target)
     );
-    let idle = wait_for(Duration::from_secs(5), || {
+    let idle = wait_for(TEST_WAIT, || {
         let title = backend().title(&Host::Local, &target).unwrap_or_default();
         parse_pane_title_marker(&title)
     });
@@ -167,7 +171,7 @@ fn local_dispatch_to_handoff_cycle_on_the_session_backend() {
         Some("please review"),
         "the agent should receive the delivered message and write the review marker"
     );
-    let review = wait_for(Duration::from_secs(5), || {
+    let review = wait_for(TEST_WAIT, || {
         let title = backend().title(&Host::Local, &target).unwrap_or_default();
         (parse_pane_title_marker(&title) == Some(PaneMarker::Review)).then_some(())
     });

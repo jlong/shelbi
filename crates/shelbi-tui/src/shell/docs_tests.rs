@@ -254,7 +254,7 @@ pub(crate) fn ask_of(docs: &Arc<Mutex<FakeDocs>>) -> Ask {
 
 /// Fold in every answer the page waits on.
 pub(crate) fn settle(page: &mut DocsPage) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     loop {
         page.poll();
         if !page.busy() {
@@ -304,7 +304,7 @@ fn opening_reads_the_tree_with_titles_and_tells_the_hub_it_shows() {
     assert!(asked.contains(&DocsRequest::Status));
     assert!(asked.contains(&DocsRequest::Tree { path: None }));
     // The active ping is fire-and-forget; give it a moment.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     while !docs.lock().unwrap().asked.contains(&DocsRequest::Sync(SyncOp::Active)) {
         assert!(Instant::now() < deadline, "no Active ping");
         std::thread::sleep(Duration::from_millis(2));

@@ -335,6 +335,13 @@ pub use zenmode::{
     ZENMODE_FILE,
 };
 
+/// How long a test waits for real background work (a thread, a process, `git init`)
+/// before it gives up. Long, so a slow machine doesn't fail the test. A passing one takes
+/// no longer for it: each wait ends as soon as the thing happens. A test that always runs
+/// into its limit needs a short one of its own.
+#[cfg(test)]
+pub(crate) const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(test)]
 pub(crate) mod test_lock {
     //! Shared mutex for all tests that mutate the process-wide

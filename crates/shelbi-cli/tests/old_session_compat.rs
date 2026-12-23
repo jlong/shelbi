@@ -28,6 +28,10 @@ use shelbi_client::{spawn_with_exe, Connection, SessionEvent};
 use shelbi_proto::{capability, PROTOCOL_VERSION};
 use shelbi_session::SpawnSpec;
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 /// These tests mutate process-global env (`SHELBI_HOME`), so they serialize
 /// against each other through this lock.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -162,7 +166,7 @@ fn exercise_frozen_core(rel: &Release) {
     // 3 + 4. input + output: a sent marker echoes back on the output stream.
     conn.input(b"MARKER-ONE\r")
         .unwrap_or_else(|e| panic!("[{label}] input: {e}"));
-    let saw_output = wait_for(Duration::from_secs(5), || {
+    let saw_output = wait_for(TEST_WAIT, || {
         while let Some(ev) = events.try_recv() {
             if let SessionEvent::Output { data, .. } = ev {
                 if contains(&data, b"MARKER-ONE") {
@@ -186,7 +190,7 @@ fn exercise_frozen_core(rel: &Release) {
         conn2
             .attach(None)
             .unwrap_or_else(|e| panic!("[{label}] second attach: {e}"));
-        let replayed = wait_for(Duration::from_secs(5), || {
+        let replayed = wait_for(TEST_WAIT, || {
             while let Some(ev) = events2.try_recv() {
                 if let SessionEvent::Resync { replay, .. } = ev {
                     if contains(&replay, b"MARKER-ONE") {
@@ -209,7 +213,7 @@ fn exercise_frozen_core(rel: &Release) {
         .unwrap_or_else(|e| panic!("[{label}] resize: {e}"));
     conn.input(b"MARKER-TWO\r")
         .unwrap_or_else(|e| panic!("[{label}] input after resize: {e}"));
-    let saw_resize = wait_for(Duration::from_secs(5), || {
+    let saw_resize = wait_for(TEST_WAIT, || {
         while let Some(ev) = events.try_recv() {
             match ev {
                 SessionEvent::Resized { cols, rows, .. } | SessionEvent::SizeChanged { cols, rows }
@@ -228,7 +232,7 @@ fn exercise_frozen_core(rel: &Release) {
     );
 
     // 7. snapshot: the visible screen carries the echoed marker.
-    let snap = wait_for(Duration::from_secs(5), || {
+    let snap = wait_for(TEST_WAIT, || {
         let text = conn.snapshot(None).ok()?.text;
         text.contains("MARKER-ONE").then_some(text)
     });

@@ -209,7 +209,7 @@ fn session_answers_hello(dir: &Path) -> bool {
     let Ok(mut stream) = UnixStream::connect(dir.join("sock")) else {
         return false;
     };
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
     let hello = shelbi_proto::Frame::Hello(shelbi_proto::Hello {
         protocol_version: shelbi_proto::PROTOCOL_VERSION,
         colors: None,
@@ -222,7 +222,7 @@ fn session_answers_hello(dir: &Path) -> bool {
     }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TEST_WAIT;
     while Instant::now() < deadline {
         if let Ok((shelbi_proto::Frame::Hello(_), _)) = shelbi_proto::Frame::decode(&buf) {
             return true;
@@ -378,4 +378,4 @@ fn a_signalled_session_records_the_signal_and_its_sender() {
 }
 
 mod common;
-use common::tmp_dir;
+use common::{tmp_dir, TEST_WAIT};

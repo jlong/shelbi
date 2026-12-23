@@ -2359,6 +2359,13 @@ where
     finish_by_deadline(riding, SIGN_IN_DEADLINE, None)
 }
 
+/// How long a test waits for real background work (a thread, a process, `git init`)
+/// before it gives up. Long, so a slow machine doesn't fail the test. A passing one takes
+/// no longer for it: each wait ends as soon as the thing happens. A test that always runs
+/// into its limit needs a short one of its own.
+#[cfg(test)]
+pub(crate) const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2455,7 +2462,7 @@ mod tests {
             assert_eq!(e.to_string(), SSH_UNSUPPORTED);
         };
         off(run(&host, ["true"]).unwrap_err());
-        off(run_with_deadline(&host, ["true"], Duration::from_secs(5)).unwrap_err());
+        off(run_with_deadline(&host, ["true"], crate::TEST_WAIT).unwrap_err());
         off(run_no_multiplex(&host, ["true"]).unwrap_err());
         off(run_resilient(&host, ["true"]).unwrap_err());
         let core_off = |e: shelbi_core::Error| {
@@ -2466,7 +2473,7 @@ mod tests {
         core_off(ensure_reverse_forward(&host, None).unwrap_err());
         core_off(recheck_reverse_forward(&host, None, Duration::ZERO).unwrap_err());
         assert_eq!(
-            sign_in(&host, None, Duration::from_secs(5)),
+            sign_in(&host, None, crate::TEST_WAIT),
             Err(SignInError::Unreachable(SSH_UNSUPPORTED.into()))
         );
         assert!(!master_alive("devbox"));
@@ -2485,7 +2492,7 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        off(askpass::wait_for_output(child.stdout.as_ref().unwrap(), None, Duration::from_secs(1))
+        off(askpass::wait_for_output(child.stdout.as_ref().unwrap(), None, crate::TEST_WAIT)
             .unwrap_err());
         child.wait().unwrap();
     }

@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn it_waits_for_a_session_to_be_found_and_no_longer_than_the_limit() {
         let polls = std::cell::Cell::new(0);
-        let found = wait_until_found(Duration::from_secs(5), Duration::from_millis(1), || {
+        let found = wait_until_found(crate::TEST_WAIT, Duration::from_millis(1), || {
             polls.set(polls.get() + 1);
             polls.get() == 3
         });
@@ -1252,7 +1252,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
 
         // No session at all: dead at once, not after the limit.
         let start = std::time::Instant::now();
-        assert!(matches!(b.wait_bound(&Host::Local, &target, Duration::from_secs(5)), Liveness::Dead));
+        assert!(matches!(b.wait_bound(&Host::Local, &target, crate::TEST_WAIT), Liveness::Dead));
         assert!(start.elapsed() < Duration::from_secs(1));
 
         // A session holding its lock with no socket yet: the race's precondition.

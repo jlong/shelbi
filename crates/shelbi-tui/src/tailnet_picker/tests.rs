@@ -40,7 +40,7 @@ pub(crate) fn picker(peers: Vec<TailnetPeer>) -> TailnetPicker {
 fn read(picker: &mut TailnetPicker, now: Instant) {
     picker.poll(now);
     assert!(picker.reading.is_some(), "a reading starts");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     while picker.reading.is_some() {
         assert!(Instant::now() < deadline, "the reading lands");
         picker.poll(now);

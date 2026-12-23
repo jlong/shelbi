@@ -638,14 +638,13 @@ mod tests {
     fn kitty_probe_reads_a_pending_flags_reply() {
         use std::io::Write;
         use std::os::unix::io::AsRawFd;
-        use std::time::Duration;
 
         // A kitty flags reply already waiting on the read end: the probe reads it
         // and reports support without waiting out the timeout.
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         writer.write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[?1u\x1b[?62;c").expect("seed reply");
         drop(writer); // EOF after the reply so a mis-parse can't block
-        let probe = super::read_probe_reply(reader.as_raw_fd(), Duration::from_secs(1));
+        let probe = super::read_probe_reply(reader.as_raw_fd(), crate::TEST_WAIT);
         assert_eq!(probe, Probe { keyboard: true, graphics: true });
     }
 

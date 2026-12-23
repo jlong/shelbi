@@ -499,7 +499,7 @@ mod tests {
             &socket_path,
             "shelbi-test",
             env!("CARGO_PKG_VERSION"),
-            Duration::from_secs(1),
+            crate::TEST_WAIT,
         )
         .unwrap();
         assert_eq!(client.user_agent(), Some("codex-test/0.144.1"));
@@ -507,7 +507,7 @@ mod tests {
             .request(
                 "turn/start",
                 json!({"threadId": "thread-1", "input": []}),
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
             )
             .unwrap();
         assert_eq!(response["turn"]["id"], "turn-1");
@@ -623,14 +623,14 @@ mod tests {
             &socket_path,
             "shelbi-test",
             env!("CARGO_PKG_VERSION"),
-            Duration::from_secs(1),
+            crate::TEST_WAIT,
         )
         .unwrap();
         let first = client
             .request(
                 "turn/start",
                 json!({"threadId": "thread-1", "input": []}),
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
             )
             .unwrap();
         assert_eq!(first["turn"]["id"], "turn-1");
@@ -640,7 +640,7 @@ mod tests {
             .request(
                 "thread/read",
                 json!({"threadId": "thread-1"}),
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
             )
             .unwrap();
         assert_eq!(second["thread"]["id"], "thread-1");
@@ -680,7 +680,7 @@ mod tests {
             &socket_path,
             "shelbi-test",
             env!("CARGO_PKG_VERSION"),
-            Duration::from_secs(1),
+            crate::TEST_WAIT,
         )
         .unwrap();
         let error = client
@@ -701,7 +701,7 @@ mod tests {
             }]
         );
         assert!(matches!(
-            client.request("thread/read", json!({}), Duration::from_secs(1)),
+            client.request("thread/read", json!({}), crate::TEST_WAIT),
             Err(CodexRpcError::Desynchronized)
         ));
 

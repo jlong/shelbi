@@ -238,7 +238,7 @@ impl RunningSession {
 /// socket means the session already exited (nothing to kill), so that returns at
 /// once rather than waiting out the window.
 fn send_kill(sock: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         // Checked first: on Windows a connect to a missing socket file fails
         // with a refusal, not `NotFound`, and would be retried.

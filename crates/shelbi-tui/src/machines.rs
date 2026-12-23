@@ -818,7 +818,7 @@ mod tests {
         data: impl Fn() -> MachinesData,
         pred: impl Fn(&Reachability) -> bool,
     ) -> Reachability {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         loop {
             app.apply_data(data());
             let r = app.machines()[0].reachability.clone();
@@ -826,7 +826,7 @@ mod tests {
                 return r;
             }
             if Instant::now() >= deadline {
-                panic!("reachability did not satisfy predicate within 2s (was {r:?})");
+                panic!("reachability did not satisfy predicate in time (was {r:?})");
             }
             std::thread::sleep(Duration::from_millis(10));
         }

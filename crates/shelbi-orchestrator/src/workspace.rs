@@ -12025,7 +12025,7 @@ statuses:
                         // python shutdown) EOF arrives promptly; the timeout only
                         // backstops a peer that never closes its write side.
                         conn.set_nonblocking(false).ok();
-                        conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        conn.set_read_timeout(Some(crate::TEST_WAIT))
                             .ok();
                         let mut buf = String::new();
                         let _ = conn.read_to_string(&mut buf);
@@ -13548,7 +13548,7 @@ mod review_server_tests {
     }
 
     fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::TEST_WAIT;
         while std::time::Instant::now() < deadline {
             if cond() {
                 return true;
@@ -13560,7 +13560,7 @@ mod review_server_tests {
 
     #[cfg(unix)]
     fn wait_for_pid_file(path: &std::path::Path) -> i32 {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::TEST_WAIT;
         loop {
             if let Ok(s) = std::fs::read_to_string(path) {
                 if let Ok(p) = s.trim().parse::<i32>() {
@@ -17588,7 +17588,7 @@ mod live_delivery_tests {
         // retried — not fail the resume — and the prompt lands once it binds.
         let deliveries = Cell::new(0u32);
         let outcome = deliver_when_live(
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + crate::TEST_WAIT,
             POLL,
             |_| Ok(true),
             || deliveries.get() > 2,
@@ -17612,7 +17612,7 @@ mod live_delivery_tests {
     fn a_session_that_never_comes_up_is_unreachable_not_delivered() {
         let deliveries = Cell::new(0u32);
         let outcome = deliver_when_live(
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + crate::TEST_WAIT,
             POLL,
             // The readiness wait burns its budget and gives up.
             |_| Ok(false),
@@ -17649,7 +17649,7 @@ mod live_delivery_tests {
     #[test]
     fn a_live_session_that_never_gets_ready_is_not_ready() {
         let outcome = deliver_when_live(
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + crate::TEST_WAIT,
             POLL,
             |_| Ok(false),
             || true,
@@ -17662,7 +17662,7 @@ mod live_delivery_tests {
     fn a_delivery_error_against_a_live_session_is_not_retried() {
         let deliveries = Cell::new(0u32);
         let outcome = deliver_when_live(
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + crate::TEST_WAIT,
             POLL,
             |_| Ok(true),
             || true,
@@ -17681,7 +17681,7 @@ mod live_delivery_tests {
         // new session binding; that is the same race, so it retries.
         let waits = Cell::new(0u32);
         let outcome = deliver_when_live(
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + crate::TEST_WAIT,
             POLL,
             |_| {
                 waits.set(waits.get() + 1);

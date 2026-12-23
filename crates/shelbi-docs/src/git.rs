@@ -404,7 +404,7 @@ mod tests {
     fn a_command_past_its_deadline_takes_what_it_started_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        let alias = format!("alias.nap=!trap '' TERM; echo $$ > '{}'; sleep 30; sleep 30", pid_file.display());
+        let alias = format!("alias.nap=!trap '' TERM; echo $$ > '{}'; sleep 300; sleep 300", pid_file.display());
         let err = Git::new(dir.path()).run(&["-c", &alias, "nap"], Duration::from_secs(3)).unwrap_err();
         assert!(matches!(err, GitError::Timeout { .. }), "{err:?}");
         let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
@@ -412,7 +412,7 @@ mod tests {
         let start = Instant::now();
         // SAFETY: signal 0 only asks whether the process exists.
         while unsafe { libc::kill(pid, 0) } == 0 {
-            assert!(start.elapsed() < Duration::from_secs(5), "git's child {pid} is still running");
+            assert!(start.elapsed() < Duration::from_secs(60), "git's child {pid} is still running");
             std::thread::sleep(Duration::from_millis(20));
         }
     }

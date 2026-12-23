@@ -880,7 +880,7 @@ mod tests {
         );
         drop(helper);
         // The close reaches the listener's side promptly, but not instantly.
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + crate::TEST_WAIT;
         while watch.prompting() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }

@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 use shelbi_proto::{Frame, Hello};
 use shelbi_session::SpawnSpec;
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 fn alive(pid: i32) -> bool {
     shelbi_core::platform::pid_alive(pid as u32)
 }
@@ -67,7 +71,7 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
     wait_for(Duration::from_secs(10), || spawned.sock.exists().then_some(()))
         .expect("session socket should appear");
     assert!(
-        wait_for(Duration::from_secs(5), || {
+        wait_for(TEST_WAIT, || {
             shelbi_session::lock::is_held(&spawned.dir.join("lock")).then_some(())
         })
         .is_some(),
@@ -91,7 +95,7 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
 
     // It serves on its socket with no prior client — hello handshake works.
     let mut stream = UnixStream::connect(&spawned.sock).expect("connect to detached session");
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.set_read_timeout(Some(TEST_WAIT)).unwrap();
     let hello = Frame::Hello(Hello {
         protocol_version: shelbi_proto::PROTOCOL_VERSION,
         colors: None,
@@ -134,14 +138,16 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
     // Windows: the session's pid roots its tree, never ours.
     #[cfg(windows)]
     let _ = shelbi_core::platform::signal_group(pid as u32, shelbi_core::platform::signal::SIGKILL);
-    // Give it a moment to die so the temp dirs can be removed cleanly.
+    // Give it a moment to die so the temp dirs can be removed cleanly. Not
+    // TEST_WAIT: nothing reaps it when it's this process's child, and then it
+    // counts as alive to the end.
     wait_for(Duration::from_secs(5), || (!alive(pid)).then_some(()));
 }
 
 fn read_hello(stream: &mut UnixStream) -> bool {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TEST_WAIT;
     loop {
         if let Ok((Frame::Hello(_), _)) = Frame::decode(&buf) {
             return true;

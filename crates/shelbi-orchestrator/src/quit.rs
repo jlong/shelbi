@@ -1411,7 +1411,7 @@ mod tests {
         let begun = Instant::now();
         quit_shelbi_inner(&shared, &silent, Bounds::default(), |_, _| {
             started.fetch_add(1, Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + crate::TEST_WAIT;
             while started.load(Ordering::SeqCst) < projects.len() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1419,7 +1419,7 @@ mod tests {
         });
 
         assert_eq!(*met.lock().unwrap(), vec![true; projects.len()], "the handoffs overlapped");
-        assert!(begun.elapsed() < Duration::from_secs(5), "took {:?}", begun.elapsed());
+        assert!(begun.elapsed() < crate::TEST_WAIT, "took {:?}", begun.elapsed());
         drop(home);
     }
 

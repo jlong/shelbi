@@ -5781,7 +5781,7 @@ mod tests {
             serde_json::from_str::<Value>(response.as_str()).unwrap()["result"]["thread"]["id"],
             "thread-owned"
         );
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         let mut ready = false;
         while Instant::now() < deadline && !ready {
             ready = relay

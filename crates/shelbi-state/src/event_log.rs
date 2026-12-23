@@ -6637,7 +6637,7 @@ mod tests {
             project: project.into(),
             workspace: "alpha".into(),
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + crate::TEST_WAIT;
         let got = loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match sub.recv_timeout(left) {

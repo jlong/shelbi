@@ -840,7 +840,7 @@ mod tests {
 
     fn fast() -> RetryPolicy {
         RetryPolicy {
-            deadline: Duration::from_secs(5),
+            deadline: crate::TEST_WAIT,
             backoff: Duration::from_millis(1),
         }
     }

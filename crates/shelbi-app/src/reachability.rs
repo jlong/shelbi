@@ -326,7 +326,7 @@ mod tests {
         prober.set_targets(vec![("gpu".to_string(), "gpu.local".to_string())]);
 
         // First it reports the host down, with the error.
-        wait_for(Duration::from_secs(2), || {
+        wait_for(crate::TEST_WAIT, || {
             match prober.snapshot().get("gpu") {
                 Some(Reachability::Unreachable { error, .. }) => {
                     assert!(error.contains("refused"));
@@ -338,7 +338,7 @@ mod tests {
 
         // When the host comes back, the next probe recovers it to reachable.
         up.store(true, Ordering::Release);
-        wait_for(Duration::from_secs(2), || {
+        wait_for(crate::TEST_WAIT, || {
             matches!(prober.snapshot().get("gpu"), Some(Reachability::Reachable)).then_some(())
         });
     }
@@ -393,7 +393,7 @@ mod tests {
 
         // Declare one: it gets probed.
         prober.set_targets(vec![("gpu".to_string(), "gpu.local".to_string())]);
-        wait_for(Duration::from_secs(2), || {
+        wait_for(crate::TEST_WAIT, || {
             (calls.load(Ordering::Acquire) > 0).then_some(())
         });
     }

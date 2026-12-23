@@ -29,7 +29,7 @@ fn docs_state() -> (ShellState, Arc<Mutex<FakeDocs>>) {
 
 /// Fold in the Documentation's hub work until it's all in.
 fn settle_docs(st: &mut ShellState) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     loop {
         st.poll_docs();
         if !st.docs.as_ref().is_some_and(|w| w.busy()) {

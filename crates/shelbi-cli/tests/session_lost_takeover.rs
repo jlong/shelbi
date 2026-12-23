@@ -133,7 +133,7 @@ impl Drop for Home {
     fn drop(&mut self) {
         let project = self.path.join(PROJECTS).join("p");
         let _ = std::fs::write(project.join("state.json"), br#"{"open":false}"#);
-        let _ = wait_until(Duration::from_secs(5), || !socket_answers(&self.sock()));
+        let _ = wait_until(TEST_WAIT, || !socket_answers(&self.sock()));
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -143,7 +143,7 @@ fn socket_answers(sock: &Path) -> bool {
     let Ok(stream) = UnixStream::connect(sock) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(TEST_WAIT));
     let _ = stream.shutdown(Shutdown::Write);
     let mut line = Vec::new();
     match BufReader::new(&stream).read_until(b'\n', &mut line) {
@@ -185,7 +185,7 @@ fn a_successor_outlasts_the_drain_serves_and_clears_the_marker() {
     // it has no lock, and so no monitor, until the first daemon is gone.
     home.set_probe("healthy");
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(TEST_WAIT, || {
             home.event_count("session-recovery-attempting") == 1
         }),
         "the successor must have launched"
@@ -211,7 +211,7 @@ fn a_successor_outlasts_the_drain_serves_and_clears_the_marker() {
     // The daemon clears the marker first and appends the event after (a clear
     // that fails must log nothing), so the line can trail the marker under load.
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(TEST_WAIT, || {
             home.event_count("session-recovered") >= 1
         }),
         "clearing the marker is followed by a session-recovered event"
@@ -303,4 +303,4 @@ fn a_plain_daemon_still_refuses_a_held_lock_immediately() {
 }
 
 mod common;
-use common::tmp_dir;
+use common::{tmp_dir, TEST_WAIT};

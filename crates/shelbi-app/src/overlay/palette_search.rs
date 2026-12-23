@@ -1136,7 +1136,7 @@ mod tests {
         for q in ["l", "lo", "logo"] {
             worker.submit(q, &corpus);
         }
-        let hits = worker.recv_timeout(Duration::from_secs(5)).expect("a search lands");
+        let hits = worker.recv_timeout(crate::TEST_WAIT).expect("a search lands");
         assert_eq!(hits.query, "logo", "the burst searched once, for the last query");
         assert_eq!(ids(&hits.issues), ["2"]);
         assert!(worker.recv_timeout(Duration::from_millis(150)).is_none());
@@ -1156,7 +1156,7 @@ mod tests {
         let mut bg = PaletteSearch::background(SearchCorpus::new(vec![doc("1", "Login", "")], vec![]), None);
         bg.ask("login");
         assert!(bg.pending());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::TEST_WAIT;
         while !bg.poll() {
             assert!(std::time::Instant::now() < deadline, "the search lands");
             std::thread::sleep(Duration::from_millis(10));

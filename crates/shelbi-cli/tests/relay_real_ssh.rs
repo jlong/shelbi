@@ -23,6 +23,10 @@ use shelbi_app::launch::RemoteLink;
 use shelbi_app::source::wire::{Answer, Query};
 use shelbi_ssh::askpass::{run_until, Askpass};
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 const SSHD: &str = "/usr/sbin/sshd";
 const HOST: &str = "lab";
 
@@ -135,7 +139,7 @@ impl Lab {
             .spawn()
             .unwrap();
         let lab = Lab { root, sshd, forward_port, persist: None };
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + TEST_WAIT;
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(Instant::now() < until, "sshd didn't start: {:?}", std::fs::read_to_string(at("sshd.log")));
             std::thread::sleep(Duration::from_millis(20));

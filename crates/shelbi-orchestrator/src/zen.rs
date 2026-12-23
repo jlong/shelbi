@@ -6695,7 +6695,7 @@ esac
                 &ci_project(base.path(), &worktree),
                 379,
                 &identity,
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
             )
         };
 
@@ -6727,7 +6727,7 @@ esac
                 &ci_project(base.path(), &worktree),
                 379,
                 &identity,
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
                 Duration::ZERO,
                 Duration::ZERO,
             )
@@ -6798,7 +6798,7 @@ esac
                 &ci_project(base.path(), &worktree),
                 379,
                 &identity,
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
             )
         };
 
@@ -6823,7 +6823,7 @@ esac
                 &ci_project(base.path(), &worktree),
                 379,
                 &identity,
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
                 Duration::ZERO,
                 Duration::ZERO,
             )
@@ -6857,7 +6857,7 @@ esac
                 &ci_project(base.path(), &worktree),
                 379,
                 &identity,
-                Duration::from_secs(1),
+                crate::TEST_WAIT,
                 Duration::ZERO,
                 Duration::ZERO,
             )
@@ -15003,7 +15003,8 @@ mkdir -p node_modules
         let release_for_thread = release_install.clone();
         let replacement_for_thread = replacement_dependency.clone();
         let mutator = std::thread::spawn(move || {
-            for _ in 0..500 {
+            let deadline = std::time::Instant::now() + crate::TEST_WAIT;
+            while std::time::Instant::now() < deadline {
                 if started_for_thread.exists() {
                     let package_root = std::fs::read_to_string(&started_for_thread).unwrap();
                     let package_root = package_root.trim();

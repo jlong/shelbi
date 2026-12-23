@@ -159,7 +159,7 @@ fn every_key_but_ctrl_space_reaches_the_agent_over_a_real_pty() {
     let caps = Caps { kitty: true, truecolor: true, nested: None, emoji: true };
     let mut st = ShellState::new("tuikeys", Arc::new(DirectConnector { sock: sock.clone() }), caps);
     st.show(RowTarget::Session(SessionRef::Orchestrator));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         matches!(st.sessions.state(), MainState::Live(_)).then_some(())
     })
@@ -191,7 +191,7 @@ fn every_key_but_ctrl_space_reaches_the_agent_over_a_real_pty() {
     }
 
     // The observer sees the whole representative set echoed, in order and intact.
-    let saw = wait_for(Duration::from_secs(5), || {
+    let saw = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out, &expected).then_some(())
@@ -210,7 +210,7 @@ fn every_key_but_ctrl_space_reaches_the_agent_over_a_real_pty() {
     // as session output (cat echoes the bytes we inject, which the pane feeds
     // into its emulator), then wait until the pane reports kitty is active.
     st.sessions.send_input(b"\x1b[>1u");
-    let kitty_on = wait_for(Duration::from_secs(5), || {
+    let kitty_on = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         st.sessions
             .live_pane_mut()
@@ -221,7 +221,7 @@ fn every_key_but_ctrl_space_reaches_the_agent_over_a_real_pty() {
     assert!(kitty_on.is_some(), "the pane should pick up the kitty keyboard protocol");
 
     st.handle_key(KeyEvent::new(KeyCode::Enter, SHIFT));
-    let shift_enter = wait_for(Duration::from_secs(5), || {
+    let shift_enter = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         // Under the protocol, Shift+Enter is the distinct CSI-u event ESC[13;2u
@@ -240,7 +240,7 @@ fn every_key_but_ctrl_space_reaches_the_agent_over_a_real_pty() {
     // ESC[9u in the echoed stream proves both the encoding and the forwarding.
     let tab_before = out.len();
     st.handle_key(KeyEvent::new(KeyCode::Tab, NONE));
-    let tab = wait_for(Duration::from_secs(5), || {
+    let tab = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out[tab_before..], b"\x1b[9u").then_some(())
@@ -255,7 +255,7 @@ fn every_key_but_ctrl_space_reaches_the_agent_over_a_real_pty() {
     // kitty carve-out is scoped to the unmodified Tab, so this is unchanged.
     let backtab_before = out.len();
     st.handle_key(KeyEvent::new(KeyCode::BackTab, SHIFT));
-    let backtab = wait_for(Duration::from_secs(5), || {
+    let backtab = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out[backtab_before..], b"\x1b[Z").then_some(())
@@ -305,7 +305,7 @@ fn a_copy_chord_with_a_selection_is_not_forwarded_to_the_agent() {
     let caps = Caps { kitty: true, truecolor: true, nested: None, emoji: true };
     let mut st = ShellState::new("tuicopy", Arc::new(DirectConnector { sock: sock.clone() }), caps);
     st.show(RowTarget::Session(SessionRef::Orchestrator));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         matches!(st.sessions.state(), MainState::Live(_)).then_some(())
     })
@@ -318,7 +318,7 @@ fn a_copy_chord_with_a_selection_is_not_forwarded_to_the_agent() {
     // sequence and the emulator applies it, landing "hello world" at row 0, col 0.
     st.sessions.send_input(b"\x1b[2J\x1b[Hhello world");
     let sz = Size::new(80, 24);
-    let has_text = wait_for(Duration::from_secs(5), || {
+    let has_text = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         let p = st.sessions.live_pane_mut()?;
         // A throwaway drag select to probe the grid contents.
@@ -353,7 +353,7 @@ fn a_copy_chord_with_a_selection_is_not_forwarded_to_the_agent() {
 
     // A normal key still reaches the agent and dismisses the selection.
     st.handle_key(KeyEvent::new(KeyCode::Char('z'), NONE));
-    let saw_z = wait_for(Duration::from_secs(5), || {
+    let saw_z = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out[before..], b"z").then_some(())
@@ -389,7 +389,7 @@ fn focus_chords_are_not_forwarded_but_backspace_is() {
     let caps = Caps { kitty: true, truecolor: true, nested: None, emoji: true };
     let mut st = ShellState::new("tuifocus", Arc::new(DirectConnector { sock: sock.clone() }), caps);
     st.show(RowTarget::Session(SessionRef::Orchestrator));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         matches!(st.sessions.state(), MainState::Live(_)).then_some(())
     })
@@ -408,7 +408,7 @@ fn focus_chords_are_not_forwarded_but_backspace_is() {
         "Backspace encodes to a non-empty, non-BS (0x08) sequence: {bs_expected:?}",
     );
     st.handle_key(KeyEvent::new(KeyCode::Backspace, NONE));
-    let saw_bs = wait_for(Duration::from_secs(5), || {
+    let saw_bs = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out, &bs_expected).then_some(())
@@ -478,8 +478,10 @@ fn spawn_cat(home: &std::path::Path, name: &str) -> PathBuf {
     // CPU) its socket can take several seconds to bind. A tight 5s wait flaked
     // here; this returns the instant the socket appears, so a healthy run is
     // unaffected.
-    wait_for(Duration::from_secs(30), || sock.exists().then_some(()))
-        .expect("the session socket should appear");
+    // The file is there a moment before the session listens on it, so ask for
+    // an answer, not for the file.
+    wait_for(crate::TEST_WAIT, || std::os::unix::net::UnixStream::connect(&sock).ok().map(drop))
+        .expect("the session should answer on its socket");
     sock
 }
 
@@ -537,7 +539,7 @@ fn a_dropped_file_pastes_into_the_main_session_even_with_the_sidebar_focused() {
     let caps = Caps { kitty: true, truecolor: true, nested: None, emoji: true };
     let mut st = ShellState::new("tuipaste", Arc::new(DirectConnector { sock: sock.clone() }), caps);
     st.show(RowTarget::Session(SessionRef::Orchestrator));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         matches!(st.sessions.state(), MainState::Live(_)).then_some(())
     })
@@ -551,7 +553,7 @@ fn a_dropped_file_pastes_into_the_main_session_even_with_the_sidebar_focused() {
     let path = "/tmp/holiday pic.png";
     st.handle_event(Event::Paste(path.to_string()));
 
-    let saw = wait_for(Duration::from_secs(5), || {
+    let saw = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out, path.as_bytes()).then_some(())
@@ -580,7 +582,7 @@ fn a_paste_is_bracketed_when_the_program_enabled_bracketed_paste() {
     let mut st =
         ShellState::new("tuipastebr", Arc::new(DirectConnector { sock: sock.clone() }), caps);
     st.show(RowTarget::Session(SessionRef::Orchestrator));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         matches!(st.sessions.state(), MainState::Live(_)).then_some(())
     })
@@ -591,7 +593,7 @@ fn a_paste_is_bracketed_when_the_program_enabled_bracketed_paste() {
     // processes that output (before broadcasting it), so seeing it on the
     // observer means the mode is already live for the next paste.
     st.sessions.send_input(b"\x1b[?2004h");
-    let on = wait_for(Duration::from_secs(5), || {
+    let on = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out, b"\x1b[?2004h").then_some(())
@@ -600,7 +602,7 @@ fn a_paste_is_bracketed_when_the_program_enabled_bracketed_paste() {
 
     let before = out.len();
     st.handle_event(Event::Paste("hi".to_string()));
-    let bracketed = wait_for(Duration::from_secs(5), || {
+    let bracketed = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out[before..], b"\x1b[200~hi\x1b[201~").then_some(())
@@ -643,7 +645,7 @@ fn a_dropped_file_pastes_into_the_open_review_content_session() {
         true,
         None,
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         review.poll();
         let mut ring = false;
         review.pump_output(&mut ring);
@@ -659,7 +661,7 @@ fn a_dropped_file_pastes_into_the_open_review_content_session() {
     let path = "/tmp/review shot.png";
     st.handle_event(Event::Paste(path.to_string()));
 
-    let saw = wait_for(Duration::from_secs(5), || {
+    let saw = wait_for(crate::TEST_WAIT, || {
         if let Some(r) = st.review.as_mut() {
             r.poll();
             let mut ring = false;
@@ -707,7 +709,7 @@ fn a_dropped_file_pastes_into_the_open_workspace_content_session() {
         super::default_ws_status(),
         None,
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         workspace.poll();
         let mut ring = false;
         workspace.pump_output(&mut ring);
@@ -721,7 +723,7 @@ fn a_dropped_file_pastes_into_the_open_workspace_content_session() {
     let path = "/tmp/ws shot.png";
     st.handle_event(Event::Paste(path.to_string()));
 
-    let saw = wait_for(Duration::from_secs(5), || {
+    let saw = wait_for(crate::TEST_WAIT, || {
         if let Some(w) = st.workspace.as_mut() {
             w.poll();
             let mut ring = false;
@@ -761,7 +763,7 @@ fn settings_keys_never_reach_the_agent_and_back_returns_to_the_live_session() {
     let caps = Caps { kitty: true, truecolor: true, nested: None, emoji: true };
     let mut st = ShellState::new("tuisettings", Arc::new(DirectConnector { sock: sock.clone() }), caps);
     st.show(RowTarget::Session(SessionRef::Orchestrator));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         matches!(st.sessions.state(), MainState::Live(_)).then_some(())
     })
@@ -799,7 +801,7 @@ fn settings_keys_never_reach_the_agent_and_back_returns_to_the_live_session() {
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, NONE)));
     assert!(!st.settings_open());
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('z'), NONE)));
-    let saw = wait_for(Duration::from_secs(5), || {
+    let saw = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out, b"z").then_some(())
@@ -827,7 +829,7 @@ fn a_theme_change_in_settings_leaves_the_live_session_running() {
     let caps = Caps { kitty: true, truecolor: true, nested: None, emoji: true };
     let mut st = ShellState::new("tuitheme", Arc::new(DirectConnector { sock: sock.clone() }), caps);
     st.show(RowTarget::Session(SessionRef::Orchestrator));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         matches!(st.sessions.state(), MainState::Live(_)).then_some(())
     })
@@ -840,14 +842,14 @@ fn a_theme_change_in_settings_leaves_the_live_session_running() {
     st.dispatch_effect(shelbi_app::Effect::OpenSettings);
     // Appearance, its number.
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('2'), NONE)));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         st.poll_settings();
         st.settings.form().saved().is_some().then_some(())
     })
     .expect("Appearance loads");
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, NONE)));
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Right, NONE)));
-    wait_for(Duration::from_secs(5), || {
+    wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         st.poll_settings();
         (crate::theme::appearance() == shelbi_app::theme::Appearance::Light).then_some(())
@@ -868,7 +870,7 @@ fn a_theme_change_in_settings_leaves_the_live_session_running() {
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, NONE)));
     assert!(!st.settings_open());
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('z'), NONE)));
-    let saw = wait_for(Duration::from_secs(5), || {
+    let saw = wait_for(crate::TEST_WAIT, || {
         pump(&mut st);
         drain(&obs_events, &mut out);
         contains(&out, b"z").then_some(())

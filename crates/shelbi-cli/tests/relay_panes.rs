@@ -31,6 +31,10 @@ use shelbi_app::session::{Connected, GridSize};
 use shelbi_app::source::remote::{ChannelLink, RelayLink};
 use shelbi_client::{RelayChannel, SessionEvent};
 
+/// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
+/// a stuck test gets there.
+const TEST_WAIT: Duration = Duration::from_secs(60);
+
 const BIN: &str = env!("CARGO_BIN_EXE_shelbi");
 
 /// A Shelbi root that ends every session it ran, and goes, on drop.
@@ -334,7 +338,7 @@ fn a_real_far_pane_reconnects_without_a_respawn() {
     if let Err(seen) = read_until(&first, "FAR-Linux-A", Duration::from_secs(15)) {
         panic!("never saw FAR-Linux-A; saw {seen:?}");
     }
-    let live = wait_for(Duration::from_secs(5), || first.conn.cwd().filter(|d| d.ends_with("sub")));
+    let live = wait_for(TEST_WAIT, || first.conn.cwd().filter(|d| d.ends_with("sub")));
     let live = live.expect("the far shell's live directory follows its cd");
     eprintln!("pane a's live directory: {}", live.display());
     let split = PaneLaunch { kind: LaunchKind::Shell, dir: live.clone() };

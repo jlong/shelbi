@@ -10461,7 +10461,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
         let addr = SessionTarget::slot("shelbi-nonexistent-review-reap", "alpha");
         maybe_reap_orphaned_review_slot(&project, &ws, &Host::Local, &addr, &marker);
 
-        let wait = std::time::Duration::from_secs(5);
+        let wait = crate::TEST_WAIT;
         assert!(editor_kills.recv_timeout(wait).is_ok(), "the editor session is ended");
         assert!(diff_kills.recv_timeout(wait).is_ok(), "the diff session is ended");
         assert!(

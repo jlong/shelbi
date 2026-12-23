@@ -193,9 +193,9 @@ fn click(app: &mut LaunchApp, at: (u16, u16)) -> Option<LaunchExit> {
     app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), at))
 }
 
-/// Tick until `done` or two seconds pass (the calls run on threads).
+/// Tick until `done`, or panic after [`crate::TEST_WAIT`] (the calls run on threads).
 fn settle(app: &mut LaunchApp, mut done: impl FnMut(&LaunchApp) -> bool) -> Option<LaunchExit> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     while Instant::now() < deadline {
         let (_, exit) = app.tick();
         if exit.is_some() {
@@ -809,7 +809,7 @@ fn tailnet_dialog(peers: Vec<TailnetPeer>) -> (ConnectDialog, Arc<FakeRemote>) {
     let remote = Arc::new(devbox());
     let recents = RecentRemotes::at(std::env::temp_dir().join("shelbi-launch-tests-unused.json"));
     let mut dialog = ConnectDialog::new(remote.clone(), recents, false).with_peers(reader(peers.clone()));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     while !peers.is_empty() && dialog.poll().is_none() {
         assert!(Instant::now() < deadline, "the machines are read");
         std::thread::sleep(Duration::from_millis(2));
@@ -867,7 +867,7 @@ fn ctrl_t_picks_the_host_from_the_tailnet() {
     assert!(dialog.flow().busy().is_some());
     ctrl_t(&mut dialog);
     assert!(!text(&draw_dialog(&mut dialog, 100, 30)).contains("Ctrl+T"));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::TEST_WAIT;
     while dialog.flow().stage() == Stage::Host && Instant::now() < deadline {
         dialog.poll();
         std::thread::sleep(Duration::from_millis(2));

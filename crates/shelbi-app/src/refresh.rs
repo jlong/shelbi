@@ -413,7 +413,7 @@ mod tests {
         let handle = spawn_refresher(canned);
         assert!(handle.request());
         let snap = handle
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::TEST_WAIT)
             .expect("a snapshot should arrive");
         assert_eq!(snap.sidebar.unwrap().project_label, "Alpha");
     }
@@ -444,9 +444,9 @@ mod tests {
     fn generations_increase_across_refreshes() {
         let handle = spawn_refresher(canned);
         handle.request();
-        let a = handle.recv_timeout(Duration::from_secs(2)).unwrap();
+        let a = handle.recv_timeout(crate::TEST_WAIT).unwrap();
         handle.request();
-        let b = handle.recv_timeout(Duration::from_secs(2)).unwrap();
+        let b = handle.recv_timeout(crate::TEST_WAIT).unwrap();
         assert!(b.generation > a.generation, "{} > {}", b.generation, a.generation);
     }
 
@@ -468,7 +468,7 @@ mod tests {
     fn a_generic_worker_publishes_coalesces_and_stops() {
         let mut worker = spawn_worker(|gen| gen * 10);
         assert!(worker.request());
-        assert_eq!(worker.recv_timeout(Duration::from_secs(2)), Some(0));
+        assert_eq!(worker.recv_timeout(crate::TEST_WAIT), Some(0));
         for _ in 0..5 {
             worker.request();
         }
@@ -487,7 +487,7 @@ mod tests {
             canned(gen)
         });
         handle.request();
-        let _ = handle.recv_timeout(Duration::from_secs(2));
+        let _ = handle.recv_timeout(crate::TEST_WAIT);
         handle.stop();
         // After stop, requests are refused and the thread is joined.
         assert!(!handle.request());
@@ -511,7 +511,7 @@ mod tests {
             done.store(true, Ordering::Release);
         });
         assert!(worker.request());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::TEST_WAIT;
         while !started.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "the read never started");
             std::thread::sleep(Duration::from_millis(2));

@@ -113,7 +113,7 @@ fn keys_shell_on(mut st: ShellState, text: &str) -> (ShellState, Arc<MemKeys>) {
 /// Drain the page's reads and saves until none is out.
 fn settle_keys(st: &mut ShellState) {
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(crate::TEST_WAIT, || {
             st.poll_settings();
             !st.settings.keys().busy()
         }),
