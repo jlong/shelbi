@@ -96,8 +96,9 @@ fn diag_resize() {
     ];
     let dir = tempfile::tempdir().unwrap();
     let ids = Arc::new(AtomicUsize::new(0));
-    for (what, native, before, delay) in cases {
-        let secs = if delay >= 1000 { 60 } else { 25 };
+    let pick: Vec<usize> = std::env::var("DIAG_CASES").unwrap().split(',').map(|c| c.parse().unwrap()).collect();
+    for (what, native, before, delay) in pick.into_iter().map(|i| cases[i]) {
+        let secs = if delay >= 1000 { 60 } else { 30 };
         let end = Instant::now() + Duration::from_secs(secs);
         let (tries, lost, odd) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
         let threads: Vec<_> = (0..if delay >= 1000 { 16 } else { 8 })
@@ -143,6 +144,7 @@ fn diag_resize() {
                         }
                     }
                     let _ = p.child.kill();
+                    std::mem::forget(p);
                 })
             })
             .collect();
@@ -152,4 +154,5 @@ fn diag_resize() {
         let odd = odd.lock().unwrap();
         println!("DIAG {what}: {} resizes, {} lost the key, {} other {:?}", tries.load(Ordering::SeqCst), lost.load(Ordering::SeqCst), odd.len(), odd.iter().take(5).collect::<Vec<_>>());
     }
+    std::process::exit(0);
 }
