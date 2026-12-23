@@ -80,21 +80,32 @@ Shelbi also reads the folder's default branch (origin's `HEAD`, then the
 checked-out branch, then `main`) and its origin remote, and records both in the
 project. Credentials embedded in a remote URL are never written.
 
-Two offers can follow, both on by default:
+Two questions can follow:
 
-- **Not a Git repository yet.** Shelbi offers to initialize one:
+- **Not a Git repository.** Choose whether to initialize Git, the default, or
+  use the folder without it:
 
   ```text
-  ? ~/code/myapp is not a Git repo. Initialize one here with git init -b main, and commit its files? (Y/n)
+    This folder isn't a Git repository.
+    Initialize Git here
+      Issues can run in parallel, and you review each one's diff.
+      Commits the 42 files already here.
+    Use it without Git
+      One issue changes files at a time, right in this folder.
+  ? Git:
+  > Initialize Git here
+    Use it without Git
   ```
 
-  The files already in the folder become the first commit, so every workspace
+  With Git, the files already in the folder become the first commit, so every workspace
   starts with them. When the folder has no `.gitignore`, or holds files that
   look like secrets or are over 50 MB, Shelbi lists what it found and asks
   before committing. Git needs your name and email for a commit; if they aren't
   set, Shelbi shows the commands that set them.
 
-  Decline and setup continues without Git; Shelbi works best in a repository.
+  Without Git, agents work right in the folder, your issues stay on this
+  computer, and setup skips step 3. See
+  [Without Git](/docs/cli/init#without-git).
 - **A teammate's committed settings.** When the folder holds a committed
   `.shelbi/project.yaml` this machine hasn't registered, Shelbi offers to pick
   it up. That registers the project here, using the committed settings, and
@@ -179,14 +190,15 @@ Step 4 of 4 · Settings
 ```
 
 It recommends in-repo when the repository has an origin remote and at least
-two committers, and global otherwise.
+two committers, and global otherwise, including for a project without Git.
 
 Shelbi then creates the project: its config (declaring the local `hub`
 machine), the default agents, and the shipped `task` and `subtask` workflows.
 The **workspace pool starts empty**: the orchestrator provisions it on first
 boot, asking how many dev workspaces and which naming scheme you want, and how
 many review workspaces (at least one, named `review` by default), then creating
-each with `shelbi workspace add`.
+each with `shelbi workspace add`. A project without Git starts with its one
+workspace, `dev`, instead.
 
 ## Land on the dashboard
 

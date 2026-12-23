@@ -138,6 +138,13 @@ pub struct Args {
     /// `site/content/docs/concepts/config-modes.mdx`.
     #[arg(long)]
     pub pick_up: bool,
+
+    /// Use the folder without Git, even if it is a repository. One issue
+    /// changes files at a time, right in the folder; issues, docs and the
+    /// changelog stay on this computer. Without this flag, `-y` initializes
+    /// Git in a folder that isn't a repository.
+    #[arg(long)]
+    pub no_git: bool,
 }
 
 pub fn run(args: Args, assume_yes: bool) -> Result<()> {
@@ -151,7 +158,10 @@ pub fn run(args: Args, assume_yes: bool) -> Result<()> {
     if let SetupOutcome::Created(project) = outcome {
         if interactive {
             println!();
-            println!("next: run `shelbi` here to open {project}; its orchestrator sets up your workspaces.");
+            // A project without Git comes with its one workspace.
+            let ready = shelbi_state::load_project(&project).is_ok_and(|p| p.no_git());
+            let then = if ready { "" } else { "; its orchestrator sets up your workspaces" };
+            println!("next: run `shelbi` here to open {project}{then}.");
         }
     }
     Ok(())
@@ -211,6 +221,7 @@ fn preset(args: Args) -> Result<Preset> {
         root,
         project: args.project,
         pick_up: args.pick_up,
+        no_git: args.no_git,
         runner,
         model: args.model,
         issues,
@@ -265,6 +276,7 @@ mod tests {
             linear_assignee: None,
             mode: None,
             pick_up: false,
+            no_git: false,
         }
     }
 
@@ -321,6 +333,25 @@ mod tests {
             preset(Args { issue_tracker: Some(IssueTrackerArg::FileSystem), ..args() }).unwrap().issues,
             Some(IssuesPreset::FileSystem)
         );
+    }
+
+    #[test]
+    fn no_git_goes_with_the_file_system_and_with_nothing_of_gits() {
+        let without = |args: Args| preset(Args { no_git: true, ..args }).unwrap().check_without_git();
+        assert!(without(args()).is_ok());
+        assert!(without(Args { issue_tracker: Some(IssueTrackerArg::FileSystem), ..args() }).is_ok());
+        for (flag, args) in [
+            ("--default-branch", Args { default_branch: Some("main".into()), ..args() }),
+            ("--github-url", Args { github_url: Some("https://example.invalid/a".into()), ..args() }),
+            ("--issue-tracker github", Args { issue_tracker: Some(IssueTrackerArg::Github), ..args() }),
+            (
+                "--issue-tracker linear",
+                Args { issue_tracker: Some(IssueTrackerArg::Linear), linear_team: Some("ENG".into()), ..args() },
+            ),
+        ] {
+            let err = without(args).unwrap_err().to_string();
+            assert!(err.contains(flag), "{flag}: {err}");
+        }
     }
 
     #[test]

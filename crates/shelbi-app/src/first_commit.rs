@@ -1,4 +1,4 @@
-//! The first commit "Initialize a Git repository here" makes: what it would
+//! The first commit "Initialize Git here" makes: what it would
 //! hold ([`FirstCommit`], which `shelbi_orchestrator::project_create`
 //! reads from the folder), what to ask about before making it, and the Folder
 //! step's state while it asks ([`CommitGate`]).
@@ -158,7 +158,7 @@ impl FirstCommit {
 }
 
 /// `1 file`, `12,431 files`.
-fn count(n: usize) -> String {
+pub fn count(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -200,6 +200,48 @@ pub fn looks_secret(path: &str) -> bool {
         [".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".keystore", ".kdbx", ".tfvars"];
     let in_aws = dir == ".aws" || dir.ends_with("/.aws");
     NAMES.contains(&name) || EXTENSIONS.iter().any(|e| name.ends_with(e)) || (in_aws && name == "credentials")
+}
+
+/// How many files initializing Git would commit, for the choice's line
+/// ([`crate::new_project::GitSetup::lines`]). Counting takes disk and git, so
+/// this only says when a count is due; the host runs it
+/// (`shelbi_orchestrator::project_create::count_files`) and hands it back.
+#[derive(Debug, Clone, Default)]
+pub struct FileCount {
+    /// The folder last asked for.
+    folder: Option<PathBuf>,
+    files: Option<usize>,
+}
+
+impl FileCount {
+    /// `folder` shows the choice: the folder to count now, once for each.
+    pub fn due(&mut self, folder: &Path) -> Option<PathBuf> {
+        if self.folder.as_deref() == Some(folder) {
+            return None;
+        }
+        *self = FileCount { folder: Some(folder.to_path_buf()), files: None };
+        self.folder.clone()
+    }
+
+    /// The host counted `folder` (`None`: it couldn't). An answer for a
+    /// folder no longer shown is dropped.
+    pub fn answer(&mut self, folder: &Path, files: Option<usize>) {
+        if self.folder.as_deref() == Some(folder) {
+            self.files = files;
+        }
+    }
+
+    /// The host dropped `folder`'s count before running it (the user was
+    /// still typing its path): count it if it shows again.
+    pub fn forget(&mut self, folder: &Path) {
+        if self.folder.as_deref() == Some(folder) {
+            *self = FileCount::default();
+        }
+    }
+
+    pub fn files(&self) -> Option<usize> {
+        self.files
+    }
 }
 
 /// The Folder step's hold on Continue while Git is to be initialized. Reading
@@ -318,6 +360,23 @@ mod tests {
         assert_eq!(gate.due().as_deref(), Some(folder));
         assert_eq!(gate.due(), None, "one read at a time");
         gate.answer(folder, Ok(found))
+    }
+
+    #[test]
+    fn a_folder_is_counted_once_and_a_late_count_is_dropped() {
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let mut count = FileCount::default();
+        assert_eq!(count.due(a).as_deref(), Some(a));
+        assert_eq!(count.due(a), None, "it's being counted");
+        assert_eq!(count.due(b).as_deref(), Some(b));
+        count.answer(a, Some(9));
+        assert_eq!(count.files(), None);
+        count.answer(b, Some(42));
+        assert_eq!((count.files(), count.due(b)), (Some(42), None));
+        count.forget(a);
+        assert_eq!(count.files(), Some(42));
+        count.forget(b);
+        assert_eq!(count.due(b).as_deref(), Some(b), "a dropped count is due again");
     }
 
     #[test]

@@ -6,10 +6,11 @@
 //!    with the "Detected:" line and the derived id. Continue asks the host to
 //!    check the folder ([`Step::Validate`]: it runs
 //!    `shelbi_orchestrator::project_create::check_folder`, the shared
-//!    detection, and answers with [`Form::folder_checked`]). When the check
-//!    offers to initialize Git or to pick up a committed config, the page
-//!    shows the offer (on, as every front end defaults it) and the next
-//!    Continue takes it; a pick-up creates the project from there
+//!    detection, and answers with [`Form::folder_checked`]). When the folder
+//!    isn't a repository the page asks whether to initialize Git (the
+//!    default) or do without ([`GitSetup`]), and when it holds a committed
+//!    config the page offers to pick it up; the next Continue takes the
+//!    answer; a pick-up creates the project from there
 //!    ([`Step::Submit`]). With Git to be initialized, the host reads the files
 //!    its first commit would hold ([`Form::first_commit_due`]) and the page
 //!    stays while there's something to agree to ([`crate::first_commit`]).
@@ -17,12 +18,13 @@
 //!    model, on the shared [`HarnessPicker`].
 //! 3. **Issues** ("Where should issues live?"): GitHub Issues (preselected
 //!    for a GitHub origin) or the file system ([`IssuesChoice`]). A GitHub
-//!    repo has to pass the `gh` preflight first ([`Step::Preflight`]).
+//!    repo has to pass the `gh` preflight first ([`Step::Preflight`]). A
+//!    project without Git keeps its issues here, so it has no such page.
 //! 4. **Settings** ("Where should settings live?"): the **config location**,
 //!    the folder's recommendation preselected.
 //!
 //! Each page has Back and its primary button (Continue, then Create Project)
-//! under a "Step N of 4" line. Create Project hands back [`Step::Submit`] and
+//! under a "Step N of 4" line (of 3 without Git). Create Project hands back [`Step::Submit`] and
 //! the host creates [`Form::plan`] through the one engine every front end
 //! uses. The form never touches the filesystem itself.
 //!
@@ -35,9 +37,9 @@ use std::path::{Path, PathBuf};
 
 use shelbi_core::{AgentDefaults, ConfigMode, RunnerKind};
 
-use crate::first_commit::{CommitGate, FirstCommit};
+use crate::first_commit::{CommitGate, FileCount, FirstCommit};
 use crate::linear_setup::{Filter, LinearAnswer, LinearRequest};
-use crate::new_project::{FolderCheck, IssuesChoice, NewProject, Problem, Tracker};
+use crate::new_project::{FolderCheck, GitSetup, IssuesChoice, NewProject, Problem, Tracker};
 use crate::tracker_connect::starter::StarterKind;
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 use shelbi_state::orchestrator_setup::RunnerSetupError;
@@ -75,11 +77,6 @@ impl Page {
         }
     }
 
-    /// "Step 2 of 4".
-    pub fn step_label(self) -> String {
-        self.step().label()
-    }
-
     pub fn title(self) -> &'static str {
         match self {
             Page::Folder => TITLE,
@@ -114,9 +111,9 @@ pub enum Field {
     /// Page 1's text fields.
     Name,
     Root,
-    /// Page 1's offers, once the check makes them: initialize Git, pick up
-    /// the committed config.
-    GitInit,
+    /// Page 1's choice in a plain folder: initialize Git, or do without.
+    Git,
+    /// Page 1's offer to pick up the committed config.
     PickUp,
     /// Page 1's agreement to commit the files it lists.
     CommitAnyway,
@@ -182,7 +179,7 @@ impl Detected {
         match self {
             Detected::NotFound => "Detected: path not found",
             Detected::GitRepo => "Detected: git repo ✓",
-            Detected::NotGitRepo => "Detected: not a git repo (Continue offers to initialize one)",
+            Detected::NotGitRepo => "Detected: not a git repo (Continue asks whether to use Git)",
         }
     }
 
@@ -213,9 +210,11 @@ pub struct Form {
     /// The folder whose offers page 1 has shown (the next Continue takes
     /// them).
     offered: Option<PathBuf>,
-    /// Page 1's offers.
-    git_init: bool,
+    /// Page 1's choice for a plain folder, and its offer.
+    git: GitSetup,
     pick_up: bool,
+    /// How many files initializing Git would commit.
+    count: FileCount,
     /// Page 1's look at the first commit, when Git is to be initialized.
     commit: CommitGate,
     /// Page 3's choice.
@@ -243,8 +242,9 @@ impl Form {
             detected: None,
             check: None,
             offered: None,
-            git_init: true,
+            git: GitSetup::Initialize,
             pick_up: true,
+            count: FileCount::default(),
             commit: CommitGate::default(),
             issues: IssuesChoice::default(),
             chose_runner: false,
@@ -320,7 +320,7 @@ impl Form {
         }
         self.error = None;
         match &self.check {
-            Some(check) if self.initializes_git(check) => {
+            Some(check) if self.git() == GitSetup::Initialize => {
                 let folder = check.path.clone();
                 self.commit.press(&folder);
             }
@@ -333,9 +333,51 @@ impl Form {
         self.focus = Field::Harness;
     }
 
-    /// `check`'s folder isn't a repository and is to become one.
-    fn initializes_git(&self, check: &FolderCheck) -> bool {
-        self.git_init && check.offers_git_init() && !(self.pick_up && check.facts.pick_up.is_some())
+    /// How the project will use Git: the choice for a plain folder, or the
+    /// repository that's there.
+    pub fn git(&self) -> GitSetup {
+        match &self.check {
+            Some(check) if check.asks_about_git() && !(self.pick_up && check.facts.pick_up.is_some()) => self.git,
+            _ => GitSetup::Existing,
+        }
+    }
+
+    /// Choose how a plain folder uses Git (page 1's rows).
+    pub fn select_git(&mut self, git: GitSetup) {
+        if self.page == Page::Folder && self.offers().0.is_some() {
+            if git != self.git {
+                self.git = git;
+                self.commit.reset();
+            }
+            self.focus = Field::Git;
+            self.error = None;
+        }
+    }
+
+    /// The plain folder whose files are to be counted now, once each; the
+    /// host answers with [`Self::count_answer`].
+    pub fn count_due(&mut self) -> Option<PathBuf> {
+        self.offers().0?;
+        let folder = self.check.as_ref()?.path.clone();
+        self.count.due(&folder)
+    }
+
+    pub fn count_answer(&mut self, folder: &Path, files: Option<usize>) {
+        self.count.answer(folder, files);
+    }
+
+    /// The lines under `choice` on page 1: none once the first commit's files
+    /// are listed, or why it can't be made is: those need the room.
+    pub fn git_lines(&self, choice: GitSetup) -> Vec<String> {
+        if self.commit().is_some_and(|c| c.shown().is_some() || c.error().is_some()) {
+            return Vec::new();
+        }
+        choice.lines(self.count.files())
+    }
+
+    /// "Step 2 of 4", or of 3 without Git.
+    pub fn step_label(&self) -> String {
+        self.page.step().label(self.git())
     }
 
     /// The folder whose first commit is to be read now, marked running; the
@@ -358,15 +400,15 @@ impl Form {
     /// Page 1's look at the first commit: what to agree to, or why Git can't
     /// commit. `None` while Git isn't to be initialized.
     pub fn commit(&self) -> Option<&CommitGate> {
-        (self.offers().0 == Some(true)).then_some(&self.commit)
+        (self.offers().0 == Some(GitSetup::Initialize)).then_some(&self.commit)
     }
 
     /// The folder check page 1's Continue asked for landed. A folder that
     /// can't be added shows why. A new folder brings its defaults to every
     /// step the user hasn't changed (the detected runner, the recommended
-    /// board and settings location) and its offers (initialize Git, pick up
-    /// a committed config, both on), which page 1 shows before the next
-    /// Continue takes them. Returns what's next: [`Step::Continue`] (stay on
+    /// board and settings location) and what page 1 asks (how a plain folder
+    /// uses Git, whether to pick up a committed config), which it shows
+    /// before the next Continue takes the answers. Returns what's next: [`Step::Continue`] (stay on
     /// page 1), [`Step::Submit`] (pick the committed config up), or
     /// [`Step::Validate`] (the host validates the name and path).
     pub fn folder_checked(&mut self, check: FolderCheck) -> Step {
@@ -389,11 +431,11 @@ impl Form {
             if !self.chose_mode {
                 self.mode = facts.recommended_mode;
             }
-            self.git_init = true;
+            self.git = GitSetup::Initialize;
             self.pick_up = true;
             self.commit.reset();
         }
-        let offers = check.facts.pick_up.is_some() || check.offers_git_init();
+        let offers = check.facts.pick_up.is_some() || check.asks_about_git();
         let shown = self.offered.as_ref() == Some(&check.path);
         let picking_up = self.pick_up && check.facts.pick_up.is_some();
         self.check = Some(check);
@@ -402,7 +444,7 @@ impl Form {
             self.error = None;
             self.settle();
             self.focus = self.fields()[0];
-            if let Some(f) = self.fields().into_iter().find(|f| matches!(f, Field::PickUp | Field::GitInit)) {
+            if let Some(f) = self.fields().into_iter().find(|f| matches!(f, Field::PickUp | Field::Git)) {
                 self.focus = f;
             }
             return Step::Continue;
@@ -419,9 +461,10 @@ impl Form {
         self.check.as_ref()
     }
 
-    /// Page 1's offers as shown: (initialize Git, pick up), each `Some(on)`
-    /// while page 1 offers it for the folder in the path field.
-    pub fn offers(&self) -> (Option<bool>, Option<bool>) {
+    /// What page 1 asks about the folder in the path field, as shown: how a
+    /// plain one uses Git (the choice), and whether to pick up the committed
+    /// config.
+    pub fn offers(&self) -> (Option<GitSetup>, Option<bool>) {
         let Some(check) = self.check.as_ref().filter(|c| self.offered.as_ref() == Some(&c.path)) else {
             return (None, None);
         };
@@ -430,8 +473,8 @@ impl Form {
         }
         let pick_up = check.facts.pick_up.is_some().then_some(self.pick_up);
         // A pick-up takes the committed config as it is.
-        let git_init = (check.offers_git_init() && !(self.pick_up && pick_up.is_some())).then_some(self.git_init);
-        (git_init, pick_up)
+        let git = (check.asks_about_git() && !(self.pick_up && pick_up.is_some())).then_some(self.git);
+        (git, pick_up)
     }
 
     /// Page 3's choice.
@@ -542,13 +585,16 @@ impl Form {
             plan.name = self.name.trim().to_string();
         }
         plan.pick_up = self.pick_up && check.facts.pick_up.is_some();
-        plan.git_init = self.git_init && check.offers_git_init();
-        if self.initializes_git(check) {
+        plan.git = self.git();
+        if plan.git == GitSetup::Initialize {
             plan.commit_anyway = self.commit.agreed();
         }
         plan.defaults = self.picker.defaults();
         plan.issue_tracker = self.issues.config();
         plan.mode = self.mode;
+        if plan.git == GitSetup::Without {
+            plan = plan.without_git();
+        }
         Some(plan)
     }
 
@@ -580,12 +626,12 @@ impl Form {
         let mut out = match self.page {
             Page::Folder => {
                 let mut f = vec![Field::Name, Field::Root];
-                let (git_init, pick_up) = self.offers();
+                let (git, pick_up) = self.offers();
                 if pick_up.is_some() {
                     f.push(Field::PickUp);
                 }
-                if git_init.is_some() {
-                    f.push(Field::GitInit);
+                if git.is_some() {
+                    f.push(Field::Git);
                 }
                 if self.commit().is_some_and(|c| c.shown().is_some()) {
                     f.push(Field::CommitAnyway);
@@ -693,6 +739,7 @@ impl Form {
             Page::Folder => return Step::Cancel,
             Page::Defaults => self.page = Page::Folder,
             Page::Issues => self.page = Page::Defaults,
+            Page::Settings if self.git() == GitSetup::Without => self.page = Page::Defaults,
             Page::Settings => self.page = Page::Issues,
         }
         self.focus = Field::Primary;
@@ -713,8 +760,10 @@ impl Form {
                     return Step::Continue;
                 }
                 self.error = None;
-                self.page = Page::Issues;
-                self.focus = Field::Tracker;
+                (self.page, self.focus) = match self.git() {
+                    GitSetup::Without => (Page::Settings, Field::Config),
+                    GitSetup::Existing | GitSetup::Initialize => (Page::Issues, Field::Tracker),
+                };
                 Step::Continue
             }
             Page::Issues => {
@@ -785,7 +834,7 @@ impl Form {
                     }
                     _ => Step::Continue,
                 },
-                Field::GitInit | Field::PickUp | Field::CommitAnyway => match chord.code {
+                Field::Git | Field::PickUp | Field::CommitAnyway => match chord.code {
                     Key::Char(' ') | Key::Left | Key::Right | Key::Up | Key::Down if bare => {
                         self.toggle(self.focus);
                         Step::Continue
@@ -892,7 +941,7 @@ impl Form {
                 self.error = None;
                 Step::Continue
             }
-            Field::GitInit | Field::PickUp | Field::CommitAnyway => {
+            Field::Git | Field::PickUp | Field::CommitAnyway => {
                 self.toggle(field);
                 Step::Continue
             }
@@ -920,14 +969,10 @@ impl Form {
         }
     }
 
-    /// Flip a toggle: page 1's offers, page 3's board.
+    /// Flip a toggle: page 1's choice and offer, page 3's board.
     fn toggle(&mut self, field: Field) {
         match field {
-            Field::GitInit => {
-                self.git_init = !self.git_init;
-                self.commit.reset();
-                self.settle();
-            }
+            Field::Git => self.select_git(self.git.other()),
             Field::CommitAnyway => self.commit.toggle_anyway(),
             Field::PickUp => {
                 self.pick_up = !self.pick_up;
@@ -1062,7 +1107,7 @@ mod tests {
     fn new_prefills_the_root_and_defaults_to_claude_and_global() {
         let f = form();
         assert_eq!(f.page(), Page::Folder);
-        assert_eq!(f.page().step_label(), "Step 1 of 4");
+        assert_eq!(f.step_label(), "Step 1 of 4");
         assert_eq!(f.name(), "");
         assert_eq!(f.root(), "/tmp/alpha");
         assert_eq!(f.mode(), ConfigMode::Global);
@@ -1077,18 +1122,18 @@ mod tests {
         assert_eq!(f.page(), Page::Defaults);
         assert_eq!(f.page().title(), "Agent defaults");
         assert_eq!(f.page().intro(), Some("Choose the provider and model that agents should use by default."));
-        assert_eq!(f.page().step_label(), "Step 2 of 4");
+        assert_eq!(f.step_label(), "Step 2 of 4");
         assert_eq!(f.focus(), Field::Harness);
         assert_eq!(f.fields(), [Field::Harness, Field::Model, Field::Back, Field::Primary]);
         assert_eq!(f.handle_key(key(Key::Enter)), Step::Continue);
         assert_eq!(f.page(), Page::Issues);
         assert_eq!(f.page().title(), "Where should issues live?");
-        assert_eq!(f.page().step_label(), "Step 3 of 4");
+        assert_eq!(f.step_label(), "Step 3 of 4");
         assert_eq!(f.fields(), [Field::Tracker, Field::Back, Field::Primary], "no GitHub origin: the file system");
         assert_eq!(f.handle_key(key(Key::Enter)), Step::Continue);
         assert_eq!(f.page(), Page::Settings);
         assert_eq!(f.page().title(), "Where should settings live?");
-        assert_eq!(f.page().step_label(), "Step 4 of 4");
+        assert_eq!(f.step_label(), "Step 4 of 4");
         assert_eq!(f.page().primary(), "Create Project");
         assert_eq!(f.handle_key(key(Key::Enter)), Step::Submit);
     }
@@ -1361,15 +1406,18 @@ mod tests {
         assert_eq!(f.handle_key(key(Key::Enter)), Step::Validate);
         let plain = checked("/tmp/alpha", Repo::NotGit, Facts::default());
         assert_eq!(f.folder_checked(plain.clone()), Step::Continue, "the offer shows first");
-        assert_eq!(f.offers(), (Some(true), None));
-        assert_eq!(f.focus(), Field::GitInit);
-        f.handle_key(ch(' '));
-        assert_eq!(f.offers(), (Some(false), None), "Space turns it off");
+        assert_eq!(f.offers(), (Some(GitSetup::Initialize), None), "Git is the default");
+        assert_eq!(f.focus(), Field::Git);
+        assert_eq!((f.count_due(), f.count_due()), (Some("/tmp/alpha".into()), None), "counted once");
+        f.count_answer(Path::new("/tmp/alpha"), Some(42));
+        assert_eq!(f.git_lines(GitSetup::Initialize)[1], "Commits the 42 files already here.");
+        f.handle_key(key(Key::Down));
+        assert_eq!(f.offers(), (Some(GitSetup::Without), None), "an arrow moves the choice");
         f.handle_key(ch(' '));
         assert_eq!(f.handle_key(key(Key::Enter)), Step::Validate);
         assert_eq!(f.folder_checked(plain), Step::Validate, "the next Continue takes it");
         f.folder_valid();
-        assert!(f.plan().unwrap().git_init);
+        assert_eq!(f.plan().unwrap().git, GitSetup::Initialize);
         // It reads what the first commit would hold, and asks about a secret.
         let alpha = PathBuf::from("/tmp/alpha");
         let secret = FirstCommit { files: 1, gitignore: true, secrets: vec![".env".into()], ..FirstCommit::default() };
@@ -1406,6 +1454,33 @@ mod tests {
         assert_eq!(f.offers(), (None, Some(false)));
         assert_eq!(f.folder_checked(clone), Step::Validate);
         assert!(!f.plan().unwrap().pick_up);
+    }
+
+    #[test]
+    fn without_git_there_is_no_first_commit_no_issues_page_and_local_issues() {
+        use crate::new_project::{Facts, Repo};
+        let mut f = form();
+        f.set_detected("/tmp/alpha", Detected::NotGitRepo);
+        f.handle_key(ch('a'));
+        f.handle_key(key(Key::Enter));
+        let plain = checked("/tmp/alpha", Repo::NotGit, Facts::default());
+        assert_eq!(f.folder_checked(plain.clone()), Step::Continue);
+        f.select_git(GitSetup::Without);
+        assert_eq!(f.step_label(), "Step 1 of 3");
+        assert_eq!(f.handle_key(key(Key::Enter)), Step::Validate);
+        assert_eq!(f.folder_checked(plain), Step::Validate);
+        f.folder_valid();
+        assert_eq!(f.first_commit_due(), None, "nothing to commit");
+        assert_eq!((f.page(), f.step_label().as_str()), (Page::Defaults, "Step 2 of 3"));
+        f.handle_key(key(Key::Enter));
+        assert_eq!((f.page(), f.focus(), f.step_label().as_str()), (Page::Settings, Field::Config, "Step 3 of 3"));
+        f.back();
+        assert_eq!(f.page(), Page::Defaults);
+        f.primary();
+        assert_eq!(f.handle_key(key(Key::Enter)), Step::Submit);
+        let plan = f.plan().unwrap();
+        assert_eq!((plan.git, plan.mode), (GitSetup::Without, ConfigMode::Global));
+        assert_eq!(plan.issue_tracker, shelbi_core::IssueTrackerConfig::default());
     }
 
     #[test]

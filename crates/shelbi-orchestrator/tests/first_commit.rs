@@ -1,4 +1,4 @@
-//! "Initialize a Git repository here" through the creation engine, against
+//! "Initialize Git here" through the creation engine, against
 //! real repositories: the files are committed, after the check for secrets
 //! and large files, and nothing is left behind when they can't be.
 
@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use shelbi_app::first_commit::{Identity, LARGE_FILE_BYTES};
 use shelbi_core::ConfigMode;
 use shelbi_orchestrator::project_create::{
-    check_folder, create_project, read_first_commit, AddProjectError, Attempt, CollectReporter, NewProject, NullReporter,
-    ScaffoldReporter,
+    check_folder, count_files, create_project, read_first_commit, AddProjectError, Attempt, CollectReporter, GitSetup,
+    NewProject, NullReporter, ScaffoldReporter,
 };
 
 /// Every test sets Git's and Shelbi's environment, so they take turns.
@@ -73,7 +73,7 @@ impl Rig {
     fn create_in(&self, folder: &str, agreed: &[&str], out: &mut dyn ScaffoldReporter) -> Result<String, AddProjectError> {
         let check = check_folder(self.dir.path(), folder, None);
         let mut plan = NewProject::detected(&check);
-        plan.git_init = true;
+        plan.git = GitSetup::Initialize;
         plan.commit_anyway = agreed.iter().map(|s| s.to_string()).collect();
         plan.mode = ConfigMode::Global;
         create_project(&plan, Attempt::New, out)
@@ -133,6 +133,7 @@ fn a_secret_or_large_file_nobody_agreed_to_stops_everything() {
     let found = read_first_commit(&rig.app()).unwrap();
     assert_eq!(found.secrets, ["api/.env"], "not the ignored key, nor the Keynote file");
     assert_eq!(found.flagged(), ["api/.env", "video.mov"]);
+    assert_eq!(count_files(&rig.app()), Some(found.files));
     assert!(!rig.app().join(".git").exists(), "looking changes nothing");
 
     let Err(AddProjectError::Invalid(why)) = rig.create(&["video.mov"], &mut NullReporter) else {

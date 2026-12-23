@@ -121,6 +121,11 @@ const DEFAULTS_W: f32 = 620.0;
 pub type CheckFn = dyn Fn(&Path, &str, Option<&str>) -> FolderCheck + Send + Sync;
 /// [`Engine::first_commit`]'s signature: the folder to initialize Git in.
 pub type FirstCommitFn = dyn Fn(&Path) -> Result<FirstCommit, String> + Send + Sync;
+/// [`Engine::count`]'s signature: the folder to count.
+pub type CountFn = dyn Fn(&Path) -> Option<usize> + Send + Sync;
+/// How long a folder has to stay in the path field before its files are
+/// counted: a typed path passes through others.
+pub const COUNT_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 /// [`Engine::create`]'s signature: the request, the launch directory, and
 /// where to report the stages and warnings.
 pub type CreateFn =
@@ -146,6 +151,9 @@ pub struct Engine {
     /// What initializing Git in the folder would commit
     /// (`project_create::read_first_commit`).
     pub first_commit: Arc<FirstCommitFn>,
+    /// How many files that is, for the choice's line
+    /// (`project_create::count_files`).
+    pub count: Arc<CountFn>,
     /// Create the project, reporting as it goes; its id on success.
     pub create: Arc<CreateFn>,
     /// Re-read the project catalog, so the created project is in it before
@@ -171,6 +179,7 @@ impl Engine {
             }),
             check: Arc::new(shelbi_orchestrator::project_create::check_folder),
             first_commit: Arc::new(shelbi_orchestrator::project_create::read_first_commit),
+            count: Arc::new(shelbi_orchestrator::project_create::count_files),
             create: Arc::new(|request, _cwd, out| {
                 let mutation = Mutation::AddProject { plan: Box::new(request.plan.clone()) };
                 let attempt = match request.attempt {
@@ -634,6 +643,7 @@ impl AddProjectView {
     /// when it lands.
     fn run_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run_first_commit(window, cx);
+        self.run_count(window, cx);
         let Some(key) = self.wizard.check_due() else {
             return;
         };
@@ -679,6 +689,33 @@ impl AddProjectView {
                 this.after_change(window, cx);
                 // Its scrollbar needs the list laid out once.
                 cx.on_next_frame(window, |_, _, cx| cx.notify());
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Count what initializing Git would commit in a plain folder, once its
+    /// path has settled.
+    fn run_count(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.wizard.count_due() else {
+            return;
+        };
+        let count = self.engine.count.clone();
+        let timer = cx.background_executor().timer(COUNT_DELAY);
+        cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            if !this.update(cx, |this, _| this.wizard.count_wanted(&folder)).unwrap_or(false) {
+                return;
+            }
+            let files = cx.background_executor().spawn({
+                let folder = folder.clone();
+                async move { count(&folder) }
+            });
+            let files = files.await;
+            this.update(cx, |this, cx| {
+                this.wizard.count_answer(&folder, files);
+                cx.notify();
             })
             .ok();
         })
@@ -1016,7 +1053,7 @@ impl AddProjectView {
                     .debug_selector(|| "add-project-step".into())
                     .type_style(Type::SmallMedium)
                     .text_color(theme.muted)
-                    .child(wiz::step_label(screen)),
+                    .child(self.wizard.step_label()),
             )
             .child(div().flex_1())
             .child(back)
@@ -1144,7 +1181,7 @@ impl AddProjectView {
                 )
                 .child(div().flex().w_full().child(field(&self.name_input, "add-project-name", cx)))
         });
-        let (git_init, pick_up) = self.wizard.offers();
+        let (git, pick_up) = self.wizard.offers();
         let offer = |id: &'static str, label: String, on: bool, focus: Focus, cx: &mut Context<Self>| {
             controls::checkbox(id, label, on, self.ring(focus, window), theme)
                 .on_click(cx.listener(move |this, _, window, cx| this.click(focus, window, cx)))
@@ -1153,8 +1190,16 @@ impl AddProjectView {
             let name = check.and_then(|c| c.facts.pick_up.as_ref()).map(|p| p.name.clone()).unwrap_or_default();
             offer("add-project-pick-up", format!("{} (“{name}”)", np::PICK_UP_LABEL), on, Focus::PickUp, cx)
         });
-        let git_init_row =
-            git_init.map(|on| offer("add-project-git-init", np::GIT_INIT_LABEL.to_string(), on, Focus::GitInit, cx));
+        let git_rows = git.map(|chosen| {
+            let titles_only = self.wizard.git_lines(chosen).is_empty();
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(if titles_only { 6.0 } else { 12.0 }))
+                .w_full()
+                .children(np::GitSetup::CHOICES.map(|choice| self.git_choice(choice, choice == chosen, window, theme, cx)))
+        });
         let commit_rows = found.zip(commit).map(|(found, gate)| {
             let label = first_commit::COMMIT_ANYWAY_LABEL.to_string();
             div()
@@ -1205,17 +1250,61 @@ impl AddProjectView {
             .child(path_row)
             .children(name_row)
             .children(pick_up_row)
-            .children(git_init_row)
+            .children(git_rows)
             .children(commit_rows)
             .children(commit_error)
     }
 
+    /// How a plain folder uses Git: a radio, its name, and what it means for
+    /// the project's issues.
+    fn git_choice(&self, choice: np::GitSetup, on: bool, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = match choice {
+            np::GitSetup::Without => "add-project-git-without",
+            np::GitSetup::Existing | np::GitSetup::Initialize => "add-project-git-init",
+        };
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .relative()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(10.0))
+            .w_full()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .when(self.ring(Focus::Git(choice), window), |d| d.children(style::focus_bands_past(6.0, 4.0, theme)))
+            .child(radio(on, theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .type_style(Type::BaseMedium)
+                            .text_color(if on { theme.text_loud } else { theme.form_text })
+                            .child(choice.title()),
+                    )
+                    .children(
+                        self.wizard
+                            .git_lines(choice)
+                            .into_iter()
+                            .map(|line| div().type_style(Type::Small).text_color(theme.muted).child(line)),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.click(Focus::Git(choice), window, cx)))
+    }
+
     /// One of screen 02's cards.
     fn card(&self, mode: ConfigMode, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (id, title, body) = match mode {
-            ConfigMode::InRepo => ("add-project-card-in-repo", wiz::IN_REPO_TITLE, wiz::IN_REPO_BODY),
-            ConfigMode::Global => ("add-project-card-global", wiz::GLOBAL_TITLE, wiz::GLOBAL_BODY),
+        let (id, title) = match mode {
+            ConfigMode::InRepo => ("add-project-card-in-repo", wiz::IN_REPO_TITLE),
+            ConfigMode::Global => ("add-project-card-global", wiz::GLOBAL_TITLE),
         };
+        let body = wiz::mode_body(mode, self.wizard.git());
         let selected = self.wizard.mode() == mode;
         let path = self.wizard.storage_path(mode).unwrap_or_default();
         choice_card(id, title, body, Some(path), selected, self.ring(Focus::Card(mode), window), theme)
@@ -1779,6 +1868,10 @@ mod tests {
                 let top = (0..40).map(|n| first_commit::TopEntry { name: format!("dir{n}"), files: Some(1) }).collect();
                 Ok(FirstCommit { files: 41, secrets: vec![".env".into()], top, ..Default::default() })
             }),
+            count: Arc::new(|folder| {
+                assert_eq!(folder, Path::new("/plain"));
+                Some(41)
+            }),
             refresh: Arc::new({
                 let refreshed = refreshed.clone();
                 move || {
@@ -1912,14 +2005,14 @@ mod tests {
     }
 
     #[gpui::test]
-    fn invalid_folders_keep_continue_disabled_and_a_plain_folder_warns(cx: &mut TestAppContext) {
+    fn invalid_folders_keep_continue_disabled_and_a_plain_folder_is_allowed(cx: &mut TestAppContext) {
         let mut r = rig(cx, Origin::Workspace, Ok("x".into()));
         r.type_path("/nowhere");
         assert!(!r.wizard(|w| w.primary_enabled()));
         assert_eq!(r.wizard(|w| w.check().map(|c| c.tone())), Some(Tone::Error));
         r.type_path("/plain");
         assert!(r.wizard(|w| w.primary_enabled()), "a non-Git folder is allowed");
-        assert_eq!(r.wizard(|w| w.check().map(|c| c.tone())), Some(Tone::Warning));
+        assert_eq!(r.wizard(|w| w.check().map(|c| c.tone())), Some(Tone::Normal));
         r.type_path("/wt");
         assert_eq!(r.wizard(|w| w.check().and_then(|c| c.repo)), Some(Repo::Worktree));
         assert!(r.wizard(|w| w.primary_enabled()));
@@ -2004,7 +2097,7 @@ mod tests {
                     root: "/repo".into(),
                     name: "repo".into(),
                     pick_up: false,
-                    git_init: false,
+                    git: np::GitSetup::Existing,
                     commit_anyway: Vec::new(),
                     defaults: shelbi_core::AgentDefaults {
                         runner: shelbi_core::RunnerKind::Codex,
@@ -2357,7 +2450,7 @@ mod tests {
         r.pick(Some("/repo"));
         r.keys("enter");
         assert_eq!(r.wizard(|w| (w.screen(), w.screen().title())), (Screen::Defaults, "Agent defaults"));
-        assert_eq!(wiz::step_label(r.wizard(|w| w.screen())), "Step 2 of 4");
+        assert_eq!(r.wizard(|w| w.step_label()), "Step 2 of 4");
         for drawn in ["add-project-defaults", "add-project-harness", "add-project-harness-provider", "add-project-model"] {
             assert!(r.drawn(drawn), "{drawn}");
         }
@@ -2440,7 +2533,7 @@ mod tests {
             assert!(r.drawn(drawn), "{drawn}");
         }
         assert!(!r.drawn("add-project-card-github"), "no radio cards");
-        assert_eq!(wiz::step_label(r.wizard(|w| w.screen())), "Step 3 of 4");
+        assert_eq!(r.wizard(|w| w.step_label()), "Step 3 of 4");
         // The chooser's Back is step 2's.
         r.click("add-project-back");
         assert_eq!(r.wizard(|w| w.screen()), Screen::Defaults);
@@ -2463,7 +2556,7 @@ mod tests {
         r.beat();
         assert_eq!(r.flow(|f| f.step()), FlowStep::ChooseProject);
         assert!(r.drawn("tracker-github-account") && r.drawn("tracker-only-project"));
-        assert_eq!(wiz::step_label(r.wizard(|w| w.screen())), "Step 3 of 4", "still step 3");
+        assert_eq!(r.wizard(|w| w.step_label()), "Step 3 of 4", "still step 3");
 
         // A repo the preflight refuses stays, with why.
         r.click("tracker-github-owner");
@@ -2564,13 +2657,20 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_plain_folder_offers_to_initialize_git(cx: &mut TestAppContext) {
+    fn a_plain_folder_asks_about_git_and_initializes_it_by_default(cx: &mut TestAppContext) {
         let mut r = rig(cx, Origin::Workspace, Ok("plain".into()));
         r.pick(Some("/plain"));
         assert!(r.drawn("add-project-git-init"));
+        r.click("add-project-git-without");
+        assert_eq!(r.wizard(|w| w.git()), np::GitSetup::Without);
         r.click("add-project-git-init");
-        assert_eq!(r.wizard(|w| w.offers()), (Some(false), None), "a click turns it off");
-        r.click("add-project-git-init");
+        assert_eq!(r.wizard(|w| w.git()), np::GitSetup::Initialize);
+        // Counted once the path has settled.
+        let line = |r: &mut Rig| r.wizard(|w| w.git_lines(np::GitSetup::Initialize)[1].clone());
+        assert_eq!(line(&mut r), "Commits the files already here.");
+        r.cx.executor().advance_clock(COUNT_DELAY);
+        r.cx.run_until_parked();
+        assert_eq!(line(&mut r), "Commits the 41 files already here.");
         assert!(!r.drawn("add-project-commit-notes"));
         // Continue shows the secret the first commit would hold, and waits.
         r.keys("enter");
@@ -2593,8 +2693,62 @@ mod tests {
         assert_eq!(r.wizard(|w| w.screen()), Screen::Defaults);
         r.keys("enter enter enter");
         let created = r.created.lock().unwrap();
-        assert!(created[0].plan.git_init);
+        assert_eq!(created[0].plan.git, np::GitSetup::Initialize);
         assert_eq!(created[0].plan.commit_anyway, [".env"]);
+    }
+
+    #[gpui::test]
+    fn a_plain_folder_used_without_git_skips_the_first_commit_and_the_issues_screen(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Origin::Workspace, Ok("plain".into()));
+        r.pick(Some("/plain"));
+        r.click("add-project-git-init");
+        r.keys("down");
+        assert_eq!(r.wizard(|w| (w.git(), w.step_label())), (np::GitSetup::Without, "Step 1 of 3".into()));
+        r.keys("enter");
+        assert!(!r.drawn("add-project-commit-notes"), "nothing is committed, so no secret to ask about");
+        assert_eq!(r.wizard(|w| w.screen()), Screen::Defaults);
+        r.keys("enter");
+        assert_eq!(r.wizard(|w| (w.screen(), w.step_label())), (Screen::Settings, "Step 3 of 3".into()));
+        r.keys("enter");
+        let plan = r.created.lock().unwrap()[0].plan.clone();
+        assert_eq!((plan.git, plan.mode), (np::GitSetup::Without, ConfigMode::Global));
+        assert_eq!(plan.issue_tracker, shelbi_core::IssueTrackerConfig::default());
+    }
+
+    /// The same over the real engine: a project that says it has no Git, with
+    /// its one workspace, and no repository made in the folder.
+    #[gpui::test]
+    fn the_real_engine_creates_a_project_without_git(cx: &mut TestAppContext) {
+        let _lock = crate::test_env::lock();
+        let base = std::env::temp_dir().join(format!("shb-add-ng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("handbook");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("README.md"), "hi\n").unwrap();
+        let prev = std::env::var_os("SHELBI_HOME");
+        std::env::set_var("SHELBI_HOME", base.join("home"));
+        super::super::about::tests::init(cx);
+        let on_created: OnCreated = Rc::new(|_, _, _| Ok(()));
+        let window = cx.add_window(|window, cx| {
+            AddProjectView::new(Origin::FirstLaunch, None, base.clone(), Engine::real(None), on_created, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.update(&mut vcx, |_, _, cx| cx.entity()).unwrap();
+        vcx.update(|window, cx| view.update(cx, |v, cx| v.folder_picked(Some(&folder), window, cx)));
+        vcx.run_until_parked();
+        for focus in [Focus::Git(np::GitSetup::Without), Focus::Primary, Focus::Primary, Focus::Primary] {
+            vcx.update(|window, cx| view.update(cx, |v, cx| v.click(focus, window, cx)));
+            vcx.run_until_parked();
+        }
+        assert_eq!(view.read_with(&vcx, |v, _| v.wizard().screen()), Screen::Created);
+        let project = shelbi_state::load_project("handbook").unwrap();
+        assert!(project.no_git() && project.folder_workspace().is_some());
+        assert!(!folder.join(".git").exists());
+        match prev {
+            Some(v) => std::env::set_var("SHELBI_HOME", v),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[gpui::test]

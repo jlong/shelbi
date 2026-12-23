@@ -15,8 +15,9 @@ TUI's **Add project** dialog and the desktop app's **Add Project** wizard),
 each prompt starting on what Shelbi detected:
 
 1. **Folder**: the repository (the top of the Git checkout you're in) and the
-   project's name. A folder that isn't a Git repository gets an offer to run
-   `git init -b <branch>` and [commit its files](/docs/cli/init#initializing-git);
+   project's name. For a folder that isn't a Git repository, choose whether to
+   initialize Git and [commit its files](/docs/cli/init#initializing-git), or
+   [use it without Git](/docs/cli/init#without-git), which skips step 3;
    a folder holding a teammate's committed
    `.shelbi/project.yaml` gets an offer to pick it up, which skips the other
    steps.

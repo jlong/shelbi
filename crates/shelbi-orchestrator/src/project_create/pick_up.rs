@@ -18,7 +18,7 @@ use super::detect::{detect_facts, read_in_repo_name};
 use super::{
     ensure_home, project_name_collides, render_project_yaml, render_split_project_yaml, run_stage,
     scaffold_agents, scaffold_workflows, validate_project_name, write_new_project_registration,
-    write_workspace_settings_template, ScaffoldReporter, ScaffoldStage, Starter, IN_REPO_CONFIG_REL,
+    write_workspace_settings_template, Repository, ScaffoldReporter, ScaffoldStage, Starter, IN_REPO_CONFIG_REL,
 };
 
 /// What [`pick_up`] registered.
@@ -123,17 +123,18 @@ fn register(root: &Path, config_path: &Path, alias: &str, out: &mut dyn Scaffold
     let facts = detect_facts(root, shelbi_app::new_project::Repo::Git);
     let tracker = IssueTrackerConfig::default();
     let defaults = AgentDefaults::default();
+    let committed = std::fs::read_to_string(config_path).with_context(|| format!("reading {}", config_path.display()))?;
     let starter = Starter {
         name: alias,
         display_name: None,
         work_dir: root,
-        default_branch: &facts.default_branch,
-        github_url: facts.remote.as_deref(),
+        // A project without Git needs its one workspace here too.
+        repository: (!says_no_git(&committed))
+            .then_some(Repository { default_branch: &facts.default_branch, github_url: facts.remote.as_deref() }),
         issue_tracker: &tracker,
         defaults: &defaults,
     };
     let (_shared, local_body) = render_split_project_yaml(&starter)?;
-    let committed = std::fs::read_to_string(config_path).with_context(|| format!("reading {}", config_path.display()))?;
     let complete_shared = shelbi_core::Project::from_split_yaml_str(&committed, &local_body).is_ok();
     let concurrently = || {
         anyhow!(
@@ -157,6 +158,16 @@ fn register(root: &Path, config_path: &Path, alias: &str, out: &mut dyn Scaffold
         out.note(&format!("✓ registered project: {}", path.display()));
         Ok(path)
     }
+}
+
+/// Whether the committed config is a project without Git (`git.host: none`).
+fn says_no_git(committed: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Committed {
+        #[serde(default)]
+        git: shelbi_core::GitConfig,
+    }
+    yaml_serde::from_str::<Committed>(committed).is_ok_and(|c| c.git.host == Some(shelbi_core::GitHost::NoGit))
 }
 
 /// `(local_alias, suffixed_from)`: `canonical` when it's free, else the
@@ -194,13 +205,16 @@ mod tests {
     }
 
     fn complete_shared(name: &str, repo: &Path) -> String {
+        shared_for(name, repo, Some(Repository { default_branch: "main", github_url: None }))
+    }
+
+    fn shared_for(name: &str, repo: &Path, repository: Option<Repository>) -> String {
         let (tracker, defaults) = (IssueTrackerConfig::default(), AgentDefaults::default());
         let starter = Starter {
             name,
             display_name: None,
             work_dir: repo,
-            default_branch: "main",
-            github_url: None,
+            repository,
             issue_tracker: &tracker,
             defaults: &defaults,
         };
@@ -225,6 +239,18 @@ mod tests {
         assert_eq!(loaded.config_mode, Some(shelbi_core::ConfigMode::InRepo));
         assert_eq!(loaded.repo, repo.to_string_lossy());
         assert_eq!(out.stages.len(), 6, "it reports the creation's stages: {:?}", out.stages);
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    #[test]
+    fn a_committed_config_without_git_gets_the_workspace_that_works_in_the_folder() {
+        let _g = crate::test_lock::acquire();
+        let (_temp, folder) = sandbox("name: placeholder\n");
+        std::fs::write(folder.join(IN_REPO_CONFIG_REL), shared_for("handbook", &folder, None)).unwrap();
+        pick_up(&folder, None, &mut NullReporter).unwrap();
+        let loaded = shelbi_state::load_project("handbook").unwrap();
+        assert!(loaded.no_git());
+        assert_eq!(loaded.folder_workspace().unwrap().name, crate::project_create::FOLDER_WORKSPACE);
         std::env::remove_var("SHELBI_HOME");
     }
 

@@ -95,7 +95,9 @@
 //! Agent defaults (`add-project-defaults`), 02,
 //! 03 (`add-project-writing-config`, `-creating-agents`,
 //! `-adding-workflows`) and 04 (`add-project-ready`) at 800 × 580;
-//! `SHELBI_VISUAL_ONLY=add-project` renders just those.
+//! `add-project-git-init`, `-git-without` and `-settings-without-git` are a
+//! plain folder's choice about Git; `SHELBI_VISUAL_ONLY=add-project` renders
+//! just those.
 //! `launch-projects` and `launch-empty-<theme>.png` are the launch window
 //! (900 × 620, Figma 2539:10949 and 2544:10318), and `connect-host`,
 //! `connect-choose` (580 wide, 2539:10950 and 2539:10951) the Connect to
@@ -5829,6 +5831,7 @@ impl Run {
                 }
             }),
             first_commit: Arc::new(|_| Ok(Default::default())),
+            count: Arc::new(|_| Some(42)),
             create: Arc::new(|_, _, _| Err(shelbi_orchestrator::project_create::AddProjectError::Failed("offscreen".into()))),
             refresh: Arc::new(|| {}),
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
@@ -5863,8 +5866,8 @@ impl Run {
 
     /// `SHELBI_VISUAL_ONLY=add-project` renders just these.
     fn add_project_windows(&mut self) {
-        use crate::views::add_project::{AddProjectView, Engine, SIZE};
-        use shelbi_app::add_project_wizard::{FolderCheck, Focus, Origin, Repo};
+        use crate::views::add_project::{AddProjectView, Engine, COUNT_DELAY, SIZE};
+        use shelbi_app::add_project_wizard::{FolderCheck, Focus, GitSetup, Origin, Repo};
         use shelbi_core::ConfigMode;
 
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/Users/me"));
@@ -5887,6 +5890,7 @@ impl Run {
                 }
             }),
             first_commit: Arc::new(|_| Ok(Default::default())),
+            count: Arc::new(|_| Some(42)),
             create: Arc::new(|_, _, _| Err(shelbi_orchestrator::project_create::AddProjectError::Failed("offscreen".into()))),
             refresh: Arc::new(|| {}),
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
@@ -5936,6 +5940,50 @@ impl Run {
                 .unwrap();
             self.settle_sheet(window);
             self.settle_sheet(window);
+            self.write_sized(window, screen, SIZE.0 as u32);
+            let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
+        }
+
+        // A folder that isn't a repository: the Git choice, each way, and the
+        // settings of a project without Git.
+        for (screen, choice, continues) in [
+            ("add-project-git-init", GitSetup::Initialize, 0),
+            ("add-project-git-without", GitSetup::Without, 0),
+            ("add-project-settings-without-git", GitSetup::Without, 2),
+        ] {
+            let mut engine = engine.clone();
+            let git = engine.check.clone();
+            engine.check = Arc::new(move |cwd, root, name| FolderCheck { repo: Some(Repo::NotGit), ..git(cwd, root, name) });
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(SIZE.0), px(SIZE.1)), |window, cx| {
+                    cx.new(|cx| {
+                        AddProjectView::new(Origin::Workspace, None, home.clone(), engine, Rc::new(|_, _, _| Ok(())), window, cx)
+                    })
+                })
+                .expect("open the offscreen window");
+            let view = handle.entity(&self.cx).expect("the view");
+            let window: AnyWindowHandle = handle.into();
+            self.cx
+                .update_window(window, |_, window, cx| view.update(cx, |v, cx| v.folder_picked(Some(&folder), window, cx)))
+                .unwrap();
+            // The count waits for the path to settle.
+            self.settle_sheet(window);
+            self.cx.advance_clock(COUNT_DELAY);
+            self.settle_sheet(window);
+            self.cx
+                .update_window(window, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        v.click(Focus::Git(choice), window, cx);
+                        for _ in 0..continues {
+                            v.click(Focus::Primary, window, cx);
+                        }
+                    })
+                })
+                .unwrap();
+            self.settle_sheet(window);
+            let counted = view.read_with(&self.cx, |v, _| v.wizard().git_lines(GitSetup::Initialize)[1].contains("42"));
+            self.expect(&format!("{screen}: the files are counted"), counted);
             self.write_sized(window, screen, SIZE.0 as u32);
             let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
         }

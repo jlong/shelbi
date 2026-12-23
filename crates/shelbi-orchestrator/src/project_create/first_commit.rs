@@ -26,6 +26,9 @@ const MESSAGE: &str = "Initial commit";
 /// How long listing a folder's files may take: a home folder or a disk's
 /// root would take minutes, and nobody means to commit one.
 const LIST_DEADLINE: Duration = Duration::from_secs(10);
+/// How long [`count_files`] may take: a front end shows the count beside a
+/// choice, and says it without a number when this runs out.
+const COUNT_DEADLINE: Duration = Duration::from_secs(2);
 /// How long adding and committing them may take (a hook, or a signing prompt
 /// nobody answers).
 const COMMIT_DEADLINE: Duration = Duration::from_secs(300);
@@ -43,24 +46,33 @@ pub fn read_first_commit(root: &Path) -> std::result::Result<FirstCommit, String
     read(root, LIST_DEADLINE).map_err(|e| format!("{e:#}"))
 }
 
-fn read(root: &Path, deadline: Duration) -> Result<FirstCommit> {
+/// How many files initializing Git in `root` would commit, or `None` when
+/// that can't be told quickly. Runs git: keep it off any UI thread that a
+/// second's wait would hurt.
+pub fn count_files(root: &Path) -> Option<usize> {
+    let listed = list(root, COUNT_DEADLINE).ok()?;
+    // `path/` is a repository inside the folder, left out of the commit.
+    Some(listed.split(|b| *b == 0).filter(|p| !p.is_empty() && !p.ends_with(b"/")).count())
+}
+
+/// The files Git would add in `root`, each ending in a NUL.
+fn list(root: &Path, deadline: Duration) -> Result<Vec<u8>> {
     let scratch = Scratch::new()?;
     git(["init", "-q"].map(OsStr::new).into_iter().chain([scratch.0.as_os_str()]), COMMIT_DEADLINE)?;
-    let listed = git_in(
-        &scratch.0.join(".git"),
-        root,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-        deadline,
-    )
-    .map_err(|e| match e.downcast_ref::<std::io::Error>() {
+    git_in(&scratch.0.join(".git"), root, &["ls-files", "-z", "--others", "--exclude-standard"], deadline)
+        .map(|listed| listed.stdout)
+        .map_err(|e| match e.downcast_ref::<std::io::Error>() {
         Some(io) if io.kind() == std::io::ErrorKind::TimedOut => anyhow!(
             "{} has too many files to look through. Choose a smaller folder, or add a .gitignore that leaves out what \
              shouldn't be committed.",
             root.display()
         ),
         _ => e,
-    })?;
+    })
+}
 
+fn read(root: &Path, deadline: Duration) -> Result<FirstCommit> {
+    let listed = list(root, deadline)?;
     let mut found = FirstCommit {
         gitignore: root.join(".gitignore").is_file(),
         identity: identity(root),
@@ -68,7 +80,7 @@ fn read(root: &Path, deadline: Duration) -> Result<FirstCommit> {
     };
     let mut folders: BTreeMap<String, usize> = BTreeMap::new();
     let mut loose = Vec::new();
-    for raw in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+    for raw in listed.split(|b| *b == 0).filter(|p| !p.is_empty()) {
         let path = String::from_utf8_lossy(raw).into_owned();
         // Git lists a repository inside the folder as one entry, `path/`.
         if let Some(repo) = path.strip_suffix('/') {
