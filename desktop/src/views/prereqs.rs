@@ -23,6 +23,11 @@
 //!   only, nothing run); only a missing tool opens this window, in front.
 //!   Continue or Skip anyway closes it.
 //!
+//! Git and the GitHub CLI are optional until a project uses them, so each
+//! project a window opens is checked the same way ([`check_for_project`]).
+//! There's only ever one of these windows: a project that needs more adds to
+//! the one that's up.
+//!
 //! Nothing re-runs on a timer: Check again runs every check once more.
 
 use std::path::PathBuf;
@@ -31,13 +36,13 @@ use std::sync::Arc;
 
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, AnyWindowHandle, App, ClipboardItem,
-    Context, Entity, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, ScrollHandle, SharedString, Stateful,
-    Subscription, Window,
+    Context, Entity, FocusHandle, Focusable, Global, KeyDownEvent, PathPromptOptions, ScrollHandle, SharedString, Stateful,
+    Subscription, Window, WindowHandle,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use shelbi_app::prereqs::{
-    self as model, CheckEvent, Client, Found, InstallCommand, Phase, Platform, Prereqs, Probe, RowState, SystemProbe, Tool,
-    ToolPaths,
+    self as model, CheckEvent, Client, Found, InstallCommand, Missing, Needs, Phase, Platform, Prereqs, Probe, RowState,
+    SystemProbe, Tool, ToolPaths,
 };
 
 use crate::app::CloseWindow;
@@ -117,35 +122,76 @@ fn finish(then: Then, exit: Exit, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// The one requirements window, and the tools the user chose to go on without
+/// since the app started (skipping lasts until the next start, so opening
+/// another project doesn't ask twice).
+#[derive(Default)]
+struct Asked {
+    window: Option<WindowHandle<PrereqsView>>,
+    skipped: Vec<Tool>,
+}
+
+impl Global for Asked {}
+
 /// The first launch: the requirements window, checking, which becomes the
 /// CLI setup.
 pub fn show_first_launch(cx: &mut App) {
-    open(Then::CliSetup, cx);
+    open(Then::CliSetup, Deps::real(Then::CliSetup), Needs::default(), cx);
 }
 
 /// Any other launch: check quietly off the UI thread and open the
-/// requirements window only when something's missing.
+/// requirements window only when something every project takes is missing.
 pub fn check_in_background(cx: &mut App) {
+    check(None, cx);
+}
+
+/// `project` is opening: the same quiet check, for what it uses too (Git, the
+/// GitHub CLI).
+pub fn check_for_project(project: &str, cx: &mut App) {
+    check(Some(project.to_string()), cx);
+}
+
+fn check(project: Option<String>, cx: &mut App) {
     let platform = Platform::current();
     let task = cx.background_executor().spawn(async move {
         let located = shelbi_state::tool_paths::located();
-        model::quick_check(&located, platform, &SystemProbe::login())
+        let needs = || project.as_deref().map(Needs::of_named).unwrap_or_default();
+        model::quick_check(needs, &located, platform, &SystemProbe::login())
     });
     cx.spawn(async move |cx| {
-        if !task.await {
-            tracing::info!("a required tool is missing: the requirements window");
-            cx.update(|cx| open(Then::Close, cx));
-        }
+        let missing = task.await;
+        cx.update(|cx| ask(missing, Deps::real(Then::Close), cx));
     })
     .detach();
 }
 
-fn open(then: Then, cx: &mut App) {
+/// Ask for what a check found missing: in the requirements window when one is
+/// up, else in a new one. Nothing for tools the user already skipped.
+fn ask(missing: Missing, deps: Deps, cx: &mut App) {
+    let asked = cx.default_global::<Asked>();
+    if !missing.besides(&asked.skipped) {
+        return;
+    }
+    let up = asked.window;
+    let needs = missing.needs.clone();
+    if up.is_some_and(|w| w.update(cx, |view, _, cx| view.need(needs, cx)).is_ok()) {
+        return;
+    }
+    tracing::info!(tools = ?missing.tools, "a required tool is missing: the requirements window");
+    open(Then::Close, deps, missing.needs, cx);
+}
+
+fn open(then: Then, deps: Deps, needs: Needs, cx: &mut App) {
     let opened = cx.open_window(super::about::options("Shelbi", SIZE, false, cx), |window, cx| {
-        cx.new(|cx| PrereqsView::new(Deps::real(then), window, cx))
+        cx.new(|cx| {
+            let mut view = PrereqsView::new(deps, window, cx);
+            view.need(needs, cx);
+            view
+        })
     });
     match opened {
         Ok(handle) => {
+            cx.default_global::<Asked>().window = Some(handle);
             if then == Then::CliSetup {
                 super::add_project::opened(handle.into(), cx);
             }
@@ -196,6 +242,13 @@ impl PrereqsView {
             save_error: None,
             _subscriptions: vec![subscription],
         };
+        // Skip anyway, or just closing the window: don't ask for what's still
+        // missing again until the next start.
+        cx.on_release(|this, cx| {
+            let missing = this.model.missing();
+            cx.default_global::<Asked>().skipped.extend(missing);
+        })
+        .detach();
         this.check_again(cx);
         this
     }
@@ -247,6 +300,12 @@ impl PrereqsView {
             self._subscriptions = vec![subscription];
         }
         self.skip_dialog = skip_dialog;
+        cx.notify();
+    }
+
+    /// A project being opened needs these too.
+    pub(crate) fn need(&mut self, needs: Needs, cx: &mut Context<Self>) {
+        self.model.need(needs);
         cx.notify();
     }
 
@@ -431,20 +490,20 @@ impl PrereqsView {
 
     fn icon(&self, tool: Tool, theme: &Theme) -> AnyElement {
         let slot = || div().flex_none().size(px(20.0)).flex().items_center().justify_center();
+        let hollow = || div().size(px(12.0)).rounded_full().border(px(1.25)).border_color(theme.muted);
         if self.model.locating() == Some(tool) {
             return slot().child(heroicon(icons::FOLDER).text_color(theme.icon_cyan)).into_any_element();
         }
         match self.model.state(tool) {
             RowState::Found(_) => slot().child(heroicon(icons::CHECK).text_color(theme.icon_green)).into_any_element(),
+            RowState::Missing | RowState::Unsupported(_) if self.model.is_optional(tool) => slot().child(hollow()).into_any_element(),
             RowState::Missing | RowState::Unsupported(_) => {
                 slot().child(heroicon(icons::X_MARK).text_color(theme.error)).into_any_element()
             }
             RowState::Checking => slot()
                 .child(spinner_sized(SharedString::from(format!("prereq-spin-{tool:?}")), theme.progress, 20.0))
                 .into_any_element(),
-            RowState::Pending => slot()
-                .child(div().size(px(12.0)).rounded_full().border(px(1.25)).border_color(theme.muted))
-                .into_any_element(),
+            RowState::Pending => slot().child(hollow()).into_any_element(),
         }
     }
 
@@ -517,6 +576,13 @@ impl PrereqsView {
     }
 
     fn missing_row(&self, tool: Tool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let optional = self.model.is_optional(tool).then(|| {
+            div()
+                .debug_selector(move || format!("prereq-optional-{tool:?}"))
+                .type_style(Type::Small)
+                .text_color(theme.muted)
+                .child(model::OPTIONAL)
+        });
         let commands = self.model.install_commands(tool);
         let command_rows = commands.into_iter().map(|c| match c.label {
             Some(label) => div()
@@ -565,7 +631,15 @@ impl PrereqsView {
                     .flex_1()
                     .min_w_0()
                     .gap(px(8.0))
-                    .child(self.heading(tool, theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(self.heading(tool, theme))
+                            .children(optional),
+                    )
                     .child(
                         div()
                             .debug_selector(move || format!("prereq-missing-{tool:?}"))

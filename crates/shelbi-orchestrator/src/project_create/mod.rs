@@ -196,13 +196,13 @@ fn is_git_repo(path: &Path) -> bool {
     if path.join(".git").exists() {
         return true;
     }
-    shelbi_core::platform::command("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--git-dir"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    !shelbi_core::platform::git_is_stub()
+        && shelbi_core::platform::command("git")
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .is_ok_and(|o| o.status.success())
 }
 
 /// Validate a project name before it's used as a filesystem path component
@@ -365,6 +365,10 @@ pub fn create_project(
                 resolved.path.display()
             )));
         }
+        GitSetup::Existing if !shelbi_core::platform::git_installed() => {
+            use shelbi_app::prereqs::{git_to_open, Platform};
+            return Err(AddProjectError::Invalid(git_to_open(Platform::current())));
+        }
         GitSetup::Existing | GitSetup::Initialize => {
             let branch = plan.default_branch.trim();
             shelbi_core::validate_branch(branch)
@@ -419,11 +423,6 @@ fn finish_linear(project: &str, conn: &shelbi_core::LinearConnection, out: &mut 
         StatusSync::Failed(why) => out.warn(&format!("warning: Linear statuses weren't synced: {why}")),
         StatusSync::NotNeeded => {}
     }
-}
-
-/// `git` runs on this machine.
-fn git_available() -> bool {
-    shelbi_core::platform::command("git").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 /// Verify every state destination the scaffold writes is a usable, writable

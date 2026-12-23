@@ -415,7 +415,10 @@ impl Form {
         if self.page != Page::Folder {
             return Step::Continue;
         }
-        if let Some(Problem::Empty | Problem::NotFound | Problem::NotDirectory | Problem::Unreadable(_)) = &check.problem {
+        if let Some(
+            Problem::Empty | Problem::NotFound | Problem::NotDirectory | Problem::GitMissing | Problem::Unreadable(_),
+        ) = &check.problem
+        {
             self.error = Some(check.message());
             return Step::Continue;
         }
@@ -1490,6 +1493,12 @@ mod tests {
         let gone = FolderCheck::failed("/tmp/alpha".into(), Problem::NotFound);
         assert_eq!(f.folder_checked(gone), Step::Continue);
         assert_eq!(f.error(), Some("This folder doesn't exist."));
+        assert_eq!(f.page(), Page::Folder);
+
+        // So does a repository with no Git to read it with.
+        let unread = FolderCheck::failed("/tmp/alpha".into(), Problem::GitMissing);
+        assert_eq!(f.folder_checked(unread), Step::Continue);
+        assert!(f.error().unwrap().starts_with("This folder is a Git repository, but Git isn't installed."));
         assert_eq!(f.page(), Page::Folder);
     }
 }

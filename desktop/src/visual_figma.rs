@@ -6415,12 +6415,15 @@ impl Run {
     /// 800 × 580, over a fake machine (nothing runs): `prereq-checking`
     /// (Figma 2840:13076), `prereq-missing` (2840:13181), `prereq-fresh-mac`
     /// (2840:13378), `prereq-locate` (2840:13528), `prereq-ready`
-    /// (2840:13657) and `prereq-skip` (2843:13163).
+    /// (2840:13657) and `prereq-skip` (2843:13163); then each tool missing:
+    /// `prereq-no-agent` (Git and the GitHub CLI missing too, but optional),
+    /// `prereq-optional` (the same once an agent is there),
+    /// `prereq-no-git` and `prereq-no-gh` (opening a project that uses it).
     /// `SHELBI_VISUAL_ONLY=prereqs` renders just these.
     fn prereq_windows(&mut self) {
         use crate::views::add_project::SIZE;
         use crate::views::prereqs::{Deps, PrereqsView};
-        use shelbi_app::prereqs::{CheckEvent, FakeProbe, Found, Binary, Platform, RowState, Tool, ToolPaths};
+        use shelbi_app::prereqs::{CheckEvent, FakeProbe, Found, Binary, Needs, Platform, RowState, Tool, ToolPaths};
 
         const GIT: (&str, &str) = ("/usr/bin/git", "git version 2.39.5 (Apple Git-154)");
         const GH: (&str, &str) = ("/opt/homebrew/bin/gh", "gh version 2.62.0 (2024-11-14)");
@@ -6428,6 +6431,7 @@ impl Run {
         const BREW: (&str, &str) = ("/opt/homebrew/bin/brew", "Homebrew 4.4.6");
         type Edit = Box<dyn FnOnce(&mut shelbi_app::prereqs::Prereqs)>;
         let none = || -> Option<Edit> { None };
+        let web = || Needs { git: Some("web".into()), github: Some("web".into()) };
         // Name, machine, a state the checks didn't reach, the skip
         // confirmation open, the Locate field's text.
         type Screen = (&'static str, FakeProbe, Option<Edit>, bool, Option<&'static str>);
@@ -6476,8 +6480,15 @@ impl Run {
             ),
             ("prereq-ready", FakeProbe::new(&[GIT, ("/Users/me/.local/bin/gh", "gh version 2.62.0"), CLAUDE, BREW]), none(), false, None),
             ("prereq-skip", FakeProbe::new(&[GIT, BREW]), none(), true, None),
+            ("prereq-no-agent", FakeProbe::new(&[BREW]), none(), false, None),
+            ("prereq-optional", FakeProbe::new(&[CLAUDE, BREW]), none(), false, None),
+            ("prereq-no-git", FakeProbe::new(&[GH, CLAUDE, BREW]), none(), false, None),
+            ("prereq-no-gh", FakeProbe::new(&[GIT, CLAUDE, BREW]), none(), false, None),
         ];
         for (screen, probe, edit, skip, path) in screens {
+            // The rest open a project on GitHub.
+            let no_project = matches!(screen, "prereq-no-agent" | "prereq-optional");
+            let needs = if no_project { Needs::default() } else { web() };
             let deps = Deps {
                 probe: Arc::new(probe),
                 located: Arc::new(ToolPaths::default),
@@ -6489,7 +6500,11 @@ impl Run {
             let handle = self
                 .cx
                 .open_offscreen_window(size(px(SIZE.0), px(SIZE.1)), |window, cx| {
-                    cx.new(|cx| PrereqsView::new(deps, window, cx))
+                    cx.new(|cx| {
+                        let mut view = PrereqsView::new(deps, window, cx);
+                        view.need(needs, cx);
+                        view
+                    })
                 })
                 .expect("open the offscreen window");
             let window: AnyWindowHandle = handle.into();

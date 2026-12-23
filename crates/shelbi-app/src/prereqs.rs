@@ -14,10 +14,18 @@
 //! Tools when they're missing, so it only counts once they're installed
 //! (and is never run before that: running it opens the installer's dialog).
 //!
-//! **When it runs.** On every launch of either client. A launch with
-//! everything installed never shows it: the clients check quietly
-//! ([`quick_check`], existence only) and show the screen only when something
-//! is missing. On screen, each row checks in turn ([`run_check`] reports each
+//! **What has to be there.** A coding agent always does, and on Windows so do
+//! Git and its `sh.exe`. Elsewhere Git and the GitHub CLI are optional: only
+//! some projects use them ([`Needs`]), so opening one of those asks for them
+//! and nothing else does. Homebrew counts only while something Shelbi would
+//! install with it is missing. An optional tool that's missing is listed as
+//! one ([`Prereqs::is_optional`]) and never holds anything up.
+//!
+//! **When it runs.** On every launch of either client, and when a project
+//! opens. With everything required installed it never shows: the clients
+//! check quietly ([`quick_check`], existence only) and show the screen only
+//! when something required is missing, and not again in the same run once the
+//! user has skipped it ([`Missing::besides`]). On screen, each row checks in turn ([`run_check`] reports each
 //! as it starts and finishes) and its version comes from `<bin> --version`.
 //! Check again runs every check once more; nothing re-runs on a timer.
 //!
@@ -31,6 +39,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use shelbi_core::{GitHost, IssueTrackerBackend, Project};
 
 pub use shelbi_state::ToolPaths;
 
@@ -69,6 +79,8 @@ pub const WAITING_ROW: &str = "Waiting";
 pub const SKIP_FOR_NOW: &str = "Skip for now";
 pub const CHECK_AGAIN: &str = "Check again";
 pub const CONTINUE: &str = "Continue";
+/// Beside a missing tool that nothing needs yet.
+pub const OPTIONAL: &str = "Optional";
 pub const COPY: &str = "Copy";
 pub const COPIED: &str = "Copied";
 /// A missing row's button that opens its Locate panel, and the panel's
@@ -145,7 +157,7 @@ pub fn missing_body(platform: Platform, client: Client, count: usize) -> &'stati
     }
 }
 
-/// One row: a tool Shelbi depends on.
+/// One row: a tool Shelbi uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
     Git,
@@ -258,9 +270,7 @@ impl Tool {
                 "Shelbi runs shell commands with the sh.exe that comes with Git for Windows. \
                  Install Git for Windows, or set SHELBI_SH to an sh.exe, then check again."
             }
-            (Tool::Homebrew, _) => {
-                "Shelbi installs the other tools with Homebrew. Install Git first, then run:"
-            }
+            (Tool::Homebrew, _) => "Shelbi installs the other tools with Homebrew. To install it, run:",
             (Tool::GithubCli, Platform::Mac) if brew_missing => "Needs Homebrew. Install Homebrew above, then run:",
             (Tool::GithubCli, Platform::Mac) => "Not found on your PATH. Install it with Homebrew, then check again.",
             (Tool::GithubCli, Platform::Linux) => {
@@ -302,6 +312,28 @@ impl Tool {
                 agent(Binary::OpenCode, shelbi_core::OPENCODE_INSTALL),
             ],
         }
+    }
+}
+
+/// What a missing Git is told where the user asked for a Git repository in a
+/// folder that could do without one.
+pub fn git_to_initialize(platform: Platform) -> String {
+    format!("Git isn't installed. {}, then try again, or use this folder without Git.", install_git(platform))
+}
+
+/// What a missing Git is told about a folder that already is a repository.
+pub fn git_to_open(platform: Platform) -> String {
+    format!(
+        "This folder is a Git repository, but Git isn't installed. {}, then choose the folder again.",
+        install_git(platform)
+    )
+}
+
+/// How to install Git, as the start of a sentence.
+fn install_git(platform: Platform) -> String {
+    match Tool::Git.install_commands(platform).first() {
+        Some(command) => format!("Run `{}` in a terminal", command.text),
+        None => "Install it with your package manager".into(),
     }
 }
 
@@ -440,14 +472,83 @@ pub struct CheckEvent {
     pub state: RowState,
 }
 
+/// What the projects being opened use, each with the name of the first that
+/// does. It's what turns Git and the GitHub CLI from optional to required.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Needs {
+    pub git: Option<String>,
+    pub github: Option<String>,
+}
+
+impl Needs {
+    /// What `project` uses: Git unless it's a plain folder (`git.host: none`),
+    /// and the GitHub CLI when its code or its issues are on GitHub. Reads the
+    /// hub checkout's `origin`: keep it off any UI thread.
+    pub fn of(project: &Project) -> Needs {
+        let name = || Some(project.display_label().to_string());
+        let issues = project.issue_tracker.backend == IssueTrackerBackend::Github;
+        Needs {
+            git: if project.no_git() { None } else { name() },
+            github: if issues || code_on_github(project) { name() } else { None },
+        }
+    }
+
+    /// [`Self::of`] the project registered as `name`; nothing for one that
+    /// doesn't load, which opening it reports.
+    pub fn of_named(name: &str) -> Needs {
+        shelbi_state::load_project(name).map(|p| Needs::of(&p)).unwrap_or_default()
+    }
+
+    /// The project that needs `tool`.
+    fn project(&self, tool: Tool) -> Option<&str> {
+        match tool {
+            Tool::Git => self.git.as_deref(),
+            Tool::GithubCli => self.github.as_deref(),
+            Tool::Homebrew | Tool::Agent | Tool::PosixShell => None,
+        }
+    }
+
+    /// These and `other`'s too.
+    pub fn and(self, other: Needs) -> Needs {
+        Needs { git: self.git.or(other.git), github: self.github.or(other.github) }
+    }
+}
+
+/// Whether `project`'s code is known to be on GitHub. A checkout that can't be
+/// read (Git isn't installed) answers through the URL recorded when the
+/// project was created, never by assuming GitHub.
+fn code_on_github(project: &Project) -> bool {
+    use shelbi_state::git_host::{self, Capabilities};
+    match git_host::for_project(project) {
+        Capabilities::Github => true,
+        Capabilities::NoGit | Capabilities::LocalGit { .. } => false,
+        Capabilities::Problem(_) => match project.git_host() {
+            Some(host) => host == GitHost::Github,
+            None => project.github_url.as_deref().is_some_and(git_host::url_is_github),
+        },
+    }
+}
+
+/// Whether Shelbi can't go on without `tool`, given what's `missing`.
+fn requires(tool: Tool, platform: Platform, needs: &Needs, missing: &dyn Fn(Tool) -> bool) -> bool {
+    match tool {
+        Tool::Agent | Tool::PosixShell => true,
+        // Git for Windows carries the shell Shelbi runs commands with.
+        Tool::Git => platform == Platform::Windows || needs.git.is_some(),
+        Tool::GithubCli => needs.github.is_some(),
+        // Only for installing the others.
+        Tool::Homebrew => missing(Tool::Agent) || (missing(Tool::GithubCli) && needs.github.is_some()),
+    }
+}
+
 /// What the screen as a whole shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     /// A check is running: Continue, disabled.
     Checking,
-    /// Something's missing: Skip for now and Check again.
+    /// Something required is missing: Skip for now and Check again.
     Missing,
-    /// Everything's there: Continue.
+    /// Everything required is there: Continue.
     Ready,
 }
 
@@ -456,6 +557,7 @@ pub enum Phase {
 pub struct Prereqs {
     platform: Platform,
     client: Client,
+    needs: Needs,
     /// One per tool that applies, in [`Tool::CHECK_ORDER`].
     rows: Vec<(Tool, RowState)>,
     run: u64,
@@ -475,10 +577,21 @@ impl Prereqs {
         Prereqs {
             platform,
             client,
+            needs: Needs::default(),
             rows,
             run: 0,
             locate: None,
         }
+    }
+
+    /// A project being opened needs these too.
+    pub fn need(&mut self, needs: Needs) {
+        self.needs = std::mem::take(&mut self.needs).and(needs);
+    }
+
+    /// Whether `tool` is one nothing here needs, so it can be missing.
+    pub fn is_optional(&self, tool: Tool) -> bool {
+        !requires(tool, self.platform, &self.needs, &|t| self.is_missing(t))
     }
 
     pub fn platform(&self) -> Platform {
@@ -529,30 +642,29 @@ impl Prereqs {
     /// The rows in the order they show: with Git or Homebrew missing,
     /// dependency order (Git, Homebrew, GitHub CLI, Coding agent: Homebrew
     /// needs Git's Command Line Tools and installs the rest); otherwise
-    /// Homebrew last. Linux has no Homebrew row.
+    /// Homebrew last. Linux has no Homebrew row. Optional tools that are
+    /// missing go after everything else, so what has to be installed is never
+    /// below them.
     pub fn tools(&self) -> Vec<Tool> {
         let order: [Tool; 5] = if self.is_missing(Tool::Git) || self.is_missing(Tool::Homebrew) {
             [Tool::Git, Tool::PosixShell, Tool::Homebrew, Tool::GithubCli, Tool::Agent]
         } else {
             Tool::CHECK_ORDER
         };
-        order.into_iter().filter(|t| t.applies(self.platform)).collect()
+        let mut tools: Vec<Tool> = order.into_iter().filter(|t| t.applies(self.platform)).collect();
+        tools.sort_by_key(|t| self.is_missing(*t) && self.is_optional(*t));
+        tools
     }
 
-    /// The missing tools, in display order.
+    /// The required tools that are missing, in display order.
     pub fn missing(&self) -> Vec<Tool> {
-        self.tools().into_iter().filter(|t| self.is_missing(*t)).collect()
-    }
-
-    /// Whether every tool was found.
-    pub fn all_found(&self) -> bool {
-        self.rows.iter().all(|(_, s)| matches!(s, RowState::Found(_)))
+        self.tools().into_iter().filter(|t| self.is_missing(*t) && !self.is_optional(*t)).collect()
     }
 
     pub fn phase(&self) -> Phase {
         if self.rows.iter().any(|(_, s)| matches!(s, RowState::Pending | RowState::Checking)) {
             Phase::Checking
-        } else if self.all_found() {
+        } else if self.missing().is_empty() {
             Phase::Ready
         } else {
             Phase::Missing
@@ -580,12 +692,21 @@ impl Prereqs {
     }
 
     /// A missing row's detail (GitHub CLI's says it needs Homebrew when
-    /// that's missing too; an unsupported OpenCode's names its version).
+    /// that's missing too; an unsupported OpenCode's names its version), after
+    /// who needs it: the project being opened, or only some projects.
     pub fn missing_detail(&self, tool: Tool) -> String {
-        match self.state(tool) {
-            RowState::Unsupported(found) => unsupported_detail(found),
-            _ => tool.missing_detail(self.platform, self.is_missing(Tool::Homebrew)).to_string(),
+        if let RowState::Unsupported(found) = self.state(tool) {
+            return unsupported_detail(found);
         }
+        let detail = tool.missing_detail(self.platform, self.is_missing(Tool::Homebrew));
+        let who = match (self.needs.project(tool), tool) {
+            (Some(name), Tool::Git) => format!("“{name}” uses Git. "),
+            (Some(name), Tool::GithubCli) => format!("“{name}” is on GitHub. "),
+            (None, Tool::Git) if self.is_optional(tool) => "Only projects that use Git need it. ".into(),
+            (None, Tool::GithubCli) => "Only projects on GitHub need it. ".into(),
+            _ => String::new(),
+        };
+        format!("{who}{detail}")
     }
 
     /// A missing row's commands. An unsupported OpenCode's row offers its
@@ -606,8 +727,8 @@ impl Prereqs {
         }
     }
 
-    /// The skip confirmation's list: each missing tool and what breaks
-    /// without it, in display order.
+    /// The skip confirmation's list: each required tool that's missing and
+    /// what breaks without it, in display order.
     pub fn consequences(&self) -> Vec<(Tool, &'static str)> {
         self.missing().into_iter().map(|t| (t, t.consequence())).collect()
     }
@@ -807,13 +928,41 @@ pub fn run_check(
     }
 }
 
-/// Whether every tool is there, without running any of them: what a launch
-/// checks before deciding to show the screen at all. Blocking.
-pub fn quick_check(located: &ToolPaths, platform: Platform, probe: &dyn Probe) -> bool {
-    Tool::CHECK_ORDER
+/// What [`quick_check`] found: the required tools that aren't there, and what
+/// the project being opened needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Missing {
+    pub tools: Vec<Tool>,
+    pub needs: Needs,
+}
+
+impl Missing {
+    /// Whether any is missing besides `skipped`, the ones the user already
+    /// chose to go on without since Shelbi started.
+    pub fn besides(&self, skipped: &[Tool]) -> bool {
+        self.tools.iter().any(|t| !skipped.contains(t))
+    }
+}
+
+/// The required tools that aren't there, without running any of them: what a
+/// launch, or opening a project, checks before deciding to show the screen at
+/// all. `needs` (reading a project) is only asked for when Git or the GitHub
+/// CLI is missing. Blocking.
+pub fn quick_check(
+    needs: impl FnOnce() -> Needs,
+    located: &ToolPaths,
+    platform: Platform,
+    probe: &dyn Probe,
+) -> Missing {
+    let absent: Vec<Tool> = Tool::CHECK_ORDER
         .into_iter()
         .filter(|t| t.applies(platform))
-        .all(|t| matches!(check_tool(t, located, platform, probe, false), RowState::Found(_)))
+        .filter(|t| !matches!(check_tool(*t, located, platform, probe, false), RowState::Found(_)))
+        .collect();
+    let asks = absent.iter().any(|t| matches!(t, Tool::Git | Tool::GithubCli));
+    let needs = if asks { needs() } else { Needs::default() };
+    let tools = absent.iter().copied().filter(|t| requires(*t, platform, &needs, &|t| absent.contains(&t))).collect();
+    Missing { tools, needs }
 }
 
 /// Validate a path the user located for `tool`: it must be an executable
@@ -987,14 +1136,7 @@ impl Probe for SystemProbe {
     }
 
     fn command_line_tools(&self) -> bool {
-        shelbi_core::platform::command("/usr/bin/xcode-select")
-            .arg("-p")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        shelbi_core::platform::command_line_tools()
     }
 }
 

@@ -31,6 +31,30 @@ order, the checks and the skip confirmation's list; the desktop
                                  [Skip for now] [Check again]
 ```
 
+## What's required
+
+| Tool | Required |
+|---|---|
+| Coding agent | always |
+| Git | when an opened project uses it (anything but `git.host: none`); always on Windows, where Git for Windows provides the shell |
+| GitHub CLI | when an opened project's code or issues are on GitHub |
+| POSIX shell | always (Windows only) |
+| Homebrew | while the agent, or a GitHub CLI a project needs, is missing: it installs them |
+
+`prereqs::Needs` is what the opened projects use. A missing tool that isn't
+required has a hollow circle and "Optional", says who would need it, and never
+holds anything up: it isn't counted in the heading or listed in the skip
+confirmation. A required one names the project: “web” is on GitHub.
+
+Setting up a project asks too, on the Folder step: "Initialize Git here"
+without Git says how to install it, or to go on without Git, and a folder that
+already is a repository can't be added until Git is there (its branch and
+remote couldn't be read).
+
+Without the Command Line Tools, a Mac's `/usr/bin/git` only opens Apple's
+installer dialog. `shelbi_core::platform::git_is_stub` keeps looking at a
+folder from setting it off.
+
 ## Where a tool is looked for
 
 A binary the user located (`config.yaml`'s `tools:` block) first, then the
@@ -62,13 +86,20 @@ version-looking token, the home folder as `~`), or the path alone when
   full check (the login `PATH` too) and goes on by itself if that finds
   everything; Esc leaves `shelbi`.
 
-Skip anyway never sticks: the next launch checks again.
+- **Opening a project** (either client, a switch included): the same quiet
+  check with what that project uses. The desktop has one requirements window; a
+  second project that needs more adds to it. The TUI shows the screen over the
+  shell, where Esc closes it.
+
+Skipping (or closing the window) lasts until the next start, so opening another
+project doesn't ask for the same tool again.
 
 ## Rows
 
 Git, GitHub CLI, Coding agent, Homebrew; with Git or Homebrew missing,
 dependency order instead (Git, Homebrew, GitHub CLI, Coding agent: Homebrew
-needs the Command Line Tools and installs the rest). Linux has no Homebrew
+needs the Command Line Tools and installs the rest). Missing optional tools go
+last. Linux has no Homebrew
 row, shows "install with your package manager" for Git, GitHub's install
 guide for `gh`, and `npm install -g` for the agents.
 
@@ -125,7 +156,7 @@ name resolve to the located binary.
   `cargo test -p shelbi-state tool_paths`, and from `desktop/`,
   `cargo test prereqs`.
 - `SHELBI_VISUAL_ONLY=prereqs shelbi-desktop --visual-figma <dir>` renders
-  the six frames (`prereq-checking`, `-missing`, `-fresh-mac`, `-locate`,
-  `-ready`, `-skip`) in both themes.
+  the ten frames (`prereq-checking`, `-missing`, `-fresh-mac`, `-locate`,
+  `-ready`, `-skip`, `-no-agent`, `-optional`, `-no-git`, `-no-gh`) in both themes.
 - TUI by hand, in a sandbox: `env -i HOME=$HOME TERM=xterm-256color
   SHELL=/bin/sh PATH=/usr/bin:/bin SHELBI_HOME=<tmp> shelbi`.

@@ -171,6 +171,8 @@ pub enum Problem {
     Empty,
     NotFound,
     NotDirectory,
+    /// The folder is a Git repository and there's no Git to read it with.
+    GitMissing,
     /// The name has no letters or digits to build a project id from.
     NoName,
     /// A project with this id is already registered.
@@ -361,6 +363,7 @@ impl FolderCheck {
             Some(Problem::Empty) => "Enter the path to your project folder.".into(),
             Some(Problem::NotFound) => "This folder doesn't exist.".into(),
             Some(Problem::NotDirectory) => "This path is a file, not a folder.".into(),
+            Some(Problem::GitMissing) => crate::prereqs::git_to_open(crate::prereqs::Platform::current()),
             Some(Problem::NoName) => {
                 "This name has no letters or digits to build a project id from. Enter a name for the project."
                     .into()

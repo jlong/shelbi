@@ -23,7 +23,8 @@ beside it, local or remote), and the Review view; the command palette and the
 overlays (error log, load for review, reject, Zen intro); the Add Project
 wizard (what a first launch with no project opens, after its tools and CLI
 checks); the startup requirements check (git, gh, a coding agent, brew),
-which shows only when a tool is missing;
+which shows only when a tool that's needed is missing (git and gh are, once
+an opened project uses them);
 native
 menus and system notifications. `scripts/bundle.sh` packages it as a signed,
 notarized `Shelbi.app`, shipped as the `shelbi-desktop` Homebrew cask; on

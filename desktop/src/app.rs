@@ -1912,6 +1912,10 @@ pub struct ShelbiWindow {
     /// (`shelbi_app::onboarding::needs_onboarding`; never in a test window
     /// unless the test says so).
     needs_onboarding: fn(&str) -> bool,
+    /// Asks for a tool the opened project uses and isn't installed
+    /// (`prereqs::check_for_project`; never in a test window, which would
+    /// look at the machine it runs on).
+    check_tools: fn(&str, &mut App),
     /// The Activity feed and the Machines view, likewise created on first show.
     activity: Option<Entity<ActivityView>>,
     /// The Activity feed's reader, started when the project opens so its
@@ -3580,6 +3584,11 @@ impl ShelbiWindow {
             } else {
                 shelbi_app::onboarding::needs_onboarding
             },
+            check_tools: if cfg!(any(test, feature = "visual-check")) {
+                |_, _| {}
+            } else {
+                crate::views::prereqs::check_for_project
+            },
             activity: None,
             activity_reader: None,
             prefetch_activity: false,
@@ -4138,6 +4147,7 @@ impl ShelbiWindow {
         let cli = ready.cli.path.clone();
         let env = ready.env.clone();
         let project = self.project.clone();
+        (self.check_tools)(&project, cx);
         self.status = Some(STARTUP_STATUS.into());
         let opening = project.clone();
         // Its tab stays while it comes up, however long that takes (a repo on

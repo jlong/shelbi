@@ -207,6 +207,16 @@ pub use shelbi_orchestrator::poller::WorkspacePoller;
 /// Bring up the project's orchestrator session and run the single-process
 /// ratatui shell.
 pub fn run_main(project_name: &str) -> Result<()> {
+    // The startup requirements check, for this project: silent when all it
+    // takes is on this terminal's PATH, else a screen before anything opens.
+    // Skip anyway carries on; Esc leaves.
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let checked = prereqs::gate(Some(project_name))?;
+        if checked == prereqs::PrereqExit::Quit {
+            return Ok(());
+        }
+    }
     // What runs here, before the shell takes the screen, is timed per step to
     // `tui.log` and, on a terminal, drawn as live progress lines once a step
     // outlasts a blink (`cli-startup-speed`). A quick open prints nothing.
