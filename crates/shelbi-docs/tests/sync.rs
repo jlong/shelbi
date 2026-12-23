@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use shelbi_docs::service::{ChangeSource, DocsService, EventSink, Save, ServiceSpec, SyncStatus, Timing};
+use shelbi_docs::service::{ChangeSource, Clock, DocsService, EventSink, Save, ServiceSpec, SyncStatus, Timing};
 use shelbi_docs::sync::pr::{PullRequest, PullRequests};
 use shelbi_docs::sync::renames::Move;
 use shelbi_docs::sync::{Layout, Setup, SetupStep};
@@ -131,6 +131,7 @@ fn fast() -> Timing {
         coalesce: Duration::from_millis(50),
         rescan: Duration::from_millis(500),
         title_settles: Duration::from_millis(600),
+        title_clock: Clock::default(),
     }
 }
 
