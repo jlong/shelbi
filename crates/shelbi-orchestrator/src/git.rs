@@ -1380,10 +1380,7 @@ fn wait_for_merge_commit_sha_impl(
     }
 }
 
-/// `git log -1 --format=%s <revision>` in `wt`, used as the default PR title
-/// when opening a fresh PR. Callers choose the revision explicitly so an idle
-/// workspace that has since checked out another task cannot lend that new
-/// task's title to an older branch's PR.
+/// `git log -1 --format=%s <revision>` in `wt`.
 pub(crate) fn commit_subject(host: &Host, wt: &str, revision: &str) -> Result<String> {
     let out = run_in_dir(
         host,
@@ -1398,11 +1395,6 @@ pub(crate) fn commit_subject(host: &Host, wt: &str, revision: &str) -> Result<St
         });
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// [`commit_subject`] for the worktree's current `HEAD`.
-pub(crate) fn head_commit_subject(host: &Host, wt: &str) -> Result<String> {
-    commit_subject(host, wt, "HEAD")
 }
 
 /// Relative path, inside the task's worktree, where the developer worker

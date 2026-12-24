@@ -57,7 +57,7 @@
 use shelbi_core::{validate_branch, Column, Error, Host, MergeStrategy, PrState, Project, Result, Issue};
 
 use crate::git::{
-    compose_pr_body, gh_pr_merge, head_commit_subject, locate_hub_workdir,
+    compose_pr_body, gh_pr_merge, locate_hub_workdir,
     locate_workspace_worktree, lookup_merged_pr, lookup_open_pr, lookup_pr_base,
     lookup_pr_changed_files,
     parse_pr_number_from_url, pr_title, run_in_dir, squash_merge_subject,
@@ -474,6 +474,9 @@ fn rev_parse_commit(host: &Host, wt: &str, refspec: &str) -> Result<Option<Strin
 ///    `git:` override or top-level `default_branch`). Always set; the
 ///    unconditional fallback.
 ///
+/// A new PR's title is chosen from the branch's commits, or is the issue's
+/// (`change_title`). An open PR keeps its title: someone may have edited it.
+///
 /// Push happens elsewhere — sequence `[push_branch, open_pr]` in the
 /// workflow when the branch isn't yet on `origin`. We don't push from
 /// `open_pr` so a workflow author can compose the two primitives
@@ -508,7 +511,13 @@ pub fn open_pr(
     }
 
     let target = resolve_pr_target(project, task, target_override)?;
-    let title = head_commit_subject(&host, &wt)?;
+    // What the PR will show is measured against its base as GitHub has it. If
+    // that can't be fetched, the last known one still tells the commits apart.
+    let base = match fetch_origin_branch(&host, &wt, &target)? {
+        OriginBranch::Present(sha) => sha,
+        OriginBranch::Missing | OriginBranch::Unknown(_) => format!("refs/remotes/origin/{target}"),
+    };
+    let title = crate::change_title::describe_change(&host, &wt, &base, "HEAD", task).title;
     let task_path = shelbi_state::task_path(project_name, &task.id)
         .map_err(|e| Error::Other(format!("resolve task path for `{}`: {e}", task.id)))?
         .to_string_lossy()
@@ -5202,6 +5211,132 @@ exit 0
         merged.expect("the merge finds the PR merged");
         assert_eq!(after.prs[&2137].state, Some(PrState::Merged));
         assert_eq!(kept.pr.map(|p| p.number), Some(2137), "a merged PR keeps its record");
+    }
+
+    /// Run `open_pr` for an issue titled "The issue" on a `topic` branch with the
+    /// commits `build` makes, and return every `gh` call. `open` is the PR that's
+    /// already open, if any.
+    fn gh_calls_of_open_pr(home: &str, open: &str, build: impl Fn(&std::path::Path)) -> String {
+        let _g = auto_fire_lock();
+        let (tmp, _remote, local) = fixture_repo_with_origin();
+        let log = tmp.path().join("gh.log");
+        let (_stub, prev_shell, prev_home) = install_gh_stub(&format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+case "$*" in
+  *"pr create"*) echo "https://github.com/o/r/pull/2137" ;;
+  *"pr view"*) echo "https://github.com/o/r/pull/55" ;;
+  *"pr list"*) echo {open} ;;
+esac
+"#,
+            log.display()
+        ));
+        let home = fresh_shelbi_home(home);
+        std::env::set_var("SHELBI_HOME", &home);
+
+        let mut task = bare_task("t");
+        task.title = "The issue".into();
+        task.branch = Some("topic".into());
+        task.assigned_to = Some("fixture-ws".into());
+        write_task_file("fixture", &task);
+        let mut project = project_with_workspace(&local, "fixture-ws");
+        // The stub `gh` stands in for GitHub; the origin is a path.
+        project.git.host = Some(shelbi_core::GitHost::Github);
+        let wt = workspace_worktree(
+            project.machines.first().unwrap(),
+            project.workspace("fixture-ws").unwrap(),
+        );
+        run_git(&local, &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()]);
+        build(&wt);
+
+        let opened = open_pr(&project, "fixture", &task, "body", None);
+        restore_stub_env(prev_shell, prev_home);
+        opened.unwrap();
+        std::fs::read_to_string(log).unwrap()
+    }
+
+    fn commit_file(wt: &std::path::Path, name: &str, subject: &str) {
+        std::fs::write(wt.join(name), subject).unwrap();
+        run_git(wt, &["add", name]);
+        run_git(wt, &["commit", "-q", "-m", subject]);
+    }
+
+    /// `main` moved on GitHub and the branch merged it, but the last `main` this
+    /// repository knew is older: `open_pr` has to ask for the new one to tell the
+    /// other change from this branch's.
+    #[test]
+    fn open_pr_names_the_pr_after_the_work_and_not_the_last_merge() {
+        let calls = gh_calls_of_open_pr("open-pr-title-merge", "", |wt| {
+            commit_file(wt, "work.txt", "Hold the tabs still");
+            run_git(wt, &["checkout", "-q", "--detach", "origin/main"]);
+            commit_file(wt, "other.txt", "Somebody else's work");
+            let theirs = run_capture_stdout(
+                &Host::Local, &wt.to_string_lossy(), &["git", "rev-parse", "HEAD"],
+            )
+            .unwrap();
+            let known = run_capture_stdout(
+                &Host::Local, &wt.to_string_lossy(), &["git", "rev-parse", "origin/main"],
+            )
+            .unwrap();
+            run_git(wt, &["push", "-q", "origin", "HEAD:main"]);
+            run_git(wt, &["update-ref", "refs/remotes/origin/main", known.trim()]);
+            run_git(wt, &["checkout", "-q", "topic"]);
+            run_git(wt, &["merge", "-q", "--no-ff", "-m", "Merge main into topic", theirs.trim()]);
+        });
+        assert!(calls.contains("--title Hold the tabs still --body"), "{calls}");
+    }
+
+    #[test]
+    fn open_pr_takes_the_issues_title_when_no_commit_speaks_for_the_branch() {
+        let calls = gh_calls_of_open_pr("open-pr-title-issue", "", |wt| {
+            commit_file(wt, "a.txt", "Add the window");
+            commit_file(wt, "b.txt", "Add the menu");
+        });
+        assert!(calls.contains("--title The issue --body"), "{calls}");
+    }
+
+    #[test]
+    fn open_pr_leaves_the_title_of_an_open_pr_alone() {
+        let calls = gh_calls_of_open_pr("open-pr-title-kept", "55", |wt| {
+            commit_file(wt, "a.txt", "Add the window");
+        });
+        assert!(!calls.contains("--title") && !calls.contains("pr edit"), "{calls}");
+    }
+
+    /// The squash commit takes the title the PR has when it's merged, whatever the
+    /// commits or the issue are called.
+    #[test]
+    fn merge_lands_the_pr_under_the_title_it_has_now() {
+        let _g = auto_fire_lock();
+        let (tmp, _remote, local) = fixture_repo_with_origin();
+        let log = tmp.path().join("gh.log");
+        let (_stub, prev_shell, prev_home) = install_gh_stub(&format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+case "$*" in
+  *"pr list"*) echo 55 ;;
+  *changedFiles*) echo 1 ;;
+  *baseRefName*) echo main ;;
+  *mergeCommit*) echo "MERGED abc123" ;;
+  *"--json title"*) echo "Edited on GitHub" ;;
+esac
+"#,
+            log.display()
+        ));
+        std::env::set_var("SHELBI_HOME", fresh_shelbi_home("merge-title"));
+        let mut task = bare_task("t");
+        task.branch = Some("feature".into());
+        write_task_file("fixture", &task);
+        let mut project = project_with_workspace(&local, "fixture-ws");
+        // The stub `gh` stands in for GitHub; the origin is a path.
+        project.git.host = Some(shelbi_core::GitHost::Github);
+
+        let merged = merge(&project, "fixture", &task, None);
+        restore_stub_env(prev_shell, prev_home);
+
+        merged.unwrap();
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("pr merge 55 --squash --subject Edited on GitHub (#55)"), "{calls}");
     }
 
     #[test]
