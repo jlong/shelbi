@@ -131,7 +131,7 @@ pub(crate) fn resume(
         let (project, workspace, task) = (project_yaml.clone(), workspace.clone(), tf.task.clone());
         let (checkout, body, agent) = (checkout.clone(), tf.body.clone(), agent_name.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(crate::workspace::resume_workspace_on_task(crate::workspace::StartSpec {
+            let spec = crate::workspace::StartSpec {
                 project: &project,
                 workspace: &workspace,
                 task_id: &task.id,
@@ -142,7 +142,9 @@ pub(crate) fn resume(
                 // `issue resume`: the stranded session coming back.
                 fresh_dispatch: false,
                 started_by: StartedBy::User,
-            }));
+            };
+            let why = shelbi_state::ResumeReason::Manual;
+            let _ = tx.send(crate::workspace::resume_workspace_on_task(spec, why));
         });
     }
     let deadline = crate::workspace::launch_timeout();

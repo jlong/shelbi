@@ -11,12 +11,18 @@
 //!
 //! - Every worker launch is recorded ([`begin_agent_session`]), keyed by
 //!   task, with the runner, machine and folder it ran on.
-//! - Only OpenCode's id is known so far. It is derived from the project,
-//!   workspace, task and a *generation*
-//!   ([`shelbi_core::opencode_session_id`]): a resume reuses the generation,
-//!   so the pane reopens the same conversation, and any other launch (a fresh
-//!   `issue start`, a supervised restart) bumps it. Launches on the other
-//!   runners are recorded with no id ([`IdSource::None`]).
+//! - A resume keeps the entry's *generation* and id, so the pane reopens the
+//!   same conversation. Any other launch (a fresh `issue start`, a supervised
+//!   restart) bumps the generation and gets a new id.
+//! - Claude's id is a UUID Shelbi makes up and passes to `--session-id`
+//!   ([`IdSource::Minted`]). It is written before the launch, and
+//!   `confirmed_at` is set once the pane came up ([`confirm_agent_session`]).
+//!   A `/clear` moves the pane to an id of Claude's own, which the next launch
+//!   on the slot reads back ([`adopt_agent_session`]).
+//! - OpenCode's id is derived from the project, workspace, task and generation
+//!   ([`shelbi_core::opencode_session_id`]).
+//! - Launches on the other runners are recorded with no id
+//!   ([`IdSource::None`]).
 //! - The slot's current id is mirrored into `status.yaml`
 //!   ([`crate::WorkspaceStatus::agent_session`]) on every save, and the
 //!   poller archives a task's OpenCode sessions once the task is done
@@ -60,7 +66,8 @@ const MAX_TASKS: usize = 100;
 pub enum IdSource {
     /// Shelbi made the id up and passed it to the harness (Claude, Grok).
     Minted,
-    /// The harness made it up and Shelbi read it back (Codex).
+    /// The harness made it up and Shelbi read it back (Codex, or Claude after a
+    /// `/clear`).
     Captured,
     /// Shelbi computed it from the project, workspace, task and generation
     /// (OpenCode).
@@ -209,8 +216,33 @@ pub struct SessionLaunch<'a> {
     pub machine: &'a str,
     /// The folder the agent runs in, on that machine.
     pub cwd: &'a Path,
-    /// The task's session coming back, rather than a new one.
-    pub resume: bool,
+    /// The task's session coming back, and why, rather than a new one.
+    pub resume: Option<ResumeReason>,
+    /// The runner takes an id Shelbi makes up, so a new session gets one.
+    pub mint: bool,
+}
+
+/// Why a session is coming back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeReason {
+    /// `shelbi issue resume`.
+    Manual,
+    /// Its process had ended (a quit, a reboot, a closed pane) and the slot
+    /// came back up.
+    Reopen,
+    /// The user switched its model.
+    Switch,
+}
+
+impl ResumeReason {
+    /// The `reason=` token on `events.log`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResumeReason::Manual => "manual",
+            ResumeReason::Reopen => "reopen",
+            ResumeReason::Switch => "switch",
+        }
+    }
 }
 
 /// Which conversation a launch runs.
@@ -219,7 +251,7 @@ pub enum SessionPlan {
     /// A new one. `id` is set when Shelbi names it.
     Fresh { id: Option<String> },
     /// The one this id names, coming back.
-    Resume { id: String },
+    Resume { id: String, note: ResumeReason },
     /// A resume with no id on record: whatever the runner does without one
     /// (`--continue`, or the "Resumed" banner on a new conversation).
     Legacy,
@@ -230,9 +262,14 @@ impl SessionPlan {
     pub fn id(&self) -> Option<&str> {
         match self {
             SessionPlan::Fresh { id } => id.as_deref(),
-            SessionPlan::Resume { id } => Some(id),
+            SessionPlan::Resume { id, .. } => Some(id),
             SessionPlan::Legacy => None,
         }
+    }
+
+    /// The pane comes back to a conversation it had, or tries to.
+    pub fn resumes(&self) -> bool {
+        !matches!(self, SessionPlan::Fresh { .. })
     }
 }
 
@@ -274,34 +311,37 @@ pub fn update_agent_sessions<T>(
 }
 
 /// Record a launch of `task` on `workspace` and return the conversation it
-/// runs. An OpenCode launch gets this generation's id on a resume and the
-/// next generation's otherwise (0 for the task's first launch here). The
-/// slot's `status.yaml`, when there is one, is rewritten to show the id.
+/// runs. A resume runs the recorded one; anything else starts the next
+/// generation (0 for the task's first launch here), with an id of its own when
+/// Shelbi names it. The slot's `status.yaml`, when there is one, is rewritten to
+/// show the id.
 pub fn begin_agent_session(
     project: &str,
     workspace: &str,
     task: &str,
     launch: &SessionLaunch<'_>,
 ) -> Result<SessionPlan> {
+    let minted = if launch.mint && launch.resume.is_none() { Some(new_uuid()?) } else { None };
     let plan = update_agent_sessions(project, workspace, |ledger| {
         let prior = ledger.session_mut(task, launch.runner).cloned();
         let generation = match &prior {
-            Some(prior) if launch.resume => prior.generation,
+            Some(prior) if launch.resume.is_some() => prior.generation,
             Some(prior) => prior.generation.saturating_add(1),
             None => 0,
         };
-        let resumed = prior.filter(|_| launch.resume);
+        let resumed = prior.filter(|_| launch.resume.is_some());
         let (id, id_source) = match (launch.runner, &resumed) {
             (RunnerKind::OpenCode, _) => (
                 Some(shelbi_core::opencode_session_id(project, workspace, task, generation)),
                 IdSource::Derived,
             ),
             (_, Some(prior)) => (prior.id.clone(), prior.id_source),
+            (_, None) if minted.is_some() => (minted, IdSource::Minted),
             (_, None) => (None, IdSource::None),
         };
-        let plan = match (&id, &resumed) {
-            (Some(id), Some(_)) => SessionPlan::Resume { id: id.clone() },
-            (None, _) if launch.resume => SessionPlan::Legacy,
+        let plan = match (&id, launch.resume) {
+            (Some(id), Some(note)) if resumed.is_some() => SessionPlan::Resume { id: id.clone(), note },
+            (None, Some(_)) => SessionPlan::Legacy,
             _ => SessionPlan::Fresh { id: id.clone() },
         };
         ledger.record(
@@ -324,6 +364,54 @@ pub fn begin_agent_session(
     })?;
     refresh_status_mirror(project, workspace);
     Ok(plan)
+}
+
+/// The pane `task` was launched in came up on session `id`.
+pub fn confirm_agent_session(project: &str, workspace: &str, task: &str, id: &str) -> Result<()> {
+    update_agent_sessions(project, workspace, |ledger| {
+        let session = ledger.tasks.get_mut(task).filter(|s| s.id.as_deref() == Some(id));
+        if let Some(session) = session {
+            session.confirmed_at.get_or_insert_with(Utc::now);
+        }
+    })
+}
+
+/// The pane running `task` on `runner` and `machine` reported that its
+/// conversation is `id`: put that down when it isn't the one on record (Claude
+/// moved to a new one on `/clear`, or came back through `--continue`). Nothing
+/// happens when the ledger has no such session.
+pub fn adopt_agent_session(
+    project: &str,
+    workspace: &str,
+    task: &str,
+    runner: RunnerKind,
+    machine: &str,
+    id: &str,
+) -> Result<()> {
+    let adopted = update_agent_sessions(project, workspace, |ledger| {
+        let session = ledger
+            .session_mut(task, runner)
+            .filter(|s| s.machine.as_deref() == Some(machine) && s.id.as_deref() != Some(id));
+        let Some(session) = session else { return false };
+        session.id = Some(id.to_string());
+        session.id_source = IdSource::Captured;
+        session.confirmed_at = Some(Utc::now());
+        true
+    })?;
+    if adopted {
+        refresh_status_mirror(project, workspace);
+    }
+    Ok(())
+}
+
+/// A random (version 4) UUID.
+fn new_uuid() -> Result<String> {
+    let mut b = [0u8; 16];
+    shelbi_core::platform::random_bytes(&mut b)?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    Ok([&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]].join("-"))
 }
 
 /// The session id the slot's pane runs for `task`, when its last launch was
@@ -501,7 +589,14 @@ mod tests {
     }
 
     fn launch(runner: RunnerKind, resume: bool) -> SessionLaunch<'static> {
-        SessionLaunch { runner, command: runner.as_str(), machine: "hub", cwd: Path::new("/wt/bravo"), resume }
+        SessionLaunch {
+            runner,
+            command: runner.as_str(),
+            machine: "hub",
+            cwd: Path::new("/wt/bravo"),
+            resume: resume.then_some(ResumeReason::Manual),
+            mint: false,
+        }
     }
 
     /// Launch OpenCode for `task` on `workspace` and return the session id.
@@ -603,7 +698,7 @@ mod tests {
         let recorded = full_session(IdSource::Captured);
         update_agent_sessions("demo", "bravo", |l| l.record("fix", recorded.clone())).unwrap();
         let plan = begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Claude, true)).unwrap();
-        assert_eq!(plan, SessionPlan::Resume { id: recorded.id.clone().unwrap() });
+        assert_eq!(plan, SessionPlan::Resume { id: recorded.id.clone().unwrap(), note: ResumeReason::Manual });
         let session = load_agent_sessions("demo", "bravo").unwrap().tasks["fix"].clone();
         assert_eq!((session.id, session.id_source), (recorded.id, IdSource::Captured));
         assert_eq!((session.generation, session.confirmed_at), (2, recorded.confirmed_at));
@@ -611,6 +706,64 @@ mod tests {
         // A fresh start doesn't carry the old id over.
         let plan = begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Claude, false)).unwrap();
         assert_eq!(plan, SessionPlan::Fresh { id: None });
+    }
+
+    /// A new Claude session gets an id of its own, on record before the pane is
+    /// up. A resume runs that id, and the next new session another one.
+    #[test]
+    fn a_minted_id_is_kept_by_a_resume_and_replaced_by_a_fresh_start() {
+        let _home = Home::new();
+        let begin = |task: &str, resume| {
+            let launch = SessionLaunch { mint: true, ..launch(RunnerKind::Claude, resume) };
+            begin_agent_session("demo", "bravo", task, &launch).unwrap()
+        };
+        let entry = || load_agent_sessions("demo", "bravo").unwrap().tasks["fix"].clone();
+
+        let SessionPlan::Fresh { id: Some(first) } = begin("fix", false) else { panic!("no id") };
+        let groups: Vec<_> = first.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12], "{first}");
+        assert!(first.as_bytes()[14] == b'4' && b"89ab".contains(&first.as_bytes()[19]), "a v4 UUID: {first}");
+        assert_eq!((entry().id, entry().id_source, entry().confirmed_at), (Some(first.clone()), IdSource::Minted, None));
+
+        confirm_agent_session("demo", "bravo", "fix", "another").unwrap();
+        assert_eq!(entry().confirmed_at, None, "only its own id confirms it");
+        confirm_agent_session("demo", "bravo", "fix", &first).unwrap();
+        let confirmed = entry().confirmed_at;
+        assert!(confirmed.is_some());
+
+        // Another task on the slot in between.
+        let SessionPlan::Fresh { id: Some(other) } = begin("other", false) else { panic!("no id") };
+        assert_ne!(other, first);
+        assert_eq!(begin("fix", true), SessionPlan::Resume { id: first.clone(), note: ResumeReason::Manual });
+        assert_eq!((entry().generation, entry().confirmed_at), (0, confirmed));
+
+        let SessionPlan::Fresh { id: Some(second) } = begin("fix", false) else { panic!("no id") };
+        assert_ne!(second, first);
+        assert_eq!((entry().generation, entry().confirmed_at), (1, None));
+    }
+
+    /// The conversation a pane reports replaces the one on record, for the task
+    /// it ran and nothing else.
+    #[test]
+    fn a_reported_id_replaces_the_one_on_record() {
+        let _home = Home::new();
+        save_workspace_status("demo", &status("fix")).unwrap();
+        let claude = SessionLaunch { mint: true, ..launch(RunnerKind::Claude, false) };
+        begin_agent_session("demo", "bravo", "fix", &claude).unwrap();
+        let minted = load_agent_sessions("demo", "bravo").unwrap();
+
+        let adopt = |task, runner, machine| adopt_agent_session("demo", "bravo", task, runner, machine, "cleared").unwrap();
+        adopt("other", RunnerKind::Claude, "hub");
+        adopt("fix", RunnerKind::Codex, "hub");
+        adopt("fix", RunnerKind::Claude, "devbox");
+        assert_eq!(load_agent_sessions("demo", "bravo").unwrap(), minted);
+
+        adopt("fix", RunnerKind::Claude, "hub");
+        let session = load_agent_sessions("demo", "bravo").unwrap().tasks["fix"].clone();
+        assert_eq!((session.id.as_deref(), session.id_source), (Some("cleared"), IdSource::Captured));
+        assert_eq!(session.generation, 0);
+        let shown = load_workspace_status("demo", "bravo").unwrap().unwrap().agent_session;
+        assert_eq!(shown.as_deref(), Some("cleared"));
     }
 
     /// A task that moves to another runner and back goes on from its OpenCode

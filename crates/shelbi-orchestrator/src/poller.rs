@@ -437,8 +437,8 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
                 // refuses to adopt (it only restarts a pane it saw come up and
                 // then die). Without this, reopening a project with in-flight
                 // dev work strands each worker: assigned on the board, pane gone,
-                // brought back by nobody. Relaunches via `--continue` so the
-                // conversation is preserved; crash-loop-capped, and it stands
+                // brought back by nobody. Relaunches it in the
+                // conversation it had; crash-loop-capped, and it stands
                 // down the moment the pane is alive so it never races the pane
                 // supervisor's fresh-restart path.
                 maybe_resume_stranded_dev_slots(&project, &mut dev_resume);
@@ -2040,7 +2040,7 @@ fn poll_one(
     // title path below would record `Working` off that stale marker). Surface it
     // as a distinct `supervision=agent-exited` line — deduped per incident like
     // the dialog path — so the orchestrator can `shelbi issue resume` it (which
-    // continues the prior conversation with `--continue`, preserving the branch,
+    // continues the prior conversation, preserving the branch,
     // commits and uncommitted work) without reading panes. We deliberately do
     // NOT auto-restart here: the crash supervisor's fresh re-dispatch would
     // destroy uncommitted work, and the exit may have been a deliberate kill; the
@@ -5928,7 +5928,7 @@ fn log_stand_down(project: &Project, workspace: &str, reason: &str) {
 }
 
 /// Bring back a pane the user re-opened after it went down on purpose, with its
-/// conversation (`--continue`). A slot with nothing assigned has nothing to
+/// conversation. A slot with nothing assigned has nothing to
 /// resume and stays down.
 fn resume_stood_down_workspace(
     project: &Project,
@@ -6845,7 +6845,7 @@ fn assigned_dev_task_for(project: &Project, workspace_name: &str) -> AssignedDev
 /// whose pane is dead *from the poller's first sighting* — a `quit`+reopen — has
 /// never been seen alive, so `SupervisionState`'s "don't adopt a pre-existing
 /// dead pane" guard leaves it stranded. We adopt exactly that pane and bring it
-/// back with a conversation-preserving `resume` (`claude --continue`). Once the
+/// back with a conversation-preserving `resume`. Once the
 /// pane is alive again we set `ever_alive` and hand all future crashes back to
 /// the pane supervisor, so the two never double-launch the same slot.
 #[derive(Debug, Default)]
@@ -6949,7 +6949,7 @@ const DISPATCH_CONFIRM_GRACE: Duration = Duration::from_secs(60);
 /// closes that gap the same way [`maybe_resume_stranded_review_slots`] closes it
 /// for review slots — one resume per stranded task, crash-loop-capped — but
 /// relaunches through [`resume_workspace_on_task`] so a claude worker reloads
-/// its prior conversation via `--continue` (a real *resume*, not a fresh
+/// its prior conversation (a real *resume*, not a fresh
 /// context-clearing dispatch).
 ///
 /// For each **local**, non-`review` slot: probe the pane; if alive, latch it and
@@ -7180,7 +7180,7 @@ fn maybe_resume_stranded_dev_slots(
 /// resume. Mirrors [`redispatch_workspace`]'s resolution (issue → workflow →
 /// branch → active agent) but calls [`resume_workspace_on_task`] instead of the
 /// context-clearing [`start_workspace_on_task`], so a claude worker comes back
-/// with `--continue`. The card is already `in_progress` and assigned to the
+/// in its own conversation. The card is already `in_progress` and assigned to the
 /// slot, so no board move is made here.
 pub(crate) fn resume_dev_workspace(
     project: &Project,
@@ -7206,6 +7206,7 @@ pub(crate) fn resume_dev_workspace(
             fresh_dispatch: false,
             started_by: StartedBy::Shelbi,
         },
+        shelbi_state::ResumeReason::Reopen,
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -8248,7 +8249,7 @@ mod tests {
         // the launch confirms busy, and the very next tick the pass probes the
         // freshly launched window and (momentarily) reads it dead. Without the
         // confirmation guard this would `decide_dead` → Resume and relaunch the
-        // live pane with `--continue`. `maybe_resume_stranded_dev_slots` calls
+        // live pane. `maybe_resume_stranded_dev_slots` calls
         // `note_alive` on a `recent_dispatch_active` hit *before* it consults
         // `ever_alive`, so the pass stands down. This asserts that ordering on
         // the state machine: a confirmation latches the hand-off guard, which
@@ -10510,7 +10511,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
                 command: runner.as_str(),
                 machine: "hub",
                 cwd: std::path::Path::new("/wt"),
-                resume: false,
+                resume: None,
+                mint: false,
             };
             shelbi_state::begin_agent_session(&project.name, "alpha", task, &launch).unwrap();
         };

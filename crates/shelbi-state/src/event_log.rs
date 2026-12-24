@@ -4035,6 +4035,35 @@ pub fn append_result_event(
     ))
 }
 
+/// Append which conversation a worker's launch runs in to
+/// `~/.shelbi/events.log`:
+///
+/// ```text
+/// <rfc3339> session project=<p> task=<id> workspace=<name> runner=<kind> status=<status> reason=<why>
+/// ```
+///
+/// `status` is `fresh` (a new conversation), `resumed` (the task's own one, by
+/// id) or `unresumable` (it should have come back and couldn't by id).
+pub fn append_session_event(
+    project: &str,
+    task_id: &str,
+    workspace: &str,
+    runner: shelbi_core::RunnerKind,
+    status: &str,
+    reason: &str,
+) -> Result<()> {
+    append_event_line(&format!(
+        "{} session project={} task={} workspace={} runner={} status={} reason={}",
+        Utc::now().to_rfc3339(),
+        sanitize_field(project),
+        sanitize_field(task_id),
+        sanitize_field(workspace),
+        runner.as_str(),
+        sanitize_field(status),
+        sanitize_reason(reason),
+    ))
+}
+
 /// Append a **ready-handoff transition-action failure** line to
 /// `~/.shelbi/events.log`. Emitted by the poller's ready-marker handoff when a
 /// review edge's action (`push_branch` / `open_pr`) errors: the card is left in
