@@ -179,7 +179,9 @@ the worktree's `.claude/skills/` and `.agents/skills/`, but it doesn't point
 these CLIs at them.
 
 [`shelbi issue resume`](/docs/cli/issue) relaunches the worker with
-`--continue`, so the CLI picks up its previous conversation in the worktree.
+`--continue`, so the CLI picks up its previous conversation in the worktree. So
+does a relaunch after a crash or a quit. If the CLI exits with an error in its
+first few seconds, Shelbi starts it once more without `--continue`.
 Shelbi skips it when the runner's `flags` already name a conversation
 (`--continue`, `-c`, `--resume`, `-r`, `--conversation`, `--session` or
 `--session-id`).

@@ -106,7 +106,10 @@ use crate::error::ProtoError;
 /// (`bump-queued-review`): load a queued review issue onto a review workspace
 /// already serving another, at once when its agent is idle, else once its
 /// turn ends ([`BUMP_WAITING_LINE`]).
-pub const CONTROL_PROTOCOL_VERSION: u32 = 15;
+///
+/// v16 adds `fresh` to [`MutationKind::Resume`]: `shelbi issue resume --fresh`
+/// relaunches the worker in a new conversation.
+pub const CONTROL_PROTOCOL_VERSION: u32 = 16;
 
 /// The [`ServerMsg::Line`] a [`ReviewSessionOp::Bump`] sends before its
 /// `Done` when the swap waits for the workspace's agent to finish its turn.
@@ -294,12 +297,17 @@ pub enum MutationKind {
         take: bool,
     },
     /// Relaunch the assigned workspace on the issue it is already working,
-    /// keeping its worktree and conversation (`shelbi issue resume`).
+    /// keeping its worktree, and its conversation unless `fresh` (`shelbi issue
+    /// resume`).
     Resume {
         workspace: Option<String>,
         reason: Option<String>,
         /// As [`MutationKind::Start`]'s `take`.
         take: bool,
+        /// `--fresh`: in a new conversation. Defaulted so an older client's
+        /// request still parses.
+        #[serde(default)]
+        fresh: bool,
     },
     Assign {
         to: String,
@@ -1142,7 +1150,7 @@ mod tests {
             project: "p".into(),
             id: "t-5".into(),
             expected: None,
-            kind: MutationKind::Resume { workspace: Some("charlie".into()), reason: None, take: true },
+            kind: MutationKind::Resume { workspace: Some("charlie".into()), reason: None, take: true, fresh: true },
         });
         let (back, _): (ClientMsg, usize) = decode(&encode(&msg).unwrap()).unwrap();
         assert_eq!(back, msg);

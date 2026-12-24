@@ -48,7 +48,7 @@ use shelbi_session::SpawnSpec;
 
 use crate::remote_session;
 use crate::session_backend::{
-    KillReason, SlotDeath, SlotSession,
+    KillReason, SlotDeath, SlotRun, SlotSession,
     injection_guard, InjectionGuard, Key, Liveness, RespawnOutcome, SessionBackend, SessionTarget,
     SlotInfo, TargetParts,
 };
@@ -167,15 +167,11 @@ impl SessionProcessBackend {
 
     /// Find any session directory (alive or dead) with the given logical name.
     /// Prefers a usable live one (newest, socket-accepting — via
-    /// [`find_live`](Self::find_live)) when one exists, falling back to any
-    /// directory with the name (a dead/exited session for a final-screen read, or
-    /// a lone zombie) otherwise.
+    /// [`find_live`](Self::find_live)) when one exists, falling back to the
+    /// newest directory with the name (a dead/exited session for a final-screen
+    /// read, or a lone zombie) otherwise.
     fn find_any(&self, name: &str) -> Option<DiscoveredSession> {
-        let all = self.discover();
-        if let Some(s) = shelbi_client::choose_session(&all, name) {
-            return Some(s);
-        }
-        all.into_iter().find(|s| s.meta.name == name)
+        self.find_live(name).or_else(|| self.newest_session(name))
     }
 
     /// Every session directory under the sessions root. A missing root (no
@@ -624,6 +620,19 @@ impl SessionProcessBackend {
             Some(rec) if rec.code == Some(0) && rec.signal.is_none() => SlotDeath::CleanExit,
             _ => SlotDeath::Crash,
         }
+    }
+
+    /// See [`Backend::slot_last_run`](crate::session_backend::Backend::slot_last_run).
+    pub(crate) fn slot_last_run(&self, host: &Host, name: &str) -> Option<SlotRun> {
+        if host.is_ssh() {
+            return None;
+        }
+        let session = self.newest_session(name)?;
+        let time = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok().map(|at| at.to_utc());
+        Some(SlotRun {
+            launched: time(&session.meta.launched_at)?,
+            ended: session.exit_record().and_then(|record| time(&record.exited_at)),
+        })
     }
 
     /// Whether some session carrying `name` is **wedged** — its process is still
@@ -1291,6 +1300,12 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         assert!(b.history(&Host::Local, &target, 50).is_err());
         // The explicit post-exit read still serves it (crash records, `final.txt`).
         assert!(b.final_screen(&Host::Local, &target).unwrap().contains("Zigzagging"));
+        // And the last one's, when older ones of the same name are still there.
+        for (id, launched_at) in [("aaaa1111", "2026-10-12T00:00:00Z"), ("zzzz1111", "2026-10-14T00:00:00Z")] {
+            write_dead_session(&sessions, id, "demo/ws/golf", launched_at, Some(EXIT_1), None);
+            std::fs::write(sessions.join(id).join("final.txt"), format!("frame of {id}")).unwrap();
+        }
+        assert_eq!(b.final_screen(&Host::Local, &target).unwrap(), "frame of zzzz1111");
 
         drop(probers);
         match prev {

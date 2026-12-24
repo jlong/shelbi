@@ -296,6 +296,7 @@ pub fn apply(
             workspace,
             reason,
             take,
+            fresh,
         } => {
             resume::resume(
                 &ResumeParams {
@@ -304,6 +305,7 @@ pub fn apply(
                     workspace: workspace.as_deref(),
                     reason: reason.as_deref(),
                     take: *take,
+                    fresh: *fresh,
                 },
                 sink,
                 recheck,

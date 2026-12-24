@@ -2046,7 +2046,8 @@ fn resume_with(
     workspace: Option<&str>,
     recheck: Recheck<'_>,
 ) -> Result<ChangeNote, MutateError> {
-    let kind = MutationKind::Resume { workspace: workspace.map(str::to_string), reason: None, take: false };
+    let workspace = workspace.map(str::to_string);
+    let kind = MutationKind::Resume { workspace, reason: None, take: false, fresh: false };
     apply(project, id, &kind, &mut NullSink, recheck)
 }
 

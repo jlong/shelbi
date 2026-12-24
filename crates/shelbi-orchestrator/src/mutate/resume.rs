@@ -29,6 +29,8 @@ pub struct ResumeParams<'a> {
     pub reason: Option<&'a str>,
     /// `--take`: claim an issue that isn't the user's on the tracker first.
     pub take: bool,
+    /// `--fresh`: a new conversation on the same worktree.
+    pub fresh: bool,
 }
 
 pub(crate) fn resume(
@@ -36,7 +38,7 @@ pub(crate) fn resume(
     sink: &mut dyn OutputSink,
     recheck: Recheck<'_>,
 ) -> Result<(), MutateError> {
-    let ResumeParams { project, id, workspace: workspace_arg, reason, take } = *params;
+    let ResumeParams { project, id, workspace: workspace_arg, reason, take, fresh } = *params;
 
     let project_yaml = shelbi_state::load_project(project).map_err(MutateError::backend)?;
     let store = issue_store(project)?;
@@ -139,12 +141,15 @@ pub(crate) fn resume(
                 task_body: &body,
                 agent: Some(agent.as_str()),
                 launch_override: task.launch.as_ref(),
-                // `issue resume`: the stranded session coming back.
-                fresh_dispatch: false,
+                // Without `--fresh`, the stranded session coming back.
+                fresh_dispatch: fresh,
                 started_by: StartedBy::User,
             };
-            let why = shelbi_state::ResumeReason::Manual;
-            let _ = tx.send(crate::workspace::resume_workspace_on_task(spec, why));
+            let _ = tx.send(if fresh {
+                crate::workspace::relaunch_workspace_fresh(spec, "manual")
+            } else {
+                crate::workspace::resume_workspace_on_task(spec, shelbi_state::ResumeReason::Manual)
+            });
         });
     }
     let deadline = crate::workspace::launch_timeout();

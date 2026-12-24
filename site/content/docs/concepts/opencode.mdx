@@ -234,10 +234,10 @@ orchestrator handles it through its usual rules for a blocked dialog.
 Each task runs on a session Shelbi names:
 
 - A worker's id is `ses_shelbi` plus 20 hex characters hashed from the
-  project, workspace, task and a generation. A resume (`shelbi issue resume`,
-  or a pane that died) reuses the generation and so reopens the same
-  conversation. Any other launch, such as a fresh start or a supervised
-  restart, bumps it and starts a new one.
+  project, workspace, task and a generation. A resume (`shelbi issue resume`, a
+  crash, or a quit and reopen) reuses the generation and so reopens the same
+  conversation. Any other launch, such as a fresh start or
+  `shelbi issue resume --fresh`, bumps it and starts a new one.
 - The orchestrator's id is `ses_shelbiorch` plus a hash of the project, so a
   reload, a restart or a relaunch after a crash reopens the same conversation.
 
@@ -267,7 +267,8 @@ it (`opencode api --standalone session.get`). If it does, or can't say, the
 launch leaves out `--prompt`, and the prompt goes in through the plugin's inbox
 as a [verified send](#messages-and-verified-sends) once the plugin is up. That
 covers a resume, a switch to another model, and every orchestrator launch but
-the first.
+the first. A worker whose session already holds its issue gets a short note that it
+was restarted, not the whole prompt again.
 
 If the plugin doesn't take the prompt, Shelbi pastes it and then checks that
 OpenCode started a new turn. A prompt that started none is reported: a worker's

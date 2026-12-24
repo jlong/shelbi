@@ -52,7 +52,7 @@
 //!    (on whichever machine that is); the hub keeps it for the relaunch
 //!    ([`shelbi_state::session_runner::write_workspace_handoff`]).
 //! 4. **Start**: the worker is relaunched on the same issue: a dev slot
-//!    through the stranded-slot resume ([`crate::workspace::resume_workspace_on_task_with`]:
+//!    through the stranded-slot resume ([`crate::workspace::resume_workspace_on_task`]:
 //!    the same branch and worktree, the issue left in its status, the
 //!    handoff in its prompt), a review slot by reloading its review. A
 //!    conversation is resumed only when the runner kind stays the same.
@@ -385,7 +385,7 @@ pub(crate) fn answer(project: &str, request: SwitchRequest) -> SwitchReply {
 }
 
 /// A worker relaunched on this runner kind goes on with its conversation
-/// (`crate::workspace::resume_workspace_on_task_with`).
+/// (`crate::workspace::resume_workspace_on_task`).
 fn resumes_conversation(kind: RunnerKind) -> bool {
     matches!(kind, RunnerKind::Claude | RunnerKind::OpenCode)
 }
@@ -862,22 +862,25 @@ fn relaunch_worker(project_name: &str, w: &WorkerSession, continue_conversation:
         .ok_or_else(|| Error::Other(format!("issue `{}` isn't on the board any more", w.task)))?;
     let workflow = shelbi_state::load_task_workflow(&project.name, &project, &tf.task)?;
     let checkout = crate::branch::checkout_for_task(&project, &workflow, &tf.task)?;
-    crate::workspace::resume_workspace_on_task_with(
-        crate::workspace::StartSpec {
-            project: &project,
-            workspace: &w.workspace,
-            task_id: &w.task,
-            checkout: &checkout,
-            task_body: &tf.body,
-            agent: Some(&w.agent),
-            launch_override: tf.task.launch.as_ref(),
-            // The switched session itself, now on its new runner.
-            fresh_dispatch: false,
-            started_by: StartedBy::User,
-        },
-        shelbi_state::ResumeReason::Switch,
-        continue_conversation,
-    )
+    let spec = crate::workspace::StartSpec {
+        project: &project,
+        workspace: &w.workspace,
+        task_id: &w.task,
+        checkout: &checkout,
+        task_body: &tf.body,
+        agent: Some(&w.agent),
+        launch_override: tf.task.launch.as_ref(),
+        // The switched session itself, now on its new runner.
+        fresh_dispatch: false,
+        started_by: StartedBy::User,
+    };
+    if continue_conversation {
+        crate::workspace::resume_workspace_on_task(spec, shelbi_state::ResumeReason::Switch)
+    } else {
+        // Another runner can't read the old one's conversation. The switch's
+        // handoff carries the context instead.
+        crate::workspace::relaunch_workspace_fresh(spec, "runner-switched")
+    }
     .map(|_| ())
 }
 

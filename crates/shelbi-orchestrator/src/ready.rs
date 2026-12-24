@@ -100,8 +100,19 @@ pub fn wait_for_claude_ready(
     addr: &SessionTarget,
     timeout: std::time::Duration,
 ) -> Result<bool> {
+    wait_for_claude_ready_unless(host, addr, timeout, || false)
+}
+
+/// [`wait_for_claude_ready`], which stops with `false` as soon as `gone` says
+/// that the input box isn't coming.
+pub(crate) fn wait_for_claude_ready_unless(
+    host: &Host,
+    addr: &SessionTarget,
+    timeout: std::time::Duration,
+    gone: impl FnMut() -> bool,
+) -> Result<bool> {
     let target = addr.clone();
-    wait_for_ready_with(
+    wait_for_ready_unless(
         timeout,
         READY_POLL_INTERVAL,
         // A capture failure here is transient (pane still spinning up); keep
@@ -109,18 +120,32 @@ pub fn wait_for_claude_ready(
         || backend().snapshot(host, &target).unwrap_or_default(),
         || backend().probe(host, &target, None).is_alive(),
         |key| backend().send_key(host, &target, key),
+        gone,
     )
 }
 
-/// The polling core of [`wait_for_claude_ready`], with the pane reads and the
-/// keypresses injected so the readiness rules are unit-testable without a live
-/// session.
+/// [`wait_for_ready_unless`] on a session nothing says is gone.
+#[cfg(test)]
 pub(crate) fn wait_for_ready_with(
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+    snapshot: impl FnMut() -> String,
+    is_live: impl FnMut() -> bool,
+    send_key: impl FnMut(Key) -> Result<()>,
+) -> Result<bool> {
+    wait_for_ready_unless(timeout, poll, snapshot, is_live, send_key, || false)
+}
+
+/// The polling core of [`wait_for_claude_ready_unless`], with the pane reads
+/// and the keypresses injected so the readiness rules are unit-testable without
+/// a live session.
+pub(crate) fn wait_for_ready_unless(
     timeout: std::time::Duration,
     poll: std::time::Duration,
     mut snapshot: impl FnMut() -> String,
     mut is_live: impl FnMut() -> bool,
     mut send_key: impl FnMut(Key) -> Result<()>,
+    mut gone: impl FnMut() -> bool,
 ) -> Result<bool> {
     let mut deadline = std::time::Instant::now() + timeout;
     let mut trust = TrustAnswerer::default();
@@ -151,6 +176,9 @@ pub(crate) fn wait_for_ready_with(
         if !setup_declined && is_auto_mode_setup_prompt(&screen) {
             send_key(Key::Escape)?;
             setup_declined = true;
+        }
+        if gone() {
+            return Ok(false);
         }
         std::thread::sleep(poll);
     }
@@ -1512,6 +1540,24 @@ pub(crate) mod tests {
         .unwrap();
         assert!(!ready, "a not-live session is never ready");
         assert_eq!(enters.get(), 0);
+    }
+
+    #[test]
+    fn the_wait_ends_as_soon_as_the_session_is_known_to_be_gone() {
+        let looks = Cell::new(0u32);
+        let ready = wait_for_ready_unless(
+            crate::TEST_WAIT,
+            std::time::Duration::from_millis(1),
+            String::new,
+            || false,
+            |_| Ok(()),
+            || {
+                looks.set(looks.get() + 1);
+                looks.get() == 3
+            },
+        );
+        assert!(!ready.unwrap());
+        assert_eq!(looks.get(), 3);
     }
 
     #[test]

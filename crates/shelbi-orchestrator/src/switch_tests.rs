@@ -719,8 +719,8 @@ fn a_crash_relaunch_keeps_the_override() {
     let project = shelbi_state::load_project(PROJECT).unwrap();
     let alpha = project.workspace("alpha").unwrap();
     standing_down(|| match crate::poller::redispatch_workspace(&project, alpha, "fix-login") {
-        Ok(crate::poller::Redispatch::Superseded(why)) => panic!("not relaunched: {why}"),
-        other => other.map(|_| ()),
+        Ok(crate::poller::Redispatch::StoodAside(why)) => Err::<(), _>(why),
+        other => panic!("not relaunched: {other:?}"),
     });
     assert!(alpha_override().is_some());
     assert_eq!(launches_on("alpha", "fix-login"), RunnerKind::Codex);
@@ -736,7 +736,9 @@ fn a_resume_and_the_switch_relaunch_keep_the_override() {
 
     // The stranded slot's resume after quit and reopen (`issue resume` makes
     // the same launch).
-    standing_down(|| crate::poller::resume_dev_workspace(&project, alpha, "fix-login"));
+    standing_down(|| {
+        crate::poller::resume_dev_workspace(&project, alpha, "fix-login", shelbi_state::ResumeReason::Quit)
+    });
     assert!(alpha_override().is_some(), "resume");
 
     // The switch's own relaunch onto the new runner.

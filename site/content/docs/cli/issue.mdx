@@ -406,8 +406,8 @@ in-flight state:
    had on that workspace (`--resume <id>`), even when other issues have run there
    since, and gets a short note that it was restarted. Shelbi names each Claude
    conversation when it starts one and looks for it on the workspace's machine
-   first. If Claude has deleted it, the worker starts a new conversation with the
-   issue prompt. A conversation from before Shelbi kept these ids comes back with
+   first. If Claude has deleted it, or won't open it, the worker starts a new
+   conversation with the issue prompt. A conversation from before Shelbi kept these ids comes back with
    `--continue`. [`events.log`](/docs/concepts/events-log#agent-sessions) says
    which one happened.
    A **grok**, **agy** or **pi** runner relaunches with `--continue` too (see
@@ -420,11 +420,21 @@ in-flight state:
 If the card has drifted out of `in_progress` (a killed worker whose issue
 someone moved back), `resume` restores it.
 
+On the hub's own machine Shelbi does the same by itself when a worker crashes, and
+when you open the project again after a quit or a reboot. The note the worker gets
+says which it was. Workers on other machines keep running through a quit; one that
+died there needs `resume`.
+
+To start over instead, pass `--fresh`. The worker gets a new conversation and the
+whole issue prompt, on the same worktree. Use it when the old conversation is the
+problem.
+
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--workspace <WORKSPACE>` | string | issue's `assigned_to` | Workspace whose worktree holds the in-flight work. |
 | `--reason <REASON>` | string | `user:cli:resume` | Reason tag recorded in `~/.shelbi/events.log` if the resume has to move the card back into `in_progress`. |
 | `--take` | flag | off | Claim the issue on a remote issue tracker before resuming it (see `start --take`). |
+| `--fresh` | flag | off | Start a new conversation instead of bringing back the one the worker had. A provider or model picked for "This session" ends with the old one. |
 
 ## prio
 
