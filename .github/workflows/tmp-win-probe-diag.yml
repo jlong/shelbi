@@ -2,10 +2,53 @@ name: tmp-win-probe-diag
 on:
   push:
     branches: [jlong/kanban-daemon-test-hang-diag]
+env:
+  GH_TOKEN: ${{ github.token }}
+defaults:
+  run:
+    shell: bash
 jobs:
-  probe:
+  suites:
+    name: ${{ matrix.os }} ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        part: [clippy, cli, orchestrator, tui, rest]
+        include:
+          - { part: clippy, cmd: "clippy --workspace --all-targets -- -D warnings" }
+          - { part: cli, cmd: "test -p shelbi --no-fail-fast" }
+          - { part: orchestrator, cmd: "test -p shelbi-orchestrator --no-fail-fast" }
+          - { part: tui, cmd: "test -p shelbi-tui --no-fail-fast" }
+          - { part: rest, cmd: "test --workspace --exclude shelbi --exclude shelbi-orchestrator --exclude shelbi-tui --no-fail-fast" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'windows-latest' && 'windows' || '' }}
+          save-if: false
+      - run: |
+          git config --global user.email "ci@shelbi.local"
+          git config --global user.name "shelbi CI"
+          git config --global core.autocrlf false
+          git config --global commit.gpgsign false
+      - run: cargo ${{ matrix.cmd }}
+        env:
+          DIAG_SECS: "1"
+  loops:
+    name: loop ${{ matrix.what }} ${{ matrix.shard }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [old, new, tests]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -13,6 +56,19 @@ jobs:
         with:
           key: windows
           save-if: false
-      - run: cargo test -p shelbi-core --test diag_probe -- --nocapture
+      - run: git config --global core.autocrlf false
+      - if: matrix.what != 'tests'
+        run: cargo test -p shelbi-state --test diag_ask -- --nocapture
         env:
-          DIAG_SECS: "240"
+          DIAG_SECS: "60"
+          DIAG_MODE: ${{ matrix.what }}
+      - name: Loop the tests that hung
+        if: matrix.what == 'tests'
+        run: |
+          cargo test -p shelbi-tui --lib --no-run
+          end=$((SECONDS + 60)); n=0; bad=0
+          while [ $SECONDS -lt $end ]; do
+            n=$((n+1))
+            timeout 120 cargo test -q -p shelbi-tui --lib -- mismatched_daemon move_card_is_optimistic moving_a_settled_card popover_move_right daemon_version > out.txt 2>&1 || { bad=$((bad+1)); cat out.txt; }
+          done
+          echo "TALLY loops $n bad $bad"
