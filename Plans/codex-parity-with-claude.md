@@ -119,7 +119,7 @@ These are not merely incidental Claude references. Several are operational proto
 | Hooks | Adds `-c core.hooksPath=.shelbi/hooks/codex.toml --dangerously-bypass-hook-trust` | Installed Codex rejects `core`; generated flat TOML is not current hooks schema |
 | Message fallback | `polls_for_messages(Codex)` returns false | With invalid hooks, Codex has neither hooks nor pull polling |
 | Prompt confirmation | Shared confirmation code falls through to Claude pane grammar | Codex launch success can false-fail or false-confirm when title hooks do not fire |
-| Resume | Cold start with a banner pointing at preserved worktree | Codex CLI supports `resume`, and app-server supports `thread/resume`, but Shelbi persists no Codex session/thread id |
+| Resume | A relaunched worker comes back in its own thread with `codex resume <id> -C <worktree>` and a short note (`resume-codex-workers`). Shelbi reads the ID from the rollout Codex saves, matched by folder, launch time and startup prompt, or from `CODEX_THREAD_ID` when a `shelbi` command in the pane reports it, and keeps it in `agent-sessions.yaml`. With no ID: a cold start with a banner pointing at the preserved worktree | The rollout layout isn't documented and can change. On the app-server bridge `thread/start` would return the ID |
 | State/dialogs/limits | Generic pane title plus Claude-only fallback parsers; no built-in Codex dialog signatures | Codex approvals, busy state, and limit states are not reliably observed |
 | Orchestrator reload request | Blind tmux paste plus Enter | No Codex idle/busy/submit verification; can strand the handoff request |
 
