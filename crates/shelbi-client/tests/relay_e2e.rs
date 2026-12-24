@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use shelbi_client::relay::Keepalive;
 use shelbi_client::{ClientError, Connection, RelayChannel, SessionEvent, SessionEvents, Transport};
-use shelbi_core::platform::{self, ipc::{UnixListener, UnixStream}};
+use shelbi_core::platform::{self, ipc::{accept_within, UnixListener, UnixStream}};
 use shelbi_proto::{
     capability, decode_any, AnyFrame, Exited, Frame, Hello, Output, PROTOCOL_VERSION,
 };
@@ -38,6 +38,8 @@ use shelbi_session::RunArgs;
 /// longer than they do idle. Every positive wait polls up to this bound and
 /// reports what it actually saw on timeout.
 const DEADLINE: Duration = Duration::from_secs(10);
+/// How long a stand-in server waits for its client. It ends as soon as one connects.
+const TEST_WAIT: Duration = Duration::from_secs(60);
 
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -681,7 +683,7 @@ fn relay_bridges_a_frozen_core_session() {
 /// A minimal session that speaks only the frozen core: hello (no caps), an
 /// output on attach, and an exited event on kill.
 fn run_frozen_core_session(listener: UnixListener) {
-    let (mut stream, _) = listener.accept().unwrap();
+    let mut stream = accept_within(&listener, TEST_WAIT).unwrap();
     stream.set_read_timeout(Some(DEADLINE)).ok();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];

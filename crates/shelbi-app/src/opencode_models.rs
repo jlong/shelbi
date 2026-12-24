@@ -641,7 +641,7 @@ mod tests {
         });
 
         let models = poll_models(&addr, "pw", Path::new("/tmp"), Instant::now() + crate::TEST_WAIT).unwrap();
-        let _ = server.join();
+        drop(server); // not joined: it may be waiting for a request that never comes
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["claude-agent/opus", "lmstudio/local"]);
     }

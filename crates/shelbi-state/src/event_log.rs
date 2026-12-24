@@ -5352,7 +5352,7 @@ mod tests {
 
         append_heartbeat_event("demo", 3, 4, None, None).unwrap();
 
-        let (stream, _) = listener.accept().unwrap();
+        let stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
         let mut line = String::new();
         std::io::BufReader::new(stream)
             .read_line(&mut line)
@@ -5412,7 +5412,7 @@ mod tests {
         )
         .unwrap();
 
-        let (stream, _) = listener.accept().unwrap();
+        let stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
         let mut line = String::new();
         std::io::BufReader::new(stream)
             .read_line(&mut line)
@@ -6951,7 +6951,7 @@ mod tests {
         let listener = UnixListener::bind(sock.path()).unwrap();
         let log_path = events_log_path().unwrap();
         let daemon = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -6994,7 +6994,7 @@ mod tests {
         let listener = UnixListener::bind(sock.path()).unwrap();
         let daemon_log_path = log_path.clone();
         let daemon = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -7052,7 +7052,7 @@ mod tests {
         let listener = UnixListener::bind(sock.path()).unwrap();
         let daemon = std::thread::spawn(move || {
             for _ in 0..2 {
-                let Ok((stream, _)) = listener.accept() else {
+                let Ok(stream) = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT) else {
                     return;
                 };
                 let mut reader = std::io::BufReader::new(stream);
