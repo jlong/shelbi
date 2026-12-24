@@ -375,6 +375,7 @@ fn renaming_the_tab_leaves_the_tree_dark_and_focused(cx: &mut TestAppContext) {
 /// menu, and again gives the document the keyboard back (`double-tap-cmd`).
 #[gpui::test]
 fn a_double_tap_of_command_works_from_a_document(cx: &mut TestAppContext) {
+    super::places::hold_tap_clock(cx);
     let mut w = W::open(cx);
     w.h.hold_a_remote();
     w.update(|w, window, cx| {

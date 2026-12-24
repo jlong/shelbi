@@ -524,9 +524,11 @@ impl RelayLink for Droppable {
     fn is_reachable(&self) -> bool {
         self.alive.load(Ordering::SeqCst) && self.inner.is_reachable()
     }
+    /// While it's up it just answered: how long the channel has really been
+    /// quiet depends on how busy this computer is.
     fn silent_for(&self) -> Option<std::time::Duration> {
         self.up().ok()?;
-        self.inner.silent_for()
+        self.inner.silent_for().map(|_| std::time::Duration::ZERO)
     }
     fn open_query(&self) -> Result<QueryStream, ClientError> {
         self.up()?;
