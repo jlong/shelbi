@@ -73,7 +73,7 @@ One background, and one card on it (`src/theme/card.rs`; Figma `2977:33621`
 with one pane, `2980:34541` and `2980:34799` with two):
 
 ```
- ● ● ●   ( ● Shelbi )  ● ChartMe   +                          46pt title bar
+ ● ● ●   ( ● Shelbi )  ● ChartMe   +                          52pt title bar
                                                               4
  8 ┌ nav 280 ──────┐ 8 ╭ main, focused: the card ───────╮ 8
    │ (Orchestrator)│   │                                │
@@ -100,9 +100,13 @@ with one pane, `2980:34541` and `2980:34799` with two):
   the background back over whatever reached past the corners. A band or a
   panel with a fill of its own at a region's edge also rounds itself
   (`card::Rounded`), for the glass, where nothing can be painted back.
-- **The title bar** (46pt) has no fill: 4pt of room, then a 42pt row that its
-  content and the traffic lights center on (`sidebar::TITLEBAR_*`). A tab is
-  a 34pt pill in a 42pt slot. The full-window editors (workflow, agent) and
+- **The title bar** (52pt) has no fill: 4pt of room, then a 48pt row that its
+  content and the traffic lights center on (`sidebar::TITLEBAR_*`), the close
+  button as far from the window's left edge as from its top. The first tab
+  starts 20pt past the lights. A tab is a 40pt pill in a 48pt slot, 12pt
+  before its dot and 16pt after its name. The `+` is a toolbar button (32pt,
+  8pt corners) in the middle of a slot of its own, and grows into a tab's pill
+  as it turns into the New tab. The full-window editors (workflow, agent) and
   the Acknowledgements, remote file and remote session windows use the same
   title bar over one card.
 - **Notice bands** run along the foot of the main area's card and take its

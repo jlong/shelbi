@@ -59,7 +59,7 @@ pub const COLUMN_PX: f32 = 10.0;
 /// (`crate::views::tab_bar`), or a full-window editor's titlebar. It has no
 /// fill and no rule of its own, and its content centers on
 /// [`TITLEBAR_CENTER_Y`].
-pub const TITLEBAR_H: f32 = 46.0;
+pub const TITLEBAR_H: f32 = 52.0;
 /// The empty room at its top: what it holds sits in the [`TITLEBAR_ROW_H`]
 /// under it.
 pub const TITLEBAR_TOP: f32 = 4.0;
@@ -70,8 +70,9 @@ pub const TITLEBAR_CENTER_Y: f32 = TITLEBAR_TOP + TITLEBAR_ROW_H / 2.0;
 /// The macOS standard window buttons' frames (14pt squares, measured on
 /// macOS 26), so their circles center where Figma draws them.
 const TRAFFIC_LIGHT_BUTTON: f32 = 14.0;
-/// Where the close button centers: 26pt in, and on the row's content.
-const TRAFFIC_LIGHT_CENTER: f32 = 26.0;
+/// Where the close button centers from the window's left edge: as far as from
+/// its top, where it is on the row's content.
+const TRAFFIC_LIGHT_CENTER: f32 = TITLEBAR_CENTER_Y;
 /// The traffic lights' right edge (three buttons, 9pt apart), for the
 /// collapsed sidebar's toggle beside them. Linux draws no window buttons
 /// (Hyprland has none) and Windows' are on the right, so there the room is nothing and the tabs and the
@@ -127,6 +128,8 @@ const HEAD_PAD_X: f32 = 8.0;
 /// The toolbar buttons' square: the header row's, the footer's, the tab
 /// bar's Toggle sidebar.
 pub const TOOLBAR_BUTTON: f32 = 32.0;
+/// Its corners.
+pub const TOOLBAR_BUTTON_RADIUS: f32 = 8.0;
 
 /// The column's header row (the Navigation component's Toolbar, 2196:6837,
 /// in every state): 58pt, the buttons 8pt from the right edge, 4pt apart.
@@ -922,7 +925,7 @@ pub fn header_title(model: &SidebarModel) -> &str {
 /// A 32pt square toolbar button (a header row's, the footer's): the icon in
 /// gray, a fill fading in and the icon going loud on hover.
 pub(crate) fn toolbar_button(id: &'static str, icon: Svg, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    let radius = px(8.0);
+    let radius = px(TOOLBAR_BUTTON_RADIUS);
     let loud = theme.text_loud;
     let d = div()
         .id(id)
@@ -1957,13 +1960,14 @@ mod tests {
 
     #[test]
     fn the_traffic_lights_center_where_figma_draws_them() {
-        // macOS's 14pt buttons at (19, 19): the close button's circle centers
-        // at (26, 26), on the 52pt titlebar row's middle.
-        assert_eq!(traffic_light_position(), gpui::point(px(19.0), px(18.0)));
-        assert_eq!(TITLEBAR_CENTER_Y, 25.0);
+        // macOS's 14pt buttons at (21, 21): the close button's circle centers
+        // at (28, 28), as far from the left edge as from the top, on the
+        // middle of the 48pt row under the title bar's 4pt.
+        assert_eq!(traffic_light_position(), gpui::point(px(21.0), px(21.0)));
+        assert_eq!((TITLEBAR_H, TITLEBAR_ROW_H, TITLEBAR_CENTER_Y), (52.0, 48.0, 28.0));
         if crate::keys::MAC {
-            assert_eq!(TRAFFIC_LIGHTS_RIGHT, 79.0);
-            assert_eq!(BESIDE_TRAFFIC_LIGHTS, 91.0, "Figma's 12pt gap past the zoom button");
+            assert_eq!(TRAFFIC_LIGHTS_RIGHT, 81.0);
+            assert_eq!(BESIDE_TRAFFIC_LIGHTS, 93.0, "Figma's 12pt gap past the zoom button");
         } else {
             assert_eq!(TRAFFIC_LIGHTS_RIGHT, 0.0, "no window buttons on the left off macOS");
             assert_eq!(BESIDE_TRAFFIC_LIGHTS, 12.0, "the same 12pt gap, from the edge");

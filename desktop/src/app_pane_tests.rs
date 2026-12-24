@@ -950,7 +950,7 @@ fn the_focused_region_is_the_card_at_its_distances(cx: &mut TestAppContext) {
     assert_eq!(main.left() - nav.right(), px(8.0));
     assert_eq!(window.width - main.right(), px(8.0));
     for region in [nav, main] {
-        assert_eq!((region.top(), window.height - region.bottom()), (px(50.0), px(8.0)));
+        assert_eq!((region.top(), window.height - region.bottom()), (px(56.0), px(8.0)));
     }
     assert_eq!(card_of(cx, h), main);
     update(cx, h, |w, window, cx| w.focus_sidebar(window, cx));

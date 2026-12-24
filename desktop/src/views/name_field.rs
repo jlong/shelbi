@@ -20,7 +20,7 @@ pub enum NamePlace {
     Header,
 }
 
-/// The field's height: it fits a 52pt tab and the header's 28pt row.
+/// The field's height: it fits a tab's 40pt pill and the header's 28pt row.
 const FIELD_H: f32 = 28.0;
 
 /// The field, filling the room its row leaves it. Esc drops the edit; Return

@@ -525,7 +525,7 @@ mod tests {
     use super::*;
     use shelbi_app::launch::machines::MachineId;
 
-    const PLUS: f32 = 42.0;
+    const PLUS: f32 = crate::views::tab_bar::PLUS_SLOT_W;
 
     fn tabs(names: &[&str]) -> ProjectTabs {
         ProjectTabs::new(names.iter().map(|n| n.to_string()))
@@ -553,7 +553,7 @@ mod tests {
         let (r, t) = reorder();
         let l = r.layout.borrow();
         let order = t.order();
-        // Slots: web 100..200, api 200..260, docs 260..400, + 400..453.
+        // Slots: web 100..200, api 200..260, docs 260..400, + 400..448.
         assert_eq!(l.gap_at(order, 40.0, PLUS), Some(0), "before the first tab");
         assert_eq!(l.gap_at(order, 149.0, PLUS), Some(0), "web's left half");
         assert_eq!(l.gap_at(order, 150.0, PLUS), Some(1), "web's right half");
