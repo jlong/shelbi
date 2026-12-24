@@ -83,7 +83,7 @@ impl PageLook for SettingsPage {
 
 /// A section's header (the redesign's Navigation): "Global" and the
 /// project's name alike, in Small/Medium `muted`, 28pt tall. It sits 12pt in
-/// like the rows' column, its label on the rows' 6pt inner padding so it
+/// like the rows' column, its label on the rows' 8pt left padding so it
 /// lines up with their icons; 8pt above the first section's and 24pt above
 /// the next (counting the rows' 8pt below), with no divider between them.
 fn section_header(label: SharedString, first: bool, project: bool, theme: &Theme) -> impl IntoElement {
@@ -101,12 +101,12 @@ fn section_header(label: SharedString, first: bool, project: bool, theme: &Theme
                 .min_w_0()
                 .items_center()
                 .h(px(SECTION_HEADER_H))
-                .px(px(6.0))
+                .px(px(sidebar::NAV_ITEM_PAD_LEFT))
                 .when(project, |d| d.debug_selector(|| "settings-project-label".into()))
                 .truncate()
                 .type_style(Type::SmallMedium)
                 .text_color(theme.muted)
-                .child(label),
+                .child(div().debug_selector(|| "settings-section-text".into()).min_w_0().truncate().child(label)),
         )
 }
 

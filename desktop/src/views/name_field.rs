@@ -45,12 +45,21 @@ pub fn render<H: SidebarHost>(
         .border_color(theme.accent)
         .bg(theme.background)
         .child(
-            Input::new(input)
-                .appearance(false)
-                .px(px(0.0))
-                .py(px(0.0))
+            div()
+                .debug_selector(|| "name-field-text".into())
+                .flex()
+                .flex_1()
+                .min_w_0()
                 .h_full()
-                .type_style(type_),
+                .items_center()
+                .child(
+                    Input::new(input)
+                        .appearance(false)
+                        .px(px(0.0))
+                        .py(px(0.0))
+                        .h_full()
+                        .type_style(type_),
+                ),
         )
         .capture_action(cx.listener(|this, _: &Escape, window, cx| {
             cx.stop_propagation();

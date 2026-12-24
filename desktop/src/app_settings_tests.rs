@@ -171,6 +171,16 @@ fn settings_takes_the_column_with_its_own_sidebar(cx: &mut TestAppContext) {
     assert!(s.drawn("settings-search") && s.drawn("settings-toggle"));
     let (search, toggle) = (s.bounds("settings-search").unwrap(), s.bounds("settings-toggle").unwrap());
     assert_eq!(search.right() + gpui::px(4.0), toggle.left());
+    // The frame's insets (2252:27532): the back button and the rows 12pt in,
+    // each row's icon 8pt and its hotkey 12pt inside it, and the section
+    // labels over the icons.
+    let sidebar = s.bounds("settings-sidebar").unwrap();
+    let (back, row) = (s.bounds("settings-back").unwrap(), s.bounds("settings-nav-general").unwrap());
+    assert_eq!((back.left() - sidebar.left(), row.left() - sidebar.left()), (gpui::px(12.0), gpui::px(12.0)));
+    assert_eq!(sidebar.right() - row.right(), gpui::px(12.0));
+    let (icon, end) = (s.bounds("nav-item-icon-General").unwrap(), s.bounds("nav-item-end-General").unwrap());
+    assert_eq!((icon.left() - row.left(), row.right() - end.right()), (gpui::px(8.0), gpui::px(12.0)));
+    assert_eq!(s.bounds("settings-section-text").unwrap().left(), icon.left(), "the labels over the icons");
     assert!(!s.drawn("tab-bar-search") && !s.drawn("tab-bar-sidebar"));
     assert_eq!(s.page(), Some(SettingsPage::General));
     assert_eq!(s.selected_row(), Some(SettingsPage::General));

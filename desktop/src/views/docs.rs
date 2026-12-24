@@ -2871,6 +2871,9 @@ pub(crate) mod tests {
         }
         assert!(!t.drawn("docs-more"));
         assert!(!t.drawn("docs-search"));
+        // 12pt in, the filter's edge: not the main sidebar's 8pt.
+        let header = t.bounds("docs-header").unwrap();
+        assert_eq!(t.bounds("docs-back").unwrap().left() - header.left(), px(12.0));
         t.asked();
         t.click("docs-new-document");
         assert!(t.asked().iter().any(|r| matches!(r, DocsRequest::New { .. })), "New Document makes one");

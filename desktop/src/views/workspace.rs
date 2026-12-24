@@ -2012,7 +2012,16 @@ pub(crate) mod tests {
         // nav items.
         let back = h.cx.debug_bounds("ws-back").unwrap();
         assert_eq!((back.size.width, back.size.height), (px(28.0), px(28.0)));
-        assert_eq!(h.cx.debug_bounds("ws-switch-diff").unwrap().size.height, px(34.0));
+        let diff = h.cx.debug_bounds("ws-switch-diff").unwrap();
+        assert_eq!(diff.size.height, px(34.0));
+        // The frame's insets (2220:18764): the back button 16pt in and the
+        // views 12pt, each view's icon 8pt and its hotkey 12pt inside it.
+        let column = h.cx.debug_bounds("workspace-panel").unwrap();
+        assert_eq!((back.left() - column.left(), diff.left() - column.left()), (px(16.0), px(12.0)));
+        assert_eq!(column.right() - diff.right(), px(12.0));
+        let icon = h.cx.debug_bounds("nav-item-icon-View Diff").unwrap();
+        let hotkey = h.cx.debug_bounds("nav-item-end-View Diff").unwrap();
+        assert_eq!((icon.left() - diff.left(), diff.right() - hotkey.right()), (px(8.0), px(12.0)));
         assert!(h.cx.debug_bounds("workspace-header").is_none(), "no header row");
 
         // The terminal fills the main area: with no toolbar there is no rule.
