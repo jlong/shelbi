@@ -386,7 +386,10 @@ pub fn eval(value: &Value, filter: &Value) -> bool {
             (Some(a), Some(b)) => a > b,
             _ => date(value) > date(cond),
         },
-        "gte" => num(value).zip(num(cond)).is_some_and(|(a, b)| a >= b),
+        "gte" => match (num(value), num(cond)) {
+            (Some(a), Some(b)) => a >= b,
+            _ => date(value) >= date(cond),
+        },
         "lt" => num(value).zip(num(cond)).is_some_and(|(a, b)| a < b),
         "lte" => num(value).zip(num(cond)).is_some_and(|(a, b)| a <= b),
         "startsWith" => value.as_str().is_some_and(|s| s.starts_with(cond.as_str().unwrap())),

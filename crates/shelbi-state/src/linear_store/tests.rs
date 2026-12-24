@@ -801,6 +801,32 @@ fn poll_changes_reports_a_card_moved_in_linear_and_new_comments() {
     assert!(after.is_empty(), "nothing is reported twice");
 }
 
+/// Linear keeps `updatedAt` in milliseconds, so a change later in the
+/// millisecond a refresh started reads as older than the refresh.
+#[test]
+fn a_change_in_the_millisecond_a_refresh_starts_reaches_the_next_one() {
+    let env = env();
+    let uuid = env.sim.seed("a", "state-todo", 1.0, json!({}));
+    let store = env.eng();
+    let cold = store.refresh_board(None, &[]).unwrap();
+    let started: chrono::DateTime<Utc> = "2026-09-01T12:00:00.300400Z".parse().unwrap();
+    // Set directly: `Sim::edit` stamps its own whole-second time.
+    let change = |to: &str| {
+        let mut w = env.sim.w();
+        let issue = w.issues.iter_mut().find(|i| i["id"] == uuid.as_str()).unwrap();
+        issue["state"] = state(to);
+        issue["updatedAt"] = json!("2026-09-01T12:00:00.300Z");
+    };
+    change("state-progress");
+    let warm = store.refresh_board(Some(started), &cold.board).unwrap();
+    assert_eq!(warm.board[0].task.column, Column::in_progress());
+
+    // The next millisecond's refresh doesn't read it again.
+    change("state-todo");
+    let later = store.refresh_board(Some(started + ChronoDuration::milliseconds(1)), &warm.board).unwrap();
+    assert_eq!(later.board[0].task.column, Column::in_progress());
+}
+
 #[test]
 fn closed_page_reads_history_a_page_at_a_time() {
     let env = env();
