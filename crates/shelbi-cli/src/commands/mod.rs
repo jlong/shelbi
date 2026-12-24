@@ -43,6 +43,7 @@ pub mod send;
 pub mod session;
 pub mod session_attach;
 pub mod session_cli;
+mod session_history_cli;
 pub mod status;
 pub mod tailnet_lease;
 pub mod tailscale;

@@ -27,6 +27,7 @@ These subcommands are for inspecting and poking a session directly.
 | `snapshot` | Print a session's visible screen as text, optionally with scrollback. |
 | `capture` | Record everything that passes through a session's PTY, to find a rendering glitch afterwards. Off by default. |
 | `capture-show` | Replay a capture to a moment: the screen then, the bytes before it, and what went wrong. |
+| `history` | List the conversations a workspace's agent or the orchestrator has had, or print one. |
 
 `kill`, `send`, `key`, `snapshot`, `capture`, and `capture-show` take a `<SESSION>` selector, tried in this
 order: an exact short-id, a full name, a workspace (the last `/` segment of a
@@ -205,6 +206,54 @@ wrong from then on). With `--at` it also prints the session's screen at that
 moment, the cursor's row marked `>`, and every output, input and resize record
 in the window before it.
 
+### `history`
+
+```text
+shelbi session history <AGENT> [SESSION] [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<AGENT>` | string | (required) | A workspace of the project, or `orchestrator`. |
+| `[SESSION]` | string | list the sessions | Print this session's messages: its id, the start of its id, or `latest` for the one the agent was last launched on. |
+| `-n, --limit <N>` | number | `20` sessions, `50` messages | How many sessions to list, or messages to print, counted from the end. |
+| `--skip <N>` | number | `0` | Leave out this many of the newest messages, to look further back. |
+| `--tool-output` | flag | off | Include what tools returned. Tool calls are otherwise only named. |
+| `--json` | flag | off | Print JSON. |
+
+Reads the conversation from what the harness itself saved: Claude Code, Codex
+and OpenCode. It calls no model and leaves the harness's files as they are, so
+it works while the provider is out of usage or you're signed out. For a
+workspace on another machine it reads the files there over SSH. That machine
+doesn't need `shelbi`, but reading an OpenCode session needs its `opencode`.
+
+```text
+ID                                    HARNESS      ISSUE      STARTED           LAST ACTIVE
+5b0c6f0e-6a55-4c55-9d1c-0f3f1f6f2b11  Claude Code  add-auth   2026-12-20 14:02  2026-12-20 15:31
+019b3c1e-7d10-7a42-8c55-2f1f7a9e0c44  Codex        fix-login  2026-12-19 09:12  2026-12-19 09:58
+1 session in the same folder wasn't started by Shelbi, so not listed.
+```
+
+Only sessions Shelbi started are listed, which it tells from an id it holds or
+from the startup prompt it wrote. Your own conversations in the same folder are
+counted but never shown. After a `/clear`, Claude Code goes on in a new session
+that has no startup prompt. Until Shelbi has recorded that session's id, it's
+marked `(after /clear)`.
+
+`latest` picks the session of the agent's newest launch: the one Shelbi recorded
+for the issue, or with none recorded, by harness, issue and time. When more than one could be it, the command lists them and exits with an
+error instead of guessing, and you name one by its id.
+
+Messages come out oldest first, the same way for every harness: what you typed,
+what the agent said, and each tool it called by name. Text the harness adds on
+its own, sub-agents' messages and the model's reasoning are left out. Messages
+from before a compaction are still there. Entries Shelbi doesn't recognize are
+skipped, and the number skipped is printed. Only the end of a session is read,
+so the last messages of a very large one come up quickly. The exception is a
+session Codex has compressed, which has to be decompressed from its start.
+
+Grok, Antigravity and Pi sessions can't be read yet, and the command says so.
+
 ## Flags
 
 Every subcommand accepts the same options:
@@ -212,7 +261,7 @@ Every subcommand accepts the same options:
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--root <PATH>` | string | install-time default / `$SHELBI_ROOT` / `~/.shelbi` | Override the Shelbi root directory. The flag wins over both the env var and the compile-time default. |
-| `-p, --project <PROJECT>` | string | `$SHELBI_PROJECT` | Prefer this project's sessions when a selector is ambiguous (`kill`, `send`, `key`, `snapshot`, `capture`, `capture-show`), and the project whose remote workspaces `key` and `snapshot` reach. `ls` and `new` ignore it. |
+| `-p, --project <PROJECT>` | string | `$SHELBI_PROJECT` | Prefer this project's sessions when a selector is ambiguous (`kill`, `send`, `key`, `snapshot`, `capture`, `capture-show`), and the project whose remote workspaces `key` and `snapshot` reach. For `history` it's the project the agent belongs to. `ls` and `new` ignore it. |
 
 ## Examples
 
@@ -235,6 +284,14 @@ Close a one-time notice a worker on a remote machine is stopped on (the
 ```bash
 shelbi session snapshot echo -p myapp
 shelbi session key echo Escape -p myapp
+```
+
+Read back what a workspace's last agent was told and did, then look further
+back:
+
+```bash
+shelbi session history alpha latest -p myapp
+shelbi session history alpha latest --skip 50 -p myapp
 ```
 
 ## See also

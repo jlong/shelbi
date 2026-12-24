@@ -2619,6 +2619,31 @@ fn load_thread_state(path: &Path, project: &str) -> Result<Option<PersistedThrea
     Ok(Some(state))
 }
 
+/// The Codex threads the project's orchestrator has run on: the current one
+/// first, then those a runner switch archived, newest first.
+pub(crate) fn codex_thread_ids(project: &str) -> Result<Vec<String>> {
+    let workdir = shelbi_state::project_dir(project)?;
+    let mut archived: Vec<PathBuf> = match fs::read_dir(&workdir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{THREAD_STATE_FILE}.archived-")))
+            .map(|e| e.path())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    archived.sort();
+    let mut ids: Vec<String> = Vec::new();
+    for path in std::iter::once(workdir.join(THREAD_STATE_FILE)).chain(archived.into_iter().rev()) {
+        if let Some(state) = load_thread_state(&path, project)? {
+            if !ids.contains(&state.thread_id) {
+                ids.push(state.thread_id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// Whether this project already owns a valid native Codex thread identity.
 ///
 /// Lifecycle handoff uses this as its migration boundary: an old standalone

@@ -159,15 +159,16 @@ impl AgentSessions {
         self.tasks.get(self.current.as_deref()?)
     }
 
-    /// Every OpenCode session in the ledger with its task, including those of
-    /// tasks that have since moved to another runner.
-    pub fn opencode_sessions(&self) -> impl Iterator<Item = (&str, &AgentSession)> {
+    /// Every session in the ledger with its task, including those of tasks that
+    /// have since moved to another runner.
+    pub fn sessions(&self) -> impl Iterator<Item = (&str, &AgentSession)> {
         let earlier = self.earlier.iter().flat_map(|(task, s)| s.iter().map(move |s| (task, s)));
-        self.tasks
-            .iter()
-            .chain(earlier)
-            .filter(|(_, s)| s.runner == RunnerKind::OpenCode)
-            .map(|(task, s)| (task.as_str(), s))
+        self.tasks.iter().chain(earlier).map(|(task, s)| (task.as_str(), s))
+    }
+
+    /// The OpenCode ones among [`Self::sessions`].
+    pub fn opencode_sessions(&self) -> impl Iterator<Item = (&str, &AgentSession)> {
+        self.sessions().filter(|(_, s)| s.runner == RunnerKind::OpenCode)
     }
 
     /// `task`'s newest session on `runner`, whether or not the task has since

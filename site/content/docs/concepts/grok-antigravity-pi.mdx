@@ -205,6 +205,9 @@ Shelbi has no hooks or plugin in these CLIs, so:
 - **Messages are polled.** Nothing pushes an orchestrator message into the
   session. Like a Codex worker, the worker's first prompt carries a polling
   contract: it reads new messages from `.shelbi/messages/<task-id>.log` itself.
+- **No session history.** Shelbi can't read the conversations these CLIs save,
+  so [`shelbi session history`](/docs/cli/session#history) names the runner
+  instead of listing them.
 - **`shelbi send` can't confirm a submit.** When one of these is the project's
   baseline runner (`orchestrator.runner`), Shelbi types the text and presses
   Enter, but it has no parser for these screens, so the result is recorded as

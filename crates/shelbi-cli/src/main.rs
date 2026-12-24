@@ -548,6 +548,7 @@ enum Cmd {
     /// Inspect and drive the session backend directly: `ls`, `new`, `kill`,
     /// `send`, `key`, `snapshot`. A debug surface over `shelbi-client` /
     /// `shelbi-session` (`shelbi attach <workspace>` is the rendered client).
+    /// `history` reads an agent's earlier conversations.
     Session {
         #[command(subcommand)]
         cmd: commands::session_cli::SessionCmd,
