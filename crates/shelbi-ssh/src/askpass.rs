@@ -201,20 +201,12 @@ fn platform_dialog_possible() -> bool {
     false
 }
 
-/// Whether this process is in a live GUI login session: `launchctl
-/// managername` says `Aqua` (an SSH login or a background job says
-/// otherwise, and a dialog there would never be seen).
+/// Whether this process is in the login session at the screen. A dialog
+/// anywhere else (an SSH login, a background job) would never be seen.
 #[cfg(target_os = "macos")]
 fn gui_session() -> bool {
-    match shelbi_core::platform::command("launchctl")
-        .arg("managername")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "Aqua",
-        _ => false,
-    }
+    use shelbi_core::login_session::{session_manager, SessionManager};
+    session_manager() == SessionManager::Aqua
 }
 
 /// The line a client shows when ssh wouldn't let the user in. `asked` is

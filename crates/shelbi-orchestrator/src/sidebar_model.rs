@@ -49,12 +49,10 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
             .map(|s| s.zen_mode)
             .unwrap_or(ZenModeState::Off),
         unread_errors: unread_error_count(project).unwrap_or(0),
-        // Hub-global: present when the daemon recorded a lost macOS login
-        // session. Read once per refresh (not per frame) and painted as a
+        // Hub-global: present when the daemon recorded that it isn't in the
+        // macOS login session. Read once per refresh (not per frame) and painted as a
         // persistent top banner by the shell's `draw`.
-        session_lost: shelbi_state::read_session_lost().map(|_| {
-            shelbi_state::SESSION_LOST_BANNER.to_string()
-        }),
+        session_lost: shelbi_state::read_session_lost().map(|r| r.banner().to_string()),
         // Daemon-written when the orchestrator supervisor's relaunch failed or
         // gave up (cleared once the orchestrator is alive again), else when its
         // event delivery stalled (cleared once the cursor moves). A dead

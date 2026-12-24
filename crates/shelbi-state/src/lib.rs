@@ -184,7 +184,7 @@ pub use supervision_status::{
 };
 pub use session_lost::{
     clear_session_lost, read_session_lost, session_lost_active, session_lost_path,
-    write_session_lost, RecoveryState, SessionLostRecord, SESSION_LOST_BANNER,
+    write_session_lost, OutsideCause, RecoveryState, SessionLostRecord,
 };
 pub use root::{
     ensure_root_subdirs, expand_tilde_path, expand_tilde_str, mount_shared_test_home,

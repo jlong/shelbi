@@ -14,10 +14,12 @@ the signal.
 
 It checks:
 
-- **macOS login session.** Whether the daemon has lost its GUI login session
-  (the state that makes agents silently lose DNS, SSH, and user lookups). It
-  prints `macOS login session: ok`, or `LOST` with when and why it was
-  detected.
+- **macOS login session.** Whether the daemon is in the login session at the
+  Mac's screen. It prints `macOS login session: ok`; `LOST` when you logged out
+  and the daemon kept running (agents would lose DNS, SSH, and user lookups); or
+  `OUTSIDE` when it was started over SSH and couldn't move there. The last two
+  come with what to do, when and why it was detected, and what macOS answered if
+  a move failed. See [the daemon over SSH](/docs/cli/daemon#on-a-mac-over-ssh).
 - **`events.log` rotation.** Hub-wide, like the session check. The log rotates
   at 8 MiB, but waits while a registered project that has read events in the
   last 7 days still needs the previous generation. It prints

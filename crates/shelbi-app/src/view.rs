@@ -86,8 +86,9 @@ pub struct SidebarModel {
     /// hotkey hint (Off / Paused).
     pub zen_mode: ZenModeState,
     pub unread_errors: usize,
-    /// Set when the hub daemon has recorded that it lost its macOS GUI login
-    /// session (the user logged out/in while it kept running). Carries the
+    /// Set when the hub daemon has recorded that it isn't in the macOS login
+    /// session (the user logged out/in while it kept running, it was started
+    /// over SSH, or nobody is logged in at the screen). Carries the
     /// user-facing banner text; the shell paints it as a persistent top banner
     /// in every view. `None` on a healthy session.
     pub session_lost: Option<String>,

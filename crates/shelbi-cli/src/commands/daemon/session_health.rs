@@ -1,30 +1,42 @@
-//! macOS GUI-login-session loss detection, recovery, and warning for the hub
-//! daemon.
+//! Keeps the hub daemon in the macOS login session at the screen, or says why it
+//! isn't there.
 //!
-//! A daemon started in one macOS login session keeps running as an orphan when
-//! the user logs out and back in (or the window server restarts after a crash
-//! or update). Every process it then spawns inherits a dead per-user bootstrap
-//! context: DNS stops resolving, user lookups fail, and the launchd `ssh-agent`
-//! has moved so the stale `SSH_AUTH_SOCK` no longer works. The daemon keeps
-//! starting broken agents and nothing notices.
+//! Everything the daemon starts inherits its session, so a daemon outside the
+//! login session starts broken or half-working agents and nothing notices. It
+//! gets there in two ways ([`shelbi_state::OutsideCause`]):
+//!
+//! * **Logged out.** The user logged out and back in (or the window server
+//!   restarted after a crash or update) and the daemon kept running as an
+//!   orphan. DNS, user lookups and the SSH agent are gone for everything it
+//!   starts.
+//! * **Started outside.** It was started over SSH and its launcher couldn't put
+//!   it in the login session (see `shelbi_state::daemon_lifecycle`, which
+//!   normally does), or someone ran `shelbi daemon` there by hand. Its session
+//!   is live, only not the one with the keychain and the SSH agent.
 //!
 //! This module runs a background monitor inside the daemon that:
 //!
-//! 1. **Detects** the loss, using the debounced decision in
-//!    [`shelbi_core::session_health`] (decisive signal: `launchctl managername`
-//!    no longer reports `Aqua`; DNS + `SSH_AUTH_SOCK` are corroborating only, so
-//!    a brief network outage is never mistaken for a session loss).
-//! 2. **Stops spawning** new sessions ([`shelbi_orchestrator::session_guard`])
-//!    and writes a `daemon session-lost reason=…` event + a durable marker.
-//! 3. **Recovers** by re-execing the daemon inside the live GUI session via
-//!    `launchctl asuser <uid> <self> daemon run --takeover`. The detached session
-//!    processes survive a daemon re-exec, so running work is not killed. This
-//!    daemon then stands down, holding the bind lock through its drain, and the
-//!    successor waits for that lock (see `serve::run_takeover`) instead of losing
-//!    to it. If the re-exec can't be launched (or has already been tried once),
-//!    it falls back to the warning.
-//! 4. **Warns** via the marker, which the TUI banner, `shelbi status`, and
-//!    `shelbi doctor` read.
+//! 1. **Detects** it, using the decision in [`shelbi_core::session_health`]
+//!    (decisive signal: `launchctl managername` isn't `Aqua`; DNS and
+//!    `SSH_AUTH_SOCK` are corroborating only, so a brief network outage is never
+//!    mistaken for a session loss). A daemon that was in the login session has to
+//!    read lost several times in a row. One that never was is told so by launchd
+//!    and acts on the first reading.
+//! 2. **Moves** by starting a successor in the login session
+//!    ([`shelbi_core::login_session`], a one-shot launchd job that needs no
+//!    root): `<self> daemon run --takeover`. The detached session processes
+//!    survive a daemon re-exec, so running work is not killed. This daemon then
+//!    stands down, holding the bind lock through its drain, and the successor
+//!    waits for that lock (see `serve::run_takeover`) instead of losing to it.
+//! 3. **Waits** when nobody is logged in at the screen. There is nothing to move
+//!    to yet; the move happens once someone is.
+//! 4. **Stops spawning** new sessions ([`shelbi_orchestrator::session_guard`])
+//!    while its session is gone or it is moving, and **warns** via the marker,
+//!    which the TUI and desktop banners, `shelbi status`, and `shelbi doctor` read.
+//!
+//! A daemon whose session is gone usually can't reach launchd either, so its own
+//! move fails and it gives up. The next client that opens Shelbi from a live
+//! session replaces it (`shelbi_state::ensure_daemon_running`).
 //!
 //! ## One owner, across daemon generations
 //!
@@ -34,16 +46,19 @@
 //! trusting it:
 //!
 //! ```text
-//!              declared, warn-only
-//!   healthy ───────────────────────► not-attempted
-//!      │                                  │ re-exec mode, still lost
-//!      │ declared, re-exec                ▼
-//!      └────────────────────────────► attempted ──────► gave-up
+//!              declared; warn-only, or nobody at the screen
+//!   healthy ───────────────────────► not-attempted ◄─────────────┐
+//!      │                                  │ re-exec mode and     │ nobody at
+//!      │ declared, re-exec                ▼ someone at the screen│ the screen
+//!      └────────────────────────────► attempted ──────► gave-up ─┘
 //!                                         launch failed, successor could not
-//!                                         serve, or successor still lost
+//!                                         serve, or successor still outside
 //!
 //!   any marker ──► healthy, on a healthy reading (marker cleared, gate open)
 //! ```
+//!
+//! There is one attempt per login: only the screen having been empty since earns
+//! another, so a move that can't work doesn't loop.
 //!
 //! ## Platform gating and tests
 //!
@@ -58,7 +73,8 @@
 //! fakes. The handoff itself takes real processes, so
 //! `tests/session_lost_takeover.rs` sets [`imp::TEST_PROBE_FILE_ENV`], which turns
 //! the monitor on under a temp root, reads the probe from a file, and launches the
-//! successor directly rather than through `launchctl`.
+//! successor directly rather than through launchd. The fixture's `real` answer
+//! keeps the real probe and launchd under a temp root, for checking on a Mac.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -74,11 +90,11 @@ pub(super) fn spawn_session_health_monitor(stop: Arc<AtomicBool>, sock: PathBuf)
 /// A `--takeover` successor could not come up. Closes out the attempt that
 /// launched it, since no daemon of this generation will. A marker that has moved
 /// on (another daemon won the lock and already settled it) is left alone.
-pub(super) fn takeover_failed() {
+pub(super) fn takeover_failed(why: &str) {
     let mut state = monitor::SessionLostState::load();
     if state.recovery() == Some(shelbi_state::RecoveryState::Attempted) {
         state.apply(monitor::SessionLostEvent::RecoveryFailed {
-            detail: "successor-could-not-serve",
+            detail: &format!("successor could not serve: {why}"),
         });
     }
 }
@@ -87,18 +103,19 @@ pub(super) fn takeover_failed() {
 /// (how we probe, how we re-exec) arrive through the [`SessionProbe`] and
 /// [`SessionRecovery`] seams.
 mod monitor {
+    use shelbi_core::login_session::SessionManager;
     use shelbi_core::session_health::{
-        classify, HealthTransition, SessionHealthTracker, SessionProbe, TickVerdict,
+        classify, SessionHealthTracker, SessionProbe, SessionReading, TickVerdict,
     };
     use shelbi_orchestrator::session_guard;
-    use shelbi_state::{RecoveryState, SessionLostRecord};
+    use shelbi_state::{OutsideCause, RecoveryState, SessionLostRecord};
 
     /// What to do when the session is declared lost.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum RecoveryMode {
         /// Re-exec the daemon into the live GUI session (the default).
         Reexec,
-        /// Only warn — leave recovery to the operator (`shelbi quit` + reopen).
+        /// Only warn, and leave recovery to the operator.
         WarnOnly,
     }
 
@@ -114,8 +131,10 @@ mod monitor {
     /// Something that moves the lost-session lifecycle.
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum SessionLostEvent<'a> {
-        /// Loss declared on a healthy session.
-        Detected { reason: &'a str },
+        /// Declared outside, with no marker from before.
+        Detected { reason: &'a str, cause: OutsideCause, nobody_at_screen: bool },
+        /// What this daemon's own reading says about a marker that exists.
+        Observed { cause: OutsideCause, nobody_at_screen: bool },
         /// About to launch a re-exec.
         RecoveryStarting,
         /// The re-exec launched.
@@ -143,9 +162,14 @@ mod monitor {
     impl SessionLostState {
         /// Adopt the marker a predecessor left, closing the gate to match it.
         pub(crate) fn load() -> Self {
-            let record = shelbi_state::read_session_lost();
-            if record.is_some() {
+            let mut record = shelbi_state::read_session_lost();
+            if let Some(r) = record.as_mut() {
                 session_guard::block_spawning();
+                // Written by a version that could only move with root's help.
+                // Its giving up says nothing about this one's chances.
+                if r.cause.is_none() && r.recovery == RecoveryState::GaveUp {
+                    r.recovery = RecoveryState::NotAttempted;
+                }
             }
             Self {
                 record,
@@ -167,11 +191,22 @@ mod monitor {
         /// has to check.
         pub(crate) fn apply(&mut self, event: SessionLostEvent<'_>) -> bool {
             match event {
-                SessionLostEvent::Detected { reason } => {
-                    Self::log("session-lost", reason);
-                    session_guard::block_spawning();
+                SessionLostEvent::Detected { reason, cause, nobody_at_screen } => {
+                    let action = match cause {
+                        OutsideCause::LoggedOut => "session-lost",
+                        OutsideCause::StartedOutside => "session-outside",
+                    };
+                    Self::log(action, reason);
                     self.record = Some(SessionLostRecord::now(reason, RecoveryState::NotAttempted));
+                    self.observed(cause, nobody_at_screen);
                     self.sync()
+                }
+                SessionLostEvent::Observed { cause, nobody_at_screen } => {
+                    if self.observed(cause, nobody_at_screen) {
+                        self.sync()
+                    } else {
+                        !self.unsynced
+                    }
                 }
                 SessionLostEvent::RecoveryStarting => self.set_recovery(RecoveryState::Attempted),
                 SessionLostEvent::RecoveryLaunched => {
@@ -180,6 +215,9 @@ mod monitor {
                 }
                 SessionLostEvent::RecoveryFailed { detail } => {
                     Self::log("session-recovery-failed", detail);
+                    if let Some(record) = self.record.as_mut() {
+                        record.failure = Some(detail.to_string());
+                    }
                     self.set_recovery(RecoveryState::GaveUp)
                 }
                 SessionLostEvent::StillLost { reason } => {
@@ -218,7 +256,31 @@ mod monitor {
             self.sync()
         }
 
+        /// Fold this daemon's own reading into the record. Returns whether
+        /// anything changed.
+        fn observed(&mut self, cause: OutsideCause, nobody_at_screen: bool) -> bool {
+            let Some(record) = self.record.as_mut() else {
+                return false;
+            };
+            let before = record.clone();
+            record.cause = Some(cause);
+            record.nobody_at_screen = nobody_at_screen;
+            record.daemon_pid = Some(std::process::id());
+            if nobody_at_screen {
+                // Whatever was tried, it was for a login that has ended.
+                record.recovery = RecoveryState::NotAttempted;
+                record.failure = None;
+            }
+            *record != before
+        }
+
+        /// Write the marker, and put the spawn gate where it says.
         fn sync(&mut self) -> bool {
+            match &self.record {
+                Some(r) if r.blocks_agents() => session_guard::block_spawning(),
+                Some(_) => session_guard::allow_spawning(),
+                None => {}
+            }
             let written = self
                 .record
                 .as_ref()
@@ -255,6 +317,11 @@ mod monitor {
         tracker: SessionHealthTracker,
         state: SessionLostState,
         mode: RecoveryMode,
+        /// This daemon has been in the login session, so being outside it now
+        /// means it was lost.
+        was_inside: bool,
+        /// A successor is waiting for this daemon to go; nothing more to decide.
+        handed_over: bool,
         /// Called after a re-exec is launched, to shut this orphaned daemon down
         /// so the new one can bind the socket.
         shutdown: Box<dyn Fn() + Send>,
@@ -282,37 +349,63 @@ mod monitor {
                 tracker,
                 state,
                 mode,
+                was_inside: false,
+                handed_over: false,
                 shutdown,
             }
         }
 
-        /// Whether a marker is awaiting a verdict. The spawn gate is closed until
-        /// it gets one, so the loop probes straight away rather than a full
-        /// interval later.
-        pub(crate) fn is_lost(&self) -> bool {
-            self.state.is_lost()
-        }
-
         /// Run one probe → classify → debounce → act cycle.
         pub(crate) fn tick(&mut self) {
-            let verdict = classify(&self.probe.read());
-            let healthy = verdict == TickVerdict::Healthy;
-            if let HealthTransition::BecameLost { reason } = self.tracker.observe(verdict) {
-                self.on_lost(&reason);
+            if self.handed_over {
+                return;
             }
-            // Keyed off the state rather than the tracker's one-shot `Recovered`,
-            // so a clear that failed is retried on the next healthy reading.
-            if healthy && self.state.is_lost() {
-                self.state.apply(SessionLostEvent::Recovered);
+            let reading = self.probe.read();
+            match classify(&reading) {
+                TickVerdict::Healthy => {
+                    self.was_inside = true;
+                    self.tracker.observe(TickVerdict::Healthy);
+                    // Keyed off the state rather than the tracker's one-shot
+                    // `Recovered`, so a clear that failed is retried on the next
+                    // healthy reading.
+                    if self.state.is_lost() {
+                        self.state.apply(SessionLostEvent::Recovered);
+                    }
+                }
+                TickVerdict::Lost { reason } => {
+                    let cause = self.cause(&reading);
+                    let verdict = TickVerdict::Lost { reason: reason.clone() };
+                    match cause {
+                        OutsideCause::StartedOutside => self.tracker.observe_certain(verdict),
+                        OutsideCause::LoggedOut => self.tracker.observe(verdict),
+                    };
+                    if self.tracker.is_confirmed_lost() {
+                        self.on_outside(&reason, cause, !reading.user_at_screen);
+                    }
+                }
             }
             self.state.retry_sync();
         }
 
-        /// Loss is declared (or, for a daemon that found a marker, confirmed).
-        /// What that means depends on how far recovery has got.
-        fn on_lost(&mut self, reason: &str) {
-            if !self.state.is_lost() {
-                self.state.apply(SessionLostEvent::Detected { reason });
+        /// Why this daemon is outside. launchd naming its session means that one
+        /// is live; if it was also never in the login session, nobody took it away.
+        fn cause(&self, reading: &SessionReading) -> OutsideCause {
+            match reading.manager {
+                SessionManager::Other(_) if !self.was_inside => OutsideCause::StartedOutside,
+                _ => OutsideCause::LoggedOut,
+            }
+        }
+
+        /// This daemon is outside the login session, by its own readings. Runs on
+        /// every such tick: someone may have logged in since the last one.
+        fn on_outside(&mut self, reason: &str, cause: OutsideCause, nobody_at_screen: bool) {
+            if self.state.is_lost() {
+                self.state.apply(SessionLostEvent::Observed { cause, nobody_at_screen });
+            } else {
+                self.state.apply(SessionLostEvent::Detected { reason, cause, nobody_at_screen });
+            }
+            if nobody_at_screen {
+                return;
             }
             match (self.state.recovery(), self.mode) {
                 (Some(RecoveryState::NotAttempted), RecoveryMode::Reexec) => {
@@ -339,6 +432,7 @@ mod monitor {
             match self.recovery.reexec_in_gui_session() {
                 Ok(()) => {
                     self.state.apply(SessionLostEvent::RecoveryLaunched);
+                    self.handed_over = true;
                     // The successor is waiting on our bind lock.
                     (self.shutdown)();
                 }
@@ -355,7 +449,7 @@ mod monitor {
 // Production spawn + env/config plumbing
 // --------------------------------------------------------------------------
 
-/// Real plumbing: env-driven config, the `launchctl asuser` recovery, the hermetic
+/// Real plumbing: env-driven config, the launchd recovery, the hermetic
 /// enablement gate, and the background spawn loop. The decision logic it drives
 /// lives in the [`monitor`] module.
 mod imp {
@@ -365,8 +459,10 @@ mod imp {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use shelbi_core::login_session::{self, LoginLaunch, SessionManager};
     use shelbi_core::session_health::{
-        RealSessionProbe, SessionProbe, SessionReading, DEFAULT_LOST_THRESHOLD,
+        warn_only, RealSessionProbe, SessionProbe, SessionReading, DEFAULT_LOST_THRESHOLD,
+        DISABLE_ENV,
     };
 
     use super::monitor::{self, RecoveryMode, SessionHealthMonitor, SessionRecovery};
@@ -377,17 +473,16 @@ mod imp {
     const CHECK_INTERVAL_ENV: &str = "SHELBI_SESSION_HEALTH_INTERVAL_MS";
     /// Env override for the consecutive-lost threshold.
     const THRESHOLD_ENV: &str = "SHELBI_SESSION_HEALTH_THRESHOLD";
-    /// Set to disable the monitor entirely (detection + recovery + warn).
-    const DISABLE_ENV: &str = "SHELBI_DISABLE_SESSION_HEALTH";
-    /// `warn` (don't auto-re-exec, just warn) vs the default `reexec`.
-    const RECOVERY_MODE_ENV: &str = "SHELBI_SESSION_RECOVERY";
     /// Hostname resolved for the corroborating DNS signal; overridable.
     const DNS_HOST_ENV: &str = "SHELBI_SESSION_HEALTH_DNS_HOST";
     const DEFAULT_DNS_HOST: &str = "github.com";
-    /// Test fixture: a file whose contents stand in for the probe (`lost` reads
-    /// lost, anything else healthy). Setting it runs the monitor under any root
-    /// and on any OS, and launches the successor without `launchctl`, so an
-    /// integration test can drive a real re-exec between real daemons.
+    /// Test fixture: a file whose contents stand in for the probe. `lost` is a
+    /// session that is gone, `ssh` one started over SSH, either followed by
+    /// ` nobody` for an empty screen; anything else is healthy. Setting it runs
+    /// the monitor under any root and on any OS, and launches the successor
+    /// without launchd, so an integration test can drive a real re-exec between
+    /// real daemons. A file that says `real` when the daemon starts only lifts
+    /// the root gate: the probe and launchd are the real ones.
     pub(super) const TEST_PROBE_FILE_ENV: &str = "SHELBI_SESSION_HEALTH_TEST_PROBE_FILE";
     /// How long a launched successor is watched for an early exit. It waits on
     /// our bind lock for as long as we run, so exiting inside this window can only
@@ -404,45 +499,60 @@ mod imp {
         fn read(&self) -> SessionReading {
             match self {
                 Self::Real(probe) => probe.read(),
-                Self::Fixture(path) => match std::fs::read_to_string(path) {
-                    Ok(text) if text.trim() == "lost" => SessionReading {
-                        manager_aqua: false,
-                        dns_ok: false,
-                        ssh_auth_sock_ok: false,
-                    },
-                    _ => SessionReading::healthy(),
-                },
+                Self::Fixture(path) => {
+                    fixture_reading(&std::fs::read_to_string(path).unwrap_or_default())
+                }
             }
         }
     }
 
-    /// The real recovery: `launchctl asuser <uid> <self-exe> daemon run --takeover`,
-    /// which runs the command in the user's GUI (`Aqua`) bootstrap domain — the
-    /// live login session — rather than this orphaned one.
-    pub(super) struct RealSessionRecovery {
-        /// The GUI domain to launch into; `None` launches directly (test fixture).
-        pub(super) uid: Option<u32>,
+    fn fixture_reading(text: &str) -> SessionReading {
+        let mut words = text.split_whitespace();
+        let (manager, alive) = match words.next() {
+            Some("lost") => (SessionManager::Unreadable, false),
+            Some("ssh") => (SessionManager::Other("Background".into()), true),
+            _ => return SessionReading::healthy(),
+        };
+        SessionReading {
+            manager,
+            user_at_screen: words.next() != Some("nobody"),
+            dns_ok: alive,
+            ssh_auth_sock_ok: false,
+        }
     }
 
-    impl RealSessionRecovery {
-        pub(super) fn successor_command(&self, exe: &Path) -> Command {
-            let mut cmd = match self.uid {
-                Some(uid) => {
-                    let mut cmd = Command::new("launchctl");
-                    cmd.arg("asuser").arg(uid.to_string()).arg(exe);
-                    cmd
-                }
-                None => Command::new(exe),
-            };
-            cmd.args(["daemon", "run", "--takeover"]);
-            cmd
+    /// The real recovery: `<self-exe> daemon run --takeover`, started by launchd
+    /// in the login session at the screen rather than in this one.
+    pub(super) struct RealSessionRecovery {
+        /// Launch the successor right here instead (test fixture).
+        pub(super) directly: bool,
+    }
+
+    const SUCCESSOR_ARGS: [&str; 3] = ["daemon", "run", "--takeover"];
+
+    /// The successor as launchd is to run it. It gets this daemon's environment,
+    /// less what belongs to the session being left ([`login_session::portable_env`]).
+    pub(super) fn successor(exe: &Path) -> LoginLaunch {
+        LoginLaunch {
+            exe: exe.to_path_buf(),
+            args: SUCCESSOR_ARGS.map(String::from).to_vec(),
+            env: std::env::vars_os().collect(),
+            stderr: None,
         }
     }
 
     impl SessionRecovery for RealSessionRecovery {
         fn reexec_in_gui_session(&self) -> std::result::Result<(), String> {
             let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-            launch_detached(self.successor_command(&exe), LAUNCH_SETTLE)
+            if self.directly {
+                let mut cmd = Command::new(exe);
+                cmd.args(SUCCESSOR_ARGS);
+                return launch_detached(cmd, LAUNCH_SETTLE);
+            }
+            let launched = login_session::launch(&successor(&exe))?;
+            settle(LAUNCH_SETTLE, || {
+                (!launched.is_running()).then(|| "in the login session".to_string())
+            })
         }
     }
 
@@ -456,10 +566,18 @@ mod imp {
         let how = shelbi_core::platform::Detached::new();
         let mut child = shelbi_core::platform::spawn_detached(&mut cmd, how)
             .map_err(|e| format!("spawn failed: {e}"))?;
-        let deadline = Instant::now() + settle;
+        self::settle(settle, || child.try_wait().ok().flatten().map(|s| s.to_string()))
+    }
+
+    /// Watch a launched successor for `window`; `exited` says how it ended.
+    fn settle(
+        window: Duration,
+        mut exited: impl FnMut() -> Option<String>,
+    ) -> std::result::Result<(), String> {
+        let deadline = Instant::now() + window;
         while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("successor exited at launch: {status}"));
+            if let Some(how) = exited() {
+                return Err(format!("successor exited at launch: {how}"));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -482,9 +600,10 @@ mod imp {
     }
 
     fn recovery_mode_from_env() -> RecoveryMode {
-        match std::env::var(RECOVERY_MODE_ENV).ok().as_deref() {
-            Some("warn") | Some("warn-only") | Some("off") => RecoveryMode::WarnOnly,
-            _ => RecoveryMode::Reexec,
+        if warn_only() {
+            RecoveryMode::WarnOnly
+        } else {
+            RecoveryMode::Reexec
         }
     }
 
@@ -537,15 +656,10 @@ mod imp {
             return;
         }
         let interval = duration_from_env_ms(CHECK_INTERVAL_ENV, CHECK_INTERVAL);
-        let fixture = test_probe_file();
-        // SAFETY: getuid() is a thread-safe POSIX call with no inputs.
-        #[cfg(unix)]
-        let uid = Some(unsafe { libc::getuid() });
-        // Only macOS has a GUI bootstrap domain to relaunch into.
-        #[cfg(not(unix))]
-        let uid: Option<u32> = None;
+        let fixture = test_probe_file()
+            .filter(|path| std::fs::read_to_string(path).map_or(true, |t| t.trim() != "real"));
         let recovery = RealSessionRecovery {
-            uid: uid.filter(|_| fixture.is_none()),
+            directly: fixture.is_some(),
         };
         let probe = match fixture {
             Some(path) => LiveProbe::Fixture(path),
@@ -571,9 +685,10 @@ mod imp {
         std::thread::Builder::new()
             .name("shelbi-session-health".into())
             .spawn(move || {
-                if monitor.is_lost() {
-                    monitor.tick();
-                }
+                // Straight away: a predecessor's marker keeps the spawn gate
+                // closed until it gets a verdict, and a daemon started outside
+                // the login session should move before it starts anything.
+                monitor.tick();
                 // Recovery may have flipped the stop flag.
                 while sleep_unless_stopped(&stop, interval) {
                     monitor.tick();
@@ -601,14 +716,15 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::imp::{launch_detached, RealSessionRecovery};
+    use super::imp::{launch_detached, successor};
     use super::monitor::{
         retire_unowned_marker, RecoveryMode, SessionHealthMonitor, SessionRecovery,
     };
     use crate::commands::test_support::{EnvGuard, ENV_LOCK};
+    use shelbi_core::login_session::SessionManager;
     use shelbi_core::session_health::{classify, SessionProbe, SessionReading, TickVerdict};
     use shelbi_orchestrator::session_guard;
-    use shelbi_state::{RecoveryState, SessionLostRecord};
+    use shelbi_state::{OutsideCause, RecoveryState, SessionLostRecord};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -699,20 +815,39 @@ mod tests {
         }
     }
 
+    /// The session is gone; someone is logged in at the screen (again).
     fn lost() -> SessionReading {
         SessionReading {
-            manager_aqua: false,
+            manager: SessionManager::Unreadable,
+            user_at_screen: true,
             dns_ok: false,
             ssh_auth_sock_ok: false,
         }
     }
 
+    /// Started over SSH: a live session, not the one at the screen.
+    fn over_ssh() -> SessionReading {
+        SessionReading {
+            manager: SessionManager::Other("Background".into()),
+            dns_ok: true,
+            ..lost()
+        }
+    }
+
+    fn nobody_there(reading: SessionReading) -> SessionReading {
+        SessionReading { user_at_screen: false, ..reading }
+    }
+
     fn marker(recovery: RecoveryState) {
-        shelbi_state::write_session_lost(&SessionLostRecord::now(
-            "launchctl-managername-not-aqua",
-            recovery,
-        ))
+        shelbi_state::write_session_lost(&SessionLostRecord {
+            cause: Some(OutsideCause::LoggedOut),
+            ..SessionLostRecord::now("launchctl-managername-not-aqua", recovery)
+        })
         .unwrap();
+    }
+
+    fn on_disk() -> SessionLostRecord {
+        shelbi_state::read_session_lost().expect("a marker")
     }
 
     fn recovery_on_disk() -> Option<RecoveryState> {
@@ -798,7 +933,7 @@ mod tests {
             vec![lost()],
             1,
             RecoveryMode::Reexec,
-            Err("launchctl asuser spawn failed: nope".into()),
+            Err("launchctl bootstrap: Bootstrap failed: 141: Reentrancy avoided".into()),
         );
         monitor.tick();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -806,6 +941,123 @@ mod tests {
         assert_eq!(recovery_on_disk(), Some(RecoveryState::GaveUp), "failed re-exec → gave up");
         assert_eq!(home.events("session-recovery-failed"), 1);
         assert!(session_guard::spawning_blocked());
+        let why = "launchctl bootstrap: Bootstrap failed: 141: Reentrancy avoided";
+        assert_eq!(on_disk().failure.as_deref(), Some(why), "launchctl's own words");
+        let log = std::fs::read_to_string(home.home.join("events.log")).unwrap();
+        assert!(log.contains(&why.replace(' ', "_")), "{log}");
+    }
+
+    #[test]
+    fn started_over_ssh_moves_on_the_first_reading() {
+        let home = MonitorHome::new("viassh");
+        let (mut monitor, calls, shut) =
+            start_monitor(vec![over_ssh()], 3, RecoveryMode::Reexec, Ok(()));
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing to debounce");
+        assert_eq!(shut.load(Ordering::SeqCst), 1);
+        assert_eq!(on_disk().cause, Some(OutsideCause::StartedOutside));
+        assert_eq!(recovery_on_disk(), Some(RecoveryState::Attempted));
+        assert!(session_guard::spawning_blocked(), "agents wait out the move");
+        assert_eq!(home.events("session-outside"), 1);
+        assert_eq!(home.events("session-lost"), 0, "nobody logged out");
+        // Its last moments, draining: the successor's business now.
+        monitor.tick();
+        assert_eq!(recovery_on_disk(), Some(RecoveryState::Attempted));
+    }
+
+    #[test]
+    fn started_over_ssh_and_unable_to_move_still_runs_agents() {
+        let _home = MonitorHome::new("sshstays");
+        let (mut monitor, calls, shut) =
+            start_monitor(vec![over_ssh()], 3, RecoveryMode::Reexec, Err("refused".into()));
+        monitor.tick();
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one attempt");
+        assert_eq!(shut.load(Ordering::SeqCst), 0);
+        assert_eq!(recovery_on_disk(), Some(RecoveryState::GaveUp));
+        assert!(!session_guard::spawning_blocked(), "its session is live");
+        assert!(!on_disk().banner().contains("logged out"));
+        assert_eq!(on_disk().daemon_pid, Some(std::process::id()));
+    }
+
+    #[test]
+    fn with_nobody_at_the_screen_it_works_and_waits_for_a_login() {
+        let _home = MonitorHome::new("nobody");
+        let away = nobody_there(over_ssh());
+        let (mut monitor, calls, _) = start_monitor(
+            vec![away.clone(), away, over_ssh()],
+            3,
+            RecoveryMode::Reexec,
+            Ok(()),
+        );
+        monitor.tick();
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "nowhere to move to");
+        assert!(on_disk().nobody_at_screen);
+        assert!(!session_guard::spawning_blocked(), "agents work as far as SSH goes");
+        // Someone logs in.
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!on_disk().nobody_at_screen);
+    }
+
+    #[test]
+    fn a_logout_waits_for_the_login_and_earns_a_fresh_attempt_then() {
+        let _home = MonitorHome::new("relogin");
+        let (mut monitor, calls, _) = start_monitor(
+            vec![SessionReading::healthy(), nobody_there(lost()), nobody_there(lost()), lost()],
+            2,
+            RecoveryMode::Reexec,
+            Ok(()),
+        );
+        for _ in 0..3 {
+            monitor.tick();
+        }
+        assert_eq!(on_disk().cause, Some(OutsideCause::LoggedOut));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "logged out, not back in yet");
+        assert!(session_guard::spawning_blocked(), "its session is gone");
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "logged back in");
+    }
+
+    #[test]
+    fn having_been_inside_makes_any_other_session_a_logout() {
+        let _home = MonitorHome::new("wasinside");
+        let (mut monitor, calls, _) = start_monitor(
+            vec![SessionReading::healthy(), over_ssh()],
+            2,
+            RecoveryMode::Reexec,
+            Ok(()),
+        );
+        monitor.tick();
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "still debounced");
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(on_disk().cause, Some(OutsideCause::LoggedOut));
+    }
+
+    #[test]
+    fn a_daemon_restarted_over_ssh_after_a_logout_reports_its_own_cause() {
+        let _home = MonitorHome::new("restarted");
+        marker(RecoveryState::GaveUp);
+        let (mut monitor, _, _) =
+            start_monitor(vec![nobody_there(over_ssh())], 3, RecoveryMode::Reexec, Ok(()));
+        assert!(session_guard::spawning_blocked(), "closed until a verdict");
+        monitor.tick();
+        assert_eq!(on_disk().cause, Some(OutsideCause::StartedOutside));
+        assert!(!session_guard::spawning_blocked(), "this one's session is live");
+    }
+
+    #[test]
+    fn a_marker_an_older_version_gave_up_on_gets_a_try_this_way() {
+        let _home = MonitorHome::new("older");
+        shelbi_state::write_session_lost(&SessionLostRecord::now("old", RecoveryState::GaveUp))
+            .unwrap();
+        let (mut monitor, calls, _) =
+            start_monitor(vec![over_ssh()], 3, RecoveryMode::Reexec, Ok(()));
+        monitor.tick();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -817,7 +1069,6 @@ mod tests {
 
         let (mut monitor, calls, shut) =
             start_monitor(vec![lost()], 2, RecoveryMode::Reexec, Ok(()));
-        assert!(monitor.is_lost(), "the loop must probe straight away");
         assert!(session_guard::spawning_blocked(), "gate closed from the start");
 
         monitor.tick();
@@ -944,13 +1195,14 @@ mod tests {
     fn a_failed_takeover_gives_up_an_attempt_and_leaves_anything_else() {
         let home = MonitorHome::new("takeover");
         marker(RecoveryState::Attempted);
-        super::takeover_failed();
+        super::takeover_failed("lock is held");
         assert_eq!(recovery_on_disk(), Some(RecoveryState::GaveUp));
+        assert!(on_disk().failure.unwrap().contains("lock is held"));
         assert_eq!(home.events("session-recovery-failed"), 1);
 
         // Another daemon got there first and settled it: nothing to resurrect.
         shelbi_state::clear_session_lost().unwrap();
-        super::takeover_failed();
+        super::takeover_failed("lock is held");
         assert_eq!(recovery_on_disk(), None);
     }
 
@@ -967,20 +1219,10 @@ mod tests {
     }
 
     #[test]
-    fn the_successor_launches_in_the_gui_domain_as_a_takeover() {
-        let argv = |uid| {
-            let cmd = RealSessionRecovery { uid }.successor_command(Path::new("/x/shelbi"));
-            std::iter::once(cmd.get_program())
-                .chain(cmd.get_args())
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        assert_eq!(
-            argv(Some(501)),
-            "launchctl asuser 501 /x/shelbi daemon run --takeover"
-        );
-        assert_eq!(argv(None), "/x/shelbi daemon run --takeover");
+    fn the_successor_is_this_binary_as_a_takeover() {
+        let what = successor(Path::new("/x/shelbi"));
+        assert_eq!(what.exe, Path::new("/x/shelbi"));
+        assert_eq!(what.args, ["daemon", "run", "--takeover"]);
     }
 
     #[test]
@@ -1002,7 +1244,8 @@ mod tests {
         // drives the monitor to declare loss.
         let _home = MonitorHome::new("blip");
         let reading = SessionReading {
-            manager_aqua: true,
+            manager: SessionManager::Aqua,
+            user_at_screen: true,
             dns_ok: false,
             ssh_auth_sock_ok: true,
         };

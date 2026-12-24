@@ -2733,7 +2733,7 @@ pub fn append_project_event(project: &str, action: &str, reason: &str) -> Result
 ///
 /// A hub-global disclosure line (no `project=` — it describes the daemon
 /// process itself, not one project's board). Used by the macOS login-session
-/// health monitor: `session-lost`, `session-recovered`,
+/// health monitor: `session-lost`, `session-outside`, `session-recovered`,
 /// `session-recovery-attempting`, `session-recovery-failed`,
 /// `session-recovery-gave-up`, `session-lost-marker-retired`. Both fields fold
 /// to single tokens so the line stays parseable. Written directly (not via the
