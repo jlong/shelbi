@@ -222,7 +222,7 @@ pub use hub_config::{
 };
 pub use daemon_lifecycle::{
     current_exe_daemon_refusal, daemon_lock_held, ensure_daemon_running, ensure_daemon_running_with,
-    hub_cli, hub_lock_path, refuse_current_exe_daemon, refuse_daemon_starts, set_daemon_launcher, stop_daemon,
+    hub_cli, hub_lock_path, login_session_in_use, refuse_current_exe_daemon, refuse_daemon_starts, set_daemon_launcher, stop_daemon,
     stop_daemon_with, DaemonLauncher, DaemonStartError,
     StopOutcome, DAEMON_JOB_DRAIN, DAEMON_RESTART_WINDOW,
 };

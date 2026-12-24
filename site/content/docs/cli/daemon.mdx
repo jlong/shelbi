@@ -65,6 +65,13 @@ restart the daemon over SSH and you're also logged in at that Mac's screen,
 Shelbi starts it in the login session. This needs no root and opens no window,
 and nothing stays installed: it is a launchd job that runs once and is gone.
 
+A project's orchestrator is started the same way, whether you open the project
+over SSH or run `shelbi reload` there. If nobody is logged in at the screen, or
+macOS refuses, it starts where you are, with a warning and an
+`outside-login-session` line in the activity feed. A running orchestrator doesn't
+move by itself: once you're logged in at the Mac, `shelbi reload` restarts it in
+the login session.
+
 A daemon that finds itself outside the login session moves there by itself, and
 running sessions carry on. A red banner in Shelbi, `shelbi status` and
 [`shelbi doctor`](/docs/cli/doctor) say so when it can't:

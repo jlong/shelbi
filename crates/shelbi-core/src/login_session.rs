@@ -24,6 +24,9 @@
 //! at all, so neither works from there. Someone in a live session has to start
 //! the replacement; see `shelbi_state::daemon_lifecycle`.
 //!
+//! [`run`] is for a short program whose result matters: it waits for the end and
+//! says how it went. An orchestrator's session is started with it.
+//!
 //! Off macOS nothing is ever outside its login session and [`launch`] fails.
 
 use std::collections::BTreeMap;
@@ -132,6 +135,116 @@ impl Launched {
     pub fn is_running(&self) -> bool {
         platform::pid_alive(self.pid)
     }
+}
+
+/// The login session as something that starts programs sees it. A seam, so tests
+/// start things "over SSH" on any OS and never reach launchd.
+pub trait LoginSession {
+    /// The session this process is in.
+    fn manager(&self) -> SessionManager;
+    /// Whether this user is logged in at the screen.
+    fn user_at_screen(&self) -> bool;
+    /// Start a program in the login session at the screen.
+    fn launch(&self, what: &LoginLaunch) -> Result<Launched, String>;
+}
+
+/// The real one.
+pub struct MacLoginSession;
+
+impl LoginSession for MacLoginSession {
+    fn manager(&self) -> SessionManager {
+        session_manager()
+    }
+    fn user_at_screen(&self) -> bool {
+        user_at_screen()
+    }
+    fn launch(&self, what: &LoginLaunch) -> Result<Launched, String> {
+        launch(what)
+    }
+}
+
+/// Runs the program after `$1` and leaves its exit status in `$1`, renamed into
+/// place so it is never read half written.
+const RUN_SCRIPT: &str = r#"s=$1
+shift
+"$@"
+echo $? >"$s.new" && mv "$s.new" "$s""#;
+
+/// Why [`run`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunError {
+    pub why: String,
+    /// It was running when it was stopped, so it may have done its work.
+    pub cut_short: bool,
+}
+
+impl From<String> for RunError {
+    fn from(why: String) -> Self {
+        Self { why, cut_short: false }
+    }
+}
+
+/// Run `what` in the login session and wait for it to end, for at most `limit`
+/// (then it is killed). `what.stderr` is ignored: the last line it prints there
+/// is the reason when it fails.
+pub fn run(
+    session: &dyn LoginSession,
+    what: &LoginLaunch,
+    limit: Duration,
+) -> Result<(), RunError> {
+    let dir = private_temp_dir().map_err(|e| format!("making a directory for the job: {e}"))?;
+    let result = run_from(session, what, limit, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn run_from(
+    session: &dyn LoginSession,
+    what: &LoginLaunch,
+    limit: Duration,
+    dir: &Path,
+) -> Result<(), RunError> {
+    let text = |path: &Path| {
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("can't be put in a launchd job: {}", path.display()))
+    };
+    let (status_file, stderr) = (dir.join("status"), dir.join("stderr"));
+    let mut args = vec!["-c".into(), RUN_SCRIPT.into(), "sh".into()];
+    args.extend([text(&status_file)?, text(&what.exe)?]);
+    args.extend(what.args.iter().cloned());
+    let launched = session.launch(&LoginLaunch {
+        exe: "/bin/sh".into(),
+        args,
+        env: what.env.clone(),
+        stderr: Some(stderr.clone()),
+    })?;
+
+    let cut_short = |why: String| Err(RunError { why, cut_short: true });
+    let status = || std::fs::read_to_string(&status_file).ok().map(|s| s.trim().to_string());
+    let deadline = Instant::now() + limit;
+    let ended = loop {
+        // Whether it runs is read first: it can end right after the file is read.
+        let running = launched.is_running();
+        if let Some(status) = status() {
+            break status;
+        }
+        if !running {
+            return cut_short("it was stopped before it finished".into());
+        }
+        if Instant::now() >= deadline {
+            // It leads its own group, so this reaches what it is running too.
+            let _ = platform::signal_group(launched.pid, platform::signal::SIGKILL);
+            return cut_short(format!("it didn't finish within {}s", limit.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if ended == "0" {
+        return Ok(());
+    }
+    let said = std::fs::read_to_string(&stderr).unwrap_or_default();
+    let said = said.lines().map(str::trim).rfind(|l| !l.is_empty());
+    Err(said.map_or_else(|| format!("exit status {ended}"), str::to_string).into())
 }
 
 /// How long launchd gets to run the job. It takes milliseconds; the rest is for
@@ -466,6 +579,74 @@ mod tests {
             let group = unsafe { libc::getpgid(pid) };
             assert!(group == pid || !launched.is_running(), "its own group");
         }
+    }
+
+    /// Launches the way launchd's job does, without launchd: not as a child
+    /// this process has to reap.
+    #[cfg(unix)]
+    struct Direct;
+
+    #[cfg(unix)]
+    impl LoginSession for Direct {
+        fn manager(&self) -> SessionManager {
+            SessionManager::Other("Background".into())
+        }
+        fn user_at_screen(&self) -> bool {
+            true
+        }
+        fn launch(&self, what: &LoginLaunch) -> Result<Launched, String> {
+            let mut cmd = Command::new(&what.exe);
+            platform::new_process_group(&mut cmd);
+            let mut child = cmd
+                .args(&what.args)
+                .stderr(std::fs::File::create(what.stderr.as_ref().unwrap()).unwrap())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let pid = child.id();
+            std::thread::spawn(move || child.wait());
+            Ok(Launched { pid })
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_sh(script: &str, limit: Duration) -> Result<(), RunError> {
+        let what = LoginLaunch {
+            exe: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into(), "sh".into(), "a b".into()],
+            env: BTreeMap::new(),
+            stderr: None,
+        };
+        run(&Direct, &what, limit)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_waits_for_the_end_and_reports_how_it_went() {
+        let limit = Duration::from_secs(60);
+        assert_eq!(run_sh("sleep 0.1; [ \"$1\" = 'a b' ]", limit), Ok(()));
+        let err = run_sh("echo noise >&2; echo 'Error: no such folder' >&2; echo >&2; exit 1", limit);
+        assert_eq!(err, Err("Error: no such folder".to_string().into()));
+        assert_eq!(run_sh("exit 7", limit), Err("exit status 7".to_string().into()));
+        let killed = run_sh("kill -9 $PPID", limit).unwrap_err();
+        assert!(killed.cut_short && killed.why.contains("stopped"), "{killed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_past_its_limit_is_killed() {
+        let dir = private_temp_dir().unwrap();
+        let pid_file = dir.join("pid");
+        let _cleanup = JobCleanup { dir: dir.clone(), pid_file: pid_file.clone() };
+        // The limit starts with the launch, so leave time to write the pid.
+        let script = format!("echo $$ >'{}'; exec sleep 300", pid_file.display());
+        let err = run_sh(&script, Duration::from_secs(3)).unwrap_err();
+        assert!(err.cut_short && err.why.contains("within 3s"), "{err:?}");
+        let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let start = Instant::now();
+        while platform::pid_alive(pid) && start.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!platform::pid_alive(pid), "what it ran is gone too");
     }
 
     #[cfg(not(target_os = "macos"))]
