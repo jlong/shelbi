@@ -10,8 +10,12 @@
 //! both share). The outcomes are classified as the hub's own remote
 //! workspace attach classifies them (`session_connect::classify_remote`):
 //!
-//! - the channel is down, or drops mid-attach: [`ConnectFailure::Unreachable`],
-//!   so the pane keeps reconnecting (the session may well still be running);
+//! - the channel is down, or drops at any point of the attach
+//!   ([`shelbi_client::link_lost`]): [`ConnectFailure::Unreachable`], so the
+//!   pane keeps reconnecting (the session may well still be running);
+//! - the session's stream closes under the attach while the channel stays up
+//!   (it just ended, or the far side lost its own link to it):
+//!   [`ConnectFailure::Starting`], so the far side is asked again, and says;
 //! - a workspace agent with no session: [`ConnectFailure::Idle`];
 //! - a content session (editor, diff, shell) not registered yet:
 //!   [`ConnectFailure::Starting`], since the client just asked the far daemon
@@ -66,7 +70,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use shelbi_client::{ClientError, Connection};
+use shelbi_client::{link_lost, ClientError, Connection};
 use shelbi_proto::capability;
 
 use super::{
@@ -79,6 +83,7 @@ use crate::panes::remote::{FarMenu, FarPlace, FarProbe, PaneReply, PaneRequest, 
 use crate::panes::{PaneId, PaneLaunch};
 use crate::launch::remote::{RemoteConnector, RemoteError, RemoteSession};
 use crate::source::remote::RelayLink;
+use crate::source::wire::AskError;
 
 /// The reason a pane shows while its host's channel is down.
 pub const CONNECTION_LOST: &str = "The connection was lost.";
@@ -171,13 +176,16 @@ fn second_hop(
     target: &SessionRef,
     miss: ConnectFailure,
 ) -> Result<Connected, ConnectFailure> {
-    use crate::source::ProjectSource;
     let Some(workspace) = target.workspace() else {
         return Err(miss);
     };
     let source = crate::source::remote::RemoteSource::new(project, link.clone());
-    match source.workspace_details(workspace) {
+    match source.ask_workspace(workspace) {
         Ok(details) if details.is_remote => attach_through(&*link, project, target, &details.machine),
+        // Whether it runs elsewhere is still to be asked.
+        Err(AskError::Link(error)) if link_lost(&error, link.silent_for()) => {
+            Err(ConnectFailure::Unreachable(CONNECTION_LOST.to_string()))
+        }
         _ => Err(miss),
     }
 }
@@ -227,17 +235,25 @@ pub fn attach_through(
                 }
             })
         }
-        Err(other) => return Err(relay_failure(host, &want, other)),
+        Err(other) => return Err(relay_failure(link, &want, other)),
     };
-    connect_stream(stream, host, &want)
+    connect_stream(stream, link, &want)
 }
 
-/// `error` from the relay as a connect failure: the channel going away is
-/// [`ConnectFailure::Unreachable`] (keep reconnecting), anything else a
+/// `error` attaching to `want` over `link` as a connect failure: the channel
+/// going away is [`ConnectFailure::Unreachable`] (keep reconnecting), the
+/// session's stream closing on its own [`ConnectFailure::Starting`] (ask the
+/// far side again: only it knows whether the session ended), anything else a
 /// message naming what was being attached.
-fn relay_failure(host: &str, want: &str, error: ClientError) -> ConnectFailure {
+fn relay_failure(link: &dyn RelayLink, want: &str, error: ClientError) -> ConnectFailure {
+    if link_lost(&error, link.silent_for()) {
+        return ConnectFailure::Unreachable(CONNECTION_LOST.to_string());
+    }
+    let host = link.host();
     match error {
-        ClientError::RelayUnreachable => ConnectFailure::Unreachable(CONNECTION_LOST.to_string()),
+        ClientError::UnexpectedEof | ClientError::ReaderGone => {
+            ConnectFailure::Starting(format!("session `{want}` on `{host}` closed the connection"))
+        }
         other => ConnectFailure::Message(format!("attaching to `{want}` on `{host}`: {other}")),
     }
 }
@@ -247,7 +263,7 @@ fn relay_failure(host: &str, want: &str, error: ClientError) -> ConnectFailure {
 pub fn attach_over(link: &dyn RelayLink, project: &str, target: &SessionRef) -> Result<Connected, ConnectFailure> {
     let host = link.host();
     let want = discovery_name(project, target);
-    let sessions = link.list_sessions().map_err(|e| relay_failure(host, &want, e))?;
+    let sessions = link.list_sessions().map_err(|e| relay_failure(link, &want, e))?;
     let Some(session) = sessions.iter().find(|s| s.alive && s.name == want) else {
         let exited = sessions.iter().any(|s| s.name == want);
         return Err(match target {
@@ -274,7 +290,7 @@ pub fn attach_over(link: &dyn RelayLink, project: &str, target: &SessionRef) -> 
 /// replay. A name not live yet is [`ConnectFailure::Starting`]; one that
 /// exited, a message. Blocking.
 pub fn attach_named_over(link: &dyn RelayLink, name: &str) -> Result<Connected, ConnectFailure> {
-    let sessions = link.list_sessions().map_err(|e| relay_failure(link.host(), name, e))?;
+    let sessions = link.list_sessions().map_err(|e| relay_failure(link, name, e))?;
     let Some(session) = sessions.iter().find(|s| s.alive && s.name == name) else {
         return Err(if sessions.iter().any(|s| s.name == name) {
             ConnectFailure::Message(no_live_session_error(name, None))
@@ -287,22 +303,25 @@ pub fn attach_named_over(link: &dyn RelayLink, name: &str) -> Result<Connected, 
 
 /// Open far session `short_id` (named `want`) and attach with a replay.
 fn attach_stream(link: &dyn RelayLink, short_id: &str, want: &str) -> Result<Connected, ConnectFailure> {
-    let host = link.host();
     let stream = link
         .open_session(short_id)
-        .map_err(|e| relay_failure(host, want, e))?;
-    connect_stream(stream, host, want)
+        .map_err(|e| relay_failure(link, want, e))?;
+    connect_stream(stream, link, want)
 }
 
-/// Connect over an open relay `stream` to `want` and attach with a replay.
-fn connect_stream(stream: shelbi_client::RelayStream, host: &str, want: &str) -> Result<Connected, ConnectFailure> {
+/// Connect over `stream`, open on `link` to `want`, and attach with a replay.
+fn connect_stream(
+    stream: shelbi_client::RelayStream,
+    link: &dyn RelayLink,
+    want: &str,
+) -> Result<Connected, ConnectFailure> {
     let (conn, events) =
-        Connection::connect(Box::new(stream), None, capability::ALL).map_err(|e| relay_failure(host, want, e))?;
+        Connection::connect(Box::new(stream), None, capability::ALL).map_err(|e| relay_failure(link, want, e))?;
     let size = match conn.info() {
         Ok(info) => GridSize::new(info.cols.max(1), info.rows.max(1)),
         Err(_) => GridSize::new(80, 24),
     };
-    conn.attach(None).map_err(|e| relay_failure(host, want, e))?;
+    conn.attach(None).map_err(|e| relay_failure(link, want, e))?;
     Ok(Connected { conn, events, size })
 }
 
@@ -430,12 +449,15 @@ impl RemotePaneError {
 /// `error` opening a pane stream (or the pane target) as a
 /// [`RemotePaneError`]. A relay that refuses to open the `pane` service at
 /// all has none: it is as unsupported as one too old to be asked.
-fn pane_open_error(host: &str, error: ClientError) -> RemotePaneError {
+fn pane_open_error(link: &dyn RelayLink, error: ClientError) -> RemotePaneError {
+    if link_lost(&error, link.silent_for()) {
+        return RemotePaneError::Unreachable(CONNECTION_LOST.to_string());
+    }
+    let host = link.host();
     match error {
         ClientError::RelayPanesUnsupported { .. } | ClientError::RelayServicesUnsupported { .. } => {
             RemotePaneError::Unsupported { host: host.to_string() }
         }
-        ClientError::RelayUnreachable => RemotePaneError::Unreachable(CONNECTION_LOST.to_string()),
         other => RemotePaneError::Failed(format!("{host}: {other}")),
     }
 }
@@ -449,13 +471,13 @@ fn pane_call(link: &dyn RelayLink, project: &str, request: &PaneRequest) -> Resu
         })
         .map_err(|e| match e {
             ClientError::Relay(_) => RemotePaneError::Unsupported { host: host.to_string() },
-            other => pane_open_error(host, other),
+            other => pane_open_error(link, other),
         })?;
-    let mut stream = shelbi_client::QueryStream::new(stream).map_err(|e| pane_open_error(host, e))?;
+    let mut stream = shelbi_client::QueryStream::new(stream).map_err(|e| pane_open_error(link, e))?;
     let payload = serde_json::to_vec(request).map_err(|e| RemotePaneError::Failed(e.to_string()))?;
     let answer = stream.call(&payload).map_err(|e| match e {
         ClientError::UnexpectedEof => RemotePaneError::Unreachable(CONNECTION_LOST.to_string()),
-        other => pane_open_error(host, other),
+        other => pane_open_error(link, other),
     })?;
     serde_json::from_slice(&answer).map_err(|e| RemotePaneError::Failed(format!("{host} answered a pane request oddly: {e}")))
 }
@@ -535,11 +557,10 @@ pub fn attach_pane_over(
     id: &PaneId,
     fresh: bool,
 ) -> Result<Connected, ConnectFailure> {
-    let host = link.host();
     let target = SessionRef::Pane(id.clone());
     let want = discovery_name(project, &target);
     let stream = open_pane_session(link, project, &target, &want, fresh)?;
-    connect_stream(stream, host, &want)
+    connect_stream(stream, link, &want)
 }
 
 /// Why a pane's session stream didn't open.
@@ -562,7 +583,7 @@ fn pane_stream(
     };
     link.open_service(service).map_err(|e| match e {
         ClientError::Relay(error) => PaneStreamError::Far(shelbi_proto::SessionOpenError::from_wire(&error)),
-        other => PaneStreamError::Link(pane_open_error(link.host(), other)),
+        other => PaneStreamError::Link(pane_open_error(link, other)),
     })
 }
 
@@ -614,7 +635,7 @@ pub fn end_pane_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> Result
         Err(PaneStreamError::Link(error)) => return Err(error),
     };
     let (conn, _events) =
-        Connection::connect(Box::new(stream), None, capability::ALL).map_err(|e| pane_open_error(host, e))?;
+        Connection::connect(Box::new(stream), None, capability::ALL).map_err(|e| pane_open_error(link, e))?;
     conn.kill(Some(super::pane::HANGUP))
         .map_err(|e| RemotePaneError::Failed(format!("ending `{want}` on `{host}`: {e}")))
 }

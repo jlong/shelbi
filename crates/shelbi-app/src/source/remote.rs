@@ -230,6 +230,15 @@ macro_rules! take {
 }
 
 impl RemoteSource {
+    /// [`ProjectSource::workspace_details`], with why it couldn't be asked.
+    pub(crate) fn ask_workspace(&self, ws: &str) -> Result<WorkspaceDetails, AskError> {
+        let query = Query::WorkspaceDetails {
+            project: self.name(),
+            workspace: ws.to_string(),
+        };
+        take!(self.ask(query), Answer::WorkspaceDetails).map(|details| *details)
+    }
+
     /// The first page of closed issues, or the user's Retry of it.
     fn history(&self, retry: bool) -> Result<ClosedPage, String> {
         let query = Query::ClosedPage {
@@ -371,13 +380,7 @@ impl ProjectSource for RemoteSource {
     }
 
     fn workspace_details(&self, ws: &str) -> Result<WorkspaceDetails, String> {
-        let query = Query::WorkspaceDetails {
-            project: self.name(),
-            workspace: ws.to_string(),
-        };
-        take!(self.ask(query), Answer::WorkspaceDetails)
-            .map(|details| *details)
-            .map_err(|e| self.text(e))
+        self.ask_workspace(ws).map_err(|e| self.text(e))
     }
 
     fn review_open_target(&self, task: &str) -> Result<ReviewOpenTarget, String> {

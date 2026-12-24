@@ -25,10 +25,12 @@ use std::time::{Duration, Instant};
 
 use shelbi_app::launch::link::HostLink;
 use shelbi_app::launch::remote::{FakeRemote, RemoteConnector, RemoteError, RemoteSession};
-use shelbi_app::session::remote::{RemoteSessionConnector, CONNECTION_LOST};
+use shelbi_app::panes::remote::{PaneReply, PaneRequest};
+use shelbi_app::panes::{LaunchKind, PaneId, PaneLaunch};
+use shelbi_app::session::remote::{RemotePaneConnector, RemoteSessionConnector, CONNECTION_LOST};
 use shelbi_app::session::{
-    reconnecting_notice, ConnectFailure, Connected, Connector, ReconnectController, ReconnectPolicy,
-    Relauncher, ReviewRelauncher, SessionRef, WorkspaceContentRelauncher,
+    reconnecting_notice, retry_connect, ConnectFailure, Connected, Connector, GridSize, ReconnectController,
+    ReconnectPolicy, Relauncher, RetryPolicy, ReviewRelauncher, SessionRef, WorkspaceContentRelauncher,
 };
 use shelbi_app::source::remote::{ChannelLink, RelayLink};
 use shelbi_app::source::ProjectLink;
@@ -37,7 +39,7 @@ use shelbi_proto::control::{
     self, ClientMsg, RelaunchPane, ReviewRole, ReviewSessionOp, ServerMsg, StateWrite, WorkspaceSessionOp,
     CONTROL_PROTOCOL_VERSION,
 };
-use shelbi_proto::capability;
+use shelbi_proto::{capability, RelayFrame};
 use shelbi_session::layout::SessionPaths;
 use shelbi_session::RunArgs;
 
@@ -68,6 +70,117 @@ struct Far {
     query: Option<shelbi_client::QueryHandler>,
     /// The far relay's `session` service, when a test offers one.
     sessions: Option<shelbi_client::SessionOpener>,
+    /// The far relay's `pane` service, when a test answers one.
+    pane: Option<shelbi_client::PaneHandler>,
+}
+
+/// Which end of a relay channel is about to send a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// This machine: a request.
+    Near,
+    /// The far relay: an answer.
+    Far,
+}
+
+/// What to do instead of sending the frame a [`Midway`] picked.
+enum Then {
+    /// The link goes down under it, as an SSH drop does.
+    Cut,
+    /// Run this first, then send it: the link is fine.
+    Run(Box<dyn FnOnce() + Send>),
+}
+
+/// The next thing to happen partway through an exchange: at the frame `end`
+/// sends after `skip` others (hellos, pings and closes don't count). It
+/// happens once, on whichever channel sharing it gets there first, so a host
+/// link has its own ([`Far::link_with`]): a channel an earlier attach left
+/// behind can still be sending.
+type Midway = Arc<Mutex<Option<(End, usize, Then)>>>;
+
+fn arm(midway: &Midway, end: End, skip: usize, then: Then) {
+    *midway.lock().unwrap() = Some((end, skip, then));
+}
+
+/// Whether what was armed has happened, disarming it.
+fn happened(midway: &Midway) -> bool {
+    midway.lock().unwrap().take().is_none()
+}
+
+/// The write half of one end of a relay channel, which a [`Midway`] acts on.
+struct Wire {
+    end: End,
+    to: UnixStream,
+    midway: Midway,
+    broken: bool,
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let counts = matches!(
+            RelayFrame::decode(buf),
+            Ok((frame, _)) if !matches!(
+                frame,
+                RelayFrame::Hello { .. } | RelayFrame::Ping | RelayFrame::Pong | RelayFrame::Close { .. }
+            )
+        );
+        let mut now = None;
+        if counts && !self.broken {
+            let mut midway = self.midway.lock().unwrap();
+            match midway.as_mut() {
+                Some((end, skip, _)) if *end == self.end => match skip.checked_sub(1) {
+                    Some(left) => *skip = left,
+                    None => now = midway.take().map(|(_, _, then)| then),
+                },
+                _ => {}
+            }
+        }
+        match now {
+            Some(Then::Cut) => {
+                self.broken = true;
+                let to = self.to.try_clone()?;
+                match self.end {
+                    End::Far => to.shutdown(Shutdown::Both)?,
+                    // `ssh` is gone, and this end finds out by writing to it
+                    // before it reads that its output ended.
+                    End::Near => drop(std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let _ = to.shutdown(Shutdown::Both);
+                    })),
+                }
+            }
+            Some(Then::Run(run)) => run(),
+            None => {}
+        }
+        if self.broken {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.to.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
+/// A relay serving `root` and `services` over a fresh socket pair, and the
+/// channel to it. `channels` keeps its near end, to cut it.
+fn relay(
+    root: PathBuf,
+    services: RelayServices,
+    channels: &Mutex<Vec<UnixStream>>,
+    midway: &Midway,
+) -> RelayChannel {
+    let (near, far) = UnixStream::pair().unwrap();
+    let wire = |end, to| Box::new(Wire { end, to, midway: midway.clone(), broken: false });
+    let (far_read, far) = (far.try_clone().unwrap(), wire(End::Far, far));
+    std::thread::spawn(move || {
+        let _ = shelbi_client::serve_relay_with(Box::new(far_read), far, &root, services);
+    });
+    channels.lock().unwrap().push(near.try_clone().unwrap());
+    let near_read = near.try_clone().unwrap();
+    RelayChannel::new(Box::new(near_read), wire(End::Near, near)).unwrap()
 }
 
 impl Far {
@@ -90,6 +203,7 @@ impl Far {
             control: None,
             query: None,
             sessions: None,
+            pane: None,
         }
     }
 
@@ -135,15 +249,18 @@ impl Far {
     }
 
     /// Opens a relay to the far machine over a fresh socket pair, refusing
-    /// the next [`Far::go_down`] opens as unreachable.
-    fn opener(&self) -> impl Fn(&str) -> Result<Arc<dyn RelayLink>, RemoteError> + Send + Sync + 'static {
-        let (root, channels, down, control, query, sessions) = (
+    /// the next [`Far::go_down`] opens as unreachable. `midway` acts on the
+    /// channels it opens.
+    fn opener(&self, midway: &Midway) -> impl Fn(&str) -> Result<Arc<dyn RelayLink>, RemoteError> + Send + Sync + 'static {
+        let (root, channels, down, control, query, sessions, pane, midway) = (
             self.root.clone(),
             self.channels.clone(),
             self.down.clone(),
             self.control.clone(),
             self.query.clone(),
             self.sessions.clone(),
+            self.pane.clone(),
+            midway.clone(),
         );
         move |host: &str| {
             if down.load(Ordering::SeqCst) > 0 {
@@ -153,28 +270,26 @@ impl Far {
                     reason: "Network is unreachable".into(),
                 });
             }
-            let (near, far) = UnixStream::pair().unwrap();
-            let far_read = far.try_clone().unwrap();
             let services = RelayServices {
                 control_socket: control.clone(),
                 query: query.clone(),
                 session: sessions.clone(),
+                pane: pane.clone(),
                 ..RelayServices::default()
             };
-            let root = root.clone();
-            std::thread::spawn(move || {
-                let _ = shelbi_client::serve_relay_with(Box::new(far_read), Box::new(far), &root, services);
-            });
-            channels.lock().unwrap().push(near.try_clone().unwrap());
-            let near_read = near.try_clone().unwrap();
-            let channel = RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap();
+            let channel = relay(root.clone(), services, &channels, &midway);
             Ok(Arc::new(ChannelLink::new(host, channel)) as Arc<dyn RelayLink>)
         }
     }
 
     /// A host link to the far machine (no pause between reopen attempts).
     fn link(&self) -> Arc<HostLink> {
-        Arc::new(HostLink::new(HOST, self.opener()).with_pause(Duration::ZERO))
+        self.link_with(&Midway::default())
+    }
+
+    /// [`Far::link`], whose channels, and no others, `midway` acts on.
+    fn link_with(&self, midway: &Midway) -> Arc<HostLink> {
+        Arc::new(HostLink::new(HOST, self.opener(midway)).with_pause(Duration::ZERO))
     }
 
     /// The next `n` opens find the host unreachable.
@@ -773,6 +888,8 @@ struct ThirdMachine {
     /// How many opens to refuse as unreachable before opening again.
     down: AtomicUsize,
     opens: AtomicUsize,
+    /// What happens partway through an exchange with this machine.
+    midway: Midway,
 }
 
 impl ThirdMachine {
@@ -803,15 +920,7 @@ impl shelbi_orchestrator::remote_session::RemoteSsh for ThirdMachine {
             return Err(shelbi_core::Error::Other("Network is unreachable".into()).into());
         }
         self.opens.fetch_add(1, Ordering::SeqCst);
-        let (near, far) = UnixStream::pair().unwrap();
-        let far_read = far.try_clone().unwrap();
-        let root = self.root.clone();
-        std::thread::spawn(move || {
-            let _ = shelbi_client::serve_relay(Box::new(far_read), Box::new(far), &root);
-        });
-        self.channels.lock().unwrap().push(near.try_clone().unwrap());
-        let near_read = near.try_clone().unwrap();
-        let channel = RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap();
+        let channel = relay(self.root.clone(), RelayServices::default(), &self.channels, &self.midway);
         Ok(shelbi_orchestrator::remote_session::RelayHandle::new(channel, Box::new(())))
     }
 }
@@ -850,6 +959,7 @@ fn two_hop_far() -> (Far, Seam) {
         channels: Mutex::default(),
         down: AtomicUsize::new(0),
         opens: AtomicUsize::new(0),
+        midway: Midway::default(),
     });
     std::fs::create_dir_all(&third.root).unwrap();
     shelbi_orchestrator::remote_session::set_test_seam(Some(third.clone()));
@@ -871,7 +981,6 @@ fn start_on_third(far: &mut Far, seam: &Seam, name: &str, script: &str) {
 
 /// Reconnect `target` as a pane does after its stream ended, collecting the
 /// shared notice for each attempt, until it attaches.
-#[cfg(unix)]
 fn reconnect(connector: &dyn Connector, target: &SessionRef) -> (Connected, Vec<String>) {
     let policy = ReconnectPolicy {
         first_backoff: Duration::from_millis(20),
@@ -1059,4 +1168,225 @@ fn new_task_hands_the_write_up_to_the_far_orchestrator() {
     assert_eq!(created.write_up, WriteUp::Requested, "the far orchestrator is running");
     // The write-up was typed into the far orchestrator, not a local one.
     read_until(&events, "Please write up issue 42");
+}
+
+// --- a link that drops partway through an attach ---------------------------
+
+/// Attach `target` with the link cut at each frame of the exchange in turn,
+/// from both ends, on a fresh link each time. Every cut has to leave the pane
+/// reconnecting, and back on the session that showed `marker` once the link
+/// is. `exchange` is how many frames each end sends in one attach.
+fn survives_a_cut_anywhere(
+    far: &Far,
+    connector: &dyn Fn(Arc<HostLink>) -> Box<dyn Connector>,
+    target: &SessionRef,
+    marker: &str,
+    (near, answers): (usize, usize),
+) {
+    let mut wrong = Vec::new();
+    for (end, frames) in [(End::Near, near), (End::Far, answers)] {
+        for skip in 0..frames {
+            let midway = Midway::default();
+            let connector = connector(far.link_with(&midway));
+            arm(&midway, end, skip, Then::Cut);
+            let outcome = connector.connect(PROJECT, target);
+            assert!(happened(&midway), "{end:?} sends fewer than {} frames", skip + 1);
+            match outcome {
+                Err(ConnectFailure::Unreachable(reason)) => assert_eq!(reason, CONNECTION_LOST),
+                other => {
+                    wrong.push(format!("{end:?} frame {}: {}", skip + 1, described(other)));
+                    continue;
+                }
+            }
+            let (resumed, _) = reconnect(&*connector, target);
+            read_until(&resumed.events.into_inner(), marker);
+        }
+        // Nothing of the attach is left to cut.
+        let midway = Midway::default();
+        let connector = connector(far.link_with(&midway));
+        arm(&midway, end, frames, Then::Cut);
+        let attached = connector
+            .connect(PROJECT, target)
+            .unwrap_or_else(|e| panic!("{end:?} sends more than {frames} frames: {e:?}"));
+        // Only the replay follows. Wait for it, or for the cut in its place,
+        // so nothing of this attach is still on its way.
+        let events = attached.events.into_inner();
+        if happened(&midway) {
+            read_to_end(&events);
+        } else {
+            read_until(&events, marker);
+        }
+    }
+    assert!(wrong.is_empty(), "a cut link should leave the pane reconnecting, but:\n{}", wrong.join("\n"));
+}
+
+/// What a connect came to, for a failed assertion.
+fn described(outcome: Result<Connected, ConnectFailure>) -> String {
+    match outcome {
+        Ok(_) => "it attached, as if its link were never cut".into(),
+        Err(e) => format!("it failed with {e:?}"),
+    }
+}
+
+/// Say something in the session named `name`, so a replay of it can be told
+/// from a new session's screen.
+fn mark(far: &Far, target: &SessionRef, marker: &str) {
+    let connector = RemoteSessionConnector::new(far.link(), session(), healthy());
+    let (pane, events) = attach(&connector, target);
+    pane.conn.input(format!("{marker}\n").as_bytes()).unwrap();
+    read_until(&events, marker);
+}
+
+#[test]
+fn a_link_cut_partway_through_an_attach_reconnects_to_the_same_session() {
+    let mut far = Far::new();
+    far.start("demo/orch", "printf 'orch ready\\n'; exec cat");
+    mark(&far, &SessionRef::Orchestrator, "said-before-the-cut");
+    // List, open, hello, info; then the attach, whose answer is live output.
+    survives_a_cut_anywhere(
+        &far,
+        &|link| Box::new(RemoteSessionConnector::new(link, session(), healthy())),
+        &SessionRef::Orchestrator,
+        "said-before-the-cut",
+        (5, 4),
+    );
+}
+
+const PANE: &str = "k3v7q2xa";
+
+/// A far machine with a split pane's session running, whose relay answers
+/// `session` as the real one does, and `pane` with that session.
+fn far_with_a_pane() -> (Far, SessionRef) {
+    let mut far = Far::new();
+    write_far_project(&far);
+    far.sessions = Some(shelbi_orchestrator::session_connect::relay_opener());
+    let name = format!("{PROJECT}/pane/{PANE}");
+    far.start(&name, "printf 'pane ready\\n'; exec cat");
+    far.pane = Some(Arc::new(move |_, request, reply| {
+        let request: PaneRequest = serde_json::from_slice(request).unwrap();
+        assert!(matches!(request, PaneRequest::Ensure { .. }), "{request:?}");
+        reply(serde_json::to_vec(&PaneReply::Ensured { name: name.clone(), spawned: false }).unwrap());
+    }));
+    (far, SessionRef::Pane(PaneId::parse(PANE).unwrap()))
+}
+
+#[test]
+fn a_link_cut_partway_through_a_shell_s_attach_reconnects_to_the_same_shell() {
+    let (far, target) = far_with_a_pane();
+    let id = || PaneId::parse(PANE).unwrap();
+    let sessions = |link| Arc::new(RemoteSessionConnector::new(link, session(), healthy()));
+    // Asked for: the `pane` service's open and request come first.
+    survives_a_cut_anywhere(
+        &far,
+        &|link| {
+            let launch = PaneLaunch { kind: LaunchKind::Shell, dir: std::env::temp_dir() };
+            Box::new(RemotePaneConnector::attach_or_spawn(sessions(link), id(), launch, GridSize::new(80, 24)))
+        },
+        &target,
+        "pane ready",
+        (6, 5),
+    );
+    // Restored: the session's open, hello and info.
+    survives_a_cut_anywhere(
+        &far,
+        &|link| Box::new(RemotePaneConnector::attach_only(sessions(link), id())),
+        &target,
+        "pane ready",
+        (4, 3),
+    );
+}
+
+const QUICK: RetryPolicy = RetryPolicy { deadline: WAIT, backoff: Duration::from_millis(10) };
+
+/// The session ends while a pane is attaching to it, with the link up: the
+/// far machine is asked again, and says so.
+#[test]
+fn a_session_that_ends_partway_through_an_attach_says_it_ended() {
+    let mut far = Far::new();
+    far.start("demo/ws/alpha", "printf 'alpha ready\\n'; exec cat");
+    let (sock, root) = (far.sockets[0].clone(), far.root.clone());
+    let midway = Midway::default();
+    let link = far.link_with(&midway);
+    let connector = RemoteSessionConnector::new(link.clone(), session(), healthy());
+    // As the relay says it opened the session's stream.
+    let end = move || {
+        let (conn, _events) = Connection::open(&sock, None, capability::ALL).unwrap();
+        conn.kill(Some(9)).unwrap();
+        until("the session to end", || shelbi_client::list(&root).unwrap().iter().all(|s| !s.alive).then_some(()));
+    };
+    arm(&midway, End::Far, 1, Then::Run(Box::new(end)));
+    let outcome = retry_connect(&connector, PROJECT, &SessionRef::Workspace("alpha".into()), QUICK);
+    assert!(happened(&midway));
+    match outcome {
+        Err(ConnectFailure::Message(m)) => assert_eq!(m, "no live session `demo/ws/alpha`"),
+        other => panic!("expected the session's end, got {:?}", other.map(drop)),
+    }
+    assert!(link.is_up(), "only the session ended");
+}
+
+// Moves a live session's directory, which Windows refuses while its files are open.
+#[cfg(unix)]
+#[test]
+fn a_two_hop_attach_cut_on_either_hop_still_reaches_the_session() {
+    let (mut far, seam) = two_hop_far();
+    start_on_third(&mut far, &seam, "w-gamma/ws/agent", "printf 'gamma ready\\n'; exec cat");
+    let target = SessionRef::Workspace("gamma".into());
+    // This machine's hop: the far list, whose workspace it is, then the
+    // session through the far side.
+    survives_a_cut_anywhere(
+        &far,
+        &|link| Box::new(RemoteSessionConnector::new(link, session(), healthy())),
+        &target,
+        "gamma ready",
+        (7, 6),
+    );
+    // The far side's hop, while this machine's link stays up. The far relay
+    // replaces it for a stream that didn't open; one that closes later is
+    // asked for again. (One lost past its hello has attached: that pane's
+    // stream ends, and it reconnects as after any drop.)
+    for skip in 0..3 {
+        let link = far.link();
+        let connector = RemoteSessionConnector::new(link.clone(), session(), healthy());
+        arm(&seam.0.midway, End::Far, skip, Then::Cut);
+        let attached = retry_connect(&connector, PROJECT, &target, QUICK);
+        assert!(happened(&seam.0.midway), "the far hop answers fewer than {} times", skip + 1);
+        let attached = attached.unwrap_or_else(|e| panic!("cut at the far hop's answer {}: {e:?}", skip + 1));
+        read_until(&attached.events.into_inner(), "gamma ready");
+        assert_eq!(link.opens(), 1, "this machine's link never dropped");
+    }
+}
+
+/// The hub's own panes on its other machines (the TUI's, and a desktop
+/// window's on this machine) attach through `remote_session`.
+// Moves a live session's directory, which Windows refuses while its files are open.
+#[cfg(unix)]
+#[test]
+fn the_hub_s_own_remote_attach_survives_a_cut_link() {
+    let (mut far, seam) = two_hop_far();
+    start_on_third(&mut far, &seam, "w-gamma/ws/agent", "printf 'gamma ready\\n'; exec cat");
+    let target = SessionRef::Workspace("gamma".into());
+    let connect = || shelbi_orchestrator::session_connect::connect(PROJECT, &target);
+    let attached = connect().expect("it attaches, and the relay stays open");
+    read_until(&attached.events.into_inner(), "gamma ready");
+    let mut wrong = Vec::new();
+    for (end, frames) in [(End::Near, 5), (End::Far, 4)] {
+        for skip in 0..frames {
+            // The machine doesn't answer again: unreachable, so a client
+            // keeps trying. Then it does, and the same attach goes through a
+            // cut on its own.
+            for down in [1, 0] {
+                arm(&seam.0.midway, end, skip, Then::Cut);
+                seam.0.down.store(down, Ordering::SeqCst);
+                let outcome = connect();
+                assert!(happened(&seam.0.midway), "{end:?} sends fewer than {} frames", skip + 1);
+                seam.0.down.store(0, Ordering::SeqCst);
+                match outcome {
+                    Err(ConnectFailure::Unreachable(_)) if down == 1 => {}
+                    Ok(attached) if down == 0 => drop(read_until(&attached.events.into_inner(), "gamma ready")),
+                    other => wrong.push(format!("{end:?} frame {}, down {down}: {}", skip + 1, described(other))),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "a cut link should be reconnected, or reported as unreachable, but:\n{}", wrong.join("\n"));
 }
