@@ -4,9 +4,9 @@
 
 A tab can be split into panes, the way tmux, iTerm, Ghostty and Zellij split a window: **Split Right** puts a new pane beside the focused one, **Split Down** puts it below. Both apps get it in the same batch, over one shared layout model in `shelbi-app`: the desktop app (gpui) and the terminal TUI (ratatui).
 
-Every new pane is its own daemon session. After a split, the command palette opens a **load menu** for the new pane: **Shell**, **Editor**, **Runner ›** (the coding CLIs) and **Agent ›** (the project's Shelbi agents). Whatever is picked starts in the focused pane's current directory. Panes can be focused, resized, swapped, zoomed and equalized from the palette, from keys, and with the mouse. A tab's layout is saved. After Shelbi quits and reopens (or the hub restarts), each pane reattaches to its session if it is still running. A pane whose session is gone says so and offers **Relaunch**.
+Every new pane is its own daemon session. After a split, the command palette opens a **load menu** for the new pane: **Shell**, **Editor**, **Runner ›** (the coding CLIs) and **Agent ›** (the project's Shelbi agents). Whatever is picked starts in the focused pane's current directory. Panes can be focused, resized, swapped, zoomed and equalized from the palette, from keys, and with the mouse. Every page's layout is saved. After Shelbi quits and reopens (or the hub restarts), each pane reattaches to its session if it is still running. A pane whose session is gone says so and offers **Relaunch**.
 
-A project tab's existing content (the orchestrator chat, the board, a workspace, a review, docs, settings) stays where it is. It becomes one special pane in the tree, the **main pane**, so navigation keeps working exactly as it does today. Splits only add terminal panes beside it.
+A project tab's existing content (the orchestrator chat, the board, a workspace, a review, docs, settings) stays where it is. It becomes one special pane in the tree, the **main pane**, so navigation keeps working. Splits add terminal panes beside it, on the page they were opened on: each item of the sidebar has a layout of its own (2.1).
 
 This plan is the audit, the model, the decision for each edge case, and the subtasks. Nothing in it is built yet.
 
@@ -17,7 +17,7 @@ From the task, plus one change John made after dispatch:
 - **Surface: both apps in this batch.** The desktop app and the TUI share one split model and run the same commands.
 - **The load menu has two top-level submenus, Runner and Agent** (John, after dispatch; this replaces the task's "both kinds, grouped" Agent submenu). The menu is: **Shell**, **Editor**, **Runner ›** (the coding CLIs Shelbi knows: Claude Code, Codex, OpenCode, Grok, Antigravity, Pi, and any generic runner the project configures) and **Agent ›** (the project's Shelbi agents: developer, review, qa and custom agents, launched with their instructions). They are separate choices, not two sections of one submenu.
 - **Persistence: restore live sessions.** Every pane is a daemon session, as a tab is today. After quitting and reopening Shelbi, or after a hub restart, a tab's split layout and pane sizes come back and each pane reattaches to its running session. A pane whose session is gone says so and offers to relaunch it. It never just disappears.
-- **Splits belong to the page, not the tab** (2026-12-24). A split opened in the Orchestrator shows only there; Issues, Changelog, each workspace and each review have their own layout. This replaces the "one layout per tab" rule in 2.4 and 7.2. Issue: `splits-per-page`.
+- **Splits belong to the page, not the tab** (2026-12-24). A split opened in the Orchestrator shows only there; Issues, Changelog, each workspace and each review have their own layout. This replaced the "one layout per tab" rule. 2.1, 2.4 and 7.2 say how it works. Issue: `splits-per-page`.
 
 ## 1. Audit: how tabs, sessions and panes work today
 
@@ -105,7 +105,7 @@ pub struct Layout {
 
 pub struct Pane { content: PaneContent }
 pub enum PaneContent {
-    Main,                                // the tab's own view (chat, board, workspace, review, docs, settings)
+    Main,                                // the page's own view (chat, board, workspace, review, docs)
     Choosing { dir: PathBuf },           // split, load menu not yet answered
     Session(PaneLaunch),
 }
@@ -117,7 +117,11 @@ pub enum LaunchKind { Shell, Editor, Runner(RunnerKey), Agent(String) }
   - The tree is normalized: no split with one child, and no split whose child has the same axis (that child is flattened into the parent).
   - Every leaf is in `panes`, and every pane is a leaf.
   - A **project tab has exactly one `Main` pane**. A **shell tab has none**.
-  - `focused` and `zoomed` are leaves. Panes are capped at `MAX_PANES` = 16 per tab.
+  - `focused` and `zoomed` are leaves. Panes are capped at `MAX_PANES` = 16 per layout: per page of a project tab, or per shell tab.
+- **A project tab has a layout per page** (`shelbi_app::panes::Page`, `splits-per-page`): the Orchestrator, Issues, Documentation, Changelog, Activity, Machines, Jobs and Reminders have one each, every workspace has its own, and so does every review or result issue. A shell tab has one layout. **Settings has none**: it shows no splits and can't be split.
+  - Moving around inside a page (another document, an open issue, a changelog entry) keeps its layout.
+  - A page's layout has one pane until its first split. Pane ids are unique across a tab's pages, since the session's name is made from them (2.2).
+  - The pane commands, Close (⌘W), zoom, Relaunch All and the limit of 16 act on the shown page's layout.
 - **The main pane can't be closed.** The other panes can, and closing the last of them puts the tab back to today's single main area. To give a terminal the whole tab, zoom it.
 - **Operations** (pure, each returns an outcome the UI renders; all unit-tested):
   - `split(dir: SplitDir, area, metrics) -> Result<PaneId, SplitRefused>`. Right is a `Row`, Down is a `Column`. The new pane goes after the focused one, splitting the focused pane's share in half. It starts as `Choosing` and takes focus.
@@ -166,13 +170,15 @@ pub enum LaunchKind { Shell, Editor, Runner(RunnerKey), Agent(String) }
   { "version": 1,
     "desktop": { "root": …, "panes": { "k3v9q2xa": { "kind": "shell", "dir": "/Users/j/src/api" }, … },
                  "focused": "k3v9q2xa", "zoomed": null },
-    "tui": { … } }
+    "desktop_pages": { "issues": { "root": … }, "workspace:alpha": { … }, "review:fix-login": { … } },
+    "tui": { … }, "tui_pages": { … } }
   ```
 
 - **Its own file, not `desktop-view.json`**, because a bad field in the window files resets every window (1.2). A bad `panes.json` falls back to one pane for that project and nothing else.
   - It has a `version`, and the writer is atomic (temp file plus rename).
   - Writes are debounced 500ms after a layout change, plus one write on quit.
-- **One layout per client per project.** A project is in one tab at a time in the desktop app (a project tabbed in one window isn't added to another, `project_tabs.rs:265-289`). The TUI shows one project at a time. So a project key is enough.
+- **A layout per page, per client** (`splits-per-page`). The Orchestrator's stays in the client's old section (`desktop`, `tui`), and every other page's is in `desktop_pages` or `tui_pages` by the page's key. So a file from before pages opens with its one layout on the Orchestrator, and an older Shelbi reading a new file sees the Orchestrator's layout and leaves the rest alone. A page back to one pane is dropped from the file.
+- **One set of layouts per client per project.** A project is in one tab at a time in the desktop app (a project tabbed in one window isn't added to another, `project_tabs.rs:265-289`). The TUI shows one project at a time. So a project key is enough.
   - Tear-off and Move to Window need nothing extra: the target window reads the same section and reattaches by stable name.
 - **Desktop shell tabs** are not projects. They are saved in `desktop-windows.json` as `WindowState.shell_tabs: Vec<SavedShellTab { index: usize, layout: SavedLayout }>` (`serde(default)`, so older builds ignore it).
   - **Behaviour change: shell tabs now come back after ⌘Q**, because their sessions are panes. A shell tab is a tab whose layout has no main pane.
@@ -182,7 +188,7 @@ pub enum LaunchKind { Shell, Editor, Runner(RunnerKey), Agent(String) }
 
 ### 2.5 Restore
 
-On opening a tab (at launch, on a tab switch, on tear-off), each session pane runs the attach-or-spawn **attach half only**:
+When a project tab first shows in a window (at launch, on tear-off), every page's layout is read and each of its session panes is looked for, so work on the whole tab covers them all. Only the shown page's panes attach. The others attach when their page shows. Each session pane runs the attach-or-spawn **attach half only**:
 
 | Session state | Pane shows |
 |---|---|
@@ -200,6 +206,7 @@ A desktop setting turns all of this off: Settings ▸ General ▸ Startup ▸ **
 
 | Action | Pane sessions |
 |---|---|
+| Going to another page or tab | Keep running: the panes detach, and attach again when their page shows |
 | Desktop ⌘Q, Detach, closing the TUI, `shelbi detach` | Keep running (**change**: ⌘Q used to SIGHUP shell tabs) |
 | Hub daemon restart | Keep running and stay attached (clients talk to session sockets directly; remote panes ride the relay's reconnect) |
 | Close Pane | That session ends (SIGHUP to its process group) |
@@ -432,19 +439,24 @@ The session answers a new **`cwd` request**: capability `cwd`, ext frames `0x8c`
 - **Shell tabs are on their window's machine too** (`remote-shells`, 2026-12-23). A shell tab opened in a window on a remote runs there, and so do its splits. A split from the main pane while it shows a workspace starts in that workspace's worktree there (it used to start in the project's checkout). After Disconnect and a new connection, panes attach over the new link.
 - **No pane on a different machine from its tab.** Recommended, and the switcher plan's invariant says why: a window is on one machine, and every tab in its bar is on the machine the switcher names. A pane from another machine would put two machines' sessions in one tab, with two links to keep up and two failure modes in one view. To reach another machine from a pane, run `ssh` in a shell pane.
 - **A machine switch** parks the window's tab set (`switch_machine`). Each project tab's `PaneSet` goes with it: its session views hide and detach, and the sessions keep running on their machine. Switching back reattaches them.
-  - The `PaneSet` is keyed by tab id, and tab ids already carry the host (`devbox:web`), so the local and remote sets can't collide.
+  - A `PaneSet` is keyed by tab id and page, and tab ids already carry the host (`devbox:web`), so the local and remote sets can't collide.
 - **A remote link drops**: the panes show `Reconnecting`, as every remote `SessionView` does today (`ReconnectController`). When the machine turns red, they keep their last screen under the machine screen. When the link returns, they reattach with replay.
 - **An older far Shelbi** without the `pane` service is refused with a reason, "Shelbi on devbox is older and can't open panes". In practice the native remote window already needs the exact same version (`remote_window::choose`), so this is a guard, not a path anyone normally hits.
 - **The TUI** has no machines: a remote project is the far TUI over `ssh -t`. Its panes are local to the far TUI, saved in the far `panes.json`.
 
 ### 7.2 Other features
 
-- **Orchestrator, workspace and review in a project tab**: these are what the main pane shows. Navigating (sidebar, ⌘O/⌘I, a workspace row, Open Review) changes the main pane and leaves the session panes alone.
+- **Orchestrator, workspace and review in a project tab**: these are what the main pane shows. Navigating, however it is done (the sidebar, ⌘O/⌘I, the palette, a notice, closing a review), goes to that page's layout (2.1): the page left detaches its panes, their sessions running on, and the page shown attaches its own.
+  - **Focus**: a page comes back to the pane that last had the keyboard there. A row picked in the sidebar gives it to the main pane, and so does going to the page that already shows.
+  - **A split still choosing** stays on its page. Navigating with the load menu open leaves that pane choosing, and its placeholder offers the menu again.
+  - **A handler from a page that no longer shows** (a late pick, an exit, a divider drag) acts on that page or does nothing.
+  - **When a page goes away** (its issue left review, its workspace was removed), its panes are asked what they are doing. What has ended goes. A shell at its prompt closes. Anything else, a pane nobody can ask included, moves to the Orchestrator's layout (or the first page with room, when that holds 16), and a toast says so. A sidebar that couldn't be read never counts as a page gone. The TUI and the desktop share the rules (`shelbi_app::panes::pages`).
+  - In the TUI a result issue's card is drawn over the page it was opened from, so it has no layout of its own there.
   - The review route still takes the leading column for its panel. The workspace view's own content-plus-shell split stays inside the main pane, unchanged (open question 6).
   - In the TUI, a review or workspace interface still takes the left column and the main pane. Bare Tab in its content still returns to its panel, but only while that main pane is focused.
 - **The floating task pane** (`detail_over`), **notice bands** and **toasts** draw over the whole split area, not over one pane, so they don't jump when focus moves. The TUI's status band spans the bottom of the split area.
 - **Notifications**: pane sessions don't feed the window's notices. Their `SessionSink` is `None` and their `view_name` is `pane-<id>`, as shell tabs are. A **bell** in an unfocused pane flashes that pane's border once (desktop: `pane_bell` tint for 300ms; TUI: its border cells in the warning color for one tick). It never makes a notice: a busy shell would spam them.
-- **Tab drag and tear-off**: a project tab's layout lives in `panes.json` under its project key, so the target window reads it and reattaches by name. The source window's `PaneSet` detaches.
+- **Tab drag and tear-off**: a project tab's layout lives in `panes.json` under its project key, so the target window reads every page's and reattaches by name. The source window's `PaneSet`s detach.
   - **Shell tabs still don't move between windows** in this batch. They could now (their sessions have stable names), but that is its own small feature (open question 11).
 - **The TUI sidebar** is unchanged and sits left of the split area. Settings, the Docs tree and the review and workspace panels take the left column as today. The split area is everything to the right of it.
 - **Zen mode, the palette, Settings and the error log** are window-level overlays and are unaffected. A palette command acts on the focused pane where that matters. Switch Provider (Alt+S) still targets the shown worker session in the main pane, and doesn't apply to a pane running an agent: that pane's runner is chosen at launch.
@@ -498,6 +510,9 @@ Every test that spawns a session uses its own `SHELBI_HOME`.
 | 32 | Many panes streaming output at once (16 × `yes`) | UI stays responsive; TUI pump bounded per pane per tick | `sixteen_busy_panes_keep_the_ui_responsive` (TUI bench-style test with a frame-time bound) |
 | 33 | Tab torn off with panes | Target window shows the same layout, all reattached; source detached | `a_torn_off_tab_keeps_its_panes` (desktop) |
 | 34 | Shell tab restored after ⌘Q | Tab and its panes come back attached | `a_shell_tab_comes_back_after_quit` (desktop) |
+| 35 | Another page shows, then the first again | The split isn't on the other page; it comes back with its sizes, focus and zoom, the same sessions | `a_split_shows_on_its_own_page_only`, `every_page_keeps_its_own_layout` (TUI, desktop) |
+| 36 | A page goes away with panes on it | A shell at its prompt ends; a busy pane moves to the Orchestrator, with a toast | `a_gone_page_ends_its_idle_shell_and_moves_the_busy_one` (TUI), `a_closed_reviews_idle_shell_ends_and_its_busy_one_moves` (desktop) |
+| 37 | The sidebar's read failed, or hasn't happened | No page counts as gone | `a_sidebar_that_failed_to_load_ends_no_page` (desktop) |
 
 ## 9. Design references
 
@@ -630,7 +645,7 @@ The TUI needs no Figma. Its look follows tmux's conventions and the wireframes a
 7. **Pane sessions no layout knows about** (`panes.json` deleted, or the TUI's layout lost). *Recommend*: in v1 they are bounded by Quit Project and Quit Shelbi, which end them. A follow-up adds "Attach Running Pane…" to the load menu, listing the project's live `<p>/pane/*` sessions that aren't in this client's layout.
 8. **Agent panes and the commit guard.** *Recommend:* `SHELBI_MANAGED_CONTEXT=1` for Agent panes only, with no hooks or messaging. Shell, Editor and Runner panes are the user's own, like a plain terminal.
 9. **Rebinding the desktop's pane chords.** *Recommend: fixed in v1,* like the nav chords, and shown in menus. A follow-up moves the desktop's app chords into `keys.yaml` contexts, all at once.
-10. **Pane cap.** *Recommend 16 per tab.* Before that, the minimum sizes refuse splits on most screens anyway. The cap protects the TUI's pump loop and the connection count.
+10. **Pane cap.** *Recommend 16 per tab* (since `splits-per-page`, 16 per page). Before that, the minimum sizes refuse splits on most screens anyway. The cap protects the TUI's pump loop and the connection count.
 11. **Shell tabs moving between windows.** *Recommend later.* It is now possible (their sessions have stable names), but it is a separate change to `insert_at` and `DragTab`, and it touches the machine-switcher's drag rules.
 12. **"Open in Pane…"** (replace a session pane's program). *Recommend not in v1.* Close Pane and a split do it, with one more keystroke.
 13. **Exit rules.** *Recommend:* a clean exit (code 0) closes Shell and Editor panes. Any failure, and any exit within 2s, keeps the ended card. A Runner or Agent pane keeps its card on every exit, so the user sees how the conversation ended.
