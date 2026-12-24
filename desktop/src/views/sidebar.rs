@@ -1729,8 +1729,18 @@ fn render_footer<H: SidebarHost>(
         .child(render_zen_pill(model.zen_mode, theme, cx))
 }
 
+/// The Zen pill's fills at rest, hovered and pressed: its own green while Zen
+/// is on, the neutral button's while it is off.
+fn zen_fills(on: bool, theme: &Theme) -> [Hsla; 3] {
+    if on {
+        [theme.zen, theme.zen_hover, theme.zen_active]
+    } else {
+        [theme.background, theme.background_hover, theme.background_active]
+    }
+}
+
 /// The Zen pill: the footer's full width, 24pt tall, 8pt corners. On, it is
-/// the Success tint over the canvas with a centered green "Zen mode on"; off
+/// a green tint over the canvas with a centered green "Zen mode on"; off
 /// (or paused), which the component doesn't draw, the neutral fill with
 /// "Zen mode off" in the same shape. A click toggles Zen.
 fn render_zen_pill<H: SidebarHost>(
@@ -1757,12 +1767,7 @@ fn render_zen_pill<H: SidebarHost>(
         // The canvas on the sidebar, as the selected nav row's chip.
         .bg(theme.nav_selected)
         .cursor_pointer();
-    let fills = if on {
-        [theme.zen, theme.success_fill_hover, theme.success_fill_active]
-    } else {
-        [theme.background, theme.background_hover, theme.background_active]
-    };
-    fill_layer(d, id, px(ZEN_PILL_RADIUS), fills)
+    fill_layer(d, id, px(ZEN_PILL_RADIUS), zen_fills(on, theme))
         .when(on, |d| d.child(div().debug_selector(|| "sidebar-zen-band".into()).absolute().size_0()))
         .child(
             div()
@@ -2712,6 +2717,37 @@ mod render_tests {
         let marker = cx.debug_bounds("sidebar-selection").expect("a selection");
         let row = cx.debug_bounds("sidebar-ws-alpha").unwrap();
         assert!(row.contains(&marker.origin), "the marker sits in alpha's row");
+    }
+
+    /// The Zen pill on gets stronger under the pointer and stronger again
+    /// pressed, in every palette: Shelbi's own fills, and an Omarchy theme's
+    /// Success button's. Off, it is the neutral button.
+    #[test]
+    fn the_zen_pill_strengthens_under_the_pointer_and_pressed() {
+        use crate::theme::{hsla, omarchy, palette::Rgba};
+        use gpui::WindowAppearance;
+        use shelbi_app::theme::catalog::PALETTES;
+        use shelbi_app::theme::ThemePreference;
+
+        let own = |p| Theme::resolve(p, WindowAppearance::Dark);
+        let (dark, light) = (own(ThemePreference::Dark), own(ThemePreference::Light));
+        assert_eq!(zen_fills(true, &dark), [0x5ac35159, 0x5ac35173, 0x5ac35191].map(|c| hsla(Rgba::hexa(c))));
+        assert_eq!(zen_fills(true, &light), [0x5ac3511f, 0x5ac35138, 0x5ac35152].map(|c| hsla(Rgba::hexa(c))));
+        for theme in [&dark, &light] {
+            assert_eq!(zen_fills(false, theme), [theme.background, theme.background_hover, theme.background_active]);
+            let [rest, hover, pressed] = zen_fills(true, theme);
+            assert!(rest.a < hover.a && hover.a < pressed.a);
+        }
+        for theme in PALETTES {
+            let p = omarchy::catalog_theme(theme).palette;
+            assert_eq!(
+                [p.zen, p.zen_hover, p.zen_active],
+                [p.success_fill, p.success_fill_hover, p.success_fill_active],
+                "{}",
+                theme.id
+            );
+            assert!(p.zen.a < p.zen_hover.a && p.zen_hover.a < p.zen_active.a, "{}", theme.id);
+        }
     }
 
     #[gpui::test]

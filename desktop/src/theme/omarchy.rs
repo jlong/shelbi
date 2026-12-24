@@ -198,6 +198,8 @@ pub fn derive(c: &ThemeColors) -> Palette {
         danger_fill_active: r.red_fill.active,
 
         zen: r.green_fill.rest,
+        zen_hover: r.green_fill.hover,
+        zen_active: r.green_fill.active,
         notice: r.yellow_tint,
 
         nav_selected: r.canvas,

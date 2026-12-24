@@ -176,8 +176,7 @@ pub mod figma {
     /// `button/primary/text` and `button/primary/icon`: `Cyan/300` in Dark,
     /// `Cyan/600` in Light.
     pub const PRIMARY_TEXT: Pair = pair(0xb0e6fbff, 0x1989c4ff);
-    /// `button/success/background` (and `surface/green`): `Green/500` at
-    /// 18% / 12%.
+    /// `button/success/background`: `Green/500` at 18% / 12%.
     pub const SUCCESS_FILL: Pair = pair(0x5ac3512e, 0x5ac3511f);
     /// `button/success/background-hover`: 28% / 22%.
     pub const SUCCESS_FILL_HOVER: Pair = pair(0x5ac35147, 0x5ac35138);
@@ -186,6 +185,15 @@ pub mod figma {
     /// `button/success/text` (and `/icon`): `Green/400` in Dark, `Green/700`
     /// in Light.
     pub const SUCCESS_LABEL: Pair = pair(0x86d580ff, 0x00753dff);
+    /// The Navigation component's Zen pill, on: `Green/500` at 35% in Dark,
+    /// stronger than the Success button's rest fill, and at that fill's 12%
+    /// in Light.
+    pub const ZEN_FILL: Pair = pair(0x5ac35159, 0x5ac3511f);
+    /// The Zen pill hovered: 45% / 22%. Figma draws neither this nor the
+    /// press, so both step up from the rest fill as the Success button does.
+    pub const ZEN_FILL_HOVER: Pair = pair(0x5ac35173, 0x5ac35138);
+    /// The Zen pill pressed: 57% / 32%.
+    pub const ZEN_FILL_ACTIVE: Pair = pair(0x5ac35191, 0x5ac35152);
     /// `button/danger/background`: `Pink/500` at 18% / 12%.
     pub const DANGER_FILL: Pair = pair(0xf214782e, 0xf214781f);
     /// `button/danger/background-hover`: 28% / 22%.
@@ -492,7 +500,7 @@ palette! {
     primary_fill_active,
     /// The Primary button's label and icon (`button/primary/text`).
     primary_label,
-    /// The Success button, and the Zen pill (`button/success/background`).
+    /// The Success button (`button/success/background`).
     success_fill,
     /// The Success button hovered (`button/success/background-hover`).
     success_fill_hover,
@@ -509,9 +517,12 @@ palette! {
     danger_fill_active,
 
     // ---- Bands --------------------------------------------------------------
-    /// The `Zen mode on` pill (with [`Palette::success`] text):
-    /// `surface/green`.
+    /// The `Zen mode on` pill (with [`Palette::success`] text).
     zen,
+    /// The `Zen mode on` pill hovered.
+    zen_hover,
+    /// The `Zen mode on` pill pressed.
+    zen_active,
     /// A soft warning band (a status or a notice over the main area):
     /// `icon/yellow` at `button/default/background`'s opacity.
     notice,
@@ -677,7 +688,9 @@ impl Palette {
             danger_fill_hover: pick(DANGER_FILL_HOVER),
             danger_fill_active: pick(DANGER_FILL_ACTIVE),
 
-            zen: pick(SUCCESS_FILL),
+            zen: pick(ZEN_FILL),
+            zen_hover: pick(ZEN_FILL_HOVER),
+            zen_active: pick(ZEN_FILL_ACTIVE),
             notice: tint(pick(ICON_YELLOW)),
 
             nav_selected: canvas,
@@ -733,6 +746,9 @@ pub const CONTRAST_EXCEPTIONS: &[(&str, &str)] = &[
     ("dark", "theme_cyan on selection"),
     ("dark", "success_label on hover button"),
     ("dark", "success_label on pressed button"),
+    ("dark", "success on rest zen pill"),
+    ("dark", "success on hover zen pill"),
+    ("dark", "success on pressed zen pill"),
     ("dark", "error on sidebar"),
     ("dark", "danger_focus_ring on sidebar"),
     ("dark", "error on rest button"),
@@ -1008,12 +1024,11 @@ pub(in crate::theme) fn pairing_list(p: &Palette) -> Vec<Pairing> {
     ] {
         check(format!("{name} on selection over canvas"), fg, band, AA);
     }
-    // The Zen pill paints the canvas under its tint (the Navigation
-    // component's measured fill), so "Zen mode on" reads on that.
+    // A success callout's icon, on its tint at full strength.
     check(
-        "success on zen over canvas".into(),
+        "success on success_fill over canvas".into(),
         p.success,
-        flatten(p.zen, p.canvas),
+        flatten(p.success_fill, p.canvas),
         AA,
     );
     check(
@@ -1049,6 +1064,25 @@ pub(in crate::theme) fn pairing_list(p: &Palette) -> Vec<Pairing> {
     out
 }
 
+/// "Zen mode on" on its pill's fills, each over the canvas the pill paints
+/// under them. Apart from [`pairing_list`], which also decides how far a
+/// region's text moves on its own surface (`Palette::placed`): the pill is
+/// only in the nav, and its strong fill would turn the main area's success
+/// text paler whenever that area rests.
+#[cfg(test)]
+fn zen_pairings(p: &Palette) -> Vec<Pairing> {
+    ["rest", "hover", "pressed"]
+        .into_iter()
+        .zip([p.zen, p.zen_hover, p.zen_active])
+        .map(|(state, fill)| Pairing {
+            what: format!("success on {state} zen pill"),
+            fg: p.success,
+            bg: flatten(fill, p.canvas),
+            min: AA,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1062,7 +1096,7 @@ pub(super) mod tests {
 
     /// Every pairing the desktop draws, as `(what on what, ratio, minimum)`.
     pub(in crate::theme) fn pairings(p: &Palette) -> Vec<(String, f64, f64)> {
-        pairing_list(p).into_iter().map(|x| (x.ratio(), x)).map(|(r, x)| (x.what, r, x.min)).collect()
+        pairing_list(p).into_iter().chain(zen_pairings(p)).map(|x| (x.ratio(), x)).map(|(r, x)| (x.what, r, x.min)).collect()
     }
 
     /// The pairings below their minimum, as exception keys.
@@ -1210,7 +1244,11 @@ pub(super) mod tests {
         both(d.danger_fill_hover, l.danger_fill_hover, (0xf2147847, 0xf2147838));
         both(d.danger_fill_active, l.danger_fill_active, (0xf2147866, 0xf2147852));
         both(d.error, l.error, (0xff66abff, 0xb40041ff));
-        both(d.zen, l.zen, (0x5ac3512e, 0x5ac3511f));
+        // The Zen pill: stronger than the Success button in Dark, its values
+        // in Light.
+        both(d.zen, l.zen, (0x5ac35159, 0x5ac3511f));
+        both(d.zen_hover, l.zen_hover, (0x5ac35173, 0x5ac35138));
+        both(d.zen_active, l.zen_active, (0x5ac35191, 0x5ac35152));
         // `surface/overlay`.
         both(d.scrim, l.scrim, (0x02030359, 0x444c65a6));
         both(d.workflow_badge, l.workflow_badge, (0x3a4258ff, 0xd3d8e4ff));
@@ -1281,6 +1319,9 @@ pub(super) mod tests {
             ("button/success/background", SUCCESS_FILL, (green500, 18), (green500, 12)),
             ("button/success/background-hover", SUCCESS_FILL_HOVER, (green500, 28), (green500, 22)),
             ("button/success/background-active", SUCCESS_FILL_ACTIVE, (green500, 40), (green500, 32)),
+            ("the Zen pill", ZEN_FILL, (green500, 35), (green500, 12)),
+            ("the Zen pill hovered", ZEN_FILL_HOVER, (green500, 45), (green500, 22)),
+            ("the Zen pill pressed", ZEN_FILL_ACTIVE, (green500, 57), (green500, 32)),
             ("button/danger/background", DANGER_FILL, (pink500, 18), (pink500, 12)),
             ("button/danger/background-hover", DANGER_FILL_HOVER, (pink500, 28), (pink500, 22)),
             ("button/danger/background-active", DANGER_FILL_ACTIVE, (pink500, 40), (pink500, 32)),
