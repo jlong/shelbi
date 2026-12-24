@@ -123,7 +123,7 @@ With the worker running, look at its worktree under
   `tests/golden/opencode/worker-argv.txt` with this task's session id and
   title.
 - **Session.** `status.yaml` under
-  `$S/root/projects/<project>/workspaces/<ws>/` names `opencode_session:
+  `$S/root/projects/<project>/workspaces/<ws>/` names `agent_session:
   ses_shelbi…`. In the OpenCode TUI's session list the session is titled
   `Shelbi · <workspace> · <task>`; rename it and the title comes back.
 - **States.** The sidebar goes working → blocked (on the first `edit` or shell

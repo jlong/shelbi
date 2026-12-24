@@ -1125,7 +1125,7 @@ workspaces:
         state: shelbi_state::WorkspaceState::AwaitingInput,
         last_transition: now,
         last_seen: now,
-        opencode_session: None,
+        agent_session: None,
         pause: None,
     })
     .unwrap();

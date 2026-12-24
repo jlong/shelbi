@@ -1,0 +1,848 @@
+//! Each agent session's own id, whichever harness runs it.
+//!
+//! A harness names the conversation it runs: Claude and Grok a session id,
+//! Codex a thread id, OpenCode a session id Shelbi derives. This ledger keeps
+//! that id on the hub, so a relaunch can ask for the same conversation by
+//! name. It lives at
+//! `~/.shelbi/projects/<project>/workspaces/<ws>/agent-sessions.yaml`,
+//! beside `status.yaml` but not in it, because `status.yaml` is deleted when
+//! a slot is reaped and an OpenCode generation that went back to 0 would
+//! reopen an old conversation.
+//!
+//! - Every worker launch is recorded ([`begin_agent_session`]), keyed by
+//!   task, with the runner, machine and folder it ran on.
+//! - Only OpenCode's id is known so far. It is derived from the project,
+//!   workspace, task and a *generation*
+//!   ([`shelbi_core::opencode_session_id`]): a resume reuses the generation,
+//!   so the pane reopens the same conversation, and any other launch (a fresh
+//!   `issue start`, a supervised restart) bumps it. Launches on the other
+//!   runners are recorded with no id ([`IdSource::None`]).
+//! - The slot's current id is mirrored into `status.yaml`
+//!   ([`crate::WorkspaceStatus::agent_session`]) on every save, and the
+//!   poller archives a task's OpenCode sessions once the task is done
+//!   (`archived` keeps it from doing that twice).
+//!
+//! The ledger replaces `opencode-sessions.yaml`, which held the same for
+//! OpenCode alone. A workspace that only has the old file is read from it,
+//! and the first change writes the new one; the old file is left in place.
+//!
+//! The orchestrator has one session per project, so its id is a single record
+//! at `~/.shelbi/projects/<project>/orchestrator-session.json`
+//! ([`OrchestratorSession`]).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use shelbi_core::{Result, RunnerKind};
+
+use crate::{acquire_file_lock, atomic_write, project_dir, workspaces_dir};
+
+/// A workspace's ledger, beside its `status.yaml`.
+pub const AGENT_SESSIONS_FILE: &str = "agent-sessions.yaml";
+/// The OpenCode-only ledger earlier releases kept there.
+const LEGACY_OPENCODE_SESSIONS_FILE: &str = "opencode-sessions.yaml";
+/// The orchestrator's record, under the project's state dir.
+pub const ORCHESTRATOR_SESSION_FILE: &str = "orchestrator-session.json";
+
+/// How many tasks' sessions a ledger keeps, newest first. Every status save
+/// reads the ledger, so it can't grow with every task a slot ever ran.
+/// OpenCode sessions don't count and are never dropped: a forgotten
+/// generation would reopen an old conversation.
+const MAX_TASKS: usize = 100;
+
+/// How Shelbi knows a session's id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdSource {
+    /// Shelbi made the id up and passed it to the harness (Claude, Grok).
+    Minted,
+    /// The harness made it up and Shelbi read it back (Codex).
+    Captured,
+    /// Shelbi computed it from the project, workspace, task and generation
+    /// (OpenCode).
+    Derived,
+    /// There is no id.
+    #[default]
+    None,
+}
+
+/// One workspace's agent sessions, keyed by task id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessions {
+    /// The task the slot's pane was last launched on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// The newest session of each task.
+    #[serde(default)]
+    pub tasks: BTreeMap<String, AgentSession>,
+    /// The sessions a task left behind when it moved to another runner: the
+    /// newest one per runner. A task that comes back to OpenCode goes on from
+    /// its old generation, and the archive pass still finds its sessions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, Vec<AgentSession>>,
+}
+
+/// The newest session Shelbi launched for one task on one runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub runner: RunnerKind,
+    /// The harness's own session or thread id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub id_source: IdSource,
+    /// Bumped on every launch that isn't a resume.
+    #[serde(default)]
+    pub generation: u32,
+    /// The machine it ran on, which is where its transcript is. `None` for a
+    /// session recorded before Shelbi kept this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The folder it ran in, on that machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The runner command the pane ran, which the archive pass runs too.
+    #[serde(default)]
+    pub command: String,
+    /// When the pane was last launched on it, resumes included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_at: Option<DateTime<Utc>>,
+    /// When the id was first known to name a real session: the pane came up
+    /// on it, or it was read back from the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<DateTime<Utc>>,
+    /// Shelbi archived this task's OpenCode sessions after the task reached
+    /// done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// Archive attempts that failed (the host was unreachable, OpenCode
+    /// wasn't found). The pass gives up after a few.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub archive_attempts: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl AgentSession {
+    /// Every OpenCode session id Shelbi has launched for this task here,
+    /// oldest first: one per generation. Meaningful for an OpenCode session.
+    pub fn opencode_ids(&self, project: &str, workspace: &str, task: &str) -> Vec<String> {
+        (0..=self.generation)
+            .map(|g| shelbi_core::opencode_session_id(project, workspace, task, g))
+            .collect()
+    }
+}
+
+impl AgentSessions {
+    /// The session the slot's pane was last launched on.
+    pub fn current_session(&self) -> Option<&AgentSession> {
+        self.tasks.get(self.current.as_deref()?)
+    }
+
+    /// Every OpenCode session in the ledger with its task, including those of
+    /// tasks that have since moved to another runner.
+    pub fn opencode_sessions(&self) -> impl Iterator<Item = (&str, &AgentSession)> {
+        let earlier = self.earlier.iter().flat_map(|(task, s)| s.iter().map(move |s| (task, s)));
+        self.tasks
+            .iter()
+            .chain(earlier)
+            .filter(|(_, s)| s.runner == RunnerKind::OpenCode)
+            .map(|(task, s)| (task.as_str(), s))
+    }
+
+    /// `task`'s newest session on `runner`, whether or not the task has since
+    /// moved to another runner.
+    pub fn session_mut(&mut self, task: &str, runner: RunnerKind) -> Option<&mut AgentSession> {
+        let newest = self.tasks.get_mut(task).filter(|s| s.runner == runner);
+        newest.or_else(|| self.earlier.get_mut(task)?.iter_mut().find(|s| s.runner == runner))
+    }
+
+    /// Put `session` down as `task`'s newest, moving another runner's session
+    /// to `earlier`.
+    fn record(&mut self, task: &str, session: AgentSession) {
+        if let Some(earlier) = self.earlier.get_mut(task) {
+            earlier.retain(|s| s.runner != session.runner);
+        }
+        let runner = session.runner;
+        if let Some(prior) = self.tasks.insert(task.to_string(), session).filter(|s| s.runner != runner) {
+            self.earlier.entry(task.to_string()).or_default().push(prior);
+        }
+        self.earlier.retain(|_, s| !s.is_empty());
+        self.current = Some(task.to_string());
+        self.prune();
+    }
+
+    /// Drop the oldest tasks past [`MAX_TASKS`]. A task with an OpenCode
+    /// session stays, and so does the current one.
+    fn prune(&mut self) {
+        let keeps = |task: &str| {
+            self.current.as_deref() == Some(task) || self.opencode_sessions().any(|(t, _)| t == task)
+        };
+        let mut droppable: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|(task, _)| !keeps(task))
+            .map(|(task, s)| (s.launched_at, task.clone()))
+            .collect();
+        let excess = droppable.len().saturating_sub(MAX_TASKS - 1);
+        droppable.sort();
+        for (_, task) in droppable.into_iter().take(excess) {
+            self.tasks.remove(&task);
+            self.earlier.remove(&task);
+        }
+    }
+}
+
+/// One launch of an agent on a workspace, for [`begin_agent_session`].
+#[derive(Debug, Clone, Copy)]
+pub struct SessionLaunch<'a> {
+    pub runner: RunnerKind,
+    /// The runner command.
+    pub command: &'a str,
+    /// The workspace's machine.
+    pub machine: &'a str,
+    /// The folder the agent runs in, on that machine.
+    pub cwd: &'a Path,
+    /// The task's session coming back, rather than a new one.
+    pub resume: bool,
+}
+
+/// Which conversation a launch runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionPlan {
+    /// A new one. `id` is set when Shelbi names it.
+    Fresh { id: Option<String> },
+    /// The one this id names, coming back.
+    Resume { id: String },
+    /// A resume with no id on record: whatever the runner does without one
+    /// (`--continue`, or the "Resumed" banner on a new conversation).
+    Legacy,
+}
+
+impl SessionPlan {
+    /// The id to launch on, when there is one.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            SessionPlan::Fresh { id } => id.as_deref(),
+            SessionPlan::Resume { id } => Some(id),
+            SessionPlan::Legacy => None,
+        }
+    }
+}
+
+/// `~/.shelbi/projects/<project>/workspaces/<ws>/agent-sessions.yaml`.
+pub fn agent_sessions_path(project: &str, workspace: &str) -> Result<PathBuf> {
+    crate::ensure_flat_path_component("workspace", workspace)?;
+    Ok(workspaces_dir(project)?.join(workspace).join(AGENT_SESSIONS_FILE))
+}
+
+/// The ledger for `workspace`, read from the OpenCode-only file of an earlier
+/// release when there is no newer one; empty when there is neither.
+pub fn load_agent_sessions(project: &str, workspace: &str) -> Result<AgentSessions> {
+    let path = agent_sessions_path(project, workspace)?;
+    if let Some(ledger) = read_yaml(&path)? {
+        return Ok(ledger);
+    }
+    let legacy: Option<LegacyOpenCodeSessions> =
+        read_yaml(&path.with_file_name(LEGACY_OPENCODE_SESSIONS_FILE))?;
+    Ok(legacy.map(AgentSessions::from).unwrap_or_default())
+}
+
+/// Read-modify-write the ledger under its lock, so a dispatch and the
+/// poller's archive pass can't drop each other's change. A ledger `f` leaves
+/// as it was isn't written (and a missing one isn't created).
+pub fn update_agent_sessions<T>(
+    project: &str,
+    workspace: &str,
+    f: impl FnOnce(&mut AgentSessions) -> T,
+) -> Result<T> {
+    let path = agent_sessions_path(project, workspace)?;
+    let _lock = acquire_file_lock(&path.with_extension("lock"))?;
+    let mut ledger = load_agent_sessions(project, workspace)?;
+    let before = ledger.clone();
+    let out = f(&mut ledger);
+    if ledger != before {
+        atomic_write(&path, yaml_serde::to_string(&ledger)?.as_bytes())?;
+    }
+    Ok(out)
+}
+
+/// Record a launch of `task` on `workspace` and return the conversation it
+/// runs. An OpenCode launch gets this generation's id on a resume and the
+/// next generation's otherwise (0 for the task's first launch here). The
+/// slot's `status.yaml`, when there is one, is rewritten to show the id.
+pub fn begin_agent_session(
+    project: &str,
+    workspace: &str,
+    task: &str,
+    launch: &SessionLaunch<'_>,
+) -> Result<SessionPlan> {
+    let plan = update_agent_sessions(project, workspace, |ledger| {
+        let prior = ledger.session_mut(task, launch.runner).cloned();
+        let generation = match &prior {
+            Some(prior) if launch.resume => prior.generation,
+            Some(prior) => prior.generation.saturating_add(1),
+            None => 0,
+        };
+        let resumed = prior.filter(|_| launch.resume);
+        let (id, id_source) = match (launch.runner, &resumed) {
+            (RunnerKind::OpenCode, _) => (
+                Some(shelbi_core::opencode_session_id(project, workspace, task, generation)),
+                IdSource::Derived,
+            ),
+            (_, Some(prior)) => (prior.id.clone(), prior.id_source),
+            (_, None) => (None, IdSource::None),
+        };
+        let plan = match (&id, &resumed) {
+            (Some(id), Some(_)) => SessionPlan::Resume { id: id.clone() },
+            (None, _) if launch.resume => SessionPlan::Legacy,
+            _ => SessionPlan::Fresh { id: id.clone() },
+        };
+        ledger.record(
+            task,
+            AgentSession {
+                runner: launch.runner,
+                id,
+                id_source,
+                generation,
+                machine: Some(launch.machine.to_string()),
+                cwd: Some(launch.cwd.to_string_lossy().into_owned()),
+                command: launch.command.to_string(),
+                launched_at: Some(Utc::now()),
+                confirmed_at: resumed.and_then(|prior| prior.confirmed_at),
+                archived: false,
+                archive_attempts: 0,
+            },
+        );
+        plan
+    })?;
+    refresh_status_mirror(project, workspace);
+    Ok(plan)
+}
+
+/// The session id the slot's pane runs for `task`, when its last launch was
+/// on that task and the id is known.
+pub fn current_agent_session(project: &str, workspace: &str, task: Option<&str>) -> Option<String> {
+    let task = task?;
+    let ledger = load_agent_sessions(project, workspace).ok()?;
+    if ledger.current.as_deref() != Some(task) {
+        return None;
+    }
+    ledger.current_session()?.id.clone()
+}
+
+/// Re-save an existing `status.yaml` that shows another id than the ledger's,
+/// so it picks up the change now rather than on the next poll. Best-effort:
+/// the poll writes it anyway.
+fn refresh_status_mirror(project: &str, workspace: &str) {
+    if let Ok(Some(status)) = crate::load_workspace_status(project, workspace) {
+        if status.agent_session != current_agent_session(project, workspace, status.current_task.as_deref()) {
+            let _ = crate::save_workspace_status(project, &status);
+        }
+    }
+}
+
+/// The orchestrator's own session, for the runners Shelbi names one for
+/// (Claude and Grok). Codex's thread is in the bridge's `codex-thread.json`,
+/// and OpenCode's id is derived from the project
+/// ([`shelbi_core::opencode_orchestrator_session_id`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchestratorSession {
+    pub runner: RunnerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub id_source: IdSource,
+    /// Bumped on every launch that isn't a resume.
+    #[serde(default)]
+    pub generation: u32,
+    /// Hash of the composed instructions the session was started with, so a
+    /// resume can tell that they have changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<DateTime<Utc>>,
+}
+
+/// `~/.shelbi/projects/<project>/orchestrator-session.json`.
+pub fn orchestrator_session_path(project: &str) -> Result<PathBuf> {
+    Ok(project_dir(project)?.join(ORCHESTRATOR_SESSION_FILE))
+}
+
+/// The orchestrator's recorded session, if any.
+pub fn load_orchestrator_session(project: &str) -> Result<Option<OrchestratorSession>> {
+    match read_text(&orchestrator_session_path(project)?)? {
+        Some(text) => Ok(Some(serde_json::from_str(&text).map_err(json_error)?)),
+        None => Ok(None),
+    }
+}
+
+/// Read-modify-write the orchestrator's record under its lock. Leaving it
+/// `None` removes the file; leaving it as it was writes nothing.
+pub fn update_orchestrator_session<T>(
+    project: &str,
+    f: impl FnOnce(&mut Option<OrchestratorSession>) -> T,
+) -> Result<T> {
+    let path = orchestrator_session_path(project)?;
+    let _lock = acquire_file_lock(&path.with_extension("lock"))?;
+    let mut session = load_orchestrator_session(project)?;
+    let before = session.clone();
+    let out = f(&mut session);
+    if session != before {
+        match &session {
+            Some(session) => atomic_write(&path, &serde_json::to_vec_pretty(session).map_err(json_error)?)?,
+            None => fs::remove_file(&path)?,
+        }
+    }
+    Ok(out)
+}
+
+fn json_error(e: serde_json::Error) -> shelbi_core::Error {
+    shelbi_core::Error::Other(format!("{ORCHESTRATOR_SESSION_FILE}: {e}"))
+}
+
+fn read_text(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(shelbi_core::Error::Io(e)),
+    }
+}
+
+fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    read_text(path)?.map(|text| Ok(yaml_serde::from_str(&text)?)).transpose()
+}
+
+/// `opencode-sessions.yaml`, as earlier releases wrote it.
+#[derive(Deserialize)]
+struct LegacyOpenCodeSessions {
+    #[serde(default)]
+    current: Option<String>,
+    #[serde(default)]
+    tasks: BTreeMap<String, LegacyOpenCodeSession>,
+}
+
+#[derive(Deserialize)]
+struct LegacyOpenCodeSession {
+    generation: u32,
+    id: String,
+    command: String,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    archive_attempts: u32,
+}
+
+impl From<LegacyOpenCodeSessions> for AgentSessions {
+    fn from(legacy: LegacyOpenCodeSessions) -> Self {
+        let session = |s: LegacyOpenCodeSession| AgentSession {
+            runner: RunnerKind::OpenCode,
+            id: Some(s.id),
+            id_source: IdSource::Derived,
+            generation: s.generation,
+            machine: None,
+            cwd: None,
+            command: s.command,
+            launched_at: None,
+            confirmed_at: None,
+            archived: s.archived,
+            archive_attempts: s.archive_attempts,
+        };
+        AgentSessions {
+            current: legacy.current,
+            tasks: legacy.tasks.into_iter().map(|(task, s)| (task, session(s))).collect(),
+            earlier: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_lock::LOCK as TEST_LOCK;
+    use crate::{load_workspace_status, save_workspace_status, WorkspaceState, WorkspaceStatus};
+
+    /// A `SHELBI_HOME` of the test's own, removed when it ends.
+    struct Home {
+        dir: PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Home {
+        fn new() -> Self {
+            let lock = TEST_LOCK.lock().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "shelbi-agent-sessions-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("SHELBI_HOME", &dir);
+            Home { dir, _lock: lock }
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            std::env::remove_var("SHELBI_HOME");
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn launch(runner: RunnerKind, resume: bool) -> SessionLaunch<'static> {
+        SessionLaunch { runner, command: runner.as_str(), machine: "hub", cwd: Path::new("/wt/bravo"), resume }
+    }
+
+    /// Launch OpenCode for `task` on `workspace` and return the session id.
+    fn opencode(workspace: &str, task: &str, resume: bool) -> String {
+        let plan = begin_agent_session("demo", workspace, task, &launch(RunnerKind::OpenCode, resume)).unwrap();
+        plan.id().unwrap().to_string()
+    }
+
+    fn opencode_id(workspace: &str, task: &str, generation: u32) -> String {
+        shelbi_core::opencode_session_id("demo", workspace, task, generation)
+    }
+
+    fn write_legacy(yaml: &str) -> PathBuf {
+        let path = agent_sessions_path("demo", "bravo").unwrap().with_file_name(LEGACY_OPENCODE_SESSIONS_FILE);
+        atomic_write(&path, yaml.as_bytes()).unwrap();
+        path
+    }
+
+    fn status(task: &str) -> WorkspaceStatus {
+        let now = Utc::now();
+        WorkspaceStatus {
+            workspace: "bravo".into(),
+            current_task: Some(task.into()),
+            state: WorkspaceState::Working,
+            last_transition: now,
+            last_seen: now,
+            agent_session: None,
+            pause: None,
+        }
+    }
+
+    fn full_session(id_source: IdSource) -> AgentSession {
+        AgentSession {
+            runner: RunnerKind::Claude,
+            id: Some("7d2c6c1e-0000-4000-8000-000000000000".into()),
+            id_source,
+            generation: 2,
+            machine: Some("devbox".into()),
+            cwd: Some("/home/me/src/shelbi/.shelbi/wt/golf".into()),
+            command: "claude".into(),
+            launched_at: Some("2026-12-18T14:02:11Z".parse().unwrap()),
+            confirmed_at: Some("2026-12-18T14:02:40Z".parse().unwrap()),
+            archived: true,
+            archive_attempts: 1,
+        }
+    }
+
+    #[test]
+    fn a_resume_reopens_the_opencode_session_and_a_fresh_start_gets_a_new_one() {
+        let _home = Home::new();
+        let first = opencode("bravo", "fix", false);
+        assert_eq!(first, opencode_id("bravo", "fix", 0));
+        // Resumed (pane killed, `issue resume`): the same conversation.
+        assert_eq!(opencode("bravo", "fix", true), first);
+        // A fresh start: the next generation, a new session.
+        let fresh = opencode("bravo", "fix", false);
+        assert_eq!(fresh, opencode_id("bravo", "fix", 1));
+        assert_eq!(opencode("bravo", "fix", true), fresh);
+
+        // Another task on the slot, then back: the first task's generation
+        // was kept, so its fresh start still doesn't reuse an old session.
+        opencode("bravo", "other", false);
+        let again = opencode("bravo", "fix", false);
+        assert_eq!(again, opencode_id("bravo", "fix", 2));
+
+        // A resume with nothing recorded starts at generation 0.
+        assert_eq!(opencode("alpha", "new", true), opencode_id("alpha", "new", 0));
+
+        let ledger = load_agent_sessions("demo", "bravo").unwrap();
+        assert_eq!(ledger.current.as_deref(), Some("fix"));
+        assert_eq!(ledger.tasks["fix"].opencode_ids("demo", "bravo", "fix"), vec![first, fresh, again]);
+    }
+
+    /// A launch on a runner whose id isn't known is recorded all the same,
+    /// with nothing where the id would be.
+    #[test]
+    fn a_launch_without_an_id_is_recorded_with_its_runner_and_place() {
+        let _home = Home::new();
+        let begin = |resume| begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Claude, resume)).unwrap();
+        assert_eq!(begin(false), SessionPlan::Fresh { id: None });
+        assert_eq!(begin(true), SessionPlan::Legacy);
+        assert_eq!(begin(false), SessionPlan::Fresh { id: None });
+
+        let ledger = load_agent_sessions("demo", "bravo").unwrap();
+        let session = ledger.current_session().unwrap();
+        assert_eq!((session.runner, session.generation), (RunnerKind::Claude, 1));
+        assert_eq!((session.id.as_deref(), session.id_source), (None, IdSource::None));
+        assert_eq!(session.command, "claude");
+        assert_eq!(session.machine.as_deref(), Some("hub"));
+        assert_eq!(session.cwd.as_deref(), Some("/wt/bravo"));
+        assert!(session.launched_at.is_some());
+    }
+
+    /// A resume of a session with a recorded id returns that id, whichever
+    /// runner it is, and keeps when it was confirmed.
+    #[test]
+    fn a_resume_returns_the_recorded_id() {
+        let _home = Home::new();
+        let recorded = full_session(IdSource::Captured);
+        update_agent_sessions("demo", "bravo", |l| l.record("fix", recorded.clone())).unwrap();
+        let plan = begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Claude, true)).unwrap();
+        assert_eq!(plan, SessionPlan::Resume { id: recorded.id.clone().unwrap() });
+        let session = load_agent_sessions("demo", "bravo").unwrap().tasks["fix"].clone();
+        assert_eq!((session.id, session.id_source), (recorded.id, IdSource::Captured));
+        assert_eq!((session.generation, session.confirmed_at), (2, recorded.confirmed_at));
+
+        // A fresh start doesn't carry the old id over.
+        let plan = begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Claude, false)).unwrap();
+        assert_eq!(plan, SessionPlan::Fresh { id: None });
+    }
+
+    /// A task that moves to another runner and back goes on from its OpenCode
+    /// generation, and its OpenCode sessions stay findable in between.
+    #[test]
+    fn a_switch_of_runner_keeps_the_opencode_generation() {
+        let _home = Home::new();
+        opencode("bravo", "fix", false);
+        opencode("bravo", "fix", false);
+        begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Claude, false)).unwrap();
+
+        let ledger = load_agent_sessions("demo", "bravo").unwrap();
+        assert_eq!(ledger.tasks["fix"].runner, RunnerKind::Claude);
+        let found: Vec<_> = ledger.opencode_sessions().map(|(task, s)| (task, s.generation)).collect();
+        assert_eq!(found, vec![("fix", 1)]);
+
+        assert_eq!(opencode("bravo", "fix", false), opencode_id("bravo", "fix", 2));
+        let ledger = load_agent_sessions("demo", "bravo").unwrap();
+        assert_eq!(ledger.opencode_sessions().count(), 1);
+        assert_eq!(ledger.earlier["fix"].len(), 1, "Claude's session moved aside");
+    }
+
+    #[test]
+    fn status_yaml_shows_the_slots_current_session() {
+        let _home = Home::new();
+        // Before any launch with an id, the field is absent from the file.
+        save_workspace_status("demo", &status("fix")).unwrap();
+        let path = crate::workspace_status_path("demo", "bravo").unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("agent_session"));
+
+        // The launch rewrites the existing status.yaml at once.
+        let id = opencode("bravo", "fix", false);
+        let shown = || load_workspace_status("demo", "bravo").unwrap().unwrap().agent_session;
+        assert_eq!(shown().as_deref(), Some(id.as_str()));
+        assert!(fs::read_to_string(&path).unwrap().contains(&format!("agent_session: {id}")));
+
+        // A poll that rebuilds the status from scratch keeps it.
+        save_workspace_status("demo", &status("fix")).unwrap();
+        assert_eq!(shown().as_deref(), Some(id.as_str()));
+
+        // A status for another task doesn't borrow this task's session.
+        save_workspace_status("demo", &status("other")).unwrap();
+        assert_eq!(shown(), None);
+
+        // A slot relaunched on a runner with no known id drops it.
+        save_workspace_status("demo", &status("fix")).unwrap();
+        begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Claude, false)).unwrap();
+        assert_eq!(shown(), None);
+    }
+
+    /// A `status.yaml` from before the field was renamed still reads.
+    #[test]
+    fn status_yaml_reads_the_old_opencode_session_key() {
+        let _home = Home::new();
+        let id = opencode("bravo", "fix", false);
+        save_workspace_status("demo", &status("fix")).unwrap();
+        let path = crate::workspace_status_path("demo", "bravo").unwrap();
+        let old = fs::read_to_string(&path).unwrap().replace("agent_session:", "opencode_session:");
+        fs::write(&path, old).unwrap();
+        let back = load_workspace_status("demo", "bravo").unwrap().unwrap();
+        assert_eq!(back.agent_session, Some(id));
+    }
+
+    /// A workspace with only `opencode-sessions.yaml` reads the same
+    /// generations and ids from it. The first change writes the new file and
+    /// leaves the old one alone.
+    #[test]
+    fn an_opencode_ledger_is_migrated() {
+        let _home = Home::new();
+        let (fix, landed) = (opencode_id("bravo", "fix", 3), opencode_id("bravo", "landed", 0));
+        let yaml = format!(
+            "current: fix\ntasks:\n  fix:\n    generation: 3\n    id: {fix}\n    command: /opt/opencode\n    \
+             archive_attempts: 2\n  landed:\n    generation: 0\n    id: {landed}\n    command: opencode\n    \
+             archived: true\n"
+        );
+        let old_path = write_legacy(&yaml);
+        let new_path = agent_sessions_path("demo", "bravo").unwrap();
+
+        let ledger = load_agent_sessions("demo", "bravo").unwrap();
+        assert_eq!(ledger.current.as_deref(), Some("fix"));
+        let session = &ledger.tasks["fix"];
+        assert_eq!((session.runner, session.id_source), (RunnerKind::OpenCode, IdSource::Derived));
+        assert_eq!((session.generation, session.id.as_deref()), (3, Some(fix.as_str())));
+        assert_eq!((session.command.as_str(), session.archive_attempts), ("/opt/opencode", 2));
+        assert!(!session.archived);
+        assert_eq!((session.machine.as_deref(), session.launched_at), (None, None));
+        assert!(ledger.tasks["landed"].archived);
+        assert_eq!(ledger.tasks["landed"].id.as_deref(), Some(landed.as_str()));
+        assert_eq!(current_agent_session("demo", "bravo", Some("fix")), Some(fix.clone()));
+        assert!(!new_path.exists(), "reading writes nothing");
+
+        // A resume reopens the migrated session; a fresh start goes on from it.
+        assert_eq!(opencode("bravo", "fix", true), fix);
+        assert_eq!(opencode("bravo", "fix", false), opencode_id("bravo", "fix", 4));
+        let ledger = load_agent_sessions("demo", "bravo").unwrap();
+        assert!(ledger.tasks["landed"].archived, "the other tasks came along");
+        assert!(new_path.exists());
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), yaml);
+    }
+
+    #[test]
+    fn every_ledger_field_round_trips() {
+        let _home = Home::new();
+        for source in [IdSource::Minted, IdSource::Captured, IdSource::Derived, IdSource::None] {
+            let ledger = AgentSessions {
+                current: Some("fix".into()),
+                tasks: BTreeMap::from([("fix".into(), full_session(source))]),
+                earlier: BTreeMap::from([(
+                    "fix".into(),
+                    vec![AgentSession { runner: RunnerKind::OpenCode, ..full_session(IdSource::Derived) }],
+                )]),
+            };
+            update_agent_sessions("demo", "bravo", |l| *l = ledger.clone()).unwrap();
+            assert_eq!(load_agent_sessions("demo", "bravo").unwrap(), ledger);
+        }
+        update_agent_sessions("demo", "bravo", |l| l.record("fix", full_session(IdSource::Minted))).unwrap();
+        let text = fs::read_to_string(agent_sessions_path("demo", "bravo").unwrap()).unwrap();
+        for line in [
+            "current: fix",
+            "runner: claude",
+            "id: 7d2c6c1e-0000-4000-8000-000000000000",
+            "id_source: minted",
+            "generation: 2",
+            "machine: devbox",
+            "cwd: /home/me/src/shelbi/.shelbi/wt/golf",
+            "command: claude",
+            "launched_at: 2026-12-18T14:02:11Z",
+            "confirmed_at: 2026-12-18T14:02:40Z",
+            "archived: true",
+            "archive_attempts: 1",
+        ] {
+            assert!(text.contains(line), "no `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_ledger_entry_reads_with_only_its_runner() {
+        let session: AgentSession = yaml_serde::from_str("runner: codex\n").unwrap();
+        assert_eq!(
+            session,
+            AgentSession {
+                runner: RunnerKind::Codex,
+                id: None,
+                id_source: IdSource::None,
+                generation: 0,
+                machine: None,
+                cwd: None,
+                command: String::new(),
+                launched_at: None,
+                confirmed_at: None,
+                archived: false,
+                archive_attempts: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unchanged_ledger_is_not_written() {
+        let _home = Home::new();
+        update_agent_sessions("demo", "bravo", |_| ()).unwrap();
+        assert!(!agent_sessions_path("demo", "bravo").unwrap().exists());
+    }
+
+    /// Two writers at once both land: each change is made under the lock.
+    #[test]
+    fn concurrent_updates_keep_both_changes() {
+        let _home = Home::new();
+        std::thread::scope(|s| {
+            for writer in ["a", "b"] {
+                s.spawn(move || {
+                    for n in 0..20 {
+                        opencode("bravo", &format!("{writer}{n}"), false);
+                    }
+                });
+            }
+        });
+        assert_eq!(load_agent_sessions("demo", "bravo").unwrap().tasks.len(), 40);
+    }
+
+    /// The ledger keeps the newest tasks, and every OpenCode one.
+    #[test]
+    fn old_tasks_are_dropped_but_never_opencode_ones() {
+        let mut ledger = AgentSessions::default();
+        let at = |minute: i64| Some(DateTime::from_timestamp(minute * 60, 0).unwrap());
+        let session = |runner, minute| AgentSession { runner, launched_at: at(minute), ..full_session(IdSource::None) };
+        ledger.record("opencode", session(RunnerKind::OpenCode, 0));
+        ledger.record("switched", session(RunnerKind::OpenCode, 0));
+        ledger.record("switched", session(RunnerKind::Claude, 0));
+        for n in 0..MAX_TASKS as i64 + 5 {
+            ledger.record(&format!("t{n}"), session(RunnerKind::Claude, n + 1));
+        }
+        assert_eq!(ledger.tasks.len(), MAX_TASKS + 2);
+        assert!(ledger.tasks.contains_key("opencode") && ledger.tasks.contains_key("switched"));
+        assert!(!ledger.tasks.contains_key("t4") && ledger.tasks.contains_key("t5"));
+    }
+
+    #[test]
+    fn the_orchestrators_session_round_trips() {
+        let _home = Home::new();
+        assert_eq!(load_orchestrator_session("demo").unwrap(), None);
+        let session = OrchestratorSession {
+            runner: RunnerKind::Claude,
+            id: Some("9b4ea629-0000-4000-8000-000000000000".into()),
+            id_source: IdSource::Minted,
+            generation: 4,
+            instructions_hash: Some("abc123".into()),
+            launched_at: Some("2026-12-18T14:02:11Z".parse().unwrap()),
+            confirmed_at: Some("2026-12-18T14:02:40Z".parse().unwrap()),
+        };
+        update_orchestrator_session("demo", |s| *s = Some(session.clone())).unwrap();
+        assert_eq!(load_orchestrator_session("demo").unwrap(), Some(session));
+        let path = orchestrator_session_path("demo").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "runner": "claude",
+                "id": "9b4ea629-0000-4000-8000-000000000000",
+                "id_source": "minted",
+                "generation": 4,
+                "instructions_hash": "abc123",
+                "launched_at": "2026-12-18T14:02:11Z",
+                "confirmed_at": "2026-12-18T14:02:40Z",
+            })
+        );
+
+        // Only the runner is required on read.
+        fs::write(&path, r#"{"runner":"grok"}"#).unwrap();
+        let bare = load_orchestrator_session("demo").unwrap().unwrap();
+        assert_eq!((bare.runner, bare.id, bare.id_source), (RunnerKind::Grok, None, IdSource::None));
+
+        update_orchestrator_session("demo", |s| *s = None).unwrap();
+        assert!(!path.exists());
+    }
+}

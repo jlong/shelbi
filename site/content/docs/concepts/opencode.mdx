@@ -124,8 +124,8 @@ already adds to the worktree's git exclude file, so none of it shows in
 | `.shelbi/hooks/*.sh` | the runner-neutral hook scripts every runner uses | rewritten on every dispatch |
 
 Shelbi also records the session id in the workspace's `status.yaml`
-(`opencode_session`) and keeps a per-workspace ledger of the sessions it
-launched at `~/.shelbi/projects/<project>/workspaces/<ws>/opencode-sessions.yaml`.
+(`agent_session`) and keeps a per-workspace ledger of the sessions it
+launched at `~/.shelbi/projects/<project>/workspaces/<ws>/agent-sessions.yaml`.
 
 Earlier Shelbi releases put the plugin at `.opencode/plugins/shelbi.js`. A
 launch removes that file, and its git-exclude line, when it starts with

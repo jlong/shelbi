@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use shelbi_app::diff::{AgentDelivery, AgentSend, DiffTarget};
-use shelbi_core::{AgentRunnerSpec, Error, Host, Result};
+use shelbi_core::{AgentRunnerSpec, Error, Host, Result, RunnerKind};
 
 use crate::pane_dialog;
 use crate::session_backend::{backend, SessionBackend, SessionTarget};
@@ -240,14 +240,13 @@ enum SendRoute {
     OpenCodePluginSilent,
 }
 
-/// The route for a send to `workspace`. Its OpenCode ledger decides, not the
+/// The route for a send to `workspace`. Its session ledger decides, not the
 /// project's baseline runner: a slot whose current launch is an OpenCode one
 /// has Shelbi's plugin in it whatever the baseline is, and an OpenCode
 /// baseline with no such launch has no plugin to answer.
 fn send_route(project: &str, workspace: &str, runner: &AgentRunnerSpec) -> SendRoute {
-    let opencode_launch = shelbi_state::load_opencode_sessions(project, workspace)
-        .map(|ledger| ledger.current.is_some())
-        .unwrap_or(false);
+    let opencode_launch = shelbi_state::load_agent_sessions(project, workspace)
+        .is_ok_and(|ledger| ledger.current_session().is_some_and(|s| s.runner == RunnerKind::OpenCode));
     send_route_for(
         opencode_launch,
         opencode_launch && shelbi_state::observation_degraded(project, workspace),
@@ -389,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn the_route_reads_the_slots_opencode_ledger() {
+    fn the_route_reads_the_slots_session_ledger() {
         let _g = crate::test_lock::isolated_home();
         let claude = AgentRunnerSpec {
             command: "claude".into(),
@@ -400,11 +399,24 @@ mod tests {
         };
         let _ = shelbi_state::clear_observation_degraded("inboxdemo", "alpha");
         assert_eq!(send_route("inboxdemo", "alpha", &claude), SendRoute::Pane(SubmitProfile::ClaudeUi));
-        shelbi_state::begin_opencode_session("inboxdemo", "alpha", "t1", false, "opencode").unwrap();
+        let launch = |runner: RunnerKind| {
+            let launch = shelbi_state::SessionLaunch {
+                runner,
+                command: runner.as_str(),
+                machine: "hub",
+                cwd: std::path::Path::new("/wt"),
+                resume: false,
+            };
+            shelbi_state::begin_agent_session("inboxdemo", "alpha", "t1", &launch).unwrap();
+        };
+        launch(RunnerKind::OpenCode);
         assert_eq!(send_route("inboxdemo", "alpha", &claude), SendRoute::OpenCodeInbox);
         shelbi_state::mark_observation_degraded("inboxdemo", "alpha", "opencode-plugin-silent").unwrap();
         assert_eq!(send_route("inboxdemo", "alpha", &claude), SendRoute::OpenCodePluginSilent);
         let _ = shelbi_state::clear_observation_degraded("inboxdemo", "alpha");
+        // Another runner's launch is in the ledger too, and has no plugin.
+        launch(RunnerKind::Claude);
+        assert_eq!(send_route("inboxdemo", "alpha", &claude), SendRoute::Pane(SubmitProfile::ClaudeUi));
     }
 
     #[test]

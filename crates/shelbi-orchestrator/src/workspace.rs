@@ -3599,7 +3599,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //   missing/incompatible one fails the dispatch naming `shelbi machine
     //   setup`), then launch the session running the `cd_launch` line, which
     //   carries the same `LaunchIdentity` env.
-    let runner = with_named_opencode_session(&a.project.name, &a.workspace.name, a.task_id, a.resume, &runner)?;
+    let runner = with_recorded_session(&a.project.name, a.workspace, a.task_id, worktree, a.resume, &runner)?;
     // OpenCode's config layer: generated from the fully resolved spec (model,
     // ceiling, edit deny) plus the staged context, and read by the launch.
     // A clean slate for the observation record and the runner's own state
@@ -4337,29 +4337,45 @@ fn require_runner_available(host: &Host, runner: &shelbi_core::AgentRunnerSpec) 
     Ok(())
 }
 
-/// The runner `runner` launches as on `workspace` for `task_id`. OpenCode
-/// runs on a session Shelbi names (`--session <id>`), never the directory's
-/// newest one: a `resume` reopens this task's session on this slot, any other
-/// launch starts the next one (see [`shelbi_state::begin_opencode_session`]).
-/// The ledger behind it also feeds `status.yaml` and the archive pass once
-/// the task is done. Any other runner comes back unchanged, and the slot's
-/// `status.yaml` stops naming an OpenCode session.
-fn with_named_opencode_session(
+/// Record this launch of `task_id` in the workspace's session ledger
+/// ([`shelbi_state::begin_agent_session`]) and return the runner it launches
+/// as. The ledger also feeds `status.yaml`, `shelbi send`'s route and the
+/// OpenCode archive pass.
+///
+/// OpenCode runs on a session Shelbi names (`--session <id>`), never the
+/// directory's newest one: a `resume` reopens this task's session on this
+/// slot, any other launch starts the next one. Any other runner comes back
+/// unchanged, and failing to record it doesn't stop the launch.
+fn with_recorded_session(
     project: &str,
-    workspace: &str,
+    workspace: &WorkspaceSpec,
     task_id: &str,
+    cwd: &Path,
     resume: bool,
     runner: &shelbi_core::AgentRunnerSpec,
 ) -> Result<shelbi_core::AgentRunnerSpec> {
-    if !shelbi_agent::RunnerAdapter::for_spec(runner).is_opencode() {
-        if let Err(e) = shelbi_state::end_opencode_session(project, workspace) {
-            tracing::warn!(workspace, error = %e, "end_opencode_session failed");
+    let adapter = shelbi_agent::RunnerAdapter::for_spec(runner);
+    let launch = shelbi_state::SessionLaunch {
+        runner: adapter.kind(),
+        command: &runner.command,
+        machine: &workspace.machine,
+        cwd,
+        resume,
+    };
+    let plan = shelbi_state::begin_agent_session(project, &workspace.name, task_id, &launch);
+    if !adapter.is_opencode() {
+        if let Err(e) = plan {
+            tracing::warn!(workspace = %workspace.name, error = %e, "recording the agent session failed");
         }
         return Ok(runner.clone());
     }
-    let id = shelbi_state::begin_opencode_session(project, workspace, task_id, resume, &runner.command)?;
-    let title = shelbi_core::opencode_session_title(workspace, task_id);
-    Ok(shelbi_agent::with_opencode_session(runner, &id, &title))
+    match plan?.id() {
+        Some(id) => {
+            let title = shelbi_core::opencode_session_title(&workspace.name, task_id);
+            Ok(shelbi_agent::with_opencode_session(runner, id, &title))
+        }
+        None => Ok(runner.clone()),
+    }
 }
 
 /// Refuse to launch an OpenCode too old for Shelbi to drive (below
@@ -11732,8 +11748,9 @@ statuses:
             dialog_signatures: vec![],
             integration: None,
         };
+        let workspace = WorkspaceSpec { name: "bravo".into(), machine: "hub".into(), tags: Vec::new(), slot: None };
         let launch = |resume| {
-            let runner = with_named_opencode_session("demo", "bravo", "fix-it", resume, &opencode).unwrap();
+            let runner = with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), resume, &opencode).unwrap();
             workspace_launch_command_with_startup_prompt(&runner, None, resume, Some(WORKTREE_STARTUP_PROMPT_REL))
         };
         let gen0 = shelbi_core::opencode_session_id("demo", "bravo", "fix-it", 0);
@@ -11757,7 +11774,7 @@ statuses:
                 state: shelbi_state::WorkspaceState::Working,
                 last_transition: now,
                 last_seen: now,
-                opencode_session: None,
+                agent_session: None,
                 pause: None,
             },
         )
@@ -11766,7 +11783,7 @@ statuses:
             shelbi_state::load_workspace_status("demo", "bravo")
                 .unwrap()
                 .unwrap()
-                .opencode_session
+                .agent_session
         };
 
         assert_eq!(launch(false), expected(&gen0));
@@ -11777,7 +11794,7 @@ statuses:
 
         // The slot relaunched on another runner stops naming the session.
         let claude = AgentRunnerSpec { command: "claude".into(), flags: vec![], ..opencode.clone() };
-        assert_eq!(with_named_opencode_session("demo", "bravo", "fix-it", false, &claude).unwrap().flags, Vec::<String>::new());
+        assert_eq!(with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), false, &claude).unwrap().flags, Vec::<String>::new());
         assert_eq!(recorded(), None);
     }
 

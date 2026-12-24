@@ -622,7 +622,7 @@ mod tests {
                     state,
                     last_transition: now,
                     last_seen: now,
-                    opencode_session: None,
+                    agent_session: None,
                     pause: None,
                 },
             )
@@ -843,7 +843,7 @@ mod tests {
             state: WorkspaceState::Paused,
             last_transition: now,
             last_seen: now,
-            opencode_session: None,
+            agent_session: None,
             pause: Some(shelbi_state::PauseDetail {
                 limit: Some("weekly".into()),
                 resets: Some("11pm (America/New_York)".into()),
