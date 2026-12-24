@@ -29,7 +29,7 @@ use session_plan::Conversation;
 use shelbi_state::{ResumeReason, SessionPlan};
 
 pub(crate) mod opencode;
-mod session_plan;
+pub(crate) mod session_plan;
 pub use opencode::{
     LEGACY_OPENCODE_PLUGIN_REL, OPENCODE_CONFIG_REL, OPENCODE_DIR_REL, OPENCODE_INSTRUCTIONS_REL,
     OPENCODE_PLUGIN_ALIVE_REL, OPENCODE_PLUGIN_BEACON_WAIT, OPENCODE_PLUGIN_DIR_REL,
@@ -4711,6 +4711,16 @@ fn probe_claude_version(host: &Host) -> Option<(u32, u32, u32)> {
     parse_claude_version(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// The version of the Claude Code `command` runs on `host`, asked under the login
+/// shell an agent is launched with. `None` when it can't be read.
+pub(crate) fn claude_command_version(host: &Host, command: &str) -> Option<(u32, u32, u32)> {
+    let script = format!("{} --version", shelbi_agent::shell_escape(command));
+    let deadline = std::time::Duration::from_secs(20);
+    let out = crate::git::run_login_shell_script_with_deadline(host, &script, deadline).ok()?;
+    // A login shell may print lines of its own.
+    String::from_utf8_lossy(&out.stdout).lines().find_map(parse_claude_version)
+}
+
 /// Parse `2.1.83 (Claude Code)` (or similar) into `(2, 1, 83)`.
 fn parse_claude_version(s: &str) -> Option<(u32, u32, u32)> {
     let token = s.split_whitespace().next()?;
@@ -5886,6 +5896,10 @@ fn deploy_orchestrator_system_skill(
             PathBuf::from(ORCHESTRATOR_SYSTEM_PLUGIN_REL)
                 .join(crate::system_plugin::SYSTEM_SKILL_REL),
             plugin.skill.as_str(),
+        ),
+        (
+            PathBuf::from(ORCHESTRATOR_SYSTEM_PLUGIN_REL).join(crate::system_plugin::CLAUDE_HOOKS_REL),
+            crate::system_plugin::CLAUDE_HOOKS,
         ),
     ] {
         write_worktree_text(host, &dir.path().join(rel), body, "system-plugin")?;

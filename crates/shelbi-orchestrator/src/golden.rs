@@ -99,6 +99,27 @@ fn claude_orchestrator_argv_is_frozen() {
     assert_golden("claude/orchestrator-argv.txt", &argv);
 }
 
+/// An orchestrator that comes back in its conversation after its instructions
+/// changed, with a handoff waiting.
+#[test]
+fn claude_resumed_orchestrator_argv_is_frozen() {
+    let workdir = Path::new("/tmp/myapp");
+    let back = crate::orchestrator_conversation::Conversation::Back {
+        id: "0b9f6a52-0000-4000-8000-000000000000".into(),
+        instructions_changed: true,
+    };
+    let delivery = crate::EventDelivery::SelfDrain;
+    let argv = crate::launch_with_bootstrap(
+        &back.runner(&claude_runner()),
+        "myapp",
+        workdir,
+        &back.first_prompt("unused", delivery, Some("Watching: t1\n"), workdir),
+        delivery,
+        None,
+    );
+    assert_golden("claude/orchestrator-resumed-argv.txt", &argv);
+}
+
 /// Awareness (v2): the second, session-only `--plugin-dir` and the bootstrap
 /// that leaves event delivery to the plugin. v1 stays frozen above.
 #[test]

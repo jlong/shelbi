@@ -1,0 +1,11 @@
+claude --resume 0b9f6a52-0000-4000-8000-000000000000 --system-prompt-snapshot off --plugin-dir .claude/shelbi-system-plugins/update-shelbi-configuration --append-system-prompt-file .claude/agent-instructions.md 'Shelbi restarted you (after a crash, a quit, a reboot or a `shelbi reload`). This is the same conversation you were in. Your instructions have changed since this conversation began. Follow the ones in your system prompt now, also where something earlier in this conversation says otherwise.
+
+Whatever ran inside the old process is gone: background commands, Monitors and subagents. The board may have moved on while you were away, so don'\''t rely on what you remember of it.
+
+Do the first-reply steps in "Bootstrap on session start" again now. This project uses the heartbeat event system: start your `shelbi events tail --follow` Monitor again, and keep draining and acking the event queue yourself. Then go on with what you were doing.
+
+This is the handoff from just before the restart.
+
+<system-reminder>
+Watching: t1
+</system-reminder>'

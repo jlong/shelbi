@@ -27,7 +27,8 @@
 //! The orchestrator reads the mode when it launches, so the page says the
 //! change applies on restart and offers Restart orchestrator: the project's
 //! daemon asks the orchestrator for its handoff and replaces its session, as
-//! `shelbi reload` does, with every worker left running ([`restart`]).
+//! `shelbi reload` does, with every worker left running ([`restart`]). Unlike a
+//! reload, it gives a Claude orchestrator a new conversation.
 //!
 //! Toolkit-free: the TUI's and the desktop app's Orchestrator pages both draw
 //! [`OrchestratorForm`] with the labels here.

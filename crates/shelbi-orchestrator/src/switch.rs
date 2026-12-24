@@ -596,7 +596,10 @@ fn save_orchestrator(
     scope: SwitchScope,
 ) -> std::result::Result<Undo, String> {
     let override_path = sr::orchestrator_session_runner_path(project).map_err(|e| e.to_string())?;
-    let override_snapshot = FileSnapshot::take([override_path]).map_err(|e| e.to_string())?;
+    // Another runner's launch replaces the recorded conversation. Going back to
+    // this one goes back to it.
+    let conversation = shelbi_state::orchestrator_session_path(project).map_err(|e| e.to_string())?;
+    let override_snapshot = FileSnapshot::take([override_path, conversation]).map_err(|e| e.to_string())?;
     let mut undo = Undo { orchestrator: None, files: vec![override_snapshot] };
     match scope {
         SwitchScope::AgentDefault => {

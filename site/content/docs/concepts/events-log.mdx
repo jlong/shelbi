@@ -143,6 +143,22 @@ runs in:
   started on the conversation and said it doesn't have it. With `no-id` Shelbi doesn't know which
   conversation it was, so Claude continues the newest one in the worktree.
 
+A **claude** orchestrator gets the same line for each launch, with
+`workspace=orchestrator` and no `task`:
+
+```
+<rfc3339-timestamp> session project=<name> workspace=orchestrator runner=claude status=<status> reason=<r>
+```
+
+- `status=fresh`: a new conversation, on the first launch or after Settings ▸
+  Restart orchestrator (`start`), or because the runner changed
+  (`runner-changed`).
+- `status=resumed`: the same conversation came back, after a `crash`, or when the
+  project was opened or reloaded (`reopen`).
+- `status=unresumable`: it couldn't, so a new one started. Claude had deleted it
+  (`transcript-missing`), didn't accept it (`refused`), or is too old to follow
+  changed instructions in it (`claude-too-old`).
+
 ### Board rules
 
 On a project with [board rules](/docs/configuration/project#board-rules), an issue

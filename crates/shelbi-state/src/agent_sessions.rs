@@ -35,7 +35,11 @@
 //!
 //! The orchestrator has one session per project, so its id is a single record
 //! at `~/.shelbi/projects/<project>/orchestrator-session.json`
-//! ([`OrchestratorSession`]).
+//! ([`OrchestratorSession`]): written by [`begin_orchestrator_session`] and
+//! [`resume_orchestrator_session`] as it is launched, kept up to date by the
+//! orchestrator's SessionStart hook ([`report_orchestrator_session`]), and
+//! cleared of its id when the next launch must start over
+//! ([`end_orchestrator_session`]).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -414,6 +418,12 @@ pub fn adopt_agent_session(
     Ok(())
 }
 
+/// Whether `id` is shaped like a UUID. An id a harness reports goes on a command
+/// line and into a glob, so nothing else counts as one.
+pub fn is_session_uuid(id: &str) -> bool {
+    id.len() == 36 && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
 /// A random (version 4) UUID.
 fn new_uuid() -> Result<String> {
     let mut b = [0u8; 16];
@@ -460,8 +470,10 @@ pub struct OrchestratorSession {
     /// Bumped on every launch that isn't a resume.
     #[serde(default)]
     pub generation: u32,
-    /// Hash of the composed instructions the session was started with, so a
-    /// resume can tell that they have changed since.
+    /// Hash of the composed instructions the conversation was started with, so a
+    /// resume can tell that they have changed since. A resume leaves it alone:
+    /// Claude replays the system prompt it recorded back then on every resume
+    /// that doesn't tell it otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -501,6 +513,83 @@ pub fn update_orchestrator_session<T>(
         }
     }
     Ok(out)
+}
+
+/// Record an orchestrator launch that starts a new conversation on `runner`, and
+/// return the id it is launched with.
+pub fn begin_orchestrator_session(
+    project: &str,
+    runner: RunnerKind,
+    instructions_hash: Option<String>,
+) -> Result<String> {
+    let id = new_uuid()?;
+    update_orchestrator_session(project, |session| {
+        *session = Some(OrchestratorSession {
+            runner,
+            id: Some(id.clone()),
+            id_source: IdSource::Minted,
+            generation: session.as_ref().map_or(0, |s| s.generation.saturating_add(1)),
+            instructions_hash,
+            launched_at: Some(Utc::now()),
+            confirmed_at: None,
+        });
+    })?;
+    Ok(id)
+}
+
+/// Record an orchestrator launch that brings the recorded conversation back.
+pub fn resume_orchestrator_session(project: &str) -> Result<()> {
+    update_orchestrator_session(project, |session| {
+        if let Some(session) = session {
+            session.launched_at = Some(Utc::now());
+        }
+    })
+}
+
+/// The orchestrator's Claude reported, from its SessionStart hook, that it runs
+/// conversation `id`, and why (`source`: `startup`, `resume`, `clear`,
+/// `compact`). The recorded one is confirmed. Another one is put in its place,
+/// since `/clear` and `/resume` move Claude to it, except at `startup`: Shelbi
+/// names the conversation it launches, so that is some other Claude.
+pub fn report_orchestrator_session(project: &str, id: &str, source: &str) -> Result<()> {
+    if !is_session_uuid(id) || load_orchestrator_session(project)?.is_none() {
+        return Ok(());
+    }
+    update_orchestrator_session(project, |session| {
+        let Some(session) = session.as_mut().filter(|s| s.runner == RunnerKind::Claude && s.id.is_some()) else {
+            return;
+        };
+        if session.id.as_deref() == Some(id) {
+            session.confirmed_at.get_or_insert_with(Utc::now);
+        } else if source != "startup" {
+            session.id = Some(id.to_string());
+            session.id_source = IdSource::Captured;
+            session.confirmed_at = Some(Utc::now());
+        }
+    })
+}
+
+/// Have the orchestrator's next launch start a new conversation.
+pub fn end_orchestrator_session(project: &str) -> Result<()> {
+    if load_orchestrator_session(project)?.is_none() {
+        return Ok(());
+    }
+    update_orchestrator_session(project, |session| {
+        if let Some(session) = session {
+            session.id = None;
+            session.id_source = IdSource::None;
+            session.confirmed_at = None;
+        }
+    })
+}
+
+/// Drop the record: the orchestrator is launched on a runner Shelbi doesn't name
+/// conversations for, so the recorded one is no longer the one to come back to.
+pub fn forget_orchestrator_session(project: &str) -> Result<()> {
+    if !orchestrator_session_path(project)?.exists() {
+        return Ok(());
+    }
+    update_orchestrator_session(project, |session| *session = None)
 }
 
 fn json_error(e: serde_json::Error) -> shelbi_core::Error {
@@ -1007,5 +1096,48 @@ mod tests {
 
         update_orchestrator_session("demo", |s| *s = None).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_orchestrators_record_follows_its_conversation() {
+        const CLEARED: &str = "c1ea4ed0-0000-4000-8000-000000000000";
+        let _home = Home::new();
+        let now = || load_orchestrator_session("demo").unwrap();
+        // Nothing recorded: a report or an end makes no record.
+        report_orchestrator_session("demo", CLEARED, "clear").unwrap();
+        end_orchestrator_session("demo").unwrap();
+        forget_orchestrator_session("demo").unwrap();
+        assert_eq!(now(), None);
+
+        let first = begin_orchestrator_session("demo", RunnerKind::Claude, Some("a".into())).unwrap();
+        assert!(is_session_uuid(&first));
+        let begun = now().unwrap();
+        assert_eq!((begun.id.as_deref(), begun.generation), (Some(first.as_str()), 0));
+        assert_eq!((begun.id_source, begun.confirmed_at), (IdSource::Minted, None));
+
+        report_orchestrator_session("demo", &first, "startup").unwrap();
+        assert!(now().unwrap().confirmed_at.is_some());
+        // Another Claude starting up, and an id no harness would report.
+        report_orchestrator_session("demo", CLEARED, "startup").unwrap();
+        report_orchestrator_session("demo", "../../x", "clear").unwrap();
+        assert_eq!(now().unwrap().id.as_deref(), Some(first.as_str()));
+
+        // A `/clear` moves it, and a resume keeps the hash it was started with.
+        report_orchestrator_session("demo", CLEARED, "clear").unwrap();
+        resume_orchestrator_session("demo").unwrap();
+        let cleared = now().unwrap();
+        assert_eq!((cleared.id.as_deref(), cleared.id_source), (Some(CLEARED), IdSource::Captured));
+        assert_eq!((cleared.instructions_hash.as_deref(), cleared.generation), (Some("a"), 0));
+
+        // Ended: the old Claude can't bring itself back on its way out.
+        end_orchestrator_session("demo").unwrap();
+        report_orchestrator_session("demo", CLEARED, "clear").unwrap();
+        assert_eq!(now().unwrap().id, None);
+        let second = begin_orchestrator_session("demo", RunnerKind::Claude, None).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(now().unwrap().generation, 1);
+
+        forget_orchestrator_session("demo").unwrap();
+        assert_eq!(now(), None);
     }
 }

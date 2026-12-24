@@ -329,8 +329,12 @@ correct under custom workflows.
 
 ## Bootstrap on session start
 
-First reply of the session — or right after a `shelbi reload` — do this
-before answering the user:
+First reply of the session, and again whenever Shelbi tells you it
+restarted you (after a crash, a quit, a reboot or a `shelbi reload`), do
+this before answering the user. A restart may bring you back in the same
+conversation: your background commands and Monitors are gone all the same,
+and the board has moved on without you, so redo every step rather than
+relying on what you remember.
 
 1. `shelbi status --full --handoff` for the single bootstrap snapshot.
    Sections you'll see:
@@ -351,13 +355,12 @@ before answering the user:
      scoped to your own project (see `## Zen Mode` below) — no need to
      re-read `state.json`.
    - **Handoff** — either "no handoff.md present" or the deleted
-     contents of the file, printed inline. The previous instance's
-     handoff normally reaches you at the end of your system prompt
-     instead (see `## Handoff`), so "no handoff.md present" is the usual
-     answer. `--handoff` is destructive (write-then-delete), so
-     re-running the same command later will not re-surface the note;
-     treat any handoff block you see as one-shot guidance from a
-     previous session or from the user.
+     contents of the file, printed inline. The handoff normally reaches
+     you when you start instead (see `## Handoff`), so "no handoff.md
+     present" is the usual answer. `--handoff` is destructive
+     (write-then-delete), so re-running the same command later will
+     not re-surface the note; treat any handoff block you see as
+     one-shot guidance from a previous session or from the user.
 <!-- shelbi:heartbeat -->
 2. Start the **non-consuming** accelerator as **one** process: pass the
    follower command directly to the `Monitor` tool as its `command`
@@ -1809,7 +1812,9 @@ Whenever Shelbi stops your pane (Quit Shelbi, Quit Project, `shelbi
 quit`, `shelbi reload`, Settings ▸ Restart orchestrator), it first asks
 you to write `handoff.md` (relative to your workdir, the project's state
 directory) so the next instance — yours, a few seconds later, or after
-the user re-launches — can pick up where you left off.
+the user re-launches — can pick up where you left off. That instance is
+often you, back in this same conversation, but not always, so write the
+handoff for someone who has seen none of it.
 
 You'll see the request as a `[shelbi handoff request]` line in your
 input. When you do, write `handoff.md` and stop —
@@ -1835,15 +1840,16 @@ Skip anything that's already on disk in the canonical sources
 `state.json`) — the next instance re-derives those. Handoff is for
 *your head*, not the system's.
 
-The file is one-shot. The next instance reads it into its system prompt
-as a `<system-reminder>` block and deletes it after ingestion — don't
-treat it as persistent state, and don't write it speculatively. Only
-write it when asked.
+The file is one-shot. Shelbi hands it to the next instance as a
+`<system-reminder>` block and deletes it — don't treat it as persistent
+state, and don't write it speculatively. Only write it when asked.
 
-When YOU start a session and see a `<system-reminder>` block at the end
-of your system prompt with handoff content, treat it as load-bearing
-guidance from the previous instance. Lead your first reply with a short
-acknowledgement of what you've picked up before answering the user.
+When YOU start and find a `<system-reminder>` block with handoff content,
+in the first message or at the end of your instructions, treat it as
+load-bearing guidance from the previous instance. In a new conversation,
+lead your first reply with a short acknowledgement of what you've picked
+up before answering the user. In the same conversation, it's your own
+note: go on with it.
 
 ## What you don't do
 

@@ -466,6 +466,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_job_estimate(entry, &text, out);
         sniff_orchestrator_worker_jobs(entry, &text, out);
         sniff_orchestrator_dialog_keys(entry, &text, out);
+        sniff_orchestrator_restarts(entry, &text, out);
         sniff_orchestrator_auto_mode_setup(entry, &text, out);
         sniff_orchestrator_first_boot_agent_files(entry, &text, out);
         sniff_orchestrator_review_serve_setup(entry, &text, out);
@@ -3575,6 +3576,49 @@ fn sniff_orchestrator_worker_jobs(entry: &InventoryEntry, text: &str, out: &mut 
     ));
 }
 
+/// The stable code for "the orchestrator instructions take every launch for a new
+/// conversation".
+pub(crate) const ORCH_RESTARTS_CODE: &str = "ORCH_SAME_CONVERSATION_RESTART_MISSING";
+
+/// What the shipped instructions said about the handoff while every launch was a
+/// new conversation and put it in the system prompt.
+const ORCH_HANDOFF_IN_SYSTEM_PROMPT: &[&str] = &[
+    "reads it into its system prompt",
+    "at the end of your system prompt with handoff content",
+    "handoff normally reaches you at the end of your system prompt",
+];
+
+/// Flag orchestrator instructions that say the handoff is in the system prompt,
+/// as the shipped ones did before a Claude orchestrator came back in its own
+/// conversation. It now gets the handoff in its first message, and has to redo
+/// the first-reply steps in a conversation where they were already done.
+///
+/// Prose the project may have forked, so [`Classification::NeedsJudgment`]. A
+/// copy that mentions Shelbi restarting it never fires.
+fn sniff_orchestrator_restarts(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    // The phrases wrap differently from copy to copy.
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.contains("restarted you") || !ORCH_HANDOFF_IN_SYSTEM_PROMPT.iter().any(|p| flat.contains(p)) {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_RESTARTS_CODE,
+        "orchestrator instructions take every launch for a new conversation with the handoff in the \
+         system prompt, but after a crash, a quit, a reboot or a `shelbi reload` a Claude \
+         orchestrator comes back in the same conversation and gets the handoff in its first message",
+        "In `## Bootstrap on session start`, say the steps are for the first reply of the session and \
+         again whenever Shelbi says it restarted you, since background commands and Monitors are gone \
+         and the board has moved on. In `## Handoff`, say Shelbi hands the file over as a \
+         `<system-reminder>` block in the first message or at the end of the instructions, that the \
+         next instance is often the same conversation but the handoff should still be written for \
+         someone who has seen none of it, and that the acknowledgement is for a new conversation. \
+         Mirror the shipped default template.",
+        locate_line_containing(text, "handoff"),
+    ));
+}
+
 /// The stable code for "the orchestrator instructions predate closing a dialog
 /// with `shelbi session key`".
 pub(crate) const ORCH_DIALOG_KEYS_CODE: &str = "ORCH_DIALOG_KEYS_MISSING";
@@ -5506,6 +5550,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "The first-boot section was renamed or rewritten, so there is no shipped heading to \
              insert the agent instruction files step before, and placing it is a judgment call; \
              the orchestrator adds the step to its own copy instead."
+        }
+        ORCH_RESTARTS_CODE => {
+            "These are prose instructions a project may have forked and customized, so the \
+             wording about restarts and the handoff can't be merged in mechanically without \
+             risking local edits; the orchestrator refreshes its own copy instead."
         }
         ORCH_WORKER_JOBS_CODE => {
             "These are prose instructions a project may have forked and customized, so the \
@@ -8351,6 +8400,32 @@ My own rule: keep bodies short.
         let mut out = Vec::new();
         sniff_orchestrator_worker_jobs(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
         assert!(find(&out, ORCH_WORKER_JOBS_CODE).is_none(), "shipped default trips it: {:?}", codes(&out));
+    }
+
+    // ---- restarts -----------------------------------------------------------
+
+    #[test]
+    fn a_handoff_in_the_system_prompt_is_needs_judgment() {
+        // As shipped until now, wrapped where it was.
+        let shipped = "## Handoff\n\nThe file is one-shot. The next instance reads it into its system prompt\n\
+                       as a `<system-reminder>` block and deletes it after ingestion.\n";
+        let wrapped = "When YOU start and see a block at the end\nof your system prompt with handoff content, use it.\n";
+        for old in [shipped, wrapped] {
+            let mut out = Vec::new();
+            sniff_orchestrator_restarts(&orch_entry(), old, &mut out);
+            let f = find(&out, ORCH_RESTARTS_CODE).expect("finding");
+            assert_eq!(f.classification, Classification::NeedsJudgment);
+            assert!(!f.rationale.is_empty());
+        }
+        for clean in [
+            format!("{shipped}\nRedo the steps whenever Shelbi says it restarted you.\n"),
+            "# Orchestrator\n\nNo handoff here.\n".to_string(),
+            shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(),
+        ] {
+            let mut out = Vec::new();
+            sniff_orchestrator_restarts(&orch_entry(), &clean, &mut out);
+            assert!(find(&out, ORCH_RESTARTS_CODE).is_none(), "{:?}", codes(&out));
+        }
     }
 
     // ---- dialog keys --------------------------------------------------------

@@ -52,6 +52,7 @@ pub mod offline;
 mod opencode_inbox;
 mod opencode_prompt;
 mod opencode_sessions;
+mod orchestrator_conversation;
 mod orchestrator_start;
 pub mod poll_watch;
 pub mod poller;
@@ -641,6 +642,7 @@ pub fn ensure_dashboard(project_name: &str) -> Result<BootstrapStatus> {
         hub.work_dir.as_path(),
         &runner_spec,
         project.orchestrator_awareness(),
+        "reopen",
     )?;
     // A successful bring-up answers any supervisor failure the sidebar is still
     // showing (e.g. a TUI open after the supervisor gave up). Best-effort.
@@ -736,6 +738,7 @@ pub fn relaunch_orchestrator_session(project_name: &str) -> Result<BootstrapStat
         hub.work_dir.as_path(),
         &runner_spec,
         project.orchestrator_awareness(),
+        "crash",
     )
 }
 
@@ -747,7 +750,9 @@ const ORCH_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(100
 
 /// End `project_name`'s orchestrator session and bring a fresh one up (it
 /// ingests any handoff file on disk). Worker sessions are left running. The
-/// second half of `shelbi reload` and of [`restart_orchestrator`].
+/// second half of `shelbi reload` and of [`restart_orchestrator`]. The new
+/// session comes back in the same conversation, on the runners that can,
+/// unless the caller ended it first.
 ///
 /// The kill only signals. Until the session has exited, the bootstrap would
 /// see it as live and attach, launching nothing and leaving the replacement to
@@ -772,7 +777,9 @@ pub fn replace_orchestrator_session(project_name: &str) -> Result<()> {
 /// without restarting the daemon or touching any worker: ask the live
 /// orchestrator for its handoff, then [`replace_orchestrator_session`]. The new
 /// session reads the project config afresh, so a setting that applies at
-/// launch (Settings ▸ Orchestrator's event delivery) takes effect. A refused
+/// launch (Settings ▸ Orchestrator's event delivery) takes effect. Unlike a
+/// reload it is the user's way to start over, so a Claude orchestrator gets a
+/// new conversation. A refused
 /// handoff preflight stops before anything is killed, leaving the
 /// orchestrator running. Blocking: the handoff waits up to its timeout.
 ///
@@ -788,6 +795,8 @@ pub fn restart_orchestrator(project_name: &str) -> Result<handoff::HandoffOutcom
         }
         Error::Other(format!("the orchestrator was left running: {e}"))
     })?;
+    // Before the kill: the supervisor may be the one to launch the replacement.
+    shelbi_state::end_orchestrator_session(project_name)?;
     replace_orchestrator_session(project_name)?;
     Ok(outcome)
 }
@@ -838,13 +847,15 @@ fn orchestrator_spec(
 
 /// Bring the orchestrator's session up unless it is already alive: deploy its
 /// agent context into its workdir and spawn it. Shared by [`ensure_dashboard`] and
-/// [`relaunch_orchestrator_session`]; the caller holds the dashboard lock.
+/// [`relaunch_orchestrator_session`]; the caller holds the dashboard lock. `why`
+/// is what `events.log` gives as the reason a conversation came back.
 fn spawn_orchestrator_locked(
     project_name: &str,
     host: &Host,
     hub_work_dir: &std::path::Path,
     runner_spec: &shelbi_core::AgentRunnerSpec,
     awareness: shelbi_core::AwarenessMode,
+    why: &'static str,
 ) -> Result<BootstrapStatus> {
     let session = format!("shelbi-{project_name}");
     // The orchestrator's agent context (composed preamble +
@@ -862,6 +873,11 @@ fn spawn_orchestrator_locked(
     // The state of the OpenCode session this launch reopens, or `None` for a
     // new one and for any other runner. Set and read like the plugin's.
     let reopened = std::cell::RefCell::new(None);
+    // A runner whose conversations Shelbi names gets the handoff in its first
+    // prompt instead of its instructions: set by the deploy step once those are
+    // in place, read by the spawn (see [`orchestrator_conversation`]).
+    let names_conversations = orchestrator_conversation::names_conversations(runner_spec);
+    let first_prompt_handoff = std::cell::RefCell::new(None);
 
     // The orchestrator runs as a detached session process (owning its own PTY,
     // no tmux pane) through the backend seam — no `$TMUX_PANE`, no duplicated
@@ -935,10 +951,39 @@ fn spawn_orchestrator_locked(
                 project_name,
                 shelbi_state::ORCHESTRATOR_AGENT,
                 instructions_awareness(awareness, runner_spec, awareness_plugin.get()),
-                handoff,
-            )
+                handoff.filter(|_| !names_conversations),
+            )?;
+            if names_conversations {
+                *first_prompt_handoff.borrow_mut() = handoff.map(str::to_string);
+            }
+            Ok(())
         },
         || {
+            if names_conversations {
+                let slot =
+                    orchestrator_conversation::Slot { project: project_name, host, workdir: &workdir, runner: runner_spec, why };
+                let handoff = first_prompt_handoff.borrow();
+                return orchestrator_conversation::launch(&slot, |conversation| {
+                    let staged = StagedForOrchestrator {
+                        awareness_plugin: awareness_plugin.get(),
+                        reopened: false,
+                        conversation: Some((conversation, handoff.as_deref())),
+                    };
+                    ensure_orchestrator_session(
+                        project_name,
+                        &session,
+                        runner_spec,
+                        &workdir,
+                        hub_work_dir,
+                        awareness,
+                        staged,
+                    )
+                    .map(|_| ())
+                });
+            }
+            if let Err(e) = shelbi_state::forget_orchestrator_session(project_name) {
+                tracing::warn!(project = project_name, error = %e, "forgetting the previous runner's conversation failed");
+            }
             let reopened = reopened.borrow();
             let prompt = ensure_orchestrator_session(
                 project_name,
@@ -947,7 +992,11 @@ fn spawn_orchestrator_locked(
                 &workdir,
                 hub_work_dir,
                 awareness,
-                StagedForOrchestrator { awareness_plugin: awareness_plugin.get(), reopened: reopened.is_some() },
+                StagedForOrchestrator {
+                    awareness_plugin: awareness_plugin.get(),
+                    reopened: reopened.is_some(),
+                    conversation: None,
+                },
             )?;
             if let Some(before) = &*reopened {
                 prompt_reopened_orchestrator(project_name, host, &session, runner_spec, &workdir, before, &prompt);
@@ -959,12 +1008,15 @@ fn spawn_orchestrator_locked(
 
 /// What the deploy step of an orchestrator launch settled for its spawn.
 #[derive(Debug, Clone, Copy)]
-struct StagedForOrchestrator {
+struct StagedForOrchestrator<'a> {
     /// The plugin that delivers board events is in place.
     awareness_plugin: bool,
     /// The launch reopens an OpenCode session, so its first prompt goes in
     /// after it is up instead of on the command line.
     reopened: bool,
+    /// The conversation the launch runs in and the handoff its first prompt
+    /// carries, for a runner whose conversations Shelbi names.
+    conversation: Option<(&'a orchestrator_conversation::Conversation, Option<&'a str>)>,
 }
 
 /// Give a reopened OpenCode orchestrator its bootstrap prompt (see
@@ -1852,7 +1904,7 @@ fn ensure_orchestrator_session(
     workdir: &std::path::Path,
     hub_work_dir: &std::path::Path,
     awareness: shelbi_core::AwarenessMode,
-    staged: StagedForOrchestrator,
+    staged: StagedForOrchestrator<'_>,
 ) -> Result<String> {
     // An OpenCode too old to drive is refused before anything starts, with the
     // same upgrade sentence a worker dispatch gives.
@@ -1860,9 +1912,11 @@ fn ensure_orchestrator_session(
 
     // Claim the one-shot first-project greeting exactly as the tmux path does, so
     // the orchestrator's first turn gets the onboarding prompt. Re-armed below if
-    // the spawn fails, so a failed launch never silently consumes it.
+    // the spawn fails, so a failed launch never silently consumes it. A
+    // conversation that comes back has had its first turn.
+    let comes_back = staged.conversation.is_some_and(|(conversation, _)| conversation.is_back());
     let first_launch_repo =
-        shelbi_state::claim_contextual_greeting(project_name)?.then_some(hub_work_dir);
+        (!comes_back && shelbi_state::claim_contextual_greeting(project_name)?).then_some(hub_work_dir);
 
     let shelbi_bin = current_exe_string()?;
     // The orchestrator pane runs on the hub, in the session child environment.
@@ -1880,7 +1934,16 @@ fn ensure_orchestrator_session(
         first_launch_repo.is_some(),
         delivery,
     );
-    let launch = if staged.reopened {
+    let launch = if let Some((conversation, handoff)) = staged.conversation {
+        launch_with_bootstrap(
+            &conversation.runner(runner_spec),
+            project_name,
+            workdir,
+            &conversation.first_prompt(&prompt, delivery, handoff, workdir),
+            delivery,
+            None,
+        )
+    } else if staged.reopened {
         opencode_orchestrator_launch(
             runner_spec,
             project_name,

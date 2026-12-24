@@ -18,8 +18,10 @@ without tearing down the dashboard.
 The orchestrator's context survives the swap. Before its session is replaced,
 it's asked to write the project's `handoff.md` covering its in-flight
 state; the new instance ingests that file (then deletes it) and resumes
-mid-thought rather than cold. A missing or timed-out handoff degrades to a cold
-start, never fatal.
+mid-thought rather than cold. A Claude orchestrator also comes back
+[in the same conversation](/docs/concepts/orchestrator#restarts-and-the-conversation),
+following any instructions you edited. A missing or timed-out handoff is never
+fatal.
 
 Worker sessions are left running, so a worker mid-task is never interrupted.
 Each keeps the binary it started with until that workspace is next relaunched.

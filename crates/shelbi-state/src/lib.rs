@@ -273,6 +273,7 @@ pub use event_log::{
     append_ci_event, append_clarification_event, append_job_event, append_reminder_event,
     append_job_overdue_event, append_machine_event, append_task_overdue_event, machine_event_wakes, MachineEvent, MachineWork, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
     append_handoff_action_failed_event, append_handoff_refused_event, append_result_event, append_session_event,
+    append_orchestrator_session_event,
     append_orphan_reap_failed_event, append_orphan_reaped_event, OrphanReapRead,
     append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_agent_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,
     append_limit_resume_event, append_marker_deferred_event, append_marker_skipped_event,
@@ -306,9 +307,10 @@ pub use event_log::{
     READY_MARKER_HANDOFF_ALIASES, READY_MARKER_HANDOFF_CAUSE,
 };
 pub use agent_sessions::{
-    adopt_agent_session, agent_sessions_path, begin_agent_session, confirm_agent_session,
-    current_agent_session, load_agent_sessions,
-    load_orchestrator_session, orchestrator_session_path, update_agent_sessions, update_orchestrator_session,
+    adopt_agent_session, agent_sessions_path, begin_agent_session, begin_orchestrator_session,
+    confirm_agent_session, current_agent_session, end_orchestrator_session, forget_orchestrator_session,
+    is_session_uuid, load_agent_sessions, load_orchestrator_session, orchestrator_session_path,
+    report_orchestrator_session, resume_orchestrator_session, update_agent_sessions, update_orchestrator_session,
     AgentSession, AgentSessions, IdSource, OrchestratorSession, ResumeReason,
     SessionLaunch, SessionPlan,
 };

@@ -217,10 +217,37 @@ chat or the palette's **Switch Orchestrator Provider**. It writes a handoff
 first, unless it is
 [out of usage](/docs/concepts/workspaces#when-a-session-is-out-of-usage).
 
+## Restarts and the conversation
+
+A Claude orchestrator keeps its conversation. After a crash, a quit and reopen,
+a reboot or `shelbi reload`, Shelbi launches Claude with `--resume` on the same
+conversation, and its first message says that it was restarted, to go through
+its [first-reply steps](#bootstrap-flow-on-session-start) again, and what is in
+the handoff, if there is one. If you ran `/clear`, it comes back in the
+conversation you cleared to.
+
+It follows your current instructions even in an old conversation. When they have
+changed since the conversation began, Shelbi passes
+`--system-prompt-snapshot off`, without which Claude would go on using the ones
+it started with. That flag needs Claude Code 2.1.257 or later. On an older one,
+changed instructions mean a new conversation.
+
+To start over, use **Settings ▸ Orchestrator ▸ Restart orchestrator**. The
+orchestrator writes its handoff and begins a new conversation with it. A new
+conversation also starts when Claude has deleted the old one, or after the
+orchestrator ran on another provider.
+[`events.log`](/docs/concepts/events-log#agent-sessions) says which one
+happened.
+
+Shelbi leaves the choice to you when the runner's own `flags` pick a conversation
+(such as `--continue`). A Codex or OpenCode orchestrator reopens its own thread
+or session as described above. On Grok, Antigravity and Pi, every launch is a new
+conversation.
+
 ## Bootstrap flow on session start
 
 The prompt instructs the orchestrator to do these things on the first
-reply of a session (or right after `shelbi reload`), before answering
+reply of a session (and again after every restart), before answering
 the user:
 
 1. **Read the board.** `shelbi issue list` for the column membership,
