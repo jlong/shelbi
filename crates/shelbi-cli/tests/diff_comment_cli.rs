@@ -2,7 +2,7 @@
 //! and through the hub's socket from a pane that has its address.
 
 use std::io::{BufRead, BufReader, Write};
-use shelbi_core::platform::ipc::UnixListener;
+use shelbi_core::platform::ipc::{accept_within, UnixListener};
 use std::process::{Command, Output};
 
 use shelbi_app::diff::comments::{Anchor, Author, AuthorKind, Comment, CommentOp};
@@ -96,7 +96,7 @@ fn from_a_pane_with_a_hub_address_it_asks_the_hub_and_reports_its_refusal() {
     let hub = std::thread::spawn(move || {
         let mut heard = Vec::new();
         for answer in ["{\"ok\":true}", "{\"ok\":false,\"error\":\"no thread `zz` on this task\"}"] {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept_within(&listener, std::time::Duration::from_secs(60)).unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
             heard.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());

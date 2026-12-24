@@ -17,10 +17,13 @@ use std::time::{Duration, Instant};
 use shelbi_app::changes::ChangeWake;
 use shelbi_app::source::remote::{self, ChannelLink, RelayLink};
 use shelbi_client::{RelayChannel, RelayServices};
+use shelbi_core::platform::ipc::accept_within;
 use shelbi_proto::control::{self, ChangeNote, ClientKind, ClientMsg, ServerMsg, CONTROL_PROTOCOL_VERSION};
 use shelbi_state::LayoutEvent;
 
 const WAIT: Duration = Duration::from_secs(10);
+/// How long a stand-in server waits for its client. It ends as soon as one connects.
+const TEST_WAIT: Duration = Duration::from_secs(60);
 
 /// A throwaway far machine's socket directory.
 struct Far {
@@ -74,7 +77,7 @@ impl Drop for Far {
 /// Accept one subscriber on the far `hub.sock` and return it after reading
 /// its subscribe line, which names `project`.
 fn accept_subscriber(hub: &UnixListener, project: &str) -> UnixStream {
-    let (stream, _) = hub.accept().unwrap();
+    let stream = accept_within(hub, TEST_WAIT).unwrap();
     let mut line = String::new();
     BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
     assert!(line.contains("\"subscribe\""), "{line}");
@@ -115,7 +118,7 @@ fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream, buf: &mut
 /// Serve one control connection as a far daemon of `version` would: answer
 /// the hello, take the subscribe, and hand the connection back for pushes.
 fn accept_control(control: &UnixListener, version: &str) -> (UnixStream, ClientMsg) {
-    let (mut stream, _) = control.accept().unwrap();
+    let mut stream = accept_within(control, TEST_WAIT).unwrap();
     let mut buf = Vec::new();
     match read_frame::<ClientMsg>(&mut stream, &mut buf) {
         ClientMsg::Hello { protocol, .. } => assert_eq!(protocol, CONTROL_PROTOCOL_VERSION),

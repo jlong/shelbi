@@ -100,7 +100,7 @@ fn connect(sock: &Path, limit: Duration) -> io::Result<UnixStream> {
 mod tests {
     use super::*;
     use crate::TEST_WAIT;
-    use shelbi_core::platform::ipc::{PeerReader, UnixListener};
+    use shelbi_core::platform::ipc::{accept_within, PeerReader, UnixListener};
 
     /// A listener that takes one connection and hands it to `serve`.
     fn listening<T: Send + 'static>(
@@ -109,7 +109,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("hub.sock");
         let listener = UnixListener::bind(&sock).unwrap();
-        let server = std::thread::spawn(move || serve(listener.accept().unwrap().0));
+        let server = std::thread::spawn(move || serve(accept_within(&listener, TEST_WAIT).unwrap()));
         (dir, sock, server)
     }
 

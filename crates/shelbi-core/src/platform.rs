@@ -79,6 +79,28 @@ pub mod ipc {
         }
     }
 
+    /// Accept one connection, or fail once `limit` passes with nobody connecting.
+    ///
+    /// Each read of the (blocking) stream it returns has `limit` too, so a
+    /// server that serves one client this way always ends, whatever the client
+    /// does. A test's stand-in server needs that: the test joins it, often
+    /// holding a lock that others wait for, so one missed connection would hang
+    /// the whole run.
+    pub fn accept_within(listener: &UnixListener, limit: Duration) -> io::Result<UnixStream> {
+        listener.set_nonblocking(true)?;
+        let accepted = until_ready(Some(Instant::now() + limit), || listener.accept());
+        listener.set_nonblocking(false)?;
+        let (stream, _) = accepted.map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => io::Error::new(e.kind(), format!("nobody connected within {limit:?}")),
+            _ => e,
+        })?;
+        // macOS and Windows pass the listener's mode on.
+        stream.set_nonblocking(false)?;
+        // macOS refuses this once the peer has closed, and then no read waits.
+        let _ = stream.set_read_timeout(Some(limit));
+        Ok(stream)
+    }
+
     /// Reads a blocking stream, and always sees its peer close or half-close.
     ///
     /// Windows can lose that wakeup: a `recv` already blocked on an AF_UNIX
@@ -87,6 +109,8 @@ pub mod ipc {
     /// was one exchange in a few thousand, each stuck for good, and none in
     /// 85,000 with both ends polled. So on Windows this polls instead of
     /// blocking. Elsewhere it is a plain read.
+    ///
+    /// A read timeout set on the stream limits each read here too.
     ///
     /// The stream is non-blocking while a read waits, so nothing else may be
     /// writing to it (or to a clone) meanwhile.
@@ -104,8 +128,9 @@ pub mod ipc {
 
     impl PeerReader<'_> {
         fn read_polled(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let deadline = self.0.read_timeout()?.map(|limit| Instant::now() + limit);
             self.0.set_nonblocking(true)?;
-            let read = until_ready(None, || self.0.read(buf));
+            let read = until_ready(deadline, || self.0.read(buf));
             self.0.set_nonblocking(false)?;
             read
         }
@@ -144,6 +169,29 @@ pub mod ipc {
             (&served).write_all(&big).unwrap();
             drop(served);
             assert_eq!(late.join().unwrap().len(), big.len());
+        }
+
+        #[test]
+        fn a_polled_read_keeps_to_the_streams_read_timeout() {
+            let sock = std::env::temp_dir().join(format!("shb-peer-limit-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let _silent = UnixStream::connect(&sock).unwrap();
+            let served = accept_within(&listener, Duration::from_millis(30)).unwrap();
+            let _ = std::fs::remove_file(&sock);
+            let err = PeerReader(&served).read_polled(&mut [0u8; 8]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+
+        #[test]
+        fn accept_within_says_that_nobody_connected() {
+            let sock = std::env::temp_dir().join(format!("shb-accept-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let err = accept_within(&listener, Duration::from_millis(30)).unwrap_err();
+            let _ = std::fs::remove_file(&sock);
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(err.to_string().contains("nobody connected within 30ms"), "{err}");
         }
 
         #[test]

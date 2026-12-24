@@ -11796,7 +11796,6 @@ transitions:
 
     #[test]
     fn poll_tick_preserves_markers_and_task_on_daemon_version_mismatch() {
-        use std::io::{Read, Write};
         use shelbi_core::platform::ipc::UnixListener;
 
         let _g = crate::test_lock::acquire();
@@ -11833,24 +11832,9 @@ transitions:
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         std::env::set_var("SHELBI_HUB_SOCK", &sock);
-        let daemon = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).unwrap();
-            assert!(request.is_empty(), "version probe must send no frame");
-            let daemon_version = if env!("CARGO_PKG_VERSION") == "0.0.0" {
-                "0.0.1"
-            } else {
-                "0.0.0"
-            };
-            stream
-                .write_all(
-                    shelbi_state::DaemonHello::new(daemon_version)
-                        .to_line()
-                        .as_bytes(),
-                )
-                .unwrap();
-        });
+        let daemon_version = if env!("CARGO_PKG_VERSION") == "0.0.0" { "0.0.1" } else { "0.0.0" };
+        let hello = shelbi_state::DaemonHello::new(daemon_version);
+        let daemon = shelbi_state::test_support::ProbeDaemon::serve(listener, vec![Some(hello)]);
 
         let mut last_known = None;
         let mut last_dialog = None;
@@ -11870,7 +11854,7 @@ transitions:
             &mut orphan_reap,
             &mut HashMap::new(),
         );
-        daemon.join().unwrap();
+        daemon.finish();
 
         assert_eq!(
             std::fs::read(&ready_marker).unwrap(),

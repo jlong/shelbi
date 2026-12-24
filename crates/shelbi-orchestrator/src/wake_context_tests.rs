@@ -479,7 +479,7 @@ fn the_relay_clears_context_only_for_a_tui_that_opted_in_to_experimental_fields(
         let relay_path = temp.path().join("relay.sock");
         let listener = UnixListener::bind(&upstream_path).unwrap();
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let mut websocket = accept(stream).unwrap();
             let initialize = read_json(&mut websocket);
             assert_eq!(initialize["method"], "initialize");

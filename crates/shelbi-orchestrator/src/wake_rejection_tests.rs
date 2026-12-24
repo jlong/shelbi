@@ -174,7 +174,7 @@ pub(super) fn accept_initialized_as(
     listener: &UnixListener,
     user_agent: &str,
 ) -> WebSocket<UnixStream> {
-    let (stream, _) = listener.accept().unwrap();
+    let stream = shelbi_core::platform::ipc::accept_within(listener, crate::TEST_WAIT).unwrap();
     let mut socket = accept(stream).unwrap();
     let initialize = read_json(&mut socket);
     assert_eq!(initialize["method"], "initialize");
