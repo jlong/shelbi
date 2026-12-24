@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use shelbi_app::launch::link::HostLink;
 use shelbi_app::launch::remote::{RemoteError, RemoteSession};
@@ -168,10 +169,18 @@ impl FarPanes {
                     if matches!(probe_pane(&root, &name), PaneProbe::Live(_)) {
                         PaneReply::Ensured { name, spawned: false }
                     } else {
-                        let sock = run_session(&root, &name, cols, rows);
-                        me.started.lock().unwrap().push((name.clone(), sock));
-                        me.launched.lock().unwrap().push((id, launch));
-                        PaneReply::Ensured { name, spawned: true }
+                        match run_session(&root, &name, cols, rows) {
+                            Ok(sock) => {
+                                me.started.lock().unwrap().push((name.clone(), sock));
+                                me.launched.lock().unwrap().push((id, launch));
+                                PaneReply::Ensured { name, spawned: true }
+                            }
+                            Err(message) => {
+                                // Its pane's card may only say "not found".
+                                eprintln!("{message}");
+                                PaneReply::Failed { message }
+                            }
+                        }
                     }
                 }
                 Ok(PaneRequest::Unknown) | Err(_) => PaneReply::Failed { message: "unknown".into() },
@@ -230,9 +239,15 @@ fn far_menu() -> shelbi_app::panes::facts::MenuFacts {
     }
 }
 
+/// How long a session host has to start taking connections.
+const SESSION_WAIT: Duration = Duration::from_secs(30);
+
 /// A session host for `name` in this process, running `cat`, under `root`:
-/// its socket, once it's bound.
-fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> PathBuf {
+/// its socket, once it takes connections. The real far side answers an
+/// ensure no sooner (`PaneConnector::ensure`), and the desktop relies on it:
+/// a pane whose first attach is refused shows its can't-attach card and
+/// doesn't try again.
+fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> Result<PathBuf, String> {
     use shelbi_session::layout::SessionPaths;
     let id = shelbi_session::layout::derive_id_now(name);
     let paths = SessionPaths::new(root, &id);
@@ -254,14 +269,30 @@ fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> PathBuf {
     // sees a pane that never attaches.
     let len = sock.as_os_str().len();
     assert!(!cfg!(unix) || len < 104, "a {len} byte socket path: give the FarHost a shorter tag ({})", sock.display());
-    std::thread::spawn(move || shelbi_session::run(args));
-    for _ in 0..3000 {
-        if sock.exists() {
-            break;
+    let session = std::thread::spawn(move || shelbi_session::run(args));
+    let deadline = Instant::now() + SESSION_WAIT;
+    while !takes_connections(&sock) {
+        if session.is_finished() {
+            let why = match session.join() {
+                Ok(Ok(())) => "its program ended".to_string(),
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(_) => "it panicked".to_string(),
+            };
+            return Err(format!("the far session `{name}` never came up: {why}"));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        if Instant::now() >= deadline {
+            return Err(format!("the far session `{name}` took no connection in {SESSION_WAIT:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    sock
+    Ok(sock)
+}
+
+/// Whether a session listens on `sock`. The file alone doesn't say so: it
+/// appears when the socket is bound, before it listens, and a connection
+/// made in between is refused.
+fn takes_connections(sock: &Path) -> bool {
+    UnixStream::connect(sock).is_ok()
 }
 
 /// The far pane's program: `cat`. Windows has no `/bin/cat`; Git's `sh.exe`
@@ -407,7 +438,7 @@ impl FarHost {
                     Ok(Arc::new(Droppable { inner, alive }))
                 }
             })
-            .with_pause(std::time::Duration::ZERO),
+            .with_pause(Duration::ZERO),
         );
         link.connect(&|| Ok(())).expect("the in-process relay is up");
         FarHost {
@@ -811,5 +842,28 @@ fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream, buf: &mut
             }
             Err(_) => return None,
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A socket file that refuses connections, as a session's does between
+    /// its bind and its listen.
+    #[test]
+    fn a_socket_file_alone_is_not_a_session_to_attach_to() {
+        let dir = std::env::temp_dir().join(format!("rwf-listen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sock");
+        assert!(!takes_connections(&sock), "no file yet");
+        drop(UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists(), "a closed listener leaves its file");
+        assert!(!takes_connections(&sock));
+        std::fs::remove_file(&sock).unwrap();
+        let _listener = UnixListener::bind(&sock).unwrap();
+        assert!(takes_connections(&sock));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
