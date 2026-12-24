@@ -213,9 +213,10 @@ and reopen the project, or `shelbi reload chat`). Project default leaves
 `orchestrator.runner` as it is.
 
 To move the running orchestrator right away, use the provider chip over its
-chat or the palette's **Switch Orchestrator Provider**. It writes a handoff
-first, unless it is
-[out of usage](/docs/concepts/workspaces#when-a-session-is-out-of-usage).
+chat or the palette's **Switch Orchestrator Provider**. The new orchestrator
+[reads the old one's conversation](/docs/concepts/workspaces#what-the-new-provider-reads)
+and the board, and says in its first reply what is in progress and which
+questions are open.
 
 ## Restarts and the conversation
 

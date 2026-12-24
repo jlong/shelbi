@@ -323,9 +323,11 @@ writes one line per step:
 
 - `result=begin`, then `ok`, or `rolled-back` when the new provider didn't start
   and the previous one was put back.
-- On `ok`, `detail=` says what became of the handoff: `written`,
-  `native-thread` (Codex kept its thread), `skipped-usage-limit` (the session was
-  out of usage), `skipped-by-user` (someone chose Switch without handoff),
+- On `ok`, `detail=` says what the new session had to go on: `conversation` (the
+  old session's saved conversation), `native-thread` (Codex kept its thread) or,
+  when that conversation couldn't be read, what became of the handoff: `written`,
+  `skipped-usage-limit` (the session was out of usage), `skipped-by-user`
+  (someone chose Switch without handoff),
   `timeout`, `unconfirmed`, `send-failed` or `pane-not-alive`.
 - A workspace's switch also writes `waiting` (`detail=mid-turn`), `waited` when
   the session ended (`session-exited`) or was replaced (`session-relaunched`)

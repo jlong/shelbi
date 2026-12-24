@@ -90,6 +90,12 @@ pub enum HandoffOutcome {
     /// A provider switch went on without asking, or stopped waiting. The next
     /// session is told there is no handoff.
     Skipped(SkipReason),
+    /// A provider switch had no need to ask: the next session reads what Shelbi
+    /// saved of this one's conversation ([`crate::takeover`]).
+    Conversation {
+        /// The saved file, on the machine the session runs on.
+        path: PathBuf,
+    },
 }
 
 /// Why a provider switch went without the outgoing session's handoff.
@@ -115,6 +121,7 @@ impl HandoffOutcome {
             HandoffOutcome::SubmitUnconfirmed { .. } => "unconfirmed",
             HandoffOutcome::Skipped(SkipReason::UsageLimit) => "skipped-usage-limit",
             HandoffOutcome::Skipped(SkipReason::ByUser) => "skipped-by-user",
+            HandoffOutcome::Conversation { .. } => "conversation",
         }
     }
 
@@ -123,7 +130,7 @@ impl HandoffOutcome {
     /// outcome carries nothing more to say.
     pub fn event_detail(&self) -> String {
         match self {
-            HandoffOutcome::Written { path } => path.display().to_string(),
+            HandoffOutcome::Written { path } | HandoffOutcome::Conversation { path } => path.display().to_string(),
             HandoffOutcome::SendFailed { reason } => reason.clone(),
             HandoffOutcome::SubmitUnconfirmed { detail } => detail.clone(),
             HandoffOutcome::NativeThread
@@ -189,6 +196,23 @@ pub(crate) fn request_orchestrator_handoff_unless(
         outcome.event_token(),
         &outcome.event_detail(),
     );
+    Ok(outcome)
+}
+
+/// The live orchestrator's conversation is saved, so a provider switch asks it
+/// for nothing: leave word of that for the next one instead. The
+/// runner-transition preflight runs as it does before a request, and a Codex
+/// thread that carries on needs no word. `Err` is the preflight's refusal.
+pub(crate) fn hand_over_conversation(project_name: &str, takeover: &crate::takeover::Takeover) -> Result<HandoffOutcome> {
+    let outcome = if validate_configured_orchestrator_transition(project_name)? {
+        HandoffOutcome::NativeThread
+    } else {
+        // An older one still on disk isn't this session's.
+        let _ = shelbi_state::discard_orchestrator_handoff(project_name);
+        crate::takeover::leave_for_orchestrator(project_name, takeover)?;
+        HandoffOutcome::Conversation { path: takeover.path.clone() }
+    };
+    let _ = shelbi_state::append_handoff_event(project_name, outcome.event_token(), &outcome.event_detail());
     Ok(outcome)
 }
 

@@ -614,6 +614,9 @@ pub enum StateWrite {
 /// [`ServerMsg::Line`] (on [`Stream::Stderr`]) while the switch runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchPhase {
+    /// Reading the outgoing session's saved conversation. A client from before
+    /// this phase ignores its line.
+    Reading,
     /// Saving the runner and model to the project's settings.
     Saving,
     /// A worker is mid-turn: waiting for its turn to end (protocol v13).
@@ -632,6 +635,7 @@ impl SwitchPhase {
     /// The line the daemon sends for this phase.
     pub fn token(self) -> String {
         let name = match self {
+            SwitchPhase::Reading => "reading",
             SwitchPhase::Saving => "saving",
             SwitchPhase::Waiting => "waiting",
             SwitchPhase::Handoff => "handoff",
@@ -644,6 +648,7 @@ impl SwitchPhase {
     /// The phase a [`ServerMsg::Line`]'s text names, if it names one.
     pub fn from_token(text: &str) -> Option<SwitchPhase> {
         match text.trim().strip_prefix(Self::PREFIX)? {
+            "reading" => Some(SwitchPhase::Reading),
             "saving" => Some(SwitchPhase::Saving),
             "waiting" => Some(SwitchPhase::Waiting),
             "handoff" => Some(SwitchPhase::Handoff),
@@ -1442,6 +1447,7 @@ mod tests {
     #[test]
     fn switch_phases_round_trip_as_line_tokens() {
         for phase in [
+            SwitchPhase::Reading,
             SwitchPhase::Saving,
             SwitchPhase::Waiting,
             SwitchPhase::Handoff,

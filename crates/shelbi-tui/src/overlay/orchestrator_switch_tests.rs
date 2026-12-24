@@ -78,7 +78,7 @@ fn the_keys_switch_to_codex_and_close_on_success() {
     let screen = draw(&mut d);
     assert!(screen.contains("Switch provider for the orchestrator"), "{screen}");
     assert!(screen.contains("Now on Claude Code"), "{screen}");
-    assert!(screen.contains("Workers keep running."), "{screen}");
+    assert!(screen.contains("The orchestrator restarts in this conversation."), "{screen}");
 
     // Nothing to switch to yet: Switch & reload does nothing.
     while d.focus != Item::Switch {
@@ -225,6 +225,26 @@ fn alpha() -> (Target, SwitchSession) {
         Target::Workspace { workspace: "alpha".into(), agent: "developer".into(), task: "t-1".into() },
         SwitchSession::Workspace { workspace: "alpha".into() },
     )
+}
+
+/// The wireframe of `switch-reads-history`: out of usage or not, the new
+/// provider reads the conversation, and the dialog says that it is sent.
+#[test]
+fn the_dialog_says_the_new_provider_reads_the_conversation() {
+    let _home = home("reads");
+    let limit = LimitFound { runner: "claude".into(), limit: None, resets: None };
+    let (asker, _) = answers(SessionCheck { limit: Some(limit), conversation_readable: true, ..Default::default() });
+    let switcher: Switcher = Arc::new(|_, _| Ok(()));
+    let mut d = SwitchDialog::with_target(PROJECT, alpha().0, Box::new(Inline), switcher, asker, |p| {
+        AgentsConfig::load(p).map_err(|e| e.to_string())
+    });
+    d.poll();
+    key(&mut d, KeyCode::Right);
+    let screen = draw(&mut d);
+    for line in ["Codex reads this conversation (without tool output) and", "Switch & reload"] {
+        assert!(screen.contains(line), "{line:?} in\n{screen}");
+    }
+    assert!(!screen.contains('⚠') && !screen.contains("handoff"), "{screen}");
 }
 
 #[test]

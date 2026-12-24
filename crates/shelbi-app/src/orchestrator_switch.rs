@@ -13,8 +13,8 @@
 //! │   Harness  [ Codex        ▾ ]                                          │
 //! │   Model    [ GPT-6.2      ▾ ]                                          │
 //! │   Apply to  (•) This session   ( ) Developer default                   │
-//! │   alpha writes a handoff, then restarts on the new provider and        │
-//! │   continues its issue. Other sessions keep running.                    │
+//! │   Codex reads this conversation (without tool output) and continues    │
+//! │   the issue. Other sessions keep running.                              │
 //! │                                       [ Cancel ]  [ Switch & reload ]  │
 //! └────────────────────────────────────────────────────────────────────────┘
 //! ```
@@ -31,20 +31,23 @@
 //! with only the harnesses the agent's `requires.runner_kinds` allows.
 //!
 //! Switch & reload sends one [`StateWrite::SwitchSession`] to the project's
-//! daemon ([`run`]), which saves the choice (the session's override, or the
-//! agent's settings where Settings ▸ Agents shows them), waits for a worker
-//! mid-turn, asks the outgoing session for its handoff, replaces the session
-//! and puts the previous runner back if the new one won't start
-//! (`shelbi_orchestrator::switch`). The daemon reports each phase while it
+//! daemon ([`run`]), which reads the outgoing session's conversation for the
+//! next one, saves the choice (the session's override, or the agent's settings
+//! where Settings ▸ Agents shows them), replaces the session and puts the
+//! previous runner back if the new one won't start
+//! (`shelbi_orchestrator::switch`). When it can't read the conversation it waits
+//! for a worker mid-turn and asks the outgoing session for a handoff instead. The daemon reports each phase while it
 //! runs; [`SwitchState::progress`] turns them into the panel's line
 //! ("Waiting for its turn to end…", "Starting Codex…"). A failure keeps the
 //! panel open with the daemon's message, which says which runner the session
 //! is on now, and offers Keep <previous> or Try again.
 //!
-//! A session that is out of usage can't write a handoff. Opening the panel
-//! asks the project's daemon about the live session ([`SwitchState::check`],
-//! [`ask`]); when it's stopped at a limit the panel warns what the new session
-//! won't have, and its button reads Switch without handoff. While a switch
+//! Opening the panel asks the project's daemon about the live session
+//! ([`SwitchState::check`], [`ask`]): whether its conversation can be read,
+//! which the panel's body follows, since that conversation goes to another
+//! provider; and whether it is out of usage. One that is, and whose conversation
+//! can't be read, can't write a handoff either: the panel warns what the new
+//! session won't have, and its button reads Switch without handoff. While a switch
 //! waits for a turn or a handoff the same button ends the wait, whether or
 //! not a limit was found ([`SwitchState::press`]).
 
@@ -67,7 +70,8 @@ pub const HARNESS_LABEL: &str = "Harness";
 pub const MODEL_LABEL: &str = "Model";
 pub const SCOPE_LABEL: &str = "Apply to";
 pub const THIS_SESSION: &str = "This session";
-/// The orchestrator's body with "This session" chosen.
+/// The orchestrator's body with "This session" chosen, when its conversation
+/// can't be read.
 pub const BODY: &str = "The orchestrator writes a handoff, then restarts on the new provider until its next \
                         restart. Workers keep running.";
 pub const CANCEL: &str = "Cancel";
@@ -159,6 +163,8 @@ pub enum Status {
 /// A running switch's phase, as the panel names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    /// Reading the outgoing session's conversation for the next one.
+    Reading,
     Saving,
     /// A worker is mid-turn: waiting for it to finish.
     Waiting,
@@ -171,6 +177,7 @@ impl Phase {
     /// The panel's progress line.
     pub fn message(self) -> String {
         match self {
+            Phase::Reading => "Reading the conversation…".into(),
             Phase::Saving => "Saving…".into(),
             Phase::Waiting => "Waiting for its turn to end…".into(),
             Phase::Handoff => "Writing handoff…".into(),
@@ -243,6 +250,10 @@ pub struct SessionCheck {
     /// The project has no Git, so there's no branch.
     #[serde(default)]
     pub no_git: bool,
+    /// The next session can read this one's conversation, so none is asked for
+    /// a handoff. An older daemon doesn't say, and always asks.
+    #[serde(default)]
+    pub conversation_readable: bool,
 }
 
 /// A usage limit a session stopped at, as its runner showed it.
@@ -325,6 +336,11 @@ enum Skip {
     Asked,
     /// The daemon couldn't.
     Failed(String),
+}
+
+/// `e` is an older daemon's answer to a request it doesn't know.
+fn too_old(e: &str) -> bool {
+    e.contains("this daemon can't read")
 }
 
 impl SwitchState {
@@ -454,8 +470,8 @@ impl SwitchState {
         self.open = true;
     }
 
-    /// The question to [`ask`] once the panel is open: is the live session out
-    /// of usage? `None` when it's answered already, or a switch is running.
+    /// The question to [`ask`] once the panel is open: can the live session's
+    /// conversation be read, and is it out of usage? `None` when it's answered already, or a switch is running.
     pub fn check(&self) -> Option<SwitchAsk> {
         (self.open && !self.busy() && self.seen.is_none())
             .then(|| self.question(SwitchRequest::Check { session: self.target.session() }))
@@ -474,9 +490,14 @@ impl SwitchState {
             {
                 self.seen = Some(check);
             }
+            // A daemon from before the question asks for a handoff.
+            (SwitchRequest::Check { session }, SwitchReply::Failed(e))
+                if self.open && *session == self.target.session() && too_old(&e) =>
+            {
+                self.seen = Some(SessionCheck::default());
+            }
             (SwitchRequest::SkipHandoff { .. }, SwitchReply::Failed(e)) if self.skip == Skip::Asked => {
-                // An older daemon's answer to a request it doesn't know.
-                let why = match e.contains("this daemon can't read") {
+                let why = match too_old(&e) {
                     true => "The Shelbi running this project is too old for that. Update it.".to_string(),
                     false => sentence(&e),
                 };
@@ -629,6 +650,7 @@ impl SwitchState {
             return;
         };
         let phase = match SwitchPhase::from_token(line) {
+            Some(SwitchPhase::Reading) => Phase::Reading,
             Some(SwitchPhase::Saving) => Phase::Saving,
             Some(SwitchPhase::Waiting) => Phase::Waiting,
             Some(SwitchPhase::Handoff) => Phase::Handoff,
@@ -695,13 +717,36 @@ impl SwitchState {
         }
     }
 
-    /// The session is out of usage: what that means for the switch chosen.
-    /// `None` when it isn't, when there's no telling, and when no handoff would
-    /// be asked for anyway (a Codex orchestrator staying on its own thread).
+    /// The next session reads this one's conversation. Until the daemon has
+    /// said, what holds for its harness: better to say so and be wrong than to
+    /// send it to another provider unannounced.
+    fn reads_conversation(&self) -> bool {
+        match &self.seen {
+            Some(seen) => seen.conversation_readable,
+            None => self.current().is_some_and(|(runner, _)| shelbi_core::conversation_readable(runner)),
+        }
+    }
+
+    /// The runner chosen goes on in the very same conversation.
+    fn keeps_conversation(&self) -> bool {
+        let chosen = self.picker.runner();
+        match &self.seen {
+            Some(seen) => seen.keeps_conversation_on.as_deref() == Some(chosen.as_str()),
+            None => self.current().is_some_and(|(runner, _)| runner == chosen),
+        }
+    }
+
+    /// The session is out of usage and its conversation can't be read: what
+    /// that means for the switch chosen. `None` otherwise, when there's no
+    /// telling, and when no handoff would be asked for anyway (a Codex
+    /// orchestrator staying on its own thread).
     pub fn warning(&self) -> Option<String> {
+        if self.reads_conversation() {
+            return None;
+        }
         let seen = self.seen.as_ref()?;
         let limit = seen.limit.as_ref()?;
-        let keeps = seen.keeps_conversation_on.as_deref() == Some(self.picker.runner().as_str());
+        let keeps = self.keeps_conversation();
         let resets = limit.resets.as_deref().map(reset_wall_time).filter(|time| !time.is_empty());
         let runner = [
             RunnerKind::Claude,
@@ -718,7 +763,10 @@ impl SwitchState {
         let resets = resets.map(|time| format!(" (resets {time})")).unwrap_or_default();
         let from = if seen.no_git { "its files" } else { "its branch and files" };
         let (who, next) = match &self.target {
-            Target::Orchestrator if keeps => return None,
+            Target::Orchestrator if keeps && self.picker.runner() == RunnerKind::Codex => return None,
+            Target::Orchestrator if keeps => {
+                ("the orchestrator", "The new session keeps this conversation.".to_string())
+            }
             Target::Orchestrator => {
                 ("the orchestrator", "The new session starts from the board and the docs instead.".to_string())
             }
@@ -736,7 +784,24 @@ impl SwitchState {
     /// What the switch does, for the scope chosen.
     pub fn body(&self) -> String {
         let agent = agent_title(self.target.agent());
+        let reads = self.reads_conversation();
+        let keeps = reads && self.keeps_conversation();
+        let runner = runner_label(self.picker.runner());
         match (self.scope, &self.target) {
+            (SwitchScope::Session, Target::Orchestrator) if keeps => {
+                "The orchestrator restarts in this conversation. Workers keep running.".to_string()
+            }
+            (SwitchScope::Session, Target::Workspace { workspace, .. }) if keeps => format!(
+                "{workspace} restarts in this conversation and continues the issue. Other sessions keep running."
+            ),
+            (SwitchScope::Session, Target::Orchestrator) if reads => format!(
+                "{runner} reads this conversation (without tool output) and takes over until the next restart. \
+                 Workers keep running."
+            ),
+            (SwitchScope::Session, Target::Workspace { .. }) if reads => format!(
+                "{runner} reads this conversation (without tool output) and continues the issue. Other sessions keep \
+                 running."
+            ),
             // The warning says what happens to the session.
             (SwitchScope::Session, Target::Orchestrator) if self.warning().is_some() => {
                 "Workers keep running.".to_string()
@@ -747,10 +812,17 @@ impl SwitchState {
                 "{workspace} writes a handoff, then restarts on the new provider and continues its issue. Other \
                  sessions keep running."
             ),
-            (SwitchScope::AgentDefault, _) => format!(
-                "Saves {} as the {agent} default. New {agent} sessions start on it; this session restarts on it now.",
-                chip_label(self.picker.runner(), self.picker.model())
-            ),
+            (SwitchScope::AgentDefault, _) => {
+                let to = chip_label(self.picker.runner(), self.picker.model());
+                let read = match reads && !keeps {
+                    true => format!(" {runner} reads this conversation (without tool output)."),
+                    false => String::new(),
+                };
+                format!(
+                    "Saves {to} as the {agent} default. New {agent} sessions start on it; this session restarts on it \
+                     now.{read}"
+                )
+            }
         }
     }
 

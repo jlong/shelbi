@@ -25,7 +25,7 @@ mod codex;
 mod files;
 mod opencode;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -47,7 +47,7 @@ const REMOTE_CLOCK_SLACK: Duration = Duration::seconds(120);
 
 /// Whether Shelbi can read the sessions of `runner`.
 pub fn supported(runner: RunnerKind) -> bool {
-    matches!(runner, RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode)
+    shelbi_core::conversation_readable(runner)
 }
 
 /// Why there is nothing to read for a runner without an adapter.
@@ -292,6 +292,12 @@ fn worker_prompt(prompt: &str) -> Option<Option<String>> {
         && prompt.starts_with("You are the `")
         && prompt.contains("` agent for this Shelbi workspace. ");
     (instructions || task.is_some()).then_some(task)
+}
+
+/// Whether `text` is a prompt Shelbi starts one of its agents with, rather than
+/// something a user typed.
+pub(crate) fn is_startup_prompt(text: &str) -> bool {
+    worker_prompt(text).is_some() || orchestrator_prompt(text)
 }
 
 /// Whether `prompt` is one Shelbi starts an orchestrator with.

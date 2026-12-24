@@ -273,7 +273,8 @@ fn a_worker_stopped_by_its_limit_continues_on_another_provider() {
     let mut phases = Vec::new();
     run(&job(&alpha, RunnerKind::Codex), None, &mut |line| phases.push(line.to_string())).unwrap();
     assert!(started.elapsed() < Duration::from_secs(120), "it must not wait for the turn: {:?}", started.elapsed());
-    assert_eq!(phases, [SwitchPhase::Saving.token(), SwitchPhase::Starting.token()]);
+    // This Claude saves no conversation, so there is none to read.
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Starting].map(|p| p.token()));
 
     let args = hub.wait_for("Codex", || Some(hub.read("codex-args")).filter(|a| !a.is_empty()));
     assert!(args.lines().next().unwrap().ends_with("/.shelbi/wt/alpha"), "{args}");
@@ -319,6 +320,41 @@ fn a_review_agent_stopped_by_its_limit_is_replaced_on_its_review() {
     assert_eq!(hub.git(worktree, &["rev-parse", "HEAD"]), commit);
     assert_eq!(hub.read(&format!("{worktree}/notes.txt")), "a bug\n");
     assert!(hub.shelbi(&["-p", "demo", "issue", "show", "fix-login"]).contains("review"));
+}
+
+/// Claude Code saves what was said. An orchestrator at its limit is asked for
+/// nothing: the next one is sent to that (`switch-reads-history`).
+#[test]
+fn an_orchestrator_at_its_limit_is_read_by_the_next_one() {
+    let hub = Hub::new(
+        "h",
+        "id=; was=; for a; do [ \"$was\" = --session-id ] && id=$a; was=$a; done\n\
+         at=$HOME/.claude/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g'); mkdir -p $at\n\
+         now=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+         { echo '{\"type\":\"user\",\"timestamp\":\"'$now'\",\"cwd\":\"'$(pwd -P)'\",\"message\":{\"content\":\"Is t9 done yet?\"}}'\n\
+         echo '{\"type\":\"assistant\",\"timestamp\":\"'$now'\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Nearly.\"}]}}'; } > $at/$id.jsonl\n\
+         printf '\\033[2J\\033[H'; cat $R/menu",
+    );
+    hub.shelbi(&["-p", "demo", "orchestrate"]);
+    let orchestrator = SwitchSession::Orchestrator;
+    hub.wait_for("a conversation to read", || hub.check(&orchestrator).conversation_readable.then_some(()));
+
+    let mut phases = Vec::new();
+    run(&job(&orchestrator, RunnerKind::Pi), None, &mut |line| phases.push(line.to_string())).unwrap();
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Starting].map(|p| p.token()));
+    let events = hub.read("home/events.log");
+    assert!(events.contains("orchestrator-switch result=ok from=claude") && events.contains("detail=conversation"), "{events}");
+
+    let file = "home/projects/demo/previous-session.md";
+    let saved = hub.read(file);
+    assert!(saved.contains("Is t9 done yet?") && saved.contains("Nearly."), "{saved}");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(hub.root.join(file)).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+    let instructions = hub.read("home/projects/demo/.claude/agent-instructions.md");
+    assert!(instructions.contains("## You are taking over from another session"), "{instructions}");
+    assert!(instructions.contains(file) && !instructions.contains("shelbi:takeover"), "{instructions}");
+    let args = hub.wait_for("Pi", || Some(hub.read("pi-args")).filter(|a| !a.is_empty()));
+    assert!(args.contains("You are also taking over from a session"), "its first prompt says so too: {args}");
 }
 
 /// Switch without handoff, pressed while the orchestrator writes nothing.

@@ -7,6 +7,9 @@
 //! file whose first row is the `/clear` command. A sub-agent's rows are in a
 //! folder beside the file (older releases: rows marked `isSidechain`). A
 //! message the user typed while a turn ran is a `queued_command` attachment.
+//! A question Claude asks with its question tool, and what the user chose, are
+//! words between them, so they are read as messages although a tool carries
+//! them.
 
 use serde_json::Value;
 
@@ -142,6 +145,10 @@ pub(super) fn parse(line: &[u8]) -> Option<Line> {
                     }
                 }
             }
+            let answered = answers(&row["toolUseResult"]);
+            if !answered.is_empty() {
+                out.entries.push(Entry::Message { time, role: Role::User, text: answered });
+            }
             if let Some(text) = typed(&blocks_text(&row["message"]["content"])) {
                 out.entries.push(Entry::Message { time, role: Role::User, text });
             }
@@ -162,11 +169,15 @@ pub(super) fn parse(line: &[u8]) -> Option<Line> {
                                 role: Role::Assistant,
                                 text: block["text"].as_str().unwrap_or_default().to_string(),
                             }),
-                            "tool_use" | "server_tool_use" | "mcp_tool_use" => out.entries.push(Entry::ToolCall {
-                                time,
-                                id: block["id"].as_str().unwrap_or_default().to_string(),
-                                name: block["name"].as_str().unwrap_or("tool").to_string(),
-                            }),
+                            "tool_use" | "server_tool_use" | "mcp_tool_use" => {
+                                let name = block["name"].as_str().unwrap_or("tool").to_string();
+                                let asked = if name == QUESTION_TOOL { questions(&block["input"]) } else { String::new() };
+                                let id = block["id"].as_str().unwrap_or_default().to_string();
+                                out.entries.push(Entry::ToolCall { time, id, name });
+                                if !asked.is_empty() {
+                                    out.entries.push(Entry::Message { time, role: Role::Assistant, text: asked });
+                                }
+                            }
                             "thinking" | "redacted_thinking" => {}
                             t if t.ends_with("_tool_result") => {}
                             _ => out.unknown = true,
@@ -179,6 +190,37 @@ pub(super) fn parse(line: &[u8]) -> Option<Line> {
         _ => out.unknown = true,
     }
     Some(out)
+}
+
+/// The tool Claude asks the user a question with.
+const QUESTION_TOOL: &str = "AskUserQuestion";
+
+/// The questions in a [`QUESTION_TOOL`] call, each with its options.
+fn questions(input: &Value) -> String {
+    let labels = |q: &Value| -> Vec<String> {
+        let options = q["options"].as_array().into_iter().flatten();
+        options.filter_map(|o| o["label"].as_str().map(str::to_string)).collect()
+    };
+    let asked = input["questions"].as_array().into_iter().flatten().filter_map(|q| {
+        let text = q["question"].as_str()?;
+        let labels = labels(q);
+        Some(if labels.is_empty() { text.to_string() } else { format!("{text} ({})", labels.join(" / ")) })
+    });
+    asked.collect::<Vec<_>>().join("\n")
+}
+
+/// What the user answered to [`questions`], from the result Claude Code keeps
+/// beside the tool's own.
+fn answers(result: &Value) -> String {
+    let answered = result["answers"].as_object().into_iter().flatten().filter_map(|(question, answer)| {
+        let notes = result["annotations"][question]["notes"].as_str().filter(|n| !n.trim().is_empty());
+        let answer = answer.as_str()?;
+        Some(match notes {
+            Some(notes) => format!("{question} -> {answer} ({notes})"),
+            None => format!("{question} -> {answer}"),
+        })
+    });
+    answered.collect::<Vec<_>>().join("\n")
 }
 
 /// The user's own words, rather than something the harness put in their place
@@ -227,6 +269,26 @@ mod tests {
         assert_eq!(folder_name(r"C:\Users\me"), "C--Users-me");
         // One dash per UTF-16 unit.
         assert_eq!(folder_name("/é😀"), "----");
+    }
+
+    #[test]
+    fn a_question_and_its_answer_are_read_as_what_was_said() {
+        let question = serde_json::json!({"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "t1", "name": "AskUserQuestion",
+            "input": {"questions": [{"question": "Which color?", "options": [{"label": "Red"}, {"label": "Blue"}]}]},
+        }]}});
+        let answer = serde_json::json!({"type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Answered."}]},
+            "toolUseResult": {"answers": {"Which color?": "Blue"}, "annotations": {"Which color?": {"notes": "a dark one"}}},
+        });
+        let read = |row: &Value| parse(row.to_string().as_bytes()).unwrap().entries;
+        let said = |role, text: &str| Entry::Message { time: None, role, text: text.into() };
+        assert_eq!(read(&question)[1], said(Role::Assistant, "Which color? (Red / Blue)"));
+        assert_eq!(read(&answer)[1], said(Role::User, "Which color? -> Blue (a dark one)"));
+        // Another tool's result is only its output.
+        let other = serde_json::json!({"type": "user", "toolUseResult": {"stdout": "x"},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "x"}]}});
+        assert_eq!(read(&other).len(), 1);
     }
 
     #[test]

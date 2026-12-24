@@ -11,15 +11,15 @@ use super::*;
 
 const T0: &str = "2026-03-02T10:00:00Z";
 
-fn at(minutes: i64) -> DateTime<Utc> {
+pub(crate) fn at(minutes: i64) -> DateTime<Utc> {
     T0.parse::<DateTime<Utc>>().unwrap() + Duration::minutes(minutes)
 }
 
-fn stamp(minutes: i64) -> String {
+pub(crate) fn stamp(minutes: i64) -> String {
     at(minutes).to_rfc3339()
 }
 
-fn prompt(task: &str) -> String {
+pub(crate) fn prompt(task: &str) -> String {
     format!(
         "You are the `developer` agent for this Shelbi workspace. Follow these.\n\n\
          ===== BEGIN AGENT INSTRUCTIONS =====\nBe kind.\n===== END AGENT INSTRUCTIONS =====\n\n\
@@ -27,20 +27,20 @@ fn prompt(task: &str) -> String {
     )
 }
 
-fn jsonl(rows: &[Value]) -> String {
+pub(crate) fn jsonl(rows: &[Value]) -> String {
     rows.iter().map(|r| format!("{r}\n")).collect()
 }
 
 /// A workspace `alpha` on this machine, with the harnesses' homes in a temp dir.
-struct Rig {
-    dir: tempfile::TempDir,
+pub(crate) struct Rig {
+    pub(crate) dir: tempfile::TempDir,
     launches: Vec<Launch>,
     known: Vec<KnownId>,
     shared_folder: bool,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("work")).unwrap();
         Rig { dir, launches: Vec::new(), known: Vec::new(), shared_folder: false }
@@ -54,12 +54,12 @@ impl Rig {
         self.path("work")
     }
 
-    fn launched(mut self, minutes: i64, runner: RunnerKind, task: &str) -> Self {
+    pub(crate) fn launched(mut self, minutes: i64, runner: RunnerKind, task: &str) -> Self {
         self.launches.push(Launch { at: at(minutes), runner: Some(runner), task: Some(task.into()) });
         self
     }
 
-    fn history(&self) -> SessionHistory {
+    pub(crate) fn history(&self) -> SessionHistory {
         self.history_of(Agent::Workspace("alpha".into()))
     }
 
@@ -81,18 +81,18 @@ impl Rig {
     }
 
     /// Save a Claude Code session, last written at `modified`.
-    fn claude(&self, id: &str, modified: i64, text: &str) {
+    pub(crate) fn claude(&self, id: &str, modified: i64, text: &str) {
         let folder: String =
             self.work().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         write(&self.dir.path().join("claude/projects").join(folder).join(format!("{id}.jsonl")), modified, text.as_bytes());
     }
 
-    fn codex(&self, id: &str, modified: i64, text: &str) {
+    pub(crate) fn codex(&self, id: &str, modified: i64, text: &str) {
         let file = format!("codex/sessions/2026/03/02/rollout-2026-03-02T10-00-00-{id}.jsonl");
         write(&self.dir.path().join(file), modified, text.as_bytes());
     }
 
-    fn user(&self, minutes: i64, text: &str) -> Value {
+    pub(crate) fn user(&self, minutes: i64, text: &str) -> Value {
         json!({"type": "user", "timestamp": stamp(minutes), "cwd": self.work(), "sessionId": "s",
                "message": {"role": "user", "content": text}})
     }
@@ -123,11 +123,11 @@ fn tree(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::time::SystemTime)>
     out
 }
 
-fn said(minutes: i64, block: Value) -> Value {
+pub(crate) fn said(minutes: i64, block: Value) -> Value {
     json!({"type": "assistant", "timestamp": stamp(minutes), "message": {"role": "assistant", "content": [block]}})
 }
 
-fn text(t: &str) -> Value {
+pub(crate) fn text(t: &str) -> Value {
     json!({"type": "text", "text": t})
 }
 
@@ -419,7 +419,7 @@ fn the_end_of_a_very_large_session_is_read_without_the_rest() {
 // --- Codex -------------------------------------------------------------------
 
 /// A thread id that began at `minutes`.
-fn thread_id(minutes: i64, tail: &str) -> String {
+pub(crate) fn thread_id(minutes: i64, tail: &str) -> String {
     let hex = format!("{:012x}", at(minutes).timestamp_millis());
     format!("{}-{}-7000-8000-{tail:0>12}", &hex[..8], &hex[8..])
 }
@@ -459,7 +459,7 @@ fn item(minutes: i64, payload: Value) -> Value {
     json!({"timestamp": stamp(minutes), "type": "response_item", "payload": payload})
 }
 
-fn codex_rows(rig: &Rig, id: &str, first: &str) -> Vec<Value> {
+pub(crate) fn codex_rows(rig: &Rig, id: &str, first: &str) -> Vec<Value> {
     vec![
         meta(0, id, &rig.work(), json!("cli")),
         item(0, json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>"}]})),

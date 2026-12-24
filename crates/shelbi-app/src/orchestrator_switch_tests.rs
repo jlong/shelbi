@@ -225,6 +225,9 @@ fn a_workers_panel_offers_this_session_or_its_agents_default() {
     let _home = home("worker");
     let mut state = loaded_for(alpha());
     state.open();
+    // Its conversation can't be read, so it has to write a handoff.
+    let question = state.check().unwrap();
+    state.answered(&question, SwitchReply::Checked(SessionCheck::default()));
     let model = state.model();
     assert_eq!(model.title, "Switch provider for alpha (Developer)");
     let scopes: Vec<(&str, bool)> = model.scopes.iter().map(|s| (s.label.as_str(), s.selected)).collect();
@@ -358,6 +361,7 @@ fn out_of_usage(keeps: Option<RunnerKind>) -> SessionCheck {
         }),
         keeps_conversation_on: keeps.map(|kind| kind.as_str().to_string()),
         no_git: false,
+        conversation_readable: false,
     }
 }
 
@@ -491,5 +495,93 @@ fn the_check_reads_an_answer_with_fields_missing() {
     let reply: SwitchReply = serde_json::from_str(r#"{"checked":{"limit":{"runner":"codex"}}}"#).unwrap();
     let SwitchReply::Checked(check) = reply else { panic!() };
     assert_eq!(check.limit.unwrap(), LimitFound { runner: "codex".into(), ..Default::default() });
-    assert!(!check.no_git && check.keeps_conversation_on.is_none());
+    assert!(!check.no_git && check.keeps_conversation_on.is_none() && !check.conversation_readable);
+}
+
+// ---------------------------------------------------------------------------
+// Reading the old conversation
+
+fn readable(limit: Option<LimitFound>) -> SessionCheck {
+    SessionCheck {
+        limit,
+        keeps_conversation_on: Some("claude".into()),
+        no_git: false,
+        conversation_readable: true,
+    }
+}
+
+/// The old conversation goes to another provider, so the panel says so.
+#[test]
+fn the_panel_says_the_new_provider_reads_the_conversation() {
+    let _home = home("reads");
+    const WORKER: &str = "Codex reads this conversation (without tool output) and continues the issue. Other sessions \
+                          keep running.";
+    let mut state = loaded_for(alpha());
+    state.open();
+    state.select_runner(RunnerKind::Codex);
+    assert_eq!(state.model().body, WORKER, "before the daemon has answered, too");
+    // Out of usage makes no difference: the session is asked for nothing.
+    let question = state.check().unwrap();
+    state.answered(&question, SwitchReply::Checked(readable(out_of_usage(None).limit)));
+    let model = state.model();
+    assert_eq!((model.body.as_str(), model.warning, model.switch_label.as_str()), (WORKER, None, SWITCH));
+
+    // Another model of the same harness stays in the conversation.
+    state.select_runner(RunnerKind::Claude);
+    state.select_model(Some("haiku"));
+    assert_eq!(
+        state.model().body,
+        "alpha restarts in this conversation and continues the issue. Other sessions keep running."
+    );
+
+    state.select_runner(RunnerKind::Codex);
+    state.select_model(Some("gpt-5"));
+    state.select_scope(SwitchScope::AgentDefault);
+    assert_eq!(
+        state.model().body,
+        "Saves Codex · GPT-5 as the Developer default. New Developer sessions start on it; this session restarts on \
+         it now. Codex reads this conversation (without tool output)."
+    );
+    let job = state.begin().unwrap();
+    assert!(!job.without_handoff);
+    state.progress(&SwitchPhase::Reading.token());
+    let model = state.model();
+    assert_eq!(model.progress.as_deref(), Some("Reading the conversation…"));
+    assert!(!model.can_switch, "nothing to end");
+
+    let mut state = loaded();
+    opened(&mut state, readable(None));
+    state.select_runner(RunnerKind::Codex);
+    assert_eq!(
+        state.model().body,
+        "Codex reads this conversation (without tool output) and takes over until the next restart. Workers keep running."
+    );
+}
+
+#[test]
+fn the_panel_says_a_handoff_is_written_when_the_conversation_cant_be_read() {
+    let _home = home("reads-not");
+    let body = |reply: SwitchReply| {
+        let mut state = loaded_for(alpha());
+        state.open();
+        state.select_runner(RunnerKind::Codex);
+        let question = state.check().unwrap();
+        state.answered(&question, reply);
+        state.model().body
+    };
+    let old = "a request this daemon can't read: unknown variant `switch`";
+    for reply in [SwitchReply::Checked(SessionCheck::default()), SwitchReply::Failed(old.into())] {
+        assert!(body(reply).starts_with("alpha writes a handoff, then restarts"), "a daemon that asks for one");
+    }
+    // No telling: say that it may be sent.
+    assert!(body(SwitchReply::Failed("offline".into())).starts_with("Codex reads this conversation"));
+}
+
+#[test]
+fn an_orchestrator_out_of_usage_that_keeps_its_conversation_says_so() {
+    let _home = home("limit-keeps");
+    let mut state = loaded();
+    opened(&mut state, out_of_usage(Some(RunnerKind::Claude)));
+    state.select_model(Some("haiku"));
+    assert!(state.warning().unwrap().ends_with("can’t write a handoff. The new session keeps this conversation."));
 }

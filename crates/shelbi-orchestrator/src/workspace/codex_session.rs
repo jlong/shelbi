@@ -320,6 +320,21 @@ pub(super) fn adopt_report(project: &str, workspace: &WorkspaceSpec, host: &Host
     Ok(())
 }
 
+/// Put down the thread `workspace`'s Codex is in now, when the ledger has none
+/// for its launch yet or the agent has reported another since (a `/new`).
+pub(super) fn note_live(project: &str, workspace: &WorkspaceSpec, host: &Host, dir: &Path, cwd: &Path) -> Result<()> {
+    let ledger = shelbi_state::load_agent_sessions(project, &workspace.name)?;
+    let session = ledger
+        .current_session()
+        .filter(|s| s.runner == RunnerKind::Codex && s.machine.as_ref() == Some(&workspace.machine));
+    let (Some(task), Some(session)) = (ledger.current.as_deref(), session) else { return Ok(()) };
+    let found = look(Place { host, dir, cwd }, session.id.as_deref(), session.id.is_none(), RELAUNCH_DEADLINE)?;
+    if let Some(id) = learned(&found, task, session).filter(|id| session.id.as_deref() != Some(*id)) {
+        shelbi_state::capture_agent_session(project, &workspace.name, task, session, id)?;
+    }
+    Ok(())
+}
+
 /// The last look for a launch's thread: which launch, and when.
 pub(crate) type LastLook = Option<(DateTime<Utc>, Instant)>;
 

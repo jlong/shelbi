@@ -83,6 +83,7 @@ pub mod submit;
 pub mod supervision;
 pub mod switch;
 pub mod system_plugin;
+mod takeover;
 pub mod tailscale_ssh;
 pub mod awareness_plugin;
 pub mod docs_plugin;
@@ -947,13 +948,18 @@ fn spawn_orchestrator_locked(
                     );
                 }
             }
+            // An OpenCode session that is reopened may be the one taken over from.
+            let same = reopened.borrow().is_some().then(|| shelbi_core::opencode_orchestrator_session_id(project_name));
+            let in_instructions = handoff
+                .filter(|_| !names_conversations)
+                .and_then(|handoff| takeover::Handoff::parse(handoff).for_instructions(same.as_deref()));
             workspace::deploy_agent_context(
                 host,
                 &workdir,
                 project_name,
                 shelbi_state::ORCHESTRATOR_AGENT,
                 instructions_awareness(awareness, runner_spec, awareness_plugin.get()),
-                handoff.filter(|_| !names_conversations),
+                in_instructions.as_deref(),
             )?;
             if names_conversations {
                 *first_prompt_handoff.borrow_mut() = handoff.map(str::to_string);
@@ -1423,6 +1429,7 @@ fn orchestrator_launch_command(
             first_launch_repo.is_some(),
             delivery,
         );
+        let bootstrap_prompt = takeover::with_pointer_from(bootstrap_prompt, workdir);
         launch_with_bootstrap(
             spec,
             project_name,
@@ -1936,6 +1943,7 @@ fn ensure_orchestrator_session(
         first_launch_repo.is_some(),
         delivery,
     );
+    let prompt = takeover::with_pointer_from(prompt, workdir);
     let launch = if let Some((conversation, handoff)) = staged.conversation {
         launch_with_bootstrap(
             &conversation.runner(runner_spec),

@@ -4401,22 +4401,26 @@ impl Run {
         });
         self.expect("orchestrator-switch: a switch runs", running);
         self.save(handle, "state-orchestrator-switch-running");
-        self.orchestrator_switch_out_of_usage(orch);
+        self.orchestrator_switch_out_of_usage(orch, true);
+        self.orchestrator_switch_out_of_usage(orch, false);
     }
 
-    /// The same panel for a session that is out of usage: the warning and
-    /// Switch without handoff (`switch-without-handoff`). Saved as
-    /// `state-orchestrator-switch-out-of-usage`.
-    fn orchestrator_switch_out_of_usage(&mut self, orch: &View) {
+    /// The same panel for a session that is out of usage. When its conversation
+    /// is `readable`, the body says that the new provider reads it
+    /// (`switch-reads-history`, saved as `state-orchestrator-switch-reads`);
+    /// otherwise the warning and Switch without handoff
+    /// (`switch-without-handoff`, `state-orchestrator-switch-out-of-usage`).
+    fn orchestrator_switch_out_of_usage(&mut self, orch: &View, readable: bool) {
         use shelbi_app::orchestrator_switch::{LimitFound, SessionCheck, SwitchReply};
         self.cx.update(|cx| {
-            cx.set_global(crate::views::orchestrator_switch::SwitchAskerGlobal(Arc::new(|_, _| {
+            cx.set_global(crate::views::orchestrator_switch::SwitchAskerGlobal(Arc::new(move |_, _| {
                 SwitchReply::Checked(SessionCheck {
                     limit: Some(LimitFound {
                         runner: "codex".into(),
                         limit: None,
                         resets: Some("11pm (America/New_York)".into()),
                     }),
+                    conversation_readable: readable,
                     ..Default::default()
                 })
             })))
@@ -4432,11 +4436,12 @@ impl Run {
             .unwrap()
             .expect("the switch panel");
         let warned = self.wait(handle, Duration::from_secs(10), |cx| {
-            panel.read_with(cx, |p, _| p.state().is_loaded() && p.state().warning().is_some())
+            panel.read_with(cx, |p, _| p.state().is_loaded() && p.state().warning().is_some() != readable)
         });
-        self.expect("orchestrator-switch: the out-of-usage warning", warned);
+        self.expect("orchestrator-switch: the out-of-usage warning, or none", warned);
         panel.update(&mut self.cx, |p, cx| p.select_runner(shelbi_core::RunnerKind::Claude, cx));
-        self.save(handle, "state-orchestrator-switch-out-of-usage");
+        let name = if readable { "state-orchestrator-switch-reads" } else { "state-orchestrator-switch-out-of-usage" };
+        self.save(handle, name);
     }
 
     /// The Orchestrator view's onboarding (`orch-onboarding`): the

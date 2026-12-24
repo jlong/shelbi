@@ -529,8 +529,14 @@ fn run_codex_bridge_until_shutdown(
         .unwrap_or_else(|| PathBuf::from(&project.repo));
     let developer_instructions = developer_instructions(project_name, &workdir)?;
     let mut first_launch_pending = first_launch;
+    // Likewise for the word about a session it takes over from.
+    let mut takeover_pending = true;
+    let bootstrap = |project: &str, repo: &Path, first_launch, delivery, takeover: bool| {
+        let prompt = crate::orchestrator_bootstrap_prompt(project, repo, first_launch, delivery);
+        if takeover { crate::takeover::with_pointer(prompt, &developer_instructions) } else { prompt }
+    };
     loop {
-        let bootstrap_prompt = crate::orchestrator_bootstrap_prompt(
+        let bootstrap_prompt = bootstrap(
             project_name,
             &repo_root,
             first_launch_pending,
@@ -542,6 +548,7 @@ fn run_codex_bridge_until_shutdown(
             } else {
                 crate::EventDelivery::SelfDrain
             },
+            takeover_pending,
         );
         let mut bridge = match retry_native_start(
             shutdown,
@@ -574,11 +581,12 @@ fn run_codex_bridge_until_shutdown(
                 );
                 // No bridge, so nothing delivers v2 events: standalone polls,
                 // whatever the awareness mode.
-                let fallback_prompt = crate::orchestrator_bootstrap_prompt(
+                let fallback_prompt = bootstrap(
                     project_name,
                     &repo_root,
                     first_launch_pending,
                     crate::EventDelivery::SelfDrain,
+                    takeover_pending,
                 );
                 return run_standalone(
                     &runner,
@@ -597,6 +605,7 @@ fn run_codex_bridge_until_shutdown(
         // point gets only the normal session bootstrap.
         if bridge.bootstrap_sent {
             first_launch_pending = false;
+            takeover_pending = false;
         }
         drop(bridge);
         if shutdown.load(Ordering::Acquire) {
@@ -609,11 +618,12 @@ fn run_codex_bridge_until_shutdown(
                     "shelbi: Codex native event bridge unavailable ({error}); \
                      continuing in standalone turn-boundary polling mode"
                 );
-                let fallback_prompt = crate::orchestrator_bootstrap_prompt(
+                let fallback_prompt = bootstrap(
                     project_name,
                     &repo_root,
                     first_launch_pending,
                     crate::EventDelivery::SelfDrain,
+                    takeover_pending,
                 );
                 // Every in-run path that sets `protocol_unsupported` (a rejected
                 // resume via the TUI relay, or a method/params rejection on a

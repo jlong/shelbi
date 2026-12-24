@@ -16,7 +16,8 @@
 //!   `--system-prompt-snapshot off`. The record stays as it was even so, which is
 //!   why the hash kept beside the id is never updated by a resume.
 //! - **The handoff goes in the first prompt**, for the same reason: a resumed
-//!   conversation would never see one added to the instructions file.
+//!   conversation would never see one added to the instructions file. So does the
+//!   word about a conversation it takes over ([`crate::takeover`]).
 //! - **Nobody waits for the orchestrator to be ready**, so [`launch`] watches a
 //!   resumed one come up: it answers Claude's offer to resume from a summary, and
 //!   starts over once if Claude doesn't have the conversation after all.
@@ -28,6 +29,7 @@ use shelbi_core::{AgentRunnerSpec, Host, Result, RunnerKind};
 use shelbi_state::OrchestratorSession;
 
 use crate::session_backend::{backend, Key, SessionBackend, SessionTarget};
+use crate::takeover::Handoff;
 use crate::EventDelivery;
 
 /// The first Claude Code with `--system-prompt-snapshot`.
@@ -45,6 +47,9 @@ const NO_CONVERSATION: &str = "No conversation found";
 /// The title of the question Claude asks before some long conversations. Its
 /// options haven't been seen on a real screen, so it is left for the user.
 const RESUME_QUESTION: &str = "Resume this conversation?";
+
+/// How a new conversation's handoff begins.
+pub(crate) const HANDOFF_INTRO: &str = "The previous orchestrator session left you this handoff.";
 
 /// The longest handoff that goes in the prompt itself. The prompt is one command
 /// line argument, and Windows allows about 32,000 characters for the whole line.
@@ -115,9 +120,18 @@ impl Conversation {
             Conversation::New { .. } => bootstrap.to_string(),
             Conversation::Back { instructions_changed, .. } => restart_note(*instructions_changed, delivery),
         };
-        if let Some(handoff) = handoff {
+        let handoff = handoff.map(Handoff::parse).unwrap_or_default();
+        if let Some(notes) = &handoff.notes {
             prompt.push_str("\n\n");
-            prompt.push_str(&handoff_section(handoff, self.is_back(), workdir));
+            prompt.push_str(&handoff_section(notes, self.is_back(), workdir));
+        }
+        let back = match self {
+            Conversation::New { .. } => None,
+            Conversation::Back { id, .. } => Some(id.as_str()),
+        };
+        if let Some(takeover) = handoff.takeover(back) {
+            prompt.push_str("\n\n");
+            prompt.push_str(takeover);
         }
         prompt
     }
@@ -156,8 +170,10 @@ fn handoff_section(handoff: &str, same_conversation: bool, workdir: &Path) -> St
     let whose = if same_conversation {
         "This is the handoff from just before the restart."
     } else {
-        "The previous orchestrator session left you this handoff. Act on it as your own notes, and open your \
-         first reply with a short acknowledgement of what you've picked up."
+        &format!(
+            "{HANDOFF_INTRO} Act on it as your own notes, and open your first reply with a short acknowledgement of \
+             what you've picked up."
+        )
     };
     if handoff.len() > INLINE_HANDOFF_MAX {
         let path = workdir.join(HANDOFF_FILE_REL);

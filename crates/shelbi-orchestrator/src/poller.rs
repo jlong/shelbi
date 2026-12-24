@@ -291,6 +291,7 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
     // task's OpenCode sessions next runs. `None` means due now. The pass reads
     // only small per-workspace ledgers unless one has a session to archive.
     let mut next_opencode_archive: Option<Instant> = None;
+    let mut next_takeover_sweep: Option<Instant> = None;
     // When to next check the Codex event queue for a stall.
     let mut next_event_stall_check: Option<Instant> = None;
     // When to next retry results whose tracker comment failed. `None` is due
@@ -462,6 +463,10 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
                 // the ledgers and the board each pass, so every route to done
                 // (a move, an accept, a GitHub merge) is covered.
                 crate::opencode_sessions::maybe_archive_done_sessions(&project, &mut next_opencode_archive);
+
+                // Remove what provider switches saved of a finished issue's
+                // conversations, however it got to done.
+                crate::takeover::maybe_sweep(&project, &mut next_takeover_sweep);
 
                 // Event-delivery stall: the applied cursor stopped moving while
                 // actionable Codex batches wait (a bridge that is down, a turn
