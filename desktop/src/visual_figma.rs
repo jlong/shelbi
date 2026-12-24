@@ -4369,8 +4369,8 @@ impl Run {
     }
 
     /// Switch orchestrator mid-run (no Figma frame; checked by eye): Codex
-    /// chosen, the daemon writing the handoff. The progress line spins;
-    /// Switch & reload is disabled with no spinner of its own. Saved as
+    /// chosen, the daemon writing the handoff. The progress line spins; the
+    /// button is Switch without handoff, with no spinner of its own. Saved as
     /// `state-orchestrator-switch-running`.
     /// `SHELBI_VISUAL_ONLY=orchestrator-switch` renders just this.
     fn orchestrator_switch_running(&mut self, orch: &View) {
@@ -4401,6 +4401,42 @@ impl Run {
         });
         self.expect("orchestrator-switch: a switch runs", running);
         self.save(handle, "state-orchestrator-switch-running");
+        self.orchestrator_switch_out_of_usage(orch);
+    }
+
+    /// The same panel for a session that is out of usage: the warning and
+    /// Switch without handoff (`switch-without-handoff`). Saved as
+    /// `state-orchestrator-switch-out-of-usage`.
+    fn orchestrator_switch_out_of_usage(&mut self, orch: &View) {
+        use shelbi_app::orchestrator_switch::{LimitFound, SessionCheck, SwitchReply};
+        self.cx.update(|cx| {
+            cx.set_global(crate::views::orchestrator_switch::SwitchAskerGlobal(Arc::new(|_, _| {
+                SwitchReply::Checked(SessionCheck {
+                    limit: Some(LimitFound {
+                        runner: "codex".into(),
+                        limit: None,
+                        resets: Some("11pm (America/New_York)".into()),
+                    }),
+                    ..Default::default()
+                })
+            })))
+        });
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |w, window, cx| w.open_orchestrator_switch(window, cx))
+            .unwrap();
+        let panel = handle
+            .update(&mut self.cx, |w, _, _| w.orchestrator_switch())
+            .unwrap()
+            .expect("the switch panel");
+        let warned = self.wait(handle, Duration::from_secs(10), |cx| {
+            panel.read_with(cx, |p, _| p.state().is_loaded() && p.state().warning().is_some())
+        });
+        self.expect("orchestrator-switch: the out-of-usage warning", warned);
+        panel.update(&mut self.cx, |p, cx| p.select_runner(shelbi_core::RunnerKind::Claude, cx));
+        self.save(handle, "state-orchestrator-switch-out-of-usage");
     }
 
     /// The Orchestrator view's onboarding (`orch-onboarding`): the

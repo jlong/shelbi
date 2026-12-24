@@ -234,7 +234,19 @@ pub fn end_stale_workspace_session_runner(project: &str, workspace: &str, task: 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredHandoff {
     task: String,
+    /// Empty when `missing`.
     text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    missing: bool,
+}
+
+/// What a switched-away worker session left the one that replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceHandoff {
+    /// The handoff it wrote.
+    Written(String),
+    /// It was replaced without writing one, which its successor is told.
+    Missing,
 }
 
 pub fn workspace_handoff_path(project: &str, workspace: &str) -> Result<PathBuf> {
@@ -242,20 +254,28 @@ pub fn workspace_handoff_path(project: &str, workspace: &str) -> Result<PathBuf>
     Ok(workspaces_dir(project)?.join(workspace).join(WORKSPACE_HANDOFF_FILE))
 }
 
-/// Keep `text` for the next launch of `workspace` on `task`.
-pub fn write_workspace_handoff(project: &str, workspace: &str, task: &str, text: &str) -> Result<()> {
-    let stored = StoredHandoff { task: task.to_string(), text: text.to_string() };
+/// Keep `handoff` for the next launch of `workspace` on `task`, replacing any
+/// kept before.
+pub fn write_workspace_handoff(project: &str, workspace: &str, task: &str, handoff: &WorkspaceHandoff) -> Result<()> {
+    let (text, missing) = match handoff {
+        WorkspaceHandoff::Written(text) => (text.clone(), false),
+        WorkspaceHandoff::Missing => (String::new(), true),
+    };
+    let stored = StoredHandoff { task: task.to_string(), text, missing };
     write_json(&workspace_handoff_path(project, workspace)?, &stored)
 }
 
 /// Claim the handoff kept for `workspace`'s launch on `task`, removing it. A
 /// handoff kept for another task is removed and not returned (that session
 /// is gone).
-pub fn take_workspace_handoff(project: &str, workspace: &str, task: &str) -> Option<String> {
+pub fn take_workspace_handoff(project: &str, workspace: &str, task: &str) -> Option<WorkspaceHandoff> {
     let path = workspace_handoff_path(project, workspace).ok()?;
     let stored: Option<StoredHandoff> = read_json(&path);
     let _ = remove(&path);
-    stored.filter(|h| h.task == task).map(|h| h.text)
+    stored.filter(|h| h.task == task).map(|h| match h.missing {
+        true => WorkspaceHandoff::Missing,
+        false => WorkspaceHandoff::Written(h.text),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -489,10 +509,13 @@ mod tests {
     #[test]
     fn a_handoff_is_claimed_once_and_only_by_its_task() {
         let _home = setup();
-        write_workspace_handoff(PROJECT, "alpha", "fix-login", "Halfway through the parser.").unwrap();
-        assert_eq!(take_workspace_handoff(PROJECT, "alpha", "fix-login").as_deref(), Some("Halfway through the parser."));
+        write_workspace_handoff(PROJECT, "alpha", "fix-login", &WorkspaceHandoff::Missing).unwrap();
+        assert_eq!(take_workspace_handoff(PROJECT, "alpha", "fix-login"), Some(WorkspaceHandoff::Missing));
+        let written = WorkspaceHandoff::Written("Halfway through the parser.".into());
+        write_workspace_handoff(PROJECT, "alpha", "fix-login", &written).unwrap();
+        assert_eq!(take_workspace_handoff(PROJECT, "alpha", "fix-login"), Some(written));
         assert_eq!(take_workspace_handoff(PROJECT, "alpha", "fix-login"), None, "claimed once");
-        write_workspace_handoff(PROJECT, "alpha", "fix-login", "x").unwrap();
+        write_workspace_handoff(PROJECT, "alpha", "fix-login", &WorkspaceHandoff::Written("x".into())).unwrap();
         assert_eq!(take_workspace_handoff(PROJECT, "alpha", "other"), None);
         assert!(!workspace_handoff_path(PROJECT, "alpha").unwrap().exists(), "a stale one is dropped");
     }

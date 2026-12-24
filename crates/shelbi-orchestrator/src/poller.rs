@@ -649,6 +649,7 @@ fn run_workspace_poll_loop(
     // rebuilding from the persisted pause transition recovers even when the
     // reset passed hours while the hub was down.
     let mut limit_resume = LimitResumeState::default();
+    let mut session_generation = crate::switch::session_generation(&project_name, &workspace_name);
 
     // Consecutive-wedged counts for the zombie reaper's hysteresis, keyed by
     // session short id. Per-thread and in-memory like the rest: a zombie is only
@@ -711,6 +712,15 @@ fn run_workspace_poll_loop(
         }
         if let Some(machine) = machine {
             keep_forward_healthy(&workspace_name, machine, reach, &mut next_forward_check);
+        }
+
+        let generation = crate::switch::session_generation(&project_name, &workspace_name);
+        if generation != session_generation {
+            // A provider switch replaced the session: its pause and the resume
+            // scheduled for it went with it.
+            session_generation = generation;
+            limit_resume = LimitResumeState::Idle;
+            last_known = None;
         }
 
         let heard = poll_one(
@@ -1864,6 +1874,7 @@ fn poll_one(
     orphan_reap: &mut OrphanReap,
     reap_wedged_streak: &mut HashMap<String, u32>,
 ) -> bool {
+    let generation = crate::switch::session_generation(&project.name, &workspace.name);
     // Gate the whole tick before reading/consuming ready or transition
     // markers. Under a mismatch those durable markers stay in place, and the
     // next compatible tick applies each one once. This also covers workspace
@@ -2113,6 +2124,10 @@ fn poll_one(
         })
         .flatten();
     if let Some(stall) = limit_stall {
+        if generation != crate::switch::session_generation(&project.name, &workspace.name) {
+            // Sampled from a session a provider switch has since replaced.
+            return asked;
+        }
         let banner = limit_banner_key(&stall);
         let active_task = current_task_for(project, &workspace.name);
 
@@ -2190,6 +2205,7 @@ fn poll_one(
             stalled_at,
             limit_resume,
             last_known,
+            generation,
         );
         // Pause supersedes any tracked advisory dialog.
         *last_dialog = None;
@@ -2746,6 +2762,15 @@ fn record_limit_resume_state(
     *last_known = Some(new_state);
 }
 
+/// A provider switch relaunched `workspace`'s session: a pause the old one was
+/// in doesn't carry over to the new one, which nothing else would clear unless
+/// the new runner shows its state the way the old one did.
+pub(crate) fn clear_pause(project: &Project, workspace: &shelbi_core::WorkspaceSpec, task: &str) {
+    if workspace_is_paused(&project.name, &workspace.name, &None) {
+        record_limit_resume_state(project, workspace, Some(task.to_string()), WorkspaceState::Working, &mut None);
+    }
+}
+
 fn workspace_is_paused(
     project: &str,
     workspace_name: &str,
@@ -3031,7 +3056,9 @@ fn advance_limit_resume(
 /// ([`crate::workspace::resume_limit_stalled_pane`]) and
 /// record how it went. Every emitted line carries
 /// `supervision=limit-resume` so the orchestrator and the activity feed can
-/// follow the cycle.
+/// follow the cycle. `generation` is the session the stall was read from
+/// ([`crate::switch::session_generation`]): the nudge never goes to another.
+#[allow(clippy::too_many_arguments)]
 fn handle_limit_stall(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
@@ -3040,6 +3067,7 @@ fn handle_limit_stall(
     stalled_at: DateTime<Utc>,
     state: &mut LimitResumeState,
     last_known: &mut Option<WorkspaceState>,
+    generation: u64,
 ) {
     let append = |status: &str, details: &[(&str, &str)]| {
         if let Err(e) = append_limit_resume_event(&project.name, &workspace.name, status, details) {
@@ -3077,6 +3105,7 @@ fn handle_limit_stall(
             let project_name = project.name.clone();
             let workspace_name = workspace.name.clone();
             let task_id = incident.task_id.clone();
+            let eligible = || limit_resume_owns_session(&project_name, &workspace_name, &task_id, generation);
             let Ok(addr) = crate::workspace::workspace_target(project, workspace)
             else {
                 append("needs-human", &[("reason", "invalid-pane-address")]);
@@ -3089,7 +3118,7 @@ fn handle_limit_stall(
             // Re-resolve immediately before entering the delivery helper. The
             // helper invokes this same live check once more after modal
             // dismissal, directly before it types the prompt.
-            if !limit_resume_eligible_now(&project_name, &workspace_name, &task_id) {
+            if !eligible() {
                 append("skipped", &[("reason", "no-longer-eligible")]);
                 *state = LimitResumeState::Resumed {
                     banner: incident.banner_key(),
@@ -3101,7 +3130,7 @@ fn handle_limit_stall(
                 &addr,
                 &incident.stall(),
                 LIMIT_RESUME_PROMPT,
-                || limit_resume_eligible_now(&project_name, &workspace_name, &task_id),
+                eligible,
             ) {
                 Ok(LimitResumeOutcome::Submitted) => {
                     append("sent", &[]);
@@ -3244,6 +3273,19 @@ fn suppress_limit_banner(
         }
     }
     *state = LimitResumeState::Resumed { banner };
+}
+
+/// [`limit_resume_eligible_now`], and the session is still the `generation` the
+/// limit was read from: a provider switch replaces it on the same issue.
+pub(crate) fn limit_resume_owns_session(
+    project_name: &str,
+    workspace_name: &str,
+    task_id: &str,
+    generation: u64,
+) -> bool {
+    !crate::switch::is_switching(project_name, workspace_name)
+        && generation == crate::switch::session_generation(project_name, workspace_name)
+        && limit_resume_eligible_now(project_name, workspace_name, task_id)
 }
 
 /// Fail-closed live authorization for the final pane mutation and send. Reload

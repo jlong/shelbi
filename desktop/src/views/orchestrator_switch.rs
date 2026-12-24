@@ -28,12 +28,18 @@
 //! the new session by itself. A failure stays up with the daemon's message
 //! (it put the previous runner back), Keep <previous> and Try again.
 //!
+//! Opening the panel asks the project's daemon about the live session
+//! ([`SwitchAsker`]). One that is out of usage gets a warning callout, and the
+//! button reads Switch without handoff; a running switch offers that button
+//! too while it waits for a turn or a handoff.
+//!
 //! One panel per session: the window builds one for the orchestrator and
 //! one for the worker session it shows, never reusing another project's or
 //! another workspace's ([`SwitchPanel::target`]).
 //!
 //! Keys while it's open: Esc closes an open menu, else the panel (not while
-//! a switch runs); Return presses Switch & reload.
+//! a switch runs); Return presses Switch & reload (never the running
+//! switch's Switch without handoff: a second Return mustn't drop it).
 
 use std::sync::Arc;
 
@@ -41,7 +47,10 @@ use gpui::{
     div, prelude::*, px, App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
     SharedString, Toggled, Window,
 };
-use shelbi_app::orchestrator_switch::{self as model, SwitchJob, SwitchState, Target, HARNESS_LABEL, MODEL_LABEL, SCOPE_LABEL};
+use shelbi_app::orchestrator_switch::{
+    self as model, Press, SwitchAsk, SwitchJob, SwitchReply, SwitchState, Target, HARNESS_LABEL, MODEL_LABEL,
+    SCOPE_LABEL,
+};
 use shelbi_app::source::{ProjectHandle, ProjectKey, ProjectLink};
 use shelbi_app::view::OrchestratorSwitchModel;
 use shelbi_core::RunnerKind;
@@ -49,6 +58,7 @@ use shelbi_proto::control::SwitchScope;
 
 pub use super::harness_picker::Menu;
 use super::harness_picker::{self as pickers, watch_runner_models, CustomModel, Fields, Handlers, Host};
+use super::settings_ui::{callout, CalloutTone};
 use super::workflow_editor::error_line;
 use crate::elements::{option_list, spinner};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
@@ -72,6 +82,16 @@ pub struct SwitchRunnerGlobal(pub SwitchRunner);
 
 impl gpui::Global for SwitchRunnerGlobal {}
 
+/// Asks the project's daemon about the session through the window's link,
+/// blocking: [`model::ask`], or a test's.
+pub type SwitchAsker = Arc<dyn Fn(&ProjectLink, &SwitchAsk) -> SwitchReply + Send + Sync>;
+
+/// The [`SwitchAsker`] a test sets, as [`SwitchRunnerGlobal`].
+#[derive(Clone)]
+pub struct SwitchAskerGlobal(pub SwitchAsker);
+
+impl gpui::Global for SwitchAskerGlobal {}
+
 /// What the panel tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchEvent {
@@ -91,6 +111,7 @@ pub struct SwitchPanel {
     custom_model: Option<CustomModel>,
     watching_models: Option<RunnerKind>,
     runner: SwitchRunner,
+    asker: SwitchAsker,
 }
 
 impl EventEmitter<SwitchEvent> for SwitchPanel {}
@@ -111,6 +132,7 @@ impl SwitchPanel {
     /// The chip for `target`'s session in the project `handle` reaches.
     pub fn for_target(handle: ProjectHandle, target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runner = cx.try_global::<SwitchRunnerGlobal>().map(|g| g.0.clone()).unwrap_or_else(live_runner);
+        let asker = cx.try_global::<SwitchAskerGlobal>().map(|g| g.0.clone()).unwrap_or_else(live_asker);
         let panel = SwitchPanel {
             state: SwitchState::for_target(&handle.link.key().name, target),
             handle,
@@ -120,6 +142,7 @@ impl SwitchPanel {
             custom_model: None,
             watching_models: None,
             runner,
+            asker,
         };
         panel.read(window, cx);
         panel
@@ -133,6 +156,29 @@ impl SwitchPanel {
             let config = read.await;
             this.update(cx, |this, cx| {
                 this.state.loaded(config);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Look at the live session: is it out of usage?
+    fn check(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(question) = self.state.check() {
+            self.ask(question, window, cx);
+        }
+    }
+
+    fn ask(&self, question: SwitchAsk, window: &mut Window, cx: &mut Context<Self>) {
+        let asker = self.asker.clone();
+        let link = self.handle.link.clone();
+        let asked = question.clone();
+        let reply = cx.background_executor().spawn(async move { asker(&link, &asked) });
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = reply.await;
+            this.update(cx, |this, cx| {
+                this.state.answered(&question, reply);
                 cx.notify();
             })
             .ok();
@@ -166,6 +212,12 @@ impl SwitchPanel {
         &self.state
     }
 
+    /// Ask through the [`SwitchAskerGlobal`] set since this panel was built.
+    #[cfg(test)]
+    pub fn use_asker_of(&mut self, cx: &App) {
+        self.asker = cx.global::<SwitchAskerGlobal>().0.clone();
+    }
+
     /// Hold a switch mid-run (the test runner finishes at once;
     /// `--visual-figma` draws it).
     #[cfg(any(test, feature = "visual-check"))]
@@ -180,6 +232,7 @@ impl SwitchPanel {
             self.custom_model = None;
             self.state.open();
             self.read(window, cx);
+            self.check(window, cx);
         }
         window.focus(&self.focus, cx);
         cx.notify();
@@ -242,16 +295,25 @@ impl SwitchPanel {
         cx.notify();
     }
 
-    /// Switch & reload / Try again: run the switch off the UI thread, its
-    /// phases folded in as the daemon reports them.
+    /// The primary button. Switch & reload / Switch without handoff / Try
+    /// again: run the switch off the UI thread, its phases folded in as the
+    /// daemon reports them. While one waits: ask it to go on.
     pub fn switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         if let Some(custom) = self.custom_model.take() {
             self.state.select_model(custom.value(cx).as_deref());
         }
-        let Some(job) = self.state.begin() else {
-            cx.notify();
-            return;
+        let job = match self.state.press() {
+            Some(Press::Switch(job)) => job,
+            Some(Press::Ask(question)) => {
+                self.ask(question, window, cx);
+                cx.notify();
+                return;
+            }
+            None => {
+                cx.notify();
+                return;
+            }
         };
         let (tx, rx) = async_channel::unbounded::<String>();
         let runner = self.runner.clone();
@@ -291,6 +353,7 @@ impl SwitchPanel {
         self.state.finished(result);
         // Read what runs now: the new choice, or the previous one put back.
         self.read(window, cx);
+        self.check(window, cx);
         if ok {
             cx.emit(SwitchEvent::Switched(line));
         }
@@ -305,6 +368,7 @@ impl SwitchPanel {
             "escape" if self.custom_model.take().is_some() => {}
             "escape" if self.menu.take().is_some() => {}
             "escape" => self.close(cx),
+            "enter" if self.state.busy() => {}
             "enter" if self.custom_model.is_none() && self.menu.is_none() => self.switch(window, cx),
             _ => return,
         }
@@ -373,8 +437,8 @@ impl SwitchPanel {
         }
         .role(Role::Button)
         .aria_label(SharedString::from(m.cancel_label.clone()));
-        // A running switch can't be pressed (`can_switch` is false), and
-        // shows no spinner of its own: the progress line carries it.
+        // A running switch's button only ends a wait, and shows no spinner of
+        // its own: the progress line carries it.
         let switch = if !m.can_switch {
             style::disabled_button("orch-switch-go", m.switch_label.clone(), ButtonKind::Primary, ButtonSize::Large, theme)
         } else {
@@ -409,6 +473,7 @@ impl SwitchPanel {
             )
             .child(fields)
             .child(self.render_scopes(m, theme, cx))
+            .children(m.warning.clone().map(|warning| callout("orch-switch-warning", CalloutTone::Warning, warning, theme)))
             .child(div().debug_selector(|| "orch-switch-body".into()).text_color(theme.foreground).child(m.body.clone()))
             .children(m.progress.clone().map(|p| {
                 div()
@@ -545,4 +610,12 @@ fn live_runner() -> SwitchRunner {
         return Arc::new(|_, _, _| Err("no switch runner in this test".into()));
     }
     Arc::new(|link, job, progress| model::run(job, Some(link), progress))
+}
+
+/// The live asker, or in a test that set none, one that can't tell.
+fn live_asker() -> SwitchAsker {
+    if cfg!(test) {
+        return Arc::new(|_, _| SwitchReply::Failed("no switch asker in this test".into()));
+    }
+    Arc::new(|link, question| model::ask(question, Some(link)))
 }

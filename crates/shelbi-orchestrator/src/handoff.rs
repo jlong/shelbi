@@ -87,6 +87,19 @@ pub enum HandoffOutcome {
     /// timeout on a message the orchestrator never accepted, we fail fast.
     /// Caller should proceed; the next orchestrator starts cold.
     SubmitUnconfirmed { detail: String },
+    /// A provider switch went on without asking, or stopped waiting. The next
+    /// session is told there is no handoff.
+    Skipped(SkipReason),
+}
+
+/// Why a provider switch went without the outgoing session's handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The session is out of usage ([`crate::session_limit`]), so it can't
+    /// write one.
+    UsageLimit,
+    /// The user chose Switch without handoff.
+    ByUser,
 }
 
 impl HandoffOutcome {
@@ -100,6 +113,8 @@ impl HandoffOutcome {
             HandoffOutcome::Timeout => "timeout",
             HandoffOutcome::SendFailed { .. } => "send-failed",
             HandoffOutcome::SubmitUnconfirmed { .. } => "unconfirmed",
+            HandoffOutcome::Skipped(SkipReason::UsageLimit) => "skipped-usage-limit",
+            HandoffOutcome::Skipped(SkipReason::ByUser) => "skipped-by-user",
         }
     }
 
@@ -113,7 +128,8 @@ impl HandoffOutcome {
             HandoffOutcome::SubmitUnconfirmed { detail } => detail.clone(),
             HandoffOutcome::NativeThread
             | HandoffOutcome::PaneNotAlive
-            | HandoffOutcome::Timeout => "-".to_string(),
+            | HandoffOutcome::Timeout
+            | HandoffOutcome::Skipped(_) => "-".to_string(),
         }
     }
 }
@@ -144,7 +160,27 @@ impl HandoffOutcome {
 /// the same way, so a caller replacing the orchestrator must stop before it kills
 /// the live one.
 pub fn request_orchestrator_handoff(project_name: &str) -> Result<HandoffOutcome> {
-    let outcome = request_orchestrator_handoff_inner(project_name)?;
+    request_orchestrator_handoff_unless(project_name, None, &|| None)
+}
+
+/// [`request_orchestrator_handoff`] for a provider switch. `live` is the runner
+/// the session was launched on, since the switch has already saved the next one
+/// (`None`: what the settings name). `skip` is asked before the request goes
+/// out and while the file is waited for; once it gives a reason there is no
+/// handoff, and any left on disk is dropped so the next session can't take an
+/// older one for this one's. The runner-transition preflight runs either way.
+pub(crate) fn request_orchestrator_handoff_unless(
+    project_name: &str,
+    live: Option<shelbi_core::RunnerKind>,
+    skip: &dyn Fn() -> Option<SkipReason>,
+) -> Result<HandoffOutcome> {
+    let outcome = request_orchestrator_handoff_inner(project_name, live, skip)?;
+    if let HandoffOutcome::Skipped(reason) = outcome {
+        let _ = shelbi_state::discard_orchestrator_handoff(project_name);
+        if let Err(e) = shelbi_state::append_orchestrator_handoff_carryover(project_name, &no_handoff_note(reason)) {
+            tracing::warn!(project = project_name, error = %e, "couldn't tell the next orchestrator there's no handoff");
+        }
+    }
     // Make the whole handoff flow diagnosable post-hoc — it used to be
     // invisible in `events.log`. Best-effort: a logging failure must never
     // change the teardown/reload verdict the caller is about to act on.
@@ -156,7 +192,25 @@ pub fn request_orchestrator_handoff(project_name: &str) -> Result<HandoffOutcome
     Ok(outcome)
 }
 
-fn request_orchestrator_handoff_inner(project_name: &str) -> Result<HandoffOutcome> {
+/// What the next orchestrator reads in place of a skipped handoff.
+fn no_handoff_note(reason: SkipReason) -> String {
+    let why = match reason {
+        SkipReason::UsageLimit => "it was out of usage",
+        SkipReason::ByUser => "the user chose to go on without one",
+    };
+    format!(
+        "## No handoff from the previous orchestrator\n\n\
+         The previous orchestrator session was switched to another provider or model without writing a handoff: \
+         {why}. Nothing here says what it was doing. Start from the board (`shelbi issue list`, `shelbi workspace \
+         list`), the recent events and the docs. If the user refers to something you can't find there, ask them."
+    )
+}
+
+fn request_orchestrator_handoff_inner(
+    project_name: &str,
+    live: Option<shelbi_core::RunnerKind>,
+    skip: &dyn Fn() -> Option<SkipReason>,
+) -> Result<HandoffOutcome> {
     // The native thread is the handoff only for a same-runner Codex reload.
     // A Codex -> Claude/custom switch cannot use composer transport, so the
     // shared preflight instead hands the durable queue over, archives the
@@ -166,13 +220,22 @@ fn request_orchestrator_handoff_inner(project_name: &str) -> Result<HandoffOutco
         return Ok(HandoffOutcome::NativeThread);
     }
 
+    if let Some(reason) = skip() {
+        return Ok(HandoffOutcome::Skipped(reason));
+    }
+
     // What the live session runs on: its own override (a provider switch for
     // this session only) on top of the configured runner.
-    let project = shelbi_state::session_runner::load_orchestrator_project(project_name)?;
-    let runner = project
-        .runner(&project.orchestrator.runner)
-        .ok_or_else(|| Error::UnknownRunner(project.orchestrator.runner.clone()))?;
-    let profile = submit::SubmitProfile::for_runner(runner);
+    let profile = match live {
+        Some(kind) => submit::SubmitProfile::for_kind(kind),
+        None => {
+            let project = shelbi_state::session_runner::load_orchestrator_project(project_name)?;
+            let runner = project
+                .runner(&project.orchestrator.runner)
+                .ok_or_else(|| Error::UnknownRunner(project.orchestrator.runner.clone()))?;
+            submit::SubmitProfile::for_runner(runner)
+        }
+    };
 
     // The orchestrator runs as the `<project>/orch` session; deliver the
     // handoff request into it. A dead/absent session reads `PaneNotAlive`.
@@ -202,13 +265,9 @@ fn request_orchestrator_handoff_inner(project_name: &str) -> Result<HandoffOutco
     // settle, then we confirm the orchestrator actually went busy (retrying
     // Enter once), rather than trusting the delivery call's own exit.
     let baseline = submit::PaneBaseline::capture(&Host::Local, &target, profile);
-    let status = match submit::send_verified(&Host::Local, &target, &request, &baseline) {
-        Ok(status) => status,
-        Err(e) => return Ok(HandoffOutcome::SendFailed { reason: e.to_string() }),
-    };
-    if let SubmitOutcome::FailFast(outcome) = classify_submit(status) {
-        // The orchestrator never accepted the message; don't burn the full
-        // file-poll timeout waiting on a write that will never come.
+    // An orchestrator that never accepts the message fails fast here; don't burn
+    // the full file-poll timeout waiting on a write that will never come.
+    if let Some(outcome) = send_handoff_request(&Host::Local, &target, &request, &baseline, skip) {
         return Ok(outcome);
     }
 
@@ -220,16 +279,45 @@ fn request_orchestrator_handoff_inner(project_name: &str) -> Result<HandoffOutco
         if handoff_path.exists() {
             return Ok(HandoffOutcome::Written { path: handoff_path });
         }
+        if let Some(reason) = skip() {
+            return Ok(HandoffOutcome::Skipped(reason));
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
     Ok(HandoffOutcome::Timeout)
 }
 
+/// Type a handoff `request` into a session and confirm it was submitted.
+/// `Some` when there's no handoff to wait for: it didn't go through, or `skip`
+/// said to go on without one.
+pub(crate) fn send_handoff_request(
+    host: &Host,
+    target: &SessionTarget,
+    request: &str,
+    baseline: &submit::PaneBaseline,
+    skip: &dyn Fn() -> Option<SkipReason>,
+) -> Option<HandoffOutcome> {
+    let skipped = std::cell::Cell::new(None);
+    let give_up = || {
+        if skipped.get().is_none() {
+            skipped.set(skip());
+        }
+        skipped.get().is_some()
+    };
+    let status = match submit::send_verified_until(host, target, request, baseline, give_up) {
+        Ok(status) => status,
+        Err(e) => return Some(HandoffOutcome::SendFailed { reason: e.to_string() }),
+    };
+    if let Some(reason) = skipped.get() {
+        return Some(HandoffOutcome::Skipped(reason));
+    }
+    submit_failure(status).map(|outcome| skip().map_or(outcome, HandoffOutcome::Skipped))
+}
+
 /// The handoff outcome a verified submit that never went through reads as,
 /// or `None` when it was submitted (or delivered to a runner Shelbi can't
-/// verify) and the caller should wait for the file. Shared with a worker's
-/// handoff (`crate::switch`).
-pub(crate) fn submit_failure(status: SubmitStatus) -> Option<HandoffOutcome> {
+/// verify) and the caller should wait for the file.
+fn submit_failure(status: SubmitStatus) -> Option<HandoffOutcome> {
     match classify_submit(status) {
         SubmitOutcome::PollForFile => None,
         SubmitOutcome::FailFast(outcome) => Some(outcome),

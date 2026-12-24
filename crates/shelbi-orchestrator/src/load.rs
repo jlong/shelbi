@@ -244,6 +244,16 @@ pub(crate) fn check_user_load(project_name: &str, task_id: &str, workspace_name:
     }
 }
 
+/// Relaunch the review session `workspace_name` is running for `task_id` (a
+/// provider switch): [`load_review_task`], except that the slot's live session
+/// is replaced instead of being taken as already serving.
+pub(crate) fn relaunch_review_task(project_name: &str, task_id: &str, workspace_name: &str) -> Result<String> {
+    shelbi_state::ensure_daemon_matches_for_mutation()?;
+    check_user_load(project_name, task_id, workspace_name)?;
+    let _guard = shelbi_state::lock_review_load(project_name)?;
+    load_review_task_onto(project_name, task_id, workspace_name, StartedBy::User, LiveSession::Replace)
+}
+
 /// Resume a stranded review slot: re-load `task_id` onto the `workspace_name`
 /// it's still assigned to, **only if the slot is still dead** once the
 /// review-load lock is held. Returns `Ok(None)` when it found the slot alive and
@@ -395,6 +405,25 @@ pub(crate) fn load_review_task_locked(
     workspace_name: &str,
     started_by: StartedBy,
 ) -> Result<String> {
+    load_review_task_onto(project_name, task_id, workspace_name, started_by, LiveSession::Keep)
+}
+
+/// What a load does with a slot whose live session already serves the task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveSession {
+    /// Nothing: it's loaded.
+    Keep,
+    /// Replace it.
+    Replace,
+}
+
+fn load_review_task_onto(
+    project_name: &str,
+    task_id: &str,
+    workspace_name: &str,
+    started_by: StartedBy,
+    live: LiveSession,
+) -> Result<String> {
     let project = shelbi_state::load_project(project_name)?;
     let store = shelbi_state::issue_store_for_project(&project)?;
     let ws = project
@@ -457,7 +486,7 @@ pub(crate) fn load_review_task_locked(
     // a genuine recovery. `tf`'s `assigned_to` is overlay-authoritative (the
     // store applies the overlay on `get`), so "assigned to the target + pane
     // alive" uniquely means "serving this task on this slot".
-    if tf.task.assigned_to.as_deref() == Some(workspace_name) {
+    if live == LiveSession::Keep && tf.task.assigned_to.as_deref() == Some(workspace_name) {
         let machine = project
             .machine(&ws.machine)
             .ok_or_else(|| Error::UnknownMachine(ws.machine.clone()))?;

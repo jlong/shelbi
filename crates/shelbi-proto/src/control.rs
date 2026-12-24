@@ -594,6 +594,11 @@ pub enum StateWrite {
         runner: String,
         model: Option<String>,
         scope: SwitchScope,
+        /// Don't wait for the session's turn or ask it for a handoff: the
+        /// user confirmed Switch without handoff. A daemon from before the
+        /// field ignores it, and waits and asks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        without_handoff: bool,
     },
 }
 
@@ -1448,10 +1453,16 @@ mod tests {
             runner: "codex".into(),
             model: Some("gpt-6.2".into()),
             scope: SwitchScope::Session,
+            without_handoff: true,
         };
-        let back: StateWrite = serde_json::from_value(serde_json::to_value(&write).unwrap()).unwrap();
+        let mut json = serde_json::to_value(&write).unwrap();
+        let back: StateWrite = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(back, write);
         assert_eq!(write.verb(), "switch-session");
+        // A client from before the field asks for the handoff.
+        json["SwitchSession"].as_object_mut().unwrap().remove("without_handoff").unwrap();
+        let older: StateWrite = serde_json::from_value(json).unwrap();
+        assert!(matches!(older, StateWrite::SwitchSession { without_handoff: false, .. }));
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub mod tools;
 pub mod session_backend;
 pub mod session_connect;
 pub mod session_guard;
+pub mod session_limit;
 pub mod session_process_backend;
 pub mod sidebar_model;
 pub mod source;

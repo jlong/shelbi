@@ -119,6 +119,7 @@ pub fn answer_with(services: &FarServices, project: &str, request: Request) -> R
         Request::Docs(req) => Reply::Docs(crate::docs::answer(project, req)),
         Request::BoardRules(req) => Reply::BoardRules(crate::board_rules_settings::answer(project, req)),
         Request::Changelog(req) => Reply::Changelog(crate::changelog_sync::answer(project, req)),
+        Request::Switch(req) => Reply::Switch(crate::switch::answer(project, req)),
     }
 }
 

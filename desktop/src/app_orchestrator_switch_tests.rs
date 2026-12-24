@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use gpui::TestAppContext;
-use shelbi_app::orchestrator_switch::SwitchJob;
+use shelbi_app::orchestrator_switch::{LimitFound, SessionCheck, SwitchAsk, SwitchJob, SwitchReply, SwitchRequest};
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_core::RunnerKind;
 use shelbi_proto::control::{SwitchPhase, SwitchScope, SwitchSession};
@@ -19,7 +19,7 @@ use shelbi_proto::control::{SwitchPhase, SwitchScope, SwitchSession};
 use super::smoke::Harness;
 use super::*;
 use crate::menus::tree::MenuAction;
-use crate::views::orchestrator_switch::SwitchRunnerGlobal;
+use crate::views::orchestrator_switch::{SwitchAskerGlobal, SwitchRunnerGlobal};
 
 type Sent = Arc<Mutex<Vec<(ProjectKey, SwitchJob)>>>;
 
@@ -169,13 +169,13 @@ fn a_running_switch_shows_one_spinner_on_the_progress_line(cx: &mut TestAppConte
     // Held mid-run: the harness's runner would finish at once.
     p.update(&mut h.cx, |p, cx| {
         assert!(p.state_mut().begin().is_some(), "Codex differs from what runs");
-        p.state_mut().progress(&SwitchPhase::Handoff.token());
+        p.state_mut().progress(&SwitchPhase::Saving.token());
         cx.notify();
     });
     h.draw();
     let m = p.read_with(&h.cx, |p, _| p.state().model());
     assert!(m.busy && !m.can_switch);
-    assert_eq!(m.progress.as_deref(), Some("Writing handoff…"));
+    assert_eq!(m.progress.as_deref(), Some("Saving…"));
     assert!(h.cx.debug_bounds("orch-switch-progress-spinner").is_some(), "the progress line spins");
     // A pending button would grow a spinner slot before its label.
     let busy = h.cx.debug_bounds("orch-switch-go").expect("Switch & reload still shows").size;
@@ -438,4 +438,84 @@ fn the_switch_provider_key_opens_the_orchestrators_panel_over_its_view(cx: &mut 
     h.cx.simulate_keystrokes("alt-s");
     h.draw();
     assert!(panel(&h).read_with(&h.cx, |p, _| p.state().is_open()), "the orchestrator's");
+}
+
+/// Answer the window's questions with what `check` sees, recording them.
+fn answer_checks(h: &mut Harness, check: SessionCheck) -> Arc<Mutex<Vec<SwitchRequest>>> {
+    let asked: Arc<Mutex<Vec<SwitchRequest>>> = Arc::default();
+    let seen = asked.clone();
+    let asker = Arc::new(move |_: &shelbi_app::source::ProjectLink, question: &SwitchAsk| {
+        seen.lock().unwrap().push(question.request.clone());
+        match question.request {
+            SwitchRequest::Check { .. } => SwitchReply::Checked(check.clone()),
+            SwitchRequest::SkipHandoff { .. } => SwitchReply::Skipped(true),
+        }
+    });
+    h.cx.update(|_, cx| cx.set_global(SwitchAskerGlobal(asker)));
+    asked
+}
+
+/// The orchestrator is out of usage (`switch-without-handoff`): the panel
+/// warns before the switch, and its button switches without a handoff.
+#[gpui::test]
+fn a_session_out_of_usage_is_warned_about_and_switched_without_a_handoff(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-limit", "alpha", crate::test_env::lock());
+    let (mut h, sent) = open(cx, Ok(()));
+    let limit = LimitFound { runner: "claude".into(), limit: None, resets: Some("11pm".into()) };
+    let asked = answer_checks(&mut h, SessionCheck { limit: Some(limit), ..Default::default() });
+    let p = panel(&h);
+    // The panel took its asker when it was built.
+    p.update(&mut h.cx, |p, cx| p.use_asker_of(cx));
+    open_from_menu(&mut h);
+    h.cx.run_until_parked();
+    h.draw();
+    assert_eq!(*asked.lock().unwrap(), [SwitchRequest::Check { session: SwitchSession::Orchestrator }]);
+    assert!(h.cx.debug_bounds("orch-switch-warning-warning").is_some(), "the warning callout");
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert!(m.warning.unwrap().starts_with("Claude Code is out of usage (resets 11pm), so the orchestrator can’t"));
+    assert_eq!(m.switch_label, "Switch without handoff");
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-codex");
+    h.draw();
+    h.click_selector("orch-switch-go");
+    h.draw();
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.without_handoff);
+}
+
+/// Any switch that waits for a turn or a handoff can be told to go on without
+/// it; Return doesn't press that.
+#[gpui::test]
+fn a_waiting_switch_goes_on_without_the_handoff_when_told(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-skip", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open_worker(cx, false);
+    let asked = answer_checks(&mut h, SessionCheck::default());
+    let p = worker_panel(&h);
+    p.update(&mut h.cx, |p, cx| p.use_asker_of(cx));
+    h.click_selector("orch-switch-chip");
+    h.draw();
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-codex");
+    h.draw();
+    assert!(h.cx.debug_bounds("orch-switch-warning").is_none(), "not out of usage: no warning");
+    p.update(&mut h.cx, |p, cx| {
+        assert!(p.state_mut().begin().is_some());
+        p.state_mut().progress(&SwitchPhase::Waiting.token());
+        cx.notify();
+    });
+    h.draw();
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert_eq!((m.switch_label.as_str(), m.can_switch), ("Switch without handoff", true));
+    asked.lock().unwrap().clear();
+    h.cx.simulate_keystrokes("enter");
+    h.draw();
+    assert!(asked.lock().unwrap().is_empty(), "Return mustn't drop the handoff");
+    h.click_selector("orch-switch-go");
+    h.cx.run_until_parked();
+    h.draw();
+    let session = SwitchSession::Workspace { workspace: "alpha-1".into() };
+    assert_eq!(*asked.lock().unwrap(), [SwitchRequest::SkipHandoff { session }]);
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert!(m.busy && !m.can_switch, "asked once; the switch goes on");
 }

@@ -65,7 +65,13 @@ pub enum SubmitProfile {
 
 impl SubmitProfile {
     pub fn for_runner(runner: &AgentRunnerSpec) -> Self {
-        match shelbi_agent::RunnerAdapter::for_spec(runner).kind() {
+        Self::for_kind(shelbi_agent::RunnerAdapter::for_spec(runner).kind())
+    }
+
+    /// [`for_runner`](Self::for_runner), when only the runner's kind is known
+    /// (what a live session was launched on, whatever its settings say now).
+    pub fn for_kind(kind: shelbi_core::RunnerKind) -> Self {
+        match kind {
             shelbi_core::RunnerKind::Claude => Self::ClaudeUi,
             shelbi_core::RunnerKind::Codex => Self::CodexUi,
             shelbi_core::RunnerKind::OpenCode => Self::OpenCodeInbox,
@@ -318,6 +324,24 @@ pub fn send_verified(
     send_verified_guarded(host, addr, text, baseline, || true)
 }
 
+/// [`send_verified`] that stops confirming once `give_up` says so: the message
+/// was typed, the retry Enter isn't pressed, and the verdict is
+/// [`SubmitStatus::Unconfirmed`]. For a provider switch the user tells to go
+/// on without the handoff this message asks for.
+pub(crate) fn send_verified_until(
+    host: &Host,
+    addr: &SessionTarget,
+    text: &str,
+    baseline: &PaneBaseline,
+    give_up: impl Fn() -> bool,
+) -> Result<SubmitStatus> {
+    deliver_text(host, addr, text)?;
+    Ok(match verify_submitted_until(host, addr, text, baseline, || !give_up(), &give_up) {
+        SubmitStatus::EligibilityRevoked => SubmitStatus::Unconfirmed,
+        status => status,
+    })
+}
+
 /// Guarded form of [`send_verified`] for lifecycle-sensitive injections.
 /// The guard is checked before delivery and again before the verifier's only
 /// retry Enter. This lets a caller revoke a stale task's authorization while
@@ -442,6 +466,17 @@ fn verify_submitted_guarded(
     baseline: &PaneBaseline,
     may_submit: impl Fn() -> bool,
 ) -> SubmitStatus {
+    verify_submitted_until(host, addr, text, baseline, may_submit, || false)
+}
+
+fn verify_submitted_until(
+    host: &Host,
+    addr: &SessionTarget,
+    text: &str,
+    baseline: &PaneBaseline,
+    may_submit: impl Fn() -> bool,
+    give_up: impl Fn() -> bool,
+) -> SubmitStatus {
     if !baseline.profile.has_ui_verifier() {
         return SubmitStatus::DeliveredUnverified {
             detail: "verification_unsupported",
@@ -450,7 +485,7 @@ fn verify_submitted_guarded(
     let target = addr.clone();
     verify_submitted_with_profile(
         text,
-        || wait_for_prompt_submitted(host, addr, text, baseline, PROMPT_SUBMIT_WAIT),
+        || wait_for_prompt_submitted(host, addr, text, baseline, PROMPT_SUBMIT_WAIT, &give_up),
         || backend().snapshot(host, &target).unwrap_or_default(),
         || {
             if !may_submit() {
@@ -687,10 +722,11 @@ fn wait_for_prompt_submitted(
     text: &str,
     baseline: &PaneBaseline,
     timeout: std::time::Duration,
+    give_up: &dyn Fn() -> bool,
 ) -> bool {
     let target = addr.clone();
     let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
+    while start.elapsed() < timeout && !give_up() {
         if baseline.profile == SubmitProfile::ClaudeUi && !baseline.title_working {
             let title = backend().title(host, &target).unwrap_or_default();
             if title_signals_submit(&title) {

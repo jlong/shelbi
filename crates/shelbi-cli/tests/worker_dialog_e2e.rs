@@ -25,7 +25,8 @@ use shelbi_core::{Error, Host, Result};
 use shelbi_orchestrator::agent_send::send_to_workspace;
 use shelbi_orchestrator::poller::WorkspacePoller;
 use shelbi_orchestrator::remote_session::{self, RelayHandle, RemoteSsh};
-use shelbi_orchestrator::session_backend::{backend, SessionBackend, SessionTarget};
+use shelbi_orchestrator::session_backend::{backend, SessionBackend, SessionTarget, SlotSession};
+use shelbi_orchestrator::switch::check_session;
 use shelbi_orchestrator::workspace::{push_worker_directive, workspace_target};
 use shelbi_session::SpawnSpec;
 use shelbi_ssh::failure::ConnectionFailure;
@@ -38,13 +39,14 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 /// `perl agent.pl <dir> <scenario>`. Scenarios: `setup` and `permission` start
 /// on that dialog, `idle` starts at the prompt, and `race-kept` / `race-lost`
 /// open the setup prompt right after a paste, with the pasted text still in the
-/// box afterwards or gone. Writes `keys` (hex of each byte a dialog got),
+/// box afterwards or gone. `limit` shows the menu of a reached weekly limit, and
+/// `limit-text` a prompt under a diff that quotes one. Writes `keys` (hex of each byte a dialog got),
 /// `stray` (an Escape that reached the input box) and `prompts` (what was
 /// submitted). The permission dialog closes when `answered` appears.
 const AGENT: &str = r#"
 use strict; $| = 1;
 my ($dir, $scenario) = @ARGV;
-my $dialog = $scenario =~ /^(setup|permission)$/ ? $1 : '';
+my $dialog = $scenario =~ /^(setup|permission|limit)$/ ? $1 : '';
 my $race = $scenario =~ /^race/;
 my ($in, $box, $said) = ('', '', '');
 system('stty raw -echo');
@@ -54,7 +56,13 @@ sub draw {
   my $cursor = "\xe2\x9d\xaf";
   my $shown = $box; $shown =~ s/\n/\r\n  /g;
   print "\e[2J\e[H\e]2;shelbi:idle\a\e[?2004h", "Waiting on the build.\r\n$said\r\n";
-  if ($dialog eq 'setup') {
+  my $banner = "  \xe2\x8e\xbf  You've hit your weekly limit \xc2\xb7 resets 11pm (America/New_York)";
+  print "+$banner\r\n- say what happens at a usage limit\r\n" if $scenario eq 'limit-text';
+  if ($dialog eq 'limit') {
+    print "$banner\r\n\r\n$cursor /rate-limit-options\r\n\r\n$rule\r\n  What do you want to do?\r\n\r\n",
+          "  $cursor 1. Stop and wait for limit to reset\r\n    2. Upgrade your plan\r\n\r\n",
+          "  enter to confirm \xc2\xb7 esc to cancel";
+  } elsif ($dialog eq 'setup') {
     print "  Teach auto mode about your environment?\r\n",
           "    How you use Claude here     Mixed\r\n",
           "  $cursor Also scan shell history     on\r\n",
@@ -395,4 +403,36 @@ fn a_directive_reaches_an_idle_local_worker() {
 #[test]
 fn a_directive_reaches_an_idle_ssh_worker() {
     directives_reach_an_idle_worker(Where::Ssh);
+}
+
+/// Switch provider looks at the live session (`switch-without-handoff`), here or
+/// on the machine it runs on: a reached limit is found, text about one isn't,
+/// and a session that ended is seen to be gone.
+fn a_switch_sees_whether_the_session_is_out_of_usage(place: Where) {
+    let alice = shelbi_proto::control::SwitchSession::Workspace { workspace: "alice".into() };
+    {
+        let worker = Worker::new(place, "limit-text");
+        worker.wait("the diff", |w| w.screen().contains("You've hit your weekly limit"));
+        assert_eq!(check_session("demo", &alice).unwrap().limit, None);
+    }
+    let worker = Worker::new(place, "limit");
+    worker.wait("the limit's menu", |w| w.screen().contains("esc to cancel"));
+    let limit = check_session("demo", &alice).unwrap().limit.expect("out of usage");
+    assert_eq!((limit.runner.as_str(), limit.limit.as_deref()), ("claude", Some("weekly")));
+    assert_eq!(limit.resets.as_deref(), Some("11pm (America/New_York)"));
+
+    let live = backend().slot_session(&worker.host, &worker.target);
+    assert!(matches!(live, SlotSession::Live(_)), "{live:?}");
+    backend().kill(&worker.host, &worker.target).unwrap();
+    worker.wait("the session gone", |w| backend().slot_session(&w.host, &w.target) == SlotSession::Gone);
+}
+
+#[test]
+fn a_switch_sees_a_limit_locally() {
+    a_switch_sees_whether_the_session_is_out_of_usage(Where::Local);
+}
+
+#[test]
+fn a_switch_sees_a_limit_over_ssh() {
+    a_switch_sees_whether_the_session_is_out_of_usage(Where::Ssh);
 }

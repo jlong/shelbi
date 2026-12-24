@@ -30,8 +30,8 @@
 //!    replaced ([`crate::replace_orchestrator_session`]); the new one reads
 //!    the saved runner and model and ingests the handoff. Workers, review
 //!    slots and the daemon are never touched. The replacement must still be
-//!    alive after [`SETTLE`]: a runner whose CLI isn't installed exits at
-//!    once, and its session with it.
+//!    alive [`SETTLE`] after it came up: a runner whose CLI isn't installed
+//!    exits at once, and its session with it.
 //! 4. **Roll back** ([`SwitchPhase::RollingBack`]) when step 2 refuses or
 //!    step 3 fails: the snapshot is put back and the orchestrator relaunched
 //!    on the previous runner, so the project is never left without one. The
@@ -45,7 +45,9 @@
 //!    `requires.runner_kinds` leaves out is refused, and so is an agent
 //!    default the project's `agents.<name>.runner` pin would override.
 //! 2. **Wait** ([`SwitchPhase::Waiting`]): a worker mid-turn is waited for
-//!    (up to [`TURN_WAIT`]) so its turn isn't cut off.
+//!    (up to [`TURN_WAIT`]) so its turn isn't cut off. The wait also ends
+//!    when its session does. If Shelbi's supervisor has already relaunched
+//!    it, on the runner saved in step 1, that session is the switch's.
 //! 3. **Handoff**: the worker is asked to write its handoff in its worktree
 //!    (on whichever machine that is); the hub keeps it for the relaunch
 //!    ([`shelbi_state::session_runner::write_workspace_handoff`]).
@@ -57,24 +59,38 @@
 //! 5. **Roll back** when it won't start: settings back, relaunched on the
 //!    previous runner, the handoff kept for it.
 //!
+//! **Without a handoff** ([`SkipReason`]): a session that is out of usage
+//! ([`crate::session_limit`]) can't finish its turn or write anything, so
+//! neither is waited for, and the user can end either wait at any time
+//! ([`skip_handoff`]). The next session is told there is no handoff. The live
+//! session is checked as the switch starts and throughout both waits, whatever
+//! its saved status says.
+//!
 //! Every step logs on `events.log` with the project and the session
 //! (`orchestrator-switch` / `workspace=<ws> agent-switch`).
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::offline::StartedBy;
-use crate::session_backend::SessionBackend;
+use crate::session_backend::{Liveness, SessionBackend, SlotSession};
+use crate::session_limit::SessionLimit;
 
+use shelbi_app::orchestrator_switch::{LimitFound, SessionCheck, SwitchReply, SwitchRequest};
 use shelbi_core::{IssueLaunchConfig, Project, RunnerKind, WorkspaceSpec};
 use shelbi_proto::control::{SwitchPhase, SwitchScope, SwitchSession};
 use shelbi_state::orchestrator_setup::{self, ChoiceSnapshot, RunnerSetupError};
-use shelbi_state::session_runner::{self as sr, FileSnapshot, RunnerChoice, WorkspaceSessionRunner};
+use shelbi_state::session_runner::{self as sr, FileSnapshot, RunnerChoice, WorkspaceHandoff, WorkspaceSessionRunner};
 
-use crate::handoff::HandoffOutcome;
+use crate::handoff::{HandoffOutcome, SkipReason};
 use crate::{Error, Result};
 
-/// How long the replacement session must stay alive to count as started.
+/// How long the replacement session has to come up after its launch.
+const COME_UP: Duration = Duration::from_secs(10);
+/// How long the replacement session must then stay alive to count as started.
 pub const SETTLE: Duration = Duration::from_secs(5);
 const SETTLE_POLL: Duration = Duration::from_millis(100);
 
@@ -86,6 +102,9 @@ const TURN_POLL: Duration = Duration::from_secs(2);
 /// How long a worker has to write its handoff once asked.
 const WORKER_HANDOFF_TIMEOUT: Duration = Duration::from_secs(90);
 const WORKER_HANDOFF_POLL: Duration = Duration::from_millis(500);
+
+/// How often a handoff wait looks again at whether the session is out of usage.
+const LIMIT_POLL: Duration = Duration::from_secs(2);
 
 /// A session's runner kind and model (`None`: the runner's default).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,23 +170,31 @@ pub struct SwitchOutcome {
     pub handoff: HandoffOutcome,
 }
 
-/// Switch one of `project`'s running sessions to `runner` on `model` for
-/// `scope` and restart it there (see the module docs), reporting each phase
-/// to `progress`. `Err` is the message the session's view shows: what
-/// failed, and which runner the session is on now. Blocking.
+/// What a switch changes a session to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchTo<'a> {
+    pub runner: RunnerKind,
+    /// `None`: the runner's default.
+    pub model: Option<&'a str>,
+    pub scope: SwitchScope,
+    /// The user confirmed Switch without handoff: wait for neither the turn
+    /// nor a handoff.
+    pub without_handoff: bool,
+}
+
+/// Switch one of `project`'s running sessions as `to` says and restart it
+/// there (see the module docs), reporting each phase to `progress`. `Err` is
+/// the message the session's view shows: what failed, and which runner the
+/// session is on now. Blocking.
 pub fn switch_session(
     project: &str,
     session: &SwitchSession,
-    runner: RunnerKind,
-    model: Option<&str>,
-    scope: SwitchScope,
+    to: SwitchTo<'_>,
     progress: &mut dyn FnMut(SwitchPhase),
 ) -> std::result::Result<SwitchOutcome, String> {
     match session {
-        SwitchSession::Orchestrator => switch_orchestrator_with(&LiveOps, project, runner, model, scope, progress),
-        SwitchSession::Workspace { workspace } => {
-            switch_worker_with(&LiveWorkerOps, project, workspace, runner, model, scope, progress)
-        }
+        SwitchSession::Orchestrator => switch_orchestrator_with(&LiveOps, project, to, progress),
+        SwitchSession::Workspace { workspace } => switch_worker_with(&LiveWorkerOps, project, workspace, to, progress),
     }
 }
 
@@ -179,7 +206,188 @@ pub fn switch_orchestrator(
     model: Option<&str>,
     progress: &mut dyn FnMut(SwitchPhase),
 ) -> std::result::Result<SwitchOutcome, String> {
-    switch_orchestrator_with(&LiveOps, project, runner, model, SwitchScope::AgentDefault, progress)
+    let to = SwitchTo { runner, model, scope: SwitchScope::AgentDefault, without_handoff: false };
+    switch_orchestrator_with(&LiveOps, project, to, progress)
+}
+
+// ===========================================================================
+// Going on without the handoff
+
+/// A running switch, as [`skip_handoff`] reaches it from another request's
+/// thread.
+#[derive(Default)]
+pub(crate) struct Control {
+    skip: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Control {
+    fn skip(&self) {
+        *lock(&self.skip) = true;
+        self.changed.notify_all();
+    }
+
+    fn skipped(&self) -> bool {
+        *lock(&self.skip)
+    }
+
+    /// Wait `limit`, or until the user stops the wait.
+    fn wait(&self, limit: Duration) {
+        let guard = lock(&self.skip);
+        let _ = self.changed.wait_timeout_while(guard, limit, |skip| !*skip);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The switches this process runs, by project and workspace (`None`: the
+/// orchestrator). The daemon runs every switch, and answers every
+/// [`skip_handoff`], so one process sees both.
+type SessionKey = (String, Option<String>);
+static RUNNING: LazyLock<Mutex<HashMap<SessionKey, Arc<Control>>>> = LazyLock::new(Mutex::default);
+
+/// A session's entry in [`RUNNING`], removed when its switch ends.
+struct Running {
+    key: SessionKey,
+    control: Arc<Control>,
+}
+
+impl Running {
+    /// Start a switch of the session. Refused while another one runs: the
+    /// two would restart the session under each other.
+    fn begin(project: &str, workspace: Option<&str>) -> std::result::Result<Running, String> {
+        let key = (project.to_string(), workspace.map(str::to_string));
+        let mut running = lock(&RUNNING);
+        if running.contains_key(&key) {
+            return Err(format!("{} is already being switched.", workspace.unwrap_or("The orchestrator")));
+        }
+        let control = Arc::new(Control::default());
+        running.insert(key.clone(), control.clone());
+        Ok(Running { key, control })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        lock(&RUNNING).remove(&self.key);
+    }
+}
+
+/// Switch without handoff, chosen while `session`'s switch waits for a turn or
+/// a handoff: stop waiting and go on. `false` when no switch of it is running.
+pub fn skip_handoff(project: &str, session: &SwitchSession) -> bool {
+    let workspace = match session {
+        SwitchSession::Orchestrator => None,
+        SwitchSession::Workspace { workspace } => Some(workspace.clone()),
+    };
+    let control = lock(&RUNNING).get(&(project.to_string(), workspace)).cloned();
+    control.inspect(|control| control.skip()).is_some()
+}
+
+/// How many times each workspace's session was replaced by a switch, by project
+/// and workspace.
+static REPLACED: LazyLock<Mutex<HashMap<(String, String), u64>>> = LazyLock::new(Mutex::default);
+
+fn replaced(project: &str, workspace: &str) {
+    *lock(&REPLACED).entry((project.to_string(), workspace.to_string())).or_default() += 1;
+}
+
+/// A number that changes when a switch replaces `workspace`'s session. What the
+/// poller learned from the old session's screen (a limit it's paused at, and
+/// the resume scheduled for its reset) isn't true of the new one.
+pub(crate) fn session_generation(project: &str, workspace: &str) -> u64 {
+    lock(&REPLACED).get(&(project.to_string(), workspace.to_string())).copied().unwrap_or_default()
+}
+
+/// Whether a switch of `workspace`'s session is running, so nothing else should
+/// type into it.
+pub(crate) fn is_switching(project: &str, workspace: &str) -> bool {
+    lock(&RUNNING).contains_key(&(project.to_string(), Some(workspace.to_string())))
+}
+
+/// Why a switch should go on without the handoff now, if it should.
+struct Skip<'a> {
+    control: &'a Control,
+    /// The session is out of usage.
+    out_of_usage: &'a dyn Fn() -> bool,
+    /// Confirmed as the switch started ([`SwitchTo::without_handoff`]).
+    confirmed: bool,
+    looked: Cell<Option<Instant>>,
+}
+
+impl<'a> Skip<'a> {
+    fn new(control: &'a Control, confirmed: bool, out_of_usage: &'a dyn Fn() -> bool) -> Skip<'a> {
+        Skip { control, out_of_usage, confirmed, looked: Cell::new(None) }
+    }
+
+    /// Ask now, looking at the live session.
+    fn now(&self) -> Option<SkipReason> {
+        self.looked.set(Some(Instant::now()));
+        if (self.out_of_usage)() {
+            return Some(SkipReason::UsageLimit);
+        }
+        (self.confirmed || self.control.skipped()).then_some(SkipReason::ByUser)
+    }
+
+    /// [`now`](Self::now) for a wait that polls fast: the live session is
+    /// looked at every [`LIMIT_POLL`] only.
+    fn while_waiting(&self) -> Option<SkipReason> {
+        if self.control.skipped() || self.looked.get().is_none_or(|at| at.elapsed() >= LIMIT_POLL) {
+            return self.now();
+        }
+        None
+    }
+}
+
+/// Look at `project`'s live `session` ([`SessionCheck`]). Blocking: a worker
+/// on another machine is read over its relay.
+pub fn check_session(project: &str, session: &SwitchSession) -> std::result::Result<SessionCheck, String> {
+    let loaded = shelbi_state::load_project(project).map_err(|e| format!("Couldn't read the project: {e}."))?;
+    let no_git = loaded.no_git();
+    match session {
+        SwitchSession::Orchestrator => {
+            let from = current_choice(project).map_err(|e| e.to_string())?;
+            // Codex's own thread carries on; no handoff is asked for.
+            let native = from.runner == RunnerKind::Codex && crate::wake::has_persisted_codex_thread(project).unwrap_or(false);
+            Ok(SessionCheck {
+                limit: LiveOps.limit(project, from.runner).map(|limit| limit_found(from.runner, limit)),
+                keeps_conversation_on: native.then(|| RunnerKind::Codex.as_str().to_string()),
+                no_git,
+            })
+        }
+        SwitchSession::Workspace { workspace } => {
+            let w = worker_session(&loaded, workspace)?;
+            let from = worker_choice(&loaded, &w).runner;
+            Ok(SessionCheck {
+                limit: LiveWorkerOps.limit(&loaded, &w, from).map(|limit| limit_found(from, limit)),
+                keeps_conversation_on: (!w.review && resumes_conversation(from)).then(|| from.as_str().to_string()),
+                no_git,
+            })
+        }
+    }
+}
+
+fn limit_found(runner: RunnerKind, limit: SessionLimit) -> LimitFound {
+    LimitFound { runner: runner.as_str().to_string(), limit: limit.limit, resets: limit.resets }
+}
+
+/// Answer a client's switch dialog (`shelbi_app::orchestrator_switch::ask`).
+pub(crate) fn answer(project: &str, request: SwitchRequest) -> SwitchReply {
+    match request {
+        SwitchRequest::Check { session } => match check_session(project, &session) {
+            Ok(check) => SwitchReply::Checked(check),
+            Err(e) => SwitchReply::Failed(e),
+        },
+        SwitchRequest::SkipHandoff { session } => SwitchReply::Skipped(skip_handoff(project, &session)),
+    }
+}
+
+/// A worker relaunched on this runner kind goes on with its conversation
+/// (`crate::workspace::resume_workspace_on_task_with`).
+fn resumes_conversation(kind: RunnerKind) -> bool {
+    matches!(kind, RunnerKind::Claude | RunnerKind::OpenCode)
 }
 
 // ===========================================================================
@@ -188,43 +396,85 @@ pub fn switch_orchestrator(
 /// The steps that reach the live orchestrator, behind a seam so the switch's
 /// saves, handover and rollback are tested without spawning a session.
 pub(crate) trait SwitchOps {
-    /// Ask the outgoing orchestrator for its handoff.
-    fn handoff(&self, project: &str) -> Result<HandoffOutcome>;
+    /// The outgoing orchestrator, on `runner`, is out of usage.
+    fn limit(&self, project: &str, runner: RunnerKind) -> Option<SessionLimit>;
+    /// Ask the outgoing orchestrator, on `runner`, for its handoff, until
+    /// `skip` says to go on without it.
+    fn handoff(
+        &self,
+        project: &str,
+        runner: RunnerKind,
+        skip: &dyn Fn() -> Option<SkipReason>,
+    ) -> Result<HandoffOutcome>;
     /// Replace the orchestrator's session with one on the configured runner.
     fn replace(&self, project: &str) -> Result<()>;
-    /// The replacement is still running after [`SETTLE`].
-    fn came_up(&self, project: &str) -> bool;
+    /// The replacement, launched at `since`, came up and is still running
+    /// after [`SETTLE`].
+    fn came_up(&self, project: &str, since: chrono::DateTime<chrono::Utc>) -> bool;
 }
 
 struct LiveOps;
 
+fn orchestrator_target(project: &str) -> crate::SessionTarget {
+    crate::SessionTarget::session(format!("shelbi-{project}"))
+}
+
 impl SwitchOps for LiveOps {
-    fn handoff(&self, project: &str) -> Result<HandoffOutcome> {
-        crate::handoff::request_orchestrator_handoff(project)
+    fn limit(&self, project: &str, runner: RunnerKind) -> Option<SessionLimit> {
+        crate::session_limit::on_screen(runner, &crate::Host::Local, &orchestrator_target(project), None)
+    }
+
+    fn handoff(
+        &self,
+        project: &str,
+        runner: RunnerKind,
+        skip: &dyn Fn() -> Option<SkipReason>,
+    ) -> Result<HandoffOutcome> {
+        crate::handoff::request_orchestrator_handoff_unless(project, Some(runner), skip)
     }
 
     fn replace(&self, project: &str) -> Result<()> {
         crate::replace_orchestrator_session(project)
     }
 
-    fn came_up(&self, project: &str) -> bool {
-        let target = crate::SessionTarget::session(format!("shelbi-{project}"));
-        stays_alive(&crate::Host::Local, &target)
+    fn came_up(&self, project: &str, since: chrono::DateTime<chrono::Utc>) -> bool {
+        comes_up(&crate::Host::Local, &orchestrator_target(project), since)
     }
 }
 
-/// `target` is alive now and still after [`SETTLE`].
-fn stays_alive(host: &crate::Host, target: &crate::SessionTarget) -> bool {
+/// `target`'s session, launched at `since`, comes up and stays up.
+fn comes_up(host: &crate::Host, target: &crate::SessionTarget, since: chrono::DateTime<chrono::Utc>) -> bool {
     let backend = crate::backend();
-    let deadline = std::time::Instant::now() + SETTLE;
+    stays_up(|| backend.probe(host, target, None), || backend.ended_since(host, target, since), COME_UP, SETTLE)
+}
+
+/// A just-launched session answers `probe` within `come_up` and keeps
+/// answering for `settle`.
+///
+/// A launch returns once the session's process is started, a few milliseconds
+/// before that process has written the record a probe finds it by. So a probe
+/// that finds nothing yet is not a session that died: only one that was seen
+/// alive and then isn't, or whose exit is on record (`ended`), did. A machine
+/// that stops answering says nothing either way.
+fn stays_up(
+    mut probe: impl FnMut() -> Liveness,
+    mut ended: impl FnMut() -> bool,
+    come_up: Duration,
+    settle: Duration,
+) -> bool {
+    let started = Instant::now();
+    let mut up_since: Option<Instant> = None;
     loop {
-        if !backend.probe(host, target, None).is_alive() {
-            return false;
+        match (probe(), up_since) {
+            (Liveness::Alive, None) => up_since = Some(Instant::now()),
+            (Liveness::Dead, Some(_)) => return false,
+            (_, None) if ended() || started.elapsed() >= come_up => return false,
+            _ => {}
         }
-        if std::time::Instant::now() >= deadline {
+        if up_since.is_some_and(|at| at.elapsed() >= settle) {
             return true;
         }
-        std::thread::sleep(SETTLE_POLL);
+        std::thread::sleep(SETTLE_POLL.min(settle));
     }
 }
 
@@ -262,11 +512,11 @@ fn clean_model(runner: RunnerKind, model: Option<&str>) -> Option<&str> {
 pub(crate) fn switch_orchestrator_with(
     ops: &dyn SwitchOps,
     project: &str,
-    runner: RunnerKind,
-    model: Option<&str>,
-    scope: SwitchScope,
+    wanted: SwitchTo<'_>,
     progress: &mut dyn FnMut(SwitchPhase),
 ) -> std::result::Result<SwitchOutcome, String> {
+    let SwitchTo { runner, model, scope, without_handoff } = wanted;
+    let running = Running::begin(project, None)?;
     let from = current_choice(project).map_err(|e| format!("Couldn't read the orchestrator's settings: {e}"))?;
     let model = clean_model(runner, model);
     let log = |from: &SessionChoice, to: &SessionChoice, result: &str, detail: &str| {
@@ -283,7 +533,9 @@ pub(crate) fn switch_orchestrator_with(
     log(&from, &to, "begin", "-");
 
     progress(SwitchPhase::Handoff);
-    let handoff = match ops.handoff(project) {
+    let out_of_usage = || ops.limit(project, from.runner).is_some();
+    let skip = Skip::new(&running.control, without_handoff, &out_of_usage);
+    let handoff = match ops.handoff(project, from.runner, &|| skip.while_waiting()) {
         Ok(outcome) => outcome,
         Err(e) => {
             // Refused before anything was killed: the old orchestrator runs
@@ -299,8 +551,9 @@ pub(crate) fn switch_orchestrator_with(
     };
 
     progress(SwitchPhase::Starting);
+    let since = chrono::Utc::now();
     let started = ops.replace(project).map_err(|e| trim(&e)).and_then(|()| {
-        if ops.came_up(project) {
+        if ops.came_up(project, since) {
             Ok(())
         } else {
             Err(format!("it exited as it started (is the `{}` CLI installed and signed in?)", runner.as_str()))
@@ -454,17 +707,29 @@ pub fn worker_choice(project: &Project, w: &WorkerSession) -> SessionChoice {
 
 /// The steps that reach a live worker, behind a seam for the tests.
 pub(crate) trait WorkerOps {
-    /// The worker is mid-turn.
+    /// The worker's saved status says it's mid-turn.
     fn mid_turn(&self, project: &str, w: &WorkerSession) -> bool;
-    /// Wait between two [`mid_turn`](Self::mid_turn) checks.
-    fn pause(&self, wait: Duration);
-    /// Ask the worker for its handoff: the outcome, and its text when it
-    /// wrote one.
-    fn handoff(&self, project: &Project, w: &WorkerSession) -> (HandoffOutcome, Option<String>);
+    /// The session its slot runs now.
+    fn session(&self, project: &Project, w: &WorkerSession) -> SlotSession;
+    /// The worker, on `runner`, is out of usage.
+    fn limit(&self, project: &Project, w: &WorkerSession, runner: RunnerKind) -> Option<SessionLimit>;
+    /// Wait between two looks at a worker mid-turn, or until `control` says
+    /// the user is done waiting.
+    fn pause(&self, wait: Duration, control: &Control);
+    /// Ask the worker, on `runner`, for its handoff until `skip` says to go on
+    /// without it: the outcome, and its text when it wrote one.
+    fn handoff(
+        &self,
+        project: &Project,
+        w: &WorkerSession,
+        runner: RunnerKind,
+        skip: &dyn Fn() -> Option<SkipReason>,
+    ) -> (HandoffOutcome, Option<String>);
     /// Relaunch the worker on its issue with what the settings name now.
     fn relaunch(&self, project: &str, w: &WorkerSession, continue_conversation: bool) -> Result<()>;
-    /// The relaunched session is still running after [`SETTLE`].
-    fn came_up(&self, project: &Project, w: &WorkerSession) -> bool;
+    /// The session relaunched at `since` came up and is still running after
+    /// [`SETTLE`].
+    fn came_up(&self, project: &Project, w: &WorkerSession, since: chrono::DateTime<chrono::Utc>) -> bool;
 }
 
 struct LiveWorkerOps;
@@ -477,27 +742,52 @@ impl WorkerOps for LiveWorkerOps {
             .is_some_and(|s| s.state == shelbi_state::WorkspaceState::Working)
     }
 
-    fn pause(&self, wait: Duration) {
-        std::thread::sleep(wait);
+    fn session(&self, project: &Project, w: &WorkerSession) -> SlotSession {
+        match worker_address(project, w) {
+            Some((host, target)) => crate::backend().slot_session(&host, &target),
+            None => SlotSession::Unknown,
+        }
     }
 
-    fn handoff(&self, project: &Project, w: &WorkerSession) -> (HandoffOutcome, Option<String>) {
-        request_worker_handoff(project, w)
+    fn limit(&self, project: &Project, w: &WorkerSession, runner: RunnerKind) -> Option<SessionLimit> {
+        let workspace = &w.workspace.name;
+        if runner == RunnerKind::OpenCode {
+            let report = shelbi_state::read_runner_state(&project.name, workspace)?;
+            return crate::session_limit::in_report(&report, &w.task);
+        }
+        let (host, target) = worker_address(project, w)?;
+        let status = shelbi_state::load_workspace_status(&project.name, workspace).ok().flatten();
+        crate::session_limit::on_screen(runner, &host, &target, status.map(|s| s.last_transition))
+    }
+
+    fn pause(&self, wait: Duration, control: &Control) {
+        control.wait(wait);
+    }
+
+    fn handoff(
+        &self,
+        project: &Project,
+        w: &WorkerSession,
+        runner: RunnerKind,
+        skip: &dyn Fn() -> Option<SkipReason>,
+    ) -> (HandoffOutcome, Option<String>) {
+        request_worker_handoff(project, w, runner, skip)
     }
 
     fn relaunch(&self, project: &str, w: &WorkerSession, continue_conversation: bool) -> Result<()> {
         relaunch_worker(project, w, continue_conversation)
     }
 
-    fn came_up(&self, project: &Project, w: &WorkerSession) -> bool {
-        let Some(machine) = project.machine(&w.workspace.machine) else {
-            return false;
-        };
-        let Ok(target) = crate::workspace::workspace_target(project, &w.workspace) else {
-            return false;
-        };
-        stays_alive(&machine.host(), &target)
+    fn came_up(&self, project: &Project, w: &WorkerSession, since: chrono::DateTime<chrono::Utc>) -> bool {
+        worker_address(project, w).is_some_and(|(host, target)| comes_up(&host, &target, since))
     }
+}
+
+/// The machine `w` runs on, and its session there.
+fn worker_address(project: &Project, w: &WorkerSession) -> Option<(crate::Host, crate::SessionTarget)> {
+    let machine = project.machine(&w.workspace.machine)?;
+    let target = crate::workspace::workspace_target(project, &w.workspace).ok()?;
+    Some((machine.host(), target))
 }
 
 /// `<worktree>/.shelbi/shelbi-handoff.md`: where a worker writes its handoff
@@ -518,15 +808,17 @@ fn worker_handoff_request(path: &std::path::Path, task: &str) -> String {
     )
 }
 
-/// Deliver the handoff request into `w`'s session and wait for the file,
-/// through the verified-submit path the orchestrator's handoff uses.
-fn request_worker_handoff(project: &Project, w: &WorkerSession) -> (HandoffOutcome, Option<String>) {
-    let (Some(machine), Some(path)) = (project.machine(&w.workspace.machine), worker_handoff_path(project, &w.workspace))
+/// Deliver the handoff request into `w`'s session, on `runner`, and wait for
+/// the file until `skip` says to go on without it, through the
+/// verified-submit path the orchestrator's handoff uses.
+fn request_worker_handoff(
+    project: &Project,
+    w: &WorkerSession,
+    runner: RunnerKind,
+    skip: &dyn Fn() -> Option<SkipReason>,
+) -> (HandoffOutcome, Option<String>) {
+    let (Some((host, target)), Some(path)) = (worker_address(project, w), worker_handoff_path(project, &w.workspace))
     else {
-        return (HandoffOutcome::PaneNotAlive, None);
-    };
-    let host = machine.host();
-    let Ok(target) = crate::workspace::workspace_target(project, &w.workspace) else {
         return (HandoffOutcome::PaneNotAlive, None);
     };
     if !crate::backend().probe(&host, &target, None).is_alive() {
@@ -534,34 +826,23 @@ fn request_worker_handoff(project: &Project, w: &WorkerSession) -> (HandoffOutco
     }
     let path_text = path.to_string_lossy().into_owned();
     let _ = shelbi_ssh::run(&host, ["rm", "-f", path_text.as_str()]);
-    let runner = match crate::workspace::resolve_session_launch(
-        project,
-        &w.workspace,
-        Some(&w.agent),
-        &w.task,
-        w.task_launch.as_ref(),
-    ) {
-        Ok(launch) => launch.runner,
-        Err(e) => return (HandoffOutcome::SendFailed { reason: e.to_string() }, None),
-    };
-    let profile = crate::submit::SubmitProfile::for_runner(&runner);
+    let profile = crate::submit::SubmitProfile::for_kind(runner);
     let baseline = crate::submit::PaneBaseline::capture(&host, &target, profile);
     let request = worker_handoff_request(&path, &w.task);
-    let status = match crate::submit::send_verified(&host, &target, &request, &baseline) {
-        Ok(status) => status,
-        Err(e) => return (HandoffOutcome::SendFailed { reason: e.to_string() }, None),
-    };
-    if let Some(outcome) = crate::handoff::submit_failure(status) {
+    if let Some(outcome) = crate::handoff::send_handoff_request(&host, &target, &request, &baseline, skip) {
         return (outcome, None);
     }
-    let deadline = std::time::Instant::now() + WORKER_HANDOFF_TIMEOUT;
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + WORKER_HANDOFF_TIMEOUT;
+    while Instant::now() < deadline {
         if let Ok(out) = shelbi_ssh::run(&host, ["cat", path_text.as_str()]) {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if out.status.success() && !text.is_empty() {
                 let _ = shelbi_ssh::run(&host, ["rm", "-f", path_text.as_str()]);
                 return (HandoffOutcome::Written { path }, Some(text));
             }
+        }
+        if let Some(reason) = skip() {
+            return (HandoffOutcome::Skipped(reason), None);
         }
         std::thread::sleep(WORKER_HANDOFF_POLL);
     }
@@ -572,7 +853,7 @@ fn request_worker_handoff(project: &Project, w: &WorkerSession) -> (HandoffOutco
 /// worktree, the issue left where it is); a review slot reloads its review.
 fn relaunch_worker(project_name: &str, w: &WorkerSession, continue_conversation: bool) -> Result<()> {
     if w.review {
-        return crate::load::load_review_task(project_name, &w.task, &w.workspace.name).map(|_| ());
+        return crate::load::relaunch_review_task(project_name, &w.task, &w.workspace.name).map(|_| ());
     }
     let project = shelbi_state::load_project(project_name)?;
     let store = shelbi_state::issue_store_for_project(&project)?;
@@ -618,11 +899,11 @@ pub(crate) fn switch_worker_with(
     ops: &dyn WorkerOps,
     project_name: &str,
     workspace: &str,
-    runner: RunnerKind,
-    model: Option<&str>,
-    scope: SwitchScope,
+    wanted: SwitchTo<'_>,
     progress: &mut dyn FnMut(SwitchPhase),
 ) -> std::result::Result<SwitchOutcome, String> {
+    let SwitchTo { runner, model, scope, without_handoff } = wanted;
+    let running = Running::begin(project_name, Some(workspace))?;
     let project = shelbi_state::load_project(project_name).map_err(|e| format!("Couldn't read the project: {e}."))?;
     let w = worker_session(&project, workspace)?;
     let agent = agent_title(&w.agent);
@@ -666,12 +947,24 @@ pub(crate) fn switch_worker_with(
     let to = worker_choice(&reloaded, &w);
     log(&from, &to, "begin", "-");
 
-    // Don't cut a turn off: wait for it to end.
+    // Don't cut a turn off: wait for it to end, unless there's no point.
+    let session = ops.session(&project, &w);
+    let out_of_usage = || ops.limit(&project, &w, from.runner).is_some();
+    let skip = Skip::new(&running.control, without_handoff, &out_of_usage);
+    let mut skipped = skip.now();
+    let another = |now: &SlotSession| {
+        matches!((&session, now), (SlotSession::Live(before), SlotSession::Live(now)) if before != now)
+    };
     let mut waited = Duration::ZERO;
-    while ops.mid_turn(project_name, &w) {
+    while skipped.is_none() && ops.mid_turn(project_name, &w) {
         if waited.is_zero() {
             progress(SwitchPhase::Waiting);
             log(&from, &to, "waiting", "mid-turn");
+        }
+        // The status outlives the session it was read from.
+        let now = ops.session(&project, &w);
+        if now == SlotSession::Gone || another(&now) {
+            break;
         }
         if waited >= TURN_WAIT {
             undo.restore_quietly(project_name);
@@ -683,22 +976,71 @@ pub(crate) fn switch_worker_with(
                 from.describe()
             ));
         }
-        ops.pause(TURN_POLL);
+        ops.pause(TURN_POLL, &running.control);
         waited += TURN_POLL;
+        skipped = skip.now();
     }
-
-    progress(SwitchPhase::Handoff);
-    let (handoff, text) = ops.handoff(&reloaded, &w);
-    if let Some(text) = &text {
-        if let Err(e) = sr::write_workspace_handoff(project_name, workspace, &w.task, text) {
-            tracing::warn!(project = project_name, workspace, error = %e, "couldn't keep the worker's handoff");
+    let now = ops.session(&project, &w);
+    let relaunched = another(&now);
+    if relaunched || (now == SlotSession::Gone && session != SlotSession::Gone) {
+        log(&from, &to, "waited", if relaunched { "session-relaunched" } else { "session-exited" });
+    }
+    if !waited.is_zero() || relaunched {
+        // The turn that ended may have been its last on this issue.
+        let working = worker_session(&reloaded, workspace).is_ok_and(|now| now.task == w.task && now.agent == w.agent);
+        if !working {
+            undo.restore_quietly(project_name);
+            log(&from, &to, "session-over", "-");
+            return Err(format!(
+                "{workspace} finished its work on `{}` while the switch waited, so there was nothing left to switch.",
+                w.task
+            ));
         }
     }
 
+    if relaunched && worker_choice(&reloaded, &w) == to {
+        // It was relaunched after the save, so on the new runner already, and
+        // the session that could have written a handoff is gone.
+        progress(SwitchPhase::Starting);
+        if ops.came_up(&reloaded, &w, chrono::Utc::now()) {
+            let handoff = HandoffOutcome::PaneNotAlive;
+            log(&from, &to, "ok", handoff.event_token());
+            return Ok(SwitchOutcome { from, to, handoff });
+        }
+    }
+
+    let (handoff, text) = match skipped {
+        Some(reason) => (HandoffOutcome::Skipped(reason), None),
+        // The session there now has done nothing to hand off.
+        None if relaunched => (HandoffOutcome::PaneNotAlive, None),
+        None => {
+            progress(SwitchPhase::Handoff);
+            ops.handoff(&reloaded, &w, from.runner, &|| skip.while_waiting())
+        }
+    };
+    // Kept for the relaunch even when there is none, so it says so, and an
+    // older one is never taken for this switch's.
+    let left = text.map_or(WorkspaceHandoff::Missing, WorkspaceHandoff::Written);
+    let keep_handoff = || {
+        if let Err(e) = sr::write_workspace_handoff(project_name, workspace, &w.task, &left) {
+            tracing::warn!(project = project_name, workspace, error = %e, "couldn't keep the worker's handoff");
+        }
+    };
+    keep_handoff();
+
     progress(SwitchPhase::Starting);
     let continue_conversation = from.runner == to.runner;
-    let started = ops.relaunch(project_name, &w, continue_conversation).map_err(|e| trim(&e)).and_then(|()| {
-        if ops.came_up(&reloaded, &w) {
+    let since = chrono::Utc::now();
+    let relaunch = |continue_conversation: bool| {
+        let result = ops.relaunch(project_name, &w, continue_conversation);
+        replaced(project_name, workspace);
+        if result.is_ok() {
+            crate::poller::clear_pause(&reloaded, &w.workspace, &w.task);
+        }
+        result
+    };
+    let started = relaunch(continue_conversation).map_err(|e| trim(&e)).and_then(|()| {
+        if ops.came_up(&reloaded, &w, since) {
             Ok(())
         } else {
             Err(format!("it exited as it started (is the `{}` CLI installed and signed in?)", runner.as_str()))
@@ -721,10 +1063,8 @@ pub(crate) fn switch_worker_with(
             }
             // The relaunch on the previous runner gets the handoff too (a
             // launch that came up and then died has already claimed it).
-            if let Some(text) = &text {
-                let _ = sr::write_workspace_handoff(project_name, workspace, &w.task, text);
-            }
-            match ops.relaunch(project_name, &w, true) {
+            keep_handoff();
+            match relaunch(true) {
                 Ok(()) => Err(format!("{failed} {workspace} is back on {}.", from.describe())),
                 Err(e) => Err(format!(
                     "{failed} Its settings are back on {}, but it didn't restart ({}); Shelbi's supervisor \

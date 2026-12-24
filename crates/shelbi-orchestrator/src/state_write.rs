@@ -35,12 +35,14 @@ pub fn apply_with_progress(project: &str, write: &StateWrite, progress: &mut dyn
             })
             .map(|_| ());
         }
-        StateWrite::SwitchSession { session, runner, model, scope } => {
-            let kind = runner_kind(runner)?;
-            return crate::switch::switch_session(project, session, kind, model.as_deref(), *scope, &mut |phase| {
-                progress(&phase.token())
-            })
-            .map(|_| ());
+        StateWrite::SwitchSession { session, runner, model, scope, without_handoff } => {
+            let to = crate::switch::SwitchTo {
+                runner: runner_kind(runner)?,
+                model: model.as_deref(),
+                scope: *scope,
+                without_handoff: *without_handoff,
+            };
+            return crate::switch::switch_session(project, session, to, &mut |phase| progress(&phase.token())).map(|_| ());
         }
         _ => {}
     }
