@@ -363,7 +363,7 @@ John asked to start this work. The open questions take the recommended answers:
 
 Carrying a conversation to a different harness is separate: `Plans/read-past-sessions.md`.
 
-- [ ] `resume-spike`
+- [x] `resume-spike`
 - [ ] `resume-session-ids`
 - [ ] `resume-claude-workers`
 - [ ] `resume-after-crash`
