@@ -296,7 +296,7 @@ The Figma text styles, all Geist (`assets/fonts/geist/` bundles 400, 500,
 | Task pane | The Task pane frames (2172:722, 2573:10737): not a dialog, no scrim. 8px in from the main area's top, right and bottom, 640px wide until the user drags its left edge (400px to the main area less 240px; narrower when the window can't fit it), over the board (which keeps its full width and shows in the margins), the opaque `canvas` with 12px corners, a 1px `divider` edge drawn inside it and a 32px drop 8px down in `pane_shadow`; slides in from the right over `SLIDE` on the motion curve, and on any close slides back out the same way (the curve played backwards), inert, before it's dropped. The 52px Header (`toolbar` with the pane's 12px top corners, since gpui clips children to a rectangle; the session area rounds the bottom ones, `Workflow / id` in Base semibold `text_loud`, 28px More and Close with 20px icons), then the scroll 20px in with 20px between sections: the title (Desktop/Title, loud), 6px-apart 28px properties (a 108px Small `muted` label, 12px, the value: the Button at Small in the Ghost style with its chevron, opening a picker under it, the branch in the terminal face at 12px, selectable), a divider, the body, the dates (X-Small, `muted`) |
 | Card | `card` with `shadow/raised card`, 12px corners, 12px inside, 6px between the title (Base medium, two lines), the excerpt (X-Small on an 18px line, `foreground`, four lines, 244px wide) and the meta row (the workflow badge, 4px across with 2px corners, then the branch in `muted`); the keyboard's card wears the focus ring and glow instead of the shadow |
 | Chip, badge | 20px, 6px across, X-Small medium, the hue's text on its tint; a workflow name is `workflow_badge_text` on `workflow_badge` |
-| Zen pill | 42px, the sidebar's width inside 8px, fully rounded: `zen` (the Success fill) over the canvas with a `success` (`text/green`) "Zen mode on"; off, `background` over the canvas with "Zen mode off" in `foreground`. A click toggles Zen |
+| Zen pill | 24px, the sidebar's width inside 8px, 8px corners: `zen` over the canvas with a `success` (`text/green`) "Zen mode on", `zen_hover` and `zen_active` under the pointer and pressed; off, `background` and its hover and pressed fills over the canvas with "Zen mode off" in `foreground`. A click toggles Zen |
 | Empty state | A muted sentence on why there is nothing, and the action that changes it |
 | Tooltip | A small popover, X-Small |
 | Terminal | Background and frame are the canvas; the find bar and "Jump to bottom" are popovers |
@@ -461,7 +461,7 @@ the windows see-through. The opacity is applied when the theme resolves
 
   Kept: the fills that are already tints (`background*`, `select_fill*`,
   `selection`, `search`, `toolbar`, `row_selected`, the chip tints, the
-  `primary` / `success` / `danger` fills, `zen`, `notice`, the search and
+  `primary` / `success` / `danger` fills, `zen*`, `notice`, the search and
   selection highlights), which let the glass through by themselves; text,
   icons, borders, focus rings and glows, shadows and the scrim, which stay as
   readable as opaque; and `raised`, the surface menus, popovers and the
@@ -618,7 +618,7 @@ Derived:
   `check_border` 20% (50%), `ring` 10% (6%). As tints they work over every
   surface and over the window's glass.
 - **Hued fills** (`select_fill*`, `primary_fill*` in the accent,
-  `success_fill*` and `zen` in green, `danger_fill*` in red) step 14 / 20 /
+  `success_fill*` and `zen*` in green, `danger_fill*` in red) step 14 / 20 /
   26% (Light 10 / 16 / 22%), lighter than the neutral steps: the label is
   the same hue, and at 40% it can't reach AA on its pressed fill without
   washing out. The chip tints and `notice` are their hue at the neutral rest
@@ -894,7 +894,9 @@ the rule the Button component's Success and Danger styles follow.
 
 | Role | Dark | Light | Source, used for |
 |---|---|---|---|
-| `zen` | `#5ac3512e` | `#5ac3511f` | `surface/green` (the Success fill's values): the Zen pill |
+| `zen` | `#5ac35159` | `#5ac3511f` | `Green/500` at 35% / 12%, as the Navigation component draws it: the Zen pill, on. Stronger than the Success button in Dark, the same in Light |
+| `zen_hover` | `#5ac35173` | `#5ac35138` | The Zen pill hovered, 45% / 22%: Figma draws no hover, so it steps up as the Success button does |
+| `zen_active` | `#5ac35191` | `#5ac35152` | The Zen pill pressed, 57% / 32%, likewise |
 | `notice` | `#ffdd642e` | `#ffca0d1f` | `icon/yellow` at `button/default/background`'s opacity: the relaunch band |
 
 ### Selection
@@ -969,6 +971,9 @@ with its worst ratio. **Flagged for John.**
 | dark | success_label on hover button | 4.02 | `button/success/text` (`#86d580`) on the Success button hovered, over the sidebar |
 | dark | success_label on pressed button | 3.24 | The same on the Success button pressed (`button/success/background-active`, 40%): 3.94 over the canvas, 3.24 over the sidebar |
 | dark | red on sidebar | 4.25 | `icon/red`'s pink (`#ff66ab`) on the window's background, which `Slate/400` at 15% makes lighter than the 10% it was: a failed row's mark; AA on the canvas. An unfocused pane's red is moved to read as well as on the canvas |
+| dark | success on rest zen pill | 4.10 | `text/green` "Zen mode on" on the pill's fill (`#5ac351` at 35% over the canvas), as the Navigation component draws it; 3.31 while the sidebar has the focus, when the pill sits on the sidebar's color |
+| dark | success on hover zen pill | 3.31 | The same, hovered (45%) |
+| dark | success on pressed zen pill | 2.59 | The same, pressed (57%), for as long as the button is held |
 | dark | error on sidebar | 4.25 | The same pink as text there |
 | dark | danger_focus_ring on sidebar | 2.83 | `focus/danger/ring` `#f21478` around a focused Danger button there; the 4px glow widens it |
 | dark | error on rest button | 3.95 | `button/danger/text` on the Danger fill over the sidebar (AA over the canvas) |

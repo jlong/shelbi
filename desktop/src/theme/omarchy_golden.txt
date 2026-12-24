@@ -88,6 +88,8 @@ danger_fill #f7768e24
 danger_fill_hover #f7768e33
 danger_fill_active #f7768e42
 zen #9ece6a24
+zen_hover #9ece6a33
+zen_active #9ece6a42
 notice #e0af682e
 nav_selected #1a1b26
 row_selected #8088b02e
@@ -191,6 +193,8 @@ danger_fill #f38ba824
 danger_fill_hover #f38ba833
 danger_fill_active #f38ba842
 zen #a6e3a124
+zen_hover #a6e3a133
+zen_active #a6e3a142
 notice #f9e2af2e
 nav_selected #1e1e2e
 row_selected #9da3bd2e
@@ -294,6 +298,8 @@ danger_fill #d20f391a
 danger_fill_hover #d20f3929
 danger_fill_active #d20f3938
 zen #40a02b1a
+zen_hover #40a02b29
+zen_active #40a02b38
 notice #df8e1d1f
 nav_selected #eff1f5
 row_selected #00103d25
@@ -397,6 +403,8 @@ danger_fill #e67e8024
 danger_fill_hover #e67e8033
 danger_fill_active #e67e8042
 zen #a7c08024
+zen_hover #a7c08033
+zen_active #a7c08042
 notice #dbbc7f2e
 nav_selected #2d353b
 row_selected #918f842e
@@ -500,6 +508,8 @@ danger_fill #ea696224
 danger_fill_hover #ea696233
 danger_fill_active #ea696242
 zen #a9b66524
+zen_hover #a9b66533
+zen_active #a9b66542
 notice #d8a6572e
 nav_selected #282828
 row_selected #a8977e2e
@@ -603,6 +613,8 @@ danger_fill #c3404324
 danger_fill_hover #c3404333
 danger_fill_active #c3404342
 zen #76946a24
+zen_hover #76946a33
+zen_active #76946a42
 notice #c0a36e2e
 nav_selected #1f1f28
 row_selected #a7a4922e
@@ -706,6 +718,8 @@ danger_fill #bf616a24
 danger_fill_hover #bf616a33
 danger_fill_active #bf616a42
 zen #a3be8c24
+zen_hover #a3be8c33
+zen_active #a3be8c42
 notice #ebcb8b2e
 nav_selected #2e3440
 row_selected #9fa7b52e
@@ -809,6 +823,8 @@ danger_fill #b4637a1a
 danger_fill_hover #b4637a29
 danger_fill_active #b4637a38
 zen #2869831a
+zen_hover #28698329
+zen_active #28698338
 notice #ea9d341f
 nav_selected #faf4ed
 row_selected #0003341c
@@ -912,6 +928,8 @@ danger_fill #d14d411a
 danger_fill_hover #d14d4129
 danger_fill_active #d14d4138
 zen #879a391a
+zen_hover #879a3929
+zen_active #879a3938
 notice #d0a2151f
 nav_selected #fffcf0
 row_selected #00070631
@@ -1015,6 +1033,8 @@ danger_fill #d35f5f24
 danger_fill_hover #d35f5f33
 danger_fill_active #d35f5f42
 zen #ffc10724
+zen_hover #ffc10733
+zen_active #ffc10742
 notice #b91c1c2e
 nav_selected #121212
 row_selected #8a8a8a2e
@@ -1118,6 +1138,8 @@ danger_fill #ed5b5a24
 danger_fill_hover #ed5b5a33
 danger_fill_active #ed5b5a42
 zen #92a59324
+zen_hover #92a59333
+zen_active #92a59342
 notice #e9bb4f2e
 nav_selected #060b1e
 row_selected #b6a6b22e
@@ -1221,6 +1243,8 @@ danger_fill #50f87224
 danger_fill_hover #50f87233
 danger_fill_active #50f87242
 zen #4fe88f24
+zen_hover #4fe88f33
+zen_active #4fe88f42
 notice #50f7d42e
 nav_selected #0b0c16
 row_selected #a4b3ca2e
@@ -1324,6 +1348,8 @@ danger_fill #2a2a2a1a
 danger_fill_hover #2a2a2a29
 danger_fill_active #2a2a2a38
 zen #3a3a3a1a
+zen_hover #3a3a3a29
+zen_active #3a3a3a38
 notice #4a4a4a1f
 nav_selected #ffffff
 row_selected #0000003f
@@ -1427,6 +1453,8 @@ danger_fill #c900c41a
 danger_fill_hover #c900c429
 danger_fill_active #c900c438
 zen #4a2fd01a
+zen_hover #4a2fd029
+zen_active #4a2fd038
 notice #026fde1f
 nav_selected #fafafa
 row_selected #0000002b
@@ -1530,6 +1558,8 @@ danger_fill #68574224
 danger_fill_hover #68574233
 danger_fill_active #68574242
 zen #5f875f24
+zen_hover #5f875f33
+zen_active #5f875f42
 notice #b36d432e
 nav_selected #222222
 row_selected #8c8c832e
@@ -1633,6 +1663,8 @@ danger_fill #f8552524
 danger_fill_hover #f8552533
 danger_fill_active #f8552542
 zen #02839124
+zen_hover #02839133
+zen_active #02839142
 notice #e97b3c2e
 nav_selected #05182e
 row_selected #9bb69b2e
@@ -1736,6 +1768,8 @@ danger_fill #c38b7b24
 danger_fill_hover #c38b7b33
 danger_fill_active #c38b7b42
 zen #87a9b024
+zen_hover #87a9b033
+zen_active #87a9b042
 notice #6b5e732e
 nav_selected #0c0b0c
 row_selected #a9a5a62e
@@ -1839,6 +1873,8 @@ danger_fill #565d6024
 danger_fill_hover #565d6033
 danger_fill_active #565d6042
 zen #9fa5a924
+zen_hover #9fa5a933
+zen_active #9fa5a942
 notice #d9dbdc2e
 nav_selected #101315
 row_selected #8b8d912e
@@ -1942,6 +1978,8 @@ danger_fill #d88d9124
 danger_fill_hover #d88d9133
 danger_fill_active #d88d9142
 zen #8bcbb124
+zen_hover #8bcbb133
+zen_active #8bcbb142
 notice #c5cc912e
 nav_selected #142620
 row_selected #b8cdc22e
@@ -2045,6 +2083,8 @@ danger_fill #ff5f4a24
 danger_fill_hover #ff5f4a33
 danger_fill_active #ff5f4a42
 zen #ff9f0a24
+zen_hover #ff9f0a33
+zen_active #ff9f0a42
 notice #ffc27a2e
 nav_selected #1c1c1e
 row_selected #c7c7ca2e
@@ -2148,6 +2188,8 @@ danger_fill #a4a4a424
 danger_fill_hover #a4a4a433
 danger_fill_active #a4a4a442
 zen #b6b6b624
+zen_hover #b6b6b633
+zen_active #b6b6b642
 notice #cecece2e
 nav_selected #000000
 row_selected #a8a8a82e
@@ -2251,6 +2293,8 @@ danger_fill #4d86b024
 danger_fill_hover #4d86b033
 danger_fill_active #4d86b042
 zen #5e95bc24
+zen_hover #5e95bc33
+zen_active #5e95bc42
 notice #6fa4c92e
 nav_selected #16242d
 row_selected #92b4cf2e
