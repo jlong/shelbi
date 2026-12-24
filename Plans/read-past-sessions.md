@@ -56,7 +56,7 @@ Switching this way sends the old conversation to the **new provider**. Today it 
 ## Issues
 
 - [ ] `read-past-sessions`: the reader, the adapters and the command
-- [ ] `switch-reads-history`: provider switches use it instead of a written handoff
+- [x] `switch-reads-history`: provider switches use it instead of a written handoff
 
 ## What was found while building the reader (2026-12-24)
 
@@ -77,3 +77,16 @@ For `switch-reads-history`:
 - Ids from `agent-sessions.yaml` and `orchestrator-session.json` are in the `known` list, which is tried before the search by folder and time.
 - After a Codex `/new`, `latest()` still returns the thread from before it until the next launch.
 - Reading an OpenCode session on another machine needs its `opencode` there.
+
+## How the switch uses it (built 2026-12-24)
+
+The decision above went as proposed: tool output stays out of the file, and the dialog in both clients says that the new provider reads the conversation.
+
+- **What is saved.** The user's messages in full, the agent's replies, and tool names, up to 256 KB with the newest part kept. A worker's file is `.shelbi/previous-session.md` in its worktree. The orchestrator's is `previous-session.md` in the project's state directory. Both are readable by the user only.
+- **When it goes.** A worker's file is removed when its issue is done or its workspace starts another issue. The orchestrator's is replaced by the next switch.
+- **No waiting.** With a conversation to read, the switch doesn't wait for the turn to end and asks the old agent for nothing.
+- **The fallback.** When the conversation is unsupported, missing or ambiguous, the switch asks for a handoff, or goes on without one, as it did before.
+- **After a `/clear` or `/new`.** The hub first asks the workspace which conversation its agent reports, which settles most of the ambiguous cases listed above.
+- **Several switches on one issue.** The file keeps the earlier sessions too, oldest first, for as long as there is room.
+- **Same conversation, no copy.** A model change on the same harness, or a failed start that is undone, comes back in its own conversation and isn't sent to the file.
+- **Question dialogs.** Claude's question tool and its answers are now read as messages. Without that, a question the user hadn't answered was invisible.
