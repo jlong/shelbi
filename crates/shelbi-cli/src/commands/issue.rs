@@ -174,6 +174,12 @@ pub enum IssueCmd {
         /// `issue start --take`).
         #[arg(long)]
         take: bool,
+        /// Start a new conversation, with the whole issue prompt, instead of
+        /// bringing back the one the worker had. The worktree is still kept
+        /// as-is. A provider or model picked for "This session" ends with the
+        /// old conversation.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Re-order an issue within its column.
     Prio(PrioArgs),
@@ -544,7 +550,8 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
             workspace,
             reason,
             take,
-        } => mutate_client::run_mutation(&project, &id, MutationKind::Resume { workspace, reason, take }),
+            fresh,
+        } => mutate_client::run_mutation(&project, &id, MutationKind::Resume { workspace, reason, take, fresh }),
         IssueCmd::Prio(args) => prio(&project, args),
         IssueCmd::Edit(args) => edit(&project, args),
         IssueCmd::Rm { id } => rm(&project, &id),

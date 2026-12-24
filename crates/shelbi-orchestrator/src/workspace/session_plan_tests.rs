@@ -184,6 +184,15 @@ fn a_switch_that_failed_goes_back_to_the_conversation_it_left() {
 }
 
 #[test]
+fn a_runner_that_knows_no_such_conversation_is_told_from_any_other_failure() {
+    assert!(names_no_conversation("$ claude\nNo conversation found with session ID: 82937768-0000\n"));
+    assert!(names_no_conversation("No conversation\nfound with session ID:\n82937768-0000"), "a narrow pane");
+    assert!(names_no_conversation("No conversation found to continue"));
+    assert!(!names_no_conversation("Invalid API key. Please run /login"));
+    assert!(!names_no_conversation(""));
+}
+
+#[test]
 fn only_a_uuid_is_read_from_the_report() {
     let ran = Ran::parse(&format!("{CLEARED} clear fix 12")).unwrap();
     assert_eq!((ran.id.as_str(), ran.task.as_str()), (CLEARED, "fix"));
@@ -197,6 +206,13 @@ fn the_restart_note_names_the_task_and_where_it_is() {
     let branch = restart_note("fix", &Checkout::Branch("me/fix".into()), ResumeReason::Manual);
     for part in ["`shelbi issue resume`", "`fix`", "branch `me/fix`", "`git status`", "write the marker again"] {
         assert!(branch.contains(part), "{part} in {branch}");
+    }
+    for (why, said) in [
+        (ResumeReason::Crash, "(a crash)"),
+        (ResumeReason::Quit, "(a Shelbi quit and reopen)"),
+        (ResumeReason::Reboot, "(a reboot)"),
+    ] {
+        assert!(restart_note("fix", &Checkout::NoGit, why).contains(said), "{said}");
     }
     let folder = restart_note("fix", &Checkout::NoGit, ResumeReason::Reopen);
     assert!(folder.contains("same folder") && !folder.contains("git "), "{folder}");

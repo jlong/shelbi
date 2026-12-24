@@ -363,6 +363,15 @@ impl SlotDeath {
     }
 }
 
+/// When a slot's most recent session ran ([`Backend::slot_last_run`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotRun {
+    pub launched: chrono::DateTime<chrono::Utc>,
+    /// `None` when it left no record: its host was killed outright, or the
+    /// machine went down.
+    pub ended: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// One live slot under a session, as returned by
 /// [`SessionBackend::enumerate_slots`]. `id` is a **backend-opaque** stable
 /// handle (a tmux window id `@<n>`, never spaced, for the tmux backend) that
@@ -596,6 +605,13 @@ impl Backend {
     pub fn slot_death(&self, host: &Host, target: &SessionTarget) -> SlotDeath {
         self.0
             .slot_death(host, &crate::session_process_backend::session_name(target))
+    }
+
+    /// When `target`'s most recent session was launched, and when it ended if it
+    /// left a record of that. Local only.
+    pub fn slot_last_run(&self, host: &Host, target: &SessionTarget) -> Option<SlotRun> {
+        self.0
+            .slot_last_run(host, &crate::session_process_backend::session_name(target))
     }
 
     /// The logical names of every live session (so a caller confirming a

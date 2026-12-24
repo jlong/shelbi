@@ -130,14 +130,17 @@ runs in:
 <rfc3339-timestamp> session project=<name> task=<id> workspace=<name> runner=claude status=<status> reason=<r>
 ```
 
-- `status=fresh`: a new conversation, on a `dispatch` or a `relaunch`, or
-  because the runner changed (`runner-switched`).
+- `status=fresh`: a new conversation, on a `dispatch` or a `relaunch`, because
+  the runner changed (`runner-switched`), or on an
+  [`issue resume --fresh`](/docs/cli/issue#resume) (`manual`).
 - `status=resumed`: the issue's own conversation came back, after an
-  [`issue resume`](/docs/cli/issue#resume) (`manual`), a closed pane or a quit
+  `issue resume` (`manual`), a crash (`crash`), a quit and reopen (`quit`), a
+  restart of the machine (`reboot`), a pane that was closed and opened again
   (`reopen`) or a model change (`switch`).
 - `status=unresumable`: it should have come back and couldn't. With
   `transcript-missing`, `machine-changed` or `runner-changed` the worker starts a
-  new conversation with the issue prompt. With `no-id` Shelbi doesn't know which
+  new conversation with the issue prompt. So it does with `refused`: Claude was
+  started on the conversation and said it doesn't have it. With `no-id` Shelbi doesn't know which
   conversation it was, so Claude continues the newest one in the worktree.
 
 ### Board rules

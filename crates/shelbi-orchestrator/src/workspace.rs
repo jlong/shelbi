@@ -3247,21 +3247,33 @@ fn cancelled_launch(task_id: &str, workspace: &str) -> Error {
 /// [`kill_workspace_pane`] inside `deploy_and_spawn`, which tears down any
 /// stale pane before the fresh one comes up), and the dispatch is still
 /// serialized against concurrent starts for the same workspace.
+///
+/// A conversation the runner turns down as it starts is replaced by a new one,
+/// once, in the same call.
+///
+/// A resume of Shelbi's own ([`StartedBy::Shelbi`]) is for a dead pane. If
+/// another launch has brought it back by the time this one holds the
+/// workspace's lock, it stands down with [`Error::Cancelled`].
 pub fn resume_workspace_on_task(spec: StartSpec<'_>, why: ResumeReason) -> Result<SessionTarget> {
-    resume_workspace_on_task_with(spec, why, true)
+    relaunch_in_place(spec, Ok(why))
 }
 
-/// [`resume_workspace_on_task`], choosing whether a runner that can reload
-/// its prior conversation does (`continue_conversation`). A provider switch
-/// (`agent-provider-switcher`) passes `false` when the runner kind changes: the
-/// session it replaces ran on another runner. The switch's handoff carries the
-/// context instead.
-pub fn resume_workspace_on_task_with(
+/// [`resume_workspace_on_task`] in a new conversation, for `reason` on
+/// `events.log`: `issue resume --fresh`, or a switch to another runner.
+pub fn relaunch_workspace_fresh(spec: StartSpec<'_>, reason: &'static str) -> Result<SessionTarget> {
+    relaunch_in_place(spec, Err(reason))
+}
+
+/// Relaunch on the worktree as it is: the task's conversation for a
+/// [`ResumeReason`], or a new one for an `events.log` reason.
+fn relaunch_in_place(
     spec: StartSpec<'_>,
-    why: ResumeReason,
-    continue_conversation: bool,
+    back: std::result::Result<ResumeReason, &'static str>,
 ) -> Result<SessionTarget> {
     crate::folder::require_admission(spec.project, spec.workspace, spec.task_id)?;
+    if spec.started_by == StartedBy::Shelbi {
+        crate::offline::refuse_if_not_ready(spec.project, spec.workspace, spec.task_id)?;
+    }
     // Cutover gate (`rt-cutover-migration`), same as `start_workspace_on_task`:
     // a resume is still a fresh agent in the worktree, so a pending workspace is
     // refused until its tmux session is confirmed gone.
@@ -3301,6 +3313,12 @@ pub fn resume_workspace_on_task_with(
 
     if cancel.is_cancelled() {
         return Err(cancelled_launch(spec.task_id, &spec.workspace.name));
+    }
+    if spec.started_by == StartedBy::Shelbi && workspace_pane_alive(&host, &addr).unwrap_or(false) {
+        return Err(Error::Cancelled(format!(
+            "`{}` was brought back by another launch, so this one left it alone",
+            spec.workspace.name
+        )));
     }
 
     require_auto_mode_supported(&host, &runner, permission_mode.as_deref())?;
@@ -3354,54 +3372,44 @@ pub fn resume_workspace_on_task_with(
     }
     drop(git_worktree_lock);
 
+    // As in the dev-start path: a missing binary is an error to act on, not a
+    // pane that exits before its prompt.
+    require_runner_available(&host, &runner)?;
+
     // Prefer true conversation-resume: Claude's own conversation by id,
     // OpenCode's named session, `--continue`. Every other runner falls back to
     // plain prompt re-injection (the agent reads its own prior work).
     let adapter = shelbi_agent::RunnerAdapter::for_spec(&runner);
-    let conversation = if !continue_conversation {
-        Conversation::New("runner-switched")
-    } else if adapter.mints_session_ids() {
-        let slot = session_plan::Slot {
-            project: &spec.project.name,
-            workspace: spec.workspace,
-            task: spec.task_id,
-            host: &host,
-            dir: &worktree,
-        };
-        session_plan::plan_resume(&slot, &runner, why).inspect_err(|e| {
-            append_dispatch_status(
-                &spec.project.name,
-                spec.task_id,
-                &spec.workspace.name,
-                "resume-probe-failed",
-                &e.to_string(),
-            );
-        })?
-    } else {
-        match adapter.resume_strategy() {
-            shelbi_agent::ResumeStrategy::Transcript | shelbi_agent::ResumeStrategy::NamedSession => {
-                Conversation::Resume { why, prompted: false }
-            }
-            _ => Conversation::New("cold"),
+    let slot = session_plan::Slot {
+        project: &spec.project.name,
+        workspace: spec.workspace,
+        task: spec.task_id,
+        host: &host,
+        dir: &worktree,
+    };
+    let conversation = match back {
+        Err(reason) => Conversation::New(reason),
+        Ok(why) if adapter.mints_session_ids() => {
+            session_plan::plan_resume(&slot, &runner, why).inspect_err(|e| {
+                append_dispatch_status(
+                    &spec.project.name,
+                    spec.task_id,
+                    &spec.workspace.name,
+                    "resume-probe-failed",
+                    &e.to_string(),
+                );
+            })?
         }
+        Ok(why) => match adapter.resume_strategy() {
+            shelbi_agent::ResumeStrategy::NamedSession => {
+                session_plan::plan_opencode_resume(&slot, &runner.command, why)
+            }
+            shelbi_agent::ResumeStrategy::Transcript => Conversation::Resume { why, prompted: false },
+            _ => Conversation::New("cold"),
+        },
     };
     let handoff = classify_handoff(spec.project, spec.workspace, spec.task_id);
     let handoff_base = resolve_handoff_base_branch(spec.project, spec.task_id);
-    let mut prompt = if conversation.is_prompted() {
-        session_plan::restart_note(spec.task_id, spec.checkout, why)
-    } else {
-        compose_resume_prompt(
-            spec.task_id,
-            spec.checkout.label(),
-            spec.task_body,
-            &marker,
-            &handoff_base,
-            &spec.project.name,
-            shelbi_agent::polls_for_messages(&runner),
-            conversation.resume().is_some(),
-            &handoff,
-        )
-    };
     // Irreversible step — stand down if our generation was superseded or the
     // project quit while the resume synced its worktree.
     if cancel.is_cancelled() {
@@ -3410,29 +3418,54 @@ pub fn resume_workspace_on_task_with(
     // A provider switch's handoff from the session this one replaces.
     let session_handoff =
         shelbi_state::session_runner::take_workspace_handoff(&spec.project.name, &spec.workspace.name, spec.task_id);
-    if let Some(handoff) = &session_handoff {
-        prompt.push_str(&session_handoff_section(handoff, spec.checkout, &handoff_base));
-    }
-    deploy_and_spawn(SpawnArgs {
-        project: spec.project,
-        workspace: spec.workspace,
-        runner: &runner,
-        permission_mode: permission_mode.as_deref(),
-        host: &host,
-        dir: &dir,
-        addr: &addr,
-        task_id: spec.task_id,
-        agent: spec.agent,
-        port: None,
-        // Resume doesn't re-pin the review recipe/port (it replays the resume
-        // prompt, not the dispatch recipe), so there's no wrapped serve line to
-        // track here. The old server is still reaped: step 3's
-        // `kill_workspace_pane` runs `stop_review_server` before relaunch.
-        review_pgid_file: None,
-        conversation,
-        prompt: &prompt,
-    })
-    .inspect_err(|_| {
+    let launch = |conversation: Conversation| {
+        let mut prompt = match conversation {
+            Conversation::Resume { why, prompted: true } => {
+                session_plan::restart_note(spec.task_id, spec.checkout, why)
+            }
+            _ => compose_resume_prompt(
+                spec.task_id,
+                spec.checkout.label(),
+                spec.task_body,
+                &marker,
+                &handoff_base,
+                &spec.project.name,
+                shelbi_agent::polls_for_messages(&runner),
+                conversation.resume().is_some(),
+                &handoff,
+            ),
+        };
+        if let Some(handoff) = &session_handoff {
+            prompt.push_str(&session_handoff_section(handoff, spec.checkout, &handoff_base));
+        }
+        deploy_and_spawn(SpawnArgs {
+            project: spec.project,
+            workspace: spec.workspace,
+            runner: &runner,
+            permission_mode: permission_mode.as_deref(),
+            host: &host,
+            dir: &dir,
+            addr: &addr,
+            task_id: spec.task_id,
+            agent: spec.agent,
+            port: None,
+            // Resume doesn't re-pin the review recipe/port (it replays the resume
+            // prompt, not the dispatch recipe), so there's no wrapped serve line to
+            // track here. The old server is still reaped: step 3's
+            // `kill_workspace_pane` runs `stop_review_server` before relaunch.
+            review_pgid_file: None,
+            conversation,
+            prompt: &prompt,
+        })
+    };
+    let launched = launch(conversation).and_then(|launched| match launched {
+        Launched::Up => Ok(()),
+        // A quit that came in meanwhile stops the second launch.
+        Launched::Refused if cancel.is_cancelled() => Err(cancelled_launch(spec.task_id, &spec.workspace.name)),
+        // The new conversation can't be refused.
+        Launched::Refused => launch(Conversation::Lost("refused")).map(|_| ()),
+    });
+    launched.inspect_err(|_| {
         restore_session_handoff(&spec.project.name, &spec.workspace.name, spec.task_id, session_handoff.as_ref())
     })?;
 
@@ -3483,13 +3516,27 @@ struct SpawnArgs<'a> {
 /// stronger structural readiness probe below.
 const NON_CLAUDE_PASTE_STARTUP_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// How long a resumed runner whose screen Shelbi can't read has to end because
+/// it found no conversation to bring back.
+const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How [`deploy_and_spawn`] ended, short of an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launched {
+    /// The agent is up with its prompt.
+    Up,
+    /// The runner ended at once, without the conversation it was asked to bring
+    /// back ([`session_plan::refused`]). Only a resume can be.
+    Refused,
+}
+
 /// Steps 2–7 shared by both dispatch paths: deploy the agent's settings +
 /// context, reset the pane, launch the runner, wait for the input box, send
-/// `prompt`, and confirm submission. Returns `Ok(())` once submission is
+/// `prompt`, and confirm submission. Returns [`Launched::Up`] once submission is
 /// confirmed; a readiness timeout or lost prompt records an actionable
 /// dispatch event and returns `Err`, so the caller can leave the task put
 /// for a retry.
-fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
+fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<Launched> {
     let resume = a.conversation.resume().is_some();
     let agent_dir = AgentDir::of(a.project, a.dir);
     let worktree = agent_dir.path();
@@ -3720,6 +3767,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         startup_prompt_rel.filter(|_| reopened.is_none()),
         opencode.then_some(OPENCODE_CONFIG_REL),
     );
+    let spawned_at = chrono::Utc::now();
     match a.host {
         Host::Local => {
             let hub_sock = shelbi_state::hub_socket_path()
@@ -3803,6 +3851,8 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         }
     };
 
+    let refused = || session_plan::refused(a.host, a.addr, &plan, spawned_at);
+
     if let Some((session, before)) = &reopened {
         let pane = crate::opencode_prompt::ReopenedPane {
             host: a.host,
@@ -3817,7 +3867,8 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         if matches!(outcome, crate::opencode_prompt::FirstPrompt::Started { .. }) {
             confirm_session();
         }
-        return finish_reopened_delivery(&a.project.name, a.addr, a.task_id, &a.workspace.name, outcome);
+        return finish_reopened_delivery(&a.project.name, a.addr, a.task_id, &a.workspace.name, outcome)
+            .map(|()| Launched::Up);
     }
 
     if launch_seed {
@@ -3833,6 +3884,15 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         // as explicitly unverified (the same verdict the paste path gives these
         // runners) rather than demand a busy signal we cannot read.
         if !submit_profile.has_ui_verifier() {
+            if plan == SessionPlan::Legacy && !a.host.is_ssh() {
+                let deadline = std::time::Instant::now() + REFUSAL_WAIT;
+                while std::time::Instant::now() < deadline {
+                    if refused() {
+                        return Ok(Launched::Refused);
+                    }
+                    std::thread::sleep(crate::ready::READY_POLL_INTERVAL);
+                }
+            }
             append_dispatch_status(
                 &a.project.name,
                 a.task_id,
@@ -3840,7 +3900,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
                 "unverified",
                 "verification_unsupported",
             );
-            return Ok(());
+            return Ok(Launched::Up);
         }
 
         // Confirm the seed ONLY on a positive busy signal. Crucially we do NOT
@@ -3860,7 +3920,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
                 "confirmed",
                 "seed_busy_observed",
             );
-            return Ok(());
+            return Ok(Launched::Up);
         }
 
         // The seed did not drive the pane busy. Fall back to a readiness-gated
@@ -3882,7 +3942,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
                         "confirmed",
                         detail,
                     );
-                    return Ok(());
+                    return Ok(Launched::Up);
                 }
                 crate::submit::SubmitStatus::DeliveredUnverified { detail } => {
                     append_dispatch_status(
@@ -3892,7 +3952,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
                         "unverified",
                         detail,
                     );
-                    return Ok(());
+                    return Ok(Launched::Up);
                 }
                 // No submission signal even after the paste + retry Enter — fall
                 // through to the terminal stuck event below.
@@ -3958,7 +4018,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         crate::ready::READY_POLL_INTERVAL,
         |left| {
             if uses_claude_ui {
-                crate::ready::wait_for_claude_ready(a.host, a.addr, left).inspect(|ready| {
+                crate::ready::wait_for_claude_ready_unless(a.host, a.addr, left, refused).inspect(|ready| {
                     if *ready {
                         confirm_session();
                     }
@@ -3990,7 +4050,10 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
             crate::submit::send_verified(a.host, a.addr, &startup_prompt, &baseline)
         },
     );
-    finish_live_delivery(&a.project.name, a.addr, a.task_id, &a.workspace.name, outcome)
+    if matches!(outcome, LiveDelivery::NotReady | LiveDelivery::Unreachable { .. }) && refused() {
+        return Ok(Launched::Refused);
+    }
+    finish_live_delivery(&a.project.name, a.addr, a.task_id, &a.workspace.name, outcome).map(|()| Launched::Up)
 }
 
 /// [`finish_live_delivery`] for a resumed OpenCode session: `confirmed` when

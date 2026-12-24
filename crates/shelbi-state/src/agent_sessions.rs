@@ -11,9 +11,10 @@
 //!
 //! - Every worker launch is recorded ([`begin_agent_session`]), keyed by
 //!   task, with the runner, machine and folder it ran on.
-//! - A resume keeps the entry's *generation* and id, so the pane reopens the
-//!   same conversation. Any other launch (a fresh `issue start`, a supervised
-//!   restart) bumps the generation and gets a new id.
+//! - A resume (a supervised restart included) keeps the entry's *generation* and
+//!   id, so the pane reopens the same conversation. Any other launch (a fresh
+//!   `issue start`, `issue resume --fresh`) bumps the generation and gets a new
+//!   id.
 //! - Claude's id is a UUID Shelbi makes up and passes to `--session-id`
 //!   ([`IdSource::Minted`]). It is written before the launch, and
 //!   `confirmed_at` is set once the pane came up ([`confirm_agent_session`]).
@@ -227,8 +228,14 @@ pub struct SessionLaunch<'a> {
 pub enum ResumeReason {
     /// `shelbi issue resume`.
     Manual,
-    /// Its process had ended (a quit, a reboot, a closed pane) and the slot
-    /// came back up.
+    /// It died with no one asking it to.
+    Crash,
+    /// The project was quit and opened again.
+    Quit,
+    /// Its machine was restarted.
+    Reboot,
+    /// It ended some other way (a user's `/exit`, a bounce) and the slot came
+    /// back up.
     Reopen,
     /// The user switched its model.
     Switch,
@@ -239,6 +246,9 @@ impl ResumeReason {
     pub fn as_str(self) -> &'static str {
         match self {
             ResumeReason::Manual => "manual",
+            ResumeReason::Crash => "crash",
+            ResumeReason::Quit => "quit",
+            ResumeReason::Reboot => "reboot",
             ResumeReason::Reopen => "reopen",
             ResumeReason::Switch => "switch",
         }

@@ -80,7 +80,7 @@ use crate::offline::StartedBy;
 use crate::workspace::upsert_pushed_tip;
 use crate::machine_watch::{self, Reach};
 use crate::session_backend::{
-    backend, KillReason, Liveness, SessionBackend, SessionTarget, SlotDeath,
+    backend, KillReason, Liveness, SessionBackend, SessionTarget, SlotDeath, SlotRun,
 };
 use crate::supervision::{
     SupervisionAction, SupervisionInputs, SupervisionState, BASE_BACKOFF, CRASH_LOOP_WINDOW,
@@ -92,7 +92,7 @@ use shelbi_state::{
     append_workspace_event, append_workspace_pause_event, append_worktree_detach_event,
     append_worktree_detach_skipped_event,
     events_log_path, load_workspace_status, parse_pane_title_marker, read_state,
-    read_zenmode_summary, save_workspace_status, Cursor, IssueChange, IssueStore, WorkspaceState,
+    read_zenmode_summary, save_workspace_status, Cursor, IssueChange, IssueStore, ResumeReason, WorkspaceState,
     WorkspaceStatus, ZenHeartbeatCue, ZenModeState, EXTERNAL_ISSUE_RECONCILE_CAUSE,
     ISSUE_ADOPTION_CAUSE,
 };
@@ -2042,9 +2042,8 @@ fn poll_one(
     // the dialog path — so the orchestrator can `shelbi issue resume` it (which
     // continues the prior conversation, preserving the branch,
     // commits and uncommitted work) without reading panes. We deliberately do
-    // NOT auto-restart here: the crash supervisor's fresh re-dispatch would
-    // destroy uncommitted work, and the exit may have been a deliberate kill; the
-    // event is the signal, the repair is a human/orchestrator decision. Gated on
+    // NOT auto-restart here: the exit may have been a deliberate kill, so the
+    // event is the signal, and the repair a human/orchestrator decision. Gated on
     // a Claude runner (the chrome is Claude Code's) and an active task (an idle
     // slot showing resume chrome is not a stranded worker). Recording Blocked
     // keeps `status.yaml` advancing off the true state instead of freezing at the
@@ -5830,8 +5829,9 @@ fn maybe_supervise_workspace(
         if death.deliberate() {
             // The user asked for a pane back that went down on purpose. There is
             // no crash to recover from, so bring it back with its conversation
-            // instead of the context-clearing redispatch.
-            resume_stood_down_workspace(project, workspace, task_id.as_deref());
+            // and count nothing against the budget.
+            let why = resume_reason(death, None, None);
+            resume_stood_down_workspace(project, workspace, task_id.as_deref(), why);
             return;
         }
     }
@@ -5866,6 +5866,10 @@ fn maybe_supervise_workspace(
                     state.forget_last_restart();
                     tracing::debug!(workspace = %workspace.name, task = %task_id, "relaunch put off: {why}");
                 }
+                Ok(Redispatch::StoodAside(why)) => {
+                    state.forget_last_restart();
+                    tracing::debug!(workspace = %workspace.name, task = %task_id, "relaunch stood aside: {why}");
+                }
                 Ok(Redispatch::Relaunched) => {
                     if let Err(e) = shelbi_state::append_supervision_event(
                         &project.name,
@@ -5878,7 +5882,7 @@ fn maybe_supervise_workspace(
                     tracing::info!(
                         workspace = %workspace.name,
                         task = %task_id,
-                        "supervisor relaunched crashed workspace pane and re-dispatched task",
+                        "supervisor relaunched crashed workspace pane on its task",
                     );
                 }
                 Err(e) => {
@@ -5927,6 +5931,22 @@ fn log_stand_down(project: &Project, workspace: &str, reason: &str) {
     );
 }
 
+/// What ended the session a slot is resuming, for the agent and `events.log`.
+/// `run` is that session's, where it's known, and `booted` when the machine last
+/// started: one launched before that ended with the machine at the latest,
+/// whether or not it had time to write how.
+fn resume_reason(death: SlotDeath, run: Option<SlotRun>, booted: Option<DateTime<Utc>>) -> ResumeReason {
+    match death {
+        SlotDeath::Killed(KillReason::Quit) => ResumeReason::Quit,
+        SlotDeath::Killed(_) | SlotDeath::CleanExit => ResumeReason::Reopen,
+        SlotDeath::Exiting | SlotDeath::Crash => match run {
+            None => ResumeReason::Reopen,
+            Some(run) if booted.is_some_and(|booted| run.launched < booted) => ResumeReason::Reboot,
+            Some(_) => ResumeReason::Crash,
+        },
+    }
+}
+
 /// Bring back a pane the user re-opened after it went down on purpose, with its
 /// conversation. A slot with nothing assigned has nothing to
 /// resume and stays down.
@@ -5934,13 +5954,18 @@ fn resume_stood_down_workspace(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
     task_id: Option<&str>,
+    why: ResumeReason,
 ) {
     let Some(task_id) = task_id else { return };
-    let (action, reason) = match resume_dev_workspace(project, workspace, task_id) {
+    let (action, reason) = match resume_dev_workspace(project, workspace, task_id, why) {
         Ok(()) => ("restart", "reopen".to_string()),
+        Err(e) if e.is_cancelled() => {
+            tracing::debug!(workspace = %workspace.name, task = %task_id, "resume of a re-opened pane stood aside: {e}");
+            return;
+        }
         Err(e) => {
             tracing::warn!(workspace = %workspace.name, task = %task_id, error = %e, "resume of a re-opened pane failed");
-            ("restart-failed", e)
+            ("restart-failed", e.to_string())
         }
     };
     if let Err(e) = shelbi_state::append_supervision_event(
@@ -5962,6 +5987,9 @@ pub(crate) enum Redispatch {
     Superseded(&'static str),
     /// The machine is offline, so nothing was tried. Carries the refusal.
     Offline(String),
+    /// Another launch had already brought the slot back, or the project was
+    /// quit. Carries which.
+    StoodAside(String),
 }
 
 /// Why a task can't be relaunched on `workspace_name`, read from the task itself
@@ -5985,12 +6013,14 @@ fn redispatch_superseded(
     None
 }
 
-/// Relaunch `workspace` on `task_id`, re-sending the task prompt, unless the
-/// task has since left the slot ([`redispatch_superseded`]). Reuses the normal
-/// dispatch primitive ([`start_workspace_on_task`], which itself
-/// kill-then-respawns the pane and re-pastes the prompt), so a supervised
-/// restart is byte-for-byte the same as a fresh `task start` minus the board
-/// move — the card is already in its active status and stays there.
+/// Relaunch `workspace` on `task_id` after a crash, unless the task has since
+/// left the slot ([`redispatch_superseded`]). It is the same session coming
+/// back, so it keeps its worktree as it is and its conversation where the runner
+/// has it ([`crate::workspace::resume_workspace_on_task`]). The card is already
+/// in its active status and stays there.
+///
+/// A review slot is dispatched again instead: only a dispatch gives its agent
+/// the port and the serve recipe.
 pub(crate) fn redispatch_workspace(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
@@ -6005,32 +6035,46 @@ pub(crate) fn redispatch_workspace(
     if let Some(why) = redispatch_superseded(project, &workspace.name, &tf.task) {
         return Ok(Redispatch::Superseded(why));
     }
-    let workflow = shelbi_state::load_task_workflow(&project.name, project, &tf.task)
-        .map_err(|e| e.to_string())?;
-    let checkout = crate::branch::checkout_for_task(project, &workflow, &tf.task)
-        .map_err(|e| e.to_string())?;
-    let agent = crate::dispatch::resolve_active_agent(&project.name, &tf.task);
-    let started = crate::workspace::start_workspace_on_task(
-        crate::workspace::StartSpec {
-            project,
-            workspace,
-            task_id,
-            checkout: &checkout,
-            task_body: &tf.body,
-            agent: Some(&agent),
-            launch_override: tf.task.launch.as_ref(),
-            // A crash relaunch: the same session coming back.
-            fresh_dispatch: false,
-            started_by: StartedBy::Shelbi,
-        },
-    );
+    let review = project.effective_tags(workspace).contains("review");
+    let started = with_relaunch_spec(project, workspace, &tf, |spec| {
+        if review {
+            crate::workspace::start_workspace_on_task(spec)
+        } else {
+            crate::workspace::resume_workspace_on_task(spec, ResumeReason::Crash)
+        }
+    });
     match started {
         Ok(_) => Ok(Redispatch::Relaunched),
         Err(Error::MachineOffline(why)) => Ok(Redispatch::Offline(why)),
+        Err(Error::Cancelled(why)) => Ok(Redispatch::StoodAside(why)),
         Err(e) => Err(e.to_string()),
     }
 }
 
+/// Run `launch` with the spec that relaunches `workspace` on the issue it is
+/// already on: its branch, active agent and launch settings, resolved now.
+fn with_relaunch_spec(
+    project: &Project,
+    workspace: &shelbi_core::WorkspaceSpec,
+    tf: &shelbi_state::IssueFile,
+    launch: impl FnOnce(crate::workspace::StartSpec<'_>) -> shelbi_core::Result<SessionTarget>,
+) -> shelbi_core::Result<SessionTarget> {
+    let workflow = shelbi_state::load_task_workflow(&project.name, project, &tf.task)?;
+    let checkout = crate::branch::checkout_for_task(project, &workflow, &tf.task)?;
+    let agent = crate::dispatch::resolve_active_agent(&project.name, &tf.task);
+    launch(crate::workspace::StartSpec {
+        project,
+        workspace,
+        task_id: &tf.task.id,
+        checkout: &checkout,
+        task_body: &tf.body,
+        agent: Some(&agent),
+        launch_override: tf.task.launch.as_ref(),
+        // The same session coming back.
+        fresh_dispatch: false,
+        started_by: StartedBy::Shelbi,
+    })
+}
 
 
 /// Auto-restart supervision for the project's orchestrator, run every
@@ -6839,8 +6883,8 @@ fn assigned_dev_task_for(project: &Project, workspace_name: &str) -> AssignedDev
 /// review cousin doesn't need: an `ever_alive` latch. A dev slot's `in_progress`
 /// task is *active*, so the ordinary per-workspace pane supervisor
 /// ([`maybe_supervise_workspace`], backed by
-/// [`crate::supervision::SupervisionState`]) already relaunches it
-/// with a fresh context-clearing dispatch when it crashes after coming up. This
+/// [`crate::supervision::SupervisionState`]) already relaunches it when it
+/// crashes after coming up. This
 /// pass exists only for the case that supervisor deliberately refuses: a slot
 /// whose pane is dead *from the poller's first sighting* — a `quit`+reopen — has
 /// never been seen alive, so `SupervisionState`'s "don't adopt a pre-existing
@@ -6939,6 +6983,31 @@ impl DevResumeState {
 /// reopen) is still resumed.
 const DISPATCH_CONFIRM_GRACE: Duration = Duration::from_secs(60);
 
+/// How far back a launch still speaks for a slot found dead: normally
+/// [`DISPATCH_CONFIRM_GRACE`], but not past the quit or the reboot that ended its
+/// session. A worker launched less than that before one would otherwise stay down
+/// after it.
+fn launch_grace(
+    death: SlotDeath,
+    run: Option<SlotRun>,
+    booted: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Duration {
+    let ended = match resume_reason(death, run, booted) {
+        ResumeReason::Quit => run.and_then(|run| run.ended),
+        ResumeReason::Reboot => booted,
+        _ => None,
+    };
+    ended.map_or(DISPATCH_CONFIRM_GRACE, |at| {
+        (now - at).to_std().unwrap_or_default().min(DISPATCH_CONFIRM_GRACE)
+    })
+}
+
+/// When this machine last started.
+fn booted_at() -> Option<DateTime<Utc>> {
+    shelbi_core::platform::boot_time().map(DateTime::<Utc>::from)
+}
+
 /// Resume any *dev* slot whose `in_progress` task is assigned on disk but whose
 /// pane is dead and was never seen alive this session — the `quit`+reopen half
 /// of pane recovery that the ordinary supervisor deliberately skips.
@@ -6949,8 +7018,7 @@ const DISPATCH_CONFIRM_GRACE: Duration = Duration::from_secs(60);
 /// closes that gap the same way [`maybe_resume_stranded_review_slots`] closes it
 /// for review slots — one resume per stranded task, crash-loop-capped — but
 /// relaunches through [`resume_workspace_on_task`] so a claude worker reloads
-/// its prior conversation (a real *resume*, not a fresh
-/// context-clearing dispatch).
+/// its prior conversation.
 ///
 /// For each **local**, non-`review` slot: probe the pane; if alive, latch it and
 /// let the pane supervisor own any future crash. If it's dead but a dispatch
@@ -7009,7 +7077,15 @@ fn maybe_resume_stranded_dev_slots(
         // there, latch the slot alive and hand future crashes to the pane
         // supervisor. The grace window keeps a stale pre-`quit` signal from
         // masking a genuinely stranded slot.
-        if shelbi_state::recent_dispatch_active(&project.name, &ws.name, DISPATCH_CONFIRM_GRACE) {
+        // A launch from before the quit or reboot that ended it doesn't count.
+        let launching = || {
+            shelbi_state::recent_dispatch_active(&project.name, &ws.name, DISPATCH_CONFIRM_GRACE) && {
+                let (death, run) = (backend().slot_death(&host, &addr), backend().slot_last_run(&host, &addr));
+                let grace = launch_grace(death, run, booted_at(), Utc::now());
+                shelbi_state::recent_dispatch_active(&project.name, &ws.name, grace)
+            }
+        };
+        if launching() {
             entry.note_alive(now);
             continue;
         }
@@ -7072,9 +7148,7 @@ fn maybe_resume_stranded_dev_slots(
         // has since come alive. A probe error still reads as ALIVE, and the
         // re-probe runs before `decide_dead` so a slot found alive here doesn't
         // pollute the crash-loop history.
-        if crate::workspace::workspace_pane_alive(&host, &addr).unwrap_or(true)
-            || shelbi_state::recent_dispatch_active(&project.name, &ws.name, DISPATCH_CONFIRM_GRACE)
-        {
+        if crate::workspace::workspace_pane_alive(&host, &addr).unwrap_or(true) || launching() {
             entry.note_alive(now);
             continue;
         }
@@ -7122,9 +7196,15 @@ fn maybe_resume_stranded_dev_slots(
             "restart/crash"
         };
 
+        let run = backend().slot_last_run(&host, &addr);
+        let why = resume_reason(death, run, booted_at());
+
         match entry.decide_dead(now) {
             ReviewResumeAction::None => {}
-            ReviewResumeAction::Resume => match resume_dev_workspace(project, ws, &task_id) {
+            ReviewResumeAction::Resume => match resume_dev_workspace(project, ws, &task_id, why) {
+                Err(e) if e.is_cancelled() => {
+                    tracing::debug!(workspace = %ws.name, task = %task_id, "dev-slot resume stood aside: {e}");
+                }
                 Ok(()) => {
                     let _ = shelbi_state::append_dispatch_event(
                         &project.name,
@@ -7146,7 +7226,7 @@ fn maybe_resume_stranded_dev_slots(
                         &task_id,
                         &ws.name,
                         "dev-resume-failed",
-                        &e,
+                        &e.to_string(),
                     );
                     tracing::warn!(
                         project = %project.name,
@@ -7176,40 +7256,21 @@ fn maybe_resume_stranded_dev_slots(
     }
 }
 
-/// Relaunch `workspace` on its stranded `task_id` as a conversation-preserving
-/// resume. Mirrors [`redispatch_workspace`]'s resolution (issue → workflow →
-/// branch → active agent) but calls [`resume_workspace_on_task`] instead of the
-/// context-clearing [`start_workspace_on_task`], so a claude worker comes back
-/// in its own conversation. The card is already `in_progress` and assigned to the
-/// slot, so no board move is made here.
+/// Relaunch `workspace` on its stranded `task_id`, in its own conversation where
+/// the runner has it. The card is already `in_progress` and assigned to the
+/// slot, so no board move is made here. [`Error::Cancelled`] when another launch
+/// got there first.
 pub(crate) fn resume_dev_workspace(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
     task_id: &str,
-) -> std::result::Result<(), String> {
-    let tf = load_issue(project, task_id).map_err(|e| e.to_string())?;
-    let workflow = shelbi_state::load_task_workflow(&project.name, project, &tf.task)
-        .map_err(|e| e.to_string())?;
-    let checkout = crate::branch::checkout_for_task(project, &workflow, &tf.task)
-        .map_err(|e| e.to_string())?;
-    let agent = crate::dispatch::resolve_active_agent(&project.name, &tf.task);
-    crate::workspace::resume_workspace_on_task(
-        crate::workspace::StartSpec {
-            project,
-            workspace,
-            task_id,
-            checkout: &checkout,
-            task_body: &tf.body,
-            agent: Some(&agent),
-            launch_override: tf.task.launch.as_ref(),
-            // The stranded session coming back after a quit.
-            fresh_dispatch: false,
-            started_by: StartedBy::Shelbi,
-        },
-        shelbi_state::ResumeReason::Reopen,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    why: ResumeReason,
+) -> shelbi_core::Result<()> {
+    let tf = load_issue(project, task_id)?;
+    with_relaunch_spec(project, workspace, &tf, |spec| {
+        crate::workspace::resume_workspace_on_task(spec, why)
+    })
+    .map(|_| ())
 }
 
 /// Drive a `review`-tagged slot's serving lifecycle for one poll tick. Returns
@@ -11568,6 +11629,32 @@ transitions:
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_resume_says_what_ended_the_session_and_ignores_launches_from_before_it() {
+        let at = |minute: i64| Utc.timestamp_opt(1_790_000_000 + minute * 60, 0).unwrap();
+        let run = |ended: Option<i64>| Some(SlotRun { launched: at(10), ended: ended.map(at) });
+        let quit = SlotDeath::Killed(KillReason::Quit);
+        let secs = Duration::from_secs;
+        for (death, run, booted, why, grace) in [
+            // Reopened 30 s after the quit, then long after it.
+            (quit, run(Some(11)), Some(at(0)), ResumeReason::Quit, secs(30)),
+            (quit, run(Some(-60)), None, ResumeReason::Quit, secs(60)),
+            // No time to write a record, or one written on the way down.
+            (SlotDeath::Crash, run(None), Some(at(11)), ResumeReason::Reboot, secs(30)),
+            (SlotDeath::Crash, run(Some(10)), Some(at(11)), ResumeReason::Reboot, secs(30)),
+            (SlotDeath::Crash, run(None), Some(at(9)), ResumeReason::Crash, secs(60)),
+            (SlotDeath::Crash, run(None), None, ResumeReason::Crash, secs(60)),
+            // Nothing on record at all.
+            (SlotDeath::Crash, None, Some(at(11)), ResumeReason::Reopen, secs(60)),
+            (SlotDeath::Killed(KillReason::Bounce), run(Some(11)), None, ResumeReason::Reopen, secs(60)),
+            (SlotDeath::CleanExit, run(Some(11)), None, ResumeReason::Reopen, secs(60)),
+        ] {
+            assert_eq!(resume_reason(death, run, booted), why, "{death:?} {run:?} {booted:?}");
+            let now = at(11) + chrono::Duration::seconds(30);
+            assert_eq!(launch_grace(death, run, booted, now), grace, "{death:?} {run:?} {booted:?}");
+        }
     }
 
     #[test]

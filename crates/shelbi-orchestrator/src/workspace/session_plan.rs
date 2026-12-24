@@ -11,14 +11,21 @@
 //!   id, which the SessionStart hook writes to [`AGENT_SESSION_REL`].
 //! - Whether that conversation is still there. Claude deletes old ones, and
 //!   exits at once on an id it doesn't have.
+//!
+//! A runner can still turn the conversation down once it runs ([`refused`]).
+//! The launch then starts over in a new one.
 
 use std::path::Path;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+
 use shelbi_core::{Error, Host, Result, RunnerKind};
-use shelbi_state::{IdSource, ResumeReason};
+use shelbi_state::{IdSource, ResumeReason, SessionPlan};
 
 use crate::branch::Checkout;
+use crate::opencode_prompt::{session_state, SessionState};
+use crate::session_backend::{backend, SessionBackend, SessionTarget, SlotDeath};
 
 /// Where the SessionStart hook writes the pane's conversation, under the
 /// workspace's own directory: `<id> <source> <task> <pid>`. A launch removes
@@ -132,6 +139,41 @@ pub(super) fn plan_resume(
     })
 }
 
+/// [`plan_resume`] for OpenCode, whose session always comes back under the id
+/// Shelbi derived for it. It needs only [`restart_note`] when OpenCode says that
+/// session has had a turn: its first one was the startup prompt.
+pub(super) fn plan_opencode_resume(slot: &Slot<'_>, command: &str, why: ResumeReason) -> Conversation {
+    let id = shelbi_state::load_agent_sessions(slot.project, &slot.workspace.name)
+        .ok()
+        .and_then(|mut ledger| ledger.session_mut(slot.task, RunnerKind::OpenCode)?.id.clone());
+    let prompted = id.is_some_and(|id| {
+        matches!(session_state(slot.host, command, &id), SessionState::Exists { last_turn: Some(_) })
+    });
+    Conversation::Resume { why, prompted }
+}
+
+/// Whether the session launched on `plan` at or after `since` has already ended
+/// because its runner wouldn't bring the conversation back.
+///
+/// A conversation Shelbi has an id for is given up only when the runner says it
+/// doesn't know it: any other failure (signed out, no network) would hit a new
+/// conversation too, and this one should still be there afterwards. Without an
+/// id there is nothing to lose by starting over. Only a local session's end can
+/// be read; [`plan_resume`] has looked for the conversation on any host.
+pub(super) fn refused(host: &Host, addr: &SessionTarget, plan: &SessionPlan, since: DateTime<Utc>) -> bool {
+    if !plan.resumes() || !backend().ended_since(host, addr, since) {
+        return false;
+    }
+    backend().slot_death(host, addr) == SlotDeath::Crash
+        && (plan.id().is_none() || backend().final_screen(host, addr).is_ok_and(|said| names_no_conversation(&said)))
+}
+
+/// The runner's last words say it has no such conversation. A narrow pane wraps
+/// them.
+fn names_no_conversation(screen: &str) -> bool {
+    screen.split_whitespace().collect::<Vec<_>>().join(" ").contains("No conversation found")
+}
+
 /// What the SessionStart hook wrote: conversation `id`, running `task`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Ran {
@@ -200,6 +242,9 @@ fn ask_host(host: &Host, dir: &Path, id: Option<&str>) -> Result<Found> {
 pub(super) fn restart_note(task: &str, checkout: &Checkout, why: ResumeReason) -> String {
     let why = match why {
         ResumeReason::Manual => "`shelbi issue resume`",
+        ResumeReason::Crash => "a crash",
+        ResumeReason::Quit => "a Shelbi quit and reopen",
+        ResumeReason::Reboot => "a reboot",
         ResumeReason::Reopen => "its process had ended",
         ResumeReason::Switch => "its provider or model was switched",
     };

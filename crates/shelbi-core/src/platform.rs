@@ -556,6 +556,12 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     imp::process_start_time(pid)
 }
 
+/// When this machine last started, to about a second. `None` when the platform
+/// can't say.
+pub fn boot_time() -> Option<std::time::SystemTime> {
+    imp::boot_time()
+}
+
 /// A `(device, inode)`-style identity for an open file: equal for two handles
 /// to the same file, different for a file recreated at the same path.
 ///
@@ -756,6 +762,36 @@ mod imp {
 
     pub fn process_start_time(_pid: u32) -> Option<u64> {
         None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn boot_time() -> Option<std::time::SystemTime> {
+        // SAFETY: an all-zero `timeval` is a valid value.
+        let mut at: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::timeval>();
+        // SAFETY: the name is NUL-terminated, and the kernel writes at most `len`
+        // bytes to `at`.
+        let done = unsafe {
+            libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&mut at as *mut libc::timeval).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (done == 0).then(|| since_epoch(at.tv_sec)).flatten()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn boot_time() -> Option<std::time::SystemTime> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        since_epoch(stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?)
+    }
+
+    fn since_epoch(secs: i64) -> Option<std::time::SystemTime> {
+        let secs = u64::try_from(secs).ok().filter(|secs| *secs > 0)?;
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
     }
 
     pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
@@ -1509,6 +1545,12 @@ mod imp {
         Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
     }
 
+    pub fn boot_time() -> Option<std::time::SystemTime> {
+        // SAFETY: takes nothing and can't fail.
+        let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        std::time::SystemTime::now().checked_sub(std::time::Duration::from_millis(up))
+    }
+
     pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -1621,6 +1663,14 @@ mod tests {
     fn this_process_has_a_stable_start_time() {
         let a = process_start_time(std::process::id()).expect("own start time");
         assert_eq!(Some(a), process_start_time(std::process::id()));
+    }
+
+    #[test]
+    fn this_machine_started_before_this_process_did() {
+        let booted = boot_time().expect("a boot time");
+        let up = booted.elapsed().expect("in the past");
+        // A clock or a unit read wrong would put it in 1970.
+        assert!(up < std::time::Duration::from_secs(20 * 365 * 24 * 3600), "{up:?}");
     }
 
     #[test]

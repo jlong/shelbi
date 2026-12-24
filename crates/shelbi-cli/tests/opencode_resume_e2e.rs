@@ -55,12 +55,16 @@ fi
 dir=.shelbi/opencode
 mkdir -p "$dir/inbox" "$dir/ack"
 echo up > "$dir/plugin.alive"
+# The poller notes what a slot's title says when it sees it up.
+printf '\033]2;shelbi:working\007'
 while :; do
   for entry in "$dir"/inbox/*.json; do
     mv "$entry" "$entry.taken" 2>/dev/null || continue
     delivery=$(basename "$entry" .json)
     kind=other
     grep -q 'You are being resumed' "$entry.taken" && kind=resumed
+    grep -q 'Shelbi restarted this session (`shelbi issue resume`)' "$entry.taken" && kind=resume-note
+    grep -q 'Shelbi restarted this session (a crash)' "$entry.taken" && kind=crash-note
     grep -q 'Bootstrap on session start' "$entry.taken" && kind=bootstrap
     rm "$entry.taken"
     turn "inbox:$kind"
@@ -244,7 +248,7 @@ fn a_resumed_worker_gets_its_prompt_once_and_a_lost_one_fails_the_resume() {
 
     let resume = ["-p", "demo", "issue", "resume", "fix-it"];
     hub.shelbi(&resume);
-    assert_eq!(hub.turns("ses_shelbi"), ["flag", "inbox:resumed"]);
+    assert_eq!(hub.turns("ses_shelbi"), ["flag", "inbox:resume-note"]);
     assert!(!hub.root.join("composer").exists(), "nothing is left in the composer");
     let events = hub.events();
     let last = events.lines().rfind(|l| l.contains(" dispatch ")).unwrap_or_default();
@@ -257,6 +261,32 @@ fn a_resumed_worker_gets_its_prompt_once_and_a_lost_one_fails_the_resume() {
     assert!(!lost.status.success() && said.contains("didn't get its prompt"), "{said}");
     assert!(hub.events().contains("status=stalled detail=opencode_paste_unconfirmed"), "{}", hub.events());
     assert_eq!(hub.turns("ses_shelbi").len(), 2);
+}
+
+/// The supervisor reopens the session the crashed pane was on: the same id, so
+/// the same generation in the ledger.
+#[test]
+fn a_crashed_worker_comes_back_on_its_session() {
+    let hub = Hub::new("c");
+    hub.start_worker();
+    let ledger = hub.root.join("home/projects/demo/workspaces/alpha");
+    // The supervisor only brings back a pane it has seen up.
+    hub.wait_for("the poller to see the worker", || ledger.join("status.yaml").exists().then_some(()));
+    let session = || {
+        let file = std::fs::read_to_string(ledger.join("agent-sessions.yaml")).unwrap();
+        let kept = |l: &&str| ["id:", "generation:"].iter().any(|key| l.trim_start().starts_with(key));
+        file.lines().filter(kept).map(str::to_string).collect::<Vec<_>>()
+    };
+    let before = session();
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    let sessions = hub.root.join("home/sessions");
+    let agent = shelbi_client::list(&sessions).unwrap().into_iter().find(|s| s.alive && s.meta.name.contains("alpha"));
+    unsafe { libc::kill(agent.expect("a running worker").meta.pid as libc::pid_t, libc::SIGKILL) };
+    hub.wait_for("the reopened session's turn", || (hub.turns("ses_shelbi").len() > 1).then_some(()));
+    // `turns` has checked that they are one session.
+    assert_eq!(hub.turns("ses_shelbi"), ["flag", "inbox:crash-note"]);
+    assert_eq!(session(), before);
 }
 
 /// Start the orchestrator, end its session, and let the next launch reopen it.
