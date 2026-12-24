@@ -16562,6 +16562,7 @@ transitions:
             // production `$SHELL -lc`, so no login profile runs in a test.
             let line = spec.child_argv.last().cloned().unwrap_or_default();
             let args = shelbi_session::RunArgs {
+                colors: None,
                 env: Vec::new(),
                 pane: None,
                 id,

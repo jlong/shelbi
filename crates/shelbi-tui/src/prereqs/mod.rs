@@ -104,7 +104,10 @@ pub fn gate(project: Option<&str>) -> Result<PrereqExit> {
     crate::theme::install_from_config();
     let _guard = crate::shell::RawGuard::enter().context("entering raw mode")?;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout())).context("initializing the terminal")?;
-    show(&mut term, PrereqApp::system(platform, located, missing.needs))
+    let mut app = PrereqApp::system(platform, located, missing.needs);
+    term.draw(|f| app.draw_themed(f))?;
+    crate::shell::follow_terminal_colors();
+    show(&mut term, app)
 }
 
 /// The check for a project opened while the shell runs: what to show the

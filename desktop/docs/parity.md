@@ -591,7 +591,8 @@ paths on every `cargo test`.
   desktop's is its own palette, after the Figma design system
   ([`theme.md`](theme.md)), and its Auto follows the system; the TUI's is
   the shared tokens (`shelbi_app::theme`), its Dark painting through the
-  terminal's own palette slots and its Auto dark. **The 22 catalog palettes
+  terminal's own palette slots and its Auto following the terminal's
+  background. **The 22 catalog palettes
   and the Omarchy mode** come from one engine (`shelbi_app::theme`: the
   `colors.toml` parser, `derive`, `meet_contrast`, the terminal colors) in
   both: the desktop lays the roles over its `Palette` and its terminals take

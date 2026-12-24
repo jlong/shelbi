@@ -37,6 +37,7 @@ use shelbi_proto::{
     SetMeta, Snapshot, SnapshotData, PROTOCOL_VERSION,
 };
 
+use crate::colors::Shown;
 use crate::error::ClientError;
 use crate::reader::{self, Reply, SessionEvent, SharedWrite};
 use crate::transport::{LocalTransport, Transport};
@@ -98,6 +99,9 @@ pub struct Connection {
     /// The frozen-core protocol version the session speaks (detected, not
     /// enforced: an old session is always usable, per the compatibility policy).
     session_protocol_version: u16,
+    /// While attached to a session that takes color reports: what keeps it
+    /// told ([`crate::colors`]).
+    shown: Mutex<Option<Arc<Shown>>>,
     /// Closes the channel on [`Drop`](Connection::drop) so the reader thread
     /// stops. `Option` only so `Drop` can take the `FnOnce` out to call it.
     shutdown: Option<crate::transport::ShutdownHandle>,
@@ -253,6 +257,7 @@ impl Connection {
             reply_timeout: REPLY_TIMEOUT,
             announced,
             session_protocol_version,
+            shown: Mutex::new(None),
             shutdown: Some(shutdown),
             reader: Some(reader),
         };
@@ -302,7 +307,17 @@ impl Connection {
     /// replay (a [`SessionEvent::Resync`] byte stream) first, then live output,
     /// all over the event channel. `since_seq` is reserved for exact reconnect;
     /// pass `None` for a full replay.
+    ///
+    /// From here until it detaches or drops, the session is also told the
+    /// colors this process draws with ([`crate::colors::report`]), when it
+    /// takes them and the process has said.
     pub fn attach(&self, since_seq: Option<u64>) -> Result<(), ClientError> {
+        if self.supports(capability::COLORS) {
+            let shown = Shown::begin(self.write.clone())?;
+            if let Some(before) = self.shown.lock().map_err(|_| ClientError::ReaderGone)?.replace(shown) {
+                before.end();
+            }
+        }
         self.send(&Frame::Attach(shelbi_proto::Attach { since_seq }).encode()?)
     }
 
@@ -310,6 +325,9 @@ impl Connection {
     /// session announced it; otherwise this is a no-op (the caller falls back to
     /// dropping the connection).
     pub fn detach(&self) -> Result<(), ClientError> {
+        if let Some(shown) = self.shown.lock().map_err(|_| ClientError::ReaderGone)?.take() {
+            shown.end();
+        }
         if self.supports(capability::DETACH) {
             self.send(&ExtFrame::Detach.encode()?)
         } else {

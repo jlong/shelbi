@@ -258,7 +258,7 @@ pub fn capture_env_bounded(shell: &str, timeout: Duration) -> Option<BTreeMap<St
 ///
 /// `stdin`/`stderr` are forced to `/dev/null` (an interactive shell can't block
 /// on input, and rc/prompt noise never reaches us); stdout is captured.
-fn bounded_capture_stdout(mut cmd: Command, timeout: Duration) -> Option<String> {
+pub(crate) fn bounded_capture_stdout(mut cmd: Command, timeout: Duration) -> Option<String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

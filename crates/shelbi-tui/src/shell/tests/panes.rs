@@ -209,6 +209,7 @@ fn spawn_session(home: &Path, name: &str, argv: Vec<String>, size: GridSize) -> 
     let id = shelbi_session::layout::derive_id_now(name);
     let paths = SessionPaths::new(&home.join("sessions"), &id);
     let args = RunArgs {
+        colors: None,
         env: Vec::new(),
         pane: None,
         id,

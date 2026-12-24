@@ -99,7 +99,7 @@ picks between the two sides differs by client:
 
 | Mode | TUI | Desktop app |
 | --- | --- | --- |
-| `auto` | the dark mode theme (a terminal doesn't report whether it's light or dark) | the theme for the system appearance, switching live when the system does |
+| `auto` | the theme for your terminal's background, light or dark (dark if the terminal doesn't report its colors) | the theme for the system appearance, switching live when the system does |
 | `dark` | the dark mode theme | the dark mode theme |
 | `light` | the light mode theme, for a terminal with a light background | the light mode theme |
 
@@ -238,7 +238,7 @@ desktop:
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `tui.appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The TUI's mode. `auto` is dark in the TUI. |
+| `tui.appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The TUI's mode. `auto` follows your terminal's background. |
 | `tui.light_theme` | `roadster` \| a light [palette id](#the-22-palettes) | `roadster` | The TUI's light mode theme. |
 | `tui.dark_theme` | `roadster` \| a dark [palette id](#the-22-palettes) | `roadster` | The TUI's dark mode theme. |
 | `desktop.appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The desktop app's mode. `auto` follows the system appearance. |
@@ -255,6 +255,20 @@ a `light_theme`), is never an error: that mode shows Roadster instead, and
 Settings says so ("Shelbi has no light theme called "ristretto", so light
 mode shows Roadster."). [`shelbi config lint`](/docs/cli/config#lint)
 reports it as a `CONFIG_THEME_UNKNOWN` warning at the key.
+
+### Agents follow the theme
+
+An agent with an automatic theme of its own, such as Claude Code with
+`"theme": "auto"`, asks its terminal for the background color. In a Shelbi
+pane the answer is what the pane is drawn in, and it stays right as you
+work: when you pick another theme, or `auto` moves between light and dark, a
+running agent that listens for the change (Claude Code does) switches with
+it, on this machine or another. No restart is needed.
+
+- With the same agent open in two clients, it keeps the colors of the one
+  that opened it first, until that one closes.
+- An agent started with no client open uses the desktop app's theme from
+  `config.yaml` (the TUI's if only that is set).
 
 ### Moving from a client's old `theme:`
 

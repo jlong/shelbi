@@ -27,6 +27,7 @@ pub mod scaffold;
 pub mod session_health;
 pub mod shell;
 pub mod statuses;
+pub mod system_appearance;
 pub mod system_memory;
 pub mod workflow;
 pub mod workspace_names;

@@ -208,7 +208,7 @@ writes them for you.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The TUI's mode. `auto` is dark in the TUI, since a terminal doesn't report its appearance. A new install's file sets `dark`. See [Themes](/docs/configuration/themes). |
+| `appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The TUI's mode. `auto` follows your terminal's background, light or dark. A new install's file sets `dark`. See [Themes](/docs/configuration/themes). |
 | `light_theme` | `roadster` \| a light palette id | `roadster` | The TUI's light mode theme. |
 | `dark_theme` | `roadster` \| a dark palette id | `roadster` | The TUI's dark mode theme. |
 | `theme` | `roadster` \| `omarchy` \| a palette id | none | Legacy: the TUI's single theme before it had one per mode. Read only while neither `light_theme` nor `dark_theme` is set. |

@@ -102,6 +102,7 @@ impl Harness {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&self.sessions_root, &id);
         let args = RunArgs {
+            colors: None,
             env: Vec::new(),
             pane: None,
             id,

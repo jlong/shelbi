@@ -46,6 +46,7 @@
 //! - [`contrast`]: the contrast pass ([`meet_contrast`]), which either
 //!   client runs on its final colors.
 //! - [`terminal`]: a palette's 16 terminal colors ([`TerminalColors`]).
+//! - [`session`]: the colors a session's program is told it's drawn in.
 //! - [`omarchy`]: locating, reading and watching Omarchy's active theme.
 //! - [`resolve`]: a client's theme setting (`tui:` / `desktop:` in
 //!   `config.yaml`: a mode plus one theme per mode) resolved against the
@@ -59,6 +60,7 @@ pub mod contrast;
 pub mod omarchy;
 pub mod resolve;
 pub mod roles;
+pub mod session;
 pub mod terminal;
 
 pub use catalog::{CatalogEntry, Credit, PaletteTheme};

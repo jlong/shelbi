@@ -749,9 +749,24 @@ pub(crate) fn install(theme: Theme, cx: &mut App) {
         "theme resolved"
     );
     cx.set_global(theme);
+    // Every open session, on this machine or another, answers its program's
+    // color queries with these. Not from a test: the tests share a process.
+    if !cfg!(test) {
+        shelbi_client::colors::report(session_colors(&theme));
+    }
     gpui_kit::component::Theme::change(mode, None, cx);
     gpui_kit::component::Theme::update(cx, |kit| kit_colors(&mut kit.colors, &theme));
     cx.refresh_windows();
+}
+
+/// The default foreground and background a terminal pane draws with, as its
+/// program is told them.
+fn session_colors(theme: &Theme) -> shelbi_proto::ClientColors {
+    let rgb = |c: TermRgb| shelbi_proto::Rgb { r: c.r, g: c.g, b: c.b };
+    shelbi_proto::ClientColors {
+        foreground: rgb(theme.terminal.foreground),
+        background: rgb(theme.terminal.background),
+    }
 }
 
 /// gpui-kit's widget colors from our roles.
@@ -858,6 +873,23 @@ mod tests {
         for setting in [ClientTheme::default(), named("omarchy", ThemePreference::Auto)] {
             let off = Theme::resolve_in(None, setting, 0, WindowAppearance::Dark);
             assert!(same_paint(&off, &roadster) && off.choice == ThemeChoice::Roadster);
+        }
+    }
+
+    /// A session launched with no window showing it answers with what this
+    /// app will draw it in, so opening its pane doesn't repaint its agent.
+    #[test]
+    fn a_session_starts_in_the_colors_its_pane_draws() {
+        use shelbi_app::theme::{session, Appearance};
+        for (preference, appearance) in [(ThemePreference::Dark, Appearance::Dark), (ThemePreference::Light, Appearance::Light)] {
+            for contrast in [0, 50, 100] {
+                let t = Theme::resolve(preference, WindowAppearance::Dark).with_contrast(contrast).with_opacity(0.8);
+                assert_eq!(session_colors(&t), session::roadster(appearance), "{appearance:?} at contrast {contrast}");
+            }
+        }
+        for palette in shelbi_app::theme::catalog::PALETTES {
+            let t = Theme::resolve_in(None, named(palette.id, ThemePreference::Auto), 50, WindowAppearance::Dark);
+            assert_eq!(session_colors(&t), session::painted(shelbi_app::theme::Paint::Palette(palette)), "{}", palette.id);
         }
     }
 

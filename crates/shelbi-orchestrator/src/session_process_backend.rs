@@ -1629,6 +1629,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = shelbi_session::SessionPaths::new(&home.join("sessions"), &id);
         let args = shelbi_session::RunArgs {
+            colors: None,
             env: Vec::new(),
             pane: None,
             id: id.clone(),

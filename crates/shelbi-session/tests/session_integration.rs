@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use shelbi_core::platform::{self, ipc::UnixStream};
 use shelbi_proto::{Attach, Frame, Hello, Kill};
+#[cfg(unix)]
+use shelbi_proto::{decode_any, AnyFrame, ClientColors, ExtFrame};
 use shelbi_session::{layout::SessionPaths, RunArgs};
 
 fn serial() -> MutexGuard<'static, ()> {
@@ -157,6 +159,7 @@ impl RunningSession {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&home.path().join("sessions"), &id);
         let args = RunArgs {
+            colors: None,
             env,
             pane,
             id: id.clone(),
@@ -1188,6 +1191,172 @@ fn connect_and_hang_probes_do_not_leak() {
 /// when they take focus, so the PTY follows the viewer the user is looking at
 /// even before they type (`dt-terminal-bottom-clipped`); every session binary
 /// already behaves this way, which is what lets a new client rely on it.
+/// Send one encoded frame.
+#[cfg(unix)]
+fn send(stream: &mut UnixStream, frame: Vec<u8>) {
+    stream.write_all(&frame).unwrap();
+}
+
+/// Read frames until one matches, or `timeout` passes with none.
+#[cfg(unix)]
+fn read_until<T>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    mut pick: impl FnMut(AnyFrame) -> Option<T>,
+) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        while let Ok((frame, used)) = decode_any(&buf) {
+            buf.drain(..used);
+            if let Some(found) = pick(frame) {
+                return Some(found);
+            }
+        }
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        stream.set_read_timeout(Some(left)).unwrap();
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+/// A child that prints `mode` and a line, then reads nothing until `go`
+/// exists; from then on its input lands in `got`.
+#[cfg(unix)]
+fn deaf_child(dir: &Path, mode: &str) -> Vec<String> {
+    let script = format!(
+        "stty raw -echo; printf '{mode}still here'; : > {d}/ready; \
+         while [ ! -e {d}/go ]; do sleep 0.05; done; exec cat > {d}/got",
+        d = sh_path(dir),
+    );
+    vec![sh(), "-c".into(), script]
+}
+
+/// Type at a child that isn't reading until a write to it blocks. Returns the
+/// client whose write that is, and how many bytes it typed.
+#[cfg(unix)]
+fn fill_input(sess: &RunningSession) -> (UnixStream, usize) {
+    let mut client = sess.connect();
+    client_hello(&mut client);
+    let mut typed = 0;
+    // The session handles a client's frames in order, so an input that blocks
+    // is one whose `ping` goes unanswered.
+    while typed < 4 << 20 {
+        let data = vec![b'x'; 32 * 1024];
+        typed += data.len();
+        send(&mut client, Frame::Input(shelbi_proto::Input { data }).encode().unwrap());
+        send(&mut client, ExtFrame::Ping.encode().unwrap());
+        let pong = read_until(&mut client, Duration::from_secs(2), |f| {
+            matches!(f, AnyFrame::Ext(ExtFrame::Pong)).then_some(())
+        });
+        if pong.is_none() {
+            return (client, typed);
+        }
+    }
+    panic!("the child's input took {typed} bytes without blocking");
+}
+
+/// What a session launched with no colors has.
+#[cfg(unix)]
+const DARK: ClientColors = shelbi_session::responder::DARK;
+
+#[cfg(unix)]
+const LIGHT: ClientColors =
+    ClientColors { foreground: DARK.background, background: DARK.foreground };
+
+/// Attach as a pane does (its colors, then `attach`) and read the replay.
+#[cfg(unix)]
+fn attach_with_colors(sess: &RunningSession, colors: ClientColors) -> (UnixStream, String) {
+    let mut client = sess.connect();
+    client_hello(&mut client);
+    send(&mut client, ExtFrame::Colors(colors).encode().unwrap());
+    client_attach(&mut client);
+    let replay = read_until(&mut client, FRAME_READ, |f| match f {
+        AnyFrame::Ext(ExtFrame::Resync(r)) => Some(r.replay),
+        _ => None,
+    })
+    .expect("a client attaching to a stuck child gets its replay");
+    (client, String::from_utf8_lossy(&replay).into_owned())
+}
+
+/// A program that stopped reading must not lock its viewers out: a client that
+/// reports new colors and attaches still sees the screen and can end it.
+#[cfg(unix)]
+#[test]
+fn a_child_that_stops_reading_can_still_be_viewed_and_killed() {
+    let _g = serial();
+    for (name, mode) in [("off", ""), ("on", "\\033[?2031h")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sess = RunningSession::start(
+            &format!("demo/ws/deaf-{name}"),
+            dir.path(),
+            80,
+            24,
+            deaf_child(dir.path(), mode),
+        );
+        wait_for(SETTLE, || dir.path().join("ready").exists().then_some(()))
+            .expect("the child is up");
+        let (_typist, _) = fill_input(&sess);
+
+        let (mut viewer, replay) = attach_with_colors(&sess, LIGHT);
+        assert!(replay.contains("still here"), "2031 {name}: {replay:?}");
+
+        send(&mut viewer, Frame::Snapshot(shelbi_proto::Snapshot { history_lines: None }).encode().unwrap());
+        let text = read_until(&mut viewer, FRAME_READ, |f| match f {
+            AnyFrame::Core(Frame::SnapshotData(s)) => Some(s.text),
+            _ => None,
+        })
+        .expect("a snapshot is answered");
+        assert!(text.contains("still here"), "2031 {name}: {text:?}");
+
+        let kill = Kill { signal: Some(platform::signal::SIGKILL) };
+        send(&mut viewer, Frame::Kill(kill).encode().unwrap());
+        join_run(sess.handle.take().expect("joined once"), SETTLE).unwrap();
+    }
+}
+
+/// Colors that changed while the child wasn't reading reach it when it reads
+/// again: once, as they are then, after the input that was already going in.
+#[cfg(unix)]
+#[test]
+fn a_child_that_reads_again_is_told_the_latest_colors_once() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sess = RunningSession::start(
+        "demo/ws/deaf-then-reads",
+        dir.path(),
+        80,
+        24,
+        deaf_child(dir.path(), "\\033[?2031h"),
+    );
+    wait_for(SETTLE, || dir.path().join("ready").exists().then_some(())).expect("the child is up");
+    let (_typist, typed) = fill_input(&sess);
+
+    // The first keeps the session dark until it disconnects; then the second's
+    // light colors take over.
+    let (first, _) = attach_with_colors(&sess, DARK);
+    let (mut second, _) = attach_with_colors(&sess, LIGHT);
+    drop(first);
+    let got = dir.path().join("got");
+    std::fs::write(dir.path().join("go"), "").unwrap();
+
+    let read = || std::fs::read(&got).unwrap_or_default();
+    wait_for(SETTLE, || read().ends_with(b"n").then_some(())).expect("the child is told");
+    // A change after it, so a repeat of the first would show in between.
+    send(&mut second, ExtFrame::Colors(DARK).encode().unwrap());
+    wait_for(SETTLE, || read().ends_with(b"\x1b[?997;1n").then_some(()))
+        .expect("the child is told again");
+    let input = read();
+    let (xs, told) = input.split_at(typed.min(input.len()));
+    assert!(xs.iter().all(|&b| b == b'x'), "the input arrived whole");
+    assert_eq!(String::from_utf8_lossy(told), "\x1b[?997;2n\x1b[?997;1n");
+
+    sess.kill_and_join().unwrap();
+}
+
 #[test]
 fn an_empty_input_claims_the_pty_size() {
     let _g = serial();

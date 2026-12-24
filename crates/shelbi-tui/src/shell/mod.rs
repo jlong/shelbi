@@ -557,6 +557,14 @@ impl StartupPhase {
     }
 }
 
+/// Ask the terminal for its colors and paint `auto` to match, for a
+/// full-screen program that just drew its first frame and hasn't read any
+/// input. Whether the look changed.
+pub(crate) fn follow_terminal_colors() -> bool {
+    let answered = caps::probe_terminal(caps::KITTY_PROBE_TIMEOUT, false).answered;
+    crate::theme::set_host(if answered { caps::probe_colors() } else { None })
+}
+
 /// Run the single-process shell for `project` until the user quits.
 pub fn run(project: &str) -> Result<()> {
     run_with(project, Arc::new(LiveConnector))
@@ -572,7 +580,7 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
     // kitty round-trip is probed *after* the first draw, below.
     let caps = Caps::detect_fast();
     // The color theme, chosen once from `config.yaml::theme` before the first
-    // frame (`auto` is dark: a terminal doesn't report its appearance).
+    // frame (`auto` is dark until the terminal has said what it is, below).
     crate::theme::install_from_config();
 
     let _guard = RawGuard::enter().context("entering raw mode")?;
@@ -678,6 +686,12 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         state.images.enable(crate::kitty::Graphics::query());
         state.dirty = true;
     }
+    // Then its colors, which `auto` and the sessions' agents follow.
+    let colors = if probe.answered { caps::probe_colors() } else { None };
+    if crate::theme::set_host(colors) {
+        state.dirty = true;
+    }
+    let mut host = crate::theme::HostFollow::new(colors.is_some(), Instant::now());
 
     loop {
         if state.should_quit {
@@ -701,7 +715,10 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if event::poll(FRAME).unwrap_or(false) {
             while event::poll(Duration::ZERO).unwrap_or(false) {
                 match event::read() {
-                    Ok(ev) => state.handle_event(ev),
+                    Ok(ev) => {
+                        host.saw(&ev, Instant::now());
+                        state.handle_event(ev);
+                    }
                     Err(_) => break,
                 }
                 if state.should_quit {
@@ -808,6 +825,10 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         // The Omarchy mode: Omarchy switched themes, so every surface
         // repaints in the new one from the next frame.
         if state.omarchy.poll(Instant::now()) {
+            state.dirty = true;
+        }
+        // The terminal's own colors changed: `auto` follows them.
+        if host.poll(Instant::now()) {
             state.dirty = true;
         }
         // An image finished decoding: draw it. One that couldn't be decoded
@@ -5063,7 +5084,7 @@ impl ShellState {
         }
         // A theme config.yaml now holds (read on entering Settings or after
         // an outside edit, or just saved): every surface paints in it from
-        // the next frame. Sessions are untouched; only colors change.
+        // the next frame, and the open sessions are told their new colors.
         if let Some(theme) = self.settings.take_theme() {
             crate::theme::install(theme);
             self.dirty = true;
@@ -14796,12 +14817,12 @@ mod tests {
         draw_frame(&mut term, &mut st).unwrap();
         crate::theme::assert_light_readable("live-light-board", term.backend().buffer());
 
-        // Auto goes back to dark: a terminal doesn't report its appearance.
+        // Auto goes back to dark: this terminal hasn't said what it is.
         st.show(RowTarget::Session(SessionRef::Orchestrator));
         on_appearance_page(&mut st);
         pick_theme(&mut st, KeyCode::Left);
         assert_eq!(st.settings.form().mode(&crate::theme::environment()), ThemePreference::Auto);
-        assert_eq!(crate::theme::appearance(), Appearance::Dark, "Auto is dark in the TUI");
+        assert_eq!(crate::theme::appearance(), Appearance::Dark, "Auto is dark until the terminal says");
         crate::theme::uninstall_for_test();
     }
 

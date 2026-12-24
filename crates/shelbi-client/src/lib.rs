@@ -38,6 +38,8 @@
 //! - [`control`]: the separate daemon mutation-control client.
 //! - [`snapshot`]: snapshot a session's screen whether it is alive (over the
 //!   socket) or dead (from `final.txt`).
+//! - [`colors`]: the colors this process draws sessions in, told to each one
+//!   it shows.
 //! - [`error`]: the crate's error type.
 //!
 //! The session protocol and the full discover/spawn/connect surface are
@@ -46,6 +48,7 @@
 //! session-side by `rt-replay`), which a client emulator feeds to end up
 //! identical to the session's.
 
+pub mod colors;
 pub mod connect;
 pub mod control;
 pub mod discovery;

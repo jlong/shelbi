@@ -26,15 +26,28 @@ pub struct Rgb {
 
 /// The foreground and background a client is rendering with.
 ///
-/// Reported in the [`Hello`] so that, with no client attached, the session can
-/// still answer color queries (it falls back to a dark default before any
-/// client has connected). Codex and other agents query these at startup.
+/// Reported in the [`Hello`], and again whenever they change to a session that
+/// takes the additive [`colors`](crate::capability::COLORS) frame, so the
+/// session can answer color queries with what the program is really drawn in.
+/// Before any client has reported any, it answers from the configured theme.
+/// Codex and other agents query these at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientColors {
     /// The client's default foreground color.
     pub foreground: Rgb,
     /// The client's default background color.
     pub background: Rgb,
+}
+
+impl ClientColors {
+    /// Whether these are a dark theme's: the background is nearer black than
+    /// white by its (gamma-encoded, Rec. 709) luma. What a program that asked
+    /// to hear about the color scheme is told (`CSI ? 997 ; 1 n` for dark,
+    /// `; 2 n` for light).
+    pub fn is_dark(&self) -> bool {
+        let Rgb { r, g, b } = self.background;
+        2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b) < 10_000 * 255 / 2
+    }
 }
 
 /// First frame on every connection, sent by **both** ends.
@@ -155,4 +168,23 @@ pub struct Exited {
     /// A short human-readable reason, when the session has one to offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_background_is_dark_when_it_is_nearer_black() {
+        let on = |r, g, b| ClientColors {
+            foreground: Rgb { r: 0x80, g: 0x80, b: 0x80 },
+            background: Rgb { r, g, b },
+        };
+        for (r, g, b) in [(0, 0, 0), (0x1e, 0x23, 0x30), (0x00, 0x2b, 0x36), (0x7f, 0x7f, 0x7f), (0, 0, 0xff)] {
+            assert!(on(r, g, b).is_dark(), "{r},{g},{b}");
+        }
+        for (r, g, b) in [(0xff, 0xff, 0xff), (0xfd, 0xf6, 0xe3), (0x80, 0x80, 0x80), (0, 0xff, 0)] {
+            assert!(!on(r, g, b).is_dark(), "{r},{g},{b}");
+        }
+    }
 }
