@@ -54,6 +54,9 @@ impl W {
             ]);
         });
         h.focus_window();
+        // Only an active window is told of its focus changing.
+        h.cx.update(|window, _| window.activate_window());
+        h.cx.run_until_parked();
         h.take_calls();
         W { h, now, hub }
     }
@@ -85,6 +88,152 @@ impl W {
     fn drawn(&mut self, selector: &'static str) -> bool {
         self.h.cx.debug_bounds(selector).is_some()
     }
+
+    /// Whether the keyboard is in the Documentation's `part`, and it knows.
+    fn has_keys(&mut self, part: DocsKeys) -> bool {
+        self.update(|w, window, cx| docs_has_keys(w, part, window, cx))
+    }
+
+    /// Open the README and put the cursor in it.
+    fn write_in_the_readme(&mut self) {
+        self.update(|w, window, cx| {
+            w.docs.clone().unwrap().update(cx, |v, cx| v.open_doc("README.md", window, cx));
+        });
+        self.settle();
+        self.update(|w, window, cx| {
+            let editor = w.docs.as_ref().unwrap().read(cx).doc_editor().expect("the editor shows");
+            editor.update(cx, |e, cx| e.focus_at(true, window, cx));
+        });
+        self.settle();
+        assert!(self.has_keys(DocsKeys::Document));
+    }
+}
+
+/// Whether the keyboard is in `part` of `w`'s Documentation, and it knows.
+pub(super) fn docs_has_keys(w: &ShelbiWindow, part: DocsKeys, window: &Window, cx: &App) -> bool {
+    let docs = w.docs.as_ref().expect("the docs").read(cx);
+    let handle = match part {
+        DocsKeys::Search => docs.search_focus(cx),
+        DocsKeys::Tree => docs.focus_handle().clone(),
+        DocsKeys::Document => match docs.doc_editor() {
+            Some(editor) => gpui::Focusable::focus_handle(editor.read(cx), cx),
+            None => return false,
+        },
+    };
+    handle.is_focused(window) && docs.keys() == part
+}
+
+/// Clicking Documentation, ⌘D and the palette's Documentation each start in
+/// Search: on the first open, while it's still reading its tree, on later
+/// ones, and on one already showing.
+#[gpui::test]
+fn opening_the_docs_starts_in_search(cx: &mut TestAppContext) {
+    let chord = if crate::keys::MAC { "cmd-d" } else { "ctrl-shift-d" };
+    for how in ["click", "chord", "palette"] {
+        let mut w = W::open(cx);
+        w.update(|w, _, _| w.tap = None);
+        w.settle();
+        let open = |w: &mut W| match how {
+            "click" => w.h.click_selector("sidebar-nav-Documentation"),
+            "chord" => w.h.key(chord),
+            _ => {
+                w.h.key("ctrl-space");
+                w.h.draw();
+                let label = w.h.palette_label("view:docs");
+                w.h.cx.simulate_input(&label);
+                w.h.draw();
+                let (selected, at) = w.h.palette_position("view:docs");
+                for _ in selected..at {
+                    w.h.key("down");
+                }
+                w.h.key("enter");
+            }
+        };
+        open(&mut w);
+        assert_eq!(w.read(|w, _| w.client.view().clone()), View::Docs, "{how}");
+        // On its way in, and landed.
+        w.h.draw();
+        assert!(w.has_keys(DocsKeys::Search), "{how}: pushing in");
+        w.settle();
+        assert!(w.has_keys(DocsKeys::Search), "{how}: first open");
+        w.h.cx.simulate_input("aware");
+        w.settle();
+        assert!(w.drawn("docs-row-Plans/awareness-v2.md") && !w.drawn("docs-row-README.md"), "{how}");
+        w.h.key("escape");
+        w.h.key("escape");
+        w.settle();
+        assert_eq!(w.read(|w, _| w.client.view().clone()), View::Issues, "{how}: back");
+        w.h.focus_window();
+        open(&mut w);
+        w.settle();
+        assert!(w.has_keys(DocsKeys::Search), "{how}: again");
+        if how != "click" {
+            w.write_in_the_readme();
+            open(&mut w);
+            w.settle();
+            assert!(w.has_keys(DocsKeys::Search), "{how}: while it shows");
+        }
+    }
+}
+
+/// The docs still being read hold the keyboard at the tree, then Search has
+/// it, unless something else took it meanwhile.
+#[gpui::test]
+fn search_takes_the_keyboard_once_the_docs_are_read(cx: &mut TestAppContext) {
+    for palette in [false, true] {
+        let mut w = W::open(cx);
+        w.settle();
+        w.update(|w, window, cx| {
+            w.perform(HostCall::ShowView(View::Docs), window, cx);
+            let docs = w.docs.clone().unwrap();
+            // Before any answer: nothing has run since.
+            assert!(docs.read(cx).focus_handle().is_focused(window));
+            if palette {
+                w.open_palette(window, cx);
+            }
+        });
+        w.settle();
+        if palette {
+            assert!(!w.has_keys(DocsKeys::Search), "the palette keeps it");
+            w.h.key("escape");
+            w.settle();
+        }
+        assert!(w.has_keys(DocsKeys::Search), "palette: {palette}");
+    }
+}
+
+/// The palette, Settings and a dialog give the keyboard back to the part of
+/// the Documentation that had it.
+#[gpui::test]
+fn what_opens_over_the_docs_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.update(|w, _, _| w.tap = None);
+    w.show_docs();
+    for part in [DocsKeys::Search, DocsKeys::Tree, DocsKeys::Document] {
+        match part {
+            DocsKeys::Search => {}
+            DocsKeys::Tree => w.update(|w, window, cx| w.focus_sidebar(window, cx)),
+            DocsKeys::Document => w.write_in_the_readme(),
+        }
+        w.settle();
+        assert!(w.has_keys(part), "{part:?}");
+        w.h.key("ctrl-space");
+        w.settle();
+        assert!(w.h.overlay_open());
+        w.h.key("escape");
+        w.settle();
+        assert!(!w.h.overlay_open() && w.has_keys(part), "{part:?}: the palette");
+        w.update(|w, window, cx| w.open_feedback(window, cx));
+        w.settle();
+        w.update(|w, window, cx| w.close_feedback(window, cx));
+        w.settle();
+        assert!(w.has_keys(part), "{part:?}: a dialog");
+        w.update(|w, window, cx| w.open_settings(None, window, cx));
+        w.settle();
+        w.update(|w, window, cx| w.leave_settings(window, cx));
+        w.settle();
+        assert!(w.has_keys(part), "{part:?}: Settings");
+    }
 }
 
 #[gpui::test]
@@ -113,9 +262,7 @@ fn showing_the_docs_pushes_its_tree_and_back_pops_it(cx: &mut TestAppContext) {
         assert!(!w.drawn("sidebar"), "{leave}: the app sidebar is out of the column");
         assert_eq!(w.h.cx.debug_bounds("leading-column").unwrap().size.width, column_w);
         assert!(w.drawn("docs-main") && w.drawn("docs-row-Plans"), "{leave}");
-        // The tree has the keys.
-        let focus = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).focus_handle().clone());
-        assert!(w.h.cx.update(|window, _| focus.is_focused(window)), "{leave}");
+        assert!(w.has_keys(DocsKeys::Search), "{leave}");
         w.h.key("down");
         let selected = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).tree().selected_path().map(str::to_string));
         assert_eq!(selected.as_deref(), Some("Plans/Archive"), "{leave}");
@@ -150,7 +297,7 @@ fn leaving_the_docs_stops_its_reads_and_its_state_is_remembered(cx: &mut TestApp
     // A Documentation built from a saved state opens where it was left.
     w.update(|w, _, _| {
         w.docs = None;
-        w.docs_saved = (vec!["Plans".into(), "Plans/Archive".into()], Some("Plans/Archive/old.md".into()));
+        w.docs_saved = (vec!["Plans".into(), "Plans/Archive".into()], Some("Plans/Archive/old.md".into()), DocsKeys::Tree);
     });
     w.show_docs();
     let open = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).open_path().map(str::to_string));
@@ -175,6 +322,7 @@ fn the_first_run_asks_where_the_docs_live_then_sets_them_up(cx: &mut TestAppCont
     }
     // The intro, then the question: nothing set up on the way.
     assert!(w.drawn("docs-setup-intro"));
+    assert!(w.has_keys(DocsKeys::Tree), "there is no Search to start in");
     w.h.click_selector("docs-setup-get-started");
     w.settle();
     assert!(w.drawn("docs-setup-choose") && w.drawn("docs-setup-branch") && w.drawn("docs-setup-folder"));

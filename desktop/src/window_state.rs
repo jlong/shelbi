@@ -588,6 +588,18 @@ pub struct ProjectViewState {
     /// The Documentation's open document (`wiki_doc` in an older file).
     #[serde(alias = "wiki_doc")]
     pub docs_document: Option<String>,
+    /// Which part of the Documentation had the keyboard last.
+    pub docs_keys: DocsKeys,
+}
+
+/// The parts of the Documentation that take the keyboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocsKeys {
+    Search,
+    #[default]
+    Tree,
+    Document,
 }
 
 impl ProjectViewState {
@@ -1154,6 +1166,7 @@ mod tests {
             collapsed_sections: vec!["queued".into()],
             docs_expanded: vec!["Plans".into(), "Plans/Archive".into()],
             docs_document: Some("Plans/a.md".into()),
+            docs_keys: DocsKeys::Document,
         };
         write_json(&path, &view).unwrap();
         assert_eq!(load_json::<ProjectViewState>(&path), view);

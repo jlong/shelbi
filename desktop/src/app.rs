@@ -175,7 +175,7 @@ use crate::views::workspace::{WorkspaceDeps, WorkspaceEvent, WorkspaceView};
 use crate::views::settings::{SettingsEvent, SettingsView};
 use crate::views::settings_nav::{self, PageLook, PageSet, SettingsNav, SettingsPage};
 use crate::views::sidebar::{self, SidebarEvent, SidebarHost, SidebarProps};
-use crate::window_state::{self, DisplayRef, Frame, LaunchWindow, ProjectViewState, WindowSession, WindowState};
+use crate::window_state::{self, DisplayRef, DocsKeys, Frame, LaunchWindow, ProjectViewState, WindowSession, WindowState};
 use crate::theme::style::{Type, Typography};
 
 actions!(
@@ -1964,7 +1964,7 @@ pub struct ShelbiWindow {
     docs_return: Option<View>,
     /// Where the project's Documentation was left (its open folders and document),
     /// for the Documentation built next.
-    docs_saved: (Vec<String>, Option<String>),
+    docs_saved: (Vec<String>, Option<String>, DocsKeys),
     /// The open overlay (palette or dialog), mirrored in `client.overlay()`.
     overlay: Option<ActiveOverlay>,
     palette_inputs: PaletteInputs,
@@ -2008,6 +2008,9 @@ pub struct ShelbiWindow {
     /// A tab switch is showing the tab's view: its panes keep the focus
     /// they had, where a pick in the sidebar would focus the main pane.
     switch_showing: bool,
+    /// The view being shown is one the window goes back to
+    /// ([`Self::show_again`]), not one just picked.
+    showing_again: bool,
     pending_rows: Option<PendingRows>,
     /// Test seam: the blocking review work (resolve, load, the content
     /// sessions) in place of the live one over [`Self::project_handle`]
@@ -3658,7 +3661,7 @@ impl ShelbiWindow {
             changelog: None,
             docs: None,
             docs_return: None,
-            docs_saved: (Vec::new(), None),
+            docs_saved: Default::default(),
             overlay: None,
             palette_inputs: PaletteInputs::default(),
             _palette_poll: None,
@@ -3677,6 +3680,7 @@ impl ShelbiWindow {
             quiet_review: None,
             switch_hold: None,
             switch_showing: false,
+            showing_again: false,
             pending_rows: None,
             review_ops: None,
             decisions: ReviewDecisions::default(),
@@ -4862,7 +4866,7 @@ impl ShelbiWindow {
             docs.update(cx, |w, _| w.hide());
         }
         self.docs_return = None;
-        self.docs_saved = (Vec::new(), None);
+        self.docs_saved = Default::default();
         self._view_subscriptions.clear();
         self.set_route(Route::View);
         self.workspace_return = None;
@@ -4914,6 +4918,10 @@ impl ShelbiWindow {
                 Some(w) => w.read(cx).open_path().map(str::to_string),
                 None => self.docs_saved.1.clone(),
             },
+            docs_keys: match &self.docs {
+                Some(w) => w.read(cx).keys(),
+                None => self.docs_saved.2,
+            },
         };
         Some((self.project_handle.key().clone(), state))
     }
@@ -4955,7 +4963,7 @@ impl ShelbiWindow {
             self.client.focus_main();
         }
         self.workspace_return = saved.workspace_return.as_deref().map(View::from_view_id);
-        self.docs_saved = (saved.docs_expanded, saved.docs_document);
+        self.docs_saved = (saved.docs_expanded, saved.docs_document, saved.docs_keys);
         self.pending_workflow_filter = saved.workflow_filter;
         self.collapsed_sections = saved
             .collapsed_sections
@@ -5574,6 +5582,14 @@ impl ShelbiWindow {
                     self.focus_main_pane();
                 }
                 self.focus_main_view(window, cx);
+                // Opening the Documentation (or ⌘D on it) starts in its
+                // Search; going back to it leaves the keyboard where it was.
+                let picked = !self.switch_showing && !self.showing_again && !self.renaming();
+                if picked && matches!(self.client.view(), View::Docs) {
+                    if let Some(docs) = self.docs.clone() {
+                        docs.update(cx, |w, cx| w.focus_search(window, cx));
+                    }
+                }
             }
             HostCall::IssueCommand(kind) => {
                 let issues = self.ensure_issues(window, cx);
@@ -6527,12 +6543,10 @@ impl ShelbiWindow {
             self.review_loader.cancel(&task);
         }
         self.set_route(Route::View);
-        if !self.collapsed {
-            self.client.focus_sidebar();
-            self.focus_handle.focus(window, cx);
-        } else {
+        if self.collapsed {
             self.focus_main_view(window, cx);
         }
+        self.keys_after_leaving(window, cx);
         cx.notify();
     }
 
@@ -6668,12 +6682,9 @@ impl ShelbiWindow {
         }
         let view = self.review_return_view(cx);
         if !self.tapped_return(&view, window, cx) {
-            self.perform(HostCall::ShowView(view), window, cx);
+            self.show_again(view, window, cx);
         }
-        if !self.collapsed {
-            self.client.focus_sidebar();
-            self.focus_handle.focus(window, cx);
-        }
+        self.keys_after_leaving(window, cx);
         cx.notify();
     }
 
@@ -6701,12 +6712,9 @@ impl ShelbiWindow {
         }
         let view = self.workspace_return.take().unwrap_or_else(View::default_for_project);
         if !self.tapped_return(&view, window, cx) {
-            self.perform(HostCall::ShowView(view), window, cx);
+            self.show_again(view, window, cx);
         }
-        if !self.collapsed {
-            self.client.focus_sidebar();
-            self.focus_handle.focus(window, cx);
-        }
+        self.keys_after_leaving(window, cx);
         cx.notify();
     }
 
@@ -6719,13 +6727,32 @@ impl ShelbiWindow {
         }
         let view = self.docs_return.take().unwrap_or_else(View::default_for_project);
         if !self.tapped_return(&view, window, cx) {
-            self.perform(HostCall::ShowView(view), window, cx);
+            self.show_again(view, window, cx);
         }
-        if !self.collapsed {
+        self.keys_after_leaving(window, cx);
+        cx.notify();
+    }
+
+    /// Show `view` as the one the window goes back to: what had the keyboard
+    /// in it has it again.
+    fn show_again(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.showing_again = true;
+        self.perform(HostCall::ShowView(view), window, cx);
+        self.showing_again = false;
+    }
+
+    /// Where the keyboard lands when a panel or a page is left for the view
+    /// under it: the sidebar coming back into its column, on that view's row.
+    /// The Documentation has its tree there instead, and takes the keyboard
+    /// back where it was.
+    fn keys_after_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.client.view(), View::Docs) {
+            self.client.focus_main();
+            self.focus_main_view(window, cx);
+        } else if !self.collapsed {
             self.client.focus_sidebar();
             self.focus_handle.focus(window, cx);
         }
-        cx.notify();
     }
 
     /// Under the test tap, leaving a review records the view it returns to
@@ -7173,12 +7200,13 @@ impl ShelbiWindow {
             return docs.clone();
         }
         let project = self.project_handle.clone();
-        let (expanded, open) = std::mem::take(&mut self.docs_saved);
+        let (expanded, open, keys) = std::mem::take(&mut self.docs_saved);
         let (clock, reduce_motion) = (self.clock.clone(), self.reduce_motion.clone());
         let docs = cx.new(|cx| {
             let mut docs = DocsView::new(&project, expanded, open, window, cx);
             // Its chip and folds run on the window's clock, as the sidebar's.
             docs.set_motion(clock, reduce_motion);
+            docs.set_keys(keys);
             docs
         });
         let sub = cx.subscribe_in(&docs, window, |this, _, ev: &DocsEvent, window, cx| match ev {
@@ -7203,8 +7231,15 @@ impl ShelbiWindow {
     /// folders opened): the palette's docs result, a `docs:` link.
     fn open_doc(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let docs = self.ensure_docs(window, cx);
-        docs.update(cx, |w, cx| w.open_at(&path, window, cx));
-        self.perform(HostCall::ShowView(View::Docs), window, cx);
+        let renaming = self.renaming();
+        docs.update(cx, |w, cx| {
+            w.open_at(&path, window, cx);
+            // The keyboard goes to its row, not to Search: it's found.
+            if !renaming {
+                w.focus_tree(window, cx);
+            }
+        });
+        self.show_again(View::Docs, window, cx);
     }
 
     /// Show task `id`'s detail: route to the board and open it there.
@@ -7338,10 +7373,10 @@ impl ShelbiWindow {
                     changelog.update(cx, |v, _| v.request_focus());
                 }
             }
-            // The document reads; the tree beside it takes the keys.
+            // Whichever part had them: its Search, tree or document.
             View::Docs if self.docs.is_some() => {
-                if let Some(docs) = &self.docs {
-                    window.focus(&docs.read(cx).focus_handle().clone(), cx);
+                if let Some(docs) = self.docs.clone() {
+                    docs.update(cx, |w, cx| w.take_keys(window, cx));
                 }
             }
             view if is_chat(view) && self.onboarding.is_some() => {
@@ -8272,12 +8307,9 @@ impl ShelbiWindow {
         }
         let view = self.client.view().clone();
         if !self.tapped_return(&view, window, cx) {
-            self.perform(HostCall::ShowView(view), window, cx);
+            self.show_again(view, window, cx);
         }
-        if !self.collapsed {
-            self.client.focus_sidebar();
-            self.focus_handle.focus(window, cx);
-        }
+        self.keys_after_leaving(window, cx);
         cx.notify();
     }
 

@@ -30,6 +30,15 @@
 //! Delete; the filter box narrows the rows. The open folders and the open
 //! document are kept per project (the window's view state).
 //!
+//! Opening the Documentation puts the keyboard in Search
+//! ([`DocsView::focus_search`]), which walks the tree too: ↑ ↓ move the
+//! selection, Return opens it (or opens and closes a folder; it never
+//! renames), ← → close and open folders while Search is empty, Esc clears
+//! the text, then goes back, F2 renames and ⇧⌘N makes a folder. Every other
+//! key edits the text, so nothing typed there deletes a document. Coming
+//! back to a Documentation that was showing gives the keyboard to whichever
+//! part had it ([`DocsView::take_keys`]).
+//!
 //! Every read and write goes to the hub's docs service through the window's
 //! link ([`shelbi_app::docs::ask`]): this machine's hub, or the far one for a
 //! remote project tab. While the Documentation shows, its pushed changes
@@ -61,9 +70,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity, EventEmitter, Focusable,
-    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Task, Window,
+    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Subscription, Task, Window,
 };
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight, MoveUp};
 use shelbi_app::settings::store::Store;
 use shelbi_app::settings::docs::{self as wk, Ask, Tone};
 use shelbi_app::source::ProjectHandle;
@@ -80,6 +89,7 @@ use crate::theme::fold::{self, Folds};
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, ROW_RADIUS};
 use crate::theme::Theme;
+use crate::window_state::DocsKeys;
 
 #[path = "docs_document.rs"]
 pub mod doc;
@@ -128,7 +138,7 @@ impl gpui::Global for DocsPorts {}
 /// What the Documentation asks of the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocsEvent {
-    /// The ‹ button, or Esc in the tree: back to the view it was opened over.
+    /// The ‹ button, or Esc in the tree or an empty Search: back to the view it was opened over.
     Back,
     /// The header's Toggle sidebar.
     Collapse,
@@ -153,6 +163,8 @@ struct Rename {
     error: Option<String>,
     /// A document just made: what's typed is its title, which names its file.
     titles: bool,
+    /// Asked for from Search, which has the keyboard again after.
+    from_search: bool,
     _sub: Subscription,
 }
 
@@ -199,6 +211,13 @@ impl Render for DocsDragGhost {
 /// set-up form, for one project.
 pub struct DocsView {
     focus: FocusHandle,
+    /// Which part had the keyboard last: where it goes back to.
+    keys: DocsKeys,
+    /// The part in `keys` isn't there yet (the docs or the document are
+    /// still being read): the tree holds the keyboard for it.
+    keys_wait: bool,
+    /// The tree's scroll.
+    scroll: ScrollHandle,
     ask: Ask,
     /// The project's config (the set-up writes its `docs:` block).
     store: Store,
@@ -325,26 +344,33 @@ impl DocsView {
     /// A Documentation that asks `ask` (a test's fake hub) and follows nothing.
     pub fn with_ask(ask: Ask, store: Store, local: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        let mut subs = vec![cx.subscribe_in(&filter, window, |this, input, event: &InputEvent, window, cx| {
+        let mut subs = vec![cx.subscribe_in(&filter, window, |this, input, event: &InputEvent, _, cx| {
             match event {
                 InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
                     this.tree.set_filter(text);
+                    this.tree.select_first_match();
+                    this.scroll_to_selected();
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => {
-                    // Return in the filter opens the first match.
-                    this.focus.focus(window, cx);
-                    this.activate(window, cx);
-                }
-                _ => {}
+                InputEvent::Focus => this.took_keys(DocsKeys::Search),
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {}
             }
         })];
+        let focus = cx.focus_handle();
+        subs.push(cx.on_focus(&focus, window, |this, _, _| {
+            if !this.keys_wait {
+                this.took_keys(DocsKeys::Tree);
+            }
+        }));
         // ⌘+ ⌘− ⌘0 and Settings' terminal font size resize the open
         // document as they do the terminals.
         subs.push(cx.observe_global::<TerminalSettings>(|this, cx| this.apply_body_size(cx)));
         DocsView {
-            focus: cx.focus_handle(),
+            focus,
+            keys: DocsKeys::default(),
+            keys_wait: false,
+            scroll: ScrollHandle::new(),
             ask,
             store,
             local,
@@ -477,6 +503,132 @@ impl DocsView {
     #[cfg(test)]
     pub fn rename_input(&self) -> Option<Entity<InputState>> {
         self.rename.as_ref().map(|r| r.input.clone())
+    }
+
+    // --- the keyboard --------------------------------------------------------
+
+    /// Search's focus.
+    #[cfg(test)]
+    pub fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.filter.read(cx).focus_handle(cx)
+    }
+
+    /// Which part had the keyboard last.
+    pub fn keys(&self) -> DocsKeys {
+        self.keys
+    }
+
+    /// The part the keyboard goes to when the window hands it over
+    /// ([`Self::take_keys`]): where the project was left.
+    pub fn set_keys(&mut self, keys: DocsKeys) {
+        self.keys = keys;
+    }
+
+    fn took_keys(&mut self, keys: DocsKeys) {
+        self.keys = keys;
+        self.keys_wait = false;
+    }
+
+    /// The tree is used while it holds the keyboard for the document the
+    /// project was left in: it keeps it.
+    fn keep_keys_in_tree(&mut self) {
+        if self.keys_wait && self.keys == DocsKeys::Document {
+            self.took_keys(DocsKeys::Tree);
+        }
+    }
+
+    fn is_set_up(&self) -> bool {
+        matches!(&self.status, Some(Ok(s)) if s.set_up)
+    }
+
+    /// The Documentation was opened: the keyboard goes to Search, its text
+    /// selected so typing replaces it. A project without docs has no Search
+    /// (the tree keeps the keyboard), and one whose docs are still being
+    /// read gets it once they're in.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys = DocsKeys::Search;
+        self.keys_wait = !self.is_set_up();
+        if self.keys_wait {
+            self.focus.focus(window, cx);
+            self.settle_keys(window, cx);
+            return;
+        }
+        self.filter.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The keyboard goes to the tree.
+    pub fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.took_keys(DocsKeys::Tree);
+        self.focus.focus(window, cx);
+    }
+
+    /// The keyboard comes back to the Documentation (the palette or a dialog
+    /// closed, a tab was switched to): the part that had it takes it, as it
+    /// was left.
+    pub fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A field over a row or in the document already has it.
+        let renaming = self.rename.as_ref().is_some_and(|r| r.input.read(cx).focus_handle(cx).is_focused(window));
+        if renaming || self.document_focus(cx).is_some_and(|f| f.contains_focused(window, cx)) {
+            return;
+        }
+        let part = match self.keys {
+            DocsKeys::Search => self.is_set_up().then(|| self.filter.read(cx).focus_handle(cx)),
+            DocsKeys::Tree => Some(self.focus.clone()),
+            DocsKeys::Document => self.document_focus(cx),
+        };
+        self.keys_wait = part.is_none();
+        window.focus(&part.unwrap_or_else(|| self.focus.clone()), cx);
+        self.settle_keys(window, cx);
+    }
+
+    /// The open document's editor, while it shows.
+    fn document_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let pane = self.pane.as_ref().filter(|_| self.conflict.is_none() && self.is_set_up())?;
+        Some(pane.editor.read(cx).focus_handle(cx))
+    }
+
+    /// Something was read: the part the tree holds the keyboard for takes it
+    /// if it's there now, unless the keyboard went elsewhere meanwhile. One
+    /// that isn't coming leaves it with the tree.
+    fn settle_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.keys_wait || !matches!(self.status, Some(Ok(_))) {
+            return;
+        }
+        let coming = self.is_set_up()
+            && match self.keys {
+                DocsKeys::Document => self.conflict.is_none() && self.open.is_some() && !matches!(self.doc, Some(Err(_))),
+                DocsKeys::Search | DocsKeys::Tree => true,
+            };
+        if !coming {
+            return self.took_keys(DocsKeys::Tree);
+        }
+        if self.keys == DocsKeys::Document && self.pane.is_none() {
+            return;
+        }
+        self.keys_wait = false;
+        if self.focus.is_focused(window) {
+            self.take_keys(window, cx);
+        }
+    }
+
+    /// Scroll the tree so the selected row shows. The rows are all
+    /// [`ROW_H`] tall.
+    fn scroll_to_selected(&self) {
+        let Some(ix) = self.tree.selected_index() else {
+            return;
+        };
+        let (top, height) = (px(ROW_H * ix as f32), self.scroll.bounds().size.height);
+        let mut offset = self.scroll.offset();
+        if top + offset.y < px(0.0) {
+            offset.y = -top;
+        } else if top + px(ROW_H) + offset.y > height {
+            offset.y = height - top - px(ROW_H);
+        }
+        self.scroll.set_offset(offset);
     }
 
     /// The Documentation is shown: read the status and the tree, follow the hub's
@@ -661,6 +813,7 @@ impl DocsView {
             }
             this.conflict_status_landed();
             this.apply_image_base(cx);
+            this.settle_keys(window, cx);
             let set_up = matches!(&this.status, Some(Ok(s)) if s.set_up);
             if set_up && (!was_set_up || !this.tree.is_loaded()) {
                 this.read_tree(window, cx);
@@ -712,6 +865,11 @@ impl DocsView {
         }
         if let Some(path) = self.rename_when_shown.take() {
             if self.tree.select_path(&path) {
+                // What's in Search would leave the new row, and its name's
+                // field, out.
+                if self.tree.selected_index().is_none() {
+                    self.clear_filter(window, cx);
+                }
                 self.begin_rename(&path, window, cx);
                 let titles = self.tree.node(&path).is_some_and(|n| n.kind == NodeKind::Document);
                 if let Some(rename) = self.rename.as_mut() {
@@ -723,6 +881,7 @@ impl DocsView {
         if let Some(path) = self.open.clone().filter(|p| self.tree.node(p).is_none()) {
             self.find_open(path, first, window, cx);
         }
+        self.settle_keys(window, cx);
         cx.notify();
     }
 
@@ -799,6 +958,7 @@ impl DocsView {
                 DocsReply::Failed(f) => this.doc = Some(Err(f.message)),
                 other => this.doc = Some(Err(format!("the hub answered {other:?}"))),
             }
+            this.settle_keys(window, cx);
         });
     }
 
@@ -851,7 +1011,7 @@ impl DocsView {
             return;
         };
         if row.is_folder() {
-            self.fold(DocsTree::toggle);
+            self.fold(DocsTree::toggle_shown);
             cx.emit(DocsEvent::Remember);
         } else {
             self.open_doc(&row.path, window, cx);
@@ -863,6 +1023,7 @@ impl DocsView {
     pub fn open_doc(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Picking a document leaves the inspector.
         self.conflict = None;
+        self.keep_keys_in_tree();
         if self.open.as_deref() != Some(path) {
             // What's typed in the one open now saves first.
             self.flush_save(window, cx);
@@ -925,6 +1086,7 @@ impl DocsView {
         };
         self.menu = None;
         let draft = edit::rename_draft(node);
+        let from_search = self.filter.read(cx).focus_handle(cx).is_focused(window);
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |s, cx| {
             s.set_value(draft, window, cx);
@@ -941,6 +1103,7 @@ impl DocsView {
             input,
             error: None,
             titles: false,
+            from_search,
             _sub: sub,
         });
         cx.notify();
@@ -1027,8 +1190,16 @@ impl DocsView {
 
     /// Close the rename (Esc keeps the old name).
     pub fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.take().is_some() {
-            self.focus.focus(window, cx);
+        if let Some(rename) = self.rename.take() {
+            // Back where it was asked for. A field left for something else
+            // (a click in the document) has already lost the keyboard.
+            if rename.input.read(cx).focus_handle(cx).is_focused(window) {
+                if rename.from_search {
+                    self.filter.update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    self.focus.focus(window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -1413,8 +1584,8 @@ impl TreeKey {
 }
 
 impl DocsView {
-    /// A key while the tree (not a field) has focus. Returns whether it took
-    /// it.
+    /// A key while the tree has focus, or one Search hands it. Returns
+    /// whether it took it.
     pub fn key(&mut self, key: TreeKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.menu.is_some() {
             if key == TreeKey::Escape {
@@ -1425,10 +1596,15 @@ impl DocsView {
         }
         let selected = self.tree.selected_path().map(str::to_string);
         match key {
-            TreeKey::Up => self.tree.move_up(),
-            TreeKey::Down => self.tree.move_down(),
-            TreeKey::First => self.tree.move_to_first(),
-            TreeKey::Last => self.tree.move_to_last(),
+            TreeKey::Up | TreeKey::Down | TreeKey::First | TreeKey::Last => {
+                match key {
+                    TreeKey::Up => self.tree.move_up(),
+                    TreeKey::Down => self.tree.move_down(),
+                    TreeKey::First => self.tree.move_to_first(),
+                    _ => self.tree.move_to_last(),
+                }
+                self.scroll_to_selected();
+            }
             TreeKey::Collapse => {
                 self.fold(DocsTree::collapse);
                 cx.emit(DocsEvent::Remember);
@@ -1482,12 +1658,19 @@ impl DocsView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // A field (the filter, a rename) takes its own keys.
-        if !self.focus.is_focused(window) {
+        // A field (Search, a rename) takes its own keys. Search leaves the
+        // tree two it has no use for, and hands it others as the field's
+        // actions ([`Self::render_filter`]).
+        let in_search = self.filter.read(cx).focus_handle(cx).is_focused(window);
+        if !in_search && !self.focus.is_focused(window) {
             return;
         }
         let m = &event.keystroke.modifiers;
         if let Some(key) = TreeKey::of(&event.keystroke.key, m.secondary(), m.shift, m.alt || (m.control && cfg!(target_os = "macos"))) {
+            if in_search && !matches!(key, TreeKey::Rename | TreeKey::NewFolder) {
+                return;
+            }
+            self.keep_keys_in_tree();
             if self.key(key, window, cx) {
                 cx.stop_propagation();
             }
@@ -1611,12 +1794,35 @@ impl DocsView {
                         )))
                     })
                     .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        if this.tree.filter().is_empty() {
-                            this.focus.focus(window, cx);
-                        } else {
-                            this.clear_filter(window, cx);
-                        }
+                        this.key(TreeKey::Escape, window, cx);
                         cx.stop_propagation();
+                    }))
+                    // Opens or folds, never renames as the tree's Enter can,
+                    // and the keyboard stays.
+                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                        this.activate(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                        this.key(TreeKey::Up, window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        this.key(TreeKey::Down, window, cx);
+                        cx.stop_propagation();
+                    }))
+                    // With text, ← and → are the cursor's.
+                    .capture_action(cx.listener(|this, _: &MoveLeft, window, cx| {
+                        if this.tree.filter().is_empty() {
+                            this.key(TreeKey::Collapse, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
+                        if this.tree.filter().is_empty() {
+                            this.key(TreeKey::Expand, window, cx);
+                            cx.stop_propagation();
+                        }
                     })),
             )
             .into_any_element()
@@ -2204,6 +2410,7 @@ impl Render for DocsView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
                         .relative()
                         .pb(px(8.0))
                         .child(motion::origin_probe(&self.track))
@@ -2939,6 +3146,199 @@ pub(crate) mod tests {
         t.keys("escape");
         assert_eq!(t.read(|v| v.tree.filter().to_string()), "");
         assert!(t.titles().len() > 3);
+    }
+
+    impl T {
+        /// Open the Documentation as the window does: the keyboard in Search.
+        fn search(&mut self) {
+            self.update(|v, window, cx| v.focus_search(window, cx));
+            self.draw();
+            assert!(self.in_search());
+        }
+
+        fn in_search(&mut self) -> bool {
+            let filter = self.read(|v| v.filter.clone());
+            self.cx.update(|window, cx| filter.read(cx).focus_handle(cx).is_focused(window))
+        }
+
+        fn searched(&mut self) -> String {
+            let filter = self.read(|v| v.filter.clone());
+            filter.read_with(&self.cx, |s, _| s.value().to_string())
+        }
+
+        fn open_path(&mut self) -> Option<String> {
+            self.read(|v| v.open_path().map(str::to_string))
+        }
+    }
+
+    #[gpui::test]
+    fn arrows_in_search_walk_the_rows_and_typing_goes_on(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.search();
+        t.keys("down down");
+        assert_eq!(t.selected().as_deref(), Some("Plans/awareness-v2.md"));
+        t.keys("up");
+        assert_eq!(t.selected().as_deref(), Some("Plans/Archive"));
+        assert_eq!(t.open_path(), None, "moving only selects");
+        // Typing selects the first match, not the folder shown over it.
+        t.cx.simulate_input("plan");
+        assert_eq!(t.titles(), ["Plans", "Archive", "Old plan"]);
+        assert_eq!(t.selected().as_deref(), Some("Plans"), "a folder that matches is one");
+        t.cx.simulate_input("x");
+        t.keys("backspace backspace backspace backspace backspace");
+        t.cx.simulate_input("awa");
+        assert_eq!(t.titles(), ["Plans", "Awareness v2"]);
+        assert_eq!(t.selected().as_deref(), Some("Plans/awareness-v2.md"));
+        // The rows move under the cursor, which stays where it is.
+        t.keys("left up");
+        assert_eq!(t.selected().as_deref(), Some("Plans"));
+        t.keys("down down");
+        assert_eq!(t.selected().as_deref(), Some("Plans/awareness-v2.md"));
+        t.cx.simulate_input("x");
+        assert_eq!(t.searched(), "awxa");
+        assert!(t.in_search());
+    }
+
+    #[gpui::test]
+    fn arrows_scroll_the_selected_row_into_view(cx: &mut TestAppContext) {
+        let mut hub = FakeHub::sample();
+        for i in 0..80 {
+            hub.entries.insert(format!("n{i:02}.md"), (false, format!("Note {i:02}"), String::new()));
+        }
+        let mut t = T::open(cx, hub);
+        let shows = |t: &mut T, when: &str| {
+            t.draw();
+            let selected = t.selected().unwrap();
+            let (tree, row) = (t.bounds("docs-tree").unwrap(), t.bounds(&row_key(&selected)).unwrap());
+            assert!(row.top() >= tree.top() && row.bottom() <= tree.bottom(), "{when}: {selected} {row:?} in {tree:?}");
+        };
+        t.search();
+        for text in ["", "note"] {
+            t.cx.simulate_input(text);
+            t.draw();
+            t.keys(&["down"; 90].join(" "));
+            assert_eq!(t.selected().as_deref(), Some("n79.md"));
+            shows(&mut t, "down");
+            t.keys(&["up"; 90].join(" "));
+            shows(&mut t, "up");
+        }
+    }
+
+    #[gpui::test]
+    fn return_in_search_opens_or_folds_and_never_renames(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.search();
+        t.keys("enter");
+        assert_eq!(t.titles(), ["Plans", "Research", "Read me"]);
+        t.keys("enter down down enter");
+        assert_eq!(t.open_path().as_deref(), Some("Plans/awareness-v2.md"));
+        // On the document already open too.
+        t.keys("enter");
+        assert_eq!(t.read(|v| v.renaming().map(str::to_string)), None);
+        assert!(t.in_search());
+        t.keys("down");
+        assert_eq!(t.selected().as_deref(), Some("Plans/opencode-integration.md"));
+        // Typed, then Return: the match, under its closed folder.
+        t.cx.simulate_input("old");
+        t.keys("enter");
+        assert_eq!(t.open_path().as_deref(), Some("Plans/Archive/old.md"));
+        // A folder folds under the text too.
+        assert_eq!(t.searched(), "old");
+        t.keys("up enter");
+        assert_eq!(t.titles(), ["Plans", "Archive"]);
+        t.keys("enter");
+        assert_eq!(t.titles(), ["Plans", "Archive", "Old plan"]);
+        assert!(t.in_search());
+    }
+
+    #[gpui::test]
+    fn left_and_right_fold_only_while_search_is_empty(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.search();
+        t.keys("left");
+        assert_eq!(t.titles(), ["Plans", "Research", "Read me"]);
+        t.keys("right");
+        assert_eq!(t.titles().len(), 6);
+        t.cx.simulate_input("ab");
+        t.keys("left");
+        t.cx.simulate_input("x");
+        t.keys("right");
+        t.cx.simulate_input("y");
+        assert_eq!(t.searched(), "axby");
+        t.keys("escape");
+        assert_eq!(t.searched(), "");
+        assert_eq!(t.read(|v| v.expanded()), ["Plans", "Research"], "the text's ← → folded nothing");
+        assert!(t.in_search());
+    }
+
+    #[gpui::test]
+    fn search_renames_and_makes_a_folder_and_has_the_keys_again(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.search();
+        t.keys("down down f2");
+        assert_eq!(t.read(|v| v.renaming().map(str::to_string)).as_deref(), Some("Plans/awareness-v2.md"));
+        t.keys("escape");
+        assert!(t.in_search());
+        // A new folder shows whatever is typed, to be named.
+        t.cx.simulate_input("awa");
+        t.keys(if cfg!(target_os = "macos") { "cmd-shift-n" } else { "ctrl-shift-n" });
+        t.draw();
+        assert_eq!(t.read(|v| v.renaming().map(str::to_string)).as_deref(), Some("Plans/New Folder"));
+        assert!(t.drawn("docs-rename"));
+        t.cx.simulate_input("Notes");
+        t.keys("enter");
+        assert_eq!(t.selected().as_deref(), Some("Plans/Notes"));
+        assert!(t.in_search());
+    }
+
+    #[gpui::test]
+    fn no_key_in_search_deletes_or_undoes_a_delete(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.update(|v, window, cx| v.delete("README.md", window, cx));
+        t.search();
+        t.asked();
+        let edits = if cfg!(target_os = "macos") {
+            "delete cmd-backspace cmd-delete backspace space cmd-z"
+        } else {
+            "delete ctrl-backspace ctrl-delete backspace space ctrl-z"
+        };
+        for text in ["", "awa"] {
+            t.cx.simulate_input(text);
+            t.keys(edits);
+        }
+        let changed = |r: &DocsRequest| matches!(r, DocsRequest::Trash { .. } | DocsRequest::Untrash { .. });
+        assert!(!t.asked().iter().any(changed));
+        assert_eq!(t.open_path(), None, "Space opens nothing");
+        assert!(t.in_search());
+    }
+
+    #[gpui::test]
+    fn opening_again_selects_the_text_left_in_search(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.search();
+        t.cx.simulate_input("awa");
+        t.update(|v, window, cx| v.focus_tree(window, cx));
+        t.draw();
+        t.search();
+        assert_eq!(t.searched(), "awa");
+        t.cx.simulate_input("old");
+        assert_eq!(t.searched(), "old");
+    }
+
+    #[gpui::test]
+    fn a_click_in_the_document_ends_a_rename_and_keeps_the_keyboard(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.search();
+        t.cx.update(|window, _| window.activate_window());
+        t.keys("down down enter");
+        t.draw();
+        t.keys("f2");
+        t.draw();
+        t.click("docs-doc-column");
+        t.draw();
+        assert_eq!(t.read(|v| v.renaming().map(str::to_string)), None);
+        assert!(!t.in_search());
+        assert_eq!(t.read(|v| v.keys()), DocsKeys::Document);
     }
 
     /// Whether the chip rests on `row`: the `docs-selection` marker (a

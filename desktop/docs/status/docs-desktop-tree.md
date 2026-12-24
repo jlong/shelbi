@@ -5,7 +5,7 @@ Part of the Documentation (`Plans/docs.md` in the Shelbi ContextStore space).
 ```text
 ┌────────────────────────┬──────────────────────────────────────────────┐
 │ ‹  Documentation          ＋ 🗀 ◧ │  Plans › OpenCode integration                │
-│ 🔍 Filter               │ ──────────────────────────────────────────── │
+│ 🔍 Search               │ ──────────────────────────────────────────── │
 │ ▾ 🗀 Plans              │  # OpenCode integration                      │
 │ │   📄 Awareness v2     │                                              │
 │ │   📄 OpenCode integ…  │  ## Context                                  │
@@ -31,6 +31,15 @@ Part of the Documentation (`Plans/docs.md` in the Shelbi ContextStore space).
   under each parent's chevron, the folder's emoji from its
   `.contextstore/settings.yml` (`DocsNode.icon`) or the folder drawing (open
   or closed), the document drawing; the open document's row is marked.
+- **Keys in Search** (`docs-search-focus`): opening the Documentation (its nav
+  row, ⌘D, the palette; ⌘D again while it shows) puts the cursor in Search,
+  its text selected. ↑ ↓ move the selection and scroll it into view, Return
+  opens the document or folds the folder and stays in Search (it never
+  renames), ← → fold while Search is empty, Esc clears the text, then leaves,
+  F2 renames and ⇧⌘N makes a folder. Everything else edits the text. Typing
+  selects the first row that matches. Coming back (the palette, a dialog or
+  Settings closed, a tab switched) gives the keyboard to whichever of Search,
+  the tree and the document had it (`docs_keys` in `ProjectViewState`).
 - **Keys** (the tree has focus; a field takes its own): ↑ ↓, Home / End
   (⌘↑ / ⌘↓), ← closes a folder or steps out, → opens or steps in, Enter
   opens (a folder opens or closes; Enter on the document already open

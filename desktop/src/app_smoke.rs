@@ -251,7 +251,7 @@ impl Harness {
 
     /// The palette's name for the command `id` (the desktop's copy, which
     /// renames some registry titles).
-    fn palette_label(&self, id: &str) -> String {
+    pub(super) fn palette_label(&self, id: &str) -> String {
         self.window.read_with(&self.cx, |w, cx| {
             w.palette_entries(cx)
                 .into_iter()
@@ -263,7 +263,7 @@ impl Harness {
 
     /// The open palette's selected result id and the position of `id` in
     /// its results.
-    fn palette_position(&self, id: &str) -> (usize, usize) {
+    pub(super) fn palette_position(&self, id: &str) -> (usize, usize) {
         self.window.read_with(&self.cx, |w, _| {
             let Some(ActiveOverlay::Palette { palette, .. }) = &w.overlay else {
                 panic!("the palette is open");
