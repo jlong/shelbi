@@ -192,14 +192,14 @@ The dispatch and run that follow look exactly like the manual loop:
 the card moves to `in_progress`, the workspace badge flips to working, and
 the agent works the prompt.
 
-<Callout type="warning" title="Zen only auto-merges without a review workspace">
+<Callout type="note" title="A review workspace doesn't hold a merge under Zen">
 
-If the project declares any `review`-tagged workspace (new projects do, and
-the [review workspaces](/docs/guides/getting-started/review-workspaces) guide
-sets one up), Zen still auto-promotes and dispatches, but it never runs the
-bar on a handoff: every finished issue waits for you to load it and Approve
-on the review slot. Remove the slot (or its `review` tag) to let Zen merge on
-its own.
+New projects have a `review`-tagged workspace, and the
+[review workspaces](/docs/guides/getting-started/review-workspaces) guide sets
+one up. It may still load a finished branch so you can look at the running app,
+but under Zen the orchestrator runs the bar on every handoff and doesn't wait
+for you. To review an issue yourself, tell the orchestrator, and it holds that
+one.
 
 </Callout>
 

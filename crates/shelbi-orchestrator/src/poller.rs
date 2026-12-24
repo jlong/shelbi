@@ -7427,8 +7427,8 @@ fn emit_review_ready(
 /// it, the state a review → done accept (or a bounce / hand move / eviction)
 /// leaves behind. Clears any lingering `.shelbi/shelbi-review-loaded` marker (so
 /// the sidebar drops the phantom **Ready for Review** row), ends its editor and
-/// diff sessions and, on a live non-user-shell pane, kills it (stopping the server it parented) and drops the
-/// slot's stale `status.yaml` so it returns to a clean idle. Returns `true` when
+/// diff sessions, stops its dev server and, on a live non-user-shell pane, kills
+/// it and drops the slot's stale `status.yaml` so it returns to a clean idle. Returns `true` when
 /// it took authoritative action (killed the pane, or cleared a marker) so the
 /// caller skips the rest of the tick.
 ///
@@ -7475,6 +7475,10 @@ fn maybe_reap_orphaned_review_slot(
     // Its editor and diff sessions go whatever the pane's doing: the next task
     // loaded here must not find them, and a client that went away never asks.
     crate::review_session::kill_content_sessions(&project.name, &workspace.name);
+    // So does its dev server: it runs in its own process group, so it outlives
+    // a review agent that exited, and the kill below never runs for a dead pane.
+    // A no-op when none is recorded.
+    crate::workspace::stop_review_server(&project.name, &workspace.name);
     // Kill only a live, non-user-shell pane — the same guard the dev orphan
     // path uses so a user shell opened on the idle slot is never reaped. On a
     // dead / unreachable / user-shell verdict there's nothing to reap: report
@@ -10421,15 +10425,31 @@ Auto mode works better when it knows your environment. Takes about a minute.
         assert_eq!(review_ready_tasks(), ["task-a", "task-b"]);
     }
 
+    /// A stand-in for a live session (see [`stand_in_session`]). Dropping it
+    /// ends its listener and closes its files, which Windows wants before the
+    /// home they are in is removed.
+    struct StandInSession {
+        _lock: shelbi_session::lock::SessionLock,
+        /// One message per kill it was sent.
+        kills: std::sync::mpsc::Receiver<()>,
+        sock: std::path::PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        listener: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for StandInSession {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The connect wakes the accept, which then sees `stop`.
+            if shelbi_core::platform::ipc::UnixStream::connect(&self.sock).is_ok() {
+                let _ = self.listener.take().map(std::thread::JoinHandle::join);
+            }
+        }
+    }
+
     /// Stand in for the live session `name` under the current `SHELBI_HOME`:
     /// answers the hello and reports each kill it's sent.
-    fn stand_in_session(
-        id: &str,
-        name: &str,
-    ) -> (
-        shelbi_session::lock::SessionLock,
-        std::sync::mpsc::Receiver<()>,
-    ) {
+    fn stand_in_session(id: &str, name: &str) -> StandInSession {
         use std::io::{Read, Write};
         let dir = shelbi_state::sessions_dir().unwrap().join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -10446,9 +10466,12 @@ Auto mode works better when it knows your environment. Takes about a minute.
         };
         std::fs::write(dir.join("meta.json"), meta.to_json().unwrap()).unwrap();
         let lock = shelbi_session::lock::SessionLock::acquire(&dir.join("lock")).unwrap();
-        let listener = shelbi_core::platform::ipc::UnixListener::bind(dir.join("sock")).unwrap();
+        let sock = dir.join("sock");
+        let listener = shelbi_core::platform::ipc::UnixListener::bind(&sock).unwrap();
         let (killed, kills) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let listener = std::thread::spawn(move || {
             let hello = shelbi_proto::Frame::Hello(shelbi_proto::Hello {
                 protocol_version: shelbi_proto::PROTOCOL_VERSION,
                 colors: None,
@@ -10458,10 +10481,16 @@ Auto mode works better when it knows your environment. Takes about a minute.
             .unwrap();
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let _ = stream.write_all(&hello);
+                // One client at a time, so a close Windows lost would stall
+                // every client after it.
+                let mut reader = shelbi_core::platform::ipc::PeerReader(&stream);
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 256];
-                while let Ok(n @ 1..) = stream.read(&mut chunk) {
+                while let Ok(n @ 1..) = reader.read(&mut chunk) {
                     buf.extend_from_slice(&chunk[..n]);
                     while let Ok((frame, used)) = shelbi_proto::Frame::decode(&buf) {
                         buf.drain(..used);
@@ -10472,7 +10501,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
                 }
             }
         });
-        (lock, kills)
+        StandInSession { _lock: lock, kills, sock, stop, listener: Some(listener) }
     }
 
     #[test]
@@ -10487,21 +10516,172 @@ Auto mode works better when it knows your environment. Takes about a minute.
         let project = home.project();
         let ws = project.workspaces[0].clone();
         let marker = crate::workspace::workspace_review_loaded_marker(&project.machines[0], &ws);
-        let (_editor_lock, editor_kills) = stand_in_session("rev-editor", "demo/review/alpha/editor");
-        let (_diff_lock, diff_kills) = stand_in_session("rev-diff", "demo/review/alpha/diff");
-        let (_other_lock, other_kills) = stand_in_session("rev-other", "demo/review/beta/diff");
+        let editor = stand_in_session("rev-editor", "demo/review/alpha/editor");
+        let diff = stand_in_session("rev-diff", "demo/review/alpha/diff");
+        let other = stand_in_session("rev-other", "demo/review/beta/diff");
 
         let addr = SessionTarget::slot("shelbi-nonexistent-review-reap", "alpha");
         maybe_reap_orphaned_review_slot(&project, &ws, &Host::Local, &addr, &marker);
 
         let wait = crate::TEST_WAIT;
-        assert!(editor_kills.recv_timeout(wait).is_ok(), "the editor session is ended");
-        assert!(diff_kills.recv_timeout(wait).is_ok(), "the diff session is ended");
+        assert!(editor.kills.recv_timeout(wait).is_ok(), "the editor session is ended");
+        assert!(diff.kills.recv_timeout(wait).is_ok(), "the diff session is ended");
         assert!(
-            other_kills.try_recv().is_err(),
+            other.kills.try_recv().is_err(),
             "another slot's session is none of this reap's business",
         );
     }
+
+    /// Under Zen the orchestrator accepts an issue a review slot has loaded: the
+    /// `issue move --to done` merges the branch, and the slot's next tick stops
+    /// what it was running and frees it, whether its review agent is still up or
+    /// already gone.
+    #[test]
+    fn moving_a_loaded_review_issue_to_done_merges_it_and_frees_the_slot() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        for agent_up in [true, false] {
+            // A home short enough for the stand-in's socket path (SUN_LEN). On
+            // Windows it can't be `/tmp`: git gets this path as a remote, and
+            // Git for Windows reads `/tmp` as another folder than Rust does.
+            let tmp = if cfg!(windows) { std::env::temp_dir() } else { "/tmp".into() };
+            let home = ReviewSlotHome::at(
+                tmp.join(format!("shelbi-rdn-{}-{agent_up}", std::process::id())),
+            );
+            let home_dir = home.home.clone();
+            let branch = "shelbi/fix-login";
+            let (mut project, wt, bare) = push_fixture(&home.home, branch);
+            project.workspaces[0].tags = vec!["review".into()];
+            project.workspaces[0].slot = Some(4310);
+            shelbi_state::save_project(&project).unwrap();
+            write_project_workflow("task", TASK_WORKFLOW);
+
+            // Handed off and loaded: the branch is on origin, the slot is
+            // detached at it, its server is recorded and it reads as serving.
+            assert!(git_in(&wt, &["push", "-q", "origin", branch]).status.success());
+            assert!(git_in(&wt, &["checkout", "-q", "--detach"]).status.success());
+            let mut task = in_progress_task("fix-login", "alpha");
+            task.workflow = Some("task".into());
+            task.branch = Some(branch.into());
+            task.column = Column::review();
+            shelbi_state::save_task("demo", &task, "body").unwrap();
+            let marker = plant_review_marker(&project, "fix-login http://localhost:4310\n");
+            let mut server = spawn_review_server();
+            let addr = SessionTarget::slot("shelbi-demo", "alpha");
+            let agent = agent_up.then(|| {
+                stand_in_session("rev-agent", &crate::session_process_backend::session_name(&addr))
+            });
+            assert_eq!(serving_task(&project).as_deref(), Some("fix-login"));
+
+            let outcome = crate::transition::move_issue(
+                &crate::transition::MoveRequest {
+                    project: "demo",
+                    id: "fix-login",
+                    to: "done",
+                    reason: "orchestrator:zen-merge",
+                    workspace_fallback: "cli",
+                    skip_transition_actions: false,
+                },
+                &mut |warning| panic!("unexpected warning: {warning:?}"),
+            )
+            .unwrap();
+            assert_eq!(outcome.column, Column::done());
+            let landed = git_in(&bare, &["show", "main:work.txt"]);
+            assert_eq!(String::from_utf8_lossy(&landed.stdout).trim(), "v0", "{:?}", task_events("fix-login"));
+
+            // The slot's next tick.
+            let acted = handle_review_slot(
+                &project,
+                &project.workspaces[0],
+                &project.machines[0],
+                &Host::Local,
+                &addr,
+                &mut Some(WorkspaceState::Serving),
+            );
+            assert!(acted, "agent up: {agent_up}");
+            if let Some(agent) = &agent {
+                assert!(agent.kills.recv_timeout(crate::TEST_WAIT).is_ok(), "the review agent is ended");
+            }
+            assert!(!marker.exists(), "agent up: {agent_up}: the slot reads as free");
+            assert_eq!(serving_task(&project), None);
+            assert!(
+                shelbi_state::read_review_serve_pgid("demo", "alpha").unwrap().is_none(),
+                "agent up: {agent_up}: no server is left recorded on the slot"
+            );
+            // The tick killed it; left alone, it would outlast the test.
+            let deadline = Instant::now() + crate::TEST_WAIT;
+            let ended = loop {
+                match server.0.try_wait().unwrap() {
+                    Some(status) => break Some(status),
+                    None if Instant::now() > deadline => break None,
+                    None => std::thread::sleep(Duration::from_millis(25)),
+                }
+            };
+            assert!(ended.is_some(), "agent up: {agent_up}: the server is still running");
+
+            drop(agent);
+            drop(home);
+            assert!(!home_dir.exists(), "agent up: {agent_up}: the home is left behind");
+        }
+    }
+
+    /// The stand-in dev server's process. Dropping it ends one that is still
+    /// running, so a failed test leaves none behind.
+    struct ReviewServer(std::process::Child);
+
+    impl Drop for ReviewServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Stand in for the slot's dev server: a long-lived process leading its own
+    /// group, recorded the way `shelbi __review-serve` records it.
+    fn spawn_review_server() -> ReviewServer {
+        let mut cmd = if cfg!(windows) {
+            let mut ping = std::process::Command::new("ping");
+            ping.args(["-n", "600", "127.0.0.1"]);
+            ping
+        } else {
+            let mut sleep = std::process::Command::new("sleep");
+            sleep.arg("600");
+            sleep
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        shelbi_core::platform::new_process_group(&mut cmd);
+        let server = ReviewServer(cmd.spawn().expect("spawn stub server"));
+        let pid = server.0.id();
+        // Windows only kills a pid whose start time matches the record.
+        let start = if cfg!(windows) {
+            format!("{}\n", shelbi_core::platform::process_start_time(pid).expect("start time"))
+        } else {
+            String::new()
+        };
+        let path = shelbi_state::review_serve_pgid_path("demo", "alpha").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{pid}\n{start}")).unwrap();
+        server
+    }
+
+    /// The shipped `task` workflow's shape: accepting an issue merges it.
+    const TASK_WORKFLOW: &str = r#"
+name: task
+statuses:
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review,      owner: user, agent: review, tags: [review] }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+transitions:
+  - { from: in-progress, to: review, actions: [push_branch] }
+  - { from: review,      to: done,   actions: [push_branch, merge, delete_branch] }
+"#;
 
     #[test]
     fn warm_board_is_none_on_a_cold_board_and_some_when_warm() {

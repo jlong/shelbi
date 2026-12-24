@@ -71,10 +71,11 @@ configured server for human inspection. The Review view provides diff
 and editor access plus approve and reject actions.
 
 [Zen Mode](/docs/concepts/zen-mode) changes who handles eligible work.
-The shipped policy lets the orchestrator review and finalize passing
-handoffs when no review workspace is configured. It preserves the human
-gate for review workspaces. Policy lives in the project's `zenmode.md`;
-human sign-off is not an unconditional property of every Shelbi workflow.
+With it off, you accept or reject each handoff. With it on, the shipped
+policy has the orchestrator review and finalize passing handoffs, whether or
+not a review workspace is configured, and hold the ones you ask to review.
+Policy lives in the project's `zenmode.md`; human sign-off is not an
+unconditional property of every Shelbi workflow.
 
 Cursor also supports review before merging. Its PR artifacts and remote
 desktop are useful ways to inspect a change. The choice is about where
