@@ -1404,6 +1404,9 @@ pub struct TaskDetailModel {
     /// The issue's estimate while it is active ([`IssueCard::estimate`]): the
     /// Estimate property row.
     pub estimate: Option<crate::estimate::IssueEstimate>,
+    /// The session its agent runs, while a slot holds the issue: its id, and
+    /// whether a relaunch brings it back.
+    pub agent_session: Option<crate::agent_session::AgentSessionInfo>,
     /// `YYYY-MM-DD HH:MM UTC`.
     pub created: String,
     pub updated: String,
@@ -1520,6 +1523,7 @@ impl TaskDetailModel {
             blocked: card.blocked,
             pr: board::task_pr(task),
             estimate: card.estimate,
+            agent_session: input.agent_session(&task.id).cloned(),
             created: task.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             updated: task.updated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             body: tf.body.clone(),
@@ -3388,6 +3392,7 @@ mod tests {
                 base_tasks: input.open.clone(),
             },
             estimates: Some(vec![awareness_estimate("T-1", 120)]),
+            sessions: None,
             membership: None,
         };
         input.apply_open(read.clone());

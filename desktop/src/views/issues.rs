@@ -4340,6 +4340,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_issue_at_work_shows_the_session_its_agent_runs(cx: &mut gpui::TestAppContext) {
+        use crate::views::board_state::tests::{issue, read};
+        use shelbi_app::agent_session::{AgentSessionInfo, Relaunch};
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let tasks = vec![issue("A", "in-progress"), issue("B", "in-progress")];
+        let (view, mut cx) = open_board_sized(cx, tasks.clone(), Some(gpui::size(px(1160.0), px(1024.0))));
+        let mut with_session = read(tasks);
+        with_session.sessions = Some(vec![AgentSessionInfo {
+            task_id: "A".into(),
+            workspace: "alpha".into(),
+            runner: shelbi_core::RunnerKind::Claude,
+            id: Some("7d2c6c1e-0f1a-4b2c-8d3e-4f5a6b7c8d9e".into()),
+            relaunch: Relaunch::Resumes,
+        }]);
+        view.update(&mut cx, |v, cx| {
+            v.state.apply_reads(Some(with_session), None);
+            cx.notify();
+        });
+
+        view.update(&mut cx, |v, cx| v.open_task("A", cx));
+        let name = bounds(&mut cx, "pane-session");
+        let relaunch = bounds(&mut cx, "pane-session-relaunch");
+        assert!(relaunch.top() >= name.bottom(), "{name:?} {relaunch:?}");
+        let row = bounds(&mut cx, "pane-row-session");
+        assert!(name.right() <= row.right() && relaunch.right() <= row.right(), "{row:?} {name:?} {relaunch:?}");
+        view.update(&mut cx, |v, cx| v.open_task("B", cx));
+        assert!(drawn(&mut cx, "pane-properties"));
+        assert!(!drawn(&mut cx, "pane-session"));
+    }
+
+    #[gpui::test]
     fn a_task_the_board_lacks_shows_in_the_pane_shell(cx: &mut gpui::TestAppContext) {
         use crate::views::board_state::tests::issue;
         cx.update(|cx| cx.set_reduce_motion(true));

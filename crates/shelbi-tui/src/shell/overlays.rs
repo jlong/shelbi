@@ -657,6 +657,7 @@ impl ActiveOverlay {
                     None,
                     None,
                     None,
+                    None,
                     &columns,
                     scroll,
                     keymaps.as_ref(),

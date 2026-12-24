@@ -821,6 +821,12 @@ pub struct BoardRead {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimates: Option<Vec<shelbi_state::awareness::Estimate>>,
+    /// The sessions the slots' agents run ([`crate::agent_session`]). `None`
+    /// from [`read_open_board`], which leaves them to its callers
+    /// (`shelbi_orchestrator::workspace::read_board_with_sessions`), and from a
+    /// far machine that doesn't send them: the last-known ones stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<crate::agent_session::AgentSessionInfo>>,
     /// What the board rules made of the board, from the index: why each
     /// issue is on it, for the issue pane ([`BoardInput::board_reason`]).
     /// `None` with no rules, and from a far machine that doesn't send it.
@@ -887,6 +893,7 @@ pub fn read_open_board(project: &str) -> BoardRead {
         project_statuses,
         board,
         estimates,
+        sessions: None,
         membership,
     }
 }
@@ -1215,6 +1222,8 @@ pub struct BoardInput {
     pub search_hits: Vec<IssueFile>,
     /// The active issues' estimates, as last read ([`BoardRead::estimates`]).
     pub estimates: Vec<shelbi_state::awareness::Estimate>,
+    /// The sessions the slots' agents run, as last read ([`BoardRead::sessions`]).
+    pub sessions: Vec<crate::agent_session::AgentSessionInfo>,
     /// See [`BoardProject::new_issue`].
     pub new_issue: Option<shelbi_core::matching::NewIssueOptions>,
     /// What the board rules made of the open board ([`BoardRead::membership`]).
@@ -1242,6 +1251,7 @@ impl Default for BoardInput {
             connection: None,
             search_hits: Vec::new(),
             estimates: Vec::new(),
+            sessions: Vec::new(),
             new_issue: None,
             membership: None,
         }
@@ -1327,6 +1337,9 @@ impl BoardInput {
         if let Some(estimates) = read.estimates {
             self.estimates = estimates;
         }
+        if let Some(sessions) = read.sessions {
+            self.sessions = sessions;
+        }
         self.error = (!errors.is_empty()).then(|| errors.join("; "));
     }
 
@@ -1355,6 +1368,11 @@ impl BoardInput {
     /// Issue `id`'s estimate, when it has one ([`crate::estimate`]).
     pub fn estimate(&self, id: &str) -> Option<crate::estimate::IssueEstimate> {
         self.estimates.iter().find(|e| e.task_id == id).map(Into::into)
+    }
+
+    /// The session issue `id`'s agent runs, while a slot holds the issue.
+    pub fn agent_session(&self, id: &str) -> Option<&crate::agent_session::AgentSessionInfo> {
+        self.sessions.iter().find(|s| s.task_id == id)
     }
 
     /// Fold a closed-page read. A failure before any page landed is what the

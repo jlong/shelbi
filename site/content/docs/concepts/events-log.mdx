@@ -123,11 +123,11 @@ one line:
 
 ### Agent sessions
 
-Each time a **claude** or **codex** worker is launched, one line says which conversation it
-runs in:
+Each time a **claude**, **grok** or **codex** worker is launched, one line says
+which conversation it runs in:
 
 ```
-<rfc3339-timestamp> session project=<name> task=<id> workspace=<name> runner=<runner> status=<status> reason=<r>
+<rfc3339-timestamp> session project=<name> task=<id> workspace=<name> runner=<claude|grok|codex> status=<status> reason=<r>
 ```
 
 - `status=fresh`: a new conversation, on a `dispatch` or a `relaunch`, because
@@ -139,10 +139,10 @@ runs in:
   (`reopen`) or a model change (`switch`).
 - `status=unresumable`: it should have come back and couldn't. With
   `transcript-missing`, `machine-changed` or `runner-changed` the worker starts a
-  new conversation with the issue prompt. So it does with `refused`: the
-  runner was started on the conversation and said it doesn't have it. With `no-id`
-  Shelbi doesn't know which conversation it was, so Claude continues the newest one
-  in the worktree and Codex starts a new one with the issue prompt.
+  new conversation with the issue prompt. So it does with `refused`: Claude or
+  Codex was started on the conversation and said it doesn't have it. With `no-id`
+  Shelbi doesn't know which conversation it was, so Claude and Grok continue the
+  newest one in the worktree and Codex starts a new one with the issue prompt.
 
 A **claude** orchestrator gets the same line for each launch, with
 `workspace=orchestrator` and no `task`:

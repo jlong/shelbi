@@ -205,7 +205,7 @@ impl ProjectSource for LocalSource {
     }
 
     fn open_board(&self) -> BoardRead {
-        board::read_open_board(self.name())
+        crate::workspace::read_board_with_sessions(self.name())
     }
 
     fn closed_page(&self) -> Result<ClosedPage, String> {

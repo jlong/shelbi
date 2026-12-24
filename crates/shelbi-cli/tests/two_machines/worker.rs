@@ -4,20 +4,7 @@
 
 use std::path::PathBuf;
 
-use super::{exists, ok, wait_for, Machines};
-
-/// `$SHELL` on the hub: `-lc <command>` runs it, and with nothing to run it
-/// prints its environment.
-const LOGIN_SHELL: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -*c) exec /bin/sh -c "$2" ;;
-    -*) shift ;;
-    *) break ;;
-  esac
-done
-exec env
-"#;
+use super::{exists, ok, wait_for, Machines, LOGIN_SHELL};
 
 pub struct Worker {
     pub m: Machines,

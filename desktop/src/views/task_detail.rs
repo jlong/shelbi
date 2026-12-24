@@ -764,6 +764,20 @@ fn properties(
             None => value_text(theme).text_color(theme.muted).child("Created when work starts"),
         },
     ));
+    // What its agent runs, while a slot holds the issue: the session, to copy,
+    // over what a relaunch does with it.
+    if let Some(session) = &d.agent_session {
+        let id = ElementId::Name(SharedString::from(format!("session-{}", d.id)));
+        let name = text_value(layout, theme)
+            .debug_selector(|| "pane-session".into())
+            .child(TextView::markdown(id, plain(&session.name())).selectable(true));
+        let relaunch = text_value(layout, theme)
+            .debug_selector(|| "pane-session-relaunch".into())
+            .text_color(theme.muted)
+            .child(session.relaunch.label());
+        let value = div().flex().flex_col().min_w_0().child(name).child(relaunch);
+        rows = rows.child(property_at(layout, theme, "session", "Session", value));
+    }
     // Tracker ownership, on a remote tracker only: whose the issue is, and for
     // one that isn't the user's, how to claim it (Start isn't offered).
     if let Some(owner) = &d.tracker_owner {

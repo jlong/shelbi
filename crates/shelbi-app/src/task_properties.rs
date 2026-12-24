@@ -344,6 +344,7 @@ mod tests {
                 base_tasks: tasks,
             },
             estimates: None,
+            sessions: None,
             membership: None,
         });
         input

@@ -610,8 +610,8 @@ pub fn end_orchestrator_session(project: &str) -> Result<()> {
     })
 }
 
-/// Drop the record: the orchestrator is launched on a runner Shelbi doesn't name
-/// conversations for, so the recorded one is no longer the one to come back to.
+/// Drop the record: the orchestrator is launched on a runner whose orchestrator
+/// conversations Shelbi doesn't name, so the recorded one is no longer the one to come back to.
 pub fn forget_orchestrator_session(project: &str) -> Result<()> {
     if !orchestrator_session_path(project)?.exists() {
         return Ok(());
@@ -892,8 +892,6 @@ mod tests {
         assert_eq!(shown.as_deref(), Some("cleared"));
     }
 
-    /// A task that moves to another runner and back goes on from its OpenCode
-    /// generation, and its OpenCode sessions stay findable in between.
     #[test]
     fn a_captured_id_belongs_to_the_launch_it_was_found_for() {
         const THREAD: &str = "01a2a826-8d3b-7531-a3d4-bf5cfec2f307";
@@ -916,6 +914,8 @@ mod tests {
         assert_eq!(plan, SessionPlan::Resume { id: THREAD.into(), note: ResumeReason::Manual });
     }
 
+    /// A task that moves to another runner and back goes on from its OpenCode
+    /// generation, and its OpenCode sessions stay findable in between.
     #[test]
     fn a_switch_of_runner_keeps_the_opencode_generation() {
         let _home = Home::new();

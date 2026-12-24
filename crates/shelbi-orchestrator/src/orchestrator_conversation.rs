@@ -1,5 +1,5 @@
-//! Which conversation the orchestrator's launch runs in, for the runners whose
-//! conversations Shelbi names (Claude; `docs:Plans/llm-session-resume.md`).
+//! Which conversation a Claude orchestrator's launch runs in
+//! (`docs:Plans/llm-session-resume.md`).
 //!
 //! The first launch makes up an id (`claude --session-id <uuid>`) and keeps it in
 //! `orchestrator-session.json` ([`shelbi_state::OrchestratorSession`]). A launch
@@ -54,8 +54,12 @@ const HANDOFF_FILE_REL: &str = ".claude/previous-handoff.md";
 
 /// Whether Shelbi names the conversations of an orchestrator on `runner`. Not
 /// when the user's own flags pick one.
+///
+/// Only Claude's, though Shelbi names a Grok worker's too
+/// ([`shelbi_agent::RunnerAdapter::mints_session_ids`]): the flags, the hook and
+/// the screens this module goes by are Claude's.
 pub(crate) fn names_conversations(runner: &AgentRunnerSpec) -> bool {
-    shelbi_agent::RunnerAdapter::for_spec(runner).mints_session_ids() && !shelbi_agent::picks_own_session(runner)
+    shelbi_agent::RunnerAdapter::for_spec(runner).is_claude() && !shelbi_agent::picks_own_session(runner)
 }
 
 /// One orchestrator launch.

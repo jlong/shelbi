@@ -1,28 +1,34 @@
 //! Which conversation a worker's launch runs in, for the runners whose
 //! conversations Shelbi knows by id (`docs:Plans/llm-session-resume.md`). This
-//! is about Claude, whose conversations Shelbi names. Codex names its own, and
-//! [`super::codex_session`] finds out which is which.
+//! is about Claude and Grok, whose conversations Shelbi names. Codex names its
+//! own, and [`super::codex_session`] finds out which is which.
 //!
-//! A new session gets an id of Shelbi's own (`claude --session-id <uuid>`),
+//! A new session gets an id of Shelbi's own (`--session-id <uuid>`),
 //! kept in the workspace's ledger ([`shelbi_state::agent_sessions`]). A resume
 //! asks for that id back (`--resume <uuid>`), so it lands in the task's own
 //! conversation whatever else has run in the folder since. It first asks the
 //! workspace's host two things:
 //!
 //! - Which conversation the pane was last in. A `/clear` moves Claude to a new
-//!   id, which the SessionStart hook writes to [`AGENT_SESSION_REL`].
+//!   id, which the SessionStart hook writes to [`AGENT_SESSION_REL`]. Grok has no
+//!   hook from Shelbi, so after its `/new` the one Shelbi named comes back.
 //! - Whether that conversation is still there. Claude deletes old ones, and
-//!   exits at once on an id it doesn't have.
+//!   exits at once on an id it doesn't have. Grok stays open on a session picker
+//!   that nobody answers.
 //!
 //! A runner can still turn the conversation down once it runs ([`refused`]).
 //! The launch then starts over in a new one.
+//!
+//! What the next relaunch would do, as `shelbi issue show` and the clients show
+//! it, is [`working_sessions`].
 
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use shelbi_core::{Error, Host, Result, RunnerKind};
+use shelbi_app::agent_session::{AgentSessionInfo, Relaunch};
+use shelbi_core::{Error, Host, Project, Result, RunnerKind};
 use shelbi_state::{AgentSession, IdSource, ResumeReason, SessionPlan};
 
 use crate::branch::Checkout;
@@ -39,7 +45,9 @@ pub(crate) const AGENT_SESSION_REL: &str = ".shelbi/agent-session";
 const PROBE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Prints what the SessionStart hook last wrote, and each of that conversation
-/// and `$2` that is still on this machine. The last line says it got to the end.
+/// and `$2` that is still on this machine, in Claude's home or in Grok's (whose
+/// docs name another folder than the one it uses, so both count). An id is a
+/// UUID, so it is in one of them at most. The last line says it got to the end.
 /// It has no backslash and no single quote, which not every login shell passes on
 /// the same way.
 const PROBE: &str = r#"ran=
@@ -50,8 +58,9 @@ if [ -f "$1" ]; then
 fi
 for id in "$ran" "$2"; do
   [ -n "$id" ] || continue
-  for kept in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$id".jsonl; do
-    if [ -f "$kept" ]; then echo "shelbi-kept $id"; break; fi
+  grok="${GROK_HOME:-$HOME/.grok}"
+  for kept in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$id".jsonl "$grok"/agent-host/sessions/"$id" "$grok"/sessions/*/"$id"; do
+    if [ -e "$kept" ]; then echo "shelbi-kept $id"; break; fi
   done
 done
 echo shelbi-asked"#;
@@ -95,18 +104,6 @@ pub(super) struct Slot<'a> {
     pub cwd: &'a Path,
 }
 
-impl Slot<'_> {
-    /// Why `session` can't come back here on `runner`, when it can't: it was on
-    /// another runner, or its transcript is on another machine.
-    pub(super) fn moved(&self, session: &AgentSession, runner: RunnerKind) -> Option<Conversation> {
-        if session.runner != runner {
-            return Some(Conversation::Lost("runner-changed"));
-        }
-        let elsewhere = session.machine.as_ref().is_some_and(|m| *m != self.workspace.machine);
-        elsewhere.then_some(Conversation::Lost("machine-changed"))
-    }
-}
-
 /// Decide how `slot`'s task comes back on `runner`, which mints its session
 /// ids. An error means the host couldn't be asked.
 pub(super) fn plan_resume(
@@ -133,8 +130,8 @@ pub(super) fn plan_resume(
     let Some(before) = recorded()? else {
         return Ok(Conversation::Resume { why, prompted: false });
     };
-    if let Some(moved) = slot.moved(&before, kind) {
-        return Ok(moved);
+    if let Some(why) = left_behind(&before, kind, slot.workspace) {
+        return Ok(Conversation::Lost(why));
     }
 
     let found = ask_host(slot.host, slot.dir, before.id.as_deref())?;
@@ -151,6 +148,84 @@ pub(super) fn plan_resume(
         // startup prompt.
         Some(_) => Conversation::Resume { why, prompted: session.id_source == IdSource::Minted },
     })
+}
+
+/// Why `session` can't come back in a launch on `runner` in `workspace`, before
+/// anyone looks for it: it was on another runner, or its transcript is on
+/// another machine.
+pub(super) fn left_behind(
+    session: &AgentSession,
+    runner: RunnerKind,
+    workspace: &shelbi_core::WorkspaceSpec,
+) -> Option<&'static str> {
+    if session.runner != runner {
+        return Some("runner-changed");
+    }
+    let moved = session.machine.as_ref().is_some_and(|m| *m != workspace.machine);
+    moved.then_some("machine-changed")
+}
+
+/// The session of every slot that holds an issue, and what its next relaunch
+/// would do. An issue Shelbi has recorded no launch for has none.
+///
+/// It asks no host, so it can't know that a conversation has since been deleted:
+/// [`plan_resume`] finds that out.
+pub fn working_sessions(project: &Project, occupancy: &shelbi_state::BoardOccupancy) -> Vec<AgentSessionInfo> {
+    let held = occupancy.working().chain(occupancy.serving());
+    held.filter_map(|tf| {
+        let workspace = project.workspace(tf.task.assigned_to.as_deref()?)?;
+        let mut ledger = shelbi_state::load_agent_sessions(&project.name, &workspace.name).ok()?;
+        let session = ledger.tasks.remove(&tf.task.id)?;
+        Some(AgentSessionInfo {
+            task_id: tf.task.id.clone(),
+            workspace: workspace.name.clone(),
+            runner: session.runner,
+            relaunch: next_relaunch(project, workspace, &tf.task, &session),
+            id: session.id,
+        })
+    })
+    .collect()
+}
+
+fn next_relaunch(
+    project: &Project,
+    workspace: &shelbi_core::WorkspaceSpec,
+    task: &shelbi_core::Issue,
+    session: &AgentSession,
+) -> Relaunch {
+    // A review slot is loaded again, which starts a new conversation.
+    if project.effective_tags(workspace).contains("review") {
+        return Relaunch::StartsOver;
+    }
+    let agent = crate::dispatch::resolve_active_agent(&project.name, task);
+    let launch = super::resolve_session_launch(project, workspace, Some(&agent), &task.id, task.launch.as_ref());
+    let Ok(launch) = launch else { return Relaunch::StartsOver };
+    let adapter = shelbi_agent::RunnerAdapter::for_spec(&launch.runner);
+    if left_behind(session, adapter.kind(), workspace).is_some() {
+        return Relaunch::StartsOver;
+    }
+    // The user's own flags may name another conversation than the recorded one.
+    if session.id.is_some() && !shelbi_agent::picks_own_session(&launch.runner) {
+        Relaunch::Resumes
+    } else if adapter.resume_strategy() == shelbi_agent::ResumeStrategy::Transcript {
+        Relaunch::Continues
+    } else {
+        Relaunch::StartsOver
+    }
+}
+
+/// [`shelbi_app::board::read_open_board`], with the sessions of the slots at
+/// work on it.
+pub fn read_board_with_sessions(project: &str) -> shelbi_app::board::BoardRead {
+    let mut read = shelbi_app::board::read_open_board(project);
+    if let shelbi_app::board::BoardOutcome::Warm { base_tasks, .. } = &read.board {
+        read.sessions = shelbi_state::load_project(project).ok().map(|project| {
+            let assigned = base_tasks.iter().filter(|tf| tf.task.assigned_to.is_some()).cloned().collect();
+            let occupancy = shelbi_state::BoardOccupancy::from_board(&project, assigned);
+            working_sessions(&project, &occupancy)
+        });
+    }
+    read
 }
 
 /// [`plan_resume`] for OpenCode, whose session always comes back under the id
@@ -283,7 +358,7 @@ pub(super) fn restart_note(task: &str, checkout: &Checkout, why: ResumeReason) -
 }
 
 /// Write the launch's `session` line to `events.log`. Best-effort, and only for
-/// the runners whose conversations Shelbi knows by id (Claude and Codex).
+/// the runners whose conversations Shelbi knows by id (Claude, Grok and Codex).
 pub(super) fn log_conversation(slot: (&str, &str, &str), runner: RunnerKind, chosen: Conversation, by_id: bool) {
     let (project, workspace, task) = slot;
     let (status, reason) = match chosen {

@@ -287,6 +287,7 @@ impl ProjectSource for RemoteSource {
                     project_statuses: Err(message.clone()),
                     board: BoardOutcome::Failed(message),
                     estimates: None,
+                    sessions: None,
                     membership: None,
                 }
             }
