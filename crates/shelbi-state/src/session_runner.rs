@@ -30,13 +30,17 @@
 //! through `workspaces/<ws>/session-handoff.md`
 //! ([`write_workspace_handoff`] / [`take_workspace_handoff`]): the worker
 //! writes it in its worktree (which may be on another machine), the hub
-//! copies it here, and the relaunch splices it into the new prompt.
+//! copies it here, and the relaunch splices it into the new prompt. When the hub
+//! could read the outgoing session's conversation instead, that file names where
+//! it saved it, and `saved-conversation.json` ([`SavedConversation`]) keeps track
+//! of the saved file until it is removed.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::{AgentRunnerSpec, Project, Result, RunnerKind};
 
@@ -48,6 +52,10 @@ pub const ORCHESTRATOR_SESSION_RUNNER_FILE: &str = "orchestrator-session-runner.
 pub const WORKSPACE_SESSION_RUNNER_FILE: &str = "session-runner.json";
 /// A worker switch's handoff, beside its `status.yaml`.
 pub const WORKSPACE_HANDOFF_FILE: &str = "session-handoff.md";
+/// What Shelbi saved of a switched-away session's conversation: the
+/// orchestrator's under the project's state dir, a worker's beside its
+/// `status.yaml`.
+pub const SAVED_CONVERSATION_FILE: &str = "saved-conversation.json";
 
 /// A runner kind and the model on it (`None`: whatever the agent's settings
 /// give that runner, else the runner's own default).
@@ -234,10 +242,21 @@ pub fn end_stale_workspace_session_runner(project: &str, workspace: &str, task: 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredHandoff {
     task: String,
-    /// Empty when `missing`.
+    /// Empty when `missing`, and when there is a `conversation` instead.
     text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<ConversationFile>,
+}
+
+/// A switched-away session's conversation, saved for the one that takes over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationFile {
+    /// Its path on the workspace's machine.
+    pub path: String,
+    /// What the session ran on.
+    pub runner: RunnerKind,
 }
 
 /// What a switched-away worker session left the one that replaces it.
@@ -247,6 +266,8 @@ pub enum WorkspaceHandoff {
     Written(String),
     /// It was replaced without writing one, which its successor is told.
     Missing,
+    /// It wasn't asked for one: Shelbi saved its conversation to read instead.
+    Conversation(ConversationFile),
 }
 
 pub fn workspace_handoff_path(project: &str, workspace: &str) -> Result<PathBuf> {
@@ -257,11 +278,12 @@ pub fn workspace_handoff_path(project: &str, workspace: &str) -> Result<PathBuf>
 /// Keep `handoff` for the next launch of `workspace` on `task`, replacing any
 /// kept before.
 pub fn write_workspace_handoff(project: &str, workspace: &str, task: &str, handoff: &WorkspaceHandoff) -> Result<()> {
-    let (text, missing) = match handoff {
-        WorkspaceHandoff::Written(text) => (text.clone(), false),
-        WorkspaceHandoff::Missing => (String::new(), true),
+    let (text, missing, conversation) = match handoff {
+        WorkspaceHandoff::Written(text) => (text.clone(), false, None),
+        WorkspaceHandoff::Missing => (String::new(), true, None),
+        WorkspaceHandoff::Conversation(file) => (String::new(), false, Some(file.clone())),
     };
-    let stored = StoredHandoff { task: task.to_string(), text, missing };
+    let stored = StoredHandoff { task: task.to_string(), text, missing, conversation };
     write_json(&workspace_handoff_path(project, workspace)?, &stored)
 }
 
@@ -272,10 +294,63 @@ pub fn take_workspace_handoff(project: &str, workspace: &str, task: &str) -> Opt
     let path = workspace_handoff_path(project, workspace).ok()?;
     let stored: Option<StoredHandoff> = read_json(&path);
     let _ = remove(&path);
-    stored.filter(|h| h.task == task).map(|h| match h.missing {
-        true => WorkspaceHandoff::Missing,
-        false => WorkspaceHandoff::Written(h.text),
+    stored.filter(|h| h.task == task).map(|h| match (h.conversation, h.missing) {
+        (Some(file), _) => WorkspaceHandoff::Conversation(file),
+        (None, true) => WorkspaceHandoff::Missing,
+        (None, false) => WorkspaceHandoff::Written(h.text),
     })
+}
+
+// ---------------------------------------------------------------------------
+// A switched-away session's saved conversation
+
+/// The conversation file Shelbi saved at a switch: where it is, so it can be
+/// removed, and which sessions are in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedConversation {
+    /// The issue it was about. `None` for the orchestrator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The machine `path` is on. `None` for the orchestrator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub path: String,
+    pub saved_at: DateTime<Utc>,
+    /// Newest first.
+    pub sessions: Vec<SavedSession>,
+}
+
+/// One harness session, by its own id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub runner: RunnerKind,
+    pub id: String,
+}
+
+/// Where the [`SavedConversation`] of `workspace` (`None`: the orchestrator) is
+/// recorded.
+pub fn saved_conversation_path(project: &str, workspace: Option<&str>) -> Result<PathBuf> {
+    let dir = match workspace {
+        Some(workspace) => {
+            crate::ensure_flat_path_component("workspace", workspace)?;
+            workspaces_dir(project)?.join(workspace)
+        }
+        None => project_dir(project)?,
+    };
+    Ok(dir.join(SAVED_CONVERSATION_FILE))
+}
+
+pub fn read_saved_conversation(project: &str, workspace: Option<&str>) -> Option<SavedConversation> {
+    read_json(&saved_conversation_path(project, workspace).ok()?)
+}
+
+pub fn write_saved_conversation(project: &str, workspace: Option<&str>, saved: &SavedConversation) -> Result<()> {
+    write_json(&saved_conversation_path(project, workspace)?, saved)
+}
+
+/// Forget the record, once its file is gone. Idempotent.
+pub fn clear_saved_conversation(project: &str, workspace: Option<&str>) -> Result<()> {
+    remove(&saved_conversation_path(project, workspace)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +593,36 @@ mod tests {
         write_workspace_handoff(PROJECT, "alpha", "fix-login", &WorkspaceHandoff::Written("x".into())).unwrap();
         assert_eq!(take_workspace_handoff(PROJECT, "alpha", "other"), None);
         assert!(!workspace_handoff_path(PROJECT, "alpha").unwrap().exists(), "a stale one is dropped");
+    }
+
+    #[test]
+    fn a_saved_conversation_is_named_to_the_next_session_and_recorded_until_removed() {
+        let _home = setup();
+        let file = ConversationFile { path: "/wt/alpha/.shelbi/previous-session.md".into(), runner: RunnerKind::Claude };
+        let handoff = WorkspaceHandoff::Conversation(file.clone());
+        write_workspace_handoff(PROJECT, "alpha", "fix-login", &handoff).unwrap();
+        assert_eq!(take_workspace_handoff(PROJECT, "alpha", "fix-login"), Some(handoff));
+        // One an older Shelbi left.
+        let path = workspace_handoff_path(PROJECT, "alpha").unwrap();
+        fs::write(&path, r#"{"task":"fix-login","text":"Half done."}"#).unwrap();
+        let written = WorkspaceHandoff::Written("Half done.".into());
+        assert_eq!(take_workspace_handoff(PROJECT, "alpha", "fix-login"), Some(written));
+
+        let saved = SavedConversation {
+            task: Some("fix-login".into()),
+            machine: Some("local".into()),
+            path: file.path,
+            saved_at: Utc::now(),
+            sessions: vec![SavedSession { runner: RunnerKind::Claude, id: "aaaa".into() }],
+        };
+        write_saved_conversation(PROJECT, Some("alpha"), &saved).unwrap();
+        assert_eq!(read_saved_conversation(PROJECT, Some("alpha")), Some(saved));
+        assert_eq!(read_saved_conversation(PROJECT, None), None, "the orchestrator's is another");
+        assert!(read_saved_conversation(PROJECT, Some("../alpha")).is_none());
+        for _ in 0..2 {
+            clear_saved_conversation(PROJECT, Some("alpha")).unwrap();
+        }
+        assert_eq!(read_saved_conversation(PROJECT, Some("alpha")), None);
     }
 
     #[test]

@@ -15,13 +15,23 @@
 //!   where Settings ▸ Agents edits them (for the orchestrator also
 //!   `orchestrator.runner`); any override the session had is dropped.
 //!
+//! Before anything changes, the outgoing session's saved conversation is read
+//! and put where the next one can read it ([`SwitchPhase::Reading`],
+//! [`crate::takeover`]). The next session works out from that and from the real
+//! state where things stand, so the outgoing one is asked for nothing and
+//! waited for in nothing: it may be mid-turn, out of usage or stuck. The waits
+//! and the handoff below are for a conversation that can't be read (a harness
+//! Shelbi has no reader for, a missing file, or several that could be it).
+//!
 //! The orchestrator ([`switch_orchestrator_with`]):
 //!
 //! 1. **Save** ([`SwitchPhase::Saving`]), keeping a byte snapshot of every
 //!    file it touches for step 4.
-//! 2. **Handoff** ([`SwitchPhase::Handoff`]): the live orchestrator is asked
-//!    for its handoff, exactly as `shelbi reload` asks
-//!    ([`crate::handoff::request_orchestrator_handoff`]). This runs after the
+//! 2. **Handoff** ([`SwitchPhase::Handoff`]): word of the saved conversation is
+//!    left for the next orchestrator
+//!    ([`crate::handoff::hand_over_conversation`]). Without one, the live
+//!    orchestrator is asked for its handoff, exactly as `shelbi reload` asks
+//!    ([`crate::handoff::request_orchestrator_handoff`]). Either runs after the
 //!    save on purpose: its runner-transition preflight reads the runner the
 //!    orchestrator launches on next, so a Codex → Claude switch hands the
 //!    Codex event queue over and archives the native thread here, and a
@@ -44,11 +54,12 @@
 //! 1. **Save**, as above, for the issue's agent. A runner the agent's
 //!    `requires.runner_kinds` leaves out is refused, and so is an agent
 //!    default the project's `agents.<name>.runner` pin would override.
-//! 2. **Wait** ([`SwitchPhase::Waiting`]): a worker mid-turn is waited for
+//! 2. **Wait** ([`SwitchPhase::Waiting`]), only for a worker that has to write a
+//!    handoff: one mid-turn is waited for
 //!    (up to [`TURN_WAIT`]) so its turn isn't cut off. The wait also ends
 //!    when its session does. If Shelbi's supervisor has already relaunched
 //!    it, on the runner saved in step 1, that session is the switch's.
-//! 3. **Handoff**: the worker is asked to write its handoff in its worktree
+//! 3. **Handoff**, likewise: the worker is asked to write it in its worktree
 //!    (on whichever machine that is); the hub keeps it for the relaunch
 //!    ([`shelbi_state::session_runner::write_workspace_handoff`]).
 //! 4. **Start**: the worker is relaunched on the same issue: a dev slot
@@ -59,7 +70,7 @@
 //! 5. **Roll back** when it won't start: settings back, relaunched on the
 //!    previous runner, the handoff kept for it.
 //!
-//! **Without a handoff** ([`SkipReason`]): a session that is out of usage
+//! **With neither** ([`SkipReason`]): a session that is out of usage
 //! ([`crate::session_limit`]) can't finish its turn or write anything, so
 //! neither is waited for, and the user can end either wait at any time
 //! ([`skip_handoff`]). The next session is told there is no handoff. The live
@@ -86,6 +97,7 @@ use shelbi_state::orchestrator_setup::{self, ChoiceSnapshot, RunnerSetupError};
 use shelbi_state::session_runner::{self as sr, FileSnapshot, RunnerChoice, WorkspaceHandoff, WorkspaceSessionRunner};
 
 use crate::handoff::{HandoffOutcome, SkipReason};
+use crate::takeover::{self, Takeover};
 use crate::{Error, Result};
 
 /// How long the replacement session has to come up after its launch.
@@ -178,7 +190,7 @@ pub struct SwitchTo<'a> {
     pub model: Option<&'a str>,
     pub scope: SwitchScope,
     /// The user confirmed Switch without handoff: wait for neither the turn
-    /// nor a handoff.
+    /// nor a handoff. A conversation that can be read is still handed over.
     pub without_handoff: bool,
 }
 
@@ -349,12 +361,17 @@ pub fn check_session(project: &str, session: &SwitchSession) -> std::result::Res
     match session {
         SwitchSession::Orchestrator => {
             let from = current_choice(project).map_err(|e| e.to_string())?;
-            // Codex's own thread carries on; no handoff is asked for.
-            let native = from.runner == RunnerKind::Codex && crate::wake::has_persisted_codex_thread(project).unwrap_or(false);
+            // Codex's own thread carries on, and Shelbi reopens the other two.
+            let keeps = match from.runner {
+                RunnerKind::Codex => crate::wake::has_persisted_codex_thread(project).unwrap_or(false),
+                RunnerKind::Claude | RunnerKind::OpenCode => true,
+                _ => false,
+            };
             Ok(SessionCheck {
                 limit: LiveOps.limit(project, from.runner).map(|limit| limit_found(from.runner, limit)),
-                keeps_conversation_on: native.then(|| RunnerKind::Codex.as_str().to_string()),
+                keeps_conversation_on: keeps.then(|| from.runner.as_str().to_string()),
                 no_git,
+                conversation_readable: takeover::orchestrator_is_readable(project),
             })
         }
         SwitchSession::Workspace { workspace } => {
@@ -364,6 +381,7 @@ pub fn check_session(project: &str, session: &SwitchSession) -> std::result::Res
                 limit: LiveWorkerOps.limit(&loaded, &w, from).map(|limit| limit_found(from, limit)),
                 keeps_conversation_on: (!w.review && resumes_conversation(from)).then(|| from.as_str().to_string()),
                 no_git,
+                conversation_readable: takeover::worker_is_readable(&outgoing(&loaded, &w, from)),
             })
         }
     }
@@ -387,7 +405,20 @@ pub(crate) fn answer(project: &str, request: SwitchRequest) -> SwitchReply {
 /// A worker relaunched on this runner kind goes on with its conversation
 /// (`crate::workspace::resume_workspace_on_task`).
 fn resumes_conversation(kind: RunnerKind) -> bool {
-    matches!(kind, RunnerKind::Claude | RunnerKind::OpenCode)
+    matches!(kind, RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode | RunnerKind::Grok)
+}
+
+/// `w`'s session, on `runner`, as [`crate::takeover`] looks for its conversation.
+fn outgoing<'a>(project: &'a Project, w: &'a WorkerSession, runner: RunnerKind) -> takeover::Worker<'a> {
+    takeover::Worker { project, workspace: &w.workspace, task: &w.task, runner }
+}
+
+/// The takeover, when there is one. Why there is none is only logged: the switch
+/// goes on by asking for a handoff.
+fn readable(saved: std::result::Result<Takeover, String>, session: &str) -> Option<Takeover> {
+    saved
+        .inspect_err(|why| tracing::info!(session, %why, "can't read the conversation, so asking for a handoff"))
+        .ok()
 }
 
 // ===========================================================================
@@ -396,6 +427,9 @@ fn resumes_conversation(kind: RunnerKind) -> bool {
 /// The steps that reach the live orchestrator, behind a seam so the switch's
 /// saves, handover and rollback are tested without spawning a session.
 pub(crate) trait SwitchOps {
+    /// Save the outgoing orchestrator's conversation for the next one. `Err`
+    /// says why it can't be read.
+    fn take_over(&self, project: &str) -> std::result::Result<Takeover, String>;
     /// The outgoing orchestrator, on `runner`, is out of usage.
     fn limit(&self, project: &str, runner: RunnerKind) -> Option<SessionLimit>;
     /// Ask the outgoing orchestrator, on `runner`, for its handoff, until
@@ -420,6 +454,10 @@ fn orchestrator_target(project: &str) -> crate::SessionTarget {
 }
 
 impl SwitchOps for LiveOps {
+    fn take_over(&self, project: &str) -> std::result::Result<Takeover, String> {
+        takeover::save_orchestrator(project)
+    }
+
     fn limit(&self, project: &str, runner: RunnerKind) -> Option<SessionLimit> {
         crate::session_limit::on_screen(runner, &crate::Host::Local, &orchestrator_target(project), None)
     }
@@ -523,6 +561,9 @@ pub(crate) fn switch_orchestrator_with(
         log_orchestrator(project, from, to, result, detail, scope)
     };
 
+    progress(SwitchPhase::Reading);
+    let takeover = readable(ops.take_over(project), "orchestrator");
+
     progress(SwitchPhase::Saving);
     let still = |why: String| format!("{why} The orchestrator is still on {}.", from.describe());
     let undo = save_orchestrator(project, runner, model, scope).map_err(still)?;
@@ -532,10 +573,16 @@ pub(crate) fn switch_orchestrator_with(
     })?;
     log(&from, &to, "begin", "-");
 
-    progress(SwitchPhase::Handoff);
-    let out_of_usage = || ops.limit(project, from.runner).is_some();
-    let skip = Skip::new(&running.control, without_handoff, &out_of_usage);
-    let handoff = match ops.handoff(project, from.runner, &|| skip.while_waiting()) {
+    let asked = match &takeover {
+        Some(takeover) => crate::handoff::hand_over_conversation(project, takeover),
+        None => {
+            progress(SwitchPhase::Handoff);
+            let out_of_usage = || ops.limit(project, from.runner).is_some();
+            let skip = Skip::new(&running.control, without_handoff, &out_of_usage);
+            ops.handoff(project, from.runner, &|| skip.while_waiting())
+        }
+    };
+    let handoff = match asked {
         Ok(outcome) => outcome,
         Err(e) => {
             // Refused before anything was killed: the old orchestrator runs
@@ -574,6 +621,13 @@ pub(crate) fn switch_orchestrator_with(
                     "{failed} Putting {} back failed too ({e}); choose a runner in Settings ▸ Agents.",
                     from.describe()
                 ));
+            }
+            // A launch that came up and then died has claimed it. One that comes
+            // back in the same conversation isn't shown it.
+            if let (HandoffOutcome::Conversation { .. }, Some(takeover)) = (&handoff, &takeover) {
+                if let Err(error) = takeover::leave_for_orchestrator(project, takeover) {
+                    tracing::warn!(project, %error, "couldn't tell the previous orchestrator about its conversation");
+                }
             }
             match ops.replace(project) {
                 Ok(()) => Err(format!("{failed} The orchestrator is back on {}.", from.describe())),
@@ -710,6 +764,14 @@ pub fn worker_choice(project: &Project, w: &WorkerSession) -> SessionChoice {
 
 /// The steps that reach a live worker, behind a seam for the tests.
 pub(crate) trait WorkerOps {
+    /// Save the worker's conversation, on `runner`, for the next session. `Err`
+    /// says why it can't be read.
+    fn take_over(
+        &self,
+        project: &Project,
+        w: &WorkerSession,
+        runner: RunnerKind,
+    ) -> std::result::Result<Takeover, String>;
     /// The worker's saved status says it's mid-turn.
     fn mid_turn(&self, project: &str, w: &WorkerSession) -> bool;
     /// The session its slot runs now.
@@ -738,6 +800,15 @@ pub(crate) trait WorkerOps {
 struct LiveWorkerOps;
 
 impl WorkerOps for LiveWorkerOps {
+    fn take_over(
+        &self,
+        project: &Project,
+        w: &WorkerSession,
+        runner: RunnerKind,
+    ) -> std::result::Result<Takeover, String> {
+        takeover::save_worker(&outgoing(project, w, runner))
+    }
+
     fn mid_turn(&self, project: &str, w: &WorkerSession) -> bool {
         shelbi_state::load_workspace_status(project, &w.workspace.name)
             .ok()
@@ -880,8 +951,8 @@ fn relaunch_worker(project_name: &str, w: &WorkerSession, continue_conversation:
     if continue_conversation {
         crate::workspace::resume_workspace_on_task(spec, shelbi_state::ResumeReason::Switch)
     } else {
-        // Another runner can't read the old one's conversation. The switch's
-        // handoff carries the context instead.
+        // Another runner can't resume the old one's conversation. It gets a copy
+        // to read, or the handoff.
         crate::workspace::relaunch_workspace_fresh(spec, "runner-switched")
     }
     .map(|_| ())
@@ -933,7 +1004,6 @@ pub(crate) fn switch_worker_with(
     };
     let still = |why: String| format!("{why} {workspace} is still on {}.", from.describe());
 
-    progress(SwitchPhase::Saving);
     let manifest = shelbi_state::load_agent_manifest(project_name, &w.agent).ok().flatten();
     if let Some(allowed) = manifest.as_ref().and_then(|m| m.requires.as_ref()).map(|r| &r.runner_kinds) {
         if !allowed.is_empty() && !allowed.contains(&runner) {
@@ -945,6 +1015,10 @@ pub(crate) fn switch_worker_with(
             )));
         }
     }
+    progress(SwitchPhase::Reading);
+    let takeover = readable(ops.take_over(&project, &w, from.runner), workspace);
+
+    progress(SwitchPhase::Saving);
     let undo = save_worker(&project, &w, runner, model, scope).map_err(still)?;
     // Read what the session launches on now, from the saved files.
     let reloaded = shelbi_state::load_project(project_name).map_err(|e| {
@@ -954,80 +1028,86 @@ pub(crate) fn switch_worker_with(
     let to = worker_choice(&reloaded, &w);
     log(&from, &to, "begin", "-");
 
-    // Don't cut a turn off: wait for it to end, unless there's no point.
-    let session = ops.session(&project, &w);
-    let out_of_usage = || ops.limit(&project, &w, from.runner).is_some();
-    let skip = Skip::new(&running.control, without_handoff, &out_of_usage);
-    let mut skipped = skip.now();
-    let another = |now: &SlotSession| {
-        matches!((&session, now), (SlotSession::Live(before), SlotSession::Live(now)) if before != now)
-    };
-    let mut waited = Duration::ZERO;
-    while skipped.is_none() && ops.mid_turn(project_name, &w) {
-        if waited.is_zero() {
-            progress(SwitchPhase::Waiting);
-            log(&from, &to, "waiting", "mid-turn");
+    // Nothing to wait for when its conversation is already saved: what it was
+    // doing is there, and its files are kept.
+    let (handoff, left) = if let Some(takeover) = &takeover {
+        (HandoffOutcome::Conversation { path: takeover.path.clone() }, WorkspaceHandoff::Conversation(takeover.file()))
+    } else {
+        // Don't cut a turn off: wait for it to end, unless there's no point.
+        let session = ops.session(&project, &w);
+        let out_of_usage = || ops.limit(&project, &w, from.runner).is_some();
+        let skip = Skip::new(&running.control, without_handoff, &out_of_usage);
+        let mut skipped = skip.now();
+        let another = |now: &SlotSession| {
+            matches!((&session, now), (SlotSession::Live(before), SlotSession::Live(now)) if before != now)
+        };
+        let mut waited = Duration::ZERO;
+        while skipped.is_none() && ops.mid_turn(project_name, &w) {
+            if waited.is_zero() {
+                progress(SwitchPhase::Waiting);
+                log(&from, &to, "waiting", "mid-turn");
+            }
+            // The status outlives the session it was read from.
+            let now = ops.session(&project, &w);
+            if now == SlotSession::Gone || another(&now) {
+                break;
+            }
+            if waited >= TURN_WAIT {
+                undo.restore_quietly(project_name);
+                log(&from, &to, "still-busy", "-");
+                return Err(format!(
+                    "{workspace} was still mid-turn after {} minutes, so nothing was switched. It's still on {}; \
+                     try again once it's idle.",
+                    TURN_WAIT.as_secs() / 60,
+                    from.describe()
+                ));
+            }
+            ops.pause(TURN_POLL, &running.control);
+            waited += TURN_POLL;
+            skipped = skip.now();
         }
-        // The status outlives the session it was read from.
         let now = ops.session(&project, &w);
-        if now == SlotSession::Gone || another(&now) {
-            break;
+        let relaunched = another(&now);
+        if relaunched || (now == SlotSession::Gone && session != SlotSession::Gone) {
+            log(&from, &to, "waited", if relaunched { "session-relaunched" } else { "session-exited" });
         }
-        if waited >= TURN_WAIT {
-            undo.restore_quietly(project_name);
-            log(&from, &to, "still-busy", "-");
-            return Err(format!(
-                "{workspace} was still mid-turn after {} minutes, so nothing was switched. It's still on {}; \
-                 try again once it's idle.",
-                TURN_WAIT.as_secs() / 60,
-                from.describe()
-            ));
+        if !waited.is_zero() || relaunched {
+            // The turn that ended may have been its last on this issue.
+            let working = worker_session(&reloaded, workspace).is_ok_and(|now| now.task == w.task && now.agent == w.agent);
+            if !working {
+                undo.restore_quietly(project_name);
+                log(&from, &to, "session-over", "-");
+                return Err(format!(
+                    "{workspace} finished its work on `{}` while the switch waited, so there was nothing left to switch.",
+                    w.task
+                ));
+            }
         }
-        ops.pause(TURN_POLL, &running.control);
-        waited += TURN_POLL;
-        skipped = skip.now();
-    }
-    let now = ops.session(&project, &w);
-    let relaunched = another(&now);
-    if relaunched || (now == SlotSession::Gone && session != SlotSession::Gone) {
-        log(&from, &to, "waited", if relaunched { "session-relaunched" } else { "session-exited" });
-    }
-    if !waited.is_zero() || relaunched {
-        // The turn that ended may have been its last on this issue.
-        let working = worker_session(&reloaded, workspace).is_ok_and(|now| now.task == w.task && now.agent == w.agent);
-        if !working {
-            undo.restore_quietly(project_name);
-            log(&from, &to, "session-over", "-");
-            return Err(format!(
-                "{workspace} finished its work on `{}` while the switch waited, so there was nothing left to switch.",
-                w.task
-            ));
-        }
-    }
 
-    if relaunched && worker_choice(&reloaded, &w) == to {
-        // It was relaunched after the save, so on the new runner already, and
-        // the session that could have written a handoff is gone.
-        progress(SwitchPhase::Starting);
-        if ops.came_up(&reloaded, &w, chrono::Utc::now()) {
-            let handoff = HandoffOutcome::PaneNotAlive;
-            log(&from, &to, "ok", handoff.event_token());
-            return Ok(SwitchOutcome { from, to, handoff });
+        if relaunched && worker_choice(&reloaded, &w) == to {
+            // It was relaunched after the save, so on the new runner already, and
+            // the session that could have written a handoff is gone.
+            progress(SwitchPhase::Starting);
+            if ops.came_up(&reloaded, &w, chrono::Utc::now()) {
+                let handoff = HandoffOutcome::PaneNotAlive;
+                log(&from, &to, "ok", handoff.event_token());
+                return Ok(SwitchOutcome { from, to, handoff });
+            }
         }
-    }
 
-    let (handoff, text) = match skipped {
-        Some(reason) => (HandoffOutcome::Skipped(reason), None),
-        // The session there now has done nothing to hand off.
-        None if relaunched => (HandoffOutcome::PaneNotAlive, None),
-        None => {
-            progress(SwitchPhase::Handoff);
-            ops.handoff(&reloaded, &w, from.runner, &|| skip.while_waiting())
-        }
+        let (handoff, text) = match skipped {
+            Some(reason) => (HandoffOutcome::Skipped(reason), None),
+            // The session there now has done nothing to hand off.
+            None if relaunched => (HandoffOutcome::PaneNotAlive, None),
+            None => {
+                progress(SwitchPhase::Handoff);
+                ops.handoff(&reloaded, &w, from.runner, &|| skip.while_waiting())
+            }
+        };
+        (handoff, text.map_or(WorkspaceHandoff::Missing, WorkspaceHandoff::Written))
     };
     // Kept for the relaunch even when there is none, so it says so, and an
     // older one is never taken for this switch's.
-    let left = text.map_or(WorkspaceHandoff::Missing, WorkspaceHandoff::Written);
     let keep_handoff = || {
         if let Err(e) = sr::write_workspace_handoff(project_name, workspace, &w.task, &left) {
             tracing::warn!(project = project_name, workspace, error = %e, "couldn't keep the worker's handoff");

@@ -269,6 +269,13 @@ pub fn takes_model(kind: RunnerKind) -> bool {
     !matches!(kind, RunnerKind::Generic)
 }
 
+/// Shelbi can read the conversations `kind` saves, so a session taking over from
+/// one on it needs no handoff. The adapters are in
+/// `shelbi_orchestrator::session_history`.
+pub fn conversation_readable(kind: RunnerKind) -> bool {
+    matches!(kind, RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode)
+}
+
 /// Suggested `runners.<kind>.model` values for a settings picker. A model is
 /// free text passed to the runner's `--model`, so these are suggestions, not
 /// a whitelist. OpenCode takes a `provider/model` id that depends on the

@@ -11,8 +11,8 @@
 //!   │ Harness   [ Codex  OpenAI                            ▾ ] │
 //!   │ Model     [ GPT-5                                    ▾ ] │
 //!   │ Apply to  (•) This session   ( ) Developer default       │
-//!   │ alpha writes a handoff, then restarts on the new         │
-//!   │ provider and continues its issue. Other sessions keep…   │
+//!   │ Codex reads this conversation (without tool output) and  │
+//!   │ continues the issue. Other sessions keep running.        │
 //!   │ ◌ Starting Codex…                                         │
 //!   │                           [ Cancel ]  [ Switch & reload ] │
 //!   └──────────────────────────────────────────────────────────┘
@@ -29,9 +29,10 @@
 //! (it put the previous runner back), Keep <previous> and Try again.
 //!
 //! Opening the panel asks the project's daemon about the live session
-//! ([`SwitchAsker`]). One that is out of usage gets a warning callout, and the
-//! button reads Switch without handoff; a running switch offers that button
-//! too while it waits for a turn or a handoff.
+//! ([`SwitchAsker`]): the body says whether the new provider reads its
+//! conversation or it writes a handoff. One that can do neither, being out of
+//! usage, gets a warning callout, and the button reads Switch without handoff; a
+//! running switch offers that button too while it waits for a turn or a handoff.
 //!
 //! One panel per session: the window builds one for the orchestrator and
 //! one for the worker session it shows, never reusing another project's or

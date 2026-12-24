@@ -492,8 +492,8 @@ fn handoff_step(project: &str, report: Report, scope: StepScope) {
         Ok(O::SubmitUnconfirmed { .. }) => {
             step.gave_up(label, "the orchestrator to take the request")
         }
-        // Only a provider switch skips one.
-        Ok(O::Skipped(_)) => step.done(label, Some("skipped".into())),
+        // Only a provider switch goes without one.
+        Ok(O::Skipped(_) | O::Conversation { .. }) => step.done(label, Some("skipped".into())),
         Err(e) => step.done(label, Some(format!("skipped: {e}"))),
     }
 }

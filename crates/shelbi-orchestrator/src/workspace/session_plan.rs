@@ -288,6 +288,17 @@ impl Ran {
     }
 }
 
+/// Put down the conversation `workspace`'s Claude is in now, when it has moved to
+/// another one since its launch (a `/clear`).
+pub(super) fn note_live(project: &str, workspace: &shelbi_core::WorkspaceSpec, host: &Host, dir: &Path) -> Result<()> {
+    match ask_host(host, dir, None)?.ran {
+        Some(ran) if ran.source != super::codex_session::REPORT_SOURCE => {
+            ran.adopt(project, &workspace.name, &workspace.machine)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether conversation `id`, last run in `dir`, is still on `host`.
 pub(crate) fn is_kept(host: &Host, dir: &Path, id: &str) -> Result<bool> {
     Ok(ask_host(host, dir, Some(id))?.kept.iter().any(|kept| kept == id))

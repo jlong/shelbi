@@ -12,8 +12,8 @@
 //! │ Harness   [ Codex  OpenAI                                   ▾ ]│
 //! │ Model     [ GPT-5                                           ▾ ]│
 //! │ Apply to  (•) This session   ( ) Developer default             │
-//! │ alpha writes a handoff, then restarts on the new provider and  │
-//! │ continues its issue. Other sessions keep running.              │
+//! │ Codex reads this conversation (without tool output) and        │
+//! │ continues the issue. Other sessions keep running.              │
 //! │ Starting Codex…                                                │
 //! │                              [ Cancel ]  [ Switch & reload ]   │
 //! └────────────────────────────────────────────────────────────────┘
@@ -23,9 +23,10 @@
 //! picker in place (or the Apply to choice), Enter or Space presses a
 //! button, opens a picker or flips Apply to, Esc
 //! closes an open picker or the dialog (not while a switch runs: it can't be
-//! called back). A session that is out of usage gets a ⚠ warning over the
-//! buttons and Switch without handoff in place of Switch & reload; a running
-//! switch offers that button too while it waits for a turn or a handoff.
+//! called back). A session that is out of usage, and whose conversation can't
+//! be read either, gets a ⚠ warning over the buttons and Switch without handoff
+//! in place of Switch & reload; a running switch offers that button too while it
+//! waits for a turn or a handoff.
 //! Model's "Custom model…" types a name (Enter keeps it, Esc
 //! cancels). Clicks press the buttons, open the pickers and choose their
 //! rows.

@@ -66,6 +66,8 @@ fn thread_marker() -> PathBuf {
 struct Ops {
     handoff_refuses: bool,
     out_of_usage: bool,
+    /// Its conversation can be read.
+    takeover: Option<Takeover>,
     up: RefCell<Vec<bool>>,
     replaced: RefCell<Vec<OrchestratorChoice>>,
 }
@@ -75,13 +77,22 @@ impl Ops {
         Ops {
             handoff_refuses: false,
             out_of_usage: false,
+            takeover: None,
             up: RefCell::new(up.iter().rev().copied().collect()),
             replaced: RefCell::new(Vec::new()),
         }
     }
 }
 
+fn unreadable(takeover: &Option<Takeover>) -> std::result::Result<Takeover, String> {
+    takeover.clone().ok_or_else(|| "there is no saved conversation".into())
+}
+
 impl SwitchOps for Ops {
+    fn take_over(&self, _: &str) -> std::result::Result<Takeover, String> {
+        unreadable(&self.takeover)
+    }
+
     fn limit(&self, _: &str, _: RunnerKind) -> Option<SessionLimit> {
         self.out_of_usage.then(SessionLimit::default)
     }
@@ -167,7 +178,7 @@ fn codex_to_claude_with_pending_events_hands_them_over_once() {
     let ops = Ops::new(&[true]);
     let (result, phases) = run(&ops, RunnerKind::Claude, Some("opus"));
     let outcome = result.unwrap();
-    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting]);
     assert_eq!(outcome.from, choice(RunnerKind::Codex, None));
     assert_eq!(outcome.to, choice(RunnerKind::Claude, Some("opus")));
     assert_eq!(outcome.handoff, HandoffOutcome::PaneNotAlive);
@@ -203,7 +214,7 @@ fn a_runner_that_wont_start_puts_the_previous_one_back() {
     let error = result.unwrap_err();
     assert_eq!(
         phases,
-        [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting, SwitchPhase::RollingBack]
+        [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting, SwitchPhase::RollingBack]
     );
     assert!(error.starts_with("Couldn't start Codex on gpt-5: it exited as it started"), "{error}");
     assert!(error.ends_with("The orchestrator is back on Claude Code on opus."), "{error}");
@@ -230,7 +241,7 @@ fn a_refused_handoff_kills_nothing_and_keeps_the_old_settings() {
         result.unwrap_err(),
         "The orchestrator didn't hand off: the project YAML doesn't load. It's still running on Claude Code."
     );
-    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Handoff]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Handoff]);
     assert!(ops.replaced.borrow().is_empty(), "nothing was replaced");
     assert_eq!((fs::read(&yaml_path).unwrap(), fs::read(&manifest_path).unwrap()), before);
 }
@@ -269,7 +280,7 @@ fn an_undeclared_generic_runner_is_refused_before_anything_runs() {
     let error = result.unwrap_err();
     assert!(error.starts_with("No generic runner is declared in this project."), "{error}");
     assert!(error.ends_with("The orchestrator is still on Claude Code."), "{error}");
-    assert_eq!(phases, [SwitchPhase::Saving]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving]);
     assert!(ops.replaced.borrow().is_empty());
 }
 
@@ -291,7 +302,7 @@ fn codex_to_pi_with_a_model_hands_the_queue_over_and_launches_on_heartbeat() {
     let outcome = result.unwrap();
     assert_eq!(outcome.from, choice(RunnerKind::Codex, None));
     assert_eq!(outcome.to, choice(RunnerKind::Pi, Some("anthropic/claude-opus-5-5")));
-    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting]);
     assert_eq!(*ops.replaced.borrow(), [choice(RunnerKind::Pi, Some("anthropic/claude-opus-5-5"))]);
     assert!(!marker.exists(), "the Codex thread is archived, not resumed by Pi");
 
@@ -321,7 +332,7 @@ fn an_orchestrator_session_switch_leaves_its_settings_alone_and_ends_with_a_rest
     let ops = Ops::new(&[true]);
     let (result, phases) = run_scoped(&ops, RunnerKind::Codex, Some("gpt-6.2"), SwitchScope::Session);
     let outcome = result.unwrap();
-    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting]);
     assert_eq!(outcome.from, choice(RunnerKind::Claude, Some("opus")));
     assert_eq!(outcome.to, choice(RunnerKind::Codex, Some("gpt-6.2")));
     assert_eq!(*ops.replaced.borrow(), [choice(RunnerKind::Codex, Some("gpt-6.2"))], "the launch reads the override");
@@ -447,6 +458,8 @@ struct Worker {
     busy: RefCell<Vec<bool>>,
     up: RefCell<Vec<bool>>,
     handoff_text: Option<&'static str>,
+    /// Its conversation can be read.
+    takeover: Option<Takeover>,
     /// What `session` answers in turn; the last one from then on.
     sessions: RefCell<Vec<SlotSession>>,
     /// `limit` finds one from this look on.
@@ -465,6 +478,7 @@ impl Worker {
             busy: RefCell::new(busy.iter().rev().copied().collect()),
             up: RefCell::new(up.iter().rev().copied().collect()),
             handoff_text: Some("Parser half done; next: the error path."),
+            takeover: None,
             sessions: RefCell::new(vec![SlotSession::Live("one".into())]),
             limited_from: None,
             looks: Default::default(),
@@ -477,6 +491,15 @@ impl Worker {
 }
 
 impl WorkerOps for Worker {
+    fn take_over(
+        &self,
+        _: &shelbi_core::Project,
+        _: &WorkerSession,
+        _: RunnerKind,
+    ) -> std::result::Result<Takeover, String> {
+        unreadable(&self.takeover)
+    }
+
     fn mid_turn(&self, _: &str, _: &WorkerSession) -> bool {
         self.busy.borrow_mut().pop().unwrap_or(false)
     }
@@ -574,7 +597,7 @@ fn a_worker_switched_mid_issue_waits_hands_off_and_continues_for_this_session_on
     let outcome = result.unwrap();
     assert_eq!(
         phases,
-        [SwitchPhase::Saving, SwitchPhase::Waiting, SwitchPhase::Handoff, SwitchPhase::Starting]
+        [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Waiting, SwitchPhase::Handoff, SwitchPhase::Starting]
     );
     assert_eq!(*ops.paused.borrow(), TURN_POLL * 2, "waited for the turn to end");
     assert_eq!(outcome.from, from);
@@ -808,7 +831,7 @@ fn a_worker_that_wont_start_goes_back_to_its_previous_runner() {
     let error = result.unwrap_err();
     assert_eq!(
         phases,
-        [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting, SwitchPhase::RollingBack]
+        [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting, SwitchPhase::RollingBack]
     );
     assert!(error.starts_with("Couldn't start alpha on Codex: it exited as it started"), "{error}");
     assert!(error.ends_with("alpha is back on Claude Code."), "{error}");
@@ -828,7 +851,7 @@ fn a_worker_still_busy_after_the_wait_changes_nothing() {
     let ops = Worker::new(&vec![true; polls], &[]);
     let (result, phases) = run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session);
     assert!(result.unwrap_err().starts_with("alpha was still mid-turn after 10 minutes"));
-    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Waiting]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Waiting]);
     assert!(ops.relaunched.borrow().is_empty());
     assert!(shelbi_state::session_runner::read_workspace_session_runner(PROJECT, "alpha").is_none());
 }
@@ -841,7 +864,7 @@ fn a_harness_the_agent_doesnt_allow_is_refused() {
     let (result, phases) = run_worker(&ops, RunnerKind::OpenCode, None, SwitchScope::Session);
     let error = result.unwrap_err();
     assert!(error.starts_with("The Developer agent doesn't run on OpenCode"), "{error}");
-    assert_eq!(phases, [SwitchPhase::Saving]);
+    assert!(phases.is_empty());
     assert!(ops.relaunched.borrow().is_empty());
 }
 
@@ -983,7 +1006,7 @@ fn a_worker_stopped_mid_turn_by_its_limit_is_switched_at_once() {
     ops.limited_from = Some(0);
     let (result, phases) = run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session);
     assert_eq!(result.unwrap().handoff, HandoffOutcome::Skipped(SkipReason::UsageLimit));
-    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Starting]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Starting]);
     assert_eq!(*ops.paused.borrow(), Duration::ZERO, "no wait for the turn");
     assert!(!ops.asked_for_handoff.get());
     assert_eq!(ops.relaunched.borrow()[..], [(choice(RunnerKind::Codex, None), false, Some(WorkspaceHandoff::Missing))]);
@@ -1015,7 +1038,7 @@ fn the_user_can_end_the_wait_for_a_turn() {
     ops.skip_on_pause = true;
     let (result, phases) = run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session);
     assert_eq!(result.unwrap().handoff, HandoffOutcome::Skipped(SkipReason::ByUser));
-    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Waiting, SwitchPhase::Starting]);
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Waiting, SwitchPhase::Starting]);
     assert_eq!(*ops.paused.borrow(), TURN_POLL);
     assert!(events_log().contains("detail=skipped-by-user"));
     let alpha = SwitchSession::Workspace { workspace: "alpha".into() };
@@ -1070,6 +1093,14 @@ fn a_session_relaunched_during_the_wait_is_the_switched_one() {
 fn a_worker_that_finishes_while_the_switch_waits_is_left_finished() {
     struct Finishes(Worker);
     impl WorkerOps for Finishes {
+        fn take_over(
+            &self,
+            project: &shelbi_core::Project,
+            w: &WorkerSession,
+            runner: RunnerKind,
+        ) -> std::result::Result<Takeover, String> {
+            self.0.take_over(project, w, runner)
+        }
         fn mid_turn(&self, project: &str, w: &WorkerSession) -> bool {
             self.0.mid_turn(project, w)
         }
@@ -1151,4 +1182,118 @@ fn a_switch_ends_the_old_sessions_pause() {
     assert_eq!(status.pause, None);
     assert_ne!(session_generation(PROJECT, "alpha"), before);
     assert!(!resumes(), "nor to the new session");
+}
+
+// ---------------------------------------------------------------------------
+// Taking over from the saved conversation
+
+fn saved(runner: RunnerKind) -> Option<Takeover> {
+    Some(Takeover { path: "/tmp/previous-session.md".into(), runner, id: "session-1".into() })
+}
+
+/// Codex's queue still goes over, and the next orchestrator is sent to the
+/// conversation instead of being told there is nothing.
+#[test]
+fn an_orchestrator_whose_conversation_can_be_read_is_asked_for_nothing() {
+    let _home = crate::test_lock::isolated_home();
+    project("codex", "name: orchestrator\npreferred_runner: codex\n");
+    let marker = thread_marker();
+    crate::wake::seed_codex_queue(
+        PROJECT,
+        &[crate::wake::SeedBatch {
+            from: 0,
+            through: 100,
+            lines: &["2026-12-08T09:05:00Z project=demo task=fix-login backlog -> ready to_category=ready"],
+            delivered_to: None,
+        }],
+    )
+    .unwrap();
+    fs::write(shelbi_state::orchestrator_handoff_path(PROJECT).unwrap(), "an older handoff\n").unwrap();
+
+    // Out of usage or not makes no difference, and nothing may ask.
+    let mut ops = Ops::new(&[true]);
+    ops.takeover = saved(RunnerKind::Codex);
+    ops.out_of_usage = true;
+    ops.handoff_refuses = true;
+    let (result, phases) = run(&ops, RunnerKind::Claude, None);
+    let outcome = result.unwrap();
+    assert_eq!(phases, [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Starting]);
+    assert_eq!(outcome.handoff, HandoffOutcome::Conversation { path: "/tmp/previous-session.md".into() });
+    assert!(!marker.exists(), "the Codex thread is archived");
+
+    let text = next_orchestrator_reads();
+    let handoff = takeover::Handoff::parse(&text);
+    let notes = handoff.notes.as_deref().unwrap();
+    assert!(notes.contains("task=fix-login backlog -> ready"), "{notes}");
+    assert!(!text.contains("an older handoff") && !text.contains("No handoff"), "{text}");
+    let told = handoff.takeover(None).expect("the takeover");
+    assert!(told.contains("`/tmp/previous-session.md`") && told.contains("running on Codex"), "{told}");
+    assert!(events_log().contains("orchestrator-switch result=ok from=codex to=claude detail=conversation"));
+}
+
+#[test]
+fn a_codex_orchestrator_that_keeps_its_thread_is_not_sent_to_a_copy_of_it() {
+    let _home = crate::test_lock::isolated_home();
+    project("codex", "name: orchestrator\npreferred_runner: codex\n");
+    thread_marker();
+    let mut ops = Ops::new(&[true]);
+    ops.takeover = saved(RunnerKind::Codex);
+    assert_eq!(run(&ops, RunnerKind::Codex, Some("gpt-5")).0.unwrap().handoff, HandoffOutcome::NativeThread);
+    assert!(shelbi_state::claim_orchestrator_handoff(PROJECT).unwrap().is_none());
+}
+
+/// The new runner's launch has claimed the word about the conversation by the
+/// time it dies, and a Codex thread that was archived doesn't come back.
+#[test]
+fn an_orchestrator_put_back_after_a_failed_start_can_take_over_too() {
+    let _home = crate::test_lock::isolated_home();
+    project("codex", "name: orchestrator\npreferred_runner: codex\n");
+    thread_marker();
+    struct Claims(Ops, RefCell<Vec<String>>);
+    impl SwitchOps for Claims {
+        fn take_over(&self, project: &str) -> std::result::Result<Takeover, String> {
+            self.0.take_over(project)
+        }
+        fn limit(&self, project: &str, runner: RunnerKind) -> Option<SessionLimit> {
+            self.0.limit(project, runner)
+        }
+        fn handoff(&self, _: &str, _: RunnerKind, _: &dyn Fn() -> Option<SkipReason>) -> Result<HandoffOutcome> {
+            panic!("nothing to ask")
+        }
+        fn replace(&self, project: &str) -> Result<()> {
+            self.1.borrow_mut().push(next_orchestrator_reads());
+            self.0.replace(project)
+        }
+        fn came_up(&self, project: &str, since: chrono::DateTime<chrono::Utc>) -> bool {
+            self.0.came_up(project, since)
+        }
+    }
+    let mut ops = Ops::new(&[false, true]);
+    ops.takeover = saved(RunnerKind::Codex);
+    let ops = Claims(ops, RefCell::default());
+    let to = SwitchTo { runner: RunnerKind::Claude, model: None, scope: SwitchScope::Session, without_handoff: false };
+    let error = switch_orchestrator_with(&ops, PROJECT, to, &mut |_| {}).unwrap_err();
+    assert!(error.ends_with("The orchestrator is back on Codex."), "{error}");
+    let read = ops.1.borrow();
+    assert_eq!(read.len(), 2);
+    assert!(read.iter().all(|text| takeover::Handoff::parse(text).takeover(None).is_some()), "{read:?}");
+}
+
+#[test]
+fn a_worker_whose_conversation_can_be_read_is_replaced_mid_turn_without_a_word() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    let mut ops = Worker::new(&[true; 400], &[false, true]);
+    ops.takeover = saved(RunnerKind::Claude);
+    let (result, phases) = run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session);
+    assert_eq!(
+        phases,
+        [SwitchPhase::Reading, SwitchPhase::Saving, SwitchPhase::Starting, SwitchPhase::RollingBack]
+    );
+    assert!(result.unwrap_err().ends_with("alpha is back on Claude Code."));
+    assert!(ops.paused.borrow().is_zero() && !ops.asked_for_handoff.get());
+    // Both the new session and the one put back are given it.
+    let file = WorkspaceHandoff::Conversation(saved(RunnerKind::Claude).unwrap().file());
+    let given: Vec<_> = ops.relaunched.borrow().iter().map(|(on, _, left)| (on.runner, left.clone())).collect();
+    assert_eq!(given, [(RunnerKind::Codex, Some(file.clone())), (RunnerKind::Claude, Some(file))]);
 }

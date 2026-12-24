@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use shelbi_core::{
     validate_task_id, Error, Host, Issue, Machine, Project, PromptInjectionKind, Result,
-    WorkspaceSpec,
+    RunnerKind, WorkspaceSpec,
 };
 
 use shelbi_core::pool::WorkspaceDir;
@@ -2837,8 +2837,29 @@ pub fn resolve_session_launch(
     resolve_workspace_launch(project, workspace, agent, session.as_ref().or(task_override))
 }
 
+/// Bring the ledger up to date with the conversation `workspace`'s live session,
+/// on `runner`, is in. It may have moved to another since its launch.
+pub(crate) fn note_live_conversation(project: &Project, workspace: &WorkspaceSpec, runner: RunnerKind) -> Result<()> {
+    let machine = project
+        .machine(&workspace.machine)
+        .ok_or_else(|| Error::UnknownMachine(workspace.machine.clone()))?;
+    let (host, dir) = (machine.host(), shelbi_core::pool::workspace_dir(project, machine, workspace));
+    let own = dir.own().path();
+    match runner {
+        RunnerKind::Claude => session_plan::note_live(&project.name, workspace, &host, own),
+        RunnerKind::Codex => {
+            codex_session::note_live(&project.name, workspace, &host, own, AgentDir::of(project, &dir).path())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// How the section with a switched-away session's own handoff begins.
+pub(crate) const HANDOFF_HEADING: &str = "## Handoff from your previous session";
+
 /// The prompt section carrying the handoff a switched-away session wrote for
-/// this one (`agent-provider-switcher`), or saying that it wrote none.
+/// this one (`agent-provider-switcher`), sending it to that session's saved
+/// conversation, or saying that there is neither.
 fn session_handoff_section(
     handoff: &shelbi_state::session_runner::WorkspaceHandoff,
     checkout: &crate::branch::Checkout,
@@ -2848,9 +2869,10 @@ fn session_handoff_section(
     let text = match handoff {
         WorkspaceHandoff::Written(text) => text,
         WorkspaceHandoff::Missing => return missing_handoff_section(checkout, base),
+        WorkspaceHandoff::Conversation(file) => return crate::takeover::worker_section(file, checkout, base),
     };
     format!(
-        "\n\n## Handoff from your previous session\n\n\
+        "\n\n{HANDOFF_HEADING}\n\n\
          This session replaces one that was switched to another provider or \
          model mid-task. Before it stopped it wrote this handoff for you; read \
          it first, then carry on from where it left off:\n\n{}\n",
@@ -3113,6 +3135,7 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         return Err(e);
     }
     drop(git_worktree_lock);
+    crate::takeover::clear_other_issue(spec.project, &spec.workspace.name, spec.task_id);
 
     // Claim the worktree's PR body for this task so `open_pr` can't pick up one
     // a previous task left behind. Resume skips this: it's the same task. A
@@ -3447,7 +3470,12 @@ fn relaunch_in_place(
                 &handoff,
             ),
         };
-        if let Some(handoff) = &session_handoff {
+        // One that is back in its own conversation has no use for a copy of it.
+        let copy = |handoff: &shelbi_state::session_runner::WorkspaceHandoff| {
+            matches!(handoff, shelbi_state::session_runner::WorkspaceHandoff::Conversation(_))
+        };
+        let resumes = conversation.resume().is_some();
+        if let Some(handoff) = session_handoff.as_ref().filter(|h| !(resumes && copy(h))) {
             prompt.push_str(&session_handoff_section(handoff, spec.checkout, &handoff_base));
         }
         deploy_and_spawn(SpawnArgs {
@@ -5855,7 +5883,7 @@ pub(crate) fn compose_and_mount_agent_context(
 /// `cat` that file through `--append-system-prompt`. Worker dispatch does not
 /// call this — it inlines the composed body into the startup prompt instead.
 ///
-/// `handoff` is the previous orchestrator's state, which the launch has already
+/// `handoff` is what the previous orchestrator left, which the launch has already
 /// claimed ([`shelbi_state::claim_orchestrator_handoff`]). It is spliced onto the
 /// end of the body as a `<system-reminder>` block so the new instance picks up
 /// where the old one left off. This function never reads `handoff.md` itself:
@@ -10537,6 +10565,9 @@ transitions:
         let folder = session_handoff_section(&WorkspaceHandoff::Missing, &crate::branch::Checkout::NoGit, "main");
         assert!(folder.contains("No handoff") && !folder.contains("git"), "{folder}");
         let written = session_handoff_section(&WorkspaceHandoff::Written("Half done.\n".into()), &branch, "main");
+        let file = shelbi_state::session_runner::ConversationFile { path: "/wt/p.md".into(), runner: RunnerKind::Codex };
+        let saved = WorkspaceHandoff::Conversation(file);
+        assert!(session_handoff_section(&saved, &branch, "main").contains("`/wt/p.md`"));
         assert!(written.contains("## Handoff from your previous session") && written.contains("Half done."), "{written}");
     }
 

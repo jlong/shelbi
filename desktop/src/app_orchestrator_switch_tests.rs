@@ -455,6 +455,28 @@ fn answer_checks(h: &mut Harness, check: SessionCheck) -> Arc<Mutex<Vec<SwitchRe
     asked
 }
 
+/// Out of usage or not, the new provider reads the conversation, and the panel
+/// says that it is sent (`switch-reads-history`).
+#[gpui::test]
+fn the_panel_says_the_new_provider_reads_the_conversation(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-reads", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open(cx, Ok(()));
+    let limit = LimitFound { runner: "claude".into(), limit: None, resets: None };
+    answer_checks(&mut h, SessionCheck { limit: Some(limit), conversation_readable: true, ..Default::default() });
+    let p = panel(&h);
+    p.update(&mut h.cx, |p, cx| p.use_asker_of(cx));
+    open_from_menu(&mut h);
+    h.cx.run_until_parked();
+    h.draw();
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-codex");
+    h.draw();
+    assert!(h.cx.debug_bounds("orch-switch-warning").is_none() && h.cx.debug_bounds("orch-switch-body").is_some());
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert!(m.body.starts_with("Codex reads this conversation (without tool output)"), "{}", m.body);
+    assert_eq!((m.switch_label.as_str(), m.can_switch), ("Switch & reload", true));
+}
+
 /// The orchestrator is out of usage (`switch-without-handoff`): the panel
 /// warns before the switch, and its button switches without a handoff.
 #[gpui::test]

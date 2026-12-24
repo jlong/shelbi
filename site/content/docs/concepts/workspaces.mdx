@@ -314,17 +314,69 @@ Every agent session names what it runs on in a chip at its top right
 to move that session to another harness or model, for this session only or as
 the agent's new default.
 
-Shelbi waits for the session's turn to end, asks its agent to write a handoff,
-and starts the new session with that handoff in its prompt. The issue, its
-status, its branch and its uncommitted files stay as they are. If the new
-provider won't start, the previous one is put back and the message says which
-one is running.
+The new session takes over by reading the old one's conversation:
+
+```
+┌ Switch provider for alpha (Developer) ────────────────────────────┐
+│  Harness  [ Codex   ▾ ]     Model  [ Default ▾ ]                  │
+│  Apply to (•) This session   ( ) Developer default                │
+│                                                                   │
+│  Codex reads this conversation (without tool output) and          │
+│  continues the issue. Other sessions keep running.                │
+│                                                                   │
+│                          [ Cancel ]  [ Switch & reload ]          │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+The old agent is asked for nothing, so this works the same when it is in the
+middle of a turn, out of usage or stuck. The issue, its status, its branch and
+its uncommitted files stay as they are. If the new provider won't start, the
+previous one is put back and the message says which one is running.
+
+Changing only the model of a Claude Code, Codex or OpenCode session keeps it in
+its conversation, and the dialog says that instead.
+
+### What the new provider reads
+
+Before anything changes, Shelbi copies the conversation from the files the old
+harness keeps into one the new session can open:
+
+- It has your messages in full, the agent's replies, and the names of the tools
+  the agent used. What those tools returned, such as file contents and command
+  output, is left out.
+- It holds up to 256 KB. In a longer conversation the oldest part is left out.
+- For an agent working an issue it is `.shelbi/previous-session.md` in the
+  worktree, on whichever machine that is. The orchestrator's is
+  `previous-session.md` in the project's state directory. Only your user account
+  can read it, and git ignores it.
+- It is removed when the issue is finished. The orchestrator's stays until a
+  later switch replaces it.
+
+The new session's first prompt names the file. It tells the agent to read the
+most recent part, check it against the board or against `git status`,
+`git diff` and the branch's log, and carry on. It also says that the
+conversation is history: an approval you gave the old agent, to merge or to
+release for example, isn't one for the new agent.
+
+<Callout type="note">
+
+**The conversation goes to the provider you switch to.** Anything you typed into
+the old session, and anything its agent wrote back, is sent to the new
+provider's model.
+
+</Callout>
+
+Shelbi can read Claude Code, Codex and OpenCode conversations. It can't read
+another runner's, one whose file is gone, or one that it can't tell apart from
+another in the same folder. The dialog then says that the old agent writes a
+handoff: Shelbi waits for its turn to end, asks for the handoff, and puts it in
+the new session's prompt.
 
 ### When a session is out of usage
 
-An agent that has run out of usage can't write a handoff. Opening the dialog
-checks the live session, and when it is stopped at a usage limit the dialog
-says so, with the reset time when the provider gives one:
+An agent that has run out of usage can't write a handoff. That only matters when
+its conversation can't be read. Opening the dialog checks the live session, and
+in that case it says so, with the reset time when the provider gives one:
 
 ```
 ⚠ Claude Code is out of usage (resets 11pm), so alpha can't write a handoff.
@@ -337,9 +389,7 @@ says so, with the reset time when the provider gives one:
 **Switch without handoff** replaces the session at once, even in the middle of
 a turn. The new session is told there is no handoff and to read `git status`,
 `git diff` and the branch's log before it continues. A switched orchestrator
-starts from the board and the docs instead. Changing only the model of a Claude
-Code or OpenCode worker, or of a Codex orchestrator, still keeps the
-conversation.
+starts from the board and the docs instead.
 
 Shelbi recognizes the limit from what Claude Code and Codex show on screen, and
 from what OpenCode reports. For any other runner, or a session that is stuck for
