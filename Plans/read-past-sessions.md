@@ -57,3 +57,22 @@ Switching this way sends the old conversation to the **new provider**. Today it 
 
 - [ ] `read-past-sessions`: the reader, the adapters and the command
 - [ ] `switch-reads-history`: provider switches use it instead of a written handoff
+
+## What was found while building the reader (2026-12-24)
+
+API: `shelbi_orchestrator::session_history`. `SessionHistory::open(project, agent)`, then `latest()` (`One`, `Ambiguous` or `None(why)`), `find(id)`, `list()` and `read(session, Range { limit, skip, tool_output })`.
+
+| Harness | What the reader uses | Why |
+|---|---|---|
+| Claude Code | The JSONL file | A compaction keeps the id and the earlier rows. `/clear` starts a new file with no link to the old one and no startup prompt |
+| Codex | The rollout file, plain or `.zst` | Starting the app-server writes about 80 files into `CODEX_HOME`, and `thread/read` returned no turns for a paged thread. The SQLite history is an index of the rollouts |
+| OpenCode | `opencode api --standalone` against the real database, everything else in a temp folder | Leaves the database byte for byte the same. `opencode session export` only gives the whole session |
+| Grok | Not supported | SQLite with undocumented blobs, and no real sample. `grok export` starts a daemon |
+| Antigravity | Not supported | Not installed, no documented export, and sources disagree on the format |
+| Pi | Not supported | Not installed. Its JSONL format is documented, so it is the easiest to add next |
+
+For `switch-reads-history`:
+
+- `latest()` is ambiguous after a `/clear`, because the new session has nothing that says whose it is. The switch has to choose what to do then.
+- Ids from `agent-sessions.yaml` belong in the `known` list, which is tried before the search by folder and time.
+- Reading an OpenCode session on another machine needs its `opencode` there.
