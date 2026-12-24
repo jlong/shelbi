@@ -673,10 +673,16 @@ pub fn row_hotkey(n: u8) -> String {
     chord_label(&KeyChord::new(Key::Char((b'0' + n) as char), row_mods()))
 }
 
-/// A project tab's hint (`⌘3`, `Ctrl+Shift+3` on Linux), shown while the
-/// app modifier is held.
+/// A project tab's hint, shown over the end of its name while the app
+/// modifier is held: `⌘3` on macOS, the digit alone elsewhere. Spelled out,
+/// `Ctrl+Shift+3` is wider than most names, and the two keys it would add are
+/// the ones being held.
 pub fn tab_hotkey(n: u8) -> String {
-    chord_label(&KeyChord::new(Key::Char((b'0' + n) as char), app_mods()))
+    if MAC {
+        chord_label(&KeyChord::new(Key::Char((b'0' + n) as char), app_mods()))
+    } else {
+        n.to_string()
+    }
 }
 
 /// Whether `chord` is one of the window's own chords, and what it opens.
@@ -1201,7 +1207,7 @@ mod tests {
         assert_eq!(nav_view_hotkey(&View::Jobs), None, "Jobs is palette-only: no chord");
         assert_eq!(nav_view_hotkey(&View::Reminders), None, "Reminders is palette-only: no chord");
         assert_eq!(row_hotkey(4), if MAC { "⌃4" } else { "Alt+4" });
-        assert_eq!(tab_hotkey(4), if MAC { "⌘4" } else { "Ctrl+Shift+4" });
+        assert_eq!(tab_hotkey(4), if MAC { "⌘4" } else { "4" }, "over the tab's name: the held keys go unsaid");
     }
 
     #[test]

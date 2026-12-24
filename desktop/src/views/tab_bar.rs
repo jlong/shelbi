@@ -14,7 +14,8 @@
 //! the canvas; the rest are unfilled, and fade a fill in under the pointer.
 //! Hovering a tab swaps
 //! its dot for an `×` that closes the project. While ⌘ is held each of the
-//! first nine tabs shows its ⌘N.
+//! first nine tabs shows its ⌘N ([`hotkey_badge`]) over the end of its name,
+//! which fades out before it ([`fading_text`]): no tab changes its width.
 //!
 //! A shell tab (`desktop-open-shell`, a login shell the New tab's Open Shell
 //! opened) draws the terminal mark where a project's tab has its dot, and
@@ -118,6 +119,7 @@ use super::tab_drag::{SharedLayout, TabFrame};
 use super::tab_tearoff;
 pub use super::tab_drag::TabReorder;
 use crate::assets::{heroicon, icons, ICON_SIZE_MENU};
+use crate::elements::fading_text::{fading_text, FadeEdge};
 use crate::elements::placed::placed;
 use crate::elements::spinner;
 use crate::project_tabs::NEW_TAB;
@@ -158,6 +160,14 @@ const DRAG_ROOM: f32 = if cfg!(windows) { 24.0 } else { 0.0 };
 pub(super) const TAB_PAD_LEFT: f32 = 8.0;
 pub(super) const TAB_PAD_RIGHT: f32 = 12.0;
 pub(super) const TAB_GAP: f32 = 8.0;
+/// From a tab's ⌘N to its pill's right edge: a little into the name's own
+/// [`TAB_PAD_RIGHT`], so it covers less of a short name.
+const HOTKEY_PAD_RIGHT: f32 = 8.0;
+/// The furthest left a tab's ⌘N starts, in its pill: past the dot's box, which
+/// a very short name's would reach into otherwise.
+const HOTKEY_MIN_X: f32 = TAB_PAD_LEFT + 16.0;
+/// Between the end of a name's fade and the ⌘N.
+const HOTKEY_GAP: f32 = 2.0;
 /// The widest a tab's slot grows; a longer name truncates.
 const TAB_MAX_W: f32 = 240.0;
 /// The narrowest a tab is while its name is edited, so a short name's field
@@ -862,16 +872,50 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         .into_any_element()
 }
 
+/// A tab's ⌘N, over the right end of its pill (its parent) and in no one's
+/// way: the pill lays out as it does without it, and a press on it is the
+/// tab's. It says where it starts through `edge`, for the name under it to
+/// have faded out by ([`fading_text`]).
+fn hotkey_badge(key: &str, hotkey: &str, edge: &FadeEdge, theme: &Theme) -> Div {
+    let selector = format!("tab-hotkey-{key}");
+    let edge = edge.clone();
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(HOTKEY_MIN_X))
+        .right(px(HOTKEY_PAD_RIGHT))
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(
+            style::hotkey(hotkey, theme)
+                .px_0()
+                // Against the right, unless that would start it before the
+                // left.
+                .ml_auto()
+                .relative()
+                .debug_selector(move || selector)
+                .child(probe(move |b| edge.set(Some(b.left() - px(HOTKEY_GAP))))),
+        )
+}
+
 /// A tab's name. While the project quits, "Closing…" reads over it
 /// instead: the name stays laid out, unseen, so the tab keeps its width.
-fn tab_name(tab: &Tab, theme: &Theme) -> Div {
+/// While the tab shows its ⌘N (`fade`), what it says is drawn over the same
+/// unseen name, whole and fading out: no "…" of a name cut short beside it.
+fn tab_name(tab: &Tab, fade: Option<FadeEdge>, theme: &Theme) -> Div {
     let key = &tab.name;
-    let foreground = if tab.closing {
-        gpui::transparent_black()
-    } else {
-        theme.text_loud
-    };
-    let closing = tab.closing.then(|| {
+    let unseen = tab.closing || fade.is_some();
+    let fading = fade.map(|edge| {
+        let (says, color) = if tab.closing {
+            (CLOSING_LABEL.into(), theme.muted)
+        } else {
+            (tab.label.clone(), theme.text_loud)
+        };
+        fading_text(says, edge).type_style(Type::BaseMedium).text_color(color)
+    });
+    let closing = (tab.closing && fading.is_none()).then(|| {
         let selector = format!("tab-closing-label-{key}");
         div()
             .debug_selector(move || selector)
@@ -903,15 +947,18 @@ fn tab_name(tab: &Tab, theme: &Theme) -> Div {
                 .min_w_0()
                 .truncate()
                 .type_style(Type::BaseMedium)
-                .text_color(foreground)
+                .text_color(theme.text_loud)
+                // Not a transparent color, which an emoji would ignore.
+                .when(unseen, |d| d.invisible())
                 .child(tab.label.clone()),
         )
         .children(closing)
+        .children(fading)
 }
 
 /// One project's tab (never the New tab: the `+` slot is that): its dot (an
-/// `×` while hovered), its name, and its ⌘N while ⌘ is held; dragged, it
-/// moves to another place in the bar. A shell's tab draws the terminal mark
+/// `×` while hovered), its name, and its ⌘N over that while ⌘ is held;
+/// dragged, it moves to another place in the bar. A shell's tab draws the terminal mark
 /// for its dot, and stays put.
 fn render_tab<H: SidebarHost>(
     tab: &Tab,
@@ -1014,9 +1061,14 @@ fn render_tab<H: SidebarHost>(
             .into_any_element()
     };
     let shell = tab.shell;
+    // The name being edited is a field, with no ⌘N over it.
+    let hotkey = hotkey.filter(|_| !editing);
+    let edge = FadeEdge::default();
+    let badge = hotkey.map(|h| hotkey_badge(&key, &h, &edge, theme));
+    let fade = badge.is_some().then_some(edge);
     let label = match &rename {
         Some(input) => name_field::render(input, "tab-rename", Type::BaseMedium, theme, cx).into_any_element(),
-        None => tab_name(tab, theme).into_any_element(),
+        None => tab_name(tab, fade, theme).into_any_element(),
     };
     div()
         .id(SharedString::from(selector.clone()))
@@ -1044,10 +1096,7 @@ fn render_tab<H: SidebarHost>(
                 .overflow_hidden()
                 .child(lead)
                 .child(label)
-                .children(hotkey.filter(|_| !editing).map(|h| {
-                    let badge = format!("tab-hotkey-{key}");
-                    style::hotkey(&h, theme).px_0().debug_selector(move || badge)
-                })),
+                .children(badge),
         )
         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
             this.sidebar_event(SidebarEvent::HoverTab(hover_name.clone(), *hovered), window, cx)
@@ -1307,7 +1356,13 @@ fn plus_tab<H: SidebarHost>(
                 }))
         });
 
-    // "New tab" (and its ⌘N), at its natural width, sliding out from under
+    // Its ⌘N, over the end of the label as a project tab's is over its name,
+    // and in with it.
+    let edge = FadeEdge::default();
+    let badge = hotkey.map(|h| hotkey_badge("new-tab", &h, &edge, theme).opacity(phase));
+    let fade = badge.is_some().then_some(edge);
+
+    // "New tab", at its natural width, sliding out from under
     // the `×`: clipped where the `×` ends and at the tab's edge.
     // Drawn (clipped out of sight) from the click on, so it has its width
     // before it shows.
@@ -1338,18 +1393,18 @@ fn plus_tab<H: SidebarHost>(
             .flex_row()
             .flex_none()
             .items_center()
-            .gap(px(TAB_GAP))
             .h(px(SLOT_H))
             .opacity(phase)
             .child(
                 div()
+                    .relative()
                     .flex_none()
                     .whitespace_nowrap()
                     .type_style(Type::BaseMedium)
                     .text_color(theme.text_loud)
-                    .child(NEW_TAB_LABEL),
+                    .child(div().when(fade.is_some(), |d| d.invisible()).child(NEW_TAB_LABEL))
+                    .children(fade.map(|edge| fading_text(NEW_TAB_LABEL, edge))),
             )
-            .children(hotkey.map(|h| style::hotkey(&h, theme).px_0().debug_selector(|| "tab-hotkey-new-tab".into())))
             .child(measure);
         div()
             .debug_selector(|| "tab-new-tab-label".into())
@@ -1375,7 +1430,7 @@ fn plus_tab<H: SidebarHost>(
         .p(px(SLOT_PAD))
         .cursor_pointer()
         .when(!open, |d| d.tooltip(style::tooltip(NEW_TAB_LABEL)))
-        .child(pill("tab-pill-new-tab".into(), selected, theme).w_full())
+        .child(pill("tab-pill-new-tab".into(), selected, theme).w_full().overflow_hidden().children(badge))
         .children(label)
         .child(close_box)
         .on_click(cx.listener(move |this, _, window, cx| {

@@ -98,7 +98,7 @@ pub struct TabLayout {
     pub bar: Option<gpui::Bounds<f32>>,
     /// The `+` slot's width as last painted (`None` before it has painted): wider while it is the New tab.
     pub tail_w: Option<f32>,
-    /// The New tab's label (and ⌘N badge) at its natural width, as last
+    /// The New tab's label at its natural width, as last
     /// painted: how far the `+` slot widens for it.
     pub plus_label_w: Option<f32>,
 }
