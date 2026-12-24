@@ -133,8 +133,13 @@ fn rename_project_in_a_tabs_menu_edits_it_without_switching(cx: &mut TestAppCont
 #[gpui::test]
 fn the_sidebars_project_name_renames_where_it_stands(cx: &mut TestAppContext) {
     let (_home, _f, h) = setup(cx, "rn-header", "alpha");
+    let title = bounds_in(cx, h, "sidebar-header-title").unwrap();
+    let name = bounds_in(cx, h, "sidebar-header-name").unwrap();
     double_click(cx, h, "sidebar-header-name");
-    assert!(bounds_in(cx, h, "sidebar-header-rename").is_some());
+    // The field's box is the label's, its text where the name's was.
+    let field = bounds_in(cx, h, "sidebar-header-rename").unwrap();
+    assert_eq!((field.left(), field.top(), field.size.height), (title.left(), title.top(), title.size.height));
+    assert_eq!(bounds_in(cx, h, "name-field-text").unwrap().left(), name.left());
     assert!(bounds_in(cx, h, "tab-rename").is_none(), "there, not on the tab");
     keys(cx, h, "a 1 enter");
     assert_eq!((label(cx, h, "alpha"), on_disk("alpha").display_label().to_string()), ("a1".into(), "a1".into()));

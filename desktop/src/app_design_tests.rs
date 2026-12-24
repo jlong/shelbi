@@ -80,6 +80,7 @@ fn the_nav_chip_slides_to_the_new_row(cx: &mut TestAppContext) {
     // The slide's first frame sits on the old row (above Issues).
     let start = d.bounds("sliding-chip").expect("the chip slides");
     assert!(start.top() < to.top() - px(30.0), "starts on the old row: {:?}", start.top());
+    assert_eq!((start.left(), start.size.width), (to.left(), to.size.width), "as wide as the rows");
     d.advance(Duration::from_millis(60));
     let mid = d.bounds("sliding-chip").expect("still sliding");
     assert!(

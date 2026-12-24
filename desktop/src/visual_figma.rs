@@ -1877,6 +1877,19 @@ fn limit_reached_model() -> SidebarModel {
     m
 }
 
+/// The sidebar with its workspaces on two machines (Figma's Multiple frame,
+/// 2679:36984): the hub's, and devbox's under a header of its own.
+fn two_machines_model() -> SidebarModel {
+    let mut m = sidebar_model();
+    for name in ["echo", "foxtrot"] {
+        let mut row = workspace_row(name, None, WorkspaceBadge::Idle);
+        row.machine = "devbox".into();
+        row.is_remote = true;
+        m.workspaces.push(row);
+    }
+    m
+}
+
 /// The sidebar with charlie idle: the Workspace idle frame's charlie.
 fn idle_charlie_model() -> SidebarModel {
     let mut m = sidebar_model();
@@ -7550,6 +7563,24 @@ impl Run {
         let handle = self.open();
         self.click(handle, orch.clone());
         self.save(handle, "state-sidebar-limit-reached");
+        self.sidebar = sidebar_model();
+
+        // Workspaces on two machines (`state-sidebar-machines`), against
+        // 2679:36984, and at the narrowest width with a workspace's row
+        // selected (`state-sidebar-machines-narrow`; no frame, checked by eye).
+        self.sidebar = two_machines_model();
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.save(handle, "state-sidebar-machines");
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle
+            .update(&mut self.cx, |w, _, cx| {
+                w.offscreen_sidebar_width(shelbi_app::nav::SIDEBAR_MIN_COLS, cx);
+                w.offscreen_select_target(&SidebarTarget::Workspace("charlie".into()), cx);
+            })
+            .unwrap();
+        self.save(handle, "state-sidebar-machines-narrow");
         self.sidebar = sidebar_model();
 
         for (name, sections) in [

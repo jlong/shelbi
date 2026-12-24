@@ -107,13 +107,22 @@ pub fn traffic_light_position() -> gpui::Point<Pixels> {
     gpui::point(at(TRAFFIC_LIGHT_CENTER), at(TITLEBAR_CENTER_Y))
 }
 
-/// The Navigation component's blocks: 12pt in from the sides, 8pt above and
-/// below.
-const BLOCK_X: f32 = 12.0;
+/// The main sidebar's blocks (State=Default, 2164:4): 8pt in from the sides,
+/// 8pt above and below. The task panels' and Settings' frames keep 12pt.
+const BLOCK_X: f32 = 8.0;
 const BLOCK_Y: f32 = 8.0;
 
 /// A nav item's height (Orchestrator, Issues, Changelog).
 const NAV_ITEM_H: f32 = 34.0;
+/// What a nav item holds clears its round ends: the icon starts 8pt in, the
+/// hotkey ends 12pt in.
+pub const NAV_ITEM_PAD_LEFT: f32 = 8.0;
+const NAV_ITEM_PAD_RIGHT: f32 = 12.0;
+/// A workspace or review row's inset on each side, clear of its corners.
+const ROW_PAD_X: f32 = 12.0;
+/// A section's, a machine's and a message line's inset on each side, so their
+/// text lines up with the nav icons and the project's name.
+const HEAD_PAD_X: f32 = 8.0;
 
 /// The toolbar buttons' square: the header row's, the footer's, the tab
 /// bar's Toggle sidebar.
@@ -122,11 +131,14 @@ pub const TOOLBAR_BUTTON: f32 = 32.0;
 /// The column's header row (the Navigation component's Toolbar, 2196:6837,
 /// in every state): 58pt, the buttons 8pt from the right edge, 4pt apart.
 pub const HEADER_H: f32 = 58.0;
-/// The header row's insets: the default sidebar's and Settings' content
-/// start 12pt in; the task panels' back button 16pt.
+/// The header row's insets: Settings' and the Documentation's back buttons
+/// start 12pt in, the task panels' 16pt; the main sidebar's project name is
+/// in line with its blocks ([`BLOCK_X`]).
 pub const HEADER_PAD_LEFT: f32 = 12.0;
 pub const HEADER_PAD_RIGHT: f32 = 8.0;
 const HEADER_GAP: f32 = 4.0;
+/// The project name's inset in the header row, the nav icons' in their rows.
+const HEADER_NAME_PAD: f32 = 8.0;
 /// The Zen pill's height and corner radius, the same in State=Default,
 /// State=Workspace and State=Review.
 const ZEN_PILL_H: f32 = 24.0;
@@ -859,7 +871,10 @@ fn project_label<H: SidebarHost>(
     cx: &mut Context<H>,
 ) -> AnyElement {
     if let Some(input) = rename {
-        return name_field::render(input, "sidebar-header-rename", Type::LargeSemibold, theme, cx).into_any_element();
+        // Its 1pt border and this put the text where the name's was.
+        return name_field::render(input, "sidebar-header-rename", Type::LargeSemibold, theme, cx)
+            .px(px(HEADER_NAME_PAD - 1.0))
+            .into_any_element();
     }
     let name = name.to_string();
     let (renamed, menu_for) = (project.to_string(), project.to_string());
@@ -884,7 +899,7 @@ fn project_label<H: SidebarHost>(
         .flex_row()
         .items_center()
         .h(px(28.0))
-        .px(px(8.0))
+        .px(px(HEADER_NAME_PAD))
         .min_w_0()
         .child(
             div()
@@ -977,7 +992,7 @@ pub fn render<H: SidebarHost>(
     let rest = render_bodies(&entries[nav_n..], &ordinals[nav_n..], &props, theme, cx);
     let header = header_row(
         project_label(header_title(props.model), props.project, props.rename, props.tab_menu_anchor, theme, cx),
-        HEADER_PAD_LEFT,
+        BLOCK_X,
         Some(search_button("sidebar-search", props.palette_chord, theme).on_click(cx.listener(
             |this, _, window, cx| this.sidebar_event(SidebarEvent::OpenSearch, window, cx),
         ))),
@@ -1106,7 +1121,7 @@ fn render_nav_row<H: SidebarHost>(
 }
 
 /// The component's nav item (the sidebar's nav, the task panels' views):
-/// 34pt, fully rounded, 6pt in on the left and 8 on the right, the icon, the
+/// 34pt, fully rounded, 8pt in on the left and 12 on the right, the icon, the
 /// label growing, then `trailing` (the hotkey, with no inset of its own);
 /// `current` turns the icon to the accent. `d` comes painted with its state
 /// (the chip and its loud, medium label, the keyboard's fill, the hover fill),
@@ -1119,20 +1134,32 @@ pub fn nav_item(
     current: bool,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    let (icon_name, end_name) = (label.clone(), label.clone());
     d.relative()
         .flex()
         .flex_row()
         .flex_none()
         .items_center()
         .gap(px(6.0))
-        .pl(px(6.0))
-        .pr(px(8.0))
+        .pl(px(NAV_ITEM_PAD_LEFT))
+        .pr(px(NAV_ITEM_PAD_RIGHT))
         .h(px(NAV_ITEM_H))
         .rounded(px(ROW_RADIUS))
         .cursor_pointer()
-        .child(heroicon(icon).text_color(if current { theme.accent } else { theme.icon }))
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
-        .children(trailing)
+        .child(
+            heroicon(icon)
+                .text_color(if current { theme.accent } else { theme.icon })
+                .debug_selector(move || format!("nav-item-icon-{icon_name}")),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .children(trailing.map(|trailing| {
+            div()
+                .flex()
+                .flex_none()
+                .debug_selector(move || format!("nav-item-end-{end_name}"))
+                .child(trailing)
+        }))
 }
 
 /// Paint a row selected (the chip) or hoverable, and measure it for the
@@ -1209,12 +1236,13 @@ fn render_section_head<H: SidebarHost>(
         .flex_row()
         .items_center()
         .gap_1()
-        .px_2()
+        .px(px(HEAD_PAD_X))
         .pt_2()
         .pb_1()
         .cursor_pointer()
         .child(
             div()
+                .debug_selector(move || format!("sidebar-section-label-{}", section.key()))
                 .type_style(Type::SmallMedium)
                 .text_color(theme.muted)
                 .child(label),
@@ -1316,13 +1344,13 @@ fn render_row<H: SidebarHost>(
         .flex_none();
     let selected = ordinal.is_some() && ordinal == props.selection;
     let ord = ordinal.unwrap_or_default();
-    // A selectable row's frame: 8pt in, 4pt above and below, fully rounded
+    // A selectable row's frame: `pad_x` in, 4pt above and below, fully rounded
     // or, with two lines, a card's corners; selectable and clickable.
     let radius = if matches!(row, SidebarRow::Review { .. }) { TALL_ROW_RADIUS } else { ROW_RADIUS };
-    let item = |base: gpui::Stateful<gpui::Div>| {
+    let item = |base: gpui::Stateful<gpui::Div>, pad_x: f32| {
         base.relative()
             .flex()
-            .px_2()
+            .px(px(pad_x))
             .py_1()
             .rounded(px(radius))
             .cursor_pointer()
@@ -1334,7 +1362,12 @@ fn render_row<H: SidebarHost>(
                 }))
             })
     };
-    let shortcut = entry.shortcut.map(|n| style::hotkey(&row_hotkey(n), theme).px_0());
+    let shortcut = entry.shortcut.map(|n| {
+        let selector = format!("{selector}-hotkey");
+        style::hotkey(&row_hotkey(n), theme).px_0().debug_selector(move || selector)
+    });
+    // A message in the list (loading, a config error), named for tests.
+    let message = |text: String| div().debug_selector(|| "sidebar-message".into()).child(text);
     match row {
         // The space between sections: each section's own 8pt below, the
         // next one's 8pt above. Under the nav, whose block already ends 8pt
@@ -1347,7 +1380,7 @@ fn render_row<H: SidebarHost>(
                 render_section_head(base, head, openness, text.label, theme, cx)
             }
             None => base
-                .px_2()
+                .px(px(HEAD_PAD_X))
                 .pt_2()
                 .pb_1()
                 .type_style(Type::SmallMedium)
@@ -1356,21 +1389,21 @@ fn render_row<H: SidebarHost>(
                 .into_any_element(),
         },
         SidebarRow::Loading => base
-            .px_2()
+            .px(px(HEAD_PAD_X))
             .h(px(LIST_ROW_H))
             .flex()
             .items_center()
             .italic()
             .type_style(Type::Small)
             .text_color(theme.muted)
-            .child(text.label)
+            .child(message(text.label))
             .into_any_element(),
         SidebarRow::ConfigError(_) => base
-            .px_2()
+            .px(px(HEAD_PAD_X))
             .py_1()
             .type_style(Type::Small)
             .text_color(theme.error)
-            .child(text.label)
+            .child(message(text.label))
             .into_any_element(),
         SidebarRow::Nav { .. } => base.into_any_element(),
         SidebarRow::MachineGroup { name, collapsed, .. } => {
@@ -1382,8 +1415,8 @@ fn render_row<H: SidebarHost>(
                     let name = name.clone();
                     move || format!("sidebar-machine-chevron-{name}")
                 });
-            // The name then its chevron, as a section header draws them.
-            item(base)
+            // The name then its chevron, inset as a section header draws them.
+            item(base, HEAD_PAD_X)
                 .flex_row()
                 .items_center()
                 .gap_2()
@@ -1424,9 +1457,9 @@ fn render_row<H: SidebarHost>(
             // An unknown row reads plain: it may not be working at all.
             let busy = workspace_busy(props.model, name) && *badge != WorkspaceBadge::Unknown;
             let tip = workspace_tooltip(props.model, name);
-            // A machine's workspaces sit flush with its name and the section
-            // title, as the component's Multiple frame draws them.
-            item(base)
+            // A machine's workspaces have the same frame as a lone machine's:
+            // no indent under its name but the rows' own inset.
+            item(base, ROW_PAD_X)
                 .when_some(tip, |d, tip| d.tooltip(style::tooltip(tip)))
                 .flex_row()
                 .items_center()
@@ -1538,7 +1571,7 @@ fn render_row<H: SidebarHost>(
                 Some(note) => review_bump_glyph(note, theme),
                 None => render_glyph(review_glyph(*state, theme)),
             };
-            item(base)
+            item(base, ROW_PAD_X)
                 .when_some(tip, |d, tip| d.tooltip(style::tooltip(tip)))
                 .flex_row()
                 .items_start()
@@ -1549,6 +1582,10 @@ fn render_row<H: SidebarHost>(
                         .flex_none()
                         .items_center()
                         .h(px(16.0))
+                        .debug_selector({
+                            let task_id = task_id.clone();
+                            move || format!("sidebar-review-glyph-{task_id}")
+                        })
                         .child(glyph),
                 )
                 .child(
@@ -2364,7 +2401,7 @@ mod render_tests {
         let (fixture, mut vcx) = open(cx, jobs_model(1), 0, None);
         let row = vcx.debug_bounds(JOBS_ROW).unwrap();
         let one = vcx.debug_bounds(JOBS_COUNT).expect("one job: the badge");
-        assert_eq!((row.right() - one.right()).as_f32(), 8.0, "at the row's right, 8pt in");
+        assert_eq!((row.right() - one.right()).as_f32(), 12.0, "at the row's right, 12pt in");
         assert_eq!(one.size.height.as_f32(), 16.0, "the section badge's size");
         assert!(row.top() < one.top() && one.bottom() < row.bottom());
         for other in ["sidebar-nav-count-Orchestrator", "sidebar-nav-count-Issues", "sidebar-nav-count-Changelog"] {
@@ -2402,9 +2439,9 @@ mod render_tests {
         let row = vcx.debug_bounds(JOBS_ROW).unwrap();
         let badge = vcx.debug_bounds(JOBS_COUNT).expect("the badge");
         assert!(row.size.width.as_f32() < 240.0, "narrow: {row:?}");
-        assert_eq!((row.right() - badge.right()).as_f32(), 8.0, "still at the right edge");
+        assert_eq!((row.right() - badge.right()).as_f32(), 12.0, "still at the right edge");
         assert!(badge.size.width.as_f32() >= 16.0);
-        assert!(badge.left() > row.left() + px(6.0 + 20.0 + 6.0), "past the icon, the label between");
+        assert!(badge.left() > row.left() + px(8.0 + 20.0 + 6.0), "past the icon, the label between");
         assert_eq!(
             shelbi_app::view::nav_accessible_label("Jobs & Reminders", Some(12)),
             "Jobs & Reminders, 12 running jobs",
@@ -2483,28 +2520,28 @@ mod render_tests {
     fn the_component_geometry(cx: &mut TestAppContext) {
         let (_, mut cx) = open(cx, fixture_model(), 0, None);
         let b = |cx: &mut VisualTestContext, s: &'static str| cx.debug_bounds(s).unwrap();
-        // The header row (2196:6837): 58pt, the project's name 12pt + 8pt
+        // The header row (2196:6837): 58pt, the project's name 8pt + 8pt
         // in, then Search and Toggle sidebar, 32pt with 20pt icons, 4pt
         // apart, 8pt off the right edge.
         let header = b(&mut cx, "sidebar-header");
         assert_eq!((header.top().as_f32(), header.size.height.as_f32()), (0.0, 58.0));
         let title = b(&mut cx, "sidebar-header-title");
-        assert_eq!((title.left().as_f32(), title.top().as_f32(), title.size.height.as_f32()), (12.0, 15.0, 28.0));
+        assert_eq!((title.left().as_f32(), title.top().as_f32(), title.size.height.as_f32()), (8.0, 15.0, 28.0));
         let name = b(&mut cx, "sidebar-header-name");
-        assert_eq!((name.left().as_f32(), name.size.height.as_f32()), (20.0, 24.0), "8pt in, Large's 24pt line");
+        assert_eq!((name.left().as_f32(), name.size.height.as_f32()), (16.0, 24.0), "8pt in, Large's 24pt line");
         let search = b(&mut cx, "sidebar-search");
         assert_eq!((search.left().as_f32(), search.top().as_f32()), (204.0, 13.0));
         assert_eq!(search.size, gpui::size(px(32.0), px(32.0)));
         let toggle = b(&mut cx, "sidebar-toggle");
         assert_eq!((toggle.left().as_f32(), toggle.top().as_f32()), (240.0, 13.0));
         assert_eq!(toggle.size, gpui::size(px(32.0), px(32.0)));
-        // The nav: right under the header, 8pt in its block, 12pt in, 34pt
+        // The nav: right under the header, 8pt in its block, 8pt in, 34pt
         // items, 4pt apart (2164:21 at y 58).
         let orch = b(&mut cx, "sidebar-nav-Orchestrator");
         let issues = b(&mut cx, "sidebar-nav-Issues");
         assert_eq!(orch.top().as_f32(), 66.0);
-        assert_eq!(orch.left().as_f32(), 12.0);
-        assert_eq!(orch.size.width.as_f32(), 256.0);
+        assert_eq!(orch.left().as_f32(), 8.0);
+        assert_eq!(orch.size.width.as_f32(), 264.0);
         assert_eq!(orch.size.height.as_f32(), 34.0);
         assert_eq!((issues.top() - orch.bottom()).as_f32(), 4.0);
         // A two-line review row: 42pt; a workspace row: 26pt.
@@ -2541,26 +2578,101 @@ mod render_tests {
     }
 
     #[gpui::test]
-    fn a_machines_workspaces_sit_flush_with_its_name(cx: &mut TestAppContext) {
-        // The Multiple frame: the section title, each machine's name, and its
-        // workspaces' status glyphs all start 20pt in (the section's 12pt
-        // plus the row's 8pt), and every row spans the same width.
+    fn a_machines_rows_share_one_frame(cx: &mut TestAppContext) {
+        // The section title and each machine's name start 16pt in (the
+        // block's 8pt plus their own 8pt), the workspaces' status glyphs 20pt
+        // (their rows' 12pt), and every row spans the same width.
         let (_, mut cx) = open(cx, fixture_model(), 0, None);
         let b = |cx: &mut VisualTestContext, s: &'static str| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}"));
-        let section = b(&mut cx, "sidebar-section-Workspaces");
         for name in ["sidebar-machine-name-hub", "sidebar-machine-name-devbox"] {
-            assert_eq!(b(&mut cx, name).left().as_f32(), 20.0, "{name}");
+            assert_eq!(b(&mut cx, name).left().as_f32(), 16.0, "{name}");
         }
         for glyph in ["sidebar-ws-glyph-alpha", "sidebar-ws-glyph-bravo", "sidebar-ws-glyph-delta"] {
             assert_eq!(b(&mut cx, glyph).left().as_f32(), 20.0, "{glyph}");
         }
-        assert_eq!(section.left().as_f32() + 8.0, 20.0, "the title's 8pt in");
+        assert_eq!(b(&mut cx, "sidebar-section-label-workspaces").left().as_f32(), 16.0);
         let machine = b(&mut cx, "sidebar-machine-hub");
         for row in ["sidebar-ws-alpha", "sidebar-ws-bravo", "sidebar-ws-delta"] {
             let row = b(&mut cx, row);
             assert_eq!(row.left(), machine.left(), "the hover fill starts at the row's edge");
             assert_eq!(row.size.width, machine.size.width, "and spans the full width");
         }
+    }
+
+    /// The Default frame's insets (2164:4), the same with one machine and
+    /// with several: rows 8pt from each edge, what they hold 8 and 12pt in on
+    /// a nav item and 12pt on each side of a workspace or review row.
+    #[gpui::test]
+    fn rows_clear_their_round_ends_with_one_machine_or_several(cx: &mut TestAppContext) {
+        for several in [false, true] {
+            let mut model = fixture_model();
+            if !several {
+                model.workspaces.retain(|w| w.machine == "hub");
+            }
+            let (_, mut cx) = open(cx, model, 0, None);
+            assert_eq!(cx.debug_bounds("sidebar-machine-hub").is_some(), several);
+            let mut b = |s: &'static str| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}"));
+            for row in ["sidebar-nav-Orchestrator", "sidebar-nav-Issues", "sidebar-ws-alpha", "sidebar-review-T-9"] {
+                let row = b(row);
+                assert_eq!((row.left().as_f32(), row.right().as_f32()), (8.0, 272.0), "{row:?}");
+            }
+            // One left edge for the name, the icons and the labels.
+            for lead in [
+                "sidebar-header-name",
+                "nav-item-icon-Orchestrator",
+                "nav-item-icon-Issues",
+                "sidebar-section-label-workspaces",
+                "sidebar-section-label-ready",
+            ] {
+                assert_eq!(b(lead).left().as_f32(), 16.0, "{lead}, several: {several}");
+            }
+            for glyph in ["sidebar-ws-glyph-alpha", "sidebar-ws-glyph-bravo", "sidebar-review-glyph-T-9"] {
+                assert_eq!(b(glyph).left().as_f32(), 20.0, "{glyph}");
+            }
+            for hotkey in ["nav-item-end-Orchestrator", "sidebar-ws-alpha-hotkey", "sidebar-review-T-9-hotkey"] {
+                assert_eq!(b(hotkey).right().as_f32(), 260.0, "{hotkey}");
+            }
+        }
+    }
+
+    /// The list's messages start where the section labels do.
+    #[gpui::test]
+    fn messages_line_up_with_the_section_labels(cx: &mut TestAppContext) {
+        let (_, mut loading) = open(cx, SidebarModel::skeleton("Demo"), 0, None);
+        assert!(loading.debug_bounds("sidebar-loading").is_some());
+        assert_eq!(loading.debug_bounds("sidebar-message").unwrap().left().as_f32(), 16.0);
+        let mut model = fixture_model();
+        model.config_error = Some("workflows.yaml: line 3".into());
+        let (_, mut error) = open(cx, model, 0, None);
+        assert!(error.debug_bounds("sidebar-config-error").is_some());
+        assert_eq!(error.debug_bounds("sidebar-message").unwrap().left().as_f32(), 16.0);
+    }
+
+    /// At the narrowest sidebar long names give way: the hotkeys stay whole
+    /// at the rows' right inset, and no name or label reaches them.
+    #[gpui::test]
+    fn long_names_stop_short_of_the_hotkeys_at_the_narrowest_sidebar(cx: &mut TestAppContext) {
+        let long = "integration-tests-for-every-runner";
+        let mut model = fixture_model();
+        model.workspaces[0].name = long.into();
+        model.reviews[0].title = "A review with a title far too long for the sidebar".into();
+        let (fixture, mut cx) = open(cx, model, 0, None);
+        let width = f32::from(shelbi_app::nav::SIDEBAR_MIN_COLS) * COLUMN_PX;
+        fixture.update(&mut cx, |f, cx| {
+            f.width = width;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut b = |s: &'static str| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}"));
+        let hotkey = b("sidebar-ws-integration-tests-for-every-runner-hotkey");
+        assert!(hotkey.size.width > px(0.0));
+        assert_eq!(hotkey.right().as_f32(), width - 20.0);
+        let name = b("sidebar-ws-name-integration-tests-for-every-runner");
+        let label = b("sidebar-ws-right-integration-tests-for-every-runner");
+        assert!(name.right() <= label.left() && label.right() <= hotkey.left(), "{name:?} {label:?} {hotkey:?}");
+        let review = b("sidebar-review-T-9-hotkey");
+        assert_eq!(review.right().as_f32(), width - 20.0);
+        assert_eq!(b("nav-item-end-Orchestrator").right().as_f32(), width - 20.0);
     }
 
     /// At the default sidebar width a long right label (the weekly limit's,

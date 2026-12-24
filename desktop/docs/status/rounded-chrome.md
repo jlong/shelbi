@@ -25,6 +25,11 @@ as they were.
 - **Rows**: nav, workspace, settings, docs and panel rows are fully rounded,
   review rows 12pt. The sliding chip works its corners out from its height
   (`style::row_radius`), so it changes shape on the way.
+  `sidebar-row-padding` then set their insets for round ends (Figma
+  `2164:4`): the main sidebar's rows start 8pt from its edges, nav items hold
+  their icon 8pt and their hotkey 12pt in, workspace and review rows 12pt on
+  both sides. The task panels and Settings keep their frames' 12pt outside the
+  rows.
 - **Full-window editors** and the three separate windows with a title bar
   (Acknowledgements, a remote file, a remote session) have the same 46pt
   title bar over one card.
