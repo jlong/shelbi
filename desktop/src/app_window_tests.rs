@@ -1435,3 +1435,50 @@ fn move_to_window_moves_a_tab_into_another_window_or_a_new_one(cx: &mut TestAppC
     assert_eq!(windows(cx).len(), 2, "the emptied window closed");
     assert_eq!(tabs_of(cx, c), ["delta", "alpha"]);
 }
+
+/// A project tab left while writing in a document comes back to the
+/// document, once it's read again; left in Search or the tree, to those.
+#[gpui::test]
+fn a_tab_switch_back_to_the_docs_returns_to_the_part_left(cx: &mut TestAppContext) {
+    use super::docs_tests::docs_has_keys;
+    use crate::views::docs::tests::{ask_of, FakeHub};
+    let hub = std::sync::Arc::new(std::sync::Mutex::new(FakeHub::sample()));
+    let ports = crate::views::docs::DocsPorts {
+        ask: ask_of(&hub),
+        store: shelbi_app::settings::store::Disk::store("alpha"),
+    };
+    let f = fixture(cx);
+    cx.update(|cx| cx.set_global(ports));
+    let h = open(cx, &f, "alpha", 0);
+    draw(cx, h);
+    // Only an active window is told of its focus changing.
+    update(cx, h, |_, window, _| window.activate_window());
+    update(cx, h, |w, window, cx| w.perform(HostCall::ShowView(View::Docs), window, cx));
+    draw(cx, h);
+    for part in [DocsKeys::Search, DocsKeys::Tree, DocsKeys::Document] {
+        update(cx, h, |w, window, cx| {
+            let docs = w.docs.clone().unwrap();
+            docs.update(cx, |v, cx| match part {
+                DocsKeys::Search => v.focus_search(window, cx),
+                DocsKeys::Tree => v.focus_tree(window, cx),
+                DocsKeys::Document => v.open_doc("README.md", window, cx),
+            });
+        });
+        draw(cx, h);
+        if part == DocsKeys::Document {
+            update(cx, h, |w, window, cx| {
+                let editor = w.docs.as_ref().unwrap().read(cx).doc_editor().expect("the editor shows");
+                editor.update(cx, |e, cx| e.focus_at(true, window, cx));
+            });
+            draw(cx, h);
+        }
+        for to in ["beta", "alpha"] {
+            update(cx, h, |w, window, cx| w.switch_to(to, window, cx));
+            for _ in 0..4 {
+                draw(cx, h);
+            }
+        }
+        assert_eq!(read(cx, h, |w, _| w.client.view().clone()), View::Docs);
+        assert!(update(cx, h, |w, window, cx| docs_has_keys(w, part, window, cx)), "{part:?}");
+    }
+}

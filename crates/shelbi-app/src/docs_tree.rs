@@ -49,6 +49,9 @@ pub struct DocsTree {
     /// The selected row's path.
     selected: Option<String>,
     filter: String,
+    /// Folders opened or closed against what the filter shows
+    /// ([`Self::toggle_shown`]), until it changes.
+    flipped: BTreeSet<String>,
     /// Whether the hub's tree has been read in yet.
     loaded: bool,
 }
@@ -103,7 +106,12 @@ impl DocsTree {
     pub fn rows(&self) -> Vec<TreeRow> {
         let mut out = Vec::new();
         let filter = self.filter.trim().to_lowercase();
-        push_rows(&self.nodes, 0, &self.expanded, &filter, &mut out);
+        let shape = Shape {
+            expanded: &self.expanded,
+            flipped: &self.flipped,
+            filter: &filter,
+        };
+        push_rows(&self.nodes, 0, &shape, false, &mut out);
         out
     }
 
@@ -213,6 +221,34 @@ impl DocsTree {
         }
     }
 
+    /// [`Self::toggle`] on the folder as it shows: while a filter is typed it
+    /// closes over its matches, or opens on everything in it, until the
+    /// filter changes. The folders the user keeps open stay as they were.
+    pub fn toggle_shown(&mut self) {
+        if self.filter.trim().is_empty() {
+            return self.toggle();
+        }
+        if let Some(row) = self.selected_row().filter(TreeRow::is_folder) {
+            if !self.flipped.remove(&row.path) {
+                self.flipped.insert(row.path);
+            }
+        }
+    }
+
+    /// Select the first row that matches the filter itself, past the folders
+    /// shown only for what's in them. Without a filter, or a match, the
+    /// selection stays.
+    pub fn select_first_match(&mut self) {
+        let filter = self.filter.trim().to_lowercase();
+        if filter.is_empty() {
+            return;
+        }
+        let first = self.rows().into_iter().find(|r| self.node(&r.path).is_some_and(|n| matches(n, &filter)));
+        if let Some(row) = first {
+            self.selected = Some(row.path);
+        }
+    }
+
     /// Whether folder `path` is open.
     pub fn is_expanded(&self, path: &str) -> bool {
         self.expanded.contains(path)
@@ -236,6 +272,7 @@ impl DocsTree {
     /// when it's filtered out; clearing the filter keeps it where it was.
     pub fn set_filter(&mut self, filter: impl Into<String>) {
         self.filter = filter.into();
+        self.flipped.clear();
         // A row the filter showed stays shown when it's cleared: its folders
         // open, as the filter had them.
         if self.filter.trim().is_empty() {
@@ -303,18 +340,30 @@ fn shows(node: &DocsNode, filter: &str) -> bool {
     matches(node, filter) || node.children.iter().any(|c| shows(c, filter))
 }
 
-fn push_rows(nodes: &[DocsNode], depth: usize, expanded: &BTreeSet<String>, filter: &str, out: &mut Vec<TreeRow>) {
+/// What decides which rows show: the open folders and the filter
+/// (lowercase).
+struct Shape<'a> {
+    expanded: &'a BTreeSet<String>,
+    flipped: &'a BTreeSet<String>,
+    filter: &'a str,
+}
+
+/// Push the rows of `nodes`; `all` keeps those the filter leaves out, in a
+/// folder opened by hand under it.
+fn push_rows(nodes: &[DocsNode], depth: usize, shape: &Shape, all: bool, out: &mut Vec<TreeRow>) {
+    let filter = shape.filter;
     for node in nodes {
-        if !filter.is_empty() && !shows(node, filter) {
+        if !filter.is_empty() && !all && !shows(node, filter) {
             continue;
         }
         let folder = node.kind == NodeKind::Folder;
         // Filtering, a folder opens to show the matches under it.
+        let holds_match = !filter.is_empty() && node.children.iter().any(|c| shows(c, filter));
         let open = folder
             && if filter.is_empty() {
-                expanded.contains(&node.path)
+                shape.expanded.contains(&node.path)
             } else {
-                node.children.iter().any(|c| shows(c, filter))
+                holds_match != shape.flipped.contains(&node.path)
             };
         out.push(TreeRow {
             path: node.path.clone(),
@@ -326,7 +375,7 @@ fn push_rows(nodes: &[DocsNode], depth: usize, expanded: &BTreeSet<String>, filt
             has_children: !node.children.is_empty(),
         });
         if open {
-            push_rows(&node.children, depth + 1, expanded, filter, out);
+            push_rows(&node.children, depth + 1, shape, !holds_match, out);
         }
     }
 }
@@ -456,6 +505,50 @@ pub(crate) mod tests {
         // Emptied: nothing to select.
         t.set_nodes(Vec::new());
         assert_eq!(t.selected_path(), None);
+    }
+
+    #[test]
+    fn the_first_match_is_the_row_that_matches_not_the_folder_over_it() {
+        let mut t = tree();
+        t.set_filter("old");
+        assert_eq!(t.selected_path(), Some("Plans"), "the filter alone leaves the selection");
+        t.select_first_match();
+        assert_eq!(t.selected_path(), Some("Plans/Archive/old.md"));
+        // A folder that matches by its own name is a match.
+        t.set_filter("arch");
+        t.select_first_match();
+        assert_eq!(t.selected_path(), Some("Plans/Archive"));
+        t.set_filter("zzz");
+        t.select_first_match();
+        assert_eq!(t.selected_row(), None);
+        t.set_filter("");
+        t.select_path("README.md");
+        t.select_first_match();
+        assert_eq!(t.selected_path(), Some("README.md"));
+    }
+
+    #[test]
+    fn a_folder_opens_and_closes_under_a_filter_until_it_changes() {
+        let mut t = tree();
+        // Open for its match: closed, and open again.
+        t.set_filter("awareness");
+        assert_eq!(titles(&t), ["Plans", "  Awareness v2"]);
+        t.toggle_shown();
+        assert_eq!(titles(&t), ["Plans"]);
+        t.toggle_shown();
+        assert_eq!(titles(&t), ["Plans", "  Awareness v2"]);
+        // Closed, with no match in it: opens on all it holds.
+        t.set_filter("plans");
+        assert_eq!(titles(&t), ["Plans"]);
+        t.toggle_shown();
+        assert_eq!(titles(&t), ["Plans", "  Archive", "  Awareness v2", "  OpenCode integration"]);
+        // Typing on starts over, and the folders kept open never changed.
+        t.set_filter("plan");
+        assert_eq!(titles(&t), ["Plans", "  Archive", "    Old plan"]);
+        assert_eq!(t.expanded().count(), 0);
+        t.set_filter("");
+        t.toggle_shown();
+        assert!(t.is_expanded("Plans"));
     }
 
     #[test]

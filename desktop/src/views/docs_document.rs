@@ -54,6 +54,7 @@ use crate::elements::placed::placed;
 use crate::elements::terminal::settings::TerminalSettings;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Headings, Type, Typography};
 use crate::theme::Theme;
+use crate::window_state::DocsKeys;
 
 /// The document's body size: the terminal font size
 /// ([`TerminalSettings::font_size`]), so the Documentation reads at the size of the
@@ -277,7 +278,8 @@ impl DocsView {
                 self.flush_save(window, cx);
                 self.focus.focus(window, cx);
             }
-            DocEvent::Focused | DocEvent::Submit | DocEvent::Tab { .. } => {}
+            DocEvent::Focused => self.took_keys(DocsKeys::Document),
+            DocEvent::Submit | DocEvent::Tab { .. } => {}
         }
         cx.notify();
     }
