@@ -97,6 +97,7 @@ pub mod estimate;
 pub mod exec;
 pub mod exec_daemon;
 pub mod far;
+pub mod far_files;
 pub mod issue_delete;
 pub mod issue_home;
 pub mod issue_edit;

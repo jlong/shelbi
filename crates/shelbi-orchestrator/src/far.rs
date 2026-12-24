@@ -10,6 +10,8 @@
 //!   ([`Request::RecordMachine`]), so a check it stopped never records.
 //! - Docs request runs on the project's docs service here
 //!   ([`crate::docs`]), the docs' single writer.
+//! - A file the changelog or docs refer to is read here, a piece at a time
+//!   ([`shelbi_app::far_files::answer`]).
 //! - An editor session runs the user's `$EDITOR` (or the hub config's
 //!   `editor:` command) on the file in a terminal session here, named
 //!   `<project>/edit/<key>`, which the window attaches to over its relay.
@@ -120,6 +122,9 @@ pub fn answer_with(services: &FarServices, project: &str, request: Request) -> R
         Request::BoardRules(req) => Reply::BoardRules(crate::board_rules_settings::answer(project, req)),
         Request::Changelog(req) => Reply::Changelog(crate::changelog_sync::answer(project, req)),
         Request::Switch(req) => Reply::Switch(crate::switch::answer(project, req)),
+        Request::File(req) => {
+            Reply::File(shelbi_app::far_files::answer(project, &req, &|doc| crate::docs::document(project, doc)))
+        }
     }
 }
 

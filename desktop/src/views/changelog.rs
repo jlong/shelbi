@@ -67,7 +67,7 @@
 //! [`ChangelogEvent::OpenIssue`]); a PR or URL chip opens the browser. A PR
 //! number with no known GitHub repository draws disabled.
 
-use shelbi_app::source::ProjectHandle;
+use shelbi_app::source::{ProjectHandle, ProjectKey};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -339,6 +339,10 @@ pub struct ChangelogView {
     /// Read the changelog on the next tick whatever its stamp says (it was
     /// just set up somewhere new).
     force_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whose changelog it is.
+    project: ProjectKey,
+    /// Its images and files, when it's on another machine.
+    _far: Option<crate::far_files::Using>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -409,6 +413,8 @@ impl ChangelogView {
                 std::sync::Arc::new(move |req| shelbi_app::changelog_storage::ask(&link, req))
             },
             force_read,
+            project: project.link.key().clone(),
+            _far: crate::far_files::using(&project.link, cx),
             _subscriptions: Vec::new(),
             _poll: poll,
         }
@@ -476,6 +482,7 @@ impl ChangelogView {
         if let Some(Some(data)) = self.refresher.latest() {
             self.model.set_data(data);
             self.apply_reveal(cx);
+            crate::far_files::recheck(&self.project, cx);
             cx.notify();
         }
         self.refresher.request();
@@ -523,7 +530,7 @@ impl ChangelogView {
 
     /// Fold in a read now (the offscreen checks drive the view by hand: their
     /// dispatcher doesn't run the poll timer).
-    #[cfg(feature = "visual-check")]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn poll(&mut self, cx: &mut Context<Self>) {
         self.tick(cx);
     }
@@ -726,16 +733,19 @@ impl ChangelogView {
     /// The lightbox for `clicked`: every image the page's entries (the
     /// ones shown, under a search too) draw as figures, in order, with
     /// `clicked` up. A neighbor's size is the image cache's when it has
-    /// decoded it (the lightbox asks again when it's shown), and an image
-    /// with nothing to draw (missing, or on another machine) is left out.
+    /// decoded it (the lightbox asks again when it's shown, and brings a
+    /// remote project's over then), and an image with nothing to draw is
+    /// left out.
     fn lightbox_from(&self, clicked: LightboxImage, cx: &mut App) -> Lightbox {
         let mut at = None;
         let mut images = Vec::new();
         for entry in self.model.visible() {
-            for (alt, source) in markdown::figure_images(entry.prose(), entry.dir.as_deref()) {
-                if !matches!(source, ImageSource::File(_) | ImageSource::Web(_)) {
-                    continue;
-                }
+            for (alt, source) in markdown::figure_images(entry.prose(), &entry.images(&self.project)) {
+                let source = match source {
+                    ImageSource::Missing(_) | ImageSource::Unavailable => continue,
+                    ImageSource::Far(file) if crate::far_files::failed(&file, cx).is_some() => continue,
+                    source => crate::far_files::as_copied(source, cx),
+                };
                 let caption = alt.trim().to_string();
                 if at.is_none() && source == clicked.source && caption == clicked.caption {
                     at = Some(images.len());
@@ -1711,7 +1721,7 @@ impl ChangelogView {
                     cx.emit(event);
                 });
             });
-            markdown::body_with_state(&state, theme, entry.dir.as_deref(), Some(open))
+            markdown::body_with_state(&state, theme, Some(entry.images(&self.project)), Some(open))
         });
         let files: Vec<AnyElement> = entry
             .listed_attachments()
@@ -1801,8 +1811,8 @@ impl ChangelogView {
 
     /// An attachment's row: the Button at Small with the document icon and
     /// the file's name, its size beside it in the muted role. A click opens
-    /// the file with the system opener; in a remote window, where the far
-    /// file can't be read, the button draws disabled.
+    /// the file with the system opener; in a remote window it's copied here
+    /// first, and the row says so, or why it couldn't be.
     fn render_attachment(
         &self,
         ix: usize,
@@ -1814,22 +1824,40 @@ impl ChangelogView {
     ) -> AnyElement {
         let id = format!("changelog-file-{ix}-{fi}");
         let content = ButtonContent::label(file.name.clone()).left(icons::DOCUMENT_TEXT);
+        let mut note = None;
         let button = match entry.attachment_file(file) {
             Some(path) => style::content_button(id, content, ButtonKind::Secondary, ButtonSize::Small, false, theme)
                 .tooltip(style::tooltip(path.display().to_string()))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| open_file(&path, cx)))
                 .into_any_element(),
-            None => style::disabled_content_button(id, content, ButtonKind::Secondary, ButtonSize::Small, theme)
-                .tooltip(style::tooltip("Open the project on its own machine to open this file"))
-                .into_any_element(),
+            None => {
+                let far = entry.far_attachment(&self.project, file);
+                note = crate::far_files::note(&far, cx);
+                let host = shelbi_app::remote_window::bare_host(self.project.host().unwrap_or_default());
+                style::content_button(id, content, ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                    .tooltip(style::tooltip(format!("Copy it from {host} and open it")))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let view = cx.entity_id();
+                        crate::far_files::open(&far, view, |path, cx| open_file(&path, cx), cx);
+                    }))
+                    .into_any_element()
+            }
         };
+        let note = note.unwrap_or_else(|| file.size_label());
+        let said = note.clone();
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .child(button)
-            .child(div().type_style(Type::Small).text_color(theme.muted).child(file.size_label()))
+            .child(
+                div()
+                    .debug_selector(move || format!("changelog-file-note: {said}"))
+                    .type_style(Type::Small)
+                    .text_color(theme.muted)
+                    .child(note),
+            )
             .into_any_element()
     }
 
@@ -2120,14 +2148,14 @@ pub enum HoverSlot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gpui::{point, size, Bounds, TestAppContext, VisualTestContext};
     use shelbi_state::changelog::{add_entry, NewEntry, PrRef};
 
     thread_local! {
         /// The files [`open_file`] was asked to open.
-        pub(super) static OPENED_FILES: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        pub(crate) static OPENED_FILES: std::cell::RefCell<Vec<std::path::PathBuf>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 

@@ -231,12 +231,12 @@ impl DocsView {
     }
 
     /// Where document `path`'s images are read from: its folder in the docs
-    /// space when the space is on this machine; from a remote window only
-    /// web images can be.
+    /// space when the space is on this machine, or its project's machine.
     pub(super) fn image_base(&self, path: &str) -> ImageBase {
         ImageBase {
             root: self.local_path(""),
             doc: path.to_string(),
+            far: self.far.as_ref().map(|far| far.project().clone()),
         }
     }
 

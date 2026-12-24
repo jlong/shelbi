@@ -116,8 +116,8 @@ pub enum Picture {
     Ready(Arc<RenderImage>),
     /// Still loading: its placeholder, until it lands.
     Loading,
-    /// Nothing to draw, and why ("Image missing").
-    Failed(&'static str),
+    /// Nothing to draw (yet), and why ("Image missing").
+    Failed(SharedString),
 }
 
 impl std::fmt::Debug for Picture {
@@ -837,7 +837,7 @@ fn lay_figures(
                                 Picture::Failed(why) => Some(why),
                                 _ => None,
                             };
-                            let text = placeholder_line(&image.alt, why, f, theme, window);
+                            let text = placeholder_line(&image.alt, why.as_deref(), f, theme, window);
                             let (pad_x, pad_y) = (px(PLACEHOLDER_PAD_X * scale), px(PLACEHOLDER_PAD_Y * scale));
                             ((text.width + pad_x * 2.0).min(width), lh + pad_y * 2.0, Err(Box::new(text)))
                         }

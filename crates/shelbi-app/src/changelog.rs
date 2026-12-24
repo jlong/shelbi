@@ -10,9 +10,9 @@
 //!
 //! An entry's files ([`ChangelogAttachment`]) resolve against the changelog
 //! directory on this machine ([`ChangelogEntryView::dir`]), which never
-//! crosses the wire: a remote window's entries have none, so its images show
-//! their alt text and its files can't be opened ([`ImageSource::Unavailable`]),
-//! rather than failing.
+//! crosses the wire: a remote window's entries have none, so its images and
+//! files are copied from the project's machine as they're needed
+//! ([`ImageSource::Far`], [`crate::far_files`]).
 //!
 //! The page draws a timeline down its left edge: a tick per entry, and a
 //! marker per release (the project's `releases:` tag glob, read with the
@@ -37,6 +37,9 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 pub use shelbi_state::changelog::Release;
 use shelbi_state::changelog::{self, AttachmentKind, ChangelogStamp, Link};
+
+use crate::far_files::{FarFile, FileRef};
+use crate::source::ProjectKey;
 
 /// How many entries a page shows, and how many more each
 /// [`ChangelogModel::load_more`] adds.
@@ -163,8 +166,10 @@ pub enum ImageSource {
     /// A local path whose file isn't there: draw the alt text, "image
     /// missing".
     Missing(PathBuf),
-    /// The changelog can't be read from here (a remote window): draw the alt
-    /// text.
+    /// A file on the project's own machine, which is copied here to be drawn
+    /// ([`crate::far_files`]).
+    Far(FarFile),
+    /// It can't be read from here: draw the alt text.
     Unavailable,
 }
 
@@ -194,6 +199,28 @@ pub struct ChangelogEntryView {
     /// be read.
     #[serde(skip)]
     pub dir: Option<PathBuf>,
+}
+
+/// Where one entry's images come from: the changelog's folder here, or its
+/// project's machine ([`ImageSource::Far`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryImages {
+    pub dir: Option<PathBuf>,
+    pub entry: String,
+    pub project: ProjectKey,
+}
+
+impl EntryImages {
+    /// The image at `url`, as the entry's Markdown has it.
+    pub fn source(&self, url: &str) -> ImageSource {
+        match resolve_image(self.dir.as_deref(), url) {
+            ImageSource::Unavailable if !self.project.is_local() => ImageSource::Far(FarFile {
+                project: self.project.clone(),
+                file: FileRef::ChangelogImage { entry: self.entry.clone(), url: url.trim().to_string() },
+            }),
+            source => source,
+        }
+    }
 }
 
 impl ChangelogEntryView {
@@ -293,7 +320,8 @@ impl ChangelogEntryView {
     }
 
     /// The file behind `attachment` on this machine, or `None` where the
-    /// changelog can't be read from here (a remote window).
+    /// changelog can't be read from here (a remote window, which copies it:
+    /// [`Self::far_attachment`]).
     pub fn attachment_file(&self, attachment: &ChangelogAttachment) -> Option<PathBuf> {
         Some(self.dir.as_ref()?.join(&attachment.path))
     }
@@ -304,6 +332,20 @@ impl ChangelogEntryView {
     /// absolute path or a `file://` URL as a file here when it exists.
     pub fn image_source(&self, url: &str) -> ImageSource {
         resolve_image(self.dir.as_deref(), url)
+    }
+
+    /// Where the images in its description come from, in a window on
+    /// `project`.
+    pub fn images(&self, project: &ProjectKey) -> EntryImages {
+        EntryImages { dir: self.dir.clone(), entry: self.id.clone(), project: project.clone() }
+    }
+
+    /// `attachment` on `project`'s machine, for a window here to copy.
+    pub fn far_attachment(&self, project: &ProjectKey, attachment: &ChangelogAttachment) -> FarFile {
+        FarFile {
+            project: project.clone(),
+            file: FileRef::ChangelogAttachment { entry: self.id.clone(), path: attachment.path.clone() },
+        }
     }
 
     /// Whether the entry's title, description, or link targets hold every
@@ -1650,6 +1692,13 @@ mod tests {
         // No directory here (a remote window): the alt text, no error.
         entry.dir = None;
         assert_eq!(entry.image_source("assets/e/a%20b.png"), ImageSource::Unavailable);
+        assert_eq!(entry.images(&ProjectKey::local("p")).source("a.png"), ImageSource::Unavailable);
+        // On another machine: asked for there.
+        let project = ProjectKey::remote("devbox", "p");
+        let images = entry.images(&project);
+        assert_eq!(images.source("https://x.dev/a.png"), ImageSource::Web("https://x.dev/a.png".into()));
+        let file = FileRef::ChangelogImage { entry: entry.id.clone(), url: "assets/e/a%20b.png".into() };
+        assert_eq!(images.source("assets/e/a%20b.png"), ImageSource::Far(FarFile { project, file }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -30,7 +30,7 @@ use crate::remote_fixture::{far_column, FarHost, HOST, PROJECT, USER};
 use crate::views::session_view::SessionDeps;
 use crate::views::settings_nav::SettingsPage;
 
-fn setup(cx: &mut TestAppContext) {
+pub(super) fn setup(cx: &mut TestAppContext) {
     // Activity reads on this thread (its reader thread would wake the test
     // scheduler off it).
     crate::views::activity_reader::tests::INLINE.with(|i| i.set(true));
@@ -49,7 +49,7 @@ fn setup(cx: &mut TestAppContext) {
 /// Open `far`'s project as Connect does: the listing decides (natively:
 /// same version), then the window opens over the host's link. Its commands
 /// then run for real.
-fn open(cx: &mut TestAppContext, far: &FarHost) -> WindowHandle<ShelbiWindow> {
+pub(super) fn open(cx: &mut TestAppContext, far: &FarHost) -> WindowHandle<ShelbiWindow> {
     let RemoteOpen::Native(listing) = remote_window::choose(HOST, || far.remote.listing(HOST)) else {
         panic!("a host on this exact version opens natively");
     };
@@ -88,7 +88,7 @@ pub(super) fn reach(cx: &mut TestAppContext, far: &FarHost) {
     });
 }
 
-fn update<R>(
+pub(super) fn update<R>(
     cx: &mut TestAppContext,
     handle: WindowHandle<ShelbiWindow>,
     f: impl FnOnce(&mut ShelbiWindow, &mut Window, &mut Context<ShelbiWindow>) -> R,
@@ -98,11 +98,11 @@ fn update<R>(
     r
 }
 
-fn read<R>(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, f: impl FnOnce(&ShelbiWindow, &App) -> R) -> R {
+pub(super) fn read<R>(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, f: impl FnOnce(&ShelbiWindow, &App) -> R) -> R {
     cx.update(|cx| handle.read_with(cx, f).unwrap())
 }
 
-fn draw(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) {
+pub(super) fn draw(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) {
     cx.update(|cx| {
         cx.update_window(*handle, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap()
@@ -110,13 +110,13 @@ fn draw(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) {
     cx.run_until_parked();
 }
 
-fn run(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, kind: CommandKind) {
+pub(super) fn run(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, kind: CommandKind) {
     update(cx, handle, |w, window, cx| w.run(kind, window, cx));
 }
 
 /// Let the views' workers (threads answering over the relay) land: step the
 /// views' poll timers until `done` holds.
-fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+pub(super) fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
     for _ in 0..1000 {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
@@ -130,7 +130,7 @@ fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestApp
 
 /// Long enough for anything still in flight to land (for a thing that must
 /// not happen).
-fn linger(cx: &mut TestAppContext) {
+pub(super) fn linger(cx: &mut TestAppContext) {
     for _ in 0..20 {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();

@@ -121,7 +121,8 @@ own size, and a placeholder, stay inert.
 A right-click on any image the Changelog draws (a figure in the column,
 scaled down or not, a local file or a web image, or the lightbox's image)
 opens the image menu at the pointer (`src/views/image_menu.rs`). A
-placeholder (a missing file, a remote window's local image) has no menu.
+placeholder (a missing file, a remote window's image that hasn't arrived) has no
+menu.
 
 - The window owns the menu (`ShelbiWindow::image_menu`), so the column and
   the lightbox share it: a figure sends `ChangelogEvent::ImageMenu`, the
@@ -145,3 +146,28 @@ placeholder (a missing file, a remote window's local image) has no menu.
   through `ShelbiWindow::save_panel`, a fake HTTP client for web images),
   `views/markdown.rs` (right-click on a drawn figure, none on a
   placeholder), `views/changelog.rs` (a real figure's right-click).
+
+## A remote project's images and attachments (`remote-changelog-images`)
+
+In a remote window the page's images and files, and the Documentation's images,
+are on the project's machine. `shelbi_app::far_files` copies them here:
+
+- **What's asked.** A request names the entry or document and the reference as
+  it's written there (`far_files::FileRef`), never a path. The far side
+  (`far_files::answer`) checks that the entry or document has it, resolves it as
+  a window there would, and refuses one that ends up outside the changelog's or
+  docs' folder once every link is followed.
+- **How it travels.** The app request a diff's images use (`far::Request`), with
+  their `ImageBytes` and 10 MB limit (an attachment's is 50 MB, what can be
+  attached), 128 KB at a time, each piece asked for when the last one is here. A
+  file that changes partway is started over.
+- **When.** `src/far_files.rs` asks for an image as it's drawn, three at a time.
+  One that waits draws again when another lands, so one scrolled past is never
+  copied. A page opened again, a changed entry, and a changed document ask about
+  each image again; only one that changed is copied.
+- **What shows.** The copy is drawn as a local file is, so its size, caption,
+  lightbox and menu are the same. Until then its place says "Loading…", or why
+  it can't be shown. After a dropped connection the images that didn't arrive
+  are asked for again on their own.
+- **Where copies are.** A private folder under the temp directory. Images go when
+  the app quits; opened attachments stay, since another app may have them open.
