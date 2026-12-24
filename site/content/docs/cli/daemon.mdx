@@ -57,6 +57,29 @@ success `stop` prints `✓ stopped the hub daemon (pid N, from <root>/shelbi.pid
 releases, waits up to 10 seconds for the new daemon, then prints `✓ hub daemon
 restarted on the current binary`.
 
+## On a Mac, over SSH
+
+macOS keeps programs started over SSH apart from the login session at the
+screen: they can't reach its keychain or its SSH agent. So when you start or
+restart the daemon over SSH and you're also logged in at that Mac's screen,
+Shelbi starts it in the login session. This needs no root and opens no window,
+and nothing stays installed: it is a launchd job that runs once and is gone.
+
+A daemon that finds itself outside the login session moves there by itself, and
+running sessions carry on. A red banner in Shelbi, `shelbi status` and
+[`shelbi doctor`](/docs/cli/doctor) say so when it can't:
+
+| The banner says | What happened | What to do |
+| --- | --- | --- |
+| Shelbi lost its macOS login session | You logged out and back in while the daemon kept running. No agents start, because they would have no DNS, SSH agent or user lookups. | Open Shelbi again: it replaces the daemon. Run `shelbi quit` first to restart the agents that were running too. |
+| Nobody is logged in at this Mac's screen | There is no login session to be in. If the daemon was started over SSH, agents still start there, without the keychain. | Log in at the screen. The daemon moves within a minute, or when you open Shelbi. If agents don't start, `shelbi daemon restart` over SSH gets them going meanwhile. |
+| Shelbi was started outside this Mac's login session | It was started over SSH and macOS refused the move. Agents still start. | Run `shelbi daemon restart` in a terminal on that Mac. `shelbi doctor` shows what macOS answered. |
+
+Set `SHELBI_SESSION_RECOVERY=warn` in the daemon's environment to get the banner
+without the move, or `SHELBI_DISABLE_SESSION_HEALTH=1` to turn all of this off.
+
+## Trying it out safely
+
 To exercise daemon start/stop code without touching the live hub, use a fresh
 temp root and unset the hub sockets:
 

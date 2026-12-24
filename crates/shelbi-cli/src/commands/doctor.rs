@@ -368,9 +368,13 @@ fn linear_report(project: &str, h: &LinearHealth, now: DateTime<Utc>) -> String 
 fn report_session_health() {
     match shelbi_state::read_session_lost() {
         Some(rec) => {
-            println!("macOS login session: LOST");
-            println!("  ⚠ {}", shelbi_state::SESSION_LOST_BANNER);
+            let outside = rec.cause == Some(shelbi_state::OutsideCause::StartedOutside);
+            println!("macOS login session: {}", if outside { "OUTSIDE" } else { "LOST" });
+            println!("  ⚠ {}", rec.banner());
             println!("  detected: {}  (reason: {})", rec.detected_at, rec.reason);
+            if let Some(failure) = &rec.failure {
+                println!("  recovery failed: {failure}");
+            }
         }
         None => {
             println!("macOS login session: ok");

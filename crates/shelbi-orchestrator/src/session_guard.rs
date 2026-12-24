@@ -5,7 +5,9 @@
 //! dead bootstrap context — no DNS, no user lookup, a stale `SSH_AUTH_SOCK`. So
 //! the daemon flips this gate on, and [`deploy_and_spawn`](crate::workspace)
 //! refuses to launch a new agent until the session is healthy again (recovery)
-//! or the operator reopens.
+//! or the operator reopens. It is also on for the moment a daemon that was
+//! started over SSH takes to move into the login session. A daemon that has to
+//! stay outside keeps it off: its session is live, so agents work there.
 //!
 //! The gate is an in-process `AtomicBool`, not the on-disk marker, on purpose:
 //! it is only ever set inside the daemon process (the one that both detects the

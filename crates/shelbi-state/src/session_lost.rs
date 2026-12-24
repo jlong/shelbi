@@ -1,4 +1,4 @@
-//! The durable "the daemon lost its macOS login session" marker.
+//! The durable "the daemon isn't in the macOS login session" marker.
 //!
 //! Detection runs inside the hub daemon (see the daemon's `session_health`
 //! module), but the *warning* has to reach every attached TUI, `shelbi status`,
@@ -22,17 +22,36 @@ use serde::{Deserialize, Serialize};
 
 use shelbi_core::Result;
 
-/// The user-facing banner text. One canonical string so the TUI banner,
-/// `shelbi status`, and `shelbi doctor` all say the same thing.
-pub const SESSION_LOST_BANNER: &str =
-    "Shelbi lost its macOS login session (you logged out/in). \
+const LOGGED_OUT: &str = "Shelbi lost its macOS login session (you logged out/in). \
      Run `shelbi quit` and reopen to restore DNS, SSH and user lookups.";
+const MOVING: &str = "Shelbi is moving into this Mac's login session. \
+     Agents can start again in a moment.";
+const OUTSIDE: &str = "Shelbi was started outside this Mac's login session (over SSH), so \
+     agents may not reach your keychain or SSH keys. \
+     Run `shelbi daemon restart` in a terminal on that Mac.";
+const NOBODY_THERE: &str = "Nobody is logged in at this Mac's screen, so agents may not reach \
+     your keychain or SSH keys. Log in there and Shelbi moves over by itself.";
+const NOBODY_THERE_BLOCKED: &str = "Nobody is logged in at this Mac's screen, so Shelbi can't \
+     start agents. Log in there and reopen Shelbi, or run `shelbi daemon restart` over SSH.";
+
+/// Why the daemon isn't in the login session at the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutsideCause {
+    /// Its session is gone. Whatever it starts has no DNS, user lookups or SSH
+    /// agent, so it starts nothing.
+    LoggedOut,
+    /// It was started outside it, over SSH. Its session is live, so agents
+    /// work as far as anything does over SSH.
+    StartedOutside,
+}
 
 /// How far the daemon has gotten trying to recover from a lost session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RecoveryState {
-    /// Loss detected; no recovery attempted (warn-only mode, or not yet tried).
+    /// Loss detected; no recovery attempted (warn-only mode, not yet tried, or
+    /// nobody is at the screen, so there is no session to move to).
     NotAttempted,
     /// A re-exec into the GUI session was launched. A fresh daemon that finds
     /// this and is *still* lost escalates to [`RecoveryState::GaveUp`] rather
@@ -55,6 +74,19 @@ pub struct SessionLostRecord {
     pub detected_at: String,
     /// How far recovery has progressed.
     pub recovery: RecoveryState,
+    /// Why the daemon is outside. `None` from a daemon that predates the
+    /// distinction and called everything a logout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<OutsideCause>,
+    /// Nobody was logged in at the screen when the daemon last looked.
+    #[serde(default)]
+    pub nobody_at_screen: bool,
+    /// Why the last recovery failed, in the words of whatever failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// The daemon this is about, once it has confirmed it from its own readings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
 }
 
 impl SessionLostRecord {
@@ -64,7 +96,31 @@ impl SessionLostRecord {
             reason: reason.into(),
             detected_at: chrono::Utc::now().to_rfc3339(),
             recovery,
+            cause: None,
+            nobody_at_screen: false,
+            failure: None,
+            daemon_pid: None,
         }
+    }
+
+    /// The user-facing warning. One canonical text, so the TUI and desktop
+    /// banners, `shelbi status` and `shelbi doctor` all say the same thing.
+    pub fn banner(&self) -> &'static str {
+        let started_outside = self.cause == Some(OutsideCause::StartedOutside);
+        match (started_outside, self.nobody_at_screen) {
+            (true, true) => NOBODY_THERE,
+            (false, true) => NOBODY_THERE_BLOCKED,
+            (true, false) if self.recovery == RecoveryState::Attempted => MOVING,
+            (true, false) => OUTSIDE,
+            (false, false) => LOGGED_OUT,
+        }
+    }
+
+    /// Whether the daemon must not start agents. From a dead session they would
+    /// start broken; during a move they would start on the wrong side of it.
+    pub fn blocks_agents(&self) -> bool {
+        self.cause != Some(OutsideCause::StartedOutside)
+            || self.recovery == RecoveryState::Attempted
     }
 }
 
@@ -172,6 +228,57 @@ mod tests {
         assert!(read_session_lost().is_none());
         // Clearing an already-absent marker is a no-op.
         clear_session_lost().unwrap();
+    }
+
+    fn record(
+        cause: Option<OutsideCause>,
+        nobody_at_screen: bool,
+        recovery: RecoveryState,
+    ) -> SessionLostRecord {
+        SessionLostRecord { cause, nobody_at_screen, ..SessionLostRecord::now("r", recovery) }
+    }
+
+    #[test]
+    fn a_logout_says_so_and_holds_agents_back() {
+        use RecoveryState::*;
+        for recovery in [NotAttempted, Attempted, GaveUp] {
+            let rec = record(Some(OutsideCause::LoggedOut), false, recovery);
+            assert!(rec.banner().contains("you logged out/in"));
+            assert!(rec.blocks_agents());
+        }
+    }
+
+    #[test]
+    fn started_over_ssh_claims_no_logout_and_agents_still_start() {
+        let rec = record(Some(OutsideCause::StartedOutside), false, RecoveryState::GaveUp);
+        assert!(!rec.banner().contains("logged out"), "{}", rec.banner());
+        assert!(rec.banner().contains("over SSH"));
+        assert!(rec.banner().contains("shelbi daemon restart"));
+        assert!(!rec.blocks_agents());
+        // Seconds from now they would start in the right place.
+        assert!(SessionLostRecord { recovery: RecoveryState::Attempted, ..rec }.blocks_agents());
+    }
+
+    #[test]
+    fn nobody_at_the_screen_claims_no_logout_and_says_what_to_do() {
+        for (cause, blocked) in
+            [(OutsideCause::StartedOutside, false), (OutsideCause::LoggedOut, true)]
+        {
+            let rec = record(Some(cause), true, RecoveryState::NotAttempted);
+            assert!(rec.banner().starts_with("Nobody is logged in"), "{}", rec.banner());
+            assert!(!rec.banner().contains("logged out"), "{}", rec.banner());
+            assert!(rec.banner().contains("Log in there"), "{}", rec.banner());
+            assert_eq!(rec.blocks_agents(), blocked);
+        }
+    }
+
+    #[test]
+    fn a_marker_from_before_the_cause_was_recorded_still_reads() {
+        let old = r#"{"reason":"r","detected_at":"2026-11-05T00:00:00Z","recovery":"gave-up"}"#;
+        let rec: SessionLostRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(rec.cause, None);
+        assert!(rec.banner().contains("you logged out/in"), "that daemon knew no other cause");
+        assert!(rec.blocks_agents());
     }
 
     #[test]

@@ -6,14 +6,23 @@
 //! daemon, a root-scoped `stop_daemon` used by `shelbi daemon stop`/`restart`, and the
 //! single-instance lock helpers shared with the daemon's own bind lock.
 //!
+//! On macOS this is also what puts the daemon in the login session at the
+//! screen, whoever starts it: a client outside that session (over SSH) starts
+//! the daemon in it through [`shelbi_core::login_session`], and a client that
+//! finds a daemon stranded in a session that is gone replaces it. A stranded
+//! daemon can't do either for itself, because it can't reach launchd.
+//!
 //! See `docs/removing-tmux/phase3-daemon.md` (Lifecycle).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use crate::{hub_socket_path, probe_daemon_hello, DaemonProbe};
+use crate::{OutsideCause, RecoveryState, SessionLostRecord};
+use shelbi_core::login_session::{self, Launched, LoginLaunch, SessionManager};
 use shelbi_core::platform::{self, DetachedChild, LockKind};
 use shelbi_core::{Error, Result};
 
@@ -221,9 +230,11 @@ impl std::error::Error for DaemonStartError {}
 
 /// Ensure a hub daemon is running, starting one on demand if not.
 ///
-/// 1. Return immediately if the socket already answers.
+/// 1. Return immediately if the socket already answers (unless by a daemon that
+///    lost its macOS login session and that this process can replace).
 /// 2. Otherwise, if the single-instance lock is free, spawn `shelbi daemon`
-///    detached (through the installed [`DaemonLauncher`], if any).
+///    detached (through the installed [`DaemonLauncher`], if any), on macOS in
+///    the login session at the screen even when this process isn't in it.
 /// 3. Wait for the socket to answer, up to [`START_DEADLINE`].
 ///
 /// Safe when several clients race: the daemon takes the single-instance lock
@@ -282,9 +293,25 @@ pub fn ensure_daemon_running_with(
     launcher: &DaemonLauncher,
     deadline: Duration,
 ) -> std::result::Result<(), DaemonStartError> {
-    if socket_answers() {
-        return Ok(());
-    }
+    ensure_daemon_running_in(launcher, deadline, MacLoginSession::if_used())
+}
+
+/// [`ensure_daemon_running_with`] over an explicit view of the login session;
+/// `None` leaves login sessions out of it.
+fn ensure_daemon_running_in(
+    launcher: &DaemonLauncher,
+    deadline: Duration,
+    session: Option<&dyn LoginSession>,
+) -> std::result::Result<(), DaemonStartError> {
+    // Held until the replacement serves, so a second client can't stop that too.
+    let _replacing = if socket_answers() {
+        match session.and_then(stop_stranded_daemon) {
+            Some(lock) => Some(lock),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
     // No daemon answering. If the lock is free, no daemon is starting either —
     // spawn one. If it's held, a daemon is mid-startup; just wait for it. A
     // redundant spawn is harmless (the daemon's bind lock dedups), so the lock
@@ -292,9 +319,156 @@ pub fn ensure_daemon_running_with(
     let child = if daemon_lock_held() {
         None
     } else {
-        Some(spawn_daemon_detached(launcher).map_err(DaemonStartError::Spawn)?)
+        Some(start_daemon(launcher, session).map_err(DaemonStartError::Spawn)?)
     };
     wait_for_socket(child, deadline)
+}
+
+/// The macOS login session as a daemon start sees it. A seam, so tests start
+/// daemons "over SSH" on any OS and never reach launchd.
+trait LoginSession {
+    /// The session this process is in.
+    fn manager(&self) -> SessionManager;
+    /// Whether this user is logged in at the screen.
+    fn user_at_screen(&self) -> bool;
+    /// Start a program in the login session at the screen.
+    fn launch(&self, what: &LoginLaunch) -> std::result::Result<Launched, String>;
+}
+
+struct MacLoginSession;
+
+impl MacLoginSession {
+    /// `None` off macOS, when the user opted out, and in a test binary.
+    fn if_used() -> Option<&'static dyn LoginSession> {
+        let used = cfg!(target_os = "macos")
+            && std::env::var_os(shelbi_core::session_health::DISABLE_ENV).is_none()
+            && !crate::root::in_test_binary();
+        used.then_some(&MacLoginSession)
+    }
+}
+
+impl LoginSession for MacLoginSession {
+    fn manager(&self) -> SessionManager {
+        login_session::session_manager()
+    }
+    fn user_at_screen(&self) -> bool {
+        login_session::user_at_screen()
+    }
+    fn launch(&self, what: &LoginLaunch) -> std::result::Result<Launched, String> {
+        login_session::launch(what)
+    }
+}
+
+/// Whether a client in session `manager` should replace the daemon answering as
+/// `answering`, given its marker. Only a daemon that has settled that it is
+/// outside (`daemon_pid`) and isn't moving itself, and only for something
+/// better than it has: the login session, or, when its own session is gone, any
+/// live one.
+fn is_stranded(
+    marker: &SessionLostRecord,
+    answering: Option<u32>,
+    manager: &SessionManager,
+) -> bool {
+    if answering.is_none() || marker.daemon_pid != answering {
+        return false;
+    }
+    let dead = marker.cause == Some(OutsideCause::LoggedOut);
+    match (manager, marker.recovery) {
+        (SessionManager::Unreadable, _) | (_, RecoveryState::Attempted) => false,
+        (SessionManager::Aqua, RecoveryState::GaveUp) => true,
+        _ => dead,
+    }
+}
+
+/// Stop a daemon that is stranded outside the login session, for the caller to
+/// start its replacement. Returns the lock that keeps other clients from doing
+/// the same meanwhile, or `None` when the daemon should be left alone. Its
+/// sessions outlive it and the replacement finds them.
+fn stop_stranded_daemon(session: &dyn LoginSession) -> Option<std::fs::File> {
+    let stranded = || {
+        let marker = crate::read_session_lost()?;
+        let DaemonProbe::Hello(hello) = probe_daemon_hello() else {
+            return None;
+        };
+        is_stranded(&marker, hello.pid, &session.manager()).then_some(())
+    };
+    // The marker is absent on nearly every call, which ends it here.
+    stranded()?;
+    if shelbi_core::session_health::warn_only() {
+        return None;
+    }
+    let mut path = hub_socket_path().ok()?.into_os_string();
+    path.push(".replace.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(path))
+        .ok()?;
+    if !platform::try_lock_file(&lock, LockKind::Exclusive).unwrap_or(false) {
+        return None;
+    }
+    // Another client may have finished doing this just before the lock was ours.
+    stranded()?;
+    let _ = crate::append_daemon_event("session-lost-daemon-replaced", "opened-from-a-live-session");
+    matches!(stop_daemon(), Ok(StopOutcome::Stopped { .. })).then_some(lock)
+}
+
+/// A daemon this process started.
+enum Started {
+    Child(DetachedChild),
+    /// Through launchd, so not a child.
+    InLoginSession(Launched),
+}
+
+impl Started {
+    /// How it ended, once it has.
+    fn exited(&mut self) -> Option<String> {
+        match self {
+            Started::Child(child) => child.try_wait().ok().flatten().map(|s| s.to_string()),
+            Started::InLoginSession(launched) => {
+                (!launched.is_running()).then(|| "started in the login session".to_string())
+            }
+        }
+    }
+}
+
+/// Start the daemon, in the login session at the screen if this process isn't
+/// in it. When that can't be done the daemon is started right here: it works as
+/// far as anything does over SSH, and its own monitor says what is missing.
+fn start_daemon(
+    launcher: &DaemonLauncher,
+    session: Option<&dyn LoginSession>,
+) -> std::io::Result<Started> {
+    if let Some(session) = session {
+        if session.manager() != SessionManager::Aqua && session.user_at_screen() {
+            match session.launch(&login_launch(launcher)?) {
+                Ok(launched) => return Ok(Started::InLoginSession(launched)),
+                Err(why) => {
+                    let _ = crate::append_daemon_event("login-session-start-failed", &why);
+                }
+            }
+        }
+    }
+    spawn_daemon_detached(launcher).map(Started::Child)
+}
+
+/// What [`spawn_daemon_detached`] runs, for launchd to run instead.
+fn login_launch(launcher: &DaemonLauncher) -> std::io::Result<LoginLaunch> {
+    if let Some(dir) = launcher.stderr_log.as_ref().and_then(|p| p.parent()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut env: BTreeMap<OsString, OsString> = match &launcher.env {
+        Some(env) => env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        None => std::env::vars_os().collect(),
+    };
+    env.retain(|key, _| !shelbi_core::PROJECT_SCOPED_VARS.iter().any(|v| key == v));
+    Ok(LoginLaunch {
+        exe: launcher.exe.clone(),
+        args: vec!["daemon".into()],
+        env,
+        stderr: launcher.stderr_log.clone(),
+    })
 }
 
 /// Launch `<exe> daemon` as a detached background process in its own session,
@@ -331,7 +505,7 @@ fn spawn_daemon_detached(launcher: &DaemonLauncher) -> std::io::Result<DetachedC
 /// [`ensure_daemon_running_with`]), and it is reaped either way so a
 /// long-lived client never collects zombies.
 fn wait_for_socket(
-    mut child: Option<DetachedChild>,
+    mut child: Option<Started>,
     deadline: Duration,
 ) -> std::result::Result<(), DaemonStartError> {
     let start = Instant::now();
@@ -340,12 +514,10 @@ fn wait_for_socket(
             break Ok(());
         }
         if let Some(c) = child.as_mut() {
-            if let Ok(Some(status)) = c.try_wait() {
+            if let Some(status) = c.exited() {
                 child = None;
                 if !daemon_lock_held() && !socket_answers() {
-                    break Err(DaemonStartError::Exited {
-                        status: status.to_string(),
-                    });
+                    break Err(DaemonStartError::Exited { status });
                 }
             }
         }
@@ -354,7 +526,7 @@ fn wait_for_socket(
         }
         std::thread::sleep(POLL_SLICE);
     };
-    if let Some(mut c) = child {
+    if let Some(Started::Child(mut c)) = child {
         // The daemon runs for as long as projects are open; reap it off-thread
         // whenever it eventually exits.
         std::thread::spawn(move || {
@@ -727,6 +899,168 @@ mod tests {
         std::fs::write(&stop, "").unwrap();
         result.unwrap();
         assert_eq!(recorded.trim(), "daemon");
+    }
+
+    /// A client's view of the login session, launching like the real one does:
+    /// not as this process's child.
+    #[cfg(unix)]
+    struct FakeSession {
+        manager: SessionManager,
+        user_at_screen: bool,
+        refuses: bool,
+        launched: std::cell::RefCell<Vec<LoginLaunch>>,
+    }
+
+    #[cfg(unix)]
+    impl FakeSession {
+        fn new(manager: SessionManager, user_at_screen: bool) -> Self {
+            Self { manager, user_at_screen, refuses: false, launched: Default::default() }
+        }
+        fn over_ssh(user_at_screen: bool) -> Self {
+            Self::new(SessionManager::Other("Background".into()), user_at_screen)
+        }
+        fn launches(&self) -> usize {
+            self.launched.borrow().len()
+        }
+    }
+
+    #[cfg(unix)]
+    impl LoginSession for FakeSession {
+        fn manager(&self) -> SessionManager {
+            self.manager.clone()
+        }
+        fn user_at_screen(&self) -> bool {
+            self.user_at_screen
+        }
+        fn launch(&self, what: &LoginLaunch) -> std::result::Result<Launched, String> {
+            self.launched.borrow_mut().push(what.clone());
+            if self.refuses {
+                return Err("launchctl bootstrap: Bootstrap failed: 5: Input/output error".into());
+            }
+            let mut child = std::process::Command::new(&what.exe)
+                .args(&what.args)
+                .stderr(std::fs::File::create(what.stderr.as_ref().unwrap()).unwrap())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let launched = Launched { pid: child.id() };
+            let _ = child.wait();
+            Ok(launched)
+        }
+    }
+
+    /// Runs a "daemon" that exits at once from `session`; whether it was
+    /// launched in the login session, and the start's error.
+    #[cfg(unix)]
+    fn start_from(tag: &str, session: &FakeSession) -> (usize, String, String) {
+        let (launcher, log) = script_launcher(tag, "echo ran >&2; exit 3");
+        let _ = std::fs::remove_file(&log);
+        let err =
+            ensure_daemon_running_in(&launcher, Duration::from_secs(20), Some(session)).unwrap_err();
+        assert!(matches!(err, DaemonStartError::Exited { .. }), "fails fast: {err:?}");
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        (session.launches(), err.to_string(), ran.trim().to_string())
+    }
+
+    #[cfg(unix)] // spawns a `#!/bin/sh` stub as the daemon exe
+    #[test]
+    fn a_daemon_started_over_ssh_goes_to_the_login_session() {
+        let _l = LOCK.lock().unwrap();
+        let _g = SockGuard::new("viassh");
+        let ssh = FakeSession::over_ssh(true);
+        let (launches, err, ran) = start_from("viassh", &ssh);
+        assert_eq!((launches, ran.as_str()), (1, "ran"));
+        assert!(err.contains("login session"), "{err}");
+        let what = &ssh.launched.borrow()[0];
+        assert_eq!(what.args, ["daemon"]);
+        for key in shelbi_core::PROJECT_SCOPED_VARS {
+            assert!(!what.env.contains_key(std::ffi::OsStr::new(key)), "{key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_starts_in_place_at_the_screen_and_when_nobody_is_there() {
+        let _l = LOCK.lock().unwrap();
+        let _g = SockGuard::new("inplace");
+        for session in [FakeSession::new(SessionManager::Aqua, true), FakeSession::over_ssh(false)] {
+            let (launches, err, ran) = start_from("inplace", &session);
+            assert_eq!((launches, ran.as_str()), (0, "ran"), "a child of this process");
+            assert!(err.contains('3'), "with a status to report: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_login_session_start_falls_back_and_records_why() {
+        let _l = LOCK.lock().unwrap();
+        let _g = SockGuard::new("refused");
+        let _home = HomeVar::set("refused");
+        let mut ssh = FakeSession::over_ssh(true);
+        ssh.refuses = true;
+        let (launches, _, ran) = start_from("refused", &ssh);
+        assert_eq!((launches, ran.as_str()), (1, "ran"), "then started here");
+        let log = std::fs::read_to_string(crate::root().unwrap().join("events.log")).unwrap();
+        assert!(
+            log.contains("login-session-start-failed") && log.contains("Input/output_error"),
+            "{log}"
+        );
+    }
+
+    /// `SHELBI_HOME` in a temp directory, for a test that writes events.
+    #[cfg(unix)]
+    struct HomeVar(Option<OsString>, PathBuf);
+    #[cfg(unix)]
+    impl HomeVar {
+        fn set(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("shb-dl-home-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let prev = std::env::var_os("SHELBI_HOME");
+            std::env::set_var("SHELBI_HOME", &dir);
+            Self(prev, dir)
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for HomeVar {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("SHELBI_HOME", v),
+                None => std::env::remove_var("SHELBI_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    #[test]
+    fn a_client_replaces_only_a_stranded_daemon_it_can_improve_on() {
+        use OutsideCause::*;
+        use RecoveryState::*;
+        let ssh = SessionManager::Other("Background".into());
+        let marker = |cause, recovery| SessionLostRecord {
+            cause: Some(cause),
+            daemon_pid: Some(7),
+            ..SessionLostRecord::now("r", recovery)
+        };
+        let is = |cause, recovery, manager: &SessionManager| {
+            is_stranded(&marker(cause, recovery), Some(7), manager)
+        };
+        // The user logged back in and opened Shelbi, at the screen or over SSH.
+        assert!(is(LoggedOut, GaveUp, &SessionManager::Aqua));
+        assert!(is(LoggedOut, NotAttempted, &SessionManager::Aqua));
+        assert!(is(LoggedOut, GaveUp, &ssh));
+        // Started over SSH and couldn't move: only the login session is better.
+        assert!(is(StartedOutside, GaveUp, &SessionManager::Aqua));
+        assert!(!is(StartedOutside, GaveUp, &ssh));
+        // Moving, or about to.
+        assert!(!is(LoggedOut, Attempted, &SessionManager::Aqua));
+        assert!(!is(StartedOutside, NotAttempted, &SessionManager::Aqua));
+        // From a session that is gone itself there is nothing to offer.
+        assert!(!is(LoggedOut, GaveUp, &SessionManager::Unreadable));
+        // The marker is about another daemon, or names none (an older one wrote it).
+        let stranded = marker(LoggedOut, GaveUp);
+        assert!(!is_stranded(&stranded, Some(8), &SessionManager::Aqua));
+        assert!(!is_stranded(&stranded, None, &SessionManager::Aqua));
+        let unnamed = SessionLostRecord { daemon_pid: None, ..stranded };
+        assert!(!is_stranded(&unnamed, Some(7), &SessionManager::Aqua));
     }
 
     #[test]

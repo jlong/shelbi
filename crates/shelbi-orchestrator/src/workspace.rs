@@ -3428,7 +3428,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     let scratch = a.dir.folder().map(|_| a.dir.own().path());
 
     // 1. Refuse to launch a new agent when the daemon has lost its macOS login
-    //    session: every session spawned from that dead bootstrap context
+    //    session (or is moving into it this moment): every session spawned from that dead bootstrap context
     //    inherits broken DNS, user lookups, and a stale SSH agent, so starting
     //    one does more harm than leaving the task put for a retry. The daemon's
     //    session-health monitor flips this gate and discloses the condition on
@@ -3436,10 +3436,12 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //    session recovers (or the operator reopens). See
     //    `shelbi_orchestrator::session_guard`.
     if crate::session_guard::spawning_blocked() {
+        let why = shelbi_state::read_session_lost().map_or(
+            "the hub daemon isn't in the macOS login session",
+            |r| r.banner(),
+        );
         return Err(Error::Other(format!(
-            "refusing to spawn `{}` for task `{}`: the daemon has lost its macOS login session \
-             (DNS/SSH/user lookups are broken for anything it starts). \
-             Run `shelbi quit` and reopen, or wait for automatic recovery.",
+            "refusing to spawn `{}` for task `{}`: {why}",
             a.workspace.name, a.task_id,
         )));
     }

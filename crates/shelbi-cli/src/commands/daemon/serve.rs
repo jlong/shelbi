@@ -264,7 +264,7 @@ pub(super) fn run_foreground() -> Result<()> {
 pub(super) fn run_takeover() -> Result<()> {
     serve_foreground(duration_from_env_ms(TAKEOVER_WAIT_ENV, TAKEOVER_WAIT)).inspect_err(|e| {
         eprintln!("shelbi daemon: takeover failed: {e}");
-        super::session_health::takeover_failed();
+        super::session_health::takeover_failed(&e.to_string());
     })
 }
 
@@ -382,9 +382,9 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
 
     install_shutdown_listener(stop.clone(), sock.clone())?;
     spawn_reaper(daemon.clone(), stop.clone());
-    // macOS only: detect a lost GUI login session (user logged out/in while the
-    // daemon kept running) and recover by re-execing into the live session, or
-    // warn. A hermetic no-op on non-macOS, when disabled, and under a non-default
+    // macOS only: notice being outside the login session at the screen (the user
+    // logged out/in while the daemon kept running, or it was started over SSH)
+    // and recover by re-execing into it, or warn. A hermetic no-op on non-macOS, when disabled, and under a non-default
     // root (every test). See `super::session_health`. Started before the pollers
     // so a marker left by a predecessor closes the spawn gate before anything can
     // spawn through it.

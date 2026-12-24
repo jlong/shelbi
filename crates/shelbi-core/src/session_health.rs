@@ -1,46 +1,59 @@
-//! Detect that a long-lived process (the hub daemon) has lost its macOS GUI
-//! login session.
+//! Detect that a long-lived process (the hub daemon) isn't in the macOS login
+//! session at the screen.
 //!
-//! When the user logs out and back in — or the window server restarts after a
-//! crash or update — a daemon started in the *old* session keeps running as an
-//! orphan. Every process it then spawns inherits a dead per-user bootstrap
-//! context: DNS stops resolving ("No DNS configuration available"), user
-//! lookups fail ("No user exists for uid 501"), and the launchd `ssh-agent`
-//! has moved to a new socket so the stale `SSH_AUTH_SOCK` no longer works. The
-//! daemon keeps starting broken agents and nothing notices.
+//! There are three ways to be outside it, and they need different words and
+//! different fixes:
+//!
+//! * **Lost.** The user logged out and back in, or the window server restarted
+//!   after a crash or update, and a daemon started in the *old* session kept
+//!   running as an orphan. Every process it spawns inherits a dead per-user
+//!   bootstrap context: DNS stops resolving ("No DNS configuration available"),
+//!   user lookups fail ("No user exists for uid 501"), and the launchd
+//!   `ssh-agent` has moved to a new socket.
+//! * **Started outside.** The daemon was started over SSH, so it runs in
+//!   launchd's `Background` session. That one is live, DNS and user lookups
+//!   work, but the login keychain and the login session's `ssh-agent` are out of
+//!   reach. Nobody logged out.
+//! * **Nobody at the screen.** Either of the above, on a Mac this user isn't
+//!   logged in to at the screen: there is no login session to move to yet.
 //!
 //! ## Signals, and why this combination
 //!
 //! The **decisive** signal is `launchctl managername`: in a live GUI login
-//! session it prints `Aqua`; an orphaned process's query fails (its bootstrap
-//! domain is gone). This is a cheap, *local* query — it never depends on the
-//! network, so a brief network outage can't flip it. That is exactly the
-//! property we need: the acceptance bar is "no false positives on a healthy
-//! session (don't treat a brief network outage as session loss)."
+//! session it prints `Aqua`, over SSH `Background`, and an orphaned process's
+//! query fails (its bootstrap domain is gone). This is a cheap, *local* query:
+//! it never depends on the network, so a brief network outage can't flip it.
+//! That is exactly the property we need: the acceptance bar is "no false
+//! positives on a healthy session (don't treat a brief network outage as session
+//! loss)."
 //!
 //! DNS resolution and the `SSH_AUTH_SOCK` path are only **corroborating**: we
 //! record them in the reason string so an operator sees *why* we concluded the
-//! session was lost, but neither can trip the verdict on its own. A machine
-//! that is briefly offline (DNS fails) but still in a live Aqua session is
-//! reported healthy.
+//! session was lost, but neither can trip the verdict on its own.
 //!
 //! On top of that, [`SessionHealthTracker`] requires the decisive signal to
 //! read "lost" on [`DEFAULT_LOST_THRESHOLD`] *consecutive* checks before it
-//! declares the session lost, so a one-off probe hiccup is ridden out.
+//! declares the session lost, so a one-off probe hiccup is ridden out. A daemon
+//! that was never in the login session and is told so by launchd needs no such
+//! wait ([`SessionHealthTracker::observe_certain`]).
 //!
 //! The probe itself is a seam ([`SessionProbe`]): production uses
 //! [`RealSessionProbe`] (macOS); the daemon's monitor and the unit tests inject
 //! their own readings. On non-macOS platforms the real probe always reports a
 //! healthy, in-session reading, so the whole feature is a no-op there.
 
+use crate::login_session::{self, SessionManager};
+
 /// One reading of the process's session context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionReading {
-    /// `launchctl managername` confirmed we are in the GUI (`Aqua`) login
-    /// session. The **decisive** signal: `false` (the query failed, or named a
-    /// different manager) means the process is no longer in a live GUI session.
-    /// Always `true` on non-macOS platforms (the feature is a no-op there).
-    pub manager_aqua: bool,
+    /// The session launchd says we are in. The **decisive** signal: anything but
+    /// `Aqua` means the process isn't in the login session at the screen.
+    /// Always `Aqua` on non-macOS platforms (the feature is a no-op there).
+    pub manager: SessionManager,
+    /// This user is logged in at the screen, so there is a login session to be
+    /// in. Says what can be done, never whether anything is wrong.
+    pub user_at_screen: bool,
     /// A system-resolver name lookup succeeded. **Corroborating only** — a
     /// transient network outage flips this without any session loss, so it
     /// never decides the verdict on its own.
@@ -55,7 +68,8 @@ impl SessionReading {
     /// and a convenient base for tests.
     pub fn healthy() -> Self {
         Self {
-            manager_aqua: true,
+            manager: SessionManager::Aqua,
+            user_at_screen: true,
             dns_ok: true,
             ssh_auth_sock_ok: true,
         }
@@ -72,13 +86,18 @@ pub enum TickVerdict {
     Lost { reason: String },
 }
 
-/// Classify a single reading. Only the decisive signal (`manager_aqua`) can
-/// make the verdict `Lost`; DNS and SSH only enrich the reason string.
+/// Classify a single reading. Only the decisive signal (`manager`) can make the
+/// verdict `Lost`; the rest only enriches the reason string.
 pub fn classify(reading: &SessionReading) -> TickVerdict {
-    if reading.manager_aqua {
-        return TickVerdict::Healthy;
-    }
     let mut parts = vec!["launchctl-managername-not-aqua".to_string()];
+    match &reading.manager {
+        SessionManager::Aqua => return TickVerdict::Healthy,
+        SessionManager::Other(name) => parts.push(format!("manager-{}", name.to_lowercase())),
+        SessionManager::Unreadable => {}
+    }
+    if !reading.user_at_screen {
+        parts.push("nobody-at-the-screen".to_string());
+    }
     if !reading.dns_ok {
         parts.push("dns-unresolved".to_string());
     }
@@ -88,6 +107,20 @@ pub fn classify(reading: &SessionReading) -> TickVerdict {
     TickVerdict::Lost {
         reason: parts.join(","),
     }
+}
+
+/// Set to keep Shelbi out of the business of login sessions altogether: no
+/// monitor, and a daemon starts wherever its launcher is.
+pub const DISABLE_ENV: &str = "SHELBI_DISABLE_SESSION_HEALTH";
+/// `warn` (only warn, never move a daemon by itself) vs the default `reexec`.
+pub const RECOVERY_MODE_ENV: &str = "SHELBI_SESSION_RECOVERY";
+
+/// Whether the user asked for the warning only ([`RECOVERY_MODE_ENV`]).
+pub fn warn_only() -> bool {
+    matches!(
+        std::env::var(RECOVERY_MODE_ENV).ok().as_deref(),
+        Some("warn" | "warn-only" | "off")
+    )
 }
 
 /// Default number of consecutive `Lost` readings before the session is declared
@@ -156,6 +189,20 @@ impl SessionHealthTracker {
         self.declared_lost
     }
 
+    /// [`Self::observe`] for a `Lost` verdict that can't be a hiccup, so there is
+    /// nothing to debounce: launchd named the session this process is in, and it
+    /// was never in the one at the screen.
+    pub fn observe_certain(&mut self, verdict: TickVerdict) -> HealthTransition {
+        self.consecutive_lost = self.consecutive_lost.max(self.threshold - 1);
+        self.observe(verdict)
+    }
+
+    /// Whether loss is declared and this tracker's own readings agree, rather
+    /// than only a predecessor's marker.
+    pub fn is_confirmed_lost(&self) -> bool {
+        self.declared_lost && !self.awaiting_confirmation
+    }
+
     /// Fold one verdict into the tracker and report any transition to act on.
     pub fn observe(&mut self, verdict: TickVerdict) -> HealthTransition {
         match verdict {
@@ -192,8 +239,9 @@ pub trait SessionProbe {
 
 /// The real session probe.
 ///
-/// On macOS it shells out to `launchctl managername`, resolves a hostname
-/// through the system resolver, and stats the inherited `SSH_AUTH_SOCK`. On
+/// On macOS it asks launchd which session this is and, outside the login
+/// session, whether anyone is at the screen, whether a hostname resolves, and
+/// whether the inherited `SSH_AUTH_SOCK` still exists. On
 /// every other platform it reports a healthy, in-session reading so the feature
 /// is a no-op.
 pub struct RealSessionProbe {
@@ -221,34 +269,25 @@ impl RealSessionProbe {
 impl SessionProbe for RealSessionProbe {
     #[cfg(target_os = "macos")]
     fn read(&self) -> SessionReading {
-        SessionReading {
-            manager_aqua: macos_manager_is_aqua(),
-            dns_ok: resolver_resolves(&self.dns_host),
-            ssh_auth_sock_ok: ssh_auth_sock_ok(self.ssh_auth_sock.as_deref()),
+        match login_session::session_manager() {
+            // Nothing to explain, so nothing else to look up.
+            SessionManager::Aqua => SessionReading::healthy(),
+            manager => SessionReading {
+                manager,
+                user_at_screen: login_session::user_at_screen(),
+                dns_ok: resolver_resolves(&self.dns_host),
+                ssh_auth_sock_ok: ssh_auth_sock_ok(self.ssh_auth_sock.as_deref()),
+            },
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     fn read(&self) -> SessionReading {
         // Not a macOS GUI session concern on other platforms: always healthy.
-        SessionReading::healthy()
-    }
-}
-
-/// Whether `launchctl managername` reports `Aqua` (we are in a live GUI login
-/// session). Any failure — a non-zero exit, a spawn error, or a different name
-/// — is treated as "not in a live GUI session". A local query that never
-/// touches the network, so a transient network outage can't flip it.
-#[cfg(target_os = "macos")]
-fn macos_manager_is_aqua() -> bool {
-    match crate::platform::command("launchctl")
-        .arg("managername")
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim() == "Aqua"
+        SessionReading {
+            manager: login_session::session_manager(),
+            ..SessionReading::healthy()
         }
-        _ => false,
     }
 }
 
@@ -285,7 +324,8 @@ mod tests {
         // A brief network outage flips dns_ok but must NOT be read as a session
         // loss while we are still in the GUI (Aqua) session.
         let reading = SessionReading {
-            manager_aqua: true,
+            manager: SessionManager::Aqua,
+            user_at_screen: true,
             dns_ok: false,
             ssh_auth_sock_ok: false,
         };
@@ -295,7 +335,8 @@ mod tests {
     #[test]
     fn classify_lost_names_the_corroborating_detail() {
         let reading = SessionReading {
-            manager_aqua: false,
+            manager: SessionManager::Unreadable,
+            user_at_screen: true,
             dns_ok: false,
             ssh_auth_sock_ok: false,
         };
@@ -314,7 +355,8 @@ mod tests {
         // managername failed but DNS/SSH are fine: still Lost (decisive signal),
         // and the reason carries only the decisive token.
         let reading = SessionReading {
-            manager_aqua: false,
+            manager: SessionManager::Unreadable,
+            user_at_screen: true,
             dns_ok: true,
             ssh_auth_sock_ok: true,
         };
@@ -324,6 +366,39 @@ mod tests {
                 reason: "launchctl-managername-not-aqua".to_string()
             }
         );
+    }
+
+    #[test]
+    fn classify_says_which_session_and_that_nobody_is_at_the_screen() {
+        let mut reading = SessionReading {
+            manager: SessionManager::Other("Background".into()),
+            ..SessionReading::healthy()
+        };
+        let reason = |r: &SessionReading| match classify(r) {
+            TickVerdict::Lost { reason } => reason,
+            TickVerdict::Healthy => panic!("outside the login session"),
+        };
+        assert_eq!(reason(&reading), "launchctl-managername-not-aqua,manager-background");
+        reading.user_at_screen = false;
+        assert!(reason(&reading).ends_with(",nobody-at-the-screen"));
+    }
+
+    #[test]
+    fn a_certain_reading_is_declared_at_once_and_only_once() {
+        let lost = || TickVerdict::Lost { reason: "x".into() };
+        let mut t = SessionHealthTracker::new(3);
+        assert_eq!(t.observe_certain(lost()), HealthTransition::BecameLost { reason: "x".into() });
+        assert!(t.is_confirmed_lost());
+        assert_eq!(t.observe_certain(lost()), HealthTransition::None);
+    }
+
+    #[test]
+    fn a_predecessors_marker_is_not_a_confirmation() {
+        let mut t = SessionHealthTracker::new(1);
+        t.seed_declared_lost();
+        assert!(t.is_declared_lost() && !t.is_confirmed_lost());
+        t.observe(TickVerdict::Lost { reason: "x".into() });
+        assert!(t.is_confirmed_lost());
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //!
 //! `SHELBI_SESSION_HEALTH_TEST_PROBE_FILE` stands in for the two things a test
 //! can't do for real: lose a macOS login session (the file holds the probe's
-//! answer) and run `launchctl asuser` (the successor is launched directly, with
-//! the same arguments). Everything else is the production path, on every OS.
+//! answer) and start the successor in another one through launchd (it is
+//! launched directly, with the same arguments). Everything else is the production path, on every OS.
 //!
 //! Each test has its own short `SHELBI_HOME` under `/tmp` (macOS caps Unix-socket
 //! paths at ~104 bytes). No test signals a process: daemons exit through the idle
@@ -64,7 +64,12 @@ impl Home {
     /// Start a daemon whose session health is read from the probe file, starting
     /// healthy, and wait for it to serve. Its successor inherits all of this.
     fn start_monitored_daemon(&self) -> Child {
-        self.set_probe("healthy");
+        self.start_daemon_reading("healthy")
+    }
+
+    /// [`Self::start_monitored_daemon`] with another first reading.
+    fn start_daemon_reading(&self, probe: &str) -> Child {
+        self.set_probe(probe);
         let child = self
             .command(&["daemon"])
             .env("SHELBI_SESSION_HEALTH_TEST_PROBE_FILE", self.path.join("probe"))
@@ -100,6 +105,13 @@ impl Home {
         let text = std::fs::read_to_string(self.path.join("daemon-session-lost.json")).ok()?;
         let record: serde_json::Value = serde_json::from_str(&text).ok()?;
         record["recovery"].as_str().map(str::to_string)
+    }
+
+    /// Why the marker says the daemon is outside the login session.
+    fn marker_cause(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.path.join("daemon-session-lost.json")).ok()?;
+        let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+        record["cause"].as_str().map(str::to_string)
     }
 
     fn marker_says(&self, recovery: &str) -> bool {
@@ -219,6 +231,39 @@ fn a_successor_outlasts_the_drain_serves_and_clears_the_marker() {
     assert_eq!(home.event_count("session-recovered"), 1);
     assert_eq!(home.event_count("session-recovery-gave-up"), 0);
     drop(client);
+}
+
+/// A daemon started over SSH with nobody at the screen serves where it is, and
+/// moves over once someone logs in there.
+#[test]
+fn a_daemon_started_over_ssh_waits_for_a_login_and_then_moves() {
+    let home = Home::new("ssh");
+    let mut first = home.start_daemon_reading("ssh nobody");
+    assert!(
+        wait_until(TEST_WAIT, || home.marker_says("not-attempted")),
+        "{:?}",
+        home.marker_recovery()
+    );
+    assert_eq!(home.marker_cause().as_deref(), Some("started-outside"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(home.pid_on_file(), Some(first.id()), "nowhere to move to, so it stays");
+    assert_eq!(home.event_count("session-recovery-attempting"), 0);
+
+    // Holds the drain open, so the probe can say where the successor lands.
+    let client = UnixStream::connect(home.sock()).unwrap();
+    home.set_probe("ssh");
+    assert!(wait_until(TEST_WAIT, || home.marker_says("attempted")));
+    home.set_probe("healthy");
+    drop(client);
+    home.wait_for_successor_of(&first);
+    assert!(first.try_wait().expect("try_wait").is_some());
+    assert!(
+        wait_until(TEST_WAIT, || home.marker_recovery().is_none()),
+        "{:?}",
+        home.marker_recovery()
+    );
+    assert_eq!(home.event_count("session-outside"), 1);
+    assert_eq!(home.event_count("session-lost"), 0, "nobody logged out");
 }
 
 /// The escalation: a re-exec that lands in a session just as lost ends at gave-up

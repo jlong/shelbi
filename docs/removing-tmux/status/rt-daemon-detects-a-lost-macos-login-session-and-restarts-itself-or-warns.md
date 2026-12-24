@@ -2,6 +2,11 @@
 
 Status: implemented.
 
+> Superseded in part by `ssh-start-login-session`: `launchctl asuser` needs root
+> outside the login session, so the daemon now moves through a one-shot
+> `gui/<uid>` job, and "started over SSH" and "nobody at the screen" are told
+> apart from a logout. See `crates/shelbi-core/src/login_session.rs`.
+
 The hub daemon now detects when it has lost its macOS GUI login session (user
 logged out/in, or the session restarted after a crash/update) and recovers or
 warns instead of silently starting agents with a dead bootstrap context (no DNS,
