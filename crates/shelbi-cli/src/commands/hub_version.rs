@@ -166,8 +166,8 @@ fn busy_workspaces() -> usize {
 mod tests {
     use super::*;
     use crate::commands::test_support::{EnvGuard, ENV_LOCK};
-    use std::io::{Read, Write};
     use shelbi_core::platform::ipc::UnixListener;
+    use shelbi_state::test_support::ProbeDaemon;
 
     /// RAII: point `SHELBI_HUB_SOCK` at a path for the test's duration.
     fn hub_sock_guard(path: &std::path::Path) -> EnvGuard {
@@ -180,22 +180,6 @@ mod tests {
     fn short_sock(tag: &str) -> std::path::PathBuf {
         // macOS caps Unix-socket paths at ~104 bytes; keep it short.
         crate::commands::test_support::sock_dir().join(format!("shb-{tag}-{}.sock", std::process::id()))
-    }
-
-    /// Serve exactly one empty probe connection, answering with `hello_line`
-    /// (or closing without a response when `None`, like a pre-handshake daemon).
-    fn serve_once(listener: UnixListener, hello_line: Option<String>) {
-        std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut request = Vec::new();
-                let _ = s.read_to_end(&mut request);
-                if request.is_empty() {
-                    if let Some(line) = hello_line {
-                        let _ = s.write_all(line.as_bytes());
-                    }
-                }
-            }
-        });
     }
 
     #[test]
@@ -214,16 +198,14 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let _g = hub_sock_guard(&sock);
-        serve_once(
-            listener,
-            Some(shelbi_state::DaemonHello::new(CLI_VERSION).to_line()),
-        );
+        let daemon = ProbeDaemon::serve(listener, vec![Some(shelbi_state::DaemonHello::new(CLI_VERSION))]);
         assert_eq!(
             check(),
             DaemonVersionStatus::Match {
                 version: CLI_VERSION.into()
             }
         );
+        daemon.finish();
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -234,16 +216,14 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let _g = hub_sock_guard(&sock);
-        serve_once(
-            listener,
-            Some(shelbi_state::DaemonHello::new("0.1.0").to_line()),
-        );
+        let daemon = ProbeDaemon::serve(listener, vec![Some(shelbi_state::DaemonHello::new("0.1.0"))]);
         assert_eq!(
             check(),
             DaemonVersionStatus::Mismatch {
                 daemon: "0.1.0".into()
             }
         );
+        daemon.finish();
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -256,13 +236,14 @@ mod tests {
         let _g = hub_sock_guard(&sock);
         let mut hello = shelbi_state::DaemonHello::new(CLI_VERSION);
         hello.protocol = shelbi_state::HUB_PROTOCOL_VERSION + 1;
-        serve_once(listener, Some(hello.to_line()));
+        let daemon = ProbeDaemon::serve(listener, vec![Some(hello)]);
         match check() {
             DaemonVersionStatus::Mismatch { daemon } => {
                 assert!(daemon.contains("protocol"), "got: {daemon}");
             }
             other => panic!("expected protocol mismatch, got {other:?}"),
         }
+        daemon.finish();
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -273,13 +254,14 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let _g = hub_sock_guard(&sock);
-        serve_once(listener, None);
+        let daemon = ProbeDaemon::serve(listener, vec![None]);
         match check() {
             DaemonVersionStatus::Mismatch { daemon } => {
                 assert!(daemon.contains("older"), "got: {daemon}");
             }
             other => panic!("expected pre-handshake mismatch, got {other:?}"),
         }
+        daemon.finish();
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -297,10 +279,7 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let _g = hub_sock_guard(&sock);
-        serve_once(
-            listener,
-            Some(shelbi_state::DaemonHello::new("0.1.0").to_line()),
-        );
+        let daemon = ProbeDaemon::serve(listener, vec![Some(shelbi_state::DaemonHello::new("0.1.0"))]);
         // Cargo test is non-interactive, so the restart offer is skipped
         // and the command falls straight through to the fail-fast error.
         let err = ensure_daemon_matches_for_mutation().unwrap_err();
@@ -311,6 +290,7 @@ mod tests {
             msg.contains("shelbi daemon restart"),
             "names the fix: {msg}"
         );
+        daemon.finish();
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -325,11 +305,9 @@ mod tests {
         }
         let listener = UnixListener::bind(&sock).unwrap();
         let _g = hub_sock_guard(&sock);
-        serve_once(
-            listener,
-            Some(shelbi_state::DaemonHello::new(CLI_VERSION).to_line()),
-        );
+        let daemon = ProbeDaemon::serve(listener, vec![Some(shelbi_state::DaemonHello::new(CLI_VERSION))]);
         ensure_daemon_matches_for_mutation().expect("matching daemon → proceed");
+        daemon.finish();
         let _ = std::fs::remove_file(&sock);
     }
 

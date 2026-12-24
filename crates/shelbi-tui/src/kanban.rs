@@ -3912,24 +3912,10 @@ mod tests {
         }
     }
 
-    fn serve_mismatched_daemon_once(socket: &std::path::Path) -> std::thread::JoinHandle<()> {
-        use std::io::{Read, Write};
-        use std::net::Shutdown;
-        use shelbi_core::platform::ipc::UnixListener;
-
-        let listener = UnixListener::bind(socket).unwrap();
-        let hello = shelbi_state::DaemonHello::new("0.1.0").to_line();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).unwrap();
-            assert!(
-                request.is_empty(),
-                "version probe must be client-write-free"
-            );
-            stream.write_all(hello.as_bytes()).unwrap();
-            let _ = stream.shutdown(Shutdown::Both);
-        })
+    fn serve_mismatched_daemon_once(socket: &std::path::Path) -> shelbi_state::test_support::ProbeDaemon {
+        let listener = shelbi_core::platform::ipc::UnixListener::bind(socket).unwrap();
+        let hello = shelbi_state::DaemonHello::new("0.1.0");
+        shelbi_state::test_support::ProbeDaemon::serve(listener, vec![Some(hello)])
     }
 
     fn hit(area: Rect, col_idx: usize, row_idx: usize) -> CardHit {
@@ -4900,7 +4886,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
         // Drain the background write — the daemon mismatch fails it, which snaps
         // the card back and surfaces the error.
         app.block_on_pending_moves();
-        server.join().unwrap();
+        server.finish();
 
         assert_eq!(
             app.tasks.iter().find(|tf| tf.task.id == "fix-login").unwrap().task.column,
@@ -4994,7 +4980,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
 
         let server = serve_mismatched_daemon_once(&env.socket);
         app.reorder_down();
-        server.join().unwrap();
+        server.finish();
 
         let first = shelbi_state::load_task("demo", "first").unwrap();
         let second = shelbi_state::load_task("demo", "second").unwrap();

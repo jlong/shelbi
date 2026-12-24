@@ -1559,7 +1559,7 @@ pub(crate) mod tests {
         let sock = dir.path().join("sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let accepted = std::thread::spawn(move || {
-            if let Ok((stream, _)) = listener.accept() {
+            if let Ok(stream) = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT) {
                 std::thread::sleep(Duration::from_secs(2));
                 drop(stream);
             }

@@ -10,7 +10,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use shelbi_core::platform::ipc::UnixStream;
+use shelbi_core::platform::ipc::{PeerReader, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
@@ -105,13 +105,19 @@ impl HubAddr {
             let stream = TcpStream::connect(hostport).map_err(AskError::Unreachable)?;
             let _ = stream.set_read_timeout(Some(wait));
             let _ = stream.set_write_timeout(Some(wait));
-            converse::<TcpStream>(stream, &sent, |s| s.shutdown(Shutdown::Write))
+            (&stream)
+                .write_all(&sent)
+                .and_then(|()| stream.shutdown(Shutdown::Write))
+                .and_then(|()| hear_out(&stream))
         } else {
             let path = self.0.strip_prefix("unix:").unwrap_or(&self.0);
             let stream = UnixStream::connect(path).map_err(AskError::Unreachable)?;
             let _ = stream.set_read_timeout(Some(wait));
             let _ = stream.set_write_timeout(Some(wait));
-            converse::<UnixStream>(stream, &sent, |s| s.shutdown(Shutdown::Write))
+            (&stream)
+                .write_all(&sent)
+                .and_then(|()| stream.shutdown(Shutdown::Write))
+                .and_then(|()| hear_out(PeerReader(&stream)))
         };
         parse_answer(&text.map_err(|e| {
             AskError::NoAnswer(match e.kind() {
@@ -148,17 +154,16 @@ fn is_own_socket(sock: &Path) -> bool {
     same_dir && sock.file_name() == Some("hub.sock".as_ref())
 }
 
-/// The message out, the write side closed, then everything the hub says.
-fn converse<S: Read + Write>(
-    mut stream: S,
-    sent: &[u8],
-    half_close: fn(&S) -> std::io::Result<()>,
-) -> std::io::Result<String> {
-    stream.write_all(sent)?;
-    half_close(&stream)?;
-    let mut text = String::new();
-    stream.read_to_string(&mut text)?;
-    Ok(text)
+/// Everything the hub says until it closes. Once its answer is in, a close that
+/// goes wrong doesn't matter: Windows can lose one, or report it as a reset.
+fn hear_out(mut from: impl Read) -> std::io::Result<String> {
+    let mut said = Vec::new();
+    let closed = from.read_to_end(&mut said);
+    let said = String::from_utf8(said).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+    match closed {
+        Err(e) if parse_answer(&said).is_err() => Err(e),
+        _ => Ok(said),
+    }
 }
 
 /// The answer line. The daemon may lead with a hello.
@@ -183,6 +188,25 @@ mod tests {
         assert_eq!(answer["ok"], true);
         assert!(parse_answer("ok\n").unwrap_err().to_string().contains("didn't answer"));
         assert!(parse_answer("").unwrap_err().to_string().contains("shelbi reload"));
+    }
+
+    #[test]
+    fn an_answer_outlives_a_close_that_goes_wrong() {
+        /// Says its piece, then fails as a reset or a timed-out read does.
+        struct Cut(&'static [u8]);
+        impl Read for Cut {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match std::mem::take(&mut self.0) {
+                    [] => Err(ErrorKind::ConnectionReset.into()),
+                    said => (&*said).read(buf),
+                }
+            }
+        }
+        assert_eq!(hear_out(Cut(b"{\"ok\":true}\n")).unwrap(), "{\"ok\":true}\n");
+        // Half an answer, or only a hello, is still a failure.
+        for said in [&b""[..], b"{\"ok\":tr", b"{\"daemon\":\"hello\"}\n"] {
+            assert_eq!(hear_out(Cut(said)).unwrap_err().kind(), ErrorKind::ConnectionReset);
+        }
     }
 
     #[test]

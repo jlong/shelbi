@@ -16,7 +16,7 @@
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use shelbi_core::platform::ipc::{UnixListener, UnixStream};
+use shelbi_core::platform::ipc::{accept_within, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -44,6 +44,8 @@ use shelbi_session::RunArgs;
 const PROJECT: &str = "demo";
 const HOST: &str = "devbox";
 const WAIT: Duration = Duration::from_secs(10);
+/// How long a stand-in server waits for its client. It ends as soon as one connects.
+const TEST_WAIT: Duration = Duration::from_secs(60);
 
 /// `shelbi_session::run` finds its directory through `SHELBI_HOME`, which is
 /// process-wide: one far machine at a time.
@@ -464,7 +466,7 @@ fn every_far_pane_kind_attaches_over_the_link() {
 /// Serve one control connection as the far daemon: the hello, then one
 /// request, answered `Done`.
 fn serve_one_request(listener: &UnixListener) -> ClientMsg {
-    let (mut stream, _) = listener.accept().unwrap();
+    let mut stream = accept_within(listener, TEST_WAIT).unwrap();
     let mut buf = Vec::new();
     let read = |stream: &mut UnixStream, buf: &mut Vec<u8>| -> ClientMsg {
         loop {
@@ -625,7 +627,7 @@ fn edit_starts_a_far_editor_session_the_window_attaches_to_by_name() {
     let started: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
     let sockets = started.clone();
     let far_daemon = std::thread::spawn(move || {
-        let (mut stream, _) = control.accept().unwrap();
+        let mut stream = accept_within(&control, TEST_WAIT).unwrap();
         let mut buf = Vec::new();
         assert!(matches!(read_msg(&mut stream, &mut buf), ClientMsg::Hello { .. }));
         let hello = ServerMsg::Hello {

@@ -284,13 +284,26 @@ mod tests {
         seen
     }
 
+    /// Take one connection. It and each read of it give up after `TEST_WAIT`, so
+    /// a client that never comes can't hang a test that joins the server.
+    fn accept(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + crate::TEST_WAIT;
+        let (stream, _) = shelbi_core::platform::ipc::until_ready(Some(deadline), || listener.accept())
+            .expect("the client connects");
+        stream.set_nonblocking(false).unwrap();
+        // macOS refuses this once the client has gone, and then no read waits.
+        let _ = stream.set_read_timeout(Some(crate::TEST_WAIT));
+        stream
+    }
+
     /// Serve `responses` in order on ONE accepted connection (a second
     /// connection is never answered), returning what each request carried.
     fn serve(responses: Vec<String>) -> (String, JoinHandle<Vec<Seen>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/graphql", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept(&listener);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = stream;
             responses
@@ -379,7 +392,7 @@ mod tests {
         // Accept and read, then hold the socket open without a reply.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept(&listener);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             read_request(&mut reader);
             let _ = done_rx.recv();
