@@ -343,3 +343,23 @@ Follow-ups, not filed now: review slots resume their Review conversation; auto-r
 3. **`resumable-task-sessions`.** Adopt this hub-side ledger as the source of truth and revise that plan's `session:` frontmatter block to read from it (recommended)? Or keep both?
 4. **Codex workers.** Ship rollout discovery now (works today, depends on an undocumented file layout), or wait for workers on the app-server bridge (documented API, bigger change)? The recommendation is discovery now, replaced later.
 5. **Desktop "Restore previous session on launch" off.** Should that also make agents cold-start when a project is opened? The recommendation is no: that setting is about windows and tabs.
+
+## Decisions and issues (2026-12-23)
+
+John asked to start this work. The open questions take the recommended answers:
+
+1. `shelbi reload` resumes; Settings ▸ Restart orchestrator starts a new conversation.
+2. Only local slots resume by themselves after a reopen, as today.
+3. The hub-side ledger is the source of truth; `Plans/resumable-task-sessions.md` will read from it.
+4. Codex workers use rollout discovery now.
+5. The desktop's "Restore previous session on launch" setting doesn't change how agents come back.
+
+Carrying a conversation to a different harness is separate: `Plans/read-past-sessions.md`.
+
+- [ ] `resume-spike`
+- [ ] `resume-session-ids`
+- [ ] `resume-claude-workers`
+- [ ] `resume-after-crash`
+- [ ] `resume-codex-workers`
+- [ ] `resume-orchestrator`
+- [ ] `resume-show-session`
