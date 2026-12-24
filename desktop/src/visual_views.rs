@@ -54,8 +54,14 @@
 //! committed), `diff-workspace-edited.png` (after an edit it noticed by itself),
 //! and the machine switcher in the real tab bar, Dark then `-light`
 //! (`switcher-rest`, `-open`, `-open-red`, `-dot-green`/`-yellow`/`-red`,
-//! `-focused`, `-narrow`, and `switcher-none`: no remote, the bar as before).
-//! It prints
+//! `-focused`, `-narrow`, and `switcher-none`: no remote, the bar as before),
+//! and the tab bar with ⌘ up and held over the same tabs
+//! (`tab-hotkeys-up.png`, `tab-hotkeys-held.png`, `-glass` at the clearest
+//! window setting over a bright desktop, and `-squeezed` in a window too
+//! narrow for the names): a selected, a hovered, a
+//! long, a cut short and a very short name, one ending in an emoji, a
+//! closing tab, a shell's and the New tab. `SHELBI_VISUAL_ONLY=tab-hotkeys`
+//! renders these alone. It prints
 //! one line per check and exits non-zero if any failed.
 
 use std::path::PathBuf;
@@ -101,6 +107,12 @@ pub fn run(out: PathBuf) -> ! {
             failures += 1;
         }
     };
+
+    if std::env::var("SHELBI_VISUAL_ONLY").as_deref() == Ok("tab-hotkeys") {
+        tab_hotkey_frames(&mut cx, &out, &mut expect);
+        drop(sandbox);
+        std::process::exit(if failures == 0 { 0 } else { 1 })
+    }
 
     // ---- Activity ----
     let (activity, window) = open(&mut cx, |cx| cx.new(|cx| ActivityView::new(&shelbi_orchestrator::source::local_handle(PROJECT), cx)));
@@ -797,6 +809,8 @@ pub fn run(out: PathBuf) -> ! {
         }
     }
 
+    tab_hotkey_frames(&mut cx, &out, &mut expect);
+
     drop(sandbox);
     println!("\n{failures} check(s) failed; frames saved under {}", out.display());
     std::process::exit(if failures == 0 { 0 } else { 1 })
@@ -930,9 +944,18 @@ fn open<V: gpui::Render + 'static>(
     cx: &mut VisualTestAppContext,
     build: impl FnOnce(&mut gpui::App) -> Entity<V>,
 ) -> (Entity<V>, AnyWindowHandle) {
+    open_sized(cx, size(px(1100.0), px(640.0)), build)
+}
+
+/// [`open`] in a window of `size`.
+fn open_sized<V: gpui::Render + 'static>(
+    cx: &mut VisualTestAppContext,
+    size: gpui::Size<gpui::Pixels>,
+    build: impl FnOnce(&mut gpui::App) -> Entity<V>,
+) -> (Entity<V>, AnyWindowHandle) {
     let mut entity = None;
     let handle = cx
-        .open_offscreen_window(size(px(1100.0), px(640.0)), |_, cx| {
+        .open_offscreen_window(size, |_, cx| {
             let view = build(cx);
             entity = Some(view.clone());
             view
@@ -1144,6 +1167,132 @@ workspaces:
         format!("{} project=demo task=d1 workflow=default review -> done reason=orchestrator:zen-merge_pr=1694", at(2)),
     ];
     std::fs::write(home.join("events.log"), lines.join("\n") + "\n").unwrap();
+}
+
+/// `tab-hotkeys-*.png`: the same tabs with ⌘ up, then held, in an opaque
+/// window, on the glass and in a narrow window, and that holding it moved none of them.
+fn tab_hotkey_frames(cx: &mut VisualTestAppContext, out: &std::path::Path, expect: &mut dyn FnMut(&str, bool)) {
+    let clearest = f32::from(*crate::theme::window::OPACITY_RANGE.start()) / 100.0;
+    for (suffix, opacity, width) in [("", 1.0, 1500.0), ("-glass", clearest, 1500.0), ("-squeezed", 1.0, 1000.0)] {
+        let theme = cx.update(|cx| *cx.global::<crate::theme::Theme>()).with_opacity(opacity);
+        let (view, window) = open_sized(cx, size(px(width), px(120.0)), |cx| {
+            cx.new(|_| TabHotkeysView {
+                theme,
+                held: false,
+                tab_menu_anchor: Default::default(),
+                slide: Default::default(),
+                layout: Default::default(),
+            })
+        });
+        draw(cx, window);
+        let tabs = TabHotkeysView::tabs();
+        let measured = |cx: &mut VisualTestAppContext| {
+            view.read_with(cx, |v, _| {
+                let layout = v.layout.borrow();
+                let widths: Vec<f32> = tabs.iter().map(|t| layout.width(&t.name)).collect();
+                (layout.first_x, widths, layout.tail_w)
+            })
+        };
+        // The pointer over the hovered tab, for its fill.
+        let (first_x, widths, _) = measured(cx);
+        let hovered = tabs.iter().position(|t| t.name == TabHotkeysView::HOVERED).expect("the hovered tab");
+        let x = first_x + widths[..hovered].iter().sum::<f32>() + widths[hovered] / 2.0;
+        cx.simulate_mouse_move(window, gpui::point(px(x), px(24.0)), None, gpui::Modifiers::none());
+        // The hover fill's fade, and the New tab's label measured.
+        wait(cx, window, Duration::from_millis(400), |_| false);
+        let up = measured(cx);
+        save(cx, window, out, &format!("tab-hotkeys-up{suffix}.png"));
+        view.update(cx, |v, cx| {
+            v.held = true;
+            cx.notify();
+        });
+        wait(cx, window, Duration::from_millis(100), |_| false);
+        save(cx, window, out, &format!("tab-hotkeys-held{suffix}.png"));
+        expect(&format!("tab bar{suffix}: holding ⌘ moves no tab"), measured(cx) == up);
+    }
+}
+
+/// The real tab bar over a plain window body, on the window's background
+/// over a bright desktop (`tab-hotkeys-*.png`).
+struct TabHotkeysView {
+    theme: crate::theme::Theme,
+    held: bool,
+    tab_menu_anchor: crate::theme::style::Anchor,
+    slide: crate::views::tab_drag::TabFrame,
+    layout: crate::views::tab_drag::SharedLayout,
+}
+
+impl TabHotkeysView {
+    const HOVERED: &'static str = "website";
+
+    fn tabs() -> Vec<crate::views::tab_bar::Tab> {
+        [
+            ("shelbi", "Shelbi"),
+            (Self::HOVERED, "Website"),
+            ("twirl", "Twirl Dress-Up Studio"),
+            ("long", "Annual Conference Registration Site"),
+            ("pa", "pa"),
+            ("rocket", "Launch 🚀"),
+            ("quitting", "Storefront"),
+            ("shell", "zsh"),
+            (crate::project_tabs::NEW_TAB, crate::views::tab_bar::NEW_TAB_LABEL),
+        ]
+        .into_iter()
+        .map(|(name, label)| crate::views::tab_bar::Tab {
+            name: name.into(),
+            label: label.into(),
+            selected: name == "shelbi",
+            working: false,
+            closing: name == "quitting",
+            shell: name == "shell",
+        })
+        .collect()
+    }
+}
+
+impl crate::views::sidebar::SidebarHost for TabHotkeysView {
+    fn sidebar_event(&mut self, _: crate::views::sidebar::SidebarEvent, _: &mut gpui::Window, _: &mut gpui::Context<Self>) {}
+}
+
+impl gpui::Render for TabHotkeysView {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::views::tab_bar::{self, TabBarProps};
+        use gpui::{div, ParentElement, Styled};
+        let theme = self.theme;
+        let tabs = Self::tabs();
+        let bar = tab_bar::render(
+            TabBarProps {
+                tabs: &tabs,
+                hovered: Some(Self::HOVERED),
+                rename: None,
+                command_held: self.held,
+                sidebar_shown: true,
+                reveal: 1.0,
+                tab_menu: None,
+                tab_menu_anchor: &self.tab_menu_anchor,
+                slide: &self.slide,
+                layout: &self.layout,
+                plus_phase: 1.0,
+                switcher: None,
+            },
+            &theme,
+            cx,
+        );
+        // The desktop: bands that change under every tab.
+        let desktop = div().absolute().inset_0().flex().flex_row().children(
+            [0xff5f6d, 0xffc371, 0x2193b0, 0x6dd5ed, 0xffffff, 0x11998e]
+                .into_iter()
+                .cycle()
+                .take(24)
+                .map(|c| div().flex_1().h_full().bg(gpui::rgb(c))),
+        );
+        div()
+            .size_full()
+            .relative()
+            .font_family("Geist")
+            .child(desktop)
+            .child(div().absolute().inset_0().bg(theme.sidebar).child(bar))
+    }
 }
 
 /// One machine switcher scene (`switcher-*.png`).

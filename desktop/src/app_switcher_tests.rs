@@ -164,6 +164,15 @@ fn the_switcher_shows_in_every_window_once_a_remote_is_held(cx: &mut TestAppCont
     assert!(first_x(cx, b) > before);
     let alpha = bounds_in(cx, b, "tab-alpha").unwrap();
     assert_eq!(alpha.left().as_f32(), first_x(cx, b), "the strip measures where it is");
+    // Holding ⌘ shows the tabs' shortcuts, and moves neither.
+    update(cx, b, |w, _, cx| {
+        w.command_held = true;
+        cx.notify();
+    });
+    draw(cx, b);
+    assert!(drawn(cx, b, "tab-hotkey-alpha"));
+    assert_eq!(bounds_in(cx, b, "machine-switcher"), Some(button));
+    assert_eq!(bounds_in(cx, b, "tab-alpha"), Some(alpha));
     // Each names its own window's machine.
     let name_a = read(cx, a, |w, cx| w.switcher_props(1.0, None, false, 900.0, cx).name);
     let name_b = read(cx, b, |w, cx| w.switcher_props(1.0, None, false, 900.0, cx).name);

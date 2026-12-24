@@ -290,13 +290,7 @@ fn command_digits_pick_the_tabs_and_holding_command_shows_them(cx: &mut TestAppC
     assert!(h.take_calls().is_empty(), "no fourth tab");
 
     assert!(!drawn(&mut h, "tab-hotkey-beta"), "hidden at rest");
-    // ⌘, or Ctrl+Shift on Linux.
-    let app = if crate::keys::MAC {
-        Modifiers::command()
-    } else {
-        Modifiers { control: true, shift: true, ..Modifiers::none() }
-    };
-    h.cx.simulate_modifiers_change(app);
+    h.cx.simulate_modifiers_change(app_modifier());
     for badge in ["tab-hotkey-beta", "tab-hotkey-alpha", "tab-hotkey-gamma"] {
         assert!(drawn(&mut h, badge), "{badge} while ⌘ is held");
     }
@@ -307,6 +301,120 @@ fn command_digits_pick_the_tabs_and_holding_command_shows_them(cx: &mut TestAppC
     assert!(!drawn(&mut h, "tab-hotkey-beta"));
     h.cx.simulate_modifiers_change(Modifiers::none());
     assert!(!drawn(&mut h, "tab-hotkey-beta"));
+}
+
+/// The app modifier alone: ⌘, or Ctrl+Shift off macOS.
+fn app_modifier() -> Modifiers {
+    if crate::keys::MAC {
+        Modifiers::command()
+    } else {
+        Modifiers { control: true, shift: true, ..Modifiers::none() }
+    }
+}
+
+/// `alpha`, `beta`, `gamma` and `delta` open under a long, an ordinary, a
+/// very short and a cut short name.
+fn open_named(cx: &mut TestAppContext) -> Harness {
+    let mut h = open(cx, &[], &[]);
+    let names = [
+        ("alpha", "Twirl Dress-Up Studio"),
+        ("beta", "Website"),
+        ("gamma", "i"),
+        ("delta", "The Annual Conference Registration And Travel Site"),
+    ];
+    let entries = names.iter().map(|(name, label)| ProjectEntry { name: name.to_string(), label: label.to_string() });
+    let catalog = Catalog::with(entries.collect(), Vec::new());
+    catalog.set_open(&PROJECTS);
+    h.cx.update(|_, cx| cx.set_global(catalog));
+    h.window.update(&mut h.cx, |w, cx| {
+        w.tabs = ProjectTabs::new(PROJECTS.map(String::from).to_vec());
+        w.sync_tabs(cx);
+    });
+    h.draw();
+    h
+}
+
+/// Holding ⌘ puts each tab's shortcut over its name (`tab-shortcut-overlay`):
+/// nothing in the title bar changes its size or place, going in or out.
+#[gpui::test]
+fn holding_command_moves_nothing_in_the_tab_bar(cx: &mut TestAppContext) {
+    const PARTS: [&str; 17] = [
+        "tab-alpha", "tab-beta", "tab-gamma", "tab-delta",
+        "tab-pill-alpha", "tab-pill-beta", "tab-pill-gamma", "tab-pill-delta",
+        "tab-name-alpha", "tab-name-beta", "tab-name-gamma", "tab-name-delta",
+        "tab-dot-alpha", "tab-dot-beta", "tab-dot-gamma", "tab-dot-delta",
+        "tab-bar-drag-end",
+    ];
+    let mut h = open_named(cx);
+    for new_tab in [false, true] {
+        if new_tab {
+            h.cx.update(|_, cx| {
+                let deps = crate::views::launch::Deps {
+                    load: std::sync::Arc::new(|_| shelbi_app::launch::LaunchModel::default()),
+                    ..crate::views::launch::deps(cx)
+                };
+                cx.set_global(crate::views::launch::TestDeps(deps));
+            });
+            h.click_selector("tab-plus");
+            // Off the bar: a tab under the pointer has an × for its dot.
+            h.cx.simulate_mouse_move(point(px(700.0), px(400.0)), None, Modifiers::none());
+        }
+        let plus = if new_tab { "tab-new-tab" } else { "tab-plus" };
+        let measure = |h: &mut Harness| PARTS.iter().chain([&plus]).map(|p| (*p, bounds(h, p))).collect::<Vec<_>>();
+        let up = measure(&mut h);
+        h.cx.simulate_modifiers_change(app_modifier());
+        assert!(drawn(&mut h, "tab-hotkey-alpha"), "⌘ is held");
+        assert_eq!(drawn(&mut h, "tab-hotkey-new-tab"), new_tab);
+        assert_eq!(measure(&mut h), up, "held, New tab: {new_tab}");
+        h.cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!drawn(&mut h, "tab-hotkey-alpha"), "⌘ is up");
+        assert_eq!(measure(&mut h), up, "released, New tab: {new_tab}");
+    }
+}
+
+/// The shortcut is over the end of its tab: inside the pill, past the dot
+/// however short the name.
+#[gpui::test]
+fn a_tabs_shortcut_is_over_the_end_of_its_name(cx: &mut TestAppContext) {
+    let mut h = open_named(cx);
+    h.cx.simulate_modifiers_change(app_modifier());
+    for [pill, name, dot, badge] in [
+        ["tab-pill-alpha", "tab-name-alpha", "tab-dot-alpha", "tab-hotkey-alpha"],
+        ["tab-pill-beta", "tab-name-beta", "tab-dot-beta", "tab-hotkey-beta"],
+        ["tab-pill-gamma", "tab-name-gamma", "tab-dot-gamma", "tab-hotkey-gamma"],
+        ["tab-pill-delta", "tab-name-delta", "tab-dot-delta", "tab-hotkey-delta"],
+    ] {
+        let [pill, name, dot, badge] = [pill, name, dot, badge].map(|s| bounds(&mut h, s));
+        assert!(badge.left() < name.right(), "over the name: {badge:?} {name:?}");
+        assert!(badge.right() <= pill.right(), "inside the pill: {badge:?} {pill:?}");
+        assert_eq!(badge.center().y, pill.center().y);
+        assert!(badge.left() >= dot.right(), "clear of the dot: {badge:?} {dot:?}");
+    }
+    let (pill, badge) = (bounds(&mut h, "tab-pill-alpha"), bounds(&mut h, "tab-hotkey-alpha"));
+    assert_eq!(pill.right() - badge.right(), px(8.0));
+}
+
+/// The tab is the tab under its shortcut: a press on it is the tab's, the
+/// pointer over it hovers the tab, and a right-click there opens its
+/// menu.
+#[gpui::test]
+fn a_shortcut_over_a_tab_takes_no_clicks(cx: &mut TestAppContext) {
+    let mut h = open_named(cx);
+    h.cx.simulate_modifiers_change(app_modifier());
+    let badge = bounds(&mut h, "tab-hotkey-beta").center();
+    h.cx.simulate_mouse_move(badge, None, app_modifier());
+    assert!(drawn(&mut h, "tab-close-beta"), "the tab is hovered");
+    assert!(drawn(&mut h, "tab-hotkey-beta"), "and still says its shortcut");
+    h.take_calls();
+    h.cx.simulate_click(badge, app_modifier());
+    h.cx.run_until_parked();
+    assert_eq!(h.take_calls(), [HostCall::SwitchProject("beta".into())]);
+
+    h.cx.simulate_mouse_down(badge, MouseButton::Right, app_modifier());
+    h.cx.simulate_mouse_up(badge, MouseButton::Right, app_modifier());
+    h.draw();
+    let menu = h.window.read_with(&h.cx, |w, _| w.tab_menu.project().map(str::to_string));
+    assert_eq!(menu.as_deref(), Some("beta"));
 }
 
 #[gpui::test]

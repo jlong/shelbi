@@ -76,6 +76,19 @@ fn double_clicking_a_projects_tab_renames_it_in_place(cx: &mut TestAppContext) {
     let other = open_at(cx, &f, "alpha", 1, frame(1000.0, 0.0), &["alpha"]);
     double_click(cx, h, "tab-alpha");
     assert!(bounds_in(cx, h, "tab-rename").is_some(), "its name is a field");
+    // With ⌘ held, no shortcut goes over the name being typed.
+    update(cx, h, |w, _, cx| {
+        w.command_held = true;
+        cx.notify();
+    });
+    draw(cx, h);
+    assert!(bounds_in(cx, h, "tab-rename").is_some());
+    assert!(bounds_in(cx, h, "tab-hotkey-alpha").is_none(), "none over the field");
+    update(cx, h, |w, _, cx| {
+        w.command_held = false;
+        cx.notify();
+    });
+    draw(cx, h);
     assert_eq!(editing(cx, h), Some("Alpha".into()));
 
     // Typing replaces it, `j` and `,` included (the sidebar's keys), and

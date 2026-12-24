@@ -54,7 +54,8 @@ of the window, one per open project: the Figma `Orchestrator · Dark` frame
   a bare Switch Project open it. The palette's Projects column is unchanged:
   switching to a project that isn't open opens it and adds its tab.
 - **Keys**: ⌘1 to ⌘9 select tabs 1 to 9. Holding ⌘ (alone) shows each tab's
-  `⌘N` badge (the frame's hidden `Hotkey`). The sidebar's numbered rows and
+  `⌘N` badge (the frame's hidden `Hotkey`). (Since
+  `tab-shortcut-overlay` it lies over the end of the name.) The sidebar's numbered rows and
   the task panels' views move from ⌘1 to ⌘9 to ⌃1 to ⌃9, and their badges
   read `⌃N`. Settings keeps ⌘N for its pages while it is open; ⌃N does
   nothing there. (Since `settings-properties-page`, Settings' pages take
