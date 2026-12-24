@@ -73,6 +73,7 @@ API: `shelbi_orchestrator::session_history`. `SessionHistory::open(project, agen
 
 For `switch-reads-history`:
 
-- `latest()` is ambiguous after a `/clear`, because the new session has nothing that says whose it is. The switch has to choose what to do then.
-- Ids from `agent-sessions.yaml` belong in the `known` list, which is tried before the search by folder and time.
+- `latest()` is ambiguous after a `/clear` in a worker, because its record learns the new id only at the next launch. The orchestrator's record follows at once. The switch has to choose what to do then.
+- Ids from `agent-sessions.yaml` and `orchestrator-session.json` are in the `known` list, which is tried before the search by folder and time.
+- After a Codex `/new`, `latest()` still returns the thread from before it until the next launch.
 - Reading an OpenCode session on another machine needs its `opencode` there.
