@@ -52,6 +52,7 @@ pub mod offline;
 mod opencode_inbox;
 mod opencode_prompt;
 mod opencode_sessions;
+mod orchestrator_start;
 pub mod poll_watch;
 pub mod poller;
 pub mod pool_admin;
@@ -1833,9 +1834,9 @@ pub fn orchestrator_session_spec(
 /// `session_backend` dev flag is on) instead of a tmux dashboard pane. This is
 /// the session-backend branch of [`ensure_dashboard`].
 ///
-/// It spawns the orchestrator through the [`SessionBackend`](session_backend::SessionBackend)
-/// seam with the dup-free, `$TMUX_PANE`-free shape [`orchestrator_session_spec`]
-/// builds, and returns. The surrounding *visual* dashboard — the sidebar pane,
+/// It spawns the orchestrator with the dup-free, `$TMUX_PANE`-free shape
+/// [`orchestrator_session_spec`] builds, in the right macOS login session
+/// ([`orchestrator_start`]), and returns. The surrounding *visual* dashboard — the sidebar pane,
 /// the hidden task/review/activity views, and the `swap-pane` layout — is tmux
 /// topology with no session analogue; standing those up for the session backend
 /// is the Phase 4 TUI shell's job (`rt-tui-shell`). So this path brings up the
@@ -1856,7 +1857,6 @@ fn ensure_orchestrator_session(
     // An OpenCode too old to drive is refused before anything starts, with the
     // same upgrade sentence a worker dispatch gives.
     workspace::require_opencode_supported(&shelbi_core::Host::Local, runner_spec)?;
-    let b = backend();
 
     // Claim the one-shot first-project greeting exactly as the tmux path does, so
     // the orchestrator's first turn gets the onboarding prompt. Re-armed below if
@@ -1902,7 +1902,7 @@ fn ensure_orchestrator_session(
     };
     let spec = orchestrator_session_spec(project_name, session, workdir, &launch);
 
-    if let Err(error) = b.spawn_orchestrator_session(spec) {
+    if let Err(error) = orchestrator_start::start(project_name, spec) {
         // Mirror the tmux split-failure path: restore the greeting the claim
         // consumed so a later launch still makes the promised first opening.
         if first_launch_repo.is_some() {

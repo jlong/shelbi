@@ -669,13 +669,6 @@ impl Backend {
             .name_wedged(&crate::session_process_backend::session_name(target))
     }
 
-    /// Spawn the orchestrator as a detached session process — the
-    /// session-backend branch of [`crate::ensure_dashboard`]
-    /// ([`crate::orchestrator_session_spec`] builds the spec).
-    pub fn spawn_orchestrator_session(&self, spec: SpawnSpec) -> Result<()> {
-        self.0.spawn_session(spec).map(|_| ())
-    }
-
     /// Spawn an arbitrary detached session process from a prepared spec — used
     /// for a user shell opened on an idle workspace.
     pub fn spawn_detached(&self, spec: SpawnSpec) -> Result<()> {

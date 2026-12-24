@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::{hub_socket_path, probe_daemon_hello, DaemonProbe};
 use crate::{OutsideCause, RecoveryState, SessionLostRecord};
-use shelbi_core::login_session::{self, Launched, LoginLaunch, SessionManager};
+use shelbi_core::login_session::{Launched, LoginLaunch, LoginSession, MacLoginSession, SessionManager};
 use shelbi_core::platform::{self, DetachedChild, LockKind};
 use shelbi_core::{Error, Result};
 
@@ -293,7 +293,7 @@ pub fn ensure_daemon_running_with(
     launcher: &DaemonLauncher,
     deadline: Duration,
 ) -> std::result::Result<(), DaemonStartError> {
-    ensure_daemon_running_in(launcher, deadline, MacLoginSession::if_used())
+    ensure_daemon_running_in(launcher, deadline, login_session_in_use())
 }
 
 /// [`ensure_daemon_running_with`] over an explicit view of the login session;
@@ -324,39 +324,13 @@ fn ensure_daemon_running_in(
     wait_for_socket(child, deadline)
 }
 
-/// The macOS login session as a daemon start sees it. A seam, so tests start
-/// daemons "over SSH" on any OS and never reach launchd.
-trait LoginSession {
-    /// The session this process is in.
-    fn manager(&self) -> SessionManager;
-    /// Whether this user is logged in at the screen.
-    fn user_at_screen(&self) -> bool;
-    /// Start a program in the login session at the screen.
-    fn launch(&self, what: &LoginLaunch) -> std::result::Result<Launched, String>;
-}
-
-struct MacLoginSession;
-
-impl MacLoginSession {
-    /// `None` off macOS, when the user opted out, and in a test binary.
-    fn if_used() -> Option<&'static dyn LoginSession> {
-        let used = cfg!(target_os = "macos")
-            && std::env::var_os(shelbi_core::session_health::DISABLE_ENV).is_none()
-            && !crate::root::in_test_binary();
-        used.then_some(&MacLoginSession)
-    }
-}
-
-impl LoginSession for MacLoginSession {
-    fn manager(&self) -> SessionManager {
-        login_session::session_manager()
-    }
-    fn user_at_screen(&self) -> bool {
-        login_session::user_at_screen()
-    }
-    fn launch(&self, what: &LoginLaunch) -> std::result::Result<Launched, String> {
-        login_session::launch(what)
-    }
+/// The macOS login session, for whatever starts a long-lived process to put it
+/// there. `None` off macOS, when the user opted out, and in a test binary.
+pub fn login_session_in_use() -> Option<&'static dyn LoginSession> {
+    let used = cfg!(target_os = "macos")
+        && std::env::var_os(shelbi_core::session_health::DISABLE_ENV).is_none()
+        && !crate::root::in_test_binary();
+    used.then_some(&MacLoginSession)
 }
 
 /// Whether a client in session `manager` should replace the daemon answering as

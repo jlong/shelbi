@@ -355,8 +355,15 @@ impl Drop for RelayProcess {
 /// The `shelbi session new …` argv the remote launcher runs. Mirrors the
 /// [`shelbi session new`](crate) CLI; the trailing child argv comes after `--`.
 fn remote_session_new_argv(bin: &str, spec: &SpawnSpec) -> Vec<String> {
+    let mut argv = vec![bin.to_string()];
+    argv.extend(session_new_args(spec));
+    argv
+}
+
+/// [`remote_session_new_argv`] without the program. It leaves out `spec.env` and
+/// `spec.pane`, which only split panes set.
+pub(crate) fn session_new_args(spec: &SpawnSpec) -> Vec<String> {
     let mut argv = vec![
-        bin.to_string(),
         "session".to_string(),
         "new".to_string(),
         "--name".to_string(),

@@ -655,10 +655,16 @@ impl SessionProcessBackend {
     pub(crate) fn spawn_session_to_attach(&self, spec: SpawnSpec) -> Result<()> {
         let name = spec.name.clone();
         self.spawn_session(spec)?;
-        wait_until_found(ATTACH_WAIT, ATTACH_POLL, || {
-            self.live_session_names(&Host::Local).is_ok_and(|names| names.iter().any(|n| n == &name))
-        });
+        self.wait_to_attach(&name);
         Ok(())
+    }
+
+    /// Wait a moment for the just-started session `name` to show up. Returns
+    /// whether it did.
+    pub(crate) fn wait_to_attach(&self, name: &str) -> bool {
+        wait_until_found(ATTACH_WAIT, ATTACH_POLL, || {
+            self.live_session_names(&Host::Local).is_ok_and(|names| names.iter().any(|n| n == name))
+        })
     }
 
     /// Wait up to `limit` for the live session `name` to bind its socket. A
