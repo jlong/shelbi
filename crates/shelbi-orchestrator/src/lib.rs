@@ -1820,6 +1820,27 @@ pub(crate) fn local_login_shell() -> String {
     }
 }
 
+/// What a local user shell runs (an idle workspace's, `shelbi open`): the
+/// interactive login shell, `[$SHELL, -l]`. On Windows it is the Default shell
+/// setting's shell ([`shelbi_state::shells::terminal_shell`]), the one the
+/// desktop's Open Shell runs, rather than the POSIX `sh` launch lines use. A
+/// saved shell that isn't installed falls back, the terminal says so, and the
+/// daemon log says so too.
+pub(crate) fn local_user_shell_argv() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let shell = shelbi_state::shells::terminal_shell();
+        if let Some(notice) = &shell.notice {
+            tracing::warn!(%notice, "default shell");
+        }
+        shell.argv()
+    }
+    #[cfg(not(windows))]
+    {
+        vec![local_login_shell(), "-l".to_string()]
+    }
+}
+
 /// [`posix_shell`](shelbi_core::platform::posix_shell) as a `&'static str`,
 /// for argv arrays.
 pub(crate) fn local_posix_sh() -> &'static str {

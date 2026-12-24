@@ -2240,7 +2240,6 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
         } else {
             machine.work_dir.clone()
         };
-        let shell = crate::local_login_shell();
         let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
         let spec = shelbi_session::SpawnSpec {
             env: Vec::new(),
@@ -2251,7 +2250,7 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
             rows,
             task: None,
             raw_output_log: false,
-            child_argv: vec![shell, "-l".to_string()],
+            child_argv: crate::local_user_shell_argv(),
         };
         backend().spawn_detached(spec)?;
     }

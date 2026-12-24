@@ -52,6 +52,14 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_tool: Option<ToolChoice>,
 
+    /// Windows only: the Default shell new terminals run, by id (`pwsh`,
+    /// `powershell`, `git-bash`, `cmd`, `wsl`; [`crate::shells::ShellKind`]).
+    /// Unset is `$SHELBI_SHELL`, else PowerShell 7, else Windows PowerShell.
+    /// Kept as written, so an id this build doesn't know still loads (and
+    /// falls back with a notice). Ignored on macOS and Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+
     /// The color theme as both clients shared it before each had its own
     /// (`theme: auto | dark | light`, top level). Only read now: a client
     /// whose own keys (`tui:` / `desktop:`, [`ThemeSetting`]) are both unset

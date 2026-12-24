@@ -558,6 +558,11 @@ pub struct DetectedTools {
     /// The difftool git is configured with (`diff.guitool`, else
     /// `diff.tool`), what `diff_tool: git` runs.
     pub git_difftool: Option<String>,
+    /// The shells installed (Windows only; the Default shell setting lists
+    /// them, [`crate::shells`]).
+    pub shells: Vec<crate::shells::InstalledShell>,
+    /// What an unset Default shell runs (Windows only).
+    pub default_shell: Option<PathBuf>,
 }
 
 /// `program` on `path_dirs`: the first executable file of that name.
@@ -793,6 +798,8 @@ pub fn detect_in(path_dirs: &[PathBuf], app_dirs: &[PathBuf]) -> DetectedTools {
         editors,
         diff_tools,
         git_difftool: None,
+        shells: Vec::new(),
+        default_shell: None,
     }
 }
 
@@ -880,6 +887,11 @@ pub fn refresh_detected_tools() -> DetectedTools {
     let path = login_path_dirs();
     let mut found = detect_in(&path, &app_dirs());
     found.git_difftool = git_global_difftool(&path);
+    if crate::shells::offers_setting() {
+        let places = crate::shells::ShellPlaces::from_env();
+        found.shells = crate::shells::detect_in(&places);
+        found.default_shell = Some(crate::shells::windows_default(std::env::var_os("SHELBI_SHELL").map(PathBuf::from), &places));
+    }
     *DETECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
     found
 }

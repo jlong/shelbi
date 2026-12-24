@@ -300,14 +300,15 @@ pub(crate) fn remote_user_shell_script(worktree: &Path, work_dir: &Path) -> Stri
 
 /// What a user shell runs, and where: `(cwd, argv)`. A local shell starts in
 /// the worktree (the machine's `work_dir` when the worktree is gone, as after a
-/// handoff) as a login shell of the daemon's `$SHELL`. A remote one can't test
+/// handoff) running `local_shell` (the daemon's `$SHELL -l`; on Windows the
+/// Default shell setting's shell, [`crate::local_user_shell_argv`]). A remote one can't test
 /// the remote filesystem from here, so it starts in `work_dir` and `cd`s into
 /// the worktree on the remote, then execs the *remote* login shell.
 fn user_shell_command(
     remote: bool,
     worktree: &Path,
     work_dir: &Path,
-    local_shell: &str,
+    local_shell: &[String],
     worktree_exists: bool,
 ) -> (std::path::PathBuf, Vec<String>) {
     if remote {
@@ -315,7 +316,7 @@ fn user_shell_command(
         (work_dir.to_path_buf(), vec!["sh".into(), "-c".into(), script])
     } else {
         let cwd = if worktree_exists { worktree } else { work_dir };
-        (cwd.to_path_buf(), vec![local_shell.to_string(), "-l".into()])
+        (cwd.to_path_buf(), local_shell.to_vec())
     }
 }
 
@@ -343,7 +344,7 @@ pub fn ensure_user_shell(project_name: &str, workspace: &str) -> Result<()> {
     }
     // The folder workspace of a project with No Git works in the folder.
     let worktree = shelbi_core::pool::workspace_dir(&project, machine, ws).cwd().to_path_buf();
-    let local_shell = crate::local_login_shell();
+    let local_shell = if host.is_ssh() { Vec::new() } else { crate::local_user_shell_argv() };
     let (cwd, child_argv) = user_shell_command(
         host.is_ssh(),
         &worktree,
@@ -523,16 +524,17 @@ mod tests {
     #[test]
     fn a_local_shell_starts_in_the_worktree_or_the_work_dir() {
         let (wt, wd) = (Path::new("/w/alpha"), Path::new("/w"));
-        let (cwd, argv) = user_shell_command(false, wt, wd, "/bin/zsh", true);
+        let zsh = vec!["/bin/zsh".to_string(), "-l".to_string()];
+        let (cwd, argv) = user_shell_command(false, wt, wd, &zsh, true);
         assert_eq!((cwd.as_path(), argv), (wt, vec!["/bin/zsh".to_string(), "-l".into()]));
-        let (cwd, _) = user_shell_command(false, wt, wd, "/bin/zsh", false);
+        let (cwd, _) = user_shell_command(false, wt, wd, &zsh, false);
         assert_eq!(cwd.as_path(), wd, "a pruned worktree falls back to work_dir");
     }
 
     #[test]
     fn a_remote_shell_cds_on_the_remote_and_runs_its_own_shell() {
         let (cwd, argv) =
-            user_shell_command(true, Path::new("/home/u/wt/a b"), Path::new("/home/u"), "/bin/zsh", false);
+            user_shell_command(true, Path::new("/home/u/wt/a b"), Path::new("/home/u"), &[], false);
         assert_eq!(cwd, Path::new("/home/u"));
         assert_eq!(argv[..2], ["sh".to_string(), "-c".to_string()]);
         assert_eq!(

@@ -103,6 +103,7 @@ pub mod supervision_status;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tailnet;
+pub mod shells;
 pub mod tools;
 pub mod tool_paths;
 pub mod tracker_config;

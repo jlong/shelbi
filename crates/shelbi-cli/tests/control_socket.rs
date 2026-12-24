@@ -548,6 +548,11 @@ fn the_daemon_starts_and_ends_a_workspaces_user_shell() {
     )
     .unwrap();
     // A plain `sh` as the login shell, so the test doesn't run the developer's.
+    // On Windows the workspace shell follows the Default shell setting (pwsh
+    // when unset), so pick Git Bash there: that runs the setting end to end,
+    // and `pwd` prints one plain line to match.
+    #[cfg(not(unix))]
+    std::fs::write(home.path.join("config.yaml"), "shell: git-bash\n").unwrap();
     home.start_daemon_with(&[("SHELL", "/bin/sh")]);
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
