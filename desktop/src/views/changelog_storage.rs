@@ -513,6 +513,11 @@ impl ChangelogSettingsPage {
         }
     }
 
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
     /// Read the page again when next drawn. A test's page reads nothing
     /// unless told to.
     pub fn reload_when_drawn(&mut self) {

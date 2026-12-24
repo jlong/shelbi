@@ -701,7 +701,7 @@ impl Slider {
             big_step,
             unit,
             disabled: false,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             track: Rc::default(),
             dragging: false,
         }

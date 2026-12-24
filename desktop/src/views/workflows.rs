@@ -266,6 +266,11 @@ impl WorkflowsPage {
         .detach();
     }
 
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
     /// Re-read the files when next drawn, to pick up hand edits (the page
     /// was shown again). A test's page reads no disk unless told to.
     pub fn reload_when_drawn(&mut self) {

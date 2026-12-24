@@ -122,6 +122,13 @@ exactly one is on `canvas`. There is no ring and no scrim.
   once a frame whether the nav has the keys; if not, they are the focused
   pane's. `Surfaces` turns that into a theme per region. Nothing else
   decides a surface.
+- **Settings** has two regions, its sidebar and its page. The page has a
+  focus handle that covers it (`src/views/settings_focus.rs`): a press
+  anywhere on it, or Ctrl+L, gives it the keys, and it keeps them when a
+  control on it lets them go or goes away. The sidebar has them while they
+  are on the window itself. Whichever was lit last gets them back when a
+  menu, a dialog or the palette closes, or when nothing has them. The
+  workflow and agent editors take the whole window, so neither applies.
 - **Views don't ask.** The window draws a region `surface::on` its theme, and
   `Theme::of(cx)` answers with that one while it does, so a view paints
   `theme.canvas` (or `theme.sidebar` in the nav) as ever and lands on the

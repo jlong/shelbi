@@ -116,6 +116,8 @@
 //! (`Plans/tracker-per-workflow.md` D3, D16): the workflows list's Linear
 //! column, the editor's Track in Linear switch with its note, and the board's
 //! tracked cards (`SHELBI_VISUAL_ONLY=tracked`, with the issues frames).
+//! `state-settings-focus-sidebar` and `-page` are General with the keyboard
+//! on each side (`SHELBI_VISUAL_ONLY=settings-focus` renders just those).
 //! `state-settings-narrow-<page>` is every Settings page in a 940pt window
 //! (`SHELBI_VISUAL_ONLY=settings-narrow`), saved at that width; Terminal's
 //! states are there too (`state-settings-narrow-terminal-scrolled`,
@@ -3628,6 +3630,7 @@ impl Run {
                 .unwrap();
             self.save(handle, screen);
         }
+        self.settings_focus();
         self.settings_general_states();
         self.settings_tailscale();
         self.settings_tailscale_ssh();
@@ -3648,6 +3651,24 @@ impl Run {
         self.settings_controls();
         self.settings_narrow();
         self.components();
+    }
+
+    /// `state-settings-focus-{sidebar,page}`: which side of Settings has the
+    /// keyboard, on General. Checked by eye.
+    fn settings_focus(&mut self) {
+        for side in ["sidebar", "page"] {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_open_settings(crate::views::settings_nav::SettingsPage::General, window, cx)
+                })
+                .unwrap();
+            self.settle(handle);
+            if side == "page" {
+                handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_settings_page(window, cx)).unwrap();
+            }
+            self.save(handle, &format!("state-settings-focus-{side}"));
+        }
     }
 
     /// `state-settings-narrow-<page>`: every Settings page in a 940pt
@@ -6968,6 +6989,10 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-focus") {
+            self.settings_focus();
+            return;
+        }
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-narrow") {
             self.settings_narrow();
             return;

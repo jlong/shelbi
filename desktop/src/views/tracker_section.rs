@@ -229,9 +229,9 @@ impl TrackerSection {
             selects,
             repo_input,
             label_input,
-            starter_focus: cx.focus_handle(),
-            choices_focus: cx.focus_handle(),
-            rule_focus: [cx.focus_handle(), cx.focus_handle()],
+            starter_focus: cx.focus_handle().tab_stop(true),
+            choices_focus: cx.focus_handle().tab_stop(true),
+            rule_focus: [cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true)],
             skeleton: cx.new(ui::Skeleton::new),
             page: PageInfo::default(),
             menu_open: false,
@@ -263,6 +263,11 @@ impl TrackerSection {
         self.repo_input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
         self.form.set_repo(&text);
         cx.notify();
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
     }
 
     /// Show the page scrolled so the Board rules card leads (the visual

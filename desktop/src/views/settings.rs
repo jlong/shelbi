@@ -147,6 +147,8 @@ use crate::theme::contrast::{self, CONTRAST_RANGE};
 use crate::theme::Theme;
 
 // Each page with its own render code: the view routes to it.
+#[path = "settings_focus.rs"]
+mod focus;
 #[path = "settings_general.rs"]
 mod general;
 #[path = "settings_tailscale_ssh.rs"]
@@ -397,8 +399,8 @@ pub enum SettingsEvent {
     /// `keys.yaml` was written (the Keybindings page), giving these merged
     /// keymaps.
     KeysSaved(Box<shelbi_state::keymap::Keymaps>),
-    /// The page hands the keys back to the settings sidebar (Esc in an empty
-    /// search).
+    /// A control on the page gave up the keys (Esc in an empty search): the
+    /// page has them now.
     Leave,
     /// Open workflow `name`'s editor (Settings ▸ Workflows' edit button, a
     /// row's click, a workflow just created).
@@ -448,6 +450,8 @@ pub struct SettingsView {
     project: ProjectHandle,
     /// The page shown.
     page: SettingsPage,
+    /// Where the keyboard is on it.
+    focus: focus::PageFocus,
     /// The segmented controls, measured for their selection's slide.
     theme_track: SharedTrack,
     scrollbar_track: SharedTrack,
@@ -702,13 +706,14 @@ impl SettingsView {
         let mut view = SettingsView {
             project: handle.clone(),
             page: SettingsPage::default(),
+            focus: focus::PageFocus::new(cx),
             font_family,
             font_size: DEFAULT_SIZE,
             font_size_input,
             cli_path: String::new(),
             theme: ThemeSetting::default(),
             gallery: Gallery::default(),
-            gallery_focus: cx.focus_handle(),
+            gallery_focus: cx.focus_handle().tab_stop(true),
             gallery_width: Rc::new(Cell::new(0.0)),
             translucency: initial,
             opacity_slider,
@@ -726,7 +731,7 @@ impl SettingsView {
             command_input,
             app_icons: AppIcons::new(),
             tailscale: Watch::default(),
-            tailscale_focus: cx.focus_handle(),
+            tailscale_focus: cx.focus_handle().tab_stop(true),
             ssh: tailscale_ssh::SshPart::new(cx),
             tag_input,
             tag_shown: String::new(),
@@ -760,9 +765,9 @@ impl SettingsView {
             save_indicator: cx.new(SaveIndicator::new),
             refused: None,
             last_tool: None,
-            notify_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            notify_focus: [cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true)],
             restore_session: true,
-            restore_focus: cx.focus_handle(),
+            restore_focus: cx.focus_handle().tab_stop(true),
             general_menu: false,
             general_menu_anchor: Default::default(),
             _subscriptions: subscriptions,
@@ -1163,6 +1168,18 @@ impl SettingsView {
                 _ => {}
             }
             self.page = page;
+            // These start from the top each time they show; the others keep
+            // their place.
+            if matches!(
+                page,
+                SettingsPage::Agents
+                    | SettingsPage::Workspaces
+                    | SettingsPage::Orchestrator
+                    | SettingsPage::Navigation
+                    | SettingsPage::Properties
+            ) {
+                self.page_scroll(cx).set_offset(gpui::Point::default());
+            }
             self.look_for_tailscale(cx);
             cx.notify();
         }
@@ -2325,6 +2342,7 @@ impl Render for SettingsView {
         if let Some((editor, _)) = &self.agent_editor {
             return div().size_full().child(editor.clone()).into_any_element();
         }
+        self.focus.drawing(self.page);
         // The segmented controls' selections slide to a new choice.
         let now = Instant::now();
         let mode = self.theme_mode(cx);

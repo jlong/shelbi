@@ -2174,6 +2174,9 @@ impl ShelbiWindow {
         this._subscriptions.push(cx.observe_window_display(window, |this, window, cx| {
             this.record_frame(window, cx);
         }));
+        // What had the keyboard went away, or let it go: the next frame gives
+        // it back to its region (`sync_surfaces`).
+        this._subscriptions.push(cx.on_focus_lost(window, |_, _, cx| cx.notify()));
         this._subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.active = window.is_window_active();
             if this.active {
@@ -5706,6 +5709,7 @@ impl ShelbiWindow {
     fn edit_workflow(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(test)]
         self.edited_workflows.push(name.clone());
+        self.focus_before_editor(window, cx);
         if let Route::Settings(view) = &self.route {
             view.update(cx, |v, cx| v.open_editor(&name, window, cx));
         }
@@ -5718,6 +5722,7 @@ impl ShelbiWindow {
     fn edit_agent(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(test)]
         self.edited_agents.push(name.clone());
+        self.focus_before_editor(window, cx);
         if let Route::Settings(view) = &self.route {
             view.update(cx, |v, cx| v.open_agent_editor(&name, window, cx));
         }
@@ -7343,6 +7348,10 @@ impl ShelbiWindow {
             }
             return;
         }
+        if matches!(self.route, Route::Settings(_)) {
+            self.focus_settings_side(window, cx);
+            return;
+        }
         if !matches!(self.route, Route::View) {
             self.focus_handle.focus(window, cx);
             return;
@@ -8178,10 +8187,7 @@ impl ShelbiWindow {
                 let sub = cx.subscribe_in(&view, window, |this, _, event: &SettingsEvent, window, cx| match event {
                     SettingsEvent::Saved => this.load_notify_prefs(cx),
                     SettingsEvent::KeysSaved(keymaps) => this.adopt_keymaps((**keymaps).clone(), cx),
-                    SettingsEvent::Leave => {
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    }
+                    SettingsEvent::Leave => this.focus_settings_page(window, cx),
                     SettingsEvent::EditWorkflow(name) => this.edit_workflow(name.clone(), window, cx),
                     SettingsEvent::EditAgent(name) => this.edit_agent(name.clone(), window, cx),
                     SettingsEvent::ShowPage(page) => this.show_settings_page(*page, cx),
@@ -8197,8 +8203,7 @@ impl ShelbiWindow {
                             let page = view.read(cx).page();
                             this.settings_nav.show(page);
                         }
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
+                        this.focus_after_editor(window, cx);
                     }
                 });
                 self._view_subscriptions.push(sub);
@@ -8208,6 +8213,8 @@ impl ShelbiWindow {
         self.sync_chat(window, cx);
         self.banner = None;
         self.client.focus_main();
+        // Its sidebar has the keys first, however it was opened.
+        self.light_settings_sidebar();
         if self.chooser {
             // Not to the shell or the launch screen it was opened over.
             self.focus_handle.focus(window, cx);
@@ -8244,8 +8251,8 @@ impl ShelbiWindow {
         cx.notify();
     }
 
-    /// A key for the settings sidebar (the window holds focus, no field
-    /// does): Esc leaves Settings, ↑ / ↓ (and the sidebar's other
+    /// A key for the settings sidebar (the window holds focus, the page
+    /// doesn't): Esc leaves Settings, ↑ / ↓ (and the sidebar's other
     /// bindings) move the selection, Enter opens it. Returns whether it was
     /// one.
     fn settings_key(&mut self, chord: shelbi_state::keymap::KeyChord, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -9575,6 +9582,9 @@ impl ShelbiWindow {
             }
         } else if !self.collapsed {
             self.client.focus_sidebar();
+            if self.column.target() == Occupant::Settings {
+                self.light_settings_sidebar();
+            }
             // Take keys back from a main view that holds focus.
             self.focus_handle.focus(window, cx);
         }
@@ -9585,7 +9595,11 @@ impl ShelbiWindow {
     fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(window, cx);
         self.client.focus_main();
-        self.focus_main_view(window, cx);
+        match self.settings_page(cx) {
+            // The page, whichever side had the keys.
+            Some(view) => view.update(cx, |v, cx| v.focus_control(window, cx)),
+            None => self.focus_main_view(window, cx),
+        }
         cx.notify();
     }
 
@@ -9789,7 +9803,12 @@ impl ShelbiWindow {
             return;
         }
         if settings_alone {
-            if self.focus_handle.is_focused(window) && self.settings_key(chord, window, cx) {
+            // Ctrl+H and Ctrl+L (Linux's Ctrl+Shift+H too), as below.
+            let side = match crate::keys::focus_sidebar_chord() == Some(chord) {
+                true => Some(shelbi_app::panes::Direction::Left),
+                false => self.keymaps.global.dispatch(chord).and_then(shelbi_app::panes::focus_keys::direction),
+            };
+            if side.is_some_and(|dir| self.focus_key(dir, window, cx)) || self.settings_side_key(chord, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -9859,9 +9878,9 @@ impl ShelbiWindow {
             | None => {}
         }
         if matches!(self.route, Route::Settings(_)) {
-            // The settings sidebar's keys, while no field on the page has
-            // focus (a typed `j` is the field's).
-            if self.focus_handle.is_focused(window) && self.settings_key(chord, window, cx) {
+            // The settings sidebar's keys, or the page's while it or a
+            // control on it has the focus (a typed `j` is a field's).
+            if self.settings_side_key(chord, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -9912,7 +9931,23 @@ impl ShelbiWindow {
             (self.detail_over.is_some() && v.is_floating()) || (!board_shown && v.closing_over())
         });
         let body = match &self.route {
-            Route::Settings(view) => div().size_full().child(view.clone()).into_any_element(),
+            // An editor in the page's place works from the window's focus.
+            Route::Settings(view) if view.read(cx).editing() => div().size_full().child(view.clone()).into_any_element(),
+            Route::Settings(view) => div()
+                .id("settings-page")
+                .relative()
+                .size_full()
+                // The page's own focus covers it: a press on it that no
+                // control takes gives it the keys.
+                .track_focus(&gpui::Focusable::focus_handle(view.read(cx), cx))
+                .child(view.clone())
+                // What hides the page under it from the mouse (the search
+                // pinned to its top, the form bar, a disabled control) is
+                // the page too.
+                .child(div().absolute().inset_0().on_any_mouse_down(cx.listener(|_, _, window, cx| {
+                    cx.defer_in(window, |this, window, cx| this.pressed_settings_page(window, cx));
+                })))
+                .into_any_element(),
             Route::Result => div()
                 .flex()
                 .flex_1()
@@ -10582,7 +10617,12 @@ impl ShelbiWindow {
             });
             // The settings sidebar is a sidebar: it hides with the app's.
             let settings = frame.settings.filter(|_| reveal.position > 0.0).map(|l| {
-                layer("column-settings", l).child(settings_nav::render(
+                let layer = layer("column-settings", l).on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                    // Its rows, or anywhere else on it.
+                    this.light_settings_sidebar();
+                    this.focus_handle.focus(window, cx);
+                }));
+                layer.child(settings_nav::render(
                     self.settings_nav,
                     settings_chip.flatten(),
                     &self.settings_track,
@@ -10778,6 +10818,9 @@ impl ShelbiWindow {
                     this.drag_column(width, cx);
                 }
             }))
+            .when(self.settings_page(cx).is_some(), |d| {
+                d.on_any_mouse_down(cx.listener(|this, _, window, cx| this.pressed_beside_settings(window, cx)))
+            })
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -11390,6 +11433,12 @@ impl ShelbiWindow {
 
     pub(crate) fn offscreen_open_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(Some(page), window, cx);
+    }
+
+    /// Ctrl+L on Settings: its page has the keyboard.
+    #[cfg(feature = "visual-check")]
+    pub(crate) fn offscreen_focus_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_main(window, cx);
     }
 
     /// Open workflow `name` in the editor (Settings ▸ Workflows open).

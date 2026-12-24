@@ -227,7 +227,7 @@ impl TrackerSection {
         }
         let rows = self.board.list.rows();
         while self.board.focus.len() < rows.len() {
-            self.board.focus.push(cx.focus_handle());
+            self.board.focus.push(cx.focus_handle().tab_stop(true));
         }
         let saving = self.board.list.saving();
         let mut card = ui::card("board-rules", theme);

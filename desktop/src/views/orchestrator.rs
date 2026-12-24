@@ -36,7 +36,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, FocusHandle, Role, Task, Window};
+use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, FocusHandle, Role, ScrollHandle, Task, Window};
 use shelbi_app::settings::orchestrator::{
     self as orch, mode_label, OrchestratorForm, RestartStatus, SaveStatus, APPLIES_NOTE,
     EVENT_DELIVERY_HELP, EVENT_DELIVERY_LABEL, MODES, RESTARTED, RESTARTING_LABEL, RESTART_FAILED, RESTART_LABEL,
@@ -65,6 +65,8 @@ pub type Restarter = Arc<dyn Fn(&ProjectHandle) -> Result<(), String> + Send + S
 
 /// The Orchestrator page.
 pub struct OrchestratorPage {
+    /// The page's scroll.
+    scroll: ScrollHandle,
     form: OrchestratorForm,
     handle: ProjectHandle,
     restarter: Restarter,
@@ -94,12 +96,13 @@ pub fn mode_selector(mode: AwarenessMode) -> &'static str {
 impl OrchestratorPage {
     pub fn new(handle: &ProjectHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut page = OrchestratorPage {
+            scroll: ScrollHandle::new(),
             form: OrchestratorForm::default(),
             handle: handle.clone(),
             restarter: Arc::new(|handle: &ProjectHandle| orch::restart(handle.name(), Some(&handle.link))),
             save: cx.new(SaveIndicator::new),
             menu: FileMenu::default(),
-            modes_focus: cx.focus_handle(),
+            modes_focus: cx.focus_handle().tab_stop(true),
             restarted: false,
             restarted_timer: None,
             project_label: None,
@@ -132,6 +135,11 @@ impl OrchestratorPage {
         }
         self.form.load(config);
         cx.notify();
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
     }
 
     /// Re-read the config when next drawn (the page was shown again), and
@@ -376,6 +384,7 @@ impl Render for OrchestratorPage {
             self.load(window, cx);
         }
         let mut page = ui::page("settings-orchestrator", self.eyebrow(), SettingsPage::Orchestrator.label(), &theme)
+            .track_scroll(&self.scroll)
             .save_indicator(self.save.clone());
         if let Some(menu) = self.menu.render(
             "settings-orchestrator",

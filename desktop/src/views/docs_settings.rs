@@ -135,8 +135,8 @@ impl DocsSettingsPage {
             input,
             save: cx.new(SaveIndicator::new),
             skeleton: None,
-            source_focus: cx.focus_handle(),
-            auto_focus: cx.focus_handle(),
+            source_focus: cx.focus_handle().tab_stop(true),
+            auto_focus: cx.focus_handle().tab_stop(true),
             menu: FileMenu::default(),
             project_label: None,
             scroll: ScrollHandle::new(),
@@ -149,6 +149,11 @@ impl DocsSettingsPage {
             page.visit_page(window, cx);
         }
         page
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
     }
 
     /// Read the page again when next drawn (it was shown again). A test's
