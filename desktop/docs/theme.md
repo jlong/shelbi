@@ -46,16 +46,16 @@ swaps themes. Settings ▸ Appearance picks them
 ## The look
 
 **Dark.** The main surface is a deep blue-slate, `surface/background`
-`#1e2330`. The sidebar is a lighter tint of it (`#acb4cf` at 10% over the
-canvas, `#2c3140`). Cards on the Issues board are near black
+`#1e2330`. The window's background is a lighter tint of it (`#acb4cf` at 15%
+over the canvas, `#333948`). Cards on the Issues board are near black
 (`surface/depth-0`, `#020303`), so they read as wells cut into the canvas.
 Body text is `text/foreground` (`#f2f3f7` at 85%), titles `text/bold`
 (`#f2f3f7`, opaque), secondary text and icons `icon/primary`, quiet text
 `text/muted` (`#f2f3f7` at 55%). The accent (the selected nav icon) is cyan
 `#62cdf6`, as is the focus ring.
 
-**Light.** The main surface is white, the sidebar a light gray-blue tint
-(`#f3f4f8`), cards white with Figma's `shadow/raised card`. Text is near
+**Light.** The main surface is white, the window's background a light
+gray-blue tint (`#f3f4f8`), cards white with Figma's `shadow/raised card`. Text is near
 black (`#020303`) at 70% for body, opaque for titles, `#444c65` at 50% for
 quiet text. The accent is pink `#f21478`; the focus ring is `#31ade9`.
 
@@ -63,14 +63,56 @@ quiet text. The accent is pink `#f21478`; the focus ring is `#31ade9`.
 toolbar buttons) are fill only: `button/default/background`, a translucent
 slate (`#acb4cf` at 18% dark, 12% light) that tints whatever it sits on,
 with a hover and a pressed step (28% / 40% dark, 22% / 32% light). There are
-no control borders. The selected nav row is the canvas, lifted with
-`shadow/raised card` in Light (the Navigation component draws the dark chip
-flat); the selected segment is `surface/selection`.
+no control borders. The selected nav row and the selected tab are chips of
+the canvas, lifted with the drops of `shadow/raised card`; the selected
+segment is `surface/selection`.
+
+### The window
+
+One background, and one card on it (`src/theme/card.rs`; Figma `2977:33621`
+with one pane, `2980:34541` and `2980:34799` with two):
+
+```
+ ● ● ●   ( ● Shelbi )  ● ChartMe   +                          46pt title bar
+                                                              4
+ 8 ┌ nav 280 ──────┐ 8 ╭ main, focused: the card ───────╮ 8
+   │ (Orchestrator)│   │                                │
+   │  Issues       │   │                                │
+   │  ...          │   │                                │
+   └───────────────┘   ╰────────────────────────────────╯
+                                                              8
+```
+
+- **The background** (`sidebar`) is the title bar, the regions without the
+  focus and the gaps between them. Nothing draws a rule or a fill between
+  two of them.
+- **The card** is the region with the focus: `canvas`, 12pt corners, the
+  three drops of `shadow/raised card` (`style::raised_drops`). Every region
+  keeps its place whether it is the card or not, so the focus moves the card
+  and no content. Regions sit 8pt from the window's left, right and bottom
+  edges, 4pt under the title bar and 8pt from each other
+  (`card::EDGE`, `TOP`, `GAP`).
+- **Resizing**: the whole 8pt gap beside the nav, or between two panes,
+  takes the drag. A 2pt line in `icon` shows in its middle meanwhile.
+- **Its corners** are drawn, not clipped: gpui clips to rectangles.
+  `card::backdrop` paints the background and the card under the regions,
+  `card::here` in a region says it is the card, and `card::corners` paints
+  the background back over whatever reached past the corners. A band or a
+  panel with a fill of its own at a region's edge also rounds itself
+  (`card::Rounded`), for the glass, where nothing can be painted back.
+- **The title bar** (46pt) has no fill: 4pt of room, then a 42pt row that its
+  content and the traffic lights center on (`sidebar::TITLEBAR_*`). A tab is
+  a 34pt pill in a 42pt slot. The full-window editors (workflow, agent) and
+  the Acknowledgements, remote file and remote session windows use the same
+  title bar over one card.
+- **Notice bands** run along the foot of the main area's card and take its
+  corners. Under a split tab's panes, and across the window's foot, each is
+  a bar of its own with 12pt corners.
 
 ### The focused region
 
-Which part of a window has the keyboard shows in its background alone
-(`src/theme/surface.rs`). The regions are the nav (whatever the leading
+Which part of a window has the keyboard shows in which one is the card
+(`src/theme/surface.rs` decides, `src/theme/card.rs` draws). The regions are the nav (whatever the leading
 column holds: the sidebar, a review's or a workspace's panel, Settings'
 sidebar, the docs' tree) and the main area, or in a split tab each of its
 panes. The one with the focus is on `canvas`, every other on `sidebar`, so
@@ -87,7 +129,8 @@ exactly one is on `canvas`. There is no ring and no scrim.
   `cx.global::<Theme>()`, wherever something is drawn.
 - **What changes** in a region's theme (`Palette::placed`): its surface; what
   is worked out from it (`well`, the selected row's chip, the glass's
-  tints); a card or a textbox the new surface came too near; and a text,
+  tints); a card or a textbox the new surface came too near; the selected
+  row's and a pressed button's tints, thinner where loud text needs it; and a text,
   icon or edge role that would read worse there than on its own surface,
   moved just far enough to read as well. A terminal's default background
   and insets follow, its selection and search highlights are laid over the
@@ -105,8 +148,6 @@ exactly one is on `canvas`. There is no ring and no scrim.
   closer than that has its `sidebar` moved the least that gets there: away
   from the canvas the way it already was, or lighter than a canvas that is
   nearly black.
-- In a split tab the column's edge has a 1px `divider`, since the pane beside
-  it can be on the same surface.
 
 ## Figma tokens and roles
 
@@ -216,7 +257,7 @@ The Figma text styles, all Geist (`assets/fonts/geist/` bundles 400, 500,
 
 | Component | Shape |
 |---|---|
-| Corners | 8px (`rounded_lg`) on panel rows and surfaces; 12px on the board's cards; 6px (`NAV_RADIUS`) on the sidebar's rows and chip, buttons, dropdowns and segments (Figma's `6`); 8px on the sidebar's 32px toolbar buttons; 12px on the 32px icon buttons; 4px on keycaps and count badges |
+| Corners | 8px (`rounded_lg`) on panel rows and surfaces; 12px on the window's card and the board's cards; the leading column's single-line rows fully rounded (`ROW_RADIUS`) and its two-line rows 12px (`TALL_ROW_RADIUS`), the selected row's chip taking the shape of the row it is on as it slides (`row_radius`); tabs fully rounded; 6px (`NAV_RADIUS`) on buttons, dropdowns and segments (Figma's `6`); 8px on the sidebar's 32px toolbar buttons; 12px on the 32px icon buttons; 4px on keycaps and count badges |
 | Project switcher | The Navigation component's trigger: 28px, 8px across, 6px corners, the name (Base medium, `foreground`) and the up-down chevron in the muted color; clear at rest, the hover fill, pressed while open. Its menu (the component's open state, 2186:1692) floats 4px below: the `search` tint over the sidebar's color, 6px corners, 4px across and 8px down, no drop; the project list below; ↑↓ / Tab move, Enter picks, Esc or a click outside closes |
 | Project list | The switcher's menu and the palette's Projects column (`views/project_menu.rs`): a "Projects" heading (Base medium, `muted`), 26px rows 8px in with 4px gaps (Base, `foreground`): a 16px dot (filled `icon_green` while the project is open, a `gray` ring when it isn't, decided by `shelbi_app::command_model::project_rows`), the name, and a 16px heavy check in `gray` on the current project; an 8px-clear 1px `divider`; then "+ Add project" (a 16px plus in `gray`). No avatars |
 | Toolbar button | The sidebar's titlebar (Search, Toggle sidebar) and footer (Settings): 32px square, 8px corners, the 20px icon in `icon`, the hover fill fading in and a loud icon on hover |
@@ -388,11 +429,10 @@ the windows see-through. The opacity is applied when the theme resolves
   terminals' default background follows them (a program's own OSC 11
   background takes the opacity too); cells with a color of their own stay
   opaque, as in Ghostty.
-- **Each region is coated once.** The window shell, the column and the main
-  area (in a split tab each pane, and the main area under them nothing)
-  paint the surfaces; a view or panel that sits on the same surface
-  (Activity, the board, Settings, a terminal pane, the sidebar's panels)
-  paints `theme.nested(role)`, the role while opaque (where it still hides
+- **Each region is coated once.** `card::backdrop` paints both surfaces:
+  the background around the card, not under it, and the card, whose drops
+  show only below its foot. A view or panel on them (Activity, the board,
+  Settings, a terminal pane, the sidebar's panels) paints `theme.nested(role)`, the role while opaque (where it still hides
   what slides under it) and nothing while translucent. `well` is the glass
   inside its divider.
 - **Opaque fills on a surface become tints of the glass** (`src/theme/glass.rs`,
@@ -639,7 +679,7 @@ what it is for:
 
 | Class | Roles | Dark at 100 | Light at 100 |
 |---|---|---|---|
-| Surface | `canvas`, `sidebar`, `card`, `raised`, `well`, `textbox`, `keycap`, `nav_selected`, `workflow_badge`, `code_bg` | down to a black canvas, each keeping its contrast ratio to the canvas (`canvas` `#1e2330` → `#000000`, `sidebar` `#2c3140` → `#171a24`, `workflow_badge` `#3a4258` → `#292f40`; `card` and `textbox`, darker than the canvas, meet it at black) | up to 50% toward white (white stays white, and so does `sidebar` `#f3f4f8`: any lighter it would be too near the canvas to show the focus) |
+| Surface | `canvas`, `sidebar`, `card`, `raised`, `well`, `textbox`, `keycap`, `nav_selected`, `workflow_badge`, `code_bg` | down to a black canvas, each keeping its contrast ratio to the canvas (`canvas` `#1e2330` → `#000000`, `sidebar` `#333948` → `#20242f`, `workflow_badge` `#3a4258` → `#292f40`; `card` and `textbox`, darker than the canvas, meet it at black) | up to 50% toward white (white stays white, and so does `sidebar` `#f3f4f8`: any lighter it would be too near the canvas to show the focus) |
 | Text | `text_loud`, `foreground`, `gray`, `form_text`, `form_hint`, `muted`, `log_text`, `table_text`, `code_fg`, `icon`, `button_icon`, `dark_gray`, `workflow_badge_text`, `link_hover` | half toward white, and alpha half toward opaque (`muted` 55% → 78%) | half toward black, alpha half toward opaque (`muted` `#444c65` at 50% → `#222633` at 75%) |
 | Border | `divider`, `divider_strong`, `input_border`, `check_border`, `ring` | half toward white, alpha doubled (`divider` 10% → 20%) | half toward black, alpha doubled |
 | Hue | links, `accent`, the status icons and text, the log hues, focus rings, the colored button labels | a fifth toward white (hue kept) | a fifth toward black (hue kept) |
@@ -694,7 +734,7 @@ until a new role has its row here, with the values the palette really has.
 | Role | Dark | Light | Source, used for |
 |---|---|---|---|
 | `canvas` | `#1e2330` | `#ffffff` | `surface/background`: the main area, the terminal's background |
-| `sidebar` | `#2c3140` | `#f3f4f8` | Measured (the Navigation fill) in Dark; in Light the frames' `#f9f9fc` is too close to the canvas to show the focus, so `#acb4cf` at 15% over white: the leading column without the focus, and the main area and panes without it ([The focused region](#the-focused-region)) |
+| `sidebar` | `#333948` | `#f3f4f8` | `#acb4cf` at 15% over the canvas: the window's background, which the title bar, the gaps and every region without the focus show ([The focused region](#the-focused-region)) |
 | `card` | `#020303` | `#ffffff` | `surface/depth-0`: a board card |
 | `raised` | `#2c3140` | `#f9f9fc` | Measured (Command palette): the palette, menus, popovers, tooltips |
 | `well` | `#1e2330` | `#ffffff` | `surface/background`: the bootstrap screen's command box |
@@ -905,32 +945,35 @@ with its worst ratio. **Flagged for John.**
 
 | Theme | Pairing | Worst | Why |
 |---|---|---|---|
-| dark | muted on | 2.42 | `text/muted` (`#f2f3f7` at 55%): AA on the canvas (5.24) and the sidebar (4.72), 3.69 on a hovered row over the sidebar, 4.19 over the canvas. Section headers, branches, idle labels. 2.42 is an idle state on the selected Machines row (`surface/selection`), a row the frame doesn't draw selected |
-| dark | dark_gray on | 1.21 | `text/ansi_dark_gray` `#666666`: Activity's timestamps, 2.73 on the canvas, 2.26 on the sidebar, 3.60 on a card. 1.21 is the branch on the selected Machines row, as the frame draws it |
+| dark | muted on | 2.42 | `text/muted` (`#f2f3f7` at 55%): AA on the canvas (5.24), 4.37 on the sidebar, 3.47 on a hovered row over it, 4.19 over the canvas. Section headers, branches, idle labels. 2.42 is an idle state on the selected Machines row (`surface/selection`), a row the frame doesn't draw selected |
+| dark | dark_gray on | 1.21 | `text/ansi_dark_gray` `#666666`: Activity's timestamps, 2.73 on the canvas, 2.01 on the sidebar, 3.60 on a card. 1.21 is the branch on the selected Machines row, as the frame draws it |
 | dark | log_text on | 2.53 | The Activity frame's `text/gray` `#7b85a7`: the log's titles, 4.30 on the canvas, 2.96 on the selected row; the pickers' labels, 2.53 on their `search` fill |
-| dark | info on | 4.05 | `text/ansi_blue` `#5893d6` as the info color: AA on the canvas (4.90), 4.05 on the sidebar and raised surfaces |
-| dark | blue on | 3.76 | The same blue as `[ready]`: 4.05 on the sidebar, 3.76 on its chip tint |
-| dark | gray on background | 3.84 | `icon/primary`'s color (hotkeys) on a hovered row over the sidebar |
-| dark | gray on row_selected | 3.84 | The same on the selected row over the sidebar |
-| dark | magenta on | 3.64 | `text/ansi_magenta` `#d259d7` as `[review]`: AA on the canvas (4.60), 3.80 on the sidebar and raised surfaces, 3.64 on its (derived) chip tint |
-| dark | cyan on | 4.04 | `text/ansi_cyan` `#00a6b2` as a working actor: AA on the canvas (5.30), 4.38 on the sidebar and raised surfaces, 4.04 on its (derived) chip tint |
+| dark | info on | 3.60 | `text/ansi_blue` `#5893d6` as the info color: AA on the canvas (4.90), 4.05 on raised surfaces, 3.60 on the sidebar |
+| dark | blue on | 3.60 | The same blue as `[ready]`: 3.60 on the sidebar, 3.76 on its chip tint |
+| dark | gray on background | 3.53 | `icon/primary`'s color (hotkeys) on a hovered row over the sidebar |
+| dark | gray on row_selected | 3.53 | The same on the selected row over the sidebar |
+| dark | magenta on | 3.38 | `text/ansi_magenta` `#d259d7` as `[review]`: AA on the canvas (4.60), 3.80 on raised surfaces, 3.38 on the sidebar, 3.64 on its (derived) chip tint |
+| dark | cyan on | 3.90 | `text/ansi_cyan` `#00a6b2` as a working actor: AA on the canvas (5.30), 4.38 on raised surfaces, 3.90 on the sidebar, 4.04 on its (derived) chip tint |
 | dark | icon_red on pressed switcher | 2.74 | `icon/red` on the machine switcher's open pill (`surface/depth-20` over the tab bar): Figma's values. The dot isn't the only signal: the menu row and the button's label and tooltip say "can't connect" |
 | dark | red on red_tint | 4.39 | The Danger pink on its (derived) chip tint |
-| dark | text_loud on selection | 3.91 | `text/bold` `#f2f3f7` on the selected segment (`surface/selection`) over the sidebar; 4.27 on the canvas |
+| dark | text_loud on selection | 3.71 | `text/bold` `#f2f3f7` on the selected segment (`surface/selection`) over the sidebar; 4.27 on the canvas |
 | dark | theme_green on selection | 2.30 | The selected Machines row: `working` and `● reachable` in `other/green` |
 | dark | theme_cyan on selection | 1.60 | The same row: a review slot's `review` in `other/cyan`. The lowest pairing the desktop draws |
-| dark | success_label on hover button | 4.35 | `button/success/text` (`#86d580`) on the Success button hovered, over the sidebar |
-| dark | success_label on pressed button | 3.48 | The same on the Success button pressed (`button/success/background-active`, 40%): 3.94 over the canvas, 3.48 over the sidebar |
-| dark | error on rest button | 4.30 | `button/danger/text` on the Danger fill over the sidebar (AA over the canvas) |
-| dark | error on hover button | 3.94 | The same, hovered |
-| dark | error on pressed button | 3.45 | The same, pressed (`button/danger/background-active`, 40%): 3.85 over the canvas |
+| dark | success_label on hover button | 4.02 | `button/success/text` (`#86d580`) on the Success button hovered, over the sidebar |
+| dark | success_label on pressed button | 3.24 | The same on the Success button pressed (`button/success/background-active`, 40%): 3.94 over the canvas, 3.24 over the sidebar |
+| dark | red on sidebar | 4.25 | `icon/red`'s pink (`#ff66ab`) on the window's background, which `Slate/400` at 15% makes lighter than the 10% it was: a failed row's mark; AA on the canvas. An unfocused pane's red is moved to read as well as on the canvas |
+| dark | error on sidebar | 4.25 | The same pink as text there |
+| dark | danger_focus_ring on sidebar | 2.83 | `focus/danger/ring` `#f21478` around a focused Danger button there; the 4px glow widens it |
+| dark | error on rest button | 3.95 | `button/danger/text` on the Danger fill over the sidebar (AA over the canvas) |
+| dark | error on hover button | 3.64 | The same, hovered |
+| dark | error on pressed button | 3.25 | The same, pressed (`button/danger/background-active`, 40%): 3.85 over the canvas |
 | dark | input_border on | 1.76 | `stroke/dark` (`#acb4cf` at 30%) as a textbox's edge (Settings); the textbox also differs by its near-black well and its label |
 | dark | text_on_color on check_fill | 2.53 | The check mark (white) on the dark checked box (`#31ade9`), as the Settings frame draws it; the box itself is 6.19 on the canvas |
 | dark | check_border on | 1.37 | `checkbox/default/border` (`#acb4cf` at 20%) around an unchecked box's near-black well; the box also differs by its well and its label |
 | dark | table_text on | 1.30 | The Machines frame's `text/gray` `#7b85a7`: a row's runner and task, 4.30 on the canvas, 1.30 on the selected row (`surface/selection` over the canvas), as the frame draws it |
 | dark | form_hint on search box | 3.69 | `text/muted` (`#f2f3f7` at 55%) as the board search's `Search` placeholder, on the Searchbox fill over the toolbar band; AA on the band itself |
 | dark | select_label on | 3.98 | `button/select/text` (`Cyan/300`) on a set filter chip pressed (its menu open); AA at rest and hovered |
-| dark | primary_label on | 4.02 | `button/primary/text` (`Cyan/300`) on the Primary button pressed over the sidebar or a dialog; AA at rest and hovered |
+| dark | primary_label on | 3.75 | `button/primary/text` (`Cyan/300`) on the Primary button pressed over the sidebar or a dialog; AA at rest and hovered |
 | light | muted on | 2.20 | `text/muted` (`#444c65` at 50%): 2.46 on white, 2.37 on the sidebar, 2.20 on the selected row over it. Also the terminal's dim text (2.46) |
 | light | gray on | 2.33 | `icon/primary`'s color (`#7b85a7` at 90%): 3.12 on white, 2.88 on the sidebar; hotkeys, keycaps, secondary text |
 | light | log_text on | 2.80 | The same `#7b85a7` in Light: 3.65 on white, 2.80 on the selected row |

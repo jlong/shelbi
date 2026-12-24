@@ -151,6 +151,7 @@ use crate::menus;
 use crate::notify;
 use crate::projects::{self, Catalog, ProjectEntry};
 use crate::refresh::{ControlWatcher, DaemonLink, FeedEvent, SessionNoticeKind};
+use crate::theme::card::{self, BandShape, Rounded};
 use crate::theme::motion::{SharedTrack, SlideTrack};
 use crate::theme::style;
 use crate::theme::surface::{self, Surfaces};
@@ -198,9 +199,7 @@ const STARTUP_STATUS: &str = "Starting the orchestrator…";
 const CLIENT_QUIT_LABEL: &str = "Quit (agents keep running)";
 /// How far a new window sits off the one it was opened from.
 const CASCADE: f32 = 28.0;
-/// How wide the column edge's grab room is: the column's last five points
-/// (the Review rule's own point and the column's last four). The task pane's
-/// left edge takes the same room.
+/// How wide the grab room along the task pane's left edge is.
 pub(crate) const RESIZE_GRAB: f32 = 5.0;
 /// The title of a window with no project (the empty-state chooser).
 const CHOOSER_TITLE: &str = "Shelbi";
@@ -7696,7 +7695,7 @@ impl ShelbiWindow {
 
     /// The empty-state chooser: no project is open in this window. Every
     /// project (the catalog's), and Add Project.
-    fn render_chooser(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_chooser(&self, top_row: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let projects = self.switcher_rows(cx);
         let add_ix = projects.len();
         let rows = projects.iter().enumerate().map(|(ix, p)| {
@@ -7717,23 +7716,28 @@ impl ShelbiWindow {
             .child(heroicon(icons::PLUS).text_color(theme.icon))
             .child("Add Project…")
             .on_click(cx.listener(|this, _, window, cx| this.run(CommandKind::AddProject, window, cx)));
-        // No titlebar row here: the window's top strip, beside the traffic
-        // lights and across to Windows' own buttons, moves the window (it
-        // owns its titlebar drag).
-        let drag = crate::elements::window_drag::region("chooser-drag")
-            .debug_selector(|| "chooser-drag".into())
-            .absolute()
-            .top_0()
-            .left_0()
-            .right(px(sidebar::WINDOW_CONTROLS_W))
-            .h(px(sidebar::TITLEBAR_H));
+        // With no tab bar the window's top strip, beside the traffic lights
+        // and across to Windows' own buttons, moves the window (it owns its
+        // titlebar drag).
+        let drag = top_row.then(|| {
+            crate::elements::window_drag::region("chooser-drag")
+                .debug_selector(|| "chooser-drag".into())
+                .flex_none()
+                // Out of the regions' margins, to the window's edges.
+                .mt(px(-card::TOP))
+                .mb(px(card::TOP))
+                .ml(px(-card::EDGE))
+                .mr(px(sidebar::WINDOW_CONTROLS_W - card::EDGE))
+                .h(px(sidebar::TITLEBAR_H))
+        });
         div()
             .id("chooser")
             .debug_selector(|| "chooser".into())
-            .relative()
+            .flex()
+            .flex_col()
             .size_full()
-            .bg(theme.canvas)
-            .child(
+            .children(drag)
+            .child(div().relative().flex_1().min_h_0().child(card::here()).child(
                 div()
                     .id("chooser-scroll")
                     .flex()
@@ -7742,8 +7746,6 @@ impl ShelbiWindow {
                     .justify_center()
                     .size_full()
                     .p_8()
-                    // The content stays clear of the drag strip.
-                    .pt(px(sidebar::TITLEBAR_H))
                     .overflow_y_scroll()
                     .child(
                         div()
@@ -7760,8 +7762,7 @@ impl ShelbiWindow {
                             )
                             .child(div().flex().flex_col().gap_1().children(rows).child(add)),
                     ),
-            )
-            .child(drag)
+            ))
             .into_any_element()
     }
 
@@ -9951,77 +9952,84 @@ impl ShelbiWindow {
             Some(set) => crate::panes::render::render(set, &self.shown_id(), body, surfaces, cx.background_executor().now(), cx),
             None => body,
         };
-        // A band along the foot of the main area, tinted by what it says.
-        let notice = |text: SharedString, hue: Hue| {
+        // The notices along the foot, under the screen: the session lost,
+        // a newer release, the status, the banner and the review decisions.
+        // A band is tinted by what it says, and shaped by where it is: in
+        // the card, or under a split tab's panes.
+        let laid_out = self.panes_lay_out();
+        let update = cx.try_global::<UpdateState>().and_then(|u| u.visible().cloned());
+        let decisions = self.decisions.notices();
+        let count = [self.model.session_lost.is_some(), update.is_some(), self.status.is_some(), self.banner.is_some()]
+            .into_iter()
+            .filter(|shown| *shown)
+            .count()
+            + decisions.len();
+        let shape = |ix: usize| match (laid_out, ix + 1 == count) {
+            (true, _) => BandShape::Lone,
+            (false, true) => BandShape::Foot,
+            (false, false) => BandShape::Plain,
+        };
+        let notice = |text: SharedString, hue: Hue, ix: usize| {
             style::notice_band(theme.opaque().hue(hue).1, theme)
+                .band(shape(ix))
                 .child(div().min_w_0().child(text))
         };
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            // A flex item defaults to its content's width; the board's columns
-            // must scroll inside the main area, not widen it.
-            .min_w_0()
-            .overflow_hidden()
-            .h_full()
-            // A split tab's panes are each on their own surface.
-            .when(!self.panes_lay_out(), |main| main.bg(theme.canvas))
-            .child(body)
-            // The notices along the foot, under the screen: the session lost,
-            // a newer release, the status, the banner and the review
-            // decisions.
-            .when_some(self.model.session_lost.clone(), |main, lost| {
-                main.child(notice(lost.into(), Hue::Red))
-            })
-            // A newer release (platform::update).
-            .when_some(
-                cx.try_global::<UpdateState>()
-                    .and_then(|u| u.visible().cloned()),
-                |main, update| {
-                    main.child(update_view::render_update_bar(&update, theme, |_, cx| {
-                        cx.global_mut::<UpdateState>().dismissed = true;
-                        cx.refresh_windows();
-                    }))
-                },
-            )
-            .when_some(self.status.clone(), |main, status| {
-                main.child(notice(status, Hue::Neutral))
-            })
-            .when_some(self.banner.clone(), |main, message| {
-                main.child(
-                    notice(message, Hue::Yellow).debug_selector(|| "banner".into()).child(
-                        style::band_icon_button("dismiss-banner", icons::X_MARK, theme)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.banner = None;
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
-            // The review decisions on their way, and the ones refused: a
-            // refused review reopens from here, loaded on its slot as it was.
-            .children(self.decisions.notices().iter().map(|n| {
-                let task = n.task.clone();
-                let selector = format!("decision-notice-{task}");
-                let Some(error) = &n.failure else {
-                    return notice(n.decision.working(&task).into(), Hue::Neutral)
+        let mut bands: Vec<gpui::AnyElement> = Vec::with_capacity(count);
+        if let Some(lost) = self.model.session_lost.clone() {
+            bands.push(notice(lost.into(), Hue::Red, bands.len()).into_any_element());
+        }
+        // A newer release (platform::update).
+        if let Some(update) = update {
+            bands.push(update_view::render_update_bar(&update, shape(bands.len()), theme, |_, cx| {
+                cx.global_mut::<UpdateState>().dismissed = true;
+                cx.refresh_windows();
+            }));
+        }
+        if let Some(status) = self.status.clone() {
+            bands.push(notice(status, Hue::Neutral, bands.len()).into_any_element());
+        }
+        if let Some(message) = self.banner.clone() {
+            bands.push(
+                notice(message, Hue::Yellow, bands.len())
+                    .debug_selector(|| "banner".into())
+                    .child(style::band_icon_button("dismiss-banner", icons::X_MARK, theme).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.banner = None;
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element(),
+            );
+        }
+        // The review decisions on their way, and the ones refused: a
+        // refused review reopens from here, loaded on its slot as it was.
+        for n in decisions.iter() {
+            let ix = bands.len();
+            let task = n.task.clone();
+            let selector = format!("decision-notice-{task}");
+            let Some(error) = &n.failure else {
+                bands.push(
+                    notice(n.decision.working(&task).into(), Hue::Neutral, ix)
                         .debug_selector(move || selector)
-                        .into_any_element();
-                };
-                let line = n.decision.failed_on(&task, error);
-                let reopen = {
-                    let task = task.clone();
-                    style::xsmall_button(format!("reopen-review-{task}"), "Reopen", theme).on_click(cx.listener(
-                        move |this, _, window, cx| this.perform(HostCall::LoadReview(task.clone()), window, cx),
-                    ))
-                };
-                let dismiss = style::band_icon_button(format!("dismiss-decision-{task}"), icons::X_MARK, theme)
-                .on_click(cx.listener(move |this, _, _, cx| {
+                        .into_any_element(),
+                );
+                continue;
+            };
+            let line = n.decision.failed_on(&task, error);
+            let reopen = {
+                let task = task.clone();
+                style::xsmall_button(format!("reopen-review-{task}"), "Reopen", theme).on_click(cx.listener(
+                    move |this, _, window, cx| this.perform(HostCall::LoadReview(task.clone()), window, cx),
+                ))
+            };
+            let dismiss = style::band_icon_button(format!("dismiss-decision-{task}"), icons::X_MARK, theme).on_click(
+                cx.listener(move |this, _, _, cx| {
                     this.decisions.dismiss(&task);
                     cx.notify();
-                }));
-                notice(line.into(), Hue::Yellow)
+                }),
+            );
+            bands.push(
+                notice(line.into(), Hue::Yellow, ix)
                     .debug_selector(move || selector)
                     .child(
                         div()
@@ -10034,14 +10042,34 @@ impl ShelbiWindow {
                             .child(style::band_button(reopen, theme))
                             .child(dismiss),
                     )
-                    .into_any_element()
-            }))
+                    .into_any_element(),
+            );
+        }
+        // The main area is the window's card while it has the keyboard and
+        // one pane (a split tab's panes each say for themselves, and a
+        // full-window editor has a titlebar over its card).
+        let is_card = !laid_out && !self.editing_workflow(cx) && surfaces.pane_is_card(true);
+        div()
+            .debug_selector(|| "main-area".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            // A flex item defaults to its content's width; the board's columns
+            // must scroll inside the main area, not widen it.
+            .min_w_0()
+            .overflow_hidden()
+            .h_full()
+            .when(laid_out, |main| main.gap(px(card::GAP)))
+            .when(is_card, |main| main.child(card::here()))
+            .child(body)
+            .children(bands)
             // The task detail over the Review or Workspace screen: the board
             // draws it, sized to the main area as it is over the board.
-            .when_some(detail_over, |main, issues| main.relative().child(issues))
+            .when_some(detail_over, |main, issues| main.child(issues))
             // The toast floats over all of it, painted only.
             .when_some(self.toast_showing(cx), |main, toast| {
-                main.relative().child(crate::views::toast::render(&toast, theme))
+                main.child(crate::views::toast::render(&toast, theme))
             })
     }
 
@@ -10544,21 +10572,27 @@ impl ShelbiWindow {
                 .zip(self.docs.clone())
                 .map(|(l, docs)| layer("column-docs", l).child(docs));
             div()
-                .id("leading-column")
-                .debug_selector(|| "leading-column".into())
+                .id("leading-room")
+                .debug_selector(|| "leading-room".into())
                 .relative()
                 .flex_none()
-                .w(px(place.visible))
+                // From the window's edge to the main area: what it holds
+                // slides out past the edge, the gap closing with it.
+                .w(px(place.main_left()))
                 .h_full()
                 .overflow_hidden()
-                .bg(theme.sidebar)
                 .child(
                     div()
+                        .debug_selector(|| "leading-column".into())
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(px(place.offset))
-                        .w(px(width))
+                        .left(px(card::EDGE + place.offset))
+                        // The region's width; what it holds is laid out at
+                        // the width it is headed for.
+                        .w(px(place.visible - place.offset))
+                        .overflow_hidden()
+                        .when(surfaces.nav_is_card(), |d| d.child(card::here()))
                         .children(sidebar)
                         .children(review)
                         .children(workspace)
@@ -10566,51 +10600,35 @@ impl ShelbiWindow {
                         .children(docs),
                 )
         }));
-        let divider_color = if self.dragging {
-            theme.icon
-        } else {
-            theme.divider
-        };
-        // Only the Review frames draw the column's 1pt rule (the reviewer
-        // starts at x 281); every other frame puts the main area right
-        // after the column at x 280, the fill change the only edge.
-        let rule = self.column.target() == Occupant::Review;
-        // In a split tab the pane beside the column can be on its surface
-        // too, with no fill change between them: a rule over the column's
-        // edge (it takes no room, so nothing moves as the focus does).
-        let edge = !rule && self.panes_lay_out();
         let main_theme = *surfaces.pane(self.main_has_pane_focus());
         // Where the main area starts: a machine dialog centers over it.
-        let main_left = placement.map_or(0.0, |p| p.visible + if rule { 1.0 } else { 0.0 });
+        let main_left = placement.map_or(card::EDGE, |p| p.main_left());
         let handle = column_shown.then(|| {
-            // The column's right edge: the rule (in the layout, when shown)
-            // or nothing, with the grab room laid over the column's edge.
-            // It resizes whichever panel the column shows. A drag lights the
-            // edge either way.
-            div()
-                .relative()
-                .w(px(if rule { 1.0 } else { 0.0 }))
-                .h_full()
-                .flex_none()
-                // The rule over the canvas (which the window no longer
-                // paints under it while translucent).
-                .when(rule, |d| {
-                    d.bg(main_theme.canvas)
-                        .child(div().absolute().top_0().bottom_0().left_0().w(px(1.0)).bg(divider_color))
-                })
-                .when(edge || (!rule && self.dragging), |d| {
-                    d.child(div().absolute().top_0().bottom_0().left(px(-1.0)).w(px(1.0)).bg(divider_color))
-                })
-                .child(
+            // The gap beside the column: nothing is drawn in it, all of it
+            // resizes whichever panel the column shows, and a drag lights a
+            // line in the middle of it.
+            div().relative().w_0().h_full().flex_none().child(
                 div()
                     .id("sidebar-resize")
                     .debug_selector(|| "sidebar-resize".into())
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .right_0()
-                    .w(px(RESIZE_GRAB))
+                    .left(px(-card::GAP))
+                    .w(px(card::GAP))
+                    .flex()
+                    .justify_center()
                     .cursor(CursorStyle::ResizeLeftRight)
+                    .when(self.dragging, |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "sidebar-resize-lit".into())
+                                .w(px(card::DRAG_LINE))
+                                .h_full()
+                                .rounded_full()
+                                .bg(theme.icon),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -10743,9 +10761,11 @@ impl ShelbiWindow {
             .w_full()
             .font_family("Geist")
             .type_style(Type::Base)
-            // Under the column and the main area, which paint the window's
-            // two surfaces: translucent, it paints nothing.
-            .bg(theme.nested(theme.canvas));
+            // The regions' place in the window; the backdrop under them
+            // paints it. A full-window editor places its own.
+            .when(!editing_workflow, |d| {
+                d.pt(px(card::TOP)).pr(px(card::EDGE)).pb(px(card::EDGE)).when(!column_shown, |d| d.pl(px(card::EDGE)))
+            });
         // Pane layouts whose save is due are written.
         self.poll_pane_saves(cx);
         let shell = if self.settings_alone() {
@@ -10759,6 +10779,7 @@ impl ShelbiWindow {
             shell.child(
                 div()
                     .debug_selector(|| "new-tab".into())
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -10782,12 +10803,13 @@ impl ShelbiWindow {
             shell.child(
                 div()
                     .debug_selector(|| "shell-tab".into())
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    // Its panes are each on their own surface.
-                    .when(!laid_out, |d| d.bg(theme.canvas))
+                    // Its panes say which of them is the card.
+                    .when(!laid_out, |d| d.child(card::here()))
                     .children(panes),
             )
         } else if let Some(screen) = self.machine_screen(cx) {
@@ -10814,9 +10836,19 @@ impl ShelbiWindow {
             let screen = boot_view::render_machine_screen(&screen, &theme, move |click, window, cx| {
                 let _ = weak.update(cx, |this, cx| this.machine_click(click, window, cx));
             });
-            shell.child(div().debug_selector(|| "remote-tab".into()).flex().flex_1().min_w_0().h_full().child(screen))
+            shell.child(
+                div()
+                    .debug_selector(|| "remote-tab".into())
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(card::here())
+                    .child(screen),
+            )
         } else if self.chooser {
-            let chooser = self.render_chooser(&theme, cx);
+            let chooser = self.render_chooser(tab_bar.is_none(), &theme, cx);
             shell.child(chooser)
         } else {
             self.sync_worker_switch(window, cx);
@@ -10849,7 +10881,7 @@ impl ShelbiWindow {
         // The workspace dialog, over the whole window, its panel centered over
         // the main area.
         let pool_dialog = self.pool_dialog.as_ref().map(|(dialog, _)| {
-            let inset = placement.map_or(0.0, |p| p.visible);
+            let inset = main_left;
             dialog.update(cx, |d, _| d.set_inset(inset));
             dialog.clone()
         });
@@ -10937,18 +10969,22 @@ impl ShelbiWindow {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .relative()
+                    .child(card::backdrop(&theme))
                     .children(tab_bar)
-                    .child(shell.flex_1().min_h_0()),
+                    .child(shell.flex_1().min_h_0())
+                    // The relaunch bar along the foot of the window,
+                    // under the sidebar and the main area: the tabs stay the top row.
+                    .when_some(relaunch, |col, notice| {
+                        col.child(boot_view::render_relaunch_bar(&notice, &theme, move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.screen_action(ScreenAction::Relaunch, cx)
+                            });
+                        }))
+                    })
+                    // An editor's own, under the dialogs it draws.
+                    .when(!editing_workflow, |d| d.child(card::corners(&theme))),
             )
-            // The relaunch bar along the foot of the window,
-            // under the sidebar and the main area: the tabs stay the top row.
-            .when_some(relaunch, |col, notice| {
-                col.child(boot_view::render_relaunch_bar(&notice, &theme, move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.screen_action(ScreenAction::Relaunch, cx)
-                    });
-                }))
-            })
             .children(machine_form)
             .children(ssh_dialog)
             .children(pool_dialog)

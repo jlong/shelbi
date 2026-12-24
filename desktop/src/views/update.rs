@@ -8,6 +8,7 @@ use gpui::{div, prelude::*, AnyElement, Global, IntoElement};
 
 use crate::assets::{heroicon, icons};
 use crate::platform::update::UpdateNotice;
+use crate::theme::card::{BandShape, Rounded};
 use crate::theme::style;
 use crate::theme::Theme;
 use crate::views::bootstrap::{command_box, APP_UPGRADE_COMMAND};
@@ -49,6 +50,7 @@ pub fn spawn_check(cx: &mut gpui::App) {
 /// The bar: what's new, the upgrade command (copyable), and a dismiss button.
 pub fn render_update_bar(
     notice: &UpdateNotice,
+    shape: BandShape,
     theme: &Theme,
     on_dismiss: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
@@ -56,6 +58,7 @@ pub fn render_update_bar(
     // the well is clear, and the band under it is opaque.
     let solid = theme.opaque();
     style::notice_band(solid.blue_tint, theme)
+        .band(shape)
         .id("update-bar")
         .child(
             div()

@@ -29,6 +29,7 @@
 //! before the opacity is applied, and leaves the terminals' colors as they
 //! are ([`Theme::with_contrast`]).
 
+pub mod card;
 pub mod contrast;
 pub mod diff;
 pub mod fold;
@@ -1072,7 +1073,7 @@ mod tests {
         // the desktop's are Figma's blue-slate canvas and its lighter tint.
         let t = Theme::resolve(ThemePreference::Dark, WindowAppearance::Light);
         assert!(t.is_dark());
-        assert_eq!(rgba8(t.sidebar), (0x2c, 0x31, 0x40, 0xff));
+        assert_eq!(rgba8(t.sidebar), (0x33, 0x39, 0x48, 0xff));
         assert_eq!(rgba8(t.canvas), (0x1e, 0x23, 0x30, 0xff));
         let tui = shelbi_app::theme::Theme::dark();
         assert_eq!(tui.canvas.rgb, shelbi_app::theme::Rgb::hex(0x1c1c1c), "TUI unchanged");

@@ -806,6 +806,7 @@ pub fn run(out: PathBuf) -> ! {
 /// tab row, sidebar and screen, laid out as the window lays them, around
 /// the real bars.
 fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
+    use crate::theme::card::{self, Rounded};
     use crate::theme::style;
     use crate::views::sidebar::{BESIDE_TRAFFIC_LIGHTS, TITLEBAR_H};
     use gpui::{div, IntoElement, ParentElement, Styled};
@@ -830,27 +831,25 @@ fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
         .gap_6()
         .h(px(TITLEBAR_H))
         .pl(px(BESIDE_TRAFFIC_LIGHTS))
-        .bg(theme.sidebar)
-        .border_b_1()
-        .border_color(theme.divider)
         .text_color(theme.text_loud)
         .children(["Shelbi", "ChartMe", "website", "Crown & Keep", "+"].map(|t| div().child(t)));
     let main = div()
         .flex()
         .flex_col()
+        .relative()
         .flex_1()
         .min_w_0()
-        .bg(theme.canvas)
+        .child(card::here())
         .child(div().flex_1().min_h_0().p_4().text_color(theme.foreground).child("The board"))
         .child(notice("The session for alpha-1 was lost.", crate::theme::Hue::Red))
-        .child(crate::views::update::render_update_bar(&update, theme, |_, _| {}))
+        .child(crate::views::update::render_update_bar(&update, card::BandShape::Plain, theme, |_, _| {}))
         .child(notice("Loading the board…", crate::theme::Hue::Neutral))
         .child(
             notice("Couldn't save the workflow: the file changed on disk.", crate::theme::Hue::Yellow)
                 .child(style::band_icon_button("dismiss-banner", crate::assets::icons::X_MARK, theme)),
         )
         .child(
-            notice("Approving T-9 failed: the branch has conflicts.", crate::theme::Hue::Yellow).child(
+            notice("Approving T-9 failed: the branch has conflicts.", crate::theme::Hue::Yellow).card_foot().child(
                 div()
                     .flex()
                     .flex_row()
@@ -866,14 +865,15 @@ fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
         .flex_row()
         .flex_1()
         .min_h_0()
+        .pt(px(card::TOP))
+        .px(px(card::EDGE))
+        .pb(px(card::EDGE))
+        .gap(px(card::GAP))
         .child(
             div()
                 .w(px(220.0))
                 .flex_none()
                 .p_4()
-                .bg(theme.sidebar)
-                .border_r_1()
-                .border_color(theme.divider)
                 .text_color(theme.foreground)
                 .child("Sidebar"),
         )
@@ -885,8 +885,11 @@ fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
         .flex()
         .flex_col()
         .bg(desktop)
+        .relative()
+        .child(card::backdrop(theme))
         .child(tabs)
         .child(body)
+        .child(card::corners(theme))
         .child(crate::views::bootstrap::render_relaunch_bar(&relaunch, theme, |_, _| {}))
         .into_any_element()
 }

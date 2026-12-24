@@ -16,6 +16,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::theme::card::{EDGE, GAP};
 use crate::theme::motion::ease_out_expo;
 use crate::views::column_swap::FIRST_STEP;
 
@@ -168,6 +169,14 @@ pub struct Placement {
     /// The content's offset in the column (0 or negative): sliding out to
     /// the left, its right edge stays on the column's.
     pub offset: f32,
+}
+
+impl Placement {
+    /// Where the main area starts in the window: past the window's edge, the
+    /// column and the gap after it, which closes as the column slides out.
+    pub fn main_left(&self) -> f32 {
+        EDGE + self.visible + GAP * (1.0 + self.offset / self.content.max(1.0))
+    }
 }
 
 /// Place the column for a sidebar at `position` (0 hidden, 1 shown) headed

@@ -43,6 +43,7 @@ use gpui::{
 };
 use shelbi_core::StatusCategory;
 
+use super::card::Rounded;
 use super::motion::fill_layer;
 use super::Theme;
 use crate::assets::{heroicon, icons, status_glyph, Icon, StatusGlyph, ICON_SIZE, ICON_SIZE_BUTTON};
@@ -299,16 +300,10 @@ fn ring_shadow(color: Hsla) -> BoxShadow {
     }
 }
 
-/// Paint `el` as the selected nav row: the canvas chip, lifted with the
-/// raised-card shadow in Light (the Navigation component draws the dark chip
-/// flat).
+/// Paint `el` as the selected nav row, or the selected tab: the canvas chip,
+/// lifted with the raised card's drops.
 pub fn nav_chip<E: Styled>(el: E, theme: &Theme) -> E {
-    let el = el.bg(theme.nav_selected);
-    if theme.is_dark() {
-        el
-    } else {
-        el.shadow(raised_card_shadow(theme))
-    }
+    el.bg(theme.nav_selected).shadow(raised_drops(theme))
 }
 
 /// Paint `el` as a raised surface: a menu, a popover, the palette, a dialog.
@@ -350,8 +345,31 @@ pub fn row_state_rounded(
     }
 }
 
-/// The Navigation component's corners: its rows, chip and buttons.
+/// The Navigation component's corners: its buttons and menus.
 pub const NAV_RADIUS: f32 = 6.0;
+
+/// A single-line row in the leading column: fully rounded.
+pub const ROW_RADIUS: f32 = 999.0;
+/// A two-line row there (a review).
+pub const TALL_ROW_RADIUS: f32 = 12.0;
+/// The tallest single-line row (a nav item).
+const SINGLE_LINE_H: f32 = 34.0;
+
+/// The corners of a leading column's row `height` tall, for the chip that
+/// slides between its rows: fully rounded up to a single line's height,
+/// [`TALL_ROW_RADIUS`] past it, easing from one to the other over the few
+/// points between them so the chip's shape doesn't jump as it changes size.
+pub fn row_radius(height: Pixels) -> Pixels {
+    let h = height.as_f32();
+    let over = (h - SINGLE_LINE_H).max(0.0);
+    px((h / 2.0).min((SINGLE_LINE_H / 2.0 - over).max(TALL_ROW_RADIUS)))
+}
+
+/// The selection chip while it slides, at `bounds`: [`nav_chip`] in the
+/// shape of the row it is over.
+pub fn sliding_nav_chip(bounds: gpui::Bounds<Pixels>, theme: &Theme) -> Div {
+    super::motion::floating_chip(bounds, |d| nav_chip(d.rounded(row_radius(bounds.size.height)), theme))
+}
 
 /// The Navigation component's Hotkey: a chord's keys as plain text glyphs
 /// (`⌘O` is ⌘ and O, 2px apart), X-Small in gray, 4px either side. No
@@ -1276,13 +1294,12 @@ pub const TOOLBAR_H: f32 = 52.0;
 pub const TOOLBAR_PAD_L: f32 = 12.0;
 /// The toolbar band's room at its trailing edge.
 pub const TOOLBAR_PAD_R: f32 = 16.0;
-/// The toolbar band's canvas edge on its left.
-pub const TOOLBAR_EDGE: f32 = 1.0;
 
 /// A screen's toolbar band (the Figma Issues Header, which the Jobs and
 /// Reminders screen shares): a [`TOOLBAR_H`] row on the `toolbar` fill,
 /// 12px in at the left and 16px at the right, its items centered and 8px
-/// apart, with a 1px canvas edge on its left. The caller adds the items.
+/// apart. It runs along the top of its region, whose corners it takes. The
+/// caller adds the items.
 pub fn toolbar_band(theme: &Theme) -> Div {
     div()
         .flex()
@@ -1294,9 +1311,7 @@ pub fn toolbar_band(theme: &Theme) -> Div {
         .h(px(TOOLBAR_H))
         .flex_none()
         .bg(theme.toolbar)
-        // Figma's Header: a 1px canvas edge on its left.
-        .border_l(px(TOOLBAR_EDGE))
-        .border_color(theme.canvas)
+        .card_top()
 }
 
 /// A toolbar action (the board's New issue): the Button at Small, Default
@@ -1797,6 +1812,14 @@ pub fn band_icon_button(id: impl Into<SharedString>, icon: Icon, theme: &Theme) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chip_takes_the_shape_of_its_row() {
+        let at = |h: f32| row_radius(px(h)).as_f32();
+        assert_eq!((at(26.0), at(34.0)), (13.0, 17.0), "one line: fully rounded");
+        assert_eq!((at(42.0), at(48.0)), (TALL_ROW_RADIUS, TALL_ROW_RADIUS), "two lines");
+        assert!(at(36.0) < 17.0 && at(36.0) > TALL_ROW_RADIUS, "between, no jump");
+    }
 
     #[test]
     fn large_semibold_is_geist_16_on_24_at_600() {

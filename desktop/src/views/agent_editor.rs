@@ -65,11 +65,12 @@ use super::settings_ui::{
     CalloutTone, Skeleton, CONFIRM_W,
 };
 use super::sidebar;
-use super::workflow_editor::{discard_link, dropdown, menu_item, menu_rule, toolbar_button, MENU_W, TITLEBAR_H};
+use super::workflow_editor::{discard_link, dropdown, menu_item, menu_rule, toolbar_button, MENU_W};
 use crate::assets::{heroicon, icons};
 use crate::elements::select::{Select, SelectEvent, SelectGroup, SelectOption, SelectWidth};
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::elements::{controls, window_drag};
+use crate::theme::card;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, UI_FAMILY};
 use crate::theme::Theme;
 
@@ -1213,7 +1214,6 @@ impl Render for AgentEditor {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.nested(theme.canvas))
             .type_style(Type::Base)
             .text_color(theme.foreground)
             // Esc anywhere in the editor, a field's included, goes Back
@@ -1227,7 +1227,9 @@ impl Render for AgentEditor {
                 cx.stop_propagation();
             }))
             .child(self.render_titlebar(&theme, cx))
-            .child(body)
+            .child(card::under_title_bar().child(body))
+            // Under the dialogs, which cover the whole window.
+            .child(card::corners(&theme))
             .children(dialog)
     }
 }
@@ -1303,6 +1305,7 @@ impl AgentEditor {
         );
         div()
             .debug_selector(|| "agent-editor-titlebar".into())
+            .relative()
             .flex()
             .flex_row()
             .flex_none()
@@ -1310,8 +1313,8 @@ impl AgentEditor {
             .gap(px(8.0))
             .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
             .pr(px(12.0 + sidebar::WINDOW_CONTROLS_W))
-            .h(px(TITLEBAR_H))
-            .bg(theme.toolbar)
+            .h(px(sidebar::TITLEBAR_H))
+            .pt(px(sidebar::TITLEBAR_TOP))
             // The row's empty space moves the window (it owns its titlebar
             // drag): the traffic lights' room, out of the row's flow, and
             // the rest of each side past its buttons.
@@ -1346,7 +1349,7 @@ impl AgentEditor {
                         window_drag::region("agent-editor-drag-left")
                             .debug_selector(|| "agent-editor-drag-left".into())
                             .flex_1()
-                            .h(px(TITLEBAR_H)),
+                            .h(px(sidebar::TITLEBAR_ROW_H)),
                     ),
             )
             .child(
@@ -1362,7 +1365,7 @@ impl AgentEditor {
                         window_drag::region("agent-editor-drag-right")
                             .debug_selector(|| "agent-editor-drag-right".into())
                             .flex_1()
-                            .h(px(TITLEBAR_H)),
+                            .h(px(sidebar::TITLEBAR_ROW_H)),
                     )
                     .children(discard)
                     .child(save)

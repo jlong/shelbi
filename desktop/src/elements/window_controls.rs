@@ -32,9 +32,8 @@ use crate::views::sidebar::TITLEBAR_H;
 
 /// A button's width, as Windows draws its own.
 pub const BUTTON_W: f32 = 46.0;
-/// A button's height: the top row's, less the 1pt rule along its foot,
-/// which stays unbroken under the buttons.
-pub const BUTTON_H: f32 = TITLEBAR_H - 1.0;
+/// A button's height: the top row's.
+pub const BUTTON_H: f32 = TITLEBAR_H;
 /// The glyphs' size, as Windows draws its own.
 const GLYPH: f32 = 10.0;
 /// Windows' own caption glyphs (Windows 10 and 11 both have it), hinted for
@@ -245,15 +244,27 @@ pub mod test_log {
 
     thread_local! {
         static AREAS: RefCell<Vec<(WindowControlArea, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
+        /// The spots that move the window ([`super::window_drag::region`]),
+        /// on every system: only Windows marks them as areas.
+        static REGIONS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
     }
 
     pub(super) fn probe(area: WindowControlArea) -> impl IntoElement {
+        shown_probe(move |shown| AREAS.with_borrow_mut(|a| a.push((area, shown))))
+    }
+
+    pub(in crate::elements) fn region_probe() -> impl IntoElement {
+        shown_probe(|shown| REGIONS.with_borrow_mut(|r| r.push(shown)))
+    }
+
+    /// Hands `log` where its parent painted, if any of it shows.
+    fn shown_probe(log: impl Fn(Bounds<Pixels>) + 'static) -> impl IntoElement {
         canvas(
             // What gpui hit-tests: the part inside the clip.
             move |bounds, window, _| {
                 let shown = bounds.intersect(&window.content_mask().bounds);
                 if shown.size.width > gpui::px(0.0) && shown.size.height > gpui::px(0.0) {
-                    AREAS.with_borrow_mut(|a| a.push((area, shown)))
+                    log(shown)
                 }
             },
             |_, _, _, _| {},
@@ -269,6 +280,7 @@ pub mod test_log {
         cx.update(|window, cx| {
             window.refresh();
             AREAS.with_borrow_mut(Vec::clear);
+            REGIONS.with_borrow_mut(Vec::clear);
             window.draw(cx).clear(cx);
         });
         AREAS.with_borrow_mut(std::mem::take)
@@ -276,9 +288,12 @@ pub mod test_log {
 
     /// Nothing in `selectors` (a window's buttons and tabs) is under the
     /// window's own buttons or a spot that moves the window, either of which
-    /// would take its presses; and, on Windows, the window has both.
+    /// would take its presses; and, on Windows, the window has both. The
+    /// spots are checked on every system, so an overlap doesn't wait for a
+    /// Windows run to show.
     pub fn assert_clear(cx: &mut VisualTestContext, selectors: &[&'static str]) {
         let areas = areas(cx);
+        let regions = REGIONS.with_borrow_mut(std::mem::take);
         if cfg!(windows) {
             assert!(areas.iter().any(|(a, _)| *a == WindowControlArea::Close), "a close button");
             assert!(areas.iter().any(|(a, _)| *a == WindowControlArea::Drag), "a spot to move it by");
@@ -291,10 +306,18 @@ pub mod test_log {
                 assert!(!overlap(ab, bb), "{a:?} {ab:?} over {b:?} {bb:?}");
             }
         }
+        for (i, a) in regions.iter().enumerate() {
+            for b in &regions[i + 1..] {
+                assert!(!overlap(a, b), "a spot that moves the window {a:?} over another {b:?}");
+            }
+        }
         for selector in selectors {
             let own = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"));
             for (area, at) in &areas {
                 assert!(!overlap(&own, at), "{selector} {own:?} under {area:?} {at:?}");
+            }
+            for at in &regions {
+                assert!(!overlap(&own, at), "{selector} {own:?} under a spot that moves the window {at:?}");
             }
         }
     }

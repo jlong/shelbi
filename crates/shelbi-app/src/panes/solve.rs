@@ -228,15 +228,20 @@ impl Metrics<u16> {
     }
 }
 
+/// The desktop's gap between two panes, and between any two regions of its
+/// window: all of it is the divider's grab area, and nothing is drawn in it
+/// until it's dragged.
+pub const GAP_PT: f32 = 8.0;
+
 impl Metrics<f32> {
-    /// The desktop's: 5pt dividers (`DIVIDER_W`), the main pane at least
+    /// The desktop's: panes [`GAP_PT`] apart, the main pane at least
     /// 360 × 200pt, and a session pane at least `min_session`: 20 columns ×
     /// 5 rows of the current font plus the pane's insets, which only the
     /// desktop can measure.
     pub fn points(min_session: Size<f32>) -> Self {
         Self {
-            divider: 5.0,
-            grab: 5.0,
+            divider: GAP_PT,
+            grab: GAP_PT,
             min_session,
             min_main: Size::new(360.0, 200.0),
         }
@@ -710,14 +715,14 @@ mod tests {
     fn a_divider_grab_area_is_centred_and_stays_in_its_split() {
         let mut layout = project();
         let mut metrics = Metrics::points(Size::new(100.0, 60.0));
-        metrics.grab = 9.0;
-        let area = Rect::new(0.0, 0.0, 1005.0, 400.0);
+        metrics.grab = 12.0;
+        let area = Rect::new(0.0, 0.0, 1008.0, 400.0);
         layout.split(SplitDir::Right, PathBuf::from("/tmp"), area, &metrics).unwrap();
         let solved = layout.solve(area, &metrics);
         let d = &solved.dividers[0];
         assert_eq!(d.axis, Axis::Row);
-        assert_eq!(d.rect, Rect::new(500.0, 0.0, 5.0, 400.0));
-        assert_eq!(d.grab, Rect::new(498.0, 0.0, 9.0, 400.0));
+        assert_eq!(d.rect, Rect::new(500.0, 0.0, 8.0, 400.0));
+        assert_eq!(d.grab, Rect::new(498.0, 0.0, 12.0, 400.0));
         assert_eq!(solved.divider_at(498.5, 10.0).map(|d| d.path.after), Some(0));
         assert_eq!(solved.pane_at(10.0, 10.0), Some(layout.leaves().first().unwrap()));
     }

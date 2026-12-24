@@ -35,6 +35,7 @@ use shelbi_term::Size;
 use crate::app::CloseWindow;
 use crate::elements::terminal::session::{self as pane_session, Connected};
 use crate::elements::{window_controls, window_drag};
+use crate::theme::card::{self, Rounded};
 use crate::theme::style::{Type, Typography};
 use crate::theme::{self, Theme};
 use crate::views::session_view::{OnDeath, SessionConnector, SessionDeps, SessionView, SessionViewEvent};
@@ -42,9 +43,6 @@ use crate::views::sidebar;
 
 /// The window's first size.
 pub const SIZE: (f32, f32) = (1100.0, 720.0);
-/// The titlebar row: as tall as the main window's, so the traffic lights
-/// center on it.
-pub const TITLEBAR_H: f32 = 52.0;
 /// The connection dot's diameter.
 const DOT: f32 = 8.0;
 
@@ -504,7 +502,8 @@ impl Render for RemoteSessionView {
             .id("remote-titlebar")
             .debug_selector(|| "remote-titlebar".into())
             .flex_none()
-            .h(px(TITLEBAR_H))
+            .h(px(sidebar::TITLEBAR_H))
+            .pt(px(sidebar::TITLEBAR_TOP))
             // As much on the left as Windows' own buttons take on the right,
             // so the label stays centered.
             .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
@@ -514,8 +513,6 @@ impl Render for RemoteSessionView {
             .items_center()
             .justify_center()
             .gap(px(8.0))
-            .border_b_1()
-            .border_color(theme.divider)
             .children(window_drag::windows_region("remote-drag").map(|r| {
                 r.absolute().top_0().left_0().right(px(sidebar::WINDOW_CONTROLS_W)).h_full()
             }))
@@ -538,20 +535,22 @@ impl Render for RemoteSessionView {
             .id("remote-session")
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.canvas)
+            .child(card::backdrop(&theme))
             .font_family(crate::theme::style::UI_FAMILY)
             .child(titlebar)
-            .when_some(self.notice.clone(), |root, notice| {
-                root.child(
+            .child(card::under_title_bar().when_some(self.notice.clone(), |region, notice| {
+                region.child(
                     div()
                         .debug_selector(|| "remote-notice".into())
                         .flex_none()
                         .px_4()
                         .py_2()
                         .bg(theme.notice)
+                        .card_top()
                         .border_b_1()
                         .border_color(theme.divider)
                         .type_style(Type::Small)
@@ -559,7 +558,8 @@ impl Render for RemoteSessionView {
                         .child(notice),
                 )
             })
-            .child(self.terminal.clone());
+            .child(self.terminal.clone()))
+            .child(card::corners(&theme));
         window_controls::over(content, window_controls::Buttons::All, &theme, window)
     }
 }

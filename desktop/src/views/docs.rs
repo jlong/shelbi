@@ -78,7 +78,7 @@ use crate::elements::placed::placed;
 use crate::elements::terminal::settings::TerminalSettings;
 use crate::theme::fold::{self, Folds};
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
-use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, NAV_RADIUS};
+use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, ROW_RADIUS};
 use crate::theme::Theme;
 
 #[path = "docs_document.rs"]
@@ -1714,7 +1714,7 @@ impl DocsView {
         // for its slide.
         let key = id.clone();
         let probe_key = id.clone();
-        let row_el = style::row_state_rounded(div().id(id.clone()), key, selected, false, m.chip_inline, px(NAV_RADIUS), theme)
+        let row_el = style::row_state_rounded(div().id(id.clone()), key, selected, false, m.chip_inline, px(ROW_RADIUS), theme)
             .debug_selector(move || id.to_string())
             .child(motion::probe(&self.track, probe_key))
             .flex()
@@ -1726,7 +1726,7 @@ impl DocsView {
             .pl(px(PAD_X + 6.0 + row.depth as f32 * INDENT))
             .pr(px(8.0))
             .mx(px(PAD_X))
-            .rounded(px(NAV_RADIUS))
+            .rounded(px(ROW_RADIUS))
             .type_style(Type::Base)
             .cursor_pointer()
             .when(drop_edge == Some(DropAt::Into), |d| d.bg(theme.accent.opacity(0.18)))
@@ -2169,7 +2169,7 @@ impl Render for DocsView {
             // While the selection chip slides it is drawn here, under every
             // row, as the sidebar draws its own.
             let floating = chip.map(|bounds| {
-                motion::floating_chip(bounds, |d| style::nav_chip(d.rounded(px(NAV_RADIUS)), &theme))
+                style::sliding_nav_chip(bounds, &theme)
             });
             div()
                 .flex()

@@ -1,17 +1,18 @@
 //! The project tab bar (`project-tabs`): the Figma `Tabs` across the top of
-//! the window (`Orchestrator · Dark`, node 2792:33339), 52pt tall, the
-//! native traffic lights on its left.
+//! the window (`Orchestrator · Dark`, node 2977:33621), 46pt tall, the
+//! native traffic lights on its left. It has no fill and no rule: it sits on
+//! the window's background ([`crate::theme::card`]).
 //!
 //! Left to right: one tab per open project ([`crate::project_tabs`]),
-//! starting just past the traffic lights, each a green dot and the project's
-//! name between 1pt rules, then the `+` slot. The bar's right end is empty:
+//! starting just past the traffic lights, each a pill ([`pill`]) in its slot
+//! with a green dot and the project's name, then the `+` slot. The bar's right end is empty:
 //! the command palette opens from the sidebar's header row (its Search
 //! button), so the bar doesn't compete with the screens' own search fields.
 //! While the sidebar is hidden a Toggle sidebar button slides in before the
 //! first tab, with the sidebar's own reveal, to bring it back (the sidebar's
-//! header row has the toggle otherwise). The selected tab fills with the
-//! main area's color, so it reads as
-//! joined to the content below; the rest are unfilled. Hovering a tab swaps
+//! header row has the toggle otherwise). The selected tab is a raised chip of
+//! the canvas; the rest are unfilled, and fade a fill in under the pointer.
+//! Hovering a tab swaps
 //! its dot for an `×` that closes the project. While ⌘ is held each of the
 //! first nine tabs shows its ⌘N.
 //!
@@ -32,7 +33,7 @@
 //! gives it, until its tab goes (or comes back as it was, the quit refused).
 //! The spinner isn't a button: there is no second close.
 //!
-//! The `+` slot (`new-tab-plus-morph`) is a 52pt square `+` that becomes the
+//! The `+` slot (`new-tab-plus-morph`) is a square `+` that becomes the
 //! window's New tab (`new-tab-launch`) when clicked: the `+` turns 45°
 //! counterclockwise into an `×` while "New tab" slides out from under it to
 //! its right, clipped at the tab's edge as the tab widens to fit
@@ -40,7 +41,7 @@
 //! at once under Reduce Motion). The New tab's content is the launch screen
 //! ([`super::launch`]). One glyph turns, never two cross-fading: a `+` turned
 //! 45° is an `×`. While the New tab is open there is no other `+`, so a
-//! window has one New tab at most. It is selected (the main area's fill)
+//! window has one New tab at most. It is selected (the raised chip)
 //! while its launch screen shows and unselected like any tab otherwise; a
 //! click on its body selects it, and its `×` closes it without asking
 //! (nothing stops), turning back into the lone `+`. A project picked on its
@@ -83,7 +84,7 @@
 //!
 //! While a remote machine is in use the machine switcher
 //! ([`super::machine_switcher`], `ms-switcher-ui`) sits between the lead
-//! (and the toggle) and the first tab's rule, sliding in and out with the
+//! (and the toggle) and the first tab, sliding in and out with the
 //! tabs moving by its width. With no remote, nothing of it is drawn and the
 //! bar is as it was. The strip's measured origin (`first_x`) follows it, so
 //! the drop gaps and tear-off are judged where the tabs really are.
@@ -104,7 +105,7 @@ use std::time::Instant;
 
 use gpui::{
     canvas, deferred, div, point, prelude::*, px, radians, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase,
-    Div, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Size, Stateful, Transformation,
+    Div, Entity, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Size, Stateful, Transformation,
     Window,
 };
 use gpui_kit::component::input::InputState;
@@ -126,45 +127,52 @@ use crate::theme::motion;
 use crate::theme::style::{self, Anchor, Type, Typography, NAV_RADIUS};
 use crate::theme::Theme;
 
-/// The bar's height, the 1pt rule under it included: the traffic lights
-/// center on it (`sidebar::traffic_light_position`).
-pub const TAB_BAR_H: f32 = 52.0;
+/// The bar's height: [`sidebar::TITLEBAR_TOP`] of room, then the tabs'
+/// slots. The traffic lights center on the pills
+/// (`sidebar::traffic_light_position`).
+pub const TAB_BAR_H: f32 = sidebar::TITLEBAR_H;
+/// A tab's slot, as tall as it is square for the `+`: a pill with
+/// [`SLOT_PAD`] all round it, so two pills are 8pt apart and no press
+/// between them falls on nothing.
+pub const SLOT_H: f32 = sidebar::TITLEBAR_ROW_H;
+pub const SLOT_PAD: f32 = 4.0;
 
 /// The gap from the traffic lights' right edge to the bar's first item.
-/// Figma draws its lights ending at 69 and the first tab's rule at 86; the
+/// Figma draws its lights ending at 69 and the first tab's slot at 86; the
 /// real lights end at [`TRAFFIC_LIGHTS_RIGHT`], so the bar keeps the frame's
 /// 17pt past them.
 const LIGHTS_GAP: f32 = 17.0;
-/// Where the bar's first item starts: the first tab's rule, or, while the
+/// Where the bar's first item starts: the first tab's slot, or, while the
 /// sidebar is hidden, the Toggle sidebar button.
 pub const LEAD_X: f32 = TRAFFIC_LIGHTS_RIGHT + LIGHTS_GAP;
 /// The room the Toggle sidebar button takes while the sidebar is hidden:
-/// the button and the 16pt before the first tab's rule.
-pub const TOGGLE_ROOM: f32 = TOOLBAR_BUTTON + 16.0;
+/// the button, as far from the first pill as the pills are from each other.
+pub const TOGGLE_ROOM: f32 = TOOLBAR_BUTTON + SLOT_PAD;
 
 /// On Windows, the empty space between the tabs and the window's buttons
-/// that stays to move the window by when the tabs fill the bar.
-const DRAG_ROOM: f32 = 24.0;
+/// that stays to move the window by when the tabs fill the bar. None
+/// elsewhere.
+const DRAG_ROOM: f32 = if cfg!(windows) { 24.0 } else { 0.0 };
 
-/// A tab's padding: 16pt before its dot, 20pt after its name, 8pt between.
-const TAB_PAD_LEFT: f32 = 16.0;
-const TAB_PAD_RIGHT: f32 = 20.0;
-const TAB_GAP: f32 = 8.0;
-/// The widest a tab grows; a longer name truncates.
+/// A pill's padding: 8pt before its dot, 12pt after its name, 8pt between.
+pub(super) const TAB_PAD_LEFT: f32 = 8.0;
+pub(super) const TAB_PAD_RIGHT: f32 = 12.0;
+pub(super) const TAB_GAP: f32 = 8.0;
+/// The widest a tab's slot grows; a longer name truncates.
 const TAB_MAX_W: f32 = 240.0;
 /// The narrowest a tab is while its name is edited, so a short name's field
 /// has room to type in.
 const TAB_RENAME_MIN_W: f32 = 180.0;
-/// The 1pt rule between tabs.
-const RULE_W: f32 = 1.0;
-/// The `+` tab and the rule after it: no drop gap over it.
-pub const PLUS_SLOT_W: f32 = TAB_BAR_H + RULE_W;
-/// The `+` slot's `×` while it is the New tab: a project tab's `×` box,
-/// centered where the `+` is.
+/// The lone `+`'s slot: no drop gap over it.
+pub const PLUS_SLOT_W: f32 = SLOT_H;
+/// The `+` slot's `×` while it is the New tab: a project tab's `×` box.
 const PLUS_CLOSE_BOX: f32 = 16.0;
+/// Where that box is in the slot once it is the New tab: a pill's padding
+/// in. (A lone `+` is centered.)
+const PLUS_CLOSE_X: f32 = SLOT_PAD + TAB_PAD_LEFT;
 /// Where the New tab's label starts in the `+` slot: past the `×` and the
 /// tabs' gap.
-const PLUS_LABEL_X: f32 = (TAB_BAR_H + PLUS_CLOSE_BOX) / 2.0 + TAB_GAP;
+const PLUS_LABEL_X: f32 = PLUS_CLOSE_X + PLUS_CLOSE_BOX + TAB_GAP;
 /// The New tab's label width before it has painted ("New tab" in Base
 /// Medium, near enough for one frame).
 const PLUS_LABEL_W_GUESS: f32 = 52.0;
@@ -615,16 +623,24 @@ fn menu_animating(changed: Option<Instant>, now: Instant, reduce_motion: bool) -
     !reduce_motion && changed.is_some_and(|at| now.saturating_duration_since(at) < motion::MENU_IN)
 }
 
-/// The bar's fill: `slate/700` in the Dark frame, which is the overlay fill
-/// (`button/default/background`) laid over the main area's color, so Light
-/// gets its own light gray the same way.
-pub fn bar_fill(theme: &Theme) -> Hsla {
-    theme.canvas.blend(theme.background)
-}
-
-/// A 1pt full-height rule between tabs.
-fn rule(theme: &Theme) -> Div {
-    div().flex_none().w(px(RULE_W)).h(px(TAB_BAR_H)).bg(theme.divider)
+/// A tab's pill, `key` naming it for its fade: the selected one the chip a
+/// selected nav row has, any other clear until the pointer is over it.
+fn pill(key: String, selected: bool, theme: &Theme) -> Stateful<Div> {
+    let radius = px(SLOT_H - 2.0 * SLOT_PAD) / 2.0;
+    let selector = key.clone();
+    let d = div()
+        .id(SharedString::from(key.clone()))
+        .debug_selector(move || selector)
+        .relative()
+        .h_full()
+        .min_w_0()
+        .rounded(radius);
+    if selected {
+        style::nav_chip(d, theme)
+    } else {
+        let clear = theme.background.opacity(0.0);
+        motion::fill_layer(d, key, radius, [clear, theme.background, theme.background_hover])
+    }
 }
 
 /// A probe filling its parent, handing it the bounds it painted at.
@@ -649,6 +665,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
             .items_center()
             .w(px(TOGGLE_ROOM * hidden))
             .h(px(TAB_BAR_H))
+            .pt(px(sidebar::TITLEBAR_TOP))
             .overflow_hidden()
             .opacity(hidden)
             .child(
@@ -658,10 +675,9 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
             )
     });
 
-    // The strip's first rule, then each project's tab with the rule after
-    // it (its slot), laid out where it rests and drawn at its slide offset.
-    // The New tab, always last, is the `+` slot's.
-    let mut strip: Vec<AnyElement> = vec![rule(theme).into_any_element()];
+    // Each project's tab in its slot, laid out where it rests and drawn at
+    // its slide offset. The New tab, always last, is the `+` slot's.
+    let mut strip: Vec<AnyElement> = Vec::new();
     let new_tab_ix = props.tabs.iter().position(|t| t.name == NEW_TAB);
     for (ix, tab) in props.tabs.iter().enumerate().filter(|(_, t)| t.name != NEW_TAB) {
         let look = TabLook {
@@ -674,8 +690,8 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
             let (layout, name) = (props.layout.clone(), tab.name.clone());
             probe(move |b| layout.borrow_mut().set_width(&name, b.size.width.as_f32()))
         };
-        // The dragged tab gone from this bar: its slot isn't drawn, rule and
-        // all (the tabs after it close up over it).
+        // The dragged tab gone from this bar: its slot isn't drawn (the tabs
+        // after it close up over it).
         let gone = look.lifted && props.slide.away;
         strip.push(
             div()
@@ -686,12 +702,11 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
                 .min_w_0()
                 .when(gone, |d| d.opacity(0.0))
                 .child(render_tab(tab, look, props.tab_menu_anchor, props.layout, theme, cx))
-                .child(rule(theme))
                 .child(measure)
                 .into_any_element(),
         );
     }
-    // The `+` slot and its rule follow the tabs' end: in when a tab leaves,
+    // The `+` slot follows the tabs' end: in when a tab leaves,
     // out when another window's tab opens a gap.
     let plus = PlusSlot {
         new_tab: new_tab_ix.map(|ix| &props.tabs[ix]),
@@ -712,7 +727,6 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
             .flex_row()
             .flex_none()
             .child(plus_tab(plus, props.layout, theme, cx))
-            .child(rule(theme))
             .child(tail_measure)
             .into_any_element(),
     );
@@ -722,12 +736,12 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         window_drag::region("tab-bar-drag-end")
             .debug_selector(|| "tab-bar-drag-end".into())
             .flex_1()
-            .h(px(TAB_BAR_H))
+            .h(px(SLOT_H))
             .into_any_element(),
     );
     let strip_origin = {
         let layout = props.layout.clone();
-        probe(move |b| layout.borrow_mut().first_x = b.origin.x.as_f32() + RULE_W)
+        probe(move |b| layout.borrow_mut().first_x = b.origin.x.as_f32())
     };
     // The bar's bounds, for a tab dragged over it from another window.
     let bar_probe = {
@@ -794,9 +808,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         .items_start()
         .w_full()
         .h(px(TAB_BAR_H))
-        .bg(bar_fill(theme))
-        .border_b_1()
-        .border_color(theme.divider)
+        // No fill and no rule: it sits on the window's background.
         .text_color(theme.foreground)
         // The traffic lights' room, up to the first item: it moves the
         // window (the lights are native buttons over it).
@@ -810,8 +822,6 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         .children(toggle)
         .children(switcher)
         .child(
-            // The tabs run the bar's full height, over its rule, so the
-            // selected one covers it and joins the main area.
             div()
                 .relative()
                 .flex()
@@ -819,10 +829,24 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
                 .flex_1()
                 .min_w_0()
                 .h(px(TAB_BAR_H))
+                .pt(px(sidebar::TITLEBAR_TOP))
                 .debug_selector(|| "tab-bar-strip".into())
                 .when(cfg!(windows), |d| d.overflow_hidden())
                 .child(strip_origin)
                 .children(strip),
+        )
+        // The room over the tabs (and the buttons before them) moves the
+        // window, as the rest of the bar's does. It runs between the bar's
+        // full-height regions, never over them: Windows takes no two of its
+        // drag areas in one spot.
+        .child(
+            window_drag::region("tab-bar-drag-top")
+                .debug_selector(|| "tab-bar-drag-top".into())
+                .absolute()
+                .top_0()
+                .left(px(LEAD_X))
+                .right(px(WINDOW_CONTROLS_W + DRAG_ROOM))
+                .h(px(sidebar::TITLEBAR_TOP)),
         )
         .children(window_drag::windows_region("tab-bar-drag-room").map(|r| {
             r.debug_selector(|| "tab-bar-drag-room".into())
@@ -845,7 +869,7 @@ fn tab_name(tab: &Tab, theme: &Theme) -> Div {
     let foreground = if tab.closing {
         gpui::transparent_black()
     } else {
-        theme.foreground
+        theme.text_loud
     };
     let closing = tab.closing.then(|| {
         let selector = format!("tab-closing-label-{key}");
@@ -865,7 +889,9 @@ fn tab_name(tab: &Tab, theme: &Theme) -> Div {
                     .child(CLOSING_LABEL),
             )
     });
+    let selector = format!("tab-name-{key}");
     div()
+        .debug_selector(move || selector)
         .relative()
         .flex()
         .flex_row()
@@ -899,7 +925,7 @@ fn render_tab<H: SidebarHost>(
     let editing = rename.is_some();
     // It keeps its width while it's edited, with room for a short name's
     // field.
-    let edit_w = (layout.borrow().width(&tab.name) - RULE_W).clamp(TAB_RENAME_MIN_W, TAB_MAX_W);
+    let edit_w = layout.borrow().width(&tab.name).clamp(TAB_RENAME_MIN_W, TAB_MAX_W);
     let key = tab.name.clone();
     let selector = format!("tab-{key}");
     let name = tab.name.clone();
@@ -998,25 +1024,31 @@ fn render_tab<H: SidebarHost>(
         .relative()
         .flex()
         .flex_row()
-        .items_center()
-        .gap(px(TAB_GAP))
-        .h(px(TAB_BAR_H))
+        .h(px(SLOT_H))
+        .p(px(SLOT_PAD))
         .min_w_0()
         .max_w(px(TAB_MAX_W))
         .when(editing, |d| d.flex_none().w(px(edit_w)))
-        .pl(px(TAB_PAD_LEFT))
-        .pr(px(TAB_PAD_RIGHT))
-        .overflow_hidden()
         .when(!editing, |d| d.cursor_pointer())
-        .when(tab.selected, |d| d.bg(theme.canvas))
         // Lifted: its slot draws empty (the ghost has it).
         .when(lifted, |d| d.opacity(0.0))
-        .child(lead)
-        .child(label)
-        .children(hotkey.filter(|_| !editing).map(|h| {
-            let badge = format!("tab-hotkey-{key}");
-            style::hotkey(&h, theme).px_0().debug_selector(move || badge)
-        }))
+        .child(
+            pill(format!("tab-pill-{key}"), tab.selected, theme)
+                .flex()
+                .flex_row()
+                .flex_1()
+                .items_center()
+                .gap(px(TAB_GAP))
+                .pl(px(TAB_PAD_LEFT))
+                .pr(px(TAB_PAD_RIGHT))
+                .overflow_hidden()
+                .child(lead)
+                .child(label)
+                .children(hotkey.filter(|_| !editing).map(|h| {
+                    let badge = format!("tab-hotkey-{key}");
+                    style::hotkey(&h, theme).px_0().debug_selector(move || badge)
+                })),
+        )
         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
             this.sidebar_event(SidebarEvent::HoverTab(hover_name.clone(), *hovered), window, cx)
         }))
@@ -1048,7 +1080,7 @@ fn render_tab<H: SidebarHost>(
         // field selects text).
         .when(!shell && !editing, |d| d.on_drag(drag, move |drag: &TabDrag, offset, window, cx: &mut App| {
             let (label, indicator) = (drag.label.clone(), indicator(drag.working));
-            let tab_w = (layout.borrow().width(&drag.project) - RULE_W).max(0.0);
+            let tab_w = layout.borrow().width(&drag.project);
             let ghost = cx.new(|_| TabGhost { label, indicator, tab_w });
             {
                 let mut layout = layout.borrow_mut();
@@ -1215,14 +1247,14 @@ struct PlusSlot<'a> {
 }
 
 /// How wide the `+` slot draws `phase` of the way into the New tab whose
-/// label is `label_w` wide: 52pt square at 0, the `×`, the label and a tab's
+/// label is `label_w` wide: a square at 0; the `×`, the label and a tab's
 /// right padding at 1.
 pub(crate) fn plus_slot_w(phase: f32, label_w: f32) -> f32 {
-    let open = PLUS_LABEL_X + label_w + TAB_PAD_RIGHT;
-    TAB_BAR_H + (open - TAB_BAR_H) * phase
+    let open = PLUS_LABEL_X + label_w + TAB_PAD_RIGHT + SLOT_PAD;
+    PLUS_SLOT_W + (open - PLUS_SLOT_W) * phase
 }
 
-/// The `+` slot: a 52pt square Heroicons `plus` opening the New tab, which
+/// The `+` slot: a 20pt Heroicons `plus` in a round pill, opening the New tab, which
 /// it turns into ([`PlusMorph`]): the `+` turned 45° counterclockwise into
 /// its `×`, "New tab" slid out to the right of it.
 fn plus_tab<H: SidebarHost>(
@@ -1237,6 +1269,7 @@ fn plus_tab<H: SidebarHost>(
     let label_w = layout.borrow().plus_label_w.unwrap_or(PLUS_LABEL_W_GUESS);
     let loud = theme.text_loud;
     let hover_fill = theme.background_hover;
+    let rest_x = (PLUS_SLOT_W - PLUS_CLOSE_BOX) / 2.0;
     let (id, selector) = if open { ("tab-new-tab", "tab-new-tab") } else { ("tab-plus", "tab-plus") };
 
     // The one glyph, turning: a `+` turned 45° is an `×`.
@@ -1249,13 +1282,13 @@ fn plus_tab<H: SidebarHost>(
     } else {
         glyph.group_hover("tab-plus", move |s| s.text_color(loud))
     };
-    // Its box, centered in the slot's first 52pt where the `+` is: the
-    // New tab's `×` hovers as a project tab's does.
+    // Its box, from the lone `+`'s middle to where a tab's `×` is: the New
+    // tab's hovers as a project tab's does.
     let close_box = div()
         .id("tab-close-new-tab")
         .absolute()
-        .left(px((TAB_BAR_H - PLUS_CLOSE_BOX) / 2.0))
-        .top(px((TAB_BAR_H - PLUS_CLOSE_BOX) / 2.0))
+        .left(px(rest_x + (PLUS_CLOSE_X - rest_x) * phase))
+        .top(px((SLOT_H - PLUS_CLOSE_BOX) / 2.0))
         .flex()
         .items_center()
         .justify_center()
@@ -1306,14 +1339,14 @@ fn plus_tab<H: SidebarHost>(
             .flex_none()
             .items_center()
             .gap(px(TAB_GAP))
-            .h(px(TAB_BAR_H))
+            .h(px(SLOT_H))
             .opacity(phase)
             .child(
                 div()
                     .flex_none()
                     .whitespace_nowrap()
                     .type_style(Type::BaseMedium)
-                    .text_color(theme.foreground)
+                    .text_color(theme.text_loud)
                     .child(NEW_TAB_LABEL),
             )
             .children(hotkey.map(|h| style::hotkey(&h, theme).px_0().debug_selector(|| "tab-hotkey-new-tab".into())))
@@ -1326,7 +1359,7 @@ fn plus_tab<H: SidebarHost>(
             .top_0()
             .bottom_0()
             .left(px(PLUS_LABEL_X))
-            .right_0()
+            .right(px(SLOT_PAD))
             .overflow_hidden()
             .child(text)
     });
@@ -1338,11 +1371,11 @@ fn plus_tab<H: SidebarHost>(
         .relative()
         .flex_none()
         .w(px(plus_slot_w(phase, label_w)))
-        .h(px(TAB_BAR_H))
-        .overflow_hidden()
+        .h(px(SLOT_H))
+        .p(px(SLOT_PAD))
         .cursor_pointer()
-        .when(selected, |d| d.bg(theme.canvas))
-        .when(!open, |d| d.hover(move |s| s.bg(hover_fill)).tooltip(style::tooltip(NEW_TAB_LABEL)))
+        .when(!open, |d| d.tooltip(style::tooltip(NEW_TAB_LABEL)))
+        .child(pill("tab-pill-new-tab".into(), selected, theme).w_full())
         .children(label)
         .child(close_box)
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1368,17 +1401,6 @@ mod tests {
         } else {
             assert_eq!(LEAD_X, 17.0, "no lights on Linux: Figma's 17pt from the edge");
         }
-    }
-
-    #[test]
-    fn the_bar_is_the_overlay_fill_over_the_canvas() {
-        let dark = Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark);
-        let fill = bar_fill(&dark).to_rgb();
-        // Figma's slate/700 (#373e53), within the overlay's rounding.
-        let (r, g, b) = (fill.r * 255.0, fill.g * 255.0, fill.b * 255.0);
-        assert!((r - 55.0).abs() < 3.0 && (g - 62.0).abs() < 3.0 && (b - 83.0).abs() < 8.0, "{r} {g} {b}");
-        let light = Theme::resolve(shelbi_state::ThemePreference::Light, gpui::WindowAppearance::Light);
-        assert_ne!(bar_fill(&light), light.canvas, "light gets a gray bar under a white selected tab");
     }
 
     #[test]
@@ -1463,8 +1485,9 @@ mod tests {
 
     #[test]
     fn the_plus_slot_widens_from_its_square_to_fit_the_label() {
-        assert_eq!(plus_slot_w(0.0, 60.0), TAB_BAR_H, "the 52pt square");
-        assert_eq!(plus_slot_w(1.0, 60.0), PLUS_LABEL_X + 60.0 + TAB_PAD_RIGHT);
-        assert_eq!(plus_slot_w(0.5, 60.0), (TAB_BAR_H + PLUS_LABEL_X + 60.0 + TAB_PAD_RIGHT) / 2.0);
+        assert_eq!(plus_slot_w(0.0, 60.0), 42.0, "a square slot");
+        let open = 4.0 + 8.0 + 16.0 + 8.0 + 60.0 + 12.0 + 4.0;
+        assert_eq!(plus_slot_w(1.0, 60.0), open, "a tab's slot, its paddings and gaps");
+        assert_eq!(plus_slot_w(0.5, 60.0), (42.0 + open) / 2.0);
     }
 }

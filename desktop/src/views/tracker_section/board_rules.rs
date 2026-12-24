@@ -506,7 +506,7 @@ impl TrackerSection {
             .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| this.board_cancel_delete(cx)))
             .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| this.board_confirm_delete(window, cx)));
             return Some(
-                ui::scrim("board-rule-delete-scrim", theme)
+                ui::region_scrim("board-rule-delete-scrim", theme)
                     .track_focus(&self.dialog_focus)
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.delete_key(e, window, cx)))
                     .child(dialog)
@@ -514,6 +514,6 @@ impl TrackerSection {
             );
         }
         let (sheet, _) = self.board.sheet.as_ref()?;
-        Some(ui::scrim("rule-sheet-scrim", theme).child(sheet.clone()).into_any_element())
+        Some(ui::region_scrim("rule-sheet-scrim", theme).child(sheet.clone()).into_any_element())
     }
 }

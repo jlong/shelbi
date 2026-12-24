@@ -68,14 +68,14 @@ const BUTTON_RADIUS: f32 = 6.0;
 const ICON_SLOT: f32 = 20.0;
 /// The widest the button's name grows before it truncates.
 pub const NAME_MAX_W: f32 = 160.0;
-/// The room after the button, before the strip's first rule (Figma: a 98pt
-/// slot for a 90pt switcher).
-pub const TRAIL: f32 = 8.0;
+/// The room after the button, before the first tab's slot: the button is as
+/// far from the first pill as the pills are from each other.
+pub const TRAIL: f32 = crate::views::tab_bar::SLOT_PAD;
 /// Below this window width the button drops its name: dot and chevron.
 pub const NARROW_W: f32 = 480.0;
 /// The button's width before it has painted (`mac1`, near enough for a
 /// frame of the slide).
-const SLOT_W_GUESS: f32 = 98.0;
+const SLOT_W_GUESS: f32 = 94.0;
 
 /// The menu's width, and the widest it grows for a long name.
 pub const MENU_W: f32 = 236.0;
@@ -571,6 +571,7 @@ pub fn render_slot<H: SidebarHost>(props: &SwitcherProps<'_>, theme: &Theme, cx:
         .flex_none()
         .items_center()
         .h(px(crate::views::tab_bar::TAB_BAR_H))
+        .pt(px(crate::views::sidebar::TITLEBAR_TOP))
         .pr(px(TRAIL))
         .child(render_button(props, theme, cx))
         .child(measure);

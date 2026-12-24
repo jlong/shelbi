@@ -89,6 +89,7 @@ use crate::elements::window_controls;
 use crate::keys::chord_from_keystroke;
 use crate::machine_registry::MachineRegistry;
 use crate::platform::launch::{services, tailnet_peers, Booted, BootstrapDaemon, LaunchServices};
+use crate::theme::card;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::{self, Theme};
 
@@ -1018,7 +1019,9 @@ impl LaunchView {
             .w(px(LEFT_W))
             .h_full()
             .p(px(INSET))
-            .bg(theme.sidebar)
+            // A window of its own has two panels; in a New tab it lies on the
+            // window's background, beside the card.
+            .when(self.host == Host::Window, |d| d.bg(theme.sidebar))
             .child(
                 div()
                     .flex()
@@ -1351,9 +1354,21 @@ impl Render for LaunchView {
         let right = match self.state(cx) {
             // Each column paints its own surface: one coat of the glass each
             // while the window is translucent.
-            LaunchState::Projects => self.render_lists(&theme, cx).bg(theme.canvas).into_any_element(),
-            LaunchState::NoProjects => self.render_empty(&theme).bg(theme.canvas).into_any_element(),
+            LaunchState::Projects => self.render_lists(&theme, cx).into_any_element(),
+            LaunchState::NoProjects => self.render_empty(&theme).into_any_element(),
         };
+        let right = div()
+            .debug_selector(|| "launch-main".into())
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .map(|d| match self.host {
+                Host::Window => d.bg(theme.canvas),
+                Host::Tab => d.ml(px(card::GAP)).child(card::here()),
+            })
+            .child(right);
         // ⌘W cancels the dialog first, then closes the launch window; in a
         // tab, with no dialog, it is the window's (it closes the tab).
         let close_here = self.host == Host::Window || self.dialog.is_some();
@@ -1371,7 +1386,7 @@ impl Render for LaunchView {
             .relative()
             .flex()
             .size_full()
-            .bg(theme.nested(theme.canvas))
+            .when(self.host == Host::Window, |d| d.bg(theme.nested(theme.canvas)))
             .text_color(theme.foreground)
             .font_family(style::UI_FAMILY)
             .child(self.render_welcome(&theme, cx))

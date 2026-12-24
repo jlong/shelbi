@@ -24,7 +24,9 @@
 //!
 //! Regions sit beside interactive elements, never under them: gpui hovers
 //! every hitbox under the pointer, so a region under a tab would arm on the
-//! tab's press too.
+//! tab's press too. Nor do two regions overlap: on Windows each is a marked
+//! area of its own (`window_controls::test_log::assert_clear` checks both,
+//! on every system).
 
 use std::cell::Cell;
 
@@ -74,6 +76,8 @@ pub fn region(id: impl Into<ElementId>) -> Stateful<Div> {
             .absolute()
             .size_full(),
         );
+    #[cfg(test)]
+    let el = el.child(super::window_controls::test_log::region_probe());
     if cfg!(windows) {
         super::window_controls::mark(el, gpui::WindowControlArea::Drag)
     } else {

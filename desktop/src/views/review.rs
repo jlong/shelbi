@@ -99,7 +99,7 @@ use crate::assets::{icons, Icon};
 use crate::keys::chord_from_keystroke;
 use crate::refresh::SessionSink;
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
-use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, NAV_RADIUS};
+use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, ROW_RADIUS};
 use crate::theme::Theme;
 
 /// The blocking work behind a review, run on the background executor:
@@ -1683,7 +1683,7 @@ impl ReviewView {
                         current,
                         selected(row) && chip.is_none(),
                         chip.is_none(),
-                        px(NAV_RADIUS),
+                        px(ROW_RADIUS),
                         theme,
                     )
                     .child(motion::probe(&self.switch_track, id))
@@ -1706,7 +1706,7 @@ impl ReviewView {
                         current,
                         selected(row) && chip.is_none(),
                         chip.is_none(),
-                        px(NAV_RADIUS),
+                        px(ROW_RADIUS),
                         theme,
                     )
                     .child(motion::probe(&self.switch_track, id))
@@ -1723,9 +1723,7 @@ impl ReviewView {
         let views = task_panel::views_block()
             .child(motion::origin_probe(&self.switch_track))
             .children(chip.map(|b| {
-                motion::floating_chip(b, |d| {
-                    style::nav_chip(d.rounded(px(NAV_RADIUS)), theme)
-                })
+                style::sliding_nav_chip(b, theme)
             }))
             .children(views);
 

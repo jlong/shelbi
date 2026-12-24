@@ -94,6 +94,10 @@ At resolve time, never as an opacity layer (which would fade text too):
 - gpui-kit's `background` is `nested(canvas)`, so a kit widget never adds a
   coat.
 
+Since [`rounded-chrome`](rounded-chrome.md), `theme::card` coats the whole
+window, the background around the focused region's card and the card itself,
+and the regions paint no surface of their own.
+
 Known: while two panels slide past each other (a column swap, the sidebar's
 hide), a translucent window shows the outgoing panel through the incoming
 one for the length of the slide, since neither coats its own surface.

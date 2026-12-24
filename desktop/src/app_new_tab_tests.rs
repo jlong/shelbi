@@ -81,9 +81,18 @@ fn drawn(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: &'sta
     bounds_in(cx, h, selector).is_some()
 }
 
-/// The window's tabs after `beta` and the `+`: alpha, beta, New tab.
+/// `h` under Reduce Motion, so the `+` is the New tab as soon as it opens.
+/// For a test that measures or presses in that slot: on the real clock it
+/// would find it wherever its 240ms turn had got to.
+fn without_motion(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) {
+    update(cx, h, |w, _, _| w.reduce_motion = Rc::new(|| true));
+}
+
+/// The window's tabs after `beta` and the `+`: alpha, beta, New tab (the
+/// `+` done turning into it: [`without_motion`]).
 pub(super) fn with_new_tab(cx: &mut TestAppContext, f: &Fixture) -> WindowHandle<ShelbiWindow> {
     let h = open(cx, f, "alpha", 0);
+    without_motion(cx, h);
     update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
     draw(cx, h);
     click(cx, h, "tab-plus");
@@ -104,6 +113,12 @@ fn hand_clock(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Rc<Cell
 
 fn width(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: &'static str) -> f32 {
     bounds_in(cx, h, selector).unwrap_or_else(|| panic!("{selector} is drawn")).size.width.as_f32()
+}
+
+/// How far into its slot the New tab's `×` is centered.
+fn close_x(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> gpui::Pixels {
+    let close = bounds_in(cx, h, "tab-close-new-tab").expect("the × is drawn");
+    close.center().x - bounds_in(cx, h, "tab-new-tab").expect("the New tab is drawn").left()
 }
 
 /// The New tab's width, fully open, from its label's as it painted.
@@ -139,13 +154,12 @@ fn plus_opens_a_new_tab_showing_the_launch_screen(cx: &mut TestAppContext) {
     let tab = read(cx, h, |w, cx| w.tab_props(cx).into_iter().find(|t| t.name == NEW_TAB).unwrap());
     assert_eq!((tab.label.as_ref(), tab.selected, tab.working), ("New tab", true, false));
     // The `+` became it, in its slot past beta: no `+` is left to start
-    // another, and its `×` is where the `+` was.
+    // another.
     assert!(drawn(cx, h, "tab-new-tab") && drawn(cx, h, "tab-close-new-tab"));
     assert!(!drawn(cx, h, "tab-plus"), "no separate +");
     let (beta, new_tab) = (bounds_in(cx, h, "tab-beta").unwrap(), bounds_in(cx, h, "tab-new-tab").unwrap());
-    assert!(new_tab.left() > beta.right(), "at the bar's end");
-    let close = bounds_in(cx, h, "tab-close-new-tab").unwrap();
-    assert_eq!(close.center().x - new_tab.left(), px(26.0), "centered where the + was");
+    assert_eq!(new_tab.left(), beta.right(), "at the bar's end");
+    assert_eq!(close_x(cx, h), px(20.0), "where a tab's × is");
 
     // The launch screen fills the window under the bar: no sidebar.
     for screen in ["new-tab", "launch", "launch-welcome", "launch-projects", "launch-add-project", "launch-connect-remote"] {
@@ -153,7 +167,12 @@ fn plus_opens_a_new_tab_showing_the_launch_screen(cx: &mut TestAppContext) {
     }
     assert!(!drawn(cx, h, "sidebar"));
     let bar = bounds_in(cx, h, "tab-bar").unwrap();
-    assert_eq!(bounds_in(cx, h, "launch").unwrap().top(), bar.bottom());
+    assert_eq!(bounds_in(cx, h, "launch").unwrap().top(), bar.bottom() + px(4.0));
+    // Its lists are the card, 8pt past the welcome panel, which lies on the
+    // window's background.
+    let lists = bounds_in(cx, h, "launch-main").unwrap();
+    assert_eq!(update(cx, h, |_, window, cx| crate::theme::card::bounds(window, cx)), Some(lists));
+    assert_eq!(lists.left() - bounds_in(cx, h, "launch-welcome").unwrap().right(), px(8.0));
     let launch = read(cx, h, |w, _| w.new_tab.clone()).unwrap();
     assert_eq!(cx.update(|cx| launch.read(cx).host()), Host::Tab, "the launch window's own view");
     assert!(read(cx, h, |w, _| w.command_model().project.is_none()), "no project");
@@ -172,25 +191,27 @@ fn the_plus_turns_into_the_new_tab_and_back(cx: &mut TestAppContext) {
     let h = open(cx, &f, "alpha", 0);
     update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
     let now = hand_clock(cx, h);
-    assert_near(width(cx, h, "tab-plus"), 52.0, "the 52pt square");
+    assert_near(width(cx, h, "tab-plus"), 42.0, "a square slot");
     let beta = bounds_in(cx, h, "tab-beta").unwrap();
     let t0 = now.get();
     click(cx, h, "tab-plus");
     assert!(on_new_tab(cx, h), "the launch screen shows at once");
     assert!(drawn(cx, h, "launch"));
     // Still the square as the click lands, then widening on the curve.
-    assert_near(width(cx, h, "tab-new-tab"), 52.0, "");
+    assert_near(width(cx, h, "tab-new-tab"), 42.0, "");
+    assert_eq!(close_x(cx, h), px(21.0), "its × in the square's middle, where the + was");
     let full = open_width(cx, h);
-    assert!(full > 52.0 + 40.0, "{full}: room for the label");
+    assert!(full > 42.0 + 40.0, "{full}: room for the label");
     now.set(t0 + motion::TAB_MORPH / 4);
     let quarter = width(cx, h, "tab-new-tab");
-    let eased = 52.0 + (full - 52.0) * motion::ease_out_expo(0.25);
+    let eased = 42.0 + (full - 42.0) * motion::ease_out_expo(0.25);
     assert!((quarter - eased).abs() < 0.5, "{quarter} vs {eased}");
     assert!(read(cx, h, |w, _| w.plus_morph.animating(true, t0 + motion::TAB_MORPH / 4, false)));
     // The tabs before it never move.
     assert_eq!(bounds_in(cx, h, "tab-beta").unwrap(), beta);
     now.set(t0 + motion::TAB_MORPH);
     assert_near(width(cx, h, "tab-new-tab"), full, "");
+    assert_eq!(close_x(cx, h), px(20.0), "slid to where a tab's × is");
     assert_eq!(bounds_in(cx, h, "tab-beta").unwrap(), beta);
 
     // Its `×`: back the same way, to a lone `+`.
@@ -201,9 +222,9 @@ fn the_plus_turns_into_the_new_tab_and_back(cx: &mut TestAppContext) {
     assert_near(width(cx, h, "tab-plus"), full, "turning back from the New tab");
     now.set(t1 + motion::TAB_MORPH / 2);
     let half = width(cx, h, "tab-plus");
-    assert!(half > 52.0 && half < full, "{half}");
+    assert!(half > 42.0 && half < full, "{half}");
     now.set(t1 + motion::TAB_MORPH);
-    assert_near(width(cx, h, "tab-plus"), 52.0, "");
+    assert_near(width(cx, h, "tab-plus"), 42.0, "");
     assert!(!drawn(cx, h, "tab-new-tab-label"), "the label is gone under the +");
     assert_eq!(bounds_in(cx, h, "tab-beta").unwrap(), beta);
 }
@@ -213,16 +234,16 @@ fn under_reduce_motion_the_plus_turns_at_once(cx: &mut TestAppContext) {
     let f = setup(cx);
     let h = open(cx, &f, "alpha", 0);
     let _now = hand_clock(cx, h);
-    update(cx, h, |w, _, _| w.reduce_motion = Rc::new(|| true));
+    without_motion(cx, h);
     click(cx, h, "tab-plus");
     let full = open_width(cx, h);
     assert_near(width(cx, h, "tab-new-tab"), full, "open as the click lands");
     click(cx, h, "tab-close-new-tab");
-    assert_near(width(cx, h, "tab-plus"), 52.0, "closed as the click lands");
+    assert_near(width(cx, h, "tab-plus"), 42.0, "closed as the click lands");
     // ⌘W too.
     click(cx, h, "tab-plus");
     update(cx, h, |w, window, cx| w.close_window(window, cx));
-    assert_near(width(cx, h, "tab-plus"), 52.0, "");
+    assert_near(width(cx, h, "tab-plus"), 42.0, "");
     assert_eq!(windows(cx).len(), 1);
 }
 
@@ -285,9 +306,9 @@ fn a_project_picked_on_the_launch_screen_opens_in_the_tabs_place(cx: &mut TestAp
     assert_eq!(read(cx, h, |w, _| w.window_state.tabs.clone()), keys(&["alpha", "beta", "gamma"]));
     // A plain `+` past it, just there: no turning back.
     assert!(drawn(cx, h, "tab-gamma"));
-    assert_near(width(cx, h, "tab-plus"), 52.0, "");
+    assert_near(width(cx, h, "tab-plus"), 42.0, "");
     assert!(!drawn(cx, h, "tab-new-tab-label"));
-    assert!(bounds_in(cx, h, "tab-plus").unwrap().left() > bounds_in(cx, h, "tab-gamma").unwrap().right());
+    assert_eq!(bounds_in(cx, h, "tab-plus").unwrap().left(), bounds_in(cx, h, "tab-gamma").unwrap().right());
 }
 
 #[gpui::test]
@@ -411,6 +432,7 @@ fn the_new_tab_never_drags_or_tears_off(cx: &mut TestAppContext) {
     let f = tearoff_fixture(cx, &["alpha", "beta"]);
     launch_deps(cx);
     let a = open_at(cx, &f, "alpha", 0, super::window_tests::frame(0.0, 0.0), &["alpha", "beta"]);
+    without_motion(cx, a);
     update(cx, a, |w, window, cx| w.open_new_tab(window, cx));
     draw(cx, a);
     assert_eq!(tabs_of(cx, a), ["alpha", "beta", NEW_TAB]);
@@ -424,7 +446,7 @@ fn the_new_tab_never_drags_or_tears_off(cx: &mut TestAppContext) {
     assert_eq!(tabs_of(cx, a), ["alpha", "beta", NEW_TAB]);
     // Pulled far off the bar: no window of its own.
     press_and_start(cx, a, "tab-new-tab-label");
-    let away = point(px(450.0), px(52.0 + 300.0));
+    let away = point(px(450.0), px(46.0 + 300.0));
     super::window_tests::move_to(cx, a, away);
     release_at(cx, a, away);
     assert_eq!(cx.update(|cx| cx.global::<Shell>().windows.len()), 1);
@@ -436,6 +458,7 @@ fn a_tab_dragged_to_the_end_lands_before_the_new_tab(cx: &mut TestAppContext) {
     let f = tearoff_fixture(cx, &["alpha", "beta"]);
     launch_deps(cx);
     let a = open_at(cx, &f, "alpha", 0, super::window_tests::frame(0.0, 0.0), &["alpha", "beta"]);
+    without_motion(cx, a);
     update(cx, a, |w, window, cx| w.open_new_tab(window, cx));
     draw(cx, a);
     let new_tab = bounds_in(cx, a, "tab-new-tab").unwrap();

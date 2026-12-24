@@ -2879,6 +2879,7 @@ pub(super) fn backdrop(theme: &Theme, cx: &mut Context<IssuesView>) -> gpui::Sta
         .size_full()
         .flex()
         .flex_col()
+        .rounded(px(crate::theme::card::RADIUS))
         .bg(dim)
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             if !this.editor_focused(cx) {

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::channel::mpsc::{unbounded, UnboundedSender};
-use gpui::{point, size, Modifiers, MouseButton, TestAppContext};
+use gpui::{point, size, Modifiers, MouseButton, Pixels, TestAppContext};
 use shelbi_app::panes::facts::{EditorFact, MenuFacts};
 use shelbi_app::panes::launch::Availability;
 use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, MAX_PANES};
@@ -633,7 +633,8 @@ fn ctrl_j_and_k_reach_the_program_without_stacked_panes(cx: &mut TestAppContext)
 fn painted_in(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: String) -> gpui::Hsla {
     let area = bounds_in(cx, h, leak(selector.clone())).unwrap_or_else(|| panic!("{selector} is drawn"));
     let (edge, body) = (
-        point(area.left() + px(3.0), area.bottom() - px(3.0)),
+        // Clear of the card's rounded corner.
+        point(area.left() + px(5.0), area.bottom() - px(5.0)),
         point(area.left() + area.size.width * 0.5, area.top() + area.size.height * 0.75),
     );
     update(cx, h, |w, window, _| {
@@ -916,7 +917,7 @@ fn no_region_is_painted_twice_on_the_glass(cx: &mut TestAppContext) {
     let once = |cx: &mut TestAppContext, region: String, what: &str| {
         draw(cx, h);
         let area = bounds_in(cx, h, leak(region.clone())).unwrap_or_else(|| panic!("{region} is drawn"));
-        let at = point(area.left() + px(3.0), area.bottom() - px(3.0));
+        let at = point(area.left() + px(3.0), area.bottom() - px(20.0));
         let coats = update(cx, h, |_, window, _| painted::coats(window, at));
         assert_eq!(coats.len(), 1, "{what}, {region}: {coats:?}");
         assert!((coats[0].a - 0.7).abs() < 0.01, "{what}, {region}: {coats:?}");
@@ -928,6 +929,122 @@ fn no_region_is_painted_twice_on_the_glass(cx: &mut TestAppContext) {
         for region in ["leading-column".to_string(), "pane-main".into(), format!("pane-{shell}"), "pane-divider-0".into()] {
             once(cx, region, if nav { "the nav focused" } else { "a pane focused" });
         }
+    }
+}
+
+/// The window's card and each region's bounds, for the tests below.
+fn card_of(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Bounds<Pixels> {
+    draw(cx, h);
+    update(cx, h, |_, window, cx| crate::theme::card::bounds(window, cx)).expect("a card")
+}
+
+#[gpui::test]
+fn the_focused_region_is_the_card_at_its_distances(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    draw(cx, h);
+    let window = update(cx, h, |_, window, _| window.viewport_size());
+    let nav = bounds_in(cx, h, "leading-column").unwrap();
+    let main = bounds_in(cx, h, "main-area").unwrap();
+    // 8 from the window's edges, 4 under the title bar, 8 from each other.
+    assert_eq!((nav.left(), nav.size.width), (px(8.0), px(280.0)));
+    assert_eq!(main.left() - nav.right(), px(8.0));
+    assert_eq!(window.width - main.right(), px(8.0));
+    for region in [nav, main] {
+        assert_eq!((region.top(), window.height - region.bottom()), (px(50.0), px(8.0)));
+    }
+    assert_eq!(card_of(cx, h), main);
+    update(cx, h, |w, window, cx| w.focus_sidebar(window, cx));
+    assert_eq!(card_of(cx, h), nav, "the nav, focused");
+    assert_eq!(bounds_in(cx, h, "main-area").unwrap(), main, "nothing moves");
+
+    // Split: each pane 8 from the next, and the focus moves only the card.
+    let shell = shell_pane(cx, h);
+    draw(cx, h);
+    let shell_region = leak(format!("pane-{shell}"));
+    let (left, right) = (bounds_in(cx, h, "pane-main").unwrap(), bounds_in(cx, h, shell_region).unwrap());
+    assert_eq!((left.left(), right.right()), (main.left(), main.right()));
+    assert_eq!(right.left() - left.right(), px(8.0));
+    assert_eq!(card_of(cx, h), right);
+    let resizes = state.resizes();
+    chord(cx, h, PaneCommand::Focus(shelbi_app::panes::Direction::Left));
+    assert_eq!(card_of(cx, h), left);
+    update(cx, h, |w, window, cx| w.focus_sidebar(window, cx));
+    assert_eq!(card_of(cx, h), nav);
+    assert_eq!(bounds_in(cx, h, "pane-main").unwrap(), left);
+    assert_eq!(bounds_in(cx, h, shell_region).unwrap(), right);
+    assert_eq!(state.resizes(), resizes, "no terminal resizes");
+}
+
+#[gpui::test]
+fn a_hidden_sidebar_leaves_the_main_area_the_windows_edge(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    update(cx, h, |w, _, cx| {
+        w.reduce_motion = Rc::new(|| true);
+        w.toggle_sidebar(cx);
+    });
+    draw(cx, h);
+    draw(cx, h);
+    assert!(bounds_in(cx, h, "leading-column").is_none());
+    assert_eq!(bounds_in(cx, h, "main-area").unwrap().left(), px(8.0));
+}
+
+/// Nothing shows past the card's corners, and everything off the card is
+/// the one background: on glass, one coat of it.
+#[gpui::test]
+fn the_background_shows_past_the_cards_corners(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let _ = shell_pane(cx, h);
+    for opacity in [1.0, 0.7] {
+        cx.update(|cx| {
+            let theme = cx.global::<Theme>().with_opacity(opacity);
+            crate::theme::install(theme, cx);
+        });
+        for nav in [false, true] {
+            update(cx, h, |w, window, cx| if nav { w.focus_sidebar(window, cx) } else { w.focus_main(window, cx) });
+            let card = card_of(cx, h);
+            let past = [
+                card.origin + point(px(1.0), px(1.0)),
+                card.top_right() + point(px(-1.0), px(1.0)),
+                card.bottom_left() + point(px(1.0), px(-1.0)),
+                card.bottom_right() + point(px(-1.0), px(-1.0)),
+                // The title bar's end and the window's edge.
+                point(card.right(), px(20.0)),
+                point(px(2.0), px(400.0)),
+            ];
+            let (ground, coats) = update(cx, h, |_, window, cx| {
+                (cx.global::<Theme>().sidebar, past.map(|at| painted::coats(window, at)))
+            });
+            for (at, coats) in past.iter().zip(coats) {
+                let what = format!("{at:?} at {opacity}, the nav focused: {nav}: {coats:?}");
+                assert!(painted::same(*coats.last().expect("painted"), ground), "{what}");
+                assert!(opacity == 1.0 || coats.len() == 1, "{what}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn a_gaps_line_lights_only_while_it_is_dragged(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let _ = shell_pane(cx, h);
+    draw(cx, h);
+    for (grab, line) in [("pane-grab-0", "pane-divider-lit-0"), ("sidebar-resize", "sidebar-resize-lit")] {
+        let gap = bounds_in(cx, h, grab).unwrap_or_else(|| panic!("{grab}"));
+        assert_eq!(gap.size.width, px(8.0), "{grab}: the whole gap");
+        assert!(bounds_in(cx, h, line).is_none(), "{line} at rest");
+        vcx(cx, h).simulate_mouse_down(gap.center(), MouseButton::Left, Modifiers::none());
+        let to = gap.center() + point(px(30.0), px(0.0));
+        vcx(cx, h).simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        draw(cx, h);
+        let lit = bounds_in(cx, h, line).unwrap_or_else(|| panic!("{line} while dragged"));
+        assert_eq!(lit.size.width, px(2.0));
+        let moved = bounds_in(cx, h, grab).unwrap();
+        assert!(moved.left() > gap.left(), "{grab} follows the pointer");
+        assert!((lit.center().x - moved.center().x).abs() < px(1.0));
+        release_at(cx, h, to);
+        draw(cx, h);
+        assert!(bounds_in(cx, h, line).is_none(), "{line} once let go");
     }
 }
 

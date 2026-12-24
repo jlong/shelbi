@@ -58,7 +58,7 @@ pub use layout::{
     Arranged, Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, Node,
     SplitDir, SplitRefused, Step, TabKind,
 };
-pub use solve::{Divider, DividerPath, Metrics, Rect, Size, Solved, Unit};
+pub use solve::{Divider, DividerPath, Metrics, Rect, Size, Solved, Unit, GAP_PT};
 pub use store::{Client, Loaded, PanesFile, SaveDebounce, SavedLayout, SavedPane};
 
 /// The most panes one tab holds (open question 10). Before this, the minimum

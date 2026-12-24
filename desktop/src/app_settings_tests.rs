@@ -439,7 +439,7 @@ fn toggle_sidebar_collapses_the_settings_sidebar(cx: &mut TestAppContext) {
     s.h.click_selector("settings-toggle");
     s.now.set(s.now.get() + Duration::from_millis(30));
     s.h.draw();
-    let column = s.bounds("leading-column").expect("still going").size.width;
+    let column = s.bounds("leading-room").expect("still going").size.width;
     let slid = s.bounds("settings-sidebar").expect("still drawn");
     assert!(column > px(0.0) && column < full, "{column:?}");
     assert_eq!(slid.size.width, full, "never laid out narrower");
@@ -3004,7 +3004,7 @@ fn the_editor_takes_the_window_without_the_sidebar(cx: &mut TestAppContext) {
     let mut s = Settings::open_editor(cx, "task");
     assert!(!s.drawn("column-settings") && !s.drawn("leading-column"), "no sidebar");
     let titlebar = s.bounds("workflow-editor-titlebar").unwrap();
-    assert_eq!((titlebar.top(), titlebar.size.height), (px(0.0), px(52.0)), "the window's top row");
+    assert_eq!((titlebar.top(), titlebar.size.height), (px(0.0), px(46.0)), "the window's top row");
     let back = s.bounds("workflow-editor-back").unwrap();
     assert_eq!(back.left(), px(sidebar::BESIDE_TRAFFIC_LIGHTS), "beside the traffic lights");
     assert!(
@@ -3013,7 +3013,7 @@ fn the_editor_takes_the_window_without_the_sidebar(cx: &mut TestAppContext) {
         back.left()
     );
     let middle = back.top() + back.size.height / 2.0;
-    assert_eq!(middle, px(sidebar::TITLEBAR_H / 2.0), "centered on the traffic lights");
+    assert_eq!(middle, px(sidebar::TITLEBAR_CENTER_Y), "centered on the traffic lights");
     assert!(s.drawn("workflow-editor-default-badge"), "Task is the default");
     assert!(s.drawn("workflow-editor-save") && !s.drawn("workflow-editor-discard"), "nothing to discard yet");
     assert!(s.drawn("workflow-form") && s.drawn("workflow-statuses-table"));
@@ -4585,7 +4585,7 @@ fn the_agent_editor_takes_the_window_without_the_sidebar(cx: &mut TestAppContext
     let mut s = Settings::open_agent(cx, "developer");
     assert!(!s.drawn("column-settings") && !s.drawn("leading-column"), "no sidebar");
     let titlebar = s.bounds("agent-editor-titlebar").unwrap();
-    assert_eq!((titlebar.top(), titlebar.size.height), (px(0.0), px(52.0)), "the window's top row");
+    assert_eq!((titlebar.top(), titlebar.size.height), (px(0.0), px(46.0)), "the window's top row");
     let back = s.bounds("agent-editor-back").unwrap();
     assert_eq!(back.left(), px(sidebar::BESIDE_TRAFFIC_LIGHTS), "beside the traffic lights");
     assert_eq!(s.agent_title(), "developer");

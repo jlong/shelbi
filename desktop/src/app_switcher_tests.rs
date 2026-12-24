@@ -128,9 +128,9 @@ fn the_tab_bar_is_unchanged_with_no_remote(cx: &mut TestAppContext) {
     draw(cx, a);
     assert!(!drawn(cx, a, "machine-switcher"));
     assert!(!drawn(cx, a, "machine-switcher-slot"));
-    assert_eq!(first_x(cx, a), tab_bar::LEAD_X + 1.0, "the first tab's rule right past the lead");
+    assert_eq!(first_x(cx, a), tab_bar::LEAD_X, "the first tab right past the lead");
     let alpha = bounds_in(cx, a, "tab-alpha").unwrap();
-    assert_eq!(alpha.left(), px(tab_bar::LEAD_X + 1.0));
+    assert_eq!(alpha.left(), px(tab_bar::LEAD_X));
     let lead = bounds_in(cx, a, "tab-bar-drag-lead").unwrap();
     assert_eq!((lead.left(), lead.right()), (px(0.0), px(tab_bar::LEAD_X)));
     // A second window, and the sidebar hidden: still nothing.
@@ -138,7 +138,7 @@ fn the_tab_bar_is_unchanged_with_no_remote(cx: &mut TestAppContext) {
     assert!(!drawn(cx, b, "machine-switcher"));
     update(cx, a, |w, _, cx| w.toggle_sidebar(cx));
     assert!(!drawn(cx, a, "machine-switcher"));
-    assert_eq!(first_x(cx, a), tab_bar::LEAD_X + tab_bar::TOGGLE_ROOM + 1.0);
+    assert_eq!(first_x(cx, a), tab_bar::LEAD_X + tab_bar::TOGGLE_ROOM);
 }
 
 #[gpui::test]
@@ -158,8 +158,8 @@ fn the_switcher_shows_in_every_window_once_a_remote_is_held(cx: &mut TestAppCont
     assert_eq!(button.size.height, px(crate::views::machine_switcher::BUTTON_H));
     assert_eq!(
         first_x(cx, b),
-        button.right().as_f32() + crate::views::machine_switcher::TRAIL + 1.0,
-        "the tabs step right by its slot: 8pt, then the first rule"
+        button.right().as_f32() + crate::views::machine_switcher::TRAIL,
+        "the tabs step right by its slot"
     );
     assert!(first_x(cx, b) > before);
     let alpha = bounds_in(cx, b, "tab-alpha").unwrap();
@@ -177,7 +177,7 @@ fn the_switcher_shows_in_every_window_once_a_remote_is_held(cx: &mut TestAppCont
     for w in [a, b] {
         draw(cx, w);
         assert!(!drawn(cx, w, "machine-switcher"), "gone again");
-        assert_eq!(first_x(cx, w), tab_bar::LEAD_X + 1.0);
+        assert_eq!(first_x(cx, w), tab_bar::LEAD_X);
     }
     assert_eq!(machine_of(cx, a), MachineId::Local);
 }
@@ -393,7 +393,7 @@ fn the_switcher_waits_for_its_menu_to_close_before_hiding(cx: &mut TestAppContex
     keys(cx, a, "escape");
     draw(cx, a);
     assert!(!drawn(cx, a, "machine-switcher"));
-    assert_eq!(first_x(cx, a), tab_bar::LEAD_X + 1.0);
+    assert_eq!(first_x(cx, a), tab_bar::LEAD_X);
 }
 
 #[gpui::test]
@@ -422,7 +422,7 @@ fn the_switcher_slides_in_and_out_with_motion(cx: &mut TestAppContext) {
     let full = first_x(cx, a);
     assert!(full > mid, "{full} > {mid}");
     let button = bounds_in(cx, a, "machine-switcher").unwrap();
-    assert_eq!(full, button.right().as_f32() + crate::views::machine_switcher::TRAIL + 1.0, "all the way in");
+    assert_eq!(full, button.right().as_f32() + crate::views::machine_switcher::TRAIL, "all the way in");
     // And out the same way once nothing is held.
     let registry = machines(cx);
     cx.update(|cx| registry.update(cx, |r, cx| r.disconnect(HOST, cx)));

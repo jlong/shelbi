@@ -73,15 +73,15 @@ fn the_tab_bar_spans_the_window_over_the_sidebar(cx: &mut TestAppContext) {
     let viewport = h.cx.update(|window, _| window.viewport_size());
     let bar = bounds(&mut h, "tab-bar");
     assert_eq!(bar.origin, point(px(0.0), px(0.0)));
-    assert_eq!(bar.size, size(viewport.width, px(52.0)), "full width, 52pt");
+    assert_eq!(bar.size, size(viewport.width, px(46.0)), "full width, 46pt");
 
-    // No toolbar: the tabs start 17pt past the traffic lights, at the first
-    // tab's 1pt rule, and run the bar's height.
+    // No toolbar: the tabs start 17pt past the traffic lights, each a 34pt
+    // pill in a 42pt slot under 4pt of room, 8pt from the next.
     assert!(!drawn(&mut h, "tab-bar-sidebar"), "no toggle while the sidebar shows");
     let alpha = bounds(&mut h, "tab-alpha");
     assert_eq!(alpha.left(), first_x(&h));
-    assert_eq!(first_x(&h), px(tab_bar::LEAD_X + 1.0), "no remote: no switcher before it");
-    assert_eq!((alpha.top(), alpha.size.height), (px(0.0), px(52.0)));
+    assert_eq!(first_x(&h), px(tab_bar::LEAD_X), "no remote: no switcher before it");
+    assert_eq!((alpha.top(), alpha.size.height), (px(4.0), px(42.0)));
 
     // Nothing at the bar's right end: Search is the sidebar header's.
     assert_no_tab_bar_search(&mut h);
@@ -90,15 +90,27 @@ fn the_tab_bar_spans_the_window_over_the_sidebar(cx: &mut TestAppContext) {
 
     let beta = bounds(&mut h, "tab-beta");
     let plus = bounds(&mut h, "tab-plus");
-    assert_eq!(beta.left(), alpha.right() + px(1.0));
-    assert_eq!(plus.left(), beta.right() + px(1.0));
-    assert_eq!(plus.size, size(px(52.0), px(52.0)));
+    assert_eq!(beta.left(), alpha.right());
+    assert_eq!(plus.left(), beta.right());
+    assert_eq!(plus.size, size(px(42.0), px(42.0)));
+    let pills = ["tab-pill-alpha", "tab-pill-beta", "tab-pill-new-tab"].map(|p| bounds(&mut h, p));
+    for (pill, slot) in pills.iter().zip([alpha, beta, plus]) {
+        assert_eq!(*pill, slot.inset(px(4.0)), "4pt all round");
+    }
+    assert_eq!(pills[1].left() - pills[0].right(), px(8.0));
+    // The pill's middle is the traffic lights'.
+    assert_eq!(pills[0].center().y, px(sidebar::TITLEBAR_CENTER_Y));
+    // 8 before the dot's box, 8 between, 12 after the name.
+    let (lead, name) = (bounds(&mut h, "tab-dot-alpha"), bounds(&mut h, "tab-name-alpha"));
+    assert_eq!(lead.left() - pills[0].left(), px(8.0));
+    assert_eq!(name.left() - lead.right(), px(8.0));
+    assert_eq!(pills[0].right() - name.right(), px(12.0));
 
     // The sidebar starts under the bar with its 58pt header row (the
     // project's name, then Search and Toggle sidebar, 32pt, 4pt apart, 8pt
     // from its right edge), then the nav 8pt down: no project switcher.
     let sidebar = bounds(&mut h, "sidebar");
-    assert_eq!(sidebar.top(), px(52.0));
+    assert_eq!(sidebar.top(), px(50.0), "4pt under the bar");
     let header = bounds(&mut h, "sidebar-header");
     assert_eq!((header.top(), header.size.height), (sidebar.top(), px(58.0)));
     assert!(drawn(&mut h, "sidebar-header-name"));
@@ -122,8 +134,16 @@ fn the_tab_bar_spans_the_window_over_the_sidebar(cx: &mut TestAppContext) {
     }
 }
 
+/// What a drag from the 4pt of room over the tabs asks of the window: to
+/// move. Not on Windows, where that room is under the band that resizes the
+/// window from its top edge (`window_controls::over`), which takes the press.
+/// Only a maximized window, with no band, moves from there.
+const OVER_THE_TABS: &[crate::elements::window_drag::test_log::Call] =
+    if cfg!(windows) { &[] } else { &[crate::elements::window_drag::test_log::Call::Move] };
+
 #[gpui::test]
 fn hiding_the_sidebar_keeps_the_tab_bar_in_place(cx: &mut TestAppContext) {
+    use crate::elements::{window_controls, window_drag::test_log};
     let mut h = open(cx, &["alpha", "beta"], &[]);
     let bar = bounds(&mut h, "tab-bar");
     let alpha = bounds(&mut h, "tab-alpha");
@@ -135,9 +155,13 @@ fn hiding_the_sidebar_keeps_the_tab_bar_in_place(cx: &mut TestAppContext) {
     assert_no_tab_bar_search(&mut h);
     // The tabs step right to make room for the tab bar's toggle.
     let toggle = bounds(&mut h, "tab-bar-sidebar");
-    assert_eq!(toggle.origin, point(px(tab_bar::LEAD_X), px(10.0)));
+    assert_eq!(toggle.origin, point(px(tab_bar::LEAD_X), px(9.0)));
     assert_eq!(toggle.size, size(px(32.0), px(32.0)));
-    assert_eq!(bounds(&mut h, "tab-alpha").left(), toggle.right() + px(16.0 + 1.0));
+    assert_eq!(bounds(&mut h, "tab-pill-alpha").left(), toggle.right() + px(8.0));
+    // The room over the toggle moves the window, as over the tabs.
+    window_controls::test_log::assert_clear(&mut h.cx, &["tab-bar-sidebar", "tab-alpha", "tab-plus"]);
+    let above = point(toggle.center().x, px(sidebar::TITLEBAR_TOP / 2.0));
+    assert_eq!(test_log::drag_from(&mut h.cx, above), OVER_THE_TABS);
     h.click_selector("tab-bar-sidebar");
     assert!(drawn(&mut h, "sidebar"));
     assert_eq!(bounds(&mut h, "tab-bar"), bar);
@@ -588,8 +612,7 @@ fn dragging_a_tab_opens_a_slot_where_it_lands_and_the_order_sticks(cx: &mut Test
     h.take_calls();
     let names = ["tab-alpha", "tab-beta", "tab-gamma"];
     let rest = lefts(&mut h, &names);
-    // A slot is its tab and the rule after it.
-    let slot = |h: &mut Harness, n: &'static str| bounds(h, n).size.width + px(1.0);
+    let slot = |h: &mut Harness, n: &'static str| bounds(h, n).size.width;
     let gamma_w = slot(&mut h, "tab-gamma");
     // gamma over alpha's left half: the gap before alpha. alpha and beta
     // step right by gamma's slot; gamma's (empty) slot opens where alpha was.
@@ -597,7 +620,7 @@ fn dragging_a_tab_opens_a_slot_where_it_lands_and_the_order_sticks(cx: &mut Test
     drag_tab(&mut h, "tab-gamma", to);
     assert!(drawn(&mut h, "tab-drag-ghost"), "a tab-shaped ghost follows the pointer");
     let ghost = bounds(&mut h, "tab-drag-ghost");
-    assert_eq!(ghost.size.height, px(52.0), "the tab's height");
+    assert_eq!(ghost.size.height, px(42.0), "the tab's slot");
     assert!(ghost.contains(&to), "under the pointer");
     assert!(!drawn(&mut h, "tab-drop-marker"), "no insertion marker: the slot shows it");
     assert_eq!(lefts(&mut h, &names), [rest[0] + gamma_w, rest[1] + gamma_w, rest[0]]);
@@ -626,7 +649,7 @@ fn dragging_a_tab_opens_a_slot_where_it_lands_and_the_order_sticks(cx: &mut Test
     let to = quarter(&mut h, "tab-beta", true);
     drag_tab(&mut h, "tab-gamma", to);
     let beta = bounds(&mut h, "tab-beta");
-    assert_eq!(bounds(&mut h, "tab-gamma").left(), beta.right() + px(1.0), "the slot after beta");
+    assert_eq!(bounds(&mut h, "tab-gamma").left(), beta.right(), "the slot after beta");
     release(&mut h, to);
     assert_eq!(order(&h), ["alpha", "beta", "gamma"]);
 
@@ -712,7 +735,7 @@ fn the_tabs_slide_aside_and_back_from_where_they_are(cx: &mut TestAppContext) {
     };
     h.draw();
     let alpha = bounds(&mut h, "tab-alpha").left();
-    let gamma_w = bounds(&mut h, "tab-gamma").size.width + px(1.0);
+    let gamma_w = bounds(&mut h, "tab-gamma").size.width;
     let to = quarter(&mut h, "tab-alpha", false);
     // Where gamma rests (it is drawn elsewhere once its slot moves).
     let home = quarter(&mut h, "tab-gamma", false);
@@ -742,16 +765,22 @@ fn the_bars_empty_space_moves_the_window_and_a_tab_never_does(cx: &mut TestAppCo
     // The traffic lights' room, up to the first tab, is the bar's own.
     let lead = bounds(&mut h, "tab-bar-drag-lead");
     assert_eq!((lead.left(), lead.right()), (px(0.0), px(tab_bar::LEAD_X)));
-    assert_eq!(lead.size.height, px(52.0), "the bar's full height");
+    assert_eq!(lead.size.height, px(46.0), "the bar's full height");
     assert_eq!(bounds(&mut h, "tab-alpha").left(), first_x(&h), "the tabs stay put");
     // The traffic lights are native buttons over it; press past them.
     let beside = point(px(sidebar::TRAFFIC_LIGHTS_RIGHT + 4.0), lead.center().y);
     assert_eq!(test_log::drag_from(&mut h.cx, beside), [Call::Move]);
     // Past the `+`, to the window's edge.
     let end = bounds(&mut h, "tab-bar-drag-end");
-    assert_eq!(end.left(), bounds(&mut h, "tab-plus").right() + px(1.0), "past the + and its rule");
+    assert_eq!(end.left(), bounds(&mut h, "tab-plus").right(), "past the +");
     assert_eq!(test_log::drag_from(&mut h.cx, end.center()), [Call::Move]);
     assert_eq!(test_log::click_at(&mut h.cx, end.center(), 2), [Call::DoubleClick]);
+    // The room over a tab, from the lead to the bar's end.
+    let top = bounds(&mut h, "tab-bar-drag-top");
+    assert_eq!((top.left(), top.top()), (lead.right(), px(0.0)));
+    assert_eq!(top.bottom(), bounds(&mut h, "tab-beta").top(), "down to the tabs");
+    let above = point(bounds(&mut h, "tab-beta").center().x, top.center().y);
+    assert_eq!(test_log::drag_from(&mut h.cx, above), OVER_THE_TABS);
     assert_eq!(order(&h), ["alpha", "beta", "gamma"]);
     assert!(h.take_calls().is_empty(), "nothing switches");
 
@@ -782,6 +811,7 @@ fn the_tabs_stay_clear_of_the_windows_own_buttons(cx: &mut TestAppContext) {
     // buttons, and there is still somewhere to drag the window by.
     for width in [1400.0, 640.0, 360.0] {
         resize(&mut h, px(width));
+        test_log::assert_clear(&mut h.cx, &[]);
         let strip = bounds(&mut h, "tab-bar-strip");
         let areas = test_log::areas(&mut h.cx);
         if !cfg!(windows) {
@@ -796,7 +826,7 @@ fn the_tabs_stay_clear_of_the_windows_own_buttons(cx: &mut TestAppContext) {
         assert!(areas.contains(&(WindowControlArea::Drag, room)), "{width}: {areas:?}");
         let min = areas.iter().find(|(a, _)| *a == WindowControlArea::Min).unwrap().1;
         assert_eq!(min.left(), room.right(), "{width}: the buttons start where the bar ends");
-        assert_eq!(min.bottom(), px(tab_bar::TAB_BAR_H - 1.0), "the bar's rule runs on under them");
+        assert_eq!(min.bottom(), px(tab_bar::TAB_BAR_H), "the bar's height");
     }
 }
 

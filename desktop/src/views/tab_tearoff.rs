@@ -60,6 +60,7 @@ use gpui::{
 use shelbi_app::overlay::palette::ProjectIndicator;
 
 use super::project_menu;
+use super::tab_bar::{SLOT_PAD, TAB_GAP, TAB_PAD_LEFT, TAB_PAD_RIGHT};
 use super::tab_drag::BarRole;
 use crate::platform::screen::NativeWindow;
 use crate::theme::motion;
@@ -77,12 +78,10 @@ pub const CARD_RADIUS: f32 = 8.0;
 /// How long the ghost takes to turn into the card, or back: a menu's pace,
 /// on its curve.
 pub const MORPH: Duration = motion::MENU_IN;
-/// The tab ghost's height (the bar's).
-const TAB_H: f32 = super::tab_bar::TAB_BAR_H;
-/// The tab's padding, as the bar draws it.
-const TAB_PAD_LEFT: f32 = 16.0;
-const TAB_PAD_RIGHT: f32 = 20.0;
-const TAB_GAP: f32 = 8.0;
+/// The tab ghost's height: its slot's, the pill inset in it as in the bar.
+const TAB_H: f32 = super::tab_bar::SLOT_H;
+/// The room the dot is centered in, as in a tab.
+const DOT_BOX: f32 = 16.0;
 /// The card's padding around its name.
 const CARD_PAD: f32 = 16.0;
 /// The floating ghost window's room around the ghost, for its shadow.
@@ -451,9 +450,9 @@ pub fn sync_float(display: Option<gpui::DisplayId>, cx: &mut App) {
 
 /// The ghost as the drag draws it at `morph` (0 the tab, 1 the card): the
 /// selected tab's look (the main area's fill, its type) lifted off with a
-/// dialog's shadow, growing from the tab's `tab_w` × 52 into the
-/// [`CARD_W`] × [`CARD_H`] card with a dialog's corners, its name moving to
-/// the middle as the dot fades.
+/// dialog's shadow, growing from the pill in the tab's slot (`tab_w` ×
+/// [`TAB_H`]) into the [`CARD_W`] × [`CARD_H`] card with a dialog's corners,
+/// its name moving to the middle as the dot fades.
 pub fn ghost(label: SharedString, indicator: ProjectIndicator, morph: f32, tab_w: f32, theme: &Theme) -> Div {
     let m = morph.clamp(0.0, 1.0);
     let tab_w = if tab_w > 0.0 { tab_w } else { TAB_MAX_W };
@@ -464,19 +463,18 @@ pub fn ghost(label: SharedString, indicator: ProjectIndicator, morph: f32, tab_w
     } else {
         (TAB_PAD_LEFT, TAB_PAD_RIGHT)
     };
-    div()
-        .debug_selector(move || if card { "tab-drag-card".into() } else { "tab-drag-ghost".into() })
+    let pad = lerp(SLOT_PAD, 0.0, m);
+    let body = div()
         .flex()
         .flex_row()
         .items_center()
         .when(card, |d| d.justify_center())
         .flex_none()
-        .w(px(lerp(tab_w, CARD_W, m)))
-        .h(px(lerp(TAB_H, CARD_H, m)))
+        .size_full()
         .pl(px(pl))
         .pr(px(pr))
         .overflow_hidden()
-        .rounded(px(CARD_RADIUS * m))
+        .rounded(px(lerp(TAB_H / 2.0 - SLOT_PAD, CARD_RADIUS, m)))
         .bg(theme.canvas)
         .shadow(if card { style::dialog_shadow(theme) } else { style::popover_shadow(theme) })
         .opacity(0.95)
@@ -485,19 +483,33 @@ pub fn ghost(label: SharedString, indicator: ProjectIndicator, morph: f32, tab_w
                 .flex()
                 .flex_none()
                 .items_center()
-                .w(px(lerp(10.0, 0.0, m) + TAB_GAP * dot_room))
+                .w(px((DOT_BOX + TAB_GAP) * dot_room))
                 .overflow_hidden()
                 .opacity(dot_room)
-                .child(project_menu::dot("tab-drag-ghost-dot", indicator, theme)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .w(px(DOT_BOX))
+                        .child(project_menu::dot("tab-drag-ghost-dot", indicator, theme)),
+                ),
         )
         .child(
             div()
                 .min_w_0()
                 .truncate()
                 .type_style(Type::BaseMedium)
-                .text_color(theme.foreground)
+                .text_color(theme.text_loud)
                 .child(label),
-        )
+        );
+    div()
+        .debug_selector(move || if card { "tab-drag-card".into() } else { "tab-drag-ghost".into() })
+        .flex_none()
+        .w(px(lerp(tab_w, CARD_W, m)))
+        .h(px(lerp(TAB_H, CARD_H, m)))
+        .p(px(pad))
+        .child(body)
 }
 
 /// The dragged tab's ghost in its own pop-up window, while the tab isn't
@@ -537,27 +549,27 @@ mod tests {
     }
 
     /// Window 1 at (0,0) 1000×800, window 2 at (1200,0) 800×600; each bar is
-    /// its top 52pt.
+    /// its top 46pt.
     fn two() -> Vec<BarSpot<u8>> {
         vec![
-            BarSpot { window: 1, frame: b(0.0, 0.0, 1000.0, 800.0), bar: b(0.0, 0.0, 1000.0, 52.0) },
-            BarSpot { window: 2, frame: b(1200.0, 0.0, 800.0, 600.0), bar: b(1200.0, 0.0, 800.0, 52.0) },
+            BarSpot { window: 1, frame: b(0.0, 0.0, 1000.0, 800.0), bar: b(0.0, 0.0, 1000.0, 46.0) },
+            BarSpot { window: 2, frame: b(1200.0, 0.0, 800.0, 600.0), bar: b(1200.0, 0.0, 800.0, 46.0) },
         ]
     }
 
     #[test]
     fn distance_is_from_the_bars_bounds() {
-        let bar = b(0.0, 0.0, 1000.0, 52.0);
+        let bar = b(0.0, 0.0, 1000.0, 46.0);
         assert_eq!(distance(&bar, point(500.0, 20.0)), 0.0, "on it");
-        assert_eq!(distance(&bar, point(900.0, 252.0)), 200.0, "straight under it");
-        assert_eq!(distance(&bar, point(1003.0, 56.0)), 5.0, "off its corner");
+        assert_eq!(distance(&bar, point(900.0, 246.0)), 200.0, "straight under it");
+        assert_eq!(distance(&bar, point(1003.0, 50.0)), 5.0, "off its corner");
     }
 
     #[test]
     fn along_a_bar_it_stays_a_tab_and_past_200_it_tears_off() {
         let bars = two();
         assert_eq!(target(point(990.0, 30.0), &bars), Some(1), "dragged along the bar");
-        assert_eq!(target(point(500.0, 252.0), &bars), Some(1), "200 under it");
+        assert_eq!(target(point(500.0, 246.0), &bars), Some(1), "200 under it");
         assert_eq!(target(point(500.0, 253.0), &bars), None, "past 200: the card");
         // Back within 200 of it: the tab again.
         assert_eq!(target(point(500.0, 150.0), &bars), Some(1));
@@ -579,7 +591,7 @@ mod tests {
     fn a_window_in_front_hides_the_bars_behind_it() {
         // Window 2 over window 1's lower half: its content is in front.
         let mut bars = two();
-        bars.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 52.0) });
+        bars.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 46.0) });
         assert_eq!(target(point(400.0, 120.0), &bars), Some(3));
         // 60 under window 1's bar but inside window 3, 60 over 3's bar's top:
         // window 3's.
@@ -663,7 +675,7 @@ mod tests {
     fn over_overlapping_windows_the_front_bar_shows_the_gap() {
         // Window 3 in front of window 1's lower part.
         let mut raw = two();
-        raw.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 52.0) });
+        raw.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 46.0) });
         let bars = ids(raw);
         let mut s = DragState::new(WindowId::from(1u64), "web".into(), "web".into(), false);
         move_drag(&mut s, point(400.0, 120.0), &bars);

@@ -1260,7 +1260,7 @@ impl WorkflowsPage {
             .focus(Some(self.dialog_button))
             .on_cancel(cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_confirm(window, cx)))
             .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| this.run_confirm(window, cx)));
-        ui::scrim("workflow-confirm-scrim", theme)
+        ui::region_scrim("workflow-confirm-scrim", theme)
             .track_focus(&self.dialog_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.dialog_key(event, window, cx)))
             .child(dialog)

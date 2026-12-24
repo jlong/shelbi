@@ -26,7 +26,7 @@ use super::task_panel;
 use crate::assets::{icons, Icon};
 use crate::keys::row_hotkey;
 use crate::theme::motion::{self, SharedTrack};
-use crate::theme::style::{self, Type, Typography, NAV_RADIUS};
+use crate::theme::style::{self, Type, Typography, ROW_RADIUS};
 use crate::theme::Theme;
 
 // The pages, their sections and numbers, and the sidebar's navigation are
@@ -192,7 +192,7 @@ pub fn render<H: SidebarHost>(
                         on,
                         false,
                         inline,
-                        px(NAV_RADIUS),
+                        px(ROW_RADIUS),
                         theme,
                     )
                     .child(motion::probe(track, id))
@@ -245,7 +245,7 @@ pub fn render<H: SidebarHost>(
         .flex_none()
         .child(motion::origin_probe(track))
         .children(chip.map(|b| {
-            motion::floating_chip(b, |d| style::nav_chip(d.rounded(px(NAV_RADIUS)), theme))
+            style::sliding_nav_chip(b, theme)
         }))
         .children(sections);
     div()

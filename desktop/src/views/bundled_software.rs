@@ -25,11 +25,12 @@ use shelbi_app::theme::Appearance;
 use crate::app::CloseWindow;
 use crate::assets::icons;
 use crate::licenses::{self, entries, Browser, Entry};
+use crate::theme::card::{self, Rounded};
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::{self, Theme};
 use crate::elements::{window_controls, window_drag};
 use crate::views::about::{heading_type, open_url};
-use crate::views::sidebar::{BESIDE_TRAFFIC_LIGHTS, TITLEBAR_H, WINDOW_CONTROLS_W};
+use crate::views::sidebar::{BESIDE_TRAFFIC_LIGHTS, TITLEBAR_H, TITLEBAR_TOP, WINDOW_CONTROLS_W};
 
 /// The window's size (the frame's).
 pub const SIZE: (f32, f32) = (1000.0, 760.0);
@@ -165,9 +166,9 @@ impl BundledSoftwareView {
             .flex_none()
             .items_center()
             .h(px(TITLEBAR_H))
+            .pt(px(TITLEBAR_TOP))
             .pl(px(BESIDE_TRAFFIC_LIGHTS))
             .pr(px(12.0 + WINDOW_CONTROLS_W))
-            .bg(theme.toolbar)
             .child(
                 div()
                     .flex()
@@ -283,6 +284,7 @@ impl BundledSoftwareView {
             .gap(px(16.0))
             .p(px(16.0))
             .bg(theme.toolbar)
+            .card_left()
             .child(self.render_search(theme, window, cx))
             .child(
                 div()
@@ -428,22 +430,21 @@ impl Render for BundledSoftwareView {
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .capture_key_down(cx.listener(Self::on_key))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.canvas)
+            .child(card::backdrop(&theme))
             .font_family(style::UI_FAMILY)
             .child(self.render_header(&theme))
             .child(
-                div()
-                    .flex()
+                card::under_title_bar()
                     .flex_row()
-                    .flex_1()
-                    .min_h_0()
                     .child(list)
                     .child(div().flex_none().w(px(1.0)).h_full().bg(theme.divider))
                     .child(detail),
-            );
+            )
+            .child(card::corners(&theme));
         window_controls::over(content, window_controls::Buttons::All, &theme, window)
     }
 }

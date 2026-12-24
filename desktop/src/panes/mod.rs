@@ -62,11 +62,11 @@ use crate::views::session_view::SessionConnector;
 pub use set::PaneSet;
 
 /// A session pane's terminal inset from its leading and trailing edges in a
-/// split tab (plan 2.3; 16 with one pane, as today).
-pub const SPLIT_INSET_X: f32 = 8.0;
-/// A session pane's terminal inset from its top and bottom in a split tab
-/// (12 with one pane).
-pub const SPLIT_INSET_Y: f32 = 6.0;
+/// split tab: the one a lone pane has.
+pub const SPLIT_INSET_X: f32 = crate::views::session_view::TERMINAL_INSET_X;
+/// A session pane's terminal inset from its top and bottom in a split tab:
+/// the one a lone pane has.
+pub const SPLIT_INSET_Y: f32 = crate::views::session_view::TERMINAL_INSET_Y;
 
 /// How long a Close Pane that asked first waits for the second ⌘W.
 pub const CLOSE_CONFIRM: Duration = Duration::from_secs(3);

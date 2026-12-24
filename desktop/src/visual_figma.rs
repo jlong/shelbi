@@ -2537,7 +2537,12 @@ impl Run {
         self.settle(handle);
         self.capture(handle, "focus-one");
         nav(self, handle);
-        self.save(handle, "focus-one-nav");
+        self.capture(handle, "focus-one-nav");
+        // The sidebar slid out: the card reaches the window's margins.
+        handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_toggle_sidebar(cx))
+            .unwrap();
+        self.save(handle, "focus-one-hidden");
 
         let handle = self.open();
         self.click(handle, orch.clone());
