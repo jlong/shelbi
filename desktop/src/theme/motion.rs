@@ -9,7 +9,8 @@
 //!   same curve over 240ms ([`TAB_MORPH`]).
 //! - The selected row's chip slides to a newly selected row on a spring with
 //!   a slight overshoot ([`NAV_SPRING`], framer-motion's `bounce: 0.25`),
-//!   tracked by a [`SlideTrack`].
+//!   tracked by a [`SlideTrack`]. The selected project tab's pill slides
+//!   between the tabs the same way.
 //! - Clickable things fade their fill on hover and press ([`fill_layer`])
 //!   instead of switching it, over about 200ms (Taskpage's
 //!   `transition-colors`).
@@ -52,6 +53,12 @@ pub const LIGHTBOX_GROW: Duration = Duration::from_millis(380);
 /// `bounce: 0.25`) at 22 rad/s, so the chip reaches its row in about 200ms
 /// with a 3% overshoot and settles within half a pixel by about 350ms.
 pub const NAV_SPRING: SpringConfig = SpringConfig::new(484.0, 33.0, 1.0);
+/// The most of a slide's time one frame plays where the slide is paced
+/// ([`SlideTrack::pace`]): a frame and a half at 60Hz.
+const SLIDE_STEP: Duration = Duration::from_millis(25);
+/// Between two frames this far apart nobody was watching (the window was
+/// hidden): the slide is over, not held up.
+const SLIDE_UNSEEN: Duration = Duration::from_secs(1);
 /// A hover or press fade: critically damped (no overshoot), settled in about
 /// 200ms.
 pub const FADE_SPRING: SpringConfig = SpringConfig::new(900.0, 60.0, 1.0);
@@ -159,6 +166,8 @@ pub struct SlideTrack {
 #[derive(Debug, Clone, Copy)]
 struct Slide {
     start: Instant,
+    /// When [`SlideTrack::pace`] last saw a frame of it.
+    paced_at: Instant,
     from: [SpringState; 4],
 }
 
@@ -189,7 +198,7 @@ impl SlideTrack {
             });
         let lands = key.as_ref().is_some_and(|k| self.measured.contains_key(k));
         self.motion = match from {
-            Some(from) if lands && !reduce_motion() => Some(Slide { start: now, from }),
+            Some(from) if lands && !reduce_motion() => Some(Slide { start: now, paced_at: now, from }),
             _ => None,
         };
         self.target = key;
@@ -210,7 +219,9 @@ impl SlideTrack {
             .iter()
             .zip(target)
             .all(|(s, t)| NAV_SPRING.is_settled(*s, t, SETTLE_PX));
-        if settled {
+        // Its first frame is always drawn: a row standing in for one not yet
+        // painted ([`Self::expect`]) may be the one it starts on.
+        if settled && now > motion.start {
             self.motion = None;
             return None;
         }
@@ -219,6 +230,40 @@ impl SlideTrack {
             gpui::point(px(x) - origin.x, px(y) - origin.y),
             gpui::size(px(w.max(0.0)), px(h.max(0.0))),
         ))
+    }
+
+    /// End a slide under way: the selected row draws its own chip at once.
+    pub fn land(&mut self) {
+        self.motion = None;
+    }
+
+    /// A frame is being drawn at `now`: hold a slide to [`SLIDE_STEP`] of its
+    /// time since the last one, so it plays through a frame that took long to
+    /// build (the first of a new project's) instead of skipping past it. Call
+    /// it before [`Self::frame`].
+    pub fn pace(&mut self, now: Instant) {
+        if let Some(m) = self.motion.as_mut() {
+            let gap = now.saturating_duration_since(m.paced_at);
+            if gap < SLIDE_UNSEEN {
+                m.start += gap.saturating_sub(SLIDE_STEP);
+            }
+            m.paced_at = now;
+        }
+    }
+
+    /// `key`'s row is about to paint for the first time, where `like`'s was:
+    /// it can be slid to already, and says where it is itself once painted.
+    pub fn expect(&mut self, key: &SharedString, like: &str) {
+        if !self.measured.contains_key(key) {
+            if let Some(bounds) = self.measured.get(like).copied() {
+                self.measured.insert(key.clone(), bounds);
+            }
+        }
+    }
+
+    /// Forget the rows `keep` doesn't, gone from the layer.
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.measured.retain(|key, _| keep(key));
     }
 
     #[cfg(test)]
@@ -663,6 +708,48 @@ mod tests {
         t.measure("b".into(), b(100.0));
         t.measure("c".into(), b(200.0));
         t
+    }
+
+    #[test]
+    fn a_paced_slide_plays_through_a_late_frame() {
+        let mut t = track();
+        let t0 = Instant::now();
+        t.select(Some("a".into()), t0, || false);
+        t.select(Some("b".into()), t0, || false);
+        let late = t0 + Duration::from_millis(500);
+        t.pace(late);
+        let held = t.frame(late).expect("still to play");
+        assert!(held.origin.y < px(30.0), "one step of it: {:?}", held.origin.y);
+        // A window back from being hidden shows it landed.
+        let mut unseen = SlideTrack { motion: t.motion, ..track() };
+        unseen.target = Some("b".into());
+        unseen.pace(late + Duration::from_secs(1));
+        assert!(unseen.frame(late + Duration::from_secs(1)).is_none());
+        // On-time frames play in full.
+        for frame in 1..=40 {
+            let now = late + Duration::from_millis(16) * frame;
+            t.pace(now);
+            if t.frame(now).is_none() {
+                return;
+            }
+        }
+        panic!("settles");
+    }
+
+    #[test]
+    fn a_row_not_painted_yet_is_slid_to_from_the_one_it_replaces() {
+        let mut t = track();
+        let t0 = Instant::now();
+        t.select(Some("c".into()), t0, || false);
+        t.expect(&"new".into(), "c");
+        t.select(Some("new".into()), t0, || false);
+        t.retain(|key| key != "c");
+        assert_eq!(t.frame(t0).expect("its first frame shows").origin.y, px(200.0));
+        t.measure("new".into(), b(300.0));
+        let mid = t.frame(t0 + Duration::from_millis(60)).expect("sliding to where it painted");
+        assert!(mid.origin.y > px(200.0) && mid.origin.y < px(300.0), "{:?}", mid.origin.y);
+        t.land();
+        assert!(t.frame(t0 + Duration::from_millis(61)).is_none(), "landed at once");
     }
 
     #[test]

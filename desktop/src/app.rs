@@ -1858,6 +1858,16 @@ pub struct ShelbiWindow {
     plus_morph: tab_bar::PlusMorph,
     /// A tab being dragged to a new place, and the gap it is over.
     tab_reorder: tab_bar::TabReorder,
+    /// The selected tab's pill sliding between the tabs. The window's own,
+    /// not a project's as `nav_track` is: a switch is when it runs.
+    tab_track: SharedTrack,
+    /// The tabs changed in a way the pill doesn't slide across (one came from
+    /// or went to another window, or they are another machine's now): the
+    /// next frame puts it on its tab.
+    place_tab_pill: bool,
+    /// Where the strip started as of the last frame: the tabs moved when it
+    /// changes, and the pill with them.
+    tab_strip_x: f32,
     /// The project tabs of the window's machine, in order (saved in
     /// [`Self::window_state`]).
     tabs: ProjectTabs,
@@ -2419,6 +2429,7 @@ impl ShelbiWindow {
             self.set_route(Route::View);
         }
         let parked = std::mem::replace(&mut self.tabs, ProjectTabs::empty_on(to.clone()));
+        self.place_tab_pill = true;
         machine_tabs::park(&mut self.away, MachineTabs::new(parked, selected));
         self.machine = to.clone();
         // The machine this window leaves may be one whose first connect
@@ -3620,6 +3631,9 @@ impl ShelbiWindow {
             save_panel: crate::views::image_menu::system_save_panel(),
             plus_morph: tab_bar::PlusMorph::default(),
             tab_reorder: tab_bar::TabReorder::default(),
+            tab_track: SlideTrack::shared(),
+            place_tab_pill: false,
+            tab_strip_x: 0.0,
             tabs,
             hovered_tab: None,
             closing_tabs: HashSet::new(),
@@ -7548,6 +7562,30 @@ impl ShelbiWindow {
             .collect()
     }
 
+    /// Where the selected tab's pill is in the strip at `now` while it slides
+    /// there; `None` while the tab draws it itself: at rest, and at once when
+    /// told to `place` it or the tabs moved under it.
+    fn slide_tab_pill(&mut self, place: bool, now: Instant) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let strip_x = self.tab_reorder.layout.borrow().first_x;
+        let shifted = std::mem::replace(&mut self.tab_strip_x, strip_x) != strip_x;
+        let place = std::mem::take(&mut self.place_tab_pill) || place || shifted;
+        let selected = self.tabs.order().iter().find(|id| self.shows(id)).map(SharedString::from);
+        let mut track = self.tab_track.borrow_mut();
+        if let Some(id) = &selected {
+            // A tab just opened is where the `+` was, or the New tab it took
+            // the place of.
+            track.expect(id, NEW_TAB);
+        }
+        track.select(selected, now, || place);
+        let tabs = &self.tabs;
+        track.retain(|id| id == NEW_TAB || tabs.contains(id));
+        if place {
+            track.land();
+        }
+        track.pace(now);
+        track.frame(now)
+    }
+
     /// Select the `n`th tab (⌘1 to ⌘9), as a click on it does.
     fn select_tab(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(project) = self.tabs.nth(n).filter(|p| !self.shows(p)).map(str::to_string) {
@@ -10756,7 +10794,20 @@ impl ShelbiWindow {
         let switcher_focused = self.switcher_focus.is_focused(window);
         // The empty chooser on this Mac has no bar, except while the switcher
         // is in it: a window sent home with no tab here can still go back.
-        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab() || self.settings_alone() || switcher_phase > 0.0)).then(|| {
+        let bar_shown =
+            !editing_workflow && (!self.chooser || self.on_projectless_tab() || self.settings_alone() || switcher_phase > 0.0);
+        // The selected tab's pill slides to the tab picked, unless the tabs
+        // are moving themselves: then it is just on its tab.
+        let tabs_moving = !bar_shown
+            || tab_drag_active
+            || tab_slide.animating
+            || reveal.animating
+            || self.switcher.sliding(now, reduce_motion);
+        let tab_chip = self.slide_tab_pill(tabs_moving || reduce_motion, now);
+        if tab_chip.is_some() {
+            window.request_animation_frame();
+        }
+        let tab_bar = bar_shown.then(|| {
             let tabs = self.tab_props(cx);
             let switcher = (switcher_phase > 0.0).then(|| {
                 self.switcher_props(switcher_phase, switcher_menu_phase, switcher_focused, window_width, cx)
@@ -10788,6 +10839,8 @@ impl ShelbiWindow {
                     slide: &tab_slide,
                     layout: &self.tab_reorder.layout,
                     plus_phase,
+                    track: &self.tab_track,
+                    chip: tab_chip,
                     switcher,
                 },
                 &theme,
@@ -11206,6 +11259,12 @@ impl ShelbiWindow {
         cx.notify();
     }
 
+    /// Show project `id`'s tab as a click on it does (`state-tab-slide-*`).
+    pub(crate) fn offscreen_switch_to(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to(id, window, cx);
+        cx.notify();
+    }
+
     /// Close the New tab as its `×` does (`state-plus-morph-close-*`).
     pub(crate) fn offscreen_close_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_new_tab(false, window, cx);
@@ -11605,6 +11664,10 @@ mod notice_tests;
 #[cfg(test)]
 #[path = "app_tabs_tests.rs"]
 mod tabs_tests;
+
+#[cfg(test)]
+#[path = "app_tab_slide_tests.rs"]
+mod tab_slide_tests;
 
 #[cfg(test)]
 #[path = "app_new_tab_tests.rs"]

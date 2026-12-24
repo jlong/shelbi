@@ -12,6 +12,11 @@
 //! first tab, with the sidebar's own reveal, to bring it back (the sidebar's
 //! header row has the toggle otherwise). The selected tab is a raised chip of
 //! the canvas; the rest are unfilled, and fade a fill in under the pointer.
+//! Selecting another tab slides that chip to it, under the names, on the
+//! sidebar selection's spring ([`motion::SlideTrack`], [`sliding_pill`]); at
+//! rest the selected tab draws it itself. While the tabs themselves move (a
+//! drag, the toggle or the switcher coming in) it jumps instead, so it is
+//! always on its tab.
 //! Hovering a tab swaps
 //! its dot for an `×` that closes the project. While ⌘ is held each of the
 //! first nine tabs shows its ⌘N ([`hotkey_badge`]) over the end of its name,
@@ -106,7 +111,7 @@ use std::time::Instant;
 
 use gpui::{
     canvas, deferred, div, point, prelude::*, px, radians, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase,
-    Div, Entity, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Size, Stateful, Transformation,
+    Div, Entity, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Size, Stateful, Transformation,
     Window,
 };
 use gpui_kit::component::input::InputState;
@@ -127,7 +132,7 @@ use crate::elements::spinner;
 use crate::project_tabs::NEW_TAB;
 use crate::elements::window_drag;
 use crate::keys::tab_hotkey;
-use crate::theme::motion;
+use crate::theme::motion::{self, SharedTrack};
 use crate::theme::style::{self, Anchor, Type, Typography, NAV_RADIUS};
 use crate::theme::Theme;
 
@@ -273,6 +278,12 @@ pub struct TabBarProps<'a> {
     /// How far the `+` slot has turned into the New tab, 0 (a `+`) to 1
     /// (the New tab), eased ([`PlusMorph::phase`]).
     pub plus_phase: f32,
+    /// Where the tabs' pills are, measured as they paint, for the selected
+    /// one's chip to slide between.
+    pub track: &'a SharedTrack,
+    /// That chip while it slides, in the strip (`None`: the selected tab
+    /// draws its own).
+    pub chip: Option<Bounds<Pixels>>,
     /// The machine switcher, while it's in the bar or sliding (`None`, or a
     /// phase of 0: not drawn).
     pub switcher: Option<super::machine_switcher::SwitcherProps<'a>>,
@@ -335,13 +346,23 @@ fn drag_live(layout: &SharedLayout, cx: &App) -> bool {
 }
 
 /// How one tab draws this frame, beyond the tab itself.
-struct TabLook {
+struct TabLook<'a> {
     hovered: bool,
     /// Its name is being edited, in this field.
     rename: Option<Entity<InputState>>,
     hotkey: Option<String>,
     /// It is the tab being dragged: its slot draws empty.
     lifted: bool,
+    pill: PillLook<'a>,
+}
+
+/// How the bar's pills draw the selection this frame.
+#[derive(Clone, Copy)]
+struct PillLook<'a> {
+    track: &'a SharedTrack,
+    /// The selected one's chip is sliding to it ([`sliding_pill`]): it draws
+    /// none of its own.
+    sliding: bool,
 }
 
 /// Where Move to Window can take a tab: another window, or a new one.
@@ -642,9 +663,10 @@ fn menu_animating(changed: Option<Instant>, now: Instant, reduce_motion: bool) -
 }
 
 /// A tab's pill with `radius` corners, `key` naming it for its fade: the
-/// selected one the chip a selected nav row has, any other clear until the
-/// pointer is over it.
-fn pill(key: String, selected: bool, radius: f32, theme: &Theme) -> Stateful<Div> {
+/// selected one the chip a selected nav row has (nothing while that chip is
+/// on its way), any other clear until the pointer is over it. `tab` is the
+/// tab it is measured as.
+fn pill(key: String, tab: &str, selected: bool, radius: f32, look: PillLook<'_>, theme: &Theme) -> Stateful<Div> {
     let radius = px(radius);
     let selector = key.clone();
     let d = div()
@@ -653,8 +675,11 @@ fn pill(key: String, selected: bool, radius: f32, theme: &Theme) -> Stateful<Div
         .relative()
         .h_full()
         .min_w_0()
-        .rounded(radius);
-    if selected {
+        .rounded(radius)
+        .child(motion::probe(look.track, tab.to_string()));
+    if selected && look.sliding {
+        d
+    } else if selected {
         style::nav_chip(d, theme)
     } else {
         let clear = theme.background.opacity(0.0);
@@ -662,8 +687,16 @@ fn pill(key: String, selected: bool, radius: f32, theme: &Theme) -> Stateful<Div
     }
 }
 
+/// The selected tab's chip on its way there, at `bounds` in the strip: under
+/// every tab, its ends round at any size.
+fn sliding_pill(bounds: Bounds<Pixels>, theme: &Theme) -> Div {
+    motion::floating_chip(bounds, |d| {
+        style::nav_chip(d.rounded(bounds.size.height / 2.0), theme).debug_selector(|| "tab-sliding-pill".into())
+    })
+}
+
 /// A probe filling its parent, handing it the bounds it painted at.
-fn probe(f: impl Fn(Bounds<gpui::Pixels>) + 'static) -> impl IntoElement {
+fn probe(f: impl Fn(Bounds<Pixels>) + 'static) -> impl IntoElement {
     canvas(move |bounds, _, _| f(bounds), |_, _, _, _| {})
         .absolute()
         .top_0()
@@ -697,6 +730,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
     // Each project's tab in its slot, laid out where it rests and drawn at
     // its slide offset. The New tab, always last, is the `+` slot's.
     let mut strip: Vec<AnyElement> = Vec::new();
+    let pills = PillLook { track: props.track, sliding: props.chip.is_some() };
     let new_tab_ix = props.tabs.iter().position(|t| t.name == NEW_TAB);
     for (ix, tab) in props.tabs.iter().enumerate().filter(|(_, t)| t.name != NEW_TAB) {
         let look = TabLook {
@@ -704,6 +738,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
             rename: props.rename.filter(|(id, _)| *id == tab.name).map(|(_, input)| input.clone()),
             hotkey: (props.command_held && ix < 9).then(|| tab_hotkey(ix as u8 + 1)),
             lifted: props.slide.lifted.as_deref() == Some(tab.name.as_str()),
+            pill: pills,
         };
         let measure = {
             let (layout, name) = (props.layout.clone(), tab.name.clone());
@@ -733,6 +768,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
             .filter(|ix| props.command_held && *ix < 9)
             .map(|ix| tab_hotkey(ix as u8 + 1)),
         phase: props.plus_phase.clamp(0.0, 1.0),
+        pill: pills,
     };
     let tail_measure = {
         let layout = props.layout.clone();
@@ -852,6 +888,8 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
                 .debug_selector(|| "tab-bar-strip".into())
                 .when(cfg!(windows), |d| d.overflow_hidden())
                 .child(strip_origin)
+                .child(motion::origin_probe(props.track))
+                .children(props.chip.map(|bounds| sliding_pill(bounds, theme)))
                 .children(strip),
         )
         // The room over the tabs (and the buttons before them) moves the
@@ -971,13 +1009,13 @@ fn tab_name(tab: &Tab, fade: Option<FadeEdge>, theme: &Theme) -> Div {
 /// for its dot, and stays put.
 fn render_tab<H: SidebarHost>(
     tab: &Tab,
-    look: TabLook,
+    look: TabLook<'_>,
     menu_anchor: &Anchor,
     layout: &SharedLayout,
     theme: &Theme,
     cx: &mut Context<H>,
 ) -> Stateful<Div> {
-    let TabLook { hovered, rename, hotkey, lifted } = look;
+    let TabLook { hovered, rename, hotkey, lifted, pill: pills } = look;
     let editing = rename.is_some();
     // It keeps its width while it's edited, with room for a short name's
     // field.
@@ -1094,7 +1132,7 @@ fn render_tab<H: SidebarHost>(
         // Lifted: its slot draws empty (the ghost has it).
         .when(lifted, |d| d.opacity(0.0))
         .child(
-            pill(format!("tab-pill-{key}"), tab.selected, PILL_RADIUS, theme)
+            pill(format!("tab-pill-{key}"), &key, tab.selected, PILL_RADIUS, pills, theme)
                 .flex()
                 .flex_row()
                 .flex_1()
@@ -1302,6 +1340,7 @@ struct PlusSlot<'a> {
     hotkey: Option<String>,
     /// How far it has turned into the New tab (0 a `+`, 1 the New tab).
     phase: f32,
+    pill: PillLook<'a>,
 }
 
 /// How wide the `+` slot draws `phase` of the way into the New tab whose
@@ -1348,7 +1387,7 @@ fn plus_tab<H: SidebarHost>(
     theme: &Theme,
     cx: &mut Context<H>,
 ) -> Stateful<Div> {
-    let PlusSlot { new_tab, hotkey, phase } = plus;
+    let PlusSlot { new_tab, hotkey, phase, pill: pills } = plus;
     let open = new_tab.is_some();
     let selected = new_tab.is_some_and(|t| t.selected);
     let label_w = layout.borrow().plus_label_w.unwrap_or(PLUS_LABEL_W_GUESS);
@@ -1469,7 +1508,7 @@ fn plus_tab<H: SidebarHost>(
             }))
         })
         .child(
-            pill("tab-pill-new-tab".into(), selected, shape.radius, theme)
+            pill("tab-pill-new-tab".into(), NEW_TAB, selected, shape.radius, pills, theme)
                 .group("tab-plus")
                 .w_full()
                 .overflow_hidden()

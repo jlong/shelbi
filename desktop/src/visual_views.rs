@@ -802,6 +802,7 @@ pub fn run(out: PathBuf) -> ! {
                     tab_menu_anchor: Default::default(),
                     slide: Default::default(),
                     layout: Default::default(),
+                    track: Default::default(),
                 })
             });
             draw(&mut cx, window);
@@ -1182,6 +1183,7 @@ fn tab_hotkey_frames(cx: &mut VisualTestAppContext, out: &std::path::Path, expec
                 tab_menu_anchor: Default::default(),
                 slide: Default::default(),
                 layout: Default::default(),
+                track: Default::default(),
             })
         });
         draw(cx, window);
@@ -1220,6 +1222,7 @@ struct TabHotkeysView {
     tab_menu_anchor: crate::theme::style::Anchor,
     slide: crate::views::tab_drag::TabFrame,
     layout: crate::views::tab_drag::SharedLayout,
+    track: crate::theme::motion::SharedTrack,
 }
 
 impl TabHotkeysView {
@@ -1273,6 +1276,8 @@ impl gpui::Render for TabHotkeysView {
                 slide: &self.slide,
                 layout: &self.layout,
                 plus_phase: 1.0,
+                track: &self.track,
+                chip: None,
                 switcher: None,
             },
             &theme,
@@ -1340,6 +1345,7 @@ struct SwitcherView {
     tab_menu_anchor: crate::theme::style::Anchor,
     slide: crate::views::tab_drag::TabFrame,
     layout: crate::views::tab_drag::SharedLayout,
+    track: crate::theme::motion::SharedTrack,
 }
 
 impl crate::views::sidebar::SidebarHost for SwitcherView {
@@ -1426,6 +1432,8 @@ impl gpui::Render for SwitcherView {
                 slide: &self.slide,
                 layout: &self.layout,
                 plus_phase: 0.0,
+                track: &self.track,
+                chip: None,
                 switcher,
             },
             &theme,

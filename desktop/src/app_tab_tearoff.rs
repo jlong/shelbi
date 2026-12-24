@@ -293,6 +293,7 @@ impl ShelbiWindow {
     fn give_up_tab(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
         let neighbor = self.tabs.neighbor(project).map(str::to_string);
         let shown = self.shows(project);
+        self.place_tab_pill = true;
         if self.tabs.remove(project) {
             self.tabs_changed(cx);
         }
@@ -312,6 +313,7 @@ impl ShelbiWindow {
         // Its layout is read afresh: the window it came from just wrote it.
         self.panes_checked.remove(&landing.project);
         self.tab_reorder.follow(&self.tabs, landing.role.clone());
+        self.place_tab_pill = true;
         if self.tab_reorder.accept(&mut self.tabs, landing.x) {
             self.tabs_changed(cx);
         }
@@ -521,6 +523,7 @@ pub(super) fn move_tab_to(project: String, from: WindowId, to: Option<WindowId>,
                 w.adopt_host(host, cx);
             }
             w.panes_checked.remove(&project);
+            w.place_tab_pill = true;
             if w.tabs.insert(&project) {
                 w.tabs_changed(cx);
             }

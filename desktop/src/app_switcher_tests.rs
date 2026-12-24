@@ -658,3 +658,39 @@ fn an_offline_machine_says_so_held_or_not(cx: &mut TestAppContext) {
         "each dot means what it did"
     );
 }
+
+#[gpui::test]
+fn the_selected_tabs_pill_stays_on_its_tab_as_the_switcher_moves_them(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    let (_f, far, a) = local(cx, "sw-pill");
+    let now = Rc::new(Cell::new(Instant::now()));
+    let clock = now.clone();
+    update(cx, a, move |w, _, _| {
+        w.reduce_motion = Rc::new(|| false);
+        w.clock = Rc::new(move || clock.get());
+    });
+    let frames = |cx: &mut TestAppContext, n: u32| {
+        for _ in 0..n {
+            now.set(now.get() + Duration::from_millis(16));
+            draw(cx, a);
+        }
+    };
+    draw(cx, a);
+    update(cx, a, |w, window, cx| w.switch_to("beta", window, cx));
+    frames(cx, 2);
+    assert!(drawn(cx, a, "tab-sliding-pill"), "a switch slides it");
+    // The switcher comes in before the tabs.
+    hold(cx, &far);
+    draw(cx, a);
+    assert!(!drawn(cx, a, "tab-sliding-pill"), "on its tab, which the switcher moves");
+    frames(cx, 60);
+    // Another machine's tabs are other tabs: nothing slides between them.
+    cx.update(|cx| {
+        a.update(cx, |w, window, cx| w.sidebar_event(SidebarEvent::PickMachine(devbox()), window, cx))
+            .unwrap()
+    });
+    assert_eq!(machine_of(cx, a), devbox());
+    assert!(!drawn(cx, a, "tab-sliding-pill"));
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key())));
+}
