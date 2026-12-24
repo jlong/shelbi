@@ -875,6 +875,7 @@ fn relaunch_worker(project_name: &str, w: &WorkerSession, continue_conversation:
             fresh_dispatch: false,
             started_by: StartedBy::User,
         },
+        shelbi_state::ResumeReason::Switch,
         continue_conversation,
     )
     .map(|_| ())

@@ -25,8 +25,11 @@ use shelbi_core::pool::WorkspaceDir;
 use crate::folder::AgentDir;
 use crate::offline::StartedBy;
 use crate::session_backend::{backend, KillReason, Liveness, SessionBackend, SessionTarget};
+use session_plan::Conversation;
+use shelbi_state::{ResumeReason, SessionPlan};
 
 pub(crate) mod opencode;
+mod session_plan;
 pub use opencode::{
     LEGACY_OPENCODE_PLUGIN_REL, OPENCODE_CONFIG_REL, OPENCODE_DIR_REL, OPENCODE_INSTRUCTIONS_REL,
     OPENCODE_PLUGIN_ALIVE_REL, OPENCODE_PLUGIN_BEACON_WAIT, OPENCODE_PLUGIN_DIR_REL,
@@ -2604,6 +2607,10 @@ pub fn kill_workspace_pane(
 /// blocking the poller.
 const REMOTE_KILL_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a launch waits for the local session it replaces to end, before and
+/// again after ending its process outright (`Backend::wait_ended`).
+const LOCAL_SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Poll the remote slot until it reads [`Liveness::Dead`] or `deadline`
 /// passes. `Err` names what the last probe saw: still alive (the kill did not
 /// take) or unreachable (the machine could not confirm either way).
@@ -3186,7 +3193,7 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         agent: spec.agent,
         port: review_port,
         review_pgid_file: review_pgid_file.as_deref(),
-        resume: false,
+        conversation: Conversation::New(if spec.fresh_dispatch { "dispatch" } else { "relaunch" }),
         prompt: &prompt,
     })
     .inspect_err(|_| {
@@ -3225,31 +3232,35 @@ fn cancelled_launch(task_id: &str, workspace: &str) -> Error {
 ///   worker left them. It only *recreates* the worktree when it's missing
 ///   entirely (e.g. a prior teardown removed it), checking out the existing
 ///   task branch.
-/// - **Conversation resumed when the runner supports it.** For a claude runner
-///   the pane relaunches with `--continue` (`resume: true` below → the pane
-///   wrapper / remote launch add the flag), so the worker picks up its prior
-///   conversation with full context rather than reading its own code cold. An
-///   OpenCode runner reopens the session Shelbi named at its last launch
-///   (`--session <id>`, the same generation in the workspace's OpenCode
-///   ledger). For every other runner we fall back to re-injecting the task
-///   prompt — the agent continues by reading the work already in its worktree.
+/// - **Conversation resumed when the runner supports it.** A Claude runner
+///   relaunches on the conversation it had (`--resume <id>`, the id in the
+///   workspace's session ledger) and gets a short note instead of its task
+///   again, as long as that conversation is still on the host (see
+///   `workspace/session_plan.rs`). One from before Shelbi kept ids relaunches
+///   with `--continue`. An OpenCode runner reopens the session Shelbi named at
+///   its last launch (`--session <id>`, the same generation in the ledger). For
+///   every other runner we fall back to re-injecting the task prompt — the agent
+///   continues by reading the work already in its worktree.
 ///
 /// The pane is still recreated (that's how a killed/wedged session is
 /// reclaimed — the `duplicate session` case is handled by
 /// [`kill_workspace_pane`] inside `deploy_and_spawn`, which tears down any
 /// stale pane before the fresh one comes up), and the dispatch is still
 /// serialized against concurrent starts for the same workspace.
-pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
-    resume_workspace_on_task_with(spec, true)
+pub fn resume_workspace_on_task(spec: StartSpec<'_>, why: ResumeReason) -> Result<SessionTarget> {
+    resume_workspace_on_task_with(spec, why, true)
 }
 
 /// [`resume_workspace_on_task`], choosing whether a runner that can reload
 /// its prior conversation does (`continue_conversation`). A provider switch
-/// (`agent-provider-switcher`) passes `false` when the runner kind changes:
-/// Claude's `--continue` would otherwise pick up whatever Claude
-/// conversation last ran in this worktree, not this session's. The switch's
-/// handoff carries the context instead.
-pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation: bool) -> Result<SessionTarget> {
+/// (`agent-provider-switcher`) passes `false` when the runner kind changes: the
+/// session it replaces ran on another runner. The switch's handoff carries the
+/// context instead.
+pub fn resume_workspace_on_task_with(
+    spec: StartSpec<'_>,
+    why: ResumeReason,
+    continue_conversation: bool,
+) -> Result<SessionTarget> {
     crate::folder::require_admission(spec.project, spec.workspace, spec.task_id)?;
     // Cutover gate (`rt-cutover-migration`), same as `start_workspace_on_task`:
     // a resume is still a fresh agent in the worktree, so a pending workspace is
@@ -3343,27 +3354,54 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
     }
     drop(git_worktree_lock);
 
-    // Prefer true conversation-resume: claude's `--continue`, OpenCode's
-    // named session. Every other runner falls back to plain prompt
-    // re-injection (the agent reads its own prior work).
-    let resume = continue_conversation
-        && matches!(
-            shelbi_agent::RunnerAdapter::for_spec(&runner).resume_strategy(),
-            shelbi_agent::ResumeStrategy::Transcript | shelbi_agent::ResumeStrategy::NamedSession
-        );
+    // Prefer true conversation-resume: Claude's own conversation by id,
+    // OpenCode's named session, `--continue`. Every other runner falls back to
+    // plain prompt re-injection (the agent reads its own prior work).
+    let adapter = shelbi_agent::RunnerAdapter::for_spec(&runner);
+    let conversation = if !continue_conversation {
+        Conversation::New("runner-switched")
+    } else if adapter.mints_session_ids() {
+        let slot = session_plan::Slot {
+            project: &spec.project.name,
+            workspace: spec.workspace,
+            task: spec.task_id,
+            host: &host,
+            dir: &worktree,
+        };
+        session_plan::plan_resume(&slot, &runner, why).inspect_err(|e| {
+            append_dispatch_status(
+                &spec.project.name,
+                spec.task_id,
+                &spec.workspace.name,
+                "resume-probe-failed",
+                &e.to_string(),
+            );
+        })?
+    } else {
+        match adapter.resume_strategy() {
+            shelbi_agent::ResumeStrategy::Transcript | shelbi_agent::ResumeStrategy::NamedSession => {
+                Conversation::Resume { why, prompted: false }
+            }
+            _ => Conversation::New("cold"),
+        }
+    };
     let handoff = classify_handoff(spec.project, spec.workspace, spec.task_id);
     let handoff_base = resolve_handoff_base_branch(spec.project, spec.task_id);
-    let mut prompt = compose_resume_prompt(
-        spec.task_id,
-        spec.checkout.label(),
-        spec.task_body,
-        &marker,
-        &handoff_base,
-        &spec.project.name,
-        shelbi_agent::polls_for_messages(&runner),
-        resume,
-        &handoff,
-    );
+    let mut prompt = if conversation.is_prompted() {
+        session_plan::restart_note(spec.task_id, spec.checkout, why)
+    } else {
+        compose_resume_prompt(
+            spec.task_id,
+            spec.checkout.label(),
+            spec.task_body,
+            &marker,
+            &handoff_base,
+            &spec.project.name,
+            shelbi_agent::polls_for_messages(&runner),
+            conversation.resume().is_some(),
+            &handoff,
+        )
+    };
     // Irreversible step — stand down if our generation was superseded or the
     // project quit while the resume synced its worktree.
     if cancel.is_cancelled() {
@@ -3391,7 +3429,7 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
         // track here. The old server is still reaped: step 3's
         // `kill_workspace_pane` runs `stop_review_server` before relaunch.
         review_pgid_file: None,
-        resume,
+        conversation,
         prompt: &prompt,
     })
     .inspect_err(|_| {
@@ -3433,12 +3471,9 @@ struct SpawnArgs<'a> {
     /// serve line is rendered wrapped). `None` elsewhere, so the local launch
     /// path simply omits the var.
     review_pgid_file: Option<&'a str>,
-    /// `true` for a `shelbi task resume`: the pane is relaunched WITHOUT
-    /// clearing the worktree, and a claude runner reloads its prior
-    /// conversation via `--continue` (OpenCode reopens its named session).
-    /// `false` for a normal (context-clearing) dispatch, which also starts
-    /// OpenCode on a new session.
-    resume: bool,
+    /// Whether the pane comes back to the conversation it had
+    /// ([`Conversation::Resume`], a `shelbi issue resume`) or starts a new one.
+    conversation: Conversation,
     prompt: &'a str,
 }
 
@@ -3455,6 +3490,7 @@ const NON_CLAUDE_PASTE_STARTUP_SETTLE: std::time::Duration = std::time::Duration
 /// dispatch event and returns `Err`, so the caller can leave the task put
 /// for a retry.
 fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
+    let resume = a.conversation.resume().is_some();
     let agent_dir = AgentDir::of(a.project, a.dir);
     let worktree = agent_dir.path();
     // The folder workspace's own directory, when the agent works in the
@@ -3552,7 +3588,14 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         "message-channel",
         &format!("mode={} runner={}", channel.as_str(), runner_name),
     );
-    reset_message_session_beacon(a.host, scratch.unwrap_or(worktree), a.task_id, channel);
+    let ran = reset_session_reports(a.host, scratch.unwrap_or(worktree), a.task_id, channel);
+    // Which conversation the slot's last pane ended up in, before this launch's
+    // own report replaces it.
+    if let Some(ran) = ran {
+        if let Err(e) = ran.adopt(&a.project.name, &a.workspace.name, &a.workspace.machine) {
+            tracing::warn!(workspace = %a.workspace.name, error = %e, "recording the last session's id failed");
+        }
+    }
 
     // 2b. Compose the dispatched agent's `instructions.md` (+ preamble) and
     //     mount its skills into the worktree's `.claude/` footprint. The skills
@@ -3596,9 +3639,11 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     // Both delivery paths use it: the launch-seeded file below AND the
     // paste/fallback submits, so a runner can never receive a different prompt
     // hierarchy depending on how the seed lands.
+    // A conversation that already holds the instructions doesn't get them again.
+    let composed_instructions = composed_instructions.filter(|_| !a.conversation.is_prompted());
     let startup_prompt = render_startup_prompt(composed_instructions.as_deref(), a.agent, a.prompt);
 
-    let prompt_injection = effective_prompt_injection_for_spawn(a.runner, a.resume);
+    let prompt_injection = effective_prompt_injection_for_spawn(a.runner, resume);
     let submit_profile = crate::submit::SubmitProfile::for_runner(a.runner);
     let launch_seed = prompt_injection.kind != PromptInjectionKind::Paste;
     let startup_prompt_rel = if launch_seed {
@@ -3617,6 +3662,12 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         &a.workspace.name,
         KillReason::Redispatch,
     )?;
+    // The kill only signals a local session, which reads as live under the
+    // slot's name until its agent has shut down. A prompt pasted meanwhile goes
+    // to that one and is lost.
+    if !backend().wait_ended(a.host, a.addr, LOCAL_SESSION_END_GRACE) {
+        return Err(Error::Other(format!("workspace `{}`'s previous session is still ending", a.workspace.name)));
+    }
 
     // 4 + 5. Spawn the agent session and launch the agent.
     //
@@ -3634,17 +3685,15 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //   missing/incompatible one fails the dispatch naming `shelbi machine
     //   setup`), then launch the session running the `cd_launch` line, which
     //   carries the same `LaunchIdentity` env.
-    let runner = with_recorded_session(&a.project.name, a.workspace, a.task_id, worktree, a.resume, &runner)?;
+    let (runner, plan) =
+        with_recorded_session(&a.project.name, a.workspace, a.task_id, worktree, a.conversation, &runner)?;
     // A resumed OpenCode session gets its prompt after the launch, not on the
     // command line, unless OpenCode turns out not to have it (see
     // `crate::opencode_prompt`). Any other launch is on a new session.
-    let reopened = (opencode && a.resume)
-        .then(|| shelbi_state::current_agent_session(&a.project.name, &a.workspace.name, Some(a.task_id)))
-        .flatten()
-        .map(|session| {
-            let state = crate::opencode_prompt::session_state(a.host, &a.runner.command, &session);
-            (session, state)
-        })
+    let reopened = plan
+        .id()
+        .filter(|_| opencode && resume)
+        .map(|session| (session, crate::opencode_prompt::session_state(a.host, &a.runner.command, session)))
         .filter(|(_, state)| state.may_exist());
     // OpenCode's config layer: generated from the fully resolved spec (model,
     // ceiling, edit deny) plus the staged context, and read by the launch.
@@ -3667,7 +3716,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     let launch = workspace_launch_command_with_layer(
         &runner,
         a.permission_mode,
-        a.resume,
+        &plan,
         startup_prompt_rel.filter(|_| reopened.is_none()),
         opencode.then_some(OPENCODE_CONFIG_REL),
     );
@@ -3746,6 +3795,14 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
             OPENCODE_PLUGIN_BEACON_WAIT,
         );
 
+    // The pane came up on the conversation it was launched on.
+    let confirm_session = || {
+        let Some(id) = plan.id() else { return };
+        if let Err(e) = shelbi_state::confirm_agent_session(&a.project.name, &a.workspace.name, a.task_id, id) {
+            tracing::warn!(workspace = %a.workspace.name, error = %e, "confirming the agent session failed");
+        }
+    };
+
     if let Some((session, before)) = &reopened {
         let pane = crate::opencode_prompt::ReopenedPane {
             host: a.host,
@@ -3757,6 +3814,9 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
             plugin_up,
         };
         let outcome = crate::opencode_prompt::deliver(&pane, &startup_prompt);
+        if matches!(outcome, crate::opencode_prompt::FirstPrompt::Started { .. }) {
+            confirm_session();
+        }
         return finish_reopened_delivery(&a.project.name, a.addr, a.task_id, &a.workspace.name, outcome);
     }
 
@@ -3792,6 +3852,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         // the board read `in_progress`). `verify_seeded` leans only on the
         // `shelbi:working` title marker / active-processing footer.
         if crate::submit::verify_seeded(a.host, a.addr, &baseline, crate::ready::READY_TIMEOUT) {
+            confirm_session();
             append_dispatch_status(
                 &a.project.name,
                 a.task_id,
@@ -3811,6 +3872,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         if shelbi_agent::RunnerAdapter::for_spec(a.runner).needs_claude_readiness_probe()
             && crate::ready::wait_for_claude_ready(a.host, a.addr, crate::ready::READY_TIMEOUT)?
         {
+            confirm_session();
             match crate::submit::send_verified(a.host, a.addr, &startup_prompt, &baseline)? {
                 crate::submit::SubmitStatus::Submitted { detail } => {
                     append_dispatch_status(
@@ -3896,7 +3958,11 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         crate::ready::READY_POLL_INTERVAL,
         |left| {
             if uses_claude_ui {
-                crate::ready::wait_for_claude_ready(a.host, a.addr, left)
+                crate::ready::wait_for_claude_ready(a.host, a.addr, left).inspect(|ready| {
+                    if *ready {
+                        confirm_session();
+                    }
+                })
             } else {
                 Ok(true)
             }
@@ -4256,8 +4322,12 @@ fn classify_limit_resume_screen(
     }
 }
 
-/// Start this launch's `<task>.session` beacon from a known state: what
-/// `shelbi message` reads to decide whether anything will take a message.
+/// Start what the pane reports about its session from a known state, and return
+/// which conversation the last pane here reported running
+/// ([`session_plan::AGENT_SESSION_REL`]), which this removes.
+///
+/// The `<task>.session` beacon is what `shelbi message` reads to decide whether
+/// anything will take a message.
 /// A hooks runner gets no beacon until its SessionStart hook writes one, so the
 /// previous session's can't vouch for this launch. A polling runner has no hook
 /// to write one, so dispatch records that it polls, and the CLI goes by whether
@@ -4265,23 +4335,29 @@ fn classify_limit_resume_screen(
 ///
 /// Best effort, like the channel event above: on failure a message may be
 /// reported undeliverable, which the sender sees, and the launch is unaffected.
-fn reset_message_session_beacon(
+fn reset_session_reports(
     host: &Host,
     worktree: &Path,
     task_id: &str,
     channel: shelbi_agent::MessageChannel,
-) {
-    let write = match channel {
+) -> Option<session_plan::Ran> {
+    let beacon = match channel {
         shelbi_agent::MessageChannel::Hooks => r#"rm -f "$1/$2.session""#,
         shelbi_agent::MessageChannel::Polling => {
             r#"mkdir -p "$1" && echo polling > "$1/$2.session.tmp" && mv "$1/$2.session.tmp" "$1/$2.session""#
         }
     };
+    let script = format!(r#"[ -f "$3" ] && head -n 1 "$3"; rm -f "$3"; {beacon}"#);
     let messages_dir = worktree.join(".shelbi").join("messages");
     let messages_dir = messages_dir.to_string_lossy();
-    let done = shelbi_ssh::run(host, ["sh", "-c", write, "sh", &messages_dir, task_id]);
-    if !done.is_ok_and(|out| out.status.success()) {
-        tracing::warn!(task = task_id, "resetting the message session beacon failed");
+    let report = worktree.join(session_plan::AGENT_SESSION_REL);
+    let done = shelbi_ssh::run(host, ["sh", "-c", &script, "sh", &messages_dir, task_id, &report.to_string_lossy()]);
+    match done {
+        Ok(out) if out.status.success() => session_plan::Ran::parse(&String::from_utf8_lossy(&out.stdout)),
+        _ => {
+            tracing::warn!(task = task_id, "resetting the session's reports failed");
+            None
+        }
     }
 }
 
@@ -4422,44 +4498,56 @@ fn require_runner_available(host: &Host, runner: &shelbi_core::AgentRunnerSpec) 
 }
 
 /// Record this launch of `task_id` in the workspace's session ledger
-/// ([`shelbi_state::begin_agent_session`]) and return the runner it launches
-/// as. The ledger also feeds `status.yaml`, `shelbi send`'s route and the
-/// OpenCode archive pass.
+/// ([`shelbi_state::begin_agent_session`]) and return the runner it launches as
+/// and the conversation it runs. The ledger also feeds `status.yaml`, `shelbi
+/// send`'s route and the OpenCode archive pass.
 ///
 /// OpenCode runs on a session Shelbi names (`--session <id>`), never the
-/// directory's newest one: a `resume` reopens this task's session on this
-/// slot, any other launch starts the next one. Any other runner comes back
-/// unchanged, and failing to record it doesn't stop the launch.
+/// directory's newest one: a resume reopens this task's session on this slot,
+/// any other launch starts the next one. Any other runner comes back unchanged
+/// ([`workspace_launch_command_with_layer`] adds a Claude conversation's id),
+/// and failing to record it doesn't stop the launch, which then runs without an
+/// id.
 fn with_recorded_session(
     project: &str,
     workspace: &WorkspaceSpec,
     task_id: &str,
     cwd: &Path,
-    resume: bool,
+    conversation: Conversation,
     runner: &shelbi_core::AgentRunnerSpec,
-) -> Result<shelbi_core::AgentRunnerSpec> {
+) -> Result<(shelbi_core::AgentRunnerSpec, SessionPlan)> {
     let adapter = shelbi_agent::RunnerAdapter::for_spec(runner);
+    let mint = adapter.mints_session_ids() && !shelbi_agent::picks_own_session(runner);
+    let resume = conversation.resume();
     let launch = shelbi_state::SessionLaunch {
         runner: adapter.kind(),
         command: &runner.command,
         machine: &workspace.machine,
         cwd,
         resume,
+        mint,
     };
     let plan = shelbi_state::begin_agent_session(project, &workspace.name, task_id, &launch);
-    if !adapter.is_opencode() {
-        if let Err(e) = plan {
-            tracing::warn!(workspace = %workspace.name, error = %e, "recording the agent session failed");
-        }
-        return Ok(runner.clone());
-    }
-    match plan?.id() {
-        Some(id) => {
+    if adapter.is_opencode() {
+        let plan = plan?;
+        let named = plan.id().map(|id| {
             let title = shelbi_core::opencode_session_title(&workspace.name, task_id);
-            Ok(shelbi_agent::with_opencode_session(runner, id, &title))
-        }
-        None => Ok(runner.clone()),
+            shelbi_agent::with_opencode_session(runner, id, &title)
+        });
+        return Ok((named.unwrap_or_else(|| runner.clone()), plan));
     }
+    let plan = plan.unwrap_or_else(|e| {
+        tracing::warn!(workspace = %workspace.name, error = %e, "recording the agent session failed");
+        match resume {
+            Some(_) => SessionPlan::Legacy,
+            None => SessionPlan::Fresh { id: None },
+        }
+    });
+    if mint {
+        let by_id = matches!(plan, SessionPlan::Resume { .. });
+        session_plan::log_conversation((project, &workspace.name, task_id), adapter.kind(), conversation, by_id);
+    }
+    Ok((runner.clone(), plan))
 }
 
 /// Refuse to launch an OpenCode too old for Shelbi to drive (below
@@ -5302,6 +5390,14 @@ const SHELBI_EXCLUDE_HEADER: &str = "# shelbi-mounted, never-committed agent con
 // this script in `sh -c`). Without `ps` neither the ancestry nor the start time
 // can be read, so the beacon says `unverified`, and `shelbi message` takes the
 // session's word for it rather than refusing every message on that host.
+//
+// It also reports the conversation the pane is in, for the next resume
+// ([`session_plan`]): Claude moves to a new id on `/clear`. The payload on stdin
+// has it, and there may be no `jq`. Claude alone is asked: it sets
+// `CLAUDE_PROJECT_DIR`, and Shelbi's OpenCode plugin, which runs this script too,
+// removes it. The first session to report after a launch is the pane's own, and
+// after that only the same process can replace it: a `claude` the agent runs from
+// its shell inherits `TASK_ID` and fires this hook as well.
 const MESSAGE_SESSION_START_SH: &str = r#"#!/bin/sh
 if [ -n "${SHELBI_WORKSPACE_DIR:-}" ]; then cd "$SHELBI_WORKSPACE_DIR" || exit 0; fi
 mkdir -p .shelbi/messages
@@ -5336,6 +5432,22 @@ if command -v ps >/dev/null 2>&1; then
   [ -n "$STARTED" ] && SESSION="$SESSION_PID $STARTED"
 fi
 echo "$SESSION" > "$BEACON.tmp" && mv "$BEACON.tmp" "$BEACON"
+if [ -n "${CLAUDE_PROJECT_DIR:-}" ] && [ ! -t 0 ] && cd "${SHELBI_WORKSPACE_DIR:-$CLAUDE_PROJECT_DIR}"; then
+  PAYLOAD=$(tr '\n' ' ')
+  field() { printf '%s\n' "$PAYLOAD" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+  ID=$(field session_id)
+  REPORT=.shelbi/agent-session
+  OWNER=-
+  [ -f "$REPORT" ] && read -r _ _ _ OWNER < "$REPORT"
+  RUNS=-
+  [ "$SESSION" = unverified ] || RUNS=$SESSION_PID
+  if [ -n "$ID" ] && { [ "$OWNER" = - ] || [ "$RUNS" = - ] || [ "$OWNER" = "$RUNS" ]; }; then
+    mkdir -p .shelbi
+    SOURCE=$(field source)
+    echo "$ID ${SOURCE:--} $TASK_ID $RUNS" > "$REPORT.tmp" && mv "$REPORT.tmp" "$REPORT"
+  fi
+fi
+exit 0
 "#;
 
 // Stop hook: inject every message past the task's read cursor into the agent's
@@ -6682,18 +6794,18 @@ pub fn remote_hub_env_prefix(
 pub fn workspace_launch_command(
     runner: &shelbi_core::AgentRunnerSpec,
     permissions_mode: Option<&str>,
-    resume: bool,
+    plan: &SessionPlan,
 ) -> String {
-    workspace_launch_command_with_startup_prompt(runner, permissions_mode, resume, None)
+    workspace_launch_command_with_startup_prompt(runner, permissions_mode, plan, None)
 }
 
 pub fn workspace_launch_command_with_startup_prompt(
     runner: &shelbi_core::AgentRunnerSpec,
     permissions_mode: Option<&str>,
-    resume: bool,
+    plan: &SessionPlan,
     startup_prompt_rel: Option<&str>,
 ) -> String {
-    workspace_launch_command_with_layer(runner, permissions_mode, resume, startup_prompt_rel, None)
+    workspace_launch_command_with_layer(runner, permissions_mode, plan, startup_prompt_rel, None)
 }
 
 /// [`workspace_launch_command_with_startup_prompt`], with an OpenCode runner
@@ -6703,16 +6815,19 @@ pub fn workspace_launch_command_with_startup_prompt(
 pub fn workspace_launch_command_with_layer(
     runner: &shelbi_core::AgentRunnerSpec,
     permissions_mode: Option<&str>,
-    resume: bool,
+    plan: &SessionPlan,
     startup_prompt_rel: Option<&str>,
     opencode_config_rel: Option<&str>,
 ) -> String {
-    // `resume` (a `shelbi task resume`) adds `--continue` for a claude runner
-    // so the pane reloads its prior conversation instead of starting cold —
-    // see [`shelbi_agent::with_continue`]. It's a no-op for a normal dispatch
-    // and for non-claude runners.
+    // Which conversation the pane runs. An id is Claude's alone here: OpenCode
+    // was given its session along with its title ([`with_recorded_session`]).
     let runner_with_mode = shelbi_agent::with_permission_mode(runner, permissions_mode);
-    let runner_resolved = shelbi_agent::with_continue(&runner_with_mode, resume);
+    let runner_resolved = match plan {
+        SessionPlan::Fresh { id: Some(id) } => shelbi_agent::with_session_id(&runner_with_mode, id),
+        SessionPlan::Fresh { id: None } => runner_with_mode,
+        SessionPlan::Resume { id, .. } => shelbi_agent::with_resume_id(&runner_with_mode, id),
+        SessionPlan::Legacy => shelbi_agent::with_continue(&runner_with_mode, true),
+    };
     let launch = match opencode_config_rel {
         Some(rel) if shelbi_agent::RunnerAdapter::for_spec(&runner_resolved).is_opencode() => {
             shelbi_agent::opencode_launch_command_with(
@@ -6722,7 +6837,7 @@ pub fn workspace_launch_command_with_layer(
         }
         _ => shelbi_agent::launch_command(&runner_resolved),
     };
-    with_startup_prompt(&launch, startup_prompt_rel, runner, resume)
+    with_startup_prompt(&launch, startup_prompt_rel, runner, plan.resumes())
 }
 
 fn effective_prompt_injection_for_spawn(
@@ -7557,7 +7672,7 @@ fn render_review_recipe_section(r: &shelbi_core::ResolvedReviewRecipe, wrap_serv
 ///
 /// The banner's wording depends on `conversation_resumed`:
 ///
-/// - `true` (a claude runner launched with `--continue`): the pane already
+/// - `true` (a claude runner launched on a conversation it had): the pane already
 ///   holds the prior conversation, so the banner just tells the worker it was
 ///   resumed and to continue where it left off. Its own committed + uncommitted
 ///   work is still in the worktree.
@@ -9078,6 +9193,10 @@ pub fn detach_assigned_worktree_on_handoff(project: &Project, task: &Issue) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new conversation Shelbi doesn't name.
+    const NEW: SessionPlan = SessionPlan::Fresh { id: None };
+
     use shelbi_core::{AgentRunnerSpec, MachineKind, OrchestratorSpec, ResolvedReviewRecipe};
     use std::collections::BTreeMap;
 
@@ -10396,7 +10515,7 @@ transitions:
         // non-claude runner has no such flag shelbi drives.
         let p = fixture_project();
         let claude = p.runner("claude").unwrap();
-        let launch = workspace_launch_command(claude, p.workspace_permissions_mode.as_deref(), true);
+        let launch = workspace_launch_command(claude, p.workspace_permissions_mode.as_deref(), &SessionPlan::Legacy);
         assert!(
             launch.contains("--continue"),
             "claude resume must add --continue: {launch}"
@@ -10409,7 +10528,7 @@ transitions:
             dialog_signatures: vec![],
             integration: None,
         };
-        let launch = workspace_launch_command(&codex, p.workspace_permissions_mode.as_deref(), true);
+        let launch = workspace_launch_command(&codex, p.workspace_permissions_mode.as_deref(), &SessionPlan::Legacy);
         assert!(
             !launch.contains("--continue"),
             "non-claude runner must not get --continue: {launch}"
@@ -10422,10 +10541,35 @@ transitions:
         );
 
         // A normal (non-resume) dispatch never adds --continue, even for claude.
-        let launch = workspace_launch_command(claude, p.workspace_permissions_mode.as_deref(), false);
+        let launch = workspace_launch_command(claude, p.workspace_permissions_mode.as_deref(), &NEW);
         assert!(
             !launch.contains("--continue"),
             "non-resume must not add --continue: {launch}"
+        );
+    }
+
+    /// A Claude worker's launch names its conversation, and a resume asks for
+    /// that one back with the same flags. The restart note is pasted, so it isn't
+    /// on the command line.
+    #[test]
+    fn a_claude_launch_names_its_conversation() {
+        let claude = AgentRunnerSpec {
+            command: "claude".into(),
+            flags: vec![],
+            prompt_injection: None,
+            dialog_signatures: vec![],
+            integration: None,
+        };
+        let launch = |plan: SessionPlan| {
+            workspace_launch_command_with_startup_prompt(&claude, Some("auto"), &plan, Some(WORKTREE_STARTUP_PROMPT_REL))
+        };
+        assert_eq!(
+            launch(SessionPlan::Fresh { id: Some("7d2c".into()) }),
+            "claude --permission-mode auto --session-id 7d2c \"$(cat .shelbi/startup-prompt.md)\"",
+        );
+        assert_eq!(
+            launch(SessionPlan::Resume { id: "7d2c".into(), note: ResumeReason::Manual }),
+            "claude --permission-mode auto --resume 7d2c",
         );
     }
 
@@ -10441,7 +10585,7 @@ transitions:
         let launch = workspace_launch_command_with_startup_prompt(
             &codex,
             Some("auto"),
-            true,
+            &SessionPlan::Legacy,
             Some(WORKTREE_STARTUP_PROMPT_REL),
         );
         assert_eq!(
@@ -10478,7 +10622,7 @@ transitions:
         let launch = workspace_launch_command_with_startup_prompt(
             &claude,
             Some("auto"),
-            false,
+            &NEW,
             Some(WORKTREE_STARTUP_PROMPT_REL),
         );
         assert_eq!(
@@ -10506,7 +10650,7 @@ transitions:
         let launch = workspace_launch_command_with_startup_prompt(
             &claude,
             Some("auto"),
-            true,
+            &SessionPlan::Legacy,
             Some(WORKTREE_STARTUP_PROMPT_REL),
         );
         assert_eq!(launch, "claude --permission-mode auto --continue");
@@ -11626,7 +11770,7 @@ statuses:
             },
         );
         let runner = p.runner("codex").unwrap().clone();
-        let launch = workspace_launch_command(&runner, p.workspace_permissions_mode.as_deref(), false);
+        let launch = workspace_launch_command(&runner, p.workspace_permissions_mode.as_deref(), &NEW);
         assert_eq!(launch, shelbi_agent::launch_command(&runner));
         assert!(launch.ends_with(" --print"), "{launch}");
         assert!(!launch.contains("--permission-mode"));
@@ -11655,9 +11799,9 @@ statuses:
         // since a worker's agent instructions are inlined into the startup
         // prompt (not the launch command), no --append-system-prompt on either.
         let local_launch =
-            workspace_launch_command(local_runner, p.workspace_permissions_mode.as_deref(), false);
+            workspace_launch_command(local_runner, p.workspace_permissions_mode.as_deref(), &NEW);
         let remote_launch =
-            workspace_launch_command(remote_runner, p.workspace_permissions_mode.as_deref(), false);
+            workspace_launch_command(remote_runner, p.workspace_permissions_mode.as_deref(), &NEW);
         assert_eq!(local_launch, remote_launch);
         assert_eq!(local_launch, "claude --permission-mode auto");
         assert!(
@@ -11684,9 +11828,9 @@ statuses:
 
         // A resume adds --continue and still carries no --append-system-prompt.
         let local_resume =
-            workspace_launch_command(local_runner, p.workspace_permissions_mode.as_deref(), true);
+            workspace_launch_command(local_runner, p.workspace_permissions_mode.as_deref(), &SessionPlan::Legacy);
         let remote_resume =
-            workspace_launch_command(remote_runner, p.workspace_permissions_mode.as_deref(), true);
+            workspace_launch_command(remote_runner, p.workspace_permissions_mode.as_deref(), &SessionPlan::Legacy);
         assert_eq!(local_resume, remote_resume);
         assert_eq!(local_resume, "claude --permission-mode auto --continue");
     }
@@ -11793,7 +11937,7 @@ statuses:
             workspace_launch_command_with_startup_prompt(
                 &opencode,
                 Some("auto"),
-                false,
+                &NEW,
                 Some(WORKTREE_STARTUP_PROMPT_REL),
             ),
             concat!(
@@ -11810,7 +11954,7 @@ statuses:
             workspace_launch_command_with_layer(
                 &opencode,
                 Some("auto"),
-                false,
+                &NEW,
                 Some(WORKTREE_STARTUP_PROMPT_REL),
                 Some(OPENCODE_CONFIG_REL),
             ),
@@ -11825,7 +11969,7 @@ statuses:
         // The layer path is OpenCode's alone.
         let claude = AgentRunnerSpec { command: "claude".into(), ..opencode.clone() };
         assert_eq!(
-            workspace_launch_command_with_layer(&claude, None, false, None, Some(OPENCODE_CONFIG_REL)),
+            workspace_launch_command_with_layer(&claude, None, &NEW, None, Some(OPENCODE_CONFIG_REL)),
             "claude"
         );
         // A resume still seeds the prompt (the paste path is Claude's alone),
@@ -11834,7 +11978,7 @@ statuses:
             workspace_launch_command_with_startup_prompt(
                 &opencode,
                 None,
-                true,
+                &SessionPlan::Legacy,
                 Some(WORKTREE_STARTUP_PROMPT_REL),
             ),
             concat!(
@@ -11861,8 +12005,13 @@ statuses:
         };
         let workspace = WorkspaceSpec { name: "bravo".into(), machine: "hub".into(), tags: Vec::new(), slot: None };
         let launch = |resume| {
-            let runner = with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), resume, &opencode).unwrap();
-            workspace_launch_command_with_startup_prompt(&runner, None, resume, Some(WORKTREE_STARTUP_PROMPT_REL))
+            let chosen = match resume {
+                true => Conversation::Resume { why: ResumeReason::Manual, prompted: false },
+                false => Conversation::New("dispatch"),
+            };
+            let (runner, plan) =
+                with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), chosen, &opencode).unwrap();
+            workspace_launch_command_with_startup_prompt(&runner, None, &plan, Some(WORKTREE_STARTUP_PROMPT_REL))
         };
         let gen0 = shelbi_core::opencode_session_id("demo", "bravo", "fix-it", 0);
         let gen1 = shelbi_core::opencode_session_id("demo", "bravo", "fix-it", 1);
@@ -11904,8 +12053,11 @@ statuses:
         assert_eq!(recorded().as_deref(), Some(gen1.as_str()));
 
         // The slot relaunched on another runner stops naming the session.
-        let claude = AgentRunnerSpec { command: "claude".into(), flags: vec![], ..opencode.clone() };
-        assert_eq!(with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), false, &claude).unwrap().flags, Vec::<String>::new());
+        let codex = AgentRunnerSpec { command: "codex".into(), flags: vec![], ..opencode.clone() };
+        let new = Conversation::New("dispatch");
+        let (runner, plan) =
+            with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), new, &codex).unwrap();
+        assert_eq!((runner.flags, plan), (Vec::new(), NEW));
         assert_eq!(recorded(), None);
     }
 
@@ -12131,6 +12283,91 @@ statuses:
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.tmp);
         }
+    }
+
+    /// The conversation Claude reports on each SessionStart is written down for
+    /// the next resume, and a launch takes it from there. A runner that isn't
+    /// Claude has none to report.
+    #[test]
+    fn session_start_hook_reports_the_conversation() {
+        let wt = HookedWorktree::new("agent-session");
+        let report = wt.worktree.join(session_plan::AGENT_SESSION_REL);
+        let start = |payload: &str, claude: bool| {
+            let input = wt.tmp.join("payload.json");
+            std::fs::write(&input, payload).unwrap();
+            let mut hook = hook_command(".shelbi/hooks/session-start.sh");
+            hook.env("TASK_ID", "feat-x")
+                .env_remove("SHELBI_WORKSPACE_DIR")
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .current_dir(&wt.worktree)
+                .stdin(std::fs::File::open(&input).unwrap());
+            if claude {
+                hook.env("CLAUDE_PROJECT_DIR", &wt.worktree);
+            }
+            let out = hook.output().unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        };
+        let payload = |id: &str, source: &str| {
+            format!(
+                r#"{{"session_id":"{id}","transcript_path":"/h/.claude/projects/-wt/{id}.jsonl","cwd":"/wt","hook_event_name":"SessionStart","source":"{source}","model":"opus"}}"#
+            )
+        };
+        let first = "7d2c6c1e-0000-4000-8000-000000000001";
+        let cleared = "9b4ea629-0000-4000-8000-000000000002";
+
+        start(&payload(first, "startup"), false);
+        assert!(!report.exists());
+        start("", true);
+        assert!(!report.exists(), "no payload, nothing to say");
+        start(&payload(first, "startup"), true);
+        let line = std::fs::read_to_string(&report).unwrap();
+        assert!(line.starts_with(&format!("{first} startup feat-x ")), "{line}");
+        start(&payload(cleared, "clear"), true);
+        let line = std::fs::read_to_string(&report).unwrap();
+        assert!(line.starts_with(&format!("{cleared} clear feat-x ")), "{line}");
+
+        let hooks = shelbi_agent::MessageChannel::Hooks;
+        let ran = reset_session_reports(&Host::Local, &wt.worktree, "feat-x", hooks);
+        assert_eq!(ran, session_plan::Ran::parse(&line));
+        assert!(ran.is_some() && !report.exists(), "a launch starts without one");
+        assert_eq!(reset_session_reports(&Host::Local, &wt.worktree, "feat-x", hooks), None);
+    }
+
+    /// A `claude` the agent runs from its own shell has the pane's `TASK_ID` and
+    /// fires the same hook. Its conversation isn't the pane's.
+    // Told apart by process, whose MSYS pids are not Windows pids.
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_session_does_not_replace_the_panes_conversation() {
+        let wt = HookedWorktree::new("agent-session-nested");
+        let pane = "7d2c6c1e-0000-4000-8000-000000000001";
+        let nested = "9b4ea629-0000-4000-8000-000000000002";
+        let cleared = "9b4ea629-0000-4000-8000-000000000003";
+        // Each perl stands in for a Claude process: it runs the hook as a child.
+        let hook = |id: &str, source: &str| {
+            format!(
+                r#"open(H, "|-", "sh", ".shelbi/hooks/session-start.sh"); print H '{{"session_id":"{id}","source":"{source}"}}'; close H;"#
+            )
+        };
+        std::fs::write(wt.worktree.join("nested.pl"), hook(nested, "startup")).unwrap();
+        let copy = "system('cat .shelbi/agent-session >> seen');";
+        let session = format!(
+            "{} {copy} system('perl', 'nested.pl'); {copy} {} {copy}",
+            hook(pane, "startup"),
+            hook(cleared, "clear"),
+        );
+        let ran = std::process::Command::new("perl")
+            .args(["-e", &session])
+            .env("TASK_ID", "feat-x")
+            .env("CLAUDE_PROJECT_DIR", &wt.worktree)
+            .env_remove("SHELBI_WORKSPACE_DIR")
+            .current_dir(&wt.worktree)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        let seen = std::fs::read_to_string(wt.worktree.join("seen")).unwrap();
+        let ids: Vec<_> = seen.lines().filter_map(|l| l.split(' ').next()).collect();
+        assert_eq!(ids, [pane, pane, cleared], "{seen}");
     }
 
     /// Reads what the Stop hook acked from a real Unix hub socket, so a test can
@@ -12395,7 +12632,7 @@ statuses:
         let beacon = wt.msgs("feat-x.session");
 
         std::fs::write(&beacon, "123 stale\n").unwrap();
-        reset_message_session_beacon(
+        reset_session_reports(
             &Host::Local,
             &wt.worktree,
             "feat-x",
@@ -12403,7 +12640,7 @@ statuses:
         );
         assert_eq!(std::fs::read_to_string(&beacon).unwrap(), "polling\n");
 
-        reset_message_session_beacon(
+        reset_session_reports(
             &Host::Local,
             &wt.worktree,
             "feat-x",

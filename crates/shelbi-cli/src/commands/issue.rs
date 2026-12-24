@@ -155,9 +155,8 @@ pub enum IssueCmd {
     },
     /// Relaunch the assigned workspace on the issue it is ALREADY working,
     /// WITHOUT discarding progress. For a stalled or killed worker: restarts
-    /// its session and resumes the prior conversation (claude's
-    /// `--continue`; OpenCode reopens the session Shelbi named for it), while
-    /// preserving the worktree as-is —
+    /// its session and resumes the issue's own conversation (Claude and
+    /// OpenCode, by its id), while preserving the worktree as-is —
     /// its branch, commits, and uncommitted changes stay put. Contrast with
     /// `start`, which wipes context and re-checks-out a clean branch. Restores
     /// the issue to `in_progress` if it drifted. Pass `--workspace` to target a

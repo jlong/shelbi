@@ -1232,20 +1232,19 @@ impl RunnerAdapter {
         if !resume || self.resume_strategy() != ResumeStrategy::Transcript {
             return spec.clone();
         }
-        if spec.flags.iter().any(|f| {
-            matches!(
-                f.as_str(),
-                "--continue" | "-c" | "--resume" | "-r" | "--conversation" | "--session" | "--session-id"
-            ) || f.starts_with("--resume=")
-                || f.starts_with("--conversation=")
-                || f.starts_with("--session=")
-                || f.starts_with("--session-id=")
-        }) {
+        if picks_own_session(spec) {
             return spec.clone();
         }
         let mut out = spec.clone();
         out.flags.push("--continue".into());
         out
+    }
+
+    /// Whether Shelbi names the conversations of this runner itself, with a
+    /// UUID ([`with_session_id`]), and brings one back by that id
+    /// ([`with_resume_id`]).
+    pub fn mints_session_ids(self) -> bool {
+        self.kind == RunnerKind::Claude
     }
 }
 
@@ -1282,16 +1281,52 @@ pub fn with_permission_mode(spec: &AgentRunnerSpec, mode: Option<&str>) -> Agent
 /// conversation in the pane's working directory, so a resumed workspace picks
 /// up mid-thought with its full prior context — the session transcript lives
 /// under the user's `~/.claude/` and survives a killed agent session or a
-/// recreated worktree (the cwd path is stable). This is the strongest resume
-/// semantics shelbi can offer, so `shelbi task resume` prefers it for claude
-/// and falls back to plain prompt re-injection for every other runner (which
-/// has no equivalent transcript-resume flag shelbi knows how to drive).
+/// recreated worktree (the cwd path is stable). It is the wrong conversation
+/// when anything else has run in that folder since, so a Claude worker is
+/// brought back by id ([`with_resume_id`]) and this is only for a session
+/// Shelbi has no id for.
 ///
 /// Non-claude runners and `resume == false` return the spec unchanged.
 /// Idempotent: a YAML that already carries `--continue` / `-c` / `--resume`
 /// in `flags` isn't given a second copy.
 pub fn with_continue(spec: &AgentRunnerSpec, resume: bool) -> AgentRunnerSpec {
     RunnerAdapter::for_spec(spec).with_continue(spec, resume)
+}
+
+/// Whether the runner's own `flags` already say which conversation to run, so
+/// Shelbi must not name another.
+pub fn picks_own_session(spec: &AgentRunnerSpec) -> bool {
+    spec.flags.iter().any(|f| {
+        matches!(
+            f.as_str(),
+            "--continue" | "-c" | "--resume" | "-r" | "--conversation" | "--session" | "--session-id"
+        ) || f.starts_with("--resume=")
+            || f.starts_with("--conversation=")
+            || f.starts_with("--session=")
+            || f.starts_with("--session-id=")
+    })
+}
+
+/// Return a copy of `spec` that starts a new conversation named `id`
+/// (`claude --session-id <id>`). Unchanged for a runner Shelbi doesn't name
+/// conversations for, or one whose flags pick their own.
+pub fn with_session_id(spec: &AgentRunnerSpec, id: &str) -> AgentRunnerSpec {
+    with_named_session(spec, "--session-id", id)
+}
+
+/// Return a copy of `spec` that reopens the conversation named `id` (`claude
+/// --resume <id>`), whatever else has run in the folder since. Unchanged where
+/// [`with_session_id`] is.
+pub fn with_resume_id(spec: &AgentRunnerSpec, id: &str) -> AgentRunnerSpec {
+    with_named_session(spec, "--resume", id)
+}
+
+fn with_named_session(spec: &AgentRunnerSpec, flag: &str, id: &str) -> AgentRunnerSpec {
+    let mut out = spec.clone();
+    if RunnerAdapter::for_spec(spec).mints_session_ids() && !picks_own_session(spec) {
+        out.flags.extend([flag.to_string(), id.to_string()]);
+    }
+    out
 }
 
 /// Free-function form of [`RunnerAdapter::with_model`] — detects the runner
@@ -1989,6 +2024,23 @@ mod tests {
                 vec![existing],
                 "should not double-add for {existing}"
             );
+        }
+    }
+
+    #[test]
+    fn a_named_session_is_claudes_alone_and_never_beside_the_users_own_choice() {
+        for (named, flag) in [
+            (with_session_id as fn(&AgentRunnerSpec, &str) -> AgentRunnerSpec, "--session-id"),
+            (with_resume_id, "--resume"),
+        ] {
+            assert_eq!(named(&runner("claude"), "7d2c").flags, vec![flag.to_string(), "7d2c".into()]);
+            for other in ["codex", "grok", "agy", "pi", "opencode", "aider"] {
+                assert_eq!(named(&runner(other), "7d2c"), runner(other));
+            }
+            for pinned in ["--continue", "-c", "--resume=x", "--session-id=x"] {
+                let spec = AgentRunnerSpec { flags: vec![pinned.into()], ..runner("claude") };
+                assert_eq!(named(&spec, "7d2c"), spec);
+            }
         }
     }
 

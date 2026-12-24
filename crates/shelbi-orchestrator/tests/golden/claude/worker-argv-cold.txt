@@ -1,1 +1,1 @@
-claude --permission-mode auto
+claude --permission-mode auto --session-id 7d2c6c1e-0000-4000-8000-000000000000

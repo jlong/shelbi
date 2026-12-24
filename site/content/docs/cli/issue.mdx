@@ -402,8 +402,14 @@ in-flight state:
 2. The runner session is recreated or reclaimed: a killed session is stood back
    up, and a stale or wedged one (the duplicate-session case) is torn down
    before the fresh session comes up.
-3. For a **claude** runner the session relaunches with `--continue`, so the worker
-   reloads its prior conversation and picks up mid-thought with full context.
+3. For a **claude** runner the session relaunches in the conversation the issue
+   had on that workspace (`--resume <id>`), even when other issues have run there
+   since, and gets a short note that it was restarted. Shelbi names each Claude
+   conversation when it starts one and looks for it on the workspace's machine
+   first. If Claude has deleted it, the worker starts a new conversation with the
+   issue prompt. A conversation from before Shelbi kept these ids comes back with
+   `--continue`. [`events.log`](/docs/concepts/events-log#agent-sessions) says
+   which one happened.
    A **grok**, **agy** or **pi** runner relaunches with `--continue` too (see
    [Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi#launch-and-resume)). An
    **opencode** runner reopens the exact session Shelbi started it on

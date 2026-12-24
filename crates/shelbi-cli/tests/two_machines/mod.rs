@@ -40,6 +40,23 @@ done
 exec /usr/bin/env -i HOME="$FAR_HOME" SHELBI_HOME="$FAR_HOME" SHELL=/bin/sh PATH="$PATH" TMPDIR="$TMPDIR" /bin/sh -c "$*"
 "#;
 
+const STATUSES: &str = "statuses:\n\
+    \x20 - { id: backlog, name: Backlog, category: backlog }\n\
+    \x20 - { id: todo, name: Todo, category: ready }\n\
+    \x20 - { id: in-progress, name: InProgress, category: active }\n\
+    \x20 - { id: review, name: Review, category: handoff }\n\
+    \x20 - { id: done, name: Done, category: done }\n";
+
+const WORKFLOW: &str = "name: task\nstatuses:\n\
+    \x20 - { id: backlog, owner: user }\n\
+    \x20 - { id: todo, owner: agent, agent: orchestrator }\n\
+    \x20 - { id: in-progress, owner: agent, agent: developer }\n\
+    \x20 - { id: review, owner: user }\n\
+    \x20 - { id: done, owner: user }\n";
+
+/// `scp <options> <file> box:<path>`, which is this machine too.
+const STUB_SCP: &str = "#!/bin/sh\nfor a; do from=$to; to=$a; done\neval \"exec cp '$from' ${to#*:}\"\n";
+
 pub struct Machines {
     pub root: PathBuf,
     daemon: Option<Child>,
@@ -108,6 +125,57 @@ impl Machines {
             .unwrap();
         self.daemon = Some(child);
         wait_for("the daemon's forward", || std::os::unix::net::UnixStream::connect(&self.landing).ok());
+    }
+
+    /// What a real dispatch needs: a repo to cut branches from, a workflow, a
+    /// recorded `shelbi` on the worker's machine, and `body` in `bin/<agent>` for
+    /// the agent. `rest` ends the project's file with its workspaces.
+    pub fn dispatchable(&self, agent: &str, body: &str, rest: &str) {
+        let work = self.root.join("work");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            ok(&out);
+        };
+        let origin = self.root.join("origin.git");
+        git(&["init", "-q", "--bare", &origin.display().to_string()]);
+        git(&["init", "-q", "-b", "main", "."]);
+        git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&["remote", "add", "origin", &origin.display().to_string()]);
+        git(&["push", "-q", "-u", "origin", "main"]);
+
+        for (name, body) in [("scp", STUB_SCP), ("gh", "#!/bin/sh\nexit 1\n"), (agent, body)] {
+            shelbi_state::test_support::write_executable(self.root.join("bin").join(name), body);
+        }
+        let (w, root) = (work.display(), self.root.display());
+        std::fs::write(
+            self.root.join("hub/projects/demo.yaml"),
+            format!(
+                "name: demo\nrepo: {w}\ndefault_branch: main\n\
+                 orchestrator:\n  runner: claude\n\
+                 agent_runners:\n  claude:\n    command: {root}/bin/{agent}\n    flags: []\n\
+                 machines:\n  - {{ name: hub, kind: local, work_dir: {w} }}\n  - {{ name: box, kind: ssh, host: box, work_dir: {w} }}\n\
+                 {rest}",
+            ),
+        )
+        .unwrap();
+        let project = self.root.join("hub/projects/demo");
+        for agent in ["developer", "orchestrator"] {
+            std::fs::create_dir_all(project.join("agents").join(agent)).unwrap();
+            std::fs::write(project.join("agents").join(agent).join("instructions.md"), "Stand in.\n").unwrap();
+        }
+        std::fs::create_dir_all(project.join("workflows")).unwrap();
+        std::fs::write(project.join("workflows/statuses.yaml"), STATUSES).unwrap();
+        std::fs::write(project.join("workflows/task.yaml"), WORKFLOW).unwrap();
+        let record = serde_json::json!({"box": {
+            "path": self.root.join("bin/shelbi"), "version": env!("CARGO_PKG_VERSION"), "compatible": true,
+            "source": "path", "checked_at": "2026-12-16T00:00:00Z", "host": "box",
+        }});
+        std::fs::write(self.root.join("hub/machines.json"), record.to_string()).unwrap();
     }
 
     pub fn stop_daemon(&mut self) {

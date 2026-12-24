@@ -21,6 +21,7 @@
 use std::path::{Path, PathBuf};
 
 use shelbi_core::{AgentRunnerSpec, Project};
+use shelbi_state::SessionPlan;
 
 fn golden_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -151,13 +152,19 @@ fn opencode_orchestrator_argv_is_frozen() {
     }
 }
 
+/// A new conversation under an id Shelbi made up, that conversation coming
+/// back, and one from before Shelbi kept ids.
 #[test]
 fn claude_worker_argv_is_frozen() {
-    let cold = crate::workspace::workspace_launch_command(&claude_runner(), Some("auto"), false);
-    assert_golden("claude/worker-argv-cold.txt", &cold);
-
-    let resume = crate::workspace::workspace_launch_command(&claude_runner(), Some("auto"), true);
-    assert_golden("claude/worker-argv-resume.txt", &resume);
+    let id = || "7d2c6c1e-0000-4000-8000-000000000000".to_string();
+    let resume = SessionPlan::Resume { id: id(), note: shelbi_state::ResumeReason::Manual };
+    for (name, plan) in [
+        ("claude/worker-argv-cold.txt", SessionPlan::Fresh { id: Some(id()) }),
+        ("claude/worker-argv-resume.txt", resume),
+        ("claude/worker-argv-continue.txt", SessionPlan::Legacy),
+    ] {
+        assert_golden(name, &crate::workspace::workspace_launch_command(&claude_runner(), Some("auto"), &plan));
+    }
 }
 
 #[test]
@@ -218,18 +225,20 @@ fn opencode_worker_argv_is_frozen() {
     let id = shelbi_core::opencode_session_id("myapp", "alpha", "fix-it", 0);
     let title = shelbi_core::opencode_session_title("alpha", "fix-it");
     let runner = shelbi_agent::with_opencode_session(&opencode_runner(), &id, &title);
-    let launch = |mode: &str, resume: bool| {
+    let fresh = SessionPlan::Fresh { id: Some(id.clone()) };
+    let resume = SessionPlan::Resume { id: id.clone(), note: shelbi_state::ResumeReason::Manual };
+    let launch = |mode: &str, plan: &SessionPlan| {
         crate::workspace::workspace_launch_command_with_layer(
             &runner,
             Some(mode),
-            resume,
+            plan,
             Some(crate::workspace::WORKTREE_STARTUP_PROMPT_REL),
             Some(crate::workspace::OPENCODE_CONFIG_REL),
         )
     };
-    assert_golden("opencode/worker-argv.txt", &launch("auto", false));
-    assert_eq!(launch("auto", true), launch("auto", false), "a resume reopens the named session");
-    assert_golden("opencode/worker-argv-bypass.txt", &launch("bypassPermissions", false));
+    assert_golden("opencode/worker-argv.txt", &launch("auto", &fresh));
+    assert_eq!(launch("auto", &resume), launch("auto", &fresh), "a resume reopens the named session");
+    assert_golden("opencode/worker-argv-bypass.txt", &launch("bypassPermissions", &fresh));
 }
 
 /// The config layer for each permission ceiling (none, `plan`, `default`,

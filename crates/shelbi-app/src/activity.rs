@@ -1448,7 +1448,9 @@ pub fn parse_event_line(line: &str) -> Event {
         });
     }
 
-    if let Some(body) = rest.strip_prefix("dispatch ") {
+    // A `session` line says which conversation a dispatch's launch runs in, in
+    // the same shape.
+    if let Some(body) = rest.strip_prefix("dispatch ").or_else(|| rest.strip_prefix("session ")) {
         let kv = parse_kv(body);
         return Event::System(SystemEvent {
             ts,
@@ -3626,6 +3628,12 @@ mod tests {
                 SystemKind::Dispatch,
                 Some("t"),
                 Some("confirmed"),
+            ),
+            (
+                "2026-07-22T14:00:00+00:00 session project=p task=t workspace=alpha runner=claude status=resumed reason=manual",
+                SystemKind::Dispatch,
+                Some("t"),
+                Some("resumed"),
             ),
             (
                 "2026-07-22T14:00:00+00:00 rebase task=t workspace=alpha branch=b status=up-to-date detail=default=abc",

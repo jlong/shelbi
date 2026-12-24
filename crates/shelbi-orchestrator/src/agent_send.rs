@@ -405,7 +405,8 @@ mod tests {
                 command: runner.as_str(),
                 machine: "hub",
                 cwd: std::path::Path::new("/wt"),
-                resume: false,
+                resume: None,
+                mint: false,
             };
             shelbi_state::begin_agent_session("inboxdemo", "alpha", "t1", &launch).unwrap();
         };

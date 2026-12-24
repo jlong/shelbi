@@ -25,6 +25,10 @@ const HANDOFF_LAUNCH: &str =
 const HANDOFF_WRITTEN: &str =
     "2026-12-08T12:00:06Z project=demo handoff outcome=written detail=/tmp/handoff.md\n";
 const CLOSED: &str = "2026-12-08T12:00:07Z project=demo closed reason=user:quit-shelbi\n";
+const SESSION_FRESH: &str = "2026-12-08T12:00:08Z session project=demo task=a workspace=alpha \
+                             runner=claude status=fresh reason=dispatch\n";
+const SESSION_RESUMED: &str = "2026-12-08T12:00:09Z session project=demo task=a workspace=alpha \
+                               runner=claude status=resumed reason=manual\n";
 const READY: &str = "2026-12-08T12:01:00Z project=demo task=a workflow=app backlog -> todo \
                      reason=orchestrator:zen-promote from_category=backlog to_category=ready owner=me\n";
 
@@ -37,6 +41,8 @@ fn noise() -> String {
         HANDOFF_LAUNCH,
         HANDOFF_WRITTEN,
         CLOSED,
+        SESSION_FRESH,
+        SESSION_RESUMED,
     ]
     .concat()
 }
@@ -391,6 +397,8 @@ fn the_deny_list_leaves_out_exactly_the_routine_lines() {
         HANDOFF_LAUNCH,
         HANDOFF_WRITTEN,
         CLOSED,
+        SESSION_FRESH,
+        SESSION_RESUMED,
     ] {
         for mode in [AwarenessMode::Heartbeat, AwarenessMode::Awareness] {
             let batch = scan_text_batch_in(mode, PROJECT, 0, line, false).unwrap();
@@ -405,6 +413,8 @@ fn the_deny_list_leaves_out_exactly_the_routine_lines() {
         "2026-12-08T12:00:00Z docs_status project=demo status=\"error: push rejected\"\n",
         "2026-12-08T12:00:00Z docs_changed project=demo paths=Plans/x.md source=agent\n",
         "2026-12-08T12:00:00Z project=demo event-queue action=released batch=b redeliveries=1\n",
+        // A worker that lost the conversation it had.
+        "2026-12-08T12:00:00Z session project=demo task=a workspace=alpha runner=claude status=unresumable reason=transcript-missing\n",
         // A line that only borrows a lifecycle word still wakes.
         "2026-12-08T12:00:00Z project=demo closed task=a backlog -> todo to_category=ready\n",
     ] {

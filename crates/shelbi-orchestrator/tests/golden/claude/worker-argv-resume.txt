@@ -1,1 +1,1 @@
-claude --permission-mode auto --continue
+claude --permission-mode auto --resume 7d2c6c1e-0000-4000-8000-000000000000

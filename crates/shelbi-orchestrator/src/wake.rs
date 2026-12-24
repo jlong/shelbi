@@ -4419,7 +4419,8 @@ fn scan_text_batch_in(
 /// Lines the Codex payload leaves out (deny-list, so a kind added later still
 /// arrives): `docs_status` sync chatter, and the orchestrator's own lifecycle
 /// lines (`closed`, `handoff outcome=`, `config-upgrade`), which boot already
-/// handles through the handoff and the config findings file. Only a line with
+/// handles through the handoff and the config findings file, and which
+/// conversation a worker's launch ran in, unless it lost the one it had. Only a line with
 /// no wake priority is ever left out; `docs_status` offline, conflict and
 /// error still arrive.
 fn is_codex_payload_noise(parsed: &ParsedLine) -> bool {
@@ -4429,6 +4430,7 @@ fn is_codex_payload_noise(parsed: &ParsedLine) -> bool {
             Some("syncing" | "synced" | "pending")
         ),
         Some("handoff") => parsed.fields.contains_key("outcome"),
+        Some("session") => matches!(parsed.fields.get("status").map(String::as_str), Some("fresh" | "resumed")),
         Some("closed" | "config-upgrade") => true,
         _ => false,
     }

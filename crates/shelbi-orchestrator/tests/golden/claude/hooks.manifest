@@ -35,6 +35,22 @@ if command -v ps >/dev/null 2>&1; then
   [ -n "$STARTED" ] && SESSION="$SESSION_PID $STARTED"
 fi
 echo "$SESSION" > "$BEACON.tmp" && mv "$BEACON.tmp" "$BEACON"
+if [ -n "${CLAUDE_PROJECT_DIR:-}" ] && [ ! -t 0 ] && cd "${SHELBI_WORKSPACE_DIR:-$CLAUDE_PROJECT_DIR}"; then
+  PAYLOAD=$(tr '\n' ' ')
+  field() { printf '%s\n' "$PAYLOAD" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+  ID=$(field session_id)
+  REPORT=.shelbi/agent-session
+  OWNER=-
+  [ -f "$REPORT" ] && read -r _ _ _ OWNER < "$REPORT"
+  RUNS=-
+  [ "$SESSION" = unverified ] || RUNS=$SESSION_PID
+  if [ -n "$ID" ] && { [ "$OWNER" = - ] || [ "$RUNS" = - ] || [ "$OWNER" = "$RUNS" ]; }; then
+    mkdir -p .shelbi
+    SOURCE=$(field source)
+    echo "$ID ${SOURCE:--} $TASK_ID $RUNS" > "$REPORT.tmp" && mv "$REPORT.tmp" "$REPORT"
+  fi
+fi
+exit 0
 
 ========
 .shelbi/hooks/stop.sh
