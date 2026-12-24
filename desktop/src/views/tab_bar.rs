@@ -1,5 +1,5 @@
 //! The project tab bar (`project-tabs`): the Figma `Tabs` across the top of
-//! the window (`Orchestrator · Dark`, node 2977:33621), 46pt tall, the
+//! the window (`Orchestrator · Dark`, node 2977:33621), 52pt tall, the
 //! native traffic lights on its left. It has no fill and no rule: it sits on
 //! the window's background ([`crate::theme::card`]).
 //!
@@ -34,11 +34,11 @@
 //! gives it, until its tab goes (or comes back as it was, the quit refused).
 //! The spinner isn't a button: there is no second close.
 //!
-//! The `+` slot (`new-tab-plus-morph`) is a square `+` that becomes the
+//! The `+` slot (`new-tab-plus-morph`) is a toolbar button that becomes the
 //! window's New tab (`new-tab-launch`) when clicked: the `+` turns 45°
 //! counterclockwise into an `×` while "New tab" slides out from under it to
-//! its right, clipped at the tab's edge as the tab widens to fit
-//! ([`PlusMorph`], on the motion module's curve over [`motion::TAB_MORPH`];
+//! its right, clipped at the tab's edge as the button grows into the tab's
+//! pill ([`PlusShape`], [`PlusMorph`], on the motion module's curve over [`motion::TAB_MORPH`];
 //! at once under Reduce Motion). The New tab's content is the launch screen
 //! ([`super::launch`]). One glyph turns, never two cross-fading: a `+` turned
 //! 45° is an `×`. While the New tab is open there is no other `+`, so a
@@ -114,7 +114,9 @@ use shelbi_app::overlay::palette::{project_indicator, ProjectIndicator};
 
 use super::name_field::{self, NamePlace};
 use super::project_menu;
-use super::sidebar::{self, SidebarEvent, SidebarHost, TOOLBAR_BUTTON, TRAFFIC_LIGHTS_RIGHT, WINDOW_CONTROLS_W};
+use super::sidebar::{
+    self, SidebarEvent, SidebarHost, TOOLBAR_BUTTON, TOOLBAR_BUTTON_RADIUS, TRAFFIC_LIGHTS_RIGHT, WINDOW_CONTROLS_W,
+};
 use super::tab_drag::{SharedLayout, TabFrame};
 use super::tab_tearoff;
 pub use super::tab_drag::TabReorder;
@@ -138,12 +140,14 @@ pub const TAB_BAR_H: f32 = sidebar::TITLEBAR_H;
 /// between them falls on nothing.
 pub const SLOT_H: f32 = sidebar::TITLEBAR_ROW_H;
 pub const SLOT_PAD: f32 = 4.0;
+/// A pill's corners: fully round.
+const PILL_RADIUS: f32 = SLOT_H / 2.0 - SLOT_PAD;
 
 /// The gap from the traffic lights' right edge to the bar's first item.
-/// Figma draws its lights ending at 69 and the first tab's slot at 86; the
+/// Figma draws its lights ending at 74 and the first tab's slot at 94; the
 /// real lights end at [`TRAFFIC_LIGHTS_RIGHT`], so the bar keeps the frame's
-/// 17pt past them.
-const LIGHTS_GAP: f32 = 17.0;
+/// 20pt past them.
+const LIGHTS_GAP: f32 = 20.0;
 /// Where the bar's first item starts: the first tab's slot, or, while the
 /// sidebar is hidden, the Toggle sidebar button.
 pub const LEAD_X: f32 = TRAFFIC_LIGHTS_RIGHT + LIGHTS_GAP;
@@ -156,25 +160,29 @@ pub const TOGGLE_ROOM: f32 = TOOLBAR_BUTTON + SLOT_PAD;
 /// elsewhere.
 const DRAG_ROOM: f32 = if cfg!(windows) { 24.0 } else { 0.0 };
 
-/// A pill's padding: 8pt before its dot, 12pt after its name, 8pt between.
-pub(super) const TAB_PAD_LEFT: f32 = 8.0;
-pub(super) const TAB_PAD_RIGHT: f32 = 12.0;
+/// A pill's padding: 12pt before its dot, 16pt after its name, 8pt between.
+pub(super) const TAB_PAD_LEFT: f32 = 12.0;
+pub(super) const TAB_PAD_RIGHT: f32 = 16.0;
 pub(super) const TAB_GAP: f32 = 8.0;
-/// From a tab's ⌘N to its pill's right edge: a little into the name's own
+/// From a tab's ⌘N to its pill's right edge: 4pt into the name's own
 /// [`TAB_PAD_RIGHT`], so it covers less of a short name.
-const HOTKEY_PAD_RIGHT: f32 = 8.0;
+const HOTKEY_PAD_RIGHT: f32 = TAB_PAD_RIGHT - 4.0;
 /// The furthest left a tab's ⌘N starts, in its pill: past the dot's box, which
 /// a very short name's would reach into otherwise.
 const HOTKEY_MIN_X: f32 = TAB_PAD_LEFT + 16.0;
 /// Between the end of a name's fade and the ⌘N.
 const HOTKEY_GAP: f32 = 2.0;
 /// The widest a tab's slot grows; a longer name truncates.
-const TAB_MAX_W: f32 = 240.0;
+pub(super) const TAB_MAX_W: f32 = 248.0;
 /// The narrowest a tab is while its name is edited, so a short name's field
 /// has room to type in.
-const TAB_RENAME_MIN_W: f32 = 180.0;
-/// The lone `+`'s slot: no drop gap over it.
+const TAB_RENAME_MIN_W: f32 = 188.0;
+/// The lone `+`'s slot: square, the button in its middle. No drop gap over
+/// it.
 pub const PLUS_SLOT_W: f32 = SLOT_H;
+/// The room round the lone `+`'s button in its slot, so 8pt past the last
+/// tab's.
+const PLUS_PAD: f32 = (PLUS_SLOT_W - TOOLBAR_BUTTON) / 2.0;
 /// The `+` slot's `×` while it is the New tab: a project tab's `×` box.
 const PLUS_CLOSE_BOX: f32 = 16.0;
 /// Where that box is in the slot once it is the New tab: a pill's padding
@@ -633,10 +641,11 @@ fn menu_animating(changed: Option<Instant>, now: Instant, reduce_motion: bool) -
     !reduce_motion && changed.is_some_and(|at| now.saturating_duration_since(at) < motion::MENU_IN)
 }
 
-/// A tab's pill, `key` naming it for its fade: the selected one the chip a
-/// selected nav row has, any other clear until the pointer is over it.
-fn pill(key: String, selected: bool, theme: &Theme) -> Stateful<Div> {
-    let radius = px(SLOT_H - 2.0 * SLOT_PAD) / 2.0;
+/// A tab's pill with `radius` corners, `key` naming it for its fade: the
+/// selected one the chip a selected nav row has, any other clear until the
+/// pointer is over it.
+fn pill(key: String, selected: bool, radius: f32, theme: &Theme) -> Stateful<Div> {
+    let radius = px(radius);
     let selector = key.clone();
     let d = div()
         .id(SharedString::from(key.clone()))
@@ -1085,7 +1094,7 @@ fn render_tab<H: SidebarHost>(
         // Lifted: its slot draws empty (the ghost has it).
         .when(lifted, |d| d.opacity(0.0))
         .child(
-            pill(format!("tab-pill-{key}"), tab.selected, theme)
+            pill(format!("tab-pill-{key}"), tab.selected, PILL_RADIUS, theme)
                 .flex()
                 .flex_row()
                 .flex_1()
@@ -1303,9 +1312,36 @@ pub(crate) fn plus_slot_w(phase: f32, label_w: f32) -> f32 {
     PLUS_SLOT_W + (open - PLUS_SLOT_W) * phase
 }
 
-/// The `+` slot: a 20pt Heroicons `plus` in a round pill, opening the New tab, which
-/// it turns into ([`PlusMorph`]): the `+` turned 45° counterclockwise into
-/// its `×`, "New tab" slid out to the right of it.
+/// What the `+` slot draws its fill on: a toolbar button in the middle of the
+/// slot while it is a lone `+`, a tab's pill once it is the New tab.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlusShape {
+    /// The room round it, in the slot.
+    pad: f32,
+    radius: f32,
+}
+
+impl PlusShape {
+    /// `phase` of the way from the button (0) to the pill (1).
+    fn at(phase: f32) -> PlusShape {
+        let between = |button: f32, pill: f32| button + (pill - button) * phase;
+        PlusShape {
+            pad: between(PLUS_PAD, SLOT_PAD),
+            radius: between(TOOLBAR_BUTTON_RADIUS, PILL_RADIUS),
+        }
+    }
+
+    fn height(self) -> f32 {
+        SLOT_H - 2.0 * self.pad
+    }
+}
+
+/// The `+` slot: a 20pt Heroicons `plus` in a toolbar button, opening the New
+/// tab, which it turns into ([`PlusMorph`]): the `+` turned 45°
+/// counterclockwise into its `×`, "New tab" slid out to the right of it, the
+/// button grown into a tab's pill ([`PlusShape`]). The lone `+` hovers and
+/// presses in its button alone; the New tab takes a press anywhere in its
+/// slot, as a project's tab does.
 fn plus_tab<H: SidebarHost>(
     plus: PlusSlot<'_>,
     layout: &SharedLayout,
@@ -1318,6 +1354,7 @@ fn plus_tab<H: SidebarHost>(
     let label_w = layout.borrow().plus_label_w.unwrap_or(PLUS_LABEL_W_GUESS);
     let loud = theme.text_loud;
     let hover_fill = theme.background_hover;
+    let shape = PlusShape::at(phase);
     let rest_x = (PLUS_SLOT_W - PLUS_CLOSE_BOX) / 2.0;
     let (id, selector) = if open { ("tab-new-tab", "tab-new-tab") } else { ("tab-plus", "tab-plus") };
 
@@ -1336,8 +1373,8 @@ fn plus_tab<H: SidebarHost>(
     let close_box = div()
         .id("tab-close-new-tab")
         .absolute()
-        .left(px(rest_x + (PLUS_CLOSE_X - rest_x) * phase))
-        .top(px((SLOT_H - PLUS_CLOSE_BOX) / 2.0))
+        .left(px(rest_x + (PLUS_CLOSE_X - rest_x) * phase - shape.pad))
+        .top(px((shape.height() - PLUS_CLOSE_BOX) / 2.0))
         .flex()
         .items_center()
         .justify_center()
@@ -1393,7 +1430,7 @@ fn plus_tab<H: SidebarHost>(
             .flex_row()
             .flex_none()
             .items_center()
-            .h(px(SLOT_H))
+            .h(px(shape.height()))
             .opacity(phase)
             .child(
                 div()
@@ -1413,8 +1450,8 @@ fn plus_tab<H: SidebarHost>(
             .flex_row()
             .top_0()
             .bottom_0()
-            .left(px(PLUS_LABEL_X))
-            .right(px(SLOT_PAD))
+            .left(px(PLUS_LABEL_X - shape.pad))
+            .right_0()
             .overflow_hidden()
             .child(text)
     });
@@ -1422,21 +1459,29 @@ fn plus_tab<H: SidebarHost>(
     div()
         .id(id)
         .debug_selector(move || selector.into())
-        .group("tab-plus")
-        .relative()
         .flex_none()
         .w(px(plus_slot_w(phase, label_w)))
         .h(px(SLOT_H))
-        .p(px(SLOT_PAD))
-        .cursor_pointer()
-        .when(!open, |d| d.tooltip(style::tooltip(NEW_TAB_LABEL)))
-        .child(pill("tab-pill-new-tab".into(), selected, theme).w_full().overflow_hidden().children(badge))
-        .children(label)
-        .child(close_box)
-        .on_click(cx.listener(move |this, _, window, cx| {
-            let event = if open { SidebarEvent::SwitchTo(NEW_TAB.into()) } else { SidebarEvent::NewTab };
-            this.sidebar_event(event, window, cx)
-        }))
+        .p(px(shape.pad))
+        .when(open, |d| {
+            d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| {
+                this.sidebar_event(SidebarEvent::SwitchTo(NEW_TAB.into()), window, cx)
+            }))
+        })
+        .child(
+            pill("tab-pill-new-tab".into(), selected, shape.radius, theme)
+                .group("tab-plus")
+                .w_full()
+                .overflow_hidden()
+                .when(!open, |d| {
+                    d.cursor_pointer().tooltip(style::tooltip(NEW_TAB_LABEL)).on_click(cx.listener(
+                        |this, _, window, cx| this.sidebar_event(SidebarEvent::NewTab, window, cx),
+                    ))
+                })
+                .children(badge)
+                .children(label)
+                .child(close_box),
+        )
 }
 
 #[cfg(test)]
@@ -1452,9 +1497,9 @@ mod tests {
     #[test]
     fn the_tabs_keep_figmas_gap_past_the_lights() {
         if crate::keys::MAC {
-            assert_eq!(LEAD_X, 96.0, "the real lights end at 79, Figma's 17pt past them");
+            assert_eq!(LEAD_X, 101.0, "the real lights end at 81, Figma's 20pt past them");
         } else {
-            assert_eq!(LEAD_X, 17.0, "no lights on Linux: Figma's 17pt from the edge");
+            assert_eq!(LEAD_X, 20.0, "no lights on Linux: Figma's 20pt from the edge");
         }
     }
 
@@ -1540,9 +1585,19 @@ mod tests {
 
     #[test]
     fn the_plus_slot_widens_from_its_square_to_fit_the_label() {
-        assert_eq!(plus_slot_w(0.0, 60.0), 42.0, "a square slot");
-        let open = 4.0 + 8.0 + 16.0 + 8.0 + 60.0 + 12.0 + 4.0;
+        assert_eq!(plus_slot_w(0.0, 60.0), 48.0, "a square slot");
+        let open = 4.0 + 12.0 + 16.0 + 8.0 + 60.0 + 16.0 + 4.0;
         assert_eq!(plus_slot_w(1.0, 60.0), open, "a tab's slot, its paddings and gaps");
-        assert_eq!(plus_slot_w(0.5, 60.0), (42.0 + open) / 2.0);
+        assert_eq!(plus_slot_w(0.5, 60.0), (48.0 + open) / 2.0);
+    }
+
+    #[test]
+    fn the_plus_button_grows_into_a_tabs_pill() {
+        let button = PlusShape::at(0.0);
+        assert_eq!((button.pad, button.height(), button.radius), (8.0, 32.0, 8.0), "a toolbar button");
+        let pill = PlusShape::at(1.0);
+        assert_eq!((pill.pad, pill.height(), pill.radius), (4.0, 40.0, 20.0), "fully round, as a tab's");
+        let half = PlusShape::at(0.5);
+        assert_eq!((half.pad, half.height(), half.radius), (6.0, 36.0, 14.0), "between the two");
     }
 }

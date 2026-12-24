@@ -73,15 +73,15 @@ fn the_tab_bar_spans_the_window_over_the_sidebar(cx: &mut TestAppContext) {
     let viewport = h.cx.update(|window, _| window.viewport_size());
     let bar = bounds(&mut h, "tab-bar");
     assert_eq!(bar.origin, point(px(0.0), px(0.0)));
-    assert_eq!(bar.size, size(viewport.width, px(46.0)), "full width, 46pt");
+    assert_eq!(bar.size, size(viewport.width, px(52.0)), "full width, 52pt");
 
-    // No toolbar: the tabs start 17pt past the traffic lights, each a 34pt
-    // pill in a 42pt slot under 4pt of room, 8pt from the next.
+    // No toolbar: the tabs start 20pt past the traffic lights, each a 40pt
+    // pill in a 48pt slot under 4pt of room, 8pt from the next.
     assert!(!drawn(&mut h, "tab-bar-sidebar"), "no toggle while the sidebar shows");
     let alpha = bounds(&mut h, "tab-alpha");
     assert_eq!(alpha.left(), first_x(&h));
     assert_eq!(first_x(&h), px(tab_bar::LEAD_X), "no remote: no switcher before it");
-    assert_eq!((alpha.top(), alpha.size.height), (px(4.0), px(42.0)));
+    assert_eq!((alpha.top(), alpha.size.height), (px(4.0), px(48.0)));
 
     // Nothing at the bar's right end: Search is the sidebar header's.
     assert_no_tab_bar_search(&mut h);
@@ -92,25 +92,30 @@ fn the_tab_bar_spans_the_window_over_the_sidebar(cx: &mut TestAppContext) {
     let plus = bounds(&mut h, "tab-plus");
     assert_eq!(beta.left(), alpha.right());
     assert_eq!(plus.left(), beta.right());
-    assert_eq!(plus.size, size(px(42.0), px(42.0)));
-    let pills = ["tab-pill-alpha", "tab-pill-beta", "tab-pill-new-tab"].map(|p| bounds(&mut h, p));
-    for (pill, slot) in pills.iter().zip([alpha, beta, plus]) {
+    assert_eq!(plus.size, size(px(48.0), px(48.0)));
+    let pills = ["tab-pill-alpha", "tab-pill-beta"].map(|p| bounds(&mut h, p));
+    for (pill, slot) in pills.iter().zip([alpha, beta]) {
         assert_eq!(*pill, slot.inset(px(4.0)), "4pt all round");
+        assert_eq!(pill.size.height, px(40.0));
     }
+    // The `+` is a toolbar button, 8pt past the last tab's slot.
+    let button = bounds(&mut h, "tab-pill-new-tab");
+    assert_eq!(button, plus.inset(px(8.0)));
+    assert_eq!((button.left() - beta.right(), button.size), (px(8.0), size(px(32.0), px(32.0))));
     assert_eq!(pills[1].left() - pills[0].right(), px(8.0));
     // The pill's middle is the traffic lights'.
     assert_eq!(pills[0].center().y, px(sidebar::TITLEBAR_CENTER_Y));
-    // 8 before the dot's box, 8 between, 12 after the name.
+    // 12 before the dot's box, 8 between, 16 after the name.
     let (lead, name) = (bounds(&mut h, "tab-dot-alpha"), bounds(&mut h, "tab-name-alpha"));
-    assert_eq!(lead.left() - pills[0].left(), px(8.0));
+    assert_eq!(lead.left() - pills[0].left(), px(12.0));
     assert_eq!(name.left() - lead.right(), px(8.0));
-    assert_eq!(pills[0].right() - name.right(), px(12.0));
+    assert_eq!(pills[0].right() - name.right(), px(16.0));
 
     // The sidebar starts under the bar with its 58pt header row (the
     // project's name, then Search and Toggle sidebar, 32pt, 4pt apart, 8pt
     // from its right edge), then the nav 8pt down: no project switcher.
     let sidebar = bounds(&mut h, "sidebar");
-    assert_eq!(sidebar.top(), px(50.0), "4pt under the bar");
+    assert_eq!(sidebar.top(), px(56.0), "4pt under the bar");
     let header = bounds(&mut h, "sidebar-header");
     assert_eq!((header.top(), header.size.height), (sidebar.top(), px(58.0)));
     assert!(drawn(&mut h, "sidebar-header-name"));
@@ -155,7 +160,7 @@ fn hiding_the_sidebar_keeps_the_tab_bar_in_place(cx: &mut TestAppContext) {
     assert_no_tab_bar_search(&mut h);
     // The tabs step right to make room for the tab bar's toggle.
     let toggle = bounds(&mut h, "tab-bar-sidebar");
-    assert_eq!(toggle.origin, point(px(tab_bar::LEAD_X), px(9.0)));
+    assert_eq!(toggle.origin, point(px(tab_bar::LEAD_X), px(12.0)));
     assert_eq!(toggle.size, size(px(32.0), px(32.0)));
     assert_eq!(bounds(&mut h, "tab-pill-alpha").left(), toggle.right() + px(8.0));
     // The room over the toggle moves the window, as over the tabs.
@@ -391,7 +396,7 @@ fn a_tabs_shortcut_is_over_the_end_of_its_name(cx: &mut TestAppContext) {
         assert!(badge.left() >= dot.right(), "clear of the dot: {badge:?} {dot:?}");
     }
     let (pill, badge) = (bounds(&mut h, "tab-pill-alpha"), bounds(&mut h, "tab-hotkey-alpha"));
-    assert_eq!(pill.right() - badge.right(), px(8.0));
+    assert_eq!(pill.right() - badge.right(), px(12.0), "4pt into the 16pt after the name");
 }
 
 /// The tab is the tab under its shortcut: a press on it is the tab's, the
@@ -728,7 +733,7 @@ fn dragging_a_tab_opens_a_slot_where_it_lands_and_the_order_sticks(cx: &mut Test
     drag_tab(&mut h, "tab-gamma", to);
     assert!(drawn(&mut h, "tab-drag-ghost"), "a tab-shaped ghost follows the pointer");
     let ghost = bounds(&mut h, "tab-drag-ghost");
-    assert_eq!(ghost.size.height, px(42.0), "the tab's slot");
+    assert_eq!(ghost.size.height, px(48.0), "the tab's slot");
     assert!(ghost.contains(&to), "under the pointer");
     assert!(!drawn(&mut h, "tab-drop-marker"), "no insertion marker: the slot shows it");
     assert_eq!(lefts(&mut h, &names), [rest[0] + gamma_w, rest[1] + gamma_w, rest[0]]);
@@ -873,7 +878,7 @@ fn the_bars_empty_space_moves_the_window_and_a_tab_never_does(cx: &mut TestAppCo
     // The traffic lights' room, up to the first tab, is the bar's own.
     let lead = bounds(&mut h, "tab-bar-drag-lead");
     assert_eq!((lead.left(), lead.right()), (px(0.0), px(tab_bar::LEAD_X)));
-    assert_eq!(lead.size.height, px(46.0), "the bar's full height");
+    assert_eq!(lead.size.height, px(52.0), "the bar's full height");
     assert_eq!(bounds(&mut h, "tab-alpha").left(), first_x(&h), "the tabs stay put");
     // The traffic lights are native buttons over it; press past them.
     let beside = point(px(sidebar::TRAFFIC_LIGHTS_RIGHT + 4.0), lead.center().y);

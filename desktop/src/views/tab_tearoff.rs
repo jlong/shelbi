@@ -60,7 +60,7 @@ use gpui::{
 use shelbi_app::overlay::palette::ProjectIndicator;
 
 use super::project_menu;
-use super::tab_bar::{SLOT_PAD, TAB_GAP, TAB_PAD_LEFT, TAB_PAD_RIGHT};
+use super::tab_bar::{SLOT_PAD, TAB_GAP, TAB_MAX_W, TAB_PAD_LEFT, TAB_PAD_RIGHT};
 use super::tab_drag::BarRole;
 use crate::platform::screen::NativeWindow;
 use crate::theme::motion;
@@ -86,8 +86,6 @@ const DOT_BOX: f32 = 16.0;
 const CARD_PAD: f32 = 16.0;
 /// The floating ghost window's room around the ghost, for its shadow.
 const FLOAT_PAD: f32 = 40.0;
-/// The widest tab ghost.
-const TAB_MAX_W: f32 = 240.0;
 /// How far below the card's top the pointer holds it: about where it held
 /// the tab.
 const CARD_GRAB_Y: f32 = TAB_H / 2.0;
@@ -549,27 +547,27 @@ mod tests {
     }
 
     /// Window 1 at (0,0) 1000×800, window 2 at (1200,0) 800×600; each bar is
-    /// its top 46pt.
+    /// its top 52pt.
     fn two() -> Vec<BarSpot<u8>> {
         vec![
-            BarSpot { window: 1, frame: b(0.0, 0.0, 1000.0, 800.0), bar: b(0.0, 0.0, 1000.0, 46.0) },
-            BarSpot { window: 2, frame: b(1200.0, 0.0, 800.0, 600.0), bar: b(1200.0, 0.0, 800.0, 46.0) },
+            BarSpot { window: 1, frame: b(0.0, 0.0, 1000.0, 800.0), bar: b(0.0, 0.0, 1000.0, 52.0) },
+            BarSpot { window: 2, frame: b(1200.0, 0.0, 800.0, 600.0), bar: b(1200.0, 0.0, 800.0, 52.0) },
         ]
     }
 
     #[test]
     fn distance_is_from_the_bars_bounds() {
-        let bar = b(0.0, 0.0, 1000.0, 46.0);
+        let bar = b(0.0, 0.0, 1000.0, 52.0);
         assert_eq!(distance(&bar, point(500.0, 20.0)), 0.0, "on it");
-        assert_eq!(distance(&bar, point(900.0, 246.0)), 200.0, "straight under it");
-        assert_eq!(distance(&bar, point(1003.0, 50.0)), 5.0, "off its corner");
+        assert_eq!(distance(&bar, point(900.0, 252.0)), 200.0, "straight under it");
+        assert_eq!(distance(&bar, point(1003.0, 56.0)), 5.0, "off its corner");
     }
 
     #[test]
     fn along_a_bar_it_stays_a_tab_and_past_200_it_tears_off() {
         let bars = two();
         assert_eq!(target(point(990.0, 30.0), &bars), Some(1), "dragged along the bar");
-        assert_eq!(target(point(500.0, 246.0), &bars), Some(1), "200 under it");
+        assert_eq!(target(point(500.0, 252.0), &bars), Some(1), "200 under it");
         assert_eq!(target(point(500.0, 253.0), &bars), None, "past 200: the card");
         // Back within 200 of it: the tab again.
         assert_eq!(target(point(500.0, 150.0), &bars), Some(1));
@@ -591,7 +589,7 @@ mod tests {
     fn a_window_in_front_hides_the_bars_behind_it() {
         // Window 2 over window 1's lower half: its content is in front.
         let mut bars = two();
-        bars.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 46.0) });
+        bars.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 52.0) });
         assert_eq!(target(point(400.0, 120.0), &bars), Some(3));
         // 60 under window 1's bar but inside window 3, 60 over 3's bar's top:
         // window 3's.
@@ -675,7 +673,7 @@ mod tests {
     fn over_overlapping_windows_the_front_bar_shows_the_gap() {
         // Window 3 in front of window 1's lower part.
         let mut raw = two();
-        raw.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 46.0) });
+        raw.insert(0, BarSpot { window: 3, frame: b(100.0, 100.0, 600.0, 600.0), bar: b(100.0, 100.0, 600.0, 52.0) });
         let bars = ids(raw);
         let mut s = DragState::new(WindowId::from(1u64), "web".into(), "web".into(), false);
         move_drag(&mut s, point(400.0, 120.0), &bars);

@@ -1250,7 +1250,7 @@ fn close_px(a: f32, b: f32) -> bool {
 }
 
 /// Where the tab bar's Toggle sidebar button sits while the sidebar is
-/// hidden (or on its way): the bar's first item, 17pt past the traffic
+/// hidden (or on its way): the bar's first item, 20pt past the traffic
 /// lights, centered on them.
 fn toggle_origin() -> (f32, f32) {
     (crate::views::tab_bar::LEAD_X, crate::views::sidebar::TITLEBAR_CENTER_Y - 16.0)

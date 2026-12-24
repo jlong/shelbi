@@ -155,7 +155,8 @@ fn the_switcher_shows_in_every_window_once_a_remote_is_held(cx: &mut TestAppCont
     }
     let button = bounds_in(cx, b, "machine-switcher").unwrap();
     assert_eq!(button.left(), px(tab_bar::LEAD_X), "right after the lead");
-    assert_eq!(button.size.height, px(crate::views::machine_switcher::BUTTON_H));
+    assert_eq!(button.size.height, px(28.0));
+    assert_eq!(button.center().y, px(crate::views::sidebar::TITLEBAR_CENTER_Y), "centered on the tabs");
     assert_eq!(
         first_x(cx, b),
         button.right().as_f32() + crate::views::machine_switcher::TRAIL,

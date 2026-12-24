@@ -5210,11 +5210,12 @@ impl Run {
         self.save(handle, "settings-workflow-builder-added");
 
         // New transition's first action row (its handle at frame 6's
-        // 1123,426) dragged over the second (y 462): the ghost at the
+        // 1123,426, 6pt lower under the taller title bar) dragged over the
+        // second (y 468): the ghost at the
         // pointer, the row under it highlighted; and its handle clicked, the
         // focus ring on it (⌥↑ / ⌥↓ step it).
-        let first = point(px(1123.0), px(426.0));
-        let second = point(px(1123.0), px(462.0));
+        let first = point(px(1123.0), px(432.0));
+        let second = point(px(1123.0), px(468.0));
         let handle = self.open_workflow_editor("task");
         self.edit_workflow(handle, &|e, _, cx| {
             e.builder_mut().selection = Some(Selection::New(new()));
@@ -7317,12 +7318,11 @@ impl Run {
         use gpui::{point, Modifiers, MouseButton};
 
         // Points inside the panels' controls, in the window (the column
-        // starts under the 52pt tab bar, the panel under its 58pt header
-        // row): More at (18, 244), Approve 91x28 at (12, 574), Reject 80x28
-        // at (115, 574).
-        let more = point(px(30.0), px(250.0));
-        let approve = point(px(57.0), px(588.0));
-        let reject = point(px(155.0), px(588.0));
+        // starts 4pt under the 52pt tab bar, 8pt in): More at (26, 247),
+        // Approve 91x28 at (20, 662), Reject 80x28 at (123, 662).
+        let more = point(px(30.0), px(256.0));
+        let approve = point(px(65.0), px(676.0));
+        let reject = point(px(163.0), px(676.0));
         let click = |run: &mut Self, handle: WindowHandle<ShelbiWindow>, at| {
             run.cx.simulate_click(handle.into(), at, Modifiers::none());
             run.settle(handle);
@@ -7687,6 +7687,12 @@ impl Run {
             self.now.set(start + Duration::from_millis(ms));
             self.capture_frame(handle, &format!("state-plus-morph-close-{ms}"));
         }
+
+        // The lone `+` under the pointer (no frame draws it, checked by eye).
+        crate::theme::motion::reset_pointers();
+        crate::theme::motion::hold_pointer("tab-pill-new-tab", false);
+        self.save(handle, "state-plus-hovered");
+        crate::theme::motion::reset_pointers();
 
         // A tab in each loaded state (no frame draws it; checked by eye):
         // Shelbi has work in progress, its dot at the pulse's peak (Reduce

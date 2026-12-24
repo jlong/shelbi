@@ -686,7 +686,8 @@ pub(crate) mod tests {
             status(handle, &mut vcx),
             ("Connected to jlong@devbox · Shelbi".to_string(), Connection::Connected)
         );
-        assert!(vcx.debug_bounds("remote-titlebar").is_some());
+        let titlebar = vcx.debug_bounds("remote-titlebar").expect("the title bar is drawn");
+        assert_eq!((titlebar.top(), titlebar.size.height), (px(0.0), px(52.0)), "as tall as the project window's");
         assert!(vcx.debug_bounds("remote-dot").is_some());
     }
 
