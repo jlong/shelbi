@@ -37,7 +37,7 @@ use gpui::{
 };
 use shelbi_app::theme::{Appearance, Rgb};
 
-use super::palette::{pairing_list, Pairing, Palette, Rgba};
+use super::palette::{pairing_list, Pairing, Palette, Rgba, AA};
 use super::Theme;
 
 /// Where a theme is painted. Anything but [`Place::App`] is one region's.
@@ -98,10 +98,21 @@ impl Surfaces {
         }
     }
 
+    /// Whether the nav is the window's card ([`super::card`]).
+    pub fn nav_is_card(&self) -> bool {
+        self.on_nav
+    }
+
+    /// Whether the main area, or a pane, is the card: `focused` as for
+    /// [`Self::pane`].
+    pub fn pane_is_card(&self, focused: bool) -> bool {
+        focused && !self.on_nav
+    }
+
     /// The theme of the main area, or of one pane: `focused` when the main
     /// area's keys are its (a lone main area's always are).
     pub fn pane(&self, focused: bool) -> &Theme {
-        if focused && !self.on_nav {
+        if self.pane_is_card(focused) {
             &self.app
         } else {
             &self.main_resting
@@ -301,7 +312,9 @@ impl Palette {
     /// which its views paint, is the sidebar's color, and so is the command
     /// well, the canvas inside a divider. A card and a textbox keep the step
     /// they have from the canvas where the sidebar's color came too near
-    /// them.
+    /// them. The two heaviest tints under loud text, a selected row's and a
+    /// pressed button's, thin where the lighter ground would lift them too
+    /// near it: that text has no room left to move.
     fn main_resting(self) -> Self {
         let canvas = self.sidebar;
         let kept = |fill: Rgba| {
@@ -313,8 +326,27 @@ impl Palette {
             well: if self.well == self.canvas { canvas } else { self.well },
             card: kept(self.card),
             textbox: kept(self.textbox),
+            selection: self.thinned(self.selection, |p| p.canvas, canvas),
+            background_active: self.thinned(
+                self.background_active,
+                |p| Rgba { rgb: p.toolbar.over(p.canvas.rgb), a: 0xff },
+                canvas,
+            ),
             ..self
         }
+    }
+
+    /// `tint` as opaque as it can be for `text_loud` to read on it with this
+    /// palette on `canvas` as it does now, or at AA; `ground` is what it lies
+    /// on.
+    fn thinned(self, tint: Rgba, ground: impl Fn(&Self) -> Rgba, canvas: Rgba) -> Rgba {
+        let reads = |p: &Self, tint: Rgba| {
+            let bg = tint.over(ground(p).rgb);
+            p.text_loud.over(bg).contrast_ratio(bg)
+        };
+        let least = reads(&self, tint).min(AA);
+        let there = Self { canvas, ..self };
+        (0..=tint.a).rev().map(|a| Rgba { a, ..tint }).find(|t| reads(&there, *t) >= least).unwrap_or(tint)
     }
 
     /// This palette as `place`'s region paints it: the region's surface in
@@ -393,7 +425,7 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::palette::{AA, NON_TEXT};
+    use crate::theme::palette::NON_TEXT;
     use crate::theme::{omarchy, rgb_hsla, TerminalSurface};
     use gpui::WindowAppearance;
     use shelbi_app::theme::catalog::PALETTES;
@@ -466,7 +498,7 @@ mod tests {
                     }
                     let may = match class(role) {
                         Some(Class::Surface) => ["canvas", "sidebar", "well", "card", "textbox", "nav_selected"].contains(&role),
-                        Some(Class::Kept) => role == "check_fill",
+                        Some(Class::Kept) => ["check_fill", "selection", "background_active"].contains(&role),
                         _ => true,
                     };
                     assert!(may, "{name}, {place:?}: {role} moved from {was:?} to {now:?}");

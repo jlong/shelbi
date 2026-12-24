@@ -3,16 +3,17 @@
 //!
 //! The split area is measured each frame (a canvas reports its bounds to the
 //! window) and the shared solver places every pane and divider in it, in
-//! points: each pane is drawn at its rect, each divider as a 1pt line in its
-//! 5pt grab area. Solving the tree with the same solver the split and
-//! resize checks use keeps what is drawn and what is allowed in step, and
+//! points: each pane is drawn at its rect, the gap between two of them all
+//! the divider's grab area, with a line in it only while it is dragged.
+//! Solving the tree with the same solver the split and resize checks use
+//! keeps what is drawn and what is allowed in step, and
 //! a window too small for the layout shows the focused pane alone with a
 //! band saying so (the squeeze) instead of slivers.
 //!
-//! - Each pane paints its own background, and reads its colors from it
-//!   ([`crate::theme::surface`]): the focused pane's is the canvas (unless
-//!   the nav has the focus), every other's the sidebar's, as are the strips
-//!   the dividers stand in. No scrim, no ring. The focused pane's cursor is
+//! - The focused pane is the window's card ([`crate::theme::card`], unless
+//!   the nav has the focus); every other sits flat on the window's
+//!   background, as the gaps do. Each reads its colors from the surface it
+//!   is on ([`crate::theme::surface`]). No scrim, no ring. The focused pane's cursor is
 //!   solid while the others' are hollow.
 //! - A press on an unfocused session pane focuses it without reaching its
 //!   program (iTerm's rule); the wheel still scrolls it.
@@ -40,6 +41,7 @@ use super::set::PaneSet;
 use super::{CANT_ATTACH_TEXT, CHOOSING_TEXT, REATTACHING_TEXT};
 use crate::app::ShelbiWindow;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
+use crate::theme::card::{self, Rounded};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::surface::{self, Surfaces};
 use crate::theme::{Hue, Theme};
@@ -71,6 +73,7 @@ pub fn render(
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .gap(px(card::GAP))
             .child(band)
             .child(div().flex().flex_col().flex_1().min_h_0().min_w_0().child(panes))
             .into_any_element(),
@@ -90,7 +93,7 @@ fn relaunch_all_band(set: &PaneSet, tab: &str, theme: &Theme, cx: &mut Context<S
     let tab: SharedString = tab.to_string().into();
     let button = style::button("pane-relaunch-all", "Relaunch All", ButtonKind::Primary, ButtonSize::Small, false, theme)
         .on_click(cx.listener(move |w, _, window, cx| w.pane_relaunch_all(&tab, window, cx)));
-    style::notice_band(theme.opaque().hue(Hue::Yellow).1, theme)
+    lone_band(theme)
         .debug_selector(|| "pane-relaunch-all-band".into())
         .flex()
         .flex_row()
@@ -100,6 +103,12 @@ fn relaunch_all_band(set: &PaneSet, tab: &str, theme: &Theme, cx: &mut Context<S
         .child(div().min_w_0().child(text))
         .child(button)
         .into_any_element()
+}
+
+/// A band over or under the panes: on the window's background, not in a
+/// region, so it is a rounded bar of its own.
+fn lone_band(theme: &Theme) -> Div {
+    style::notice_band(theme.opaque().hue(Hue::Yellow).1, theme).lone()
 }
 
 /// The split area: each pane at its solved rect, and the dividers.
@@ -149,10 +158,11 @@ fn render_panes(
         let focused = set.layout.focused().clone();
         let pane = pane_element(set, &tab, &focused, &mut main, true, surfaces, now, cx);
         let theme = surfaces.app();
-        let band = style::notice_band(theme.opaque().hue(Hue::Yellow).1, theme)
+        let band = lone_band(theme)
             .debug_selector(|| "pane-squeezed".into())
             .child(div().min_w_0().child(format!("Window too small for {count} panes")));
         return container
+            .gap(px(card::GAP))
             .child(div().relative().flex().flex_1().min_h_0().min_w_0().child(pane))
             .child(band)
             .child(measure)
@@ -168,25 +178,27 @@ fn render_panes(
         children.push(at(*rect).child(pane).children(chip).into_any_element());
     }
     let dragging = set.drag.as_ref().map(|d| d.path.clone());
-    // The strips between panes are no pane's: they never have the focus.
     let theme = surfaces.pane(false);
     for (i, d) in solved.dividers.iter().enumerate() {
-        let lit = dragging.as_ref() == Some(&d.path);
-        let color = if lit { theme.icon } else { theme.divider };
-        let line = match d.axis {
-            // A row's dividers stand between side-by-side panes.
-            Axis::Row => div().w(px(1.0)).h_full(),
-            Axis::Column => div().h(px(1.0)).w_full(),
-        }
-        .bg(color);
+        // Nothing is drawn between two panes at rest: the window's
+        // background shows, and a drag lights a line in the middle of it.
+        let line = (dragging.as_ref() == Some(&d.path)).then(|| {
+            match d.axis {
+                // A row's dividers stand between side-by-side panes.
+                Axis::Row => div().w(px(card::DRAG_LINE)).h_full(),
+                Axis::Column => div().h(px(card::DRAG_LINE)).w_full(),
+            }
+            .debug_selector(move || format!("pane-divider-lit-{i}"))
+            .rounded_full()
+            .bg(theme.icon)
+        });
         children.push(
             at(d.rect)
                 .debug_selector(move || format!("pane-divider-{i}"))
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(theme.canvas)
-                .child(line)
+                .children(line)
                 .into_any_element(),
         );
         let path = d.path.clone();
@@ -249,7 +261,15 @@ fn pane_element(
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
-    surface::on(surfaces.pane(focused), cx, |theme, cx| pane_content(set, tab, id, main, focused, theme, now, cx))
+    let content = surface::on(surfaces.pane(focused), cx, |theme, cx| pane_content(set, tab, id, main, focused, theme, now, cx));
+    div()
+        .relative()
+        .flex()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .when(surfaces.pane_is_card(focused), |d| d.child(card::here()))
+        .child(content)
         .into_any_element()
 }
 
@@ -303,7 +323,7 @@ fn pane_content(
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .bg(theme.canvas)
+                .bg(theme.nested(theme.canvas))
                 .capture_any_mouse_down(cx.listener(move |w, _: &MouseDownEvent, _, cx| w.pane_main_pressed(&tab, cx)))
                 .children(main.take())
                 .into_any_element()
@@ -316,7 +336,7 @@ fn pane_content(
                 .when_some(handle, |d, h| d.track_focus(&h))
                 .items_center()
                 .justify_center()
-                .bg(theme.canvas)
+                .bg(theme.nested(theme.canvas))
                 .cursor(CursorStyle::PointingHand)
                 .on_click(cx.listener(move |w, _, window, cx| w.pane_open_menu(&click_tab, &click, window, cx)))
                 .on_key_down(cx.listener(move |w, ev: &gpui::KeyDownEvent, window, cx| {
@@ -337,7 +357,7 @@ fn pane_content(
                 // A restored pane whose session is being looked for.
                 let looking = set.restoring.contains(id);
                 return frame("pane")
-                    .bg(theme.canvas)
+                    .bg(theme.nested(theme.canvas))
                     .items_center()
                     .justify_center()
                     .when(looking, |d| d.child(div().text_color(theme.muted).child(REATTACHING_TEXT)))
@@ -401,10 +421,12 @@ fn pane_content(
                     .debug_selector(|| "pane-bell".into())
                     .absolute()
                     .inset_0()
+                    // The shape its card has, or will.
+                    .rounded(px(card::RADIUS))
                     .border_1()
                     .border_color(theme.pane_bell)
             });
-            let mut pane = frame("pane").bg(theme.canvas);
+            let mut pane = frame("pane").bg(theme.nested(theme.canvas));
             if let Some(focus) = card_focus {
                 pane = pane.on_mouse_down(MouseButton::Left, cx.listener(focus));
             }

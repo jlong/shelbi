@@ -95,13 +95,11 @@ use crate::elements::option_list::{option_list, OptionItem};
 use crate::elements::placed::placed;
 use crate::elements::select::{Leading, Select, SelectEvent, SelectGroup, SelectOption, SelectWidth};
 use crate::elements::window_drag;
+use crate::theme::card;
 use crate::theme::motion::fill_layer;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, IconButtonSize, Type, Typography};
 use crate::theme::Theme;
 
-/// The titlebar row (the Header component): 52pt, its content starting
-/// beside the traffic lights ([`sidebar::BESIDE_TRAFFIC_LIGHTS`]).
-pub(super) const TITLEBAR_H: f32 = 52.0;
 /// The Header's toolbar buttons (Back, ⋮).
 const TOOLBAR_BUTTON: f32 = 32.0;
 /// The Form's column: wider than a Settings page (800), for its tables.
@@ -1848,7 +1846,6 @@ impl Render for WorkflowEditor {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.nested(theme.canvas))
             .type_style(Type::Base)
             .text_color(theme.foreground)
             // Esc anywhere in the editor, a field's included, goes Back.
@@ -1861,7 +1858,9 @@ impl Render for WorkflowEditor {
                 cx.stop_propagation();
             }))
             .child(self.render_titlebar(&theme, cx))
-            .child(body)
+            .child(card::under_title_bar().child(body))
+            // Under the dialogs, which cover the whole window.
+            .child(card::corners(&theme))
             .children(prompt)
             .children(confirm)
     }
@@ -1920,6 +1919,7 @@ impl WorkflowEditor {
         );
         div()
             .debug_selector(|| "workflow-editor-titlebar".into())
+            .relative()
             .flex()
             .flex_row()
             .flex_none()
@@ -1927,8 +1927,8 @@ impl WorkflowEditor {
             .gap(px(8.0))
             .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
             .pr(px(12.0 + sidebar::WINDOW_CONTROLS_W))
-            .h(px(TITLEBAR_H))
-            .bg(theme.toolbar)
+            .h(px(sidebar::TITLEBAR_H))
+            .pt(px(sidebar::TITLEBAR_TOP))
             // The row's empty space moves the window (it owns its titlebar
             // drag): the traffic lights' room, out of the row's flow, and
             // the rest of each side past its buttons.
@@ -1963,7 +1963,7 @@ impl WorkflowEditor {
                         window_drag::region("workflow-editor-drag-left")
                             .debug_selector(|| "workflow-editor-drag-left".into())
                             .flex_1()
-                            .h(px(TITLEBAR_H)),
+                            .h(px(sidebar::TITLEBAR_ROW_H)),
                     ),
             )
             .child(
@@ -1984,7 +1984,7 @@ impl WorkflowEditor {
                         window_drag::region("workflow-editor-drag-right")
                             .debug_selector(|| "workflow-editor-drag-right".into())
                             .flex_1()
-                            .h(px(TITLEBAR_H)),
+                            .h(px(sidebar::TITLEBAR_ROW_H)),
                     )
                     .children(discard)
                     .child(save)

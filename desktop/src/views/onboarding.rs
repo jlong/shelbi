@@ -281,7 +281,7 @@ impl Render for OnboardingView {
             .pt(px(INSET))
             .px(px(INSET))
             .pb(px(if intro { INTRO_BOTTOM } else { INSET }))
-            .bg(theme.canvas)
+            .bg(theme.nested(theme.canvas))
             .type_style(Type::Base)
             .text_color(theme.foreground)
             .on_key_down(cx.listener(Self::on_key))

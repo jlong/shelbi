@@ -383,9 +383,9 @@ fn quitting_the_shown_project_keeps_the_window(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("chooser").is_some(), "the chooser is drawn");
     assert!(vcx.debug_bounds("chooser-alpha").is_some());
     assert!(vcx.debug_bounds("chooser-add").is_some());
-    // No titlebar row: its top strip moves the window, clear of the rows.
+    // No tab bar: its top strip moves the window, clear of the rows.
     let strip = vcx.debug_bounds("chooser-drag").unwrap();
-    assert_eq!((strip.top(), strip.size.height), (gpui::px(0.0), gpui::px(52.0)));
+    assert_eq!((strip.top(), strip.size.height), (gpui::px(0.0), gpui::px(46.0)));
     assert!(vcx.debug_bounds("chooser-alpha").unwrap().top() >= strip.bottom());
     assert_eq!(
         crate::elements::window_drag::test_log::drag_from(&mut vcx, strip.center()),
@@ -1029,14 +1029,14 @@ fn a_tab_dragged_200_from_the_bar_becomes_a_card_and_tears_off_into_its_own_wind
     let grab = press_and_start(cx, a, "tab-beta") - beta.origin;
 
     // Along the bar, and within 200 under it: the tab ghost, in the window.
-    move_to(cx, a, point(px(450.0), px(52.0 + 199.0)));
+    move_to(cx, a, point(px(450.0), px(46.0 + 199.0)));
     assert_eq!(over(cx), Some(Some(a.window_id())));
     let ghost = bounds_in(cx, a, "tab-drag-ghost").expect("the tab ghost");
-    assert_eq!(ghost.size.height, px(52.0));
+    assert_eq!(ghost.size.height, px(42.0));
     assert!(floats(cx).is_empty(), "no floating ghost over its own bar");
 
     // Past 200: the card, 300 × 200, drawn by the floating ghost window.
-    let away = point(px(450.0), px(52.0 + 260.0));
+    let away = point(px(450.0), px(46.0 + 260.0));
     move_to(cx, a, away);
     assert_eq!(over(cx), Some(None), "torn off");
     assert!(bounds_in(cx, a, "tab-drag-ghost").is_none(), "the window's own ghost steps aside");

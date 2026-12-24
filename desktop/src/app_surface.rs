@@ -1,5 +1,5 @@
-//! Which of the window's regions has the dark background
-//! ([`crate::theme::surface`]): the one with the keyboard.
+//! Which of the window's regions is its card ([`crate::theme::surface`],
+//! [`crate::theme::card`]): the one with the keyboard.
 //!
 //! The regions are the nav (whatever the leading column holds) and the main
 //! area, or each pane of a split tab. [`ShelbiWindow::sync_surfaces`] works
@@ -151,16 +151,53 @@ impl ShelbiWindow {
 /// screen gets it, rather than as the state says.
 #[cfg(test)]
 pub(crate) mod painted {
-    use gpui::{Hsla, Pixels, Point, Window};
+    use gpui::{Bounds, Corners, Hsla, Pixels, Point, Quad, ScaledPixels, Window};
+
+    /// Whether `at` is in `bounds` with its corners rounded by `radii`.
+    fn within(at: Point<ScaledPixels>, bounds: Bounds<ScaledPixels>, radii: Corners<ScaledPixels>) -> bool {
+        if !bounds.contains(&at) {
+            return false;
+        }
+        let (left, top) = (at.x < bounds.center().x, at.y < bounds.center().y);
+        let r = match (left, top) {
+            (true, true) => radii.top_left,
+            (false, true) => radii.top_right,
+            (true, false) => radii.bottom_left,
+            (false, false) => radii.bottom_right,
+        }
+        .as_f32();
+        // How far into the corner's square the point is, from its arc's center.
+        let into = |near: f32, far: f32| (r - near.min(far)).max(0.0);
+        let dx = into((at.x - bounds.left()).as_f32(), (bounds.right() - at.x).as_f32());
+        let dy = into((at.y - bounds.top()).as_f32(), (bounds.bottom() - at.y).as_f32());
+        dx * dx + dy * dy <= r * r
+    }
+
+    /// The color `q` puts at `at`: its border's or its fill's.
+    fn color_at(q: &Quad, at: Point<ScaledPixels>) -> Option<Hsla> {
+        if !q.content_mask.bounds.contains(&at) || !within(at, q.bounds, q.corner_radii) {
+            return None;
+        }
+        let e = q.border_widths;
+        let inner = Bounds::from_corners(
+            gpui::point(q.bounds.left() + e.left, q.bounds.top() + e.top),
+            gpui::point(q.bounds.right() - e.right, q.bounds.bottom() - e.bottom),
+        );
+        let radii = q.corner_radii.map(|r| (*r - e.top).max(ScaledPixels::from(0.0)));
+        if within(at, inner, radii) {
+            q.background.as_solid()
+        } else {
+            Some(q.border_color)
+        }
+    }
 
     /// The fills covering `at` in the last frame, lowest first.
     pub(crate) fn coats(window: &Window, at: Point<Pixels>) -> Vec<Hsla> {
         let at = at.scale(window.scale_factor());
         window
             .painted_quads()
-            .into_iter()
-            .filter(|q| q.bounds.contains(&at) && q.content_mask.bounds.contains(&at))
-            .filter_map(|q| q.background.as_solid())
+            .iter()
+            .filter_map(|q| color_at(q, at))
             .filter(|c| c.a > 0.0)
             .collect()
     }

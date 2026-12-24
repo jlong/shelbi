@@ -66,7 +66,7 @@ use super::settings_ui::table::{
     GLYPHS_GAP, PILL_PAD_X,
 };
 use super::settings_ui::{
-    self as ui, callout, card, confirm_dialog, empty_state, footnote, scrim, section, CalloutTone, DialogFocus,
+    self as ui, callout, card, confirm_dialog, empty_state, footnote, region_scrim, section, CalloutTone, DialogFocus,
     SaveIndicator,
 };
 use crate::assets::icons;
@@ -693,7 +693,7 @@ impl AgentsPage {
             .focus(Some(self.dialog_button))
             .on_cancel(cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_confirm(window, cx)))
             .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| this.run_confirm(window, cx)));
-        scrim("agent-confirm-scrim", theme)
+        region_scrim("agent-confirm-scrim", theme)
             .track_focus(&self.dialog_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.dialog_key(event, window, cx)))
             .child(dialog)

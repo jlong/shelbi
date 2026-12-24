@@ -93,6 +93,7 @@ use super::changelog_strip::{self as strip, Glide, StripLabel, StripMotion};
 use super::overlay::lightbox::{Lightbox, LightboxImage};
 use super::{board_scroll, markdown, version_tag};
 use crate::assets::{icons, Icon};
+use crate::theme::card::Rounded;
 use crate::theme::spring;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
@@ -983,8 +984,7 @@ impl ChangelogView {
             .h(px(HEADER_H))
             .flex_none()
             .bg(theme.toolbar)
-            .border_l_1()
-            .border_color(theme.canvas)
+            .card_top()
             .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child("Changelog"))
             .when_some(subtitle, |d, s| {
                 d.child(

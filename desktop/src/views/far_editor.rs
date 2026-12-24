@@ -26,6 +26,7 @@ use shelbi_term::Size;
 use crate::app::CloseWindow;
 use crate::elements::terminal::session::{self as pane_session, Connected};
 use crate::elements::{window_controls, window_drag};
+use crate::theme::card;
 use crate::theme::style::{Type, Typography};
 use crate::theme::{self, Theme};
 use crate::views::session_view::{OnDeath, SessionConnector, SessionDeps, SessionView, SessionViewEvent};
@@ -34,8 +35,6 @@ use crate::views::sidebar;
 /// The window's first size.
 #[cfg_attr(test, allow(dead_code))]
 const SIZE: (f32, f32) = (900.0, 640.0);
-/// The titlebar row, as tall as the main window's.
-const TITLEBAR_H: f32 = 52.0;
 
 /// Ask the far daemon for an editor session on `file`, off the UI thread.
 /// Answers the session's name for [`show`].
@@ -182,7 +181,8 @@ impl Render for FarEditorView {
         let theme = Theme::of(cx);
         let titlebar = div()
             .flex_none()
-            .h(px(TITLEBAR_H))
+            .h(px(sidebar::TITLEBAR_H))
+            .pt(px(sidebar::TITLEBAR_TOP))
             // As much on the left as Windows' own buttons take on the right,
             // so the label stays centered.
             .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
@@ -191,8 +191,6 @@ impl Render for FarEditorView {
             .flex_row()
             .items_center()
             .justify_center()
-            .border_b_1()
-            .border_color(theme.divider)
             .children(window_drag::windows_region("far-editor-drag").map(|r| {
                 r.absolute().top_0().left_0().right(px(sidebar::WINDOW_CONTROLS_W)).h_full()
             }))
@@ -208,13 +206,15 @@ impl Render for FarEditorView {
             .id("far-editor")
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.canvas)
+            .child(card::backdrop(&theme))
             .font_family(crate::theme::style::UI_FAMILY)
             .child(titlebar)
-            .child(self.terminal.clone());
+            .child(card::under_title_bar().child(self.terminal.clone()))
+            .child(card::corners(&theme));
         window_controls::over(content, window_controls::Buttons::All, &theme, window)
     }
 }

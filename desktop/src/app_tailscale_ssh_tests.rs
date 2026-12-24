@@ -358,8 +358,11 @@ fn dark(t: &mut Rig) -> (bool, bool) {
     use super::surface_host::painted;
     t.h.draw();
     let column = t.h.cx.debug_bounds("leading-column").expect("the sidebar shows");
-    let foot = column.bottom() - gpui::px(3.0);
-    let [nav, page] = [column.left() + gpui::px(3.0), column.right() + gpui::px(3.0)].map(|x| gpui::point(x, foot));
+    // Inside each region's edge, clear of the card's round corners and of
+    // the gap between the two.
+    let foot = column.bottom() - gpui::px(20.0);
+    let gap = gpui::px(crate::theme::card::GAP);
+    let [nav, page] = [column.left() + gpui::px(3.0), column.right() + gap + gpui::px(3.0)].map(|x| gpui::point(x, foot));
     let (nav, page, theme) = t.h.cx.update(|window, cx| {
         let at = |p| painted::fill(window, p).expect("painted");
         (at(nav), at(page), *cx.global::<Theme>())

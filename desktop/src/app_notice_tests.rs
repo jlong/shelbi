@@ -35,15 +35,17 @@ fn the_notices_sit_along_the_foot_and_the_tabs_stay_on_top(cx: &mut TestAppConte
 
     // The tabs are the window's top row.
     assert_eq!(tabs.top(), gpui::px(0.0), "the tab bar is the top row: {tabs:?}");
-    // The window's bar spans its width along the foot, under the sidebar.
-    assert_eq!(relaunch.left(), gpui::px(0.0), "full width");
-    assert_eq!(relaunch.size.width, window.width, "full width");
+    // The window's bar spans its width along the foot, under the sidebar,
+    // 8pt in as the regions are.
+    let edge = gpui::px(8.0);
+    assert_eq!(relaunch.left(), edge, "full width");
+    assert_eq!(relaunch.right(), window.width - edge, "full width");
     assert!(relaunch.top() >= sidebar.bottom(), "under the sidebar: {relaunch:?} / {sidebar:?}");
-    assert_eq!(relaunch.bottom(), window.height, "the bar ends at the window's foot");
+    assert_eq!(relaunch.bottom(), window.height - edge, "the bar ends at the window's foot");
     // The banner sits at the main area's foot, just over the window's bars.
     assert!(banner.left() >= sidebar.right(), "the banner is in the main area: {banner:?}");
     assert!(banner.top() > tabs.bottom());
-    assert_eq!(banner.bottom(), relaunch.top(), "the banner is the main area's foot");
+    assert_eq!(banner.bottom(), relaunch.top() - edge, "the banner is the main area's foot");
 
     // The banner still dismisses from there.
     h.click_selector("dismiss-banner");

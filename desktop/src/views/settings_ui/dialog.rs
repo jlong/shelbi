@@ -119,6 +119,12 @@ pub fn scrim(id: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
         .child(crate::theme::surface::dialog_shown())
 }
 
+/// [`scrim`] over one region of the window (a Settings page), whose corners
+/// it takes, instead of all of it.
+pub fn region_scrim(id: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
+    scrim(id, theme).rounded(px(crate::theme::card::RADIUS))
+}
+
 /// A confirm dialog: `title` (a question: "Delete reviewer?"), `body` (what
 /// happens) and the Danger `confirm` button labelled with the verb ("Delete
 /// agent"). `id` is its debug selector, and its parts' prefix

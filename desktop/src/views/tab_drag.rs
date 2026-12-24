@@ -8,7 +8,7 @@
 //! - [`TabReorder`]: which tab is dragged, the gap the pointer is over, and
 //!   the drop that moves the tab there ([`ProjectTabs::move_to`]).
 //! - [`TabLayout`]: what the bar learned as it painted, each tab's slot
-//!   width (the tab and the rule after it) and where the first one starts.
+//!   width and where the first one starts.
 //!   The gap under the pointer is judged against the tabs' resting places
 //!   from these ([`TabLayout::gap_at`]), never their shifted ones, so a tab
 //!   sliding out from under the pointer can't hand the gap back and forth.
@@ -43,7 +43,7 @@ use gpui::WeakEntity;
 use super::tab_bar::TabGhost;
 use crate::project_tabs::ProjectTabs;
 
-/// The `+` and the rule after it, sliding with the tabs: its key among the
+/// The `+`, sliding with the tabs: its key among the
 /// slides (no project is named with a NUL).
 const TAIL: &str = "\0tail";
 
@@ -78,10 +78,9 @@ pub fn ease_out(t: f32) -> f32 {
 /// and the start of a drag (as gpui's drag constructor saw it).
 #[derive(Debug, Default)]
 pub struct TabLayout {
-    /// The window x where the first tab's slot starts (past the strip's
-    /// leading rule).
+    /// The window x where the first tab's slot starts.
     pub first_x: f32,
-    /// Each tab's slot width, by project: the tab and its trailing rule.
+    /// Each tab's slot width, by project.
     widths: HashMap<String, f32>,
     /// How far into the dragged tab the pointer pressed: the ghost is drawn
     /// that far left of the pointer.
@@ -97,8 +96,7 @@ pub struct TabLayout {
     /// window draws no tab bar): where another window's dragged tab looks
     /// for it (`tab-tearoff`).
     pub bar: Option<gpui::Bounds<f32>>,
-    /// The `+` slot's width as last painted, its rule included (`None`
-    /// before it has painted): wider while it is the New tab.
+    /// The `+` slot's width as last painted (`None` before it has painted): wider while it is the New tab.
     pub tail_w: Option<f32>,
     /// The New tab's label (and ⌘N badge) at its natural width, as last
     /// painted: how far the `+` slot widens for it.
@@ -196,7 +194,7 @@ pub struct TabFrame {
     /// The tab being dragged: its slot is drawn empty.
     pub lifted: Option<String>,
     /// The dragged tab is away from this bar (over another, or torn off):
-    /// its slot isn't drawn at all, rule and all.
+    /// its slot isn't drawn at all.
     pub away: bool,
     /// A tab is still sliding: draw another frame.
     pub animating: bool,
@@ -208,7 +206,7 @@ impl TabFrame {
         self.offsets.get(project).copied().unwrap_or(0.0)
     }
 
-    /// How far right of its resting place the `+` (and the rule after it)
+    /// How far right of its resting place the `+`
     /// draws: left by the slot of a tab gone from the bar, right by the gap
     /// another window's tab opens.
     pub fn tail_offset(&self) -> f32 {
@@ -527,7 +525,7 @@ mod tests {
     use super::*;
     use shelbi_app::launch::machines::MachineId;
 
-    const PLUS: f32 = 53.0;
+    const PLUS: f32 = 42.0;
 
     fn tabs(names: &[&str]) -> ProjectTabs {
         ProjectTabs::new(names.iter().map(|n| n.to_string()))

@@ -44,9 +44,10 @@ use crate::assets::{glyph, glyphs, heroicon, icons, Icon};
 use crate::elements::fitted_label::fitted_label;
 use crate::keys::{nav_view_hotkey, row_hotkey};
 use crate::refresh::DaemonLink;
+use crate::theme::card::{EDGE, GAP};
 use crate::theme::fold::{self, Folds};
 use crate::theme::motion::{self, fill_layer, SharedTrack};
-use crate::theme::style::{self, Anchor, Type, Typography, LIST_ROW_H, NAV_RADIUS};
+use crate::theme::style::{self, Anchor, Type, Typography, LIST_ROW_H, ROW_RADIUS, TALL_ROW_RADIUS};
 use crate::theme::Theme;
 
 /// Width of one sidebar column in the window, so the shared nav model's
@@ -54,15 +55,22 @@ use crate::theme::Theme;
 /// 28 columns is the component's 280pt.
 pub const COLUMN_PX: f32 = 10.0;
 
-/// The tab bar's height (`crate::views::tab_bar`), which the native
-/// traffic lights center on; a no-sidebar titlebar (the workflow editor's)
-/// is as tall.
-pub const TITLEBAR_H: f32 = 52.0;
+/// The window's top row, in every window that has one: the tab bar
+/// (`crate::views::tab_bar`), or a full-window editor's titlebar. It has no
+/// fill and no rule of its own, and its content centers on
+/// [`TITLEBAR_CENTER_Y`].
+pub const TITLEBAR_H: f32 = 46.0;
+/// The empty room at its top: what it holds sits in the [`TITLEBAR_ROW_H`]
+/// under it.
+pub const TITLEBAR_TOP: f32 = 4.0;
+pub const TITLEBAR_ROW_H: f32 = TITLEBAR_H - TITLEBAR_TOP;
+/// Where the row's content, and the traffic lights beside it, center.
+pub const TITLEBAR_CENTER_Y: f32 = TITLEBAR_TOP + TITLEBAR_ROW_H / 2.0;
 
 /// The macOS standard window buttons' frames (14pt squares, measured on
 /// macOS 26), so their circles center where Figma draws them.
 const TRAFFIC_LIGHT_BUTTON: f32 = 14.0;
-/// Where Figma centers the close button: 26pt in and 26pt down.
+/// Where the close button centers: 26pt in, and on the row's content.
 const TRAFFIC_LIGHT_CENTER: f32 = 26.0;
 /// The traffic lights' right edge (three buttons, 9pt apart), for the
 /// collapsed sidebar's toggle beside them. Linux draws no window buttons
@@ -93,10 +101,10 @@ pub const BESIDE_TRAFFIC_LIGHTS: f32 = TRAFFIC_LIGHTS_RIGHT + TRAFFIC_LIGHTS_GAP
 
 /// The close button's origin for gpui's `traffic_light_position` (the
 /// button's frame, inside a titlebar as tall as the button plus twice the
-/// origin's y), so the lights center on the titlebar row.
+/// origin's y), so the lights center on what the titlebar row holds.
 pub fn traffic_light_position() -> gpui::Point<Pixels> {
-    let at = TRAFFIC_LIGHT_CENTER - TRAFFIC_LIGHT_BUTTON / 2.0;
-    gpui::point(px(at), px(at))
+    let at = |center: f32| px(center - TRAFFIC_LIGHT_BUTTON / 2.0);
+    gpui::point(at(TRAFFIC_LIGHT_CENTER), at(TITLEBAR_CENTER_Y))
 }
 
 /// The Navigation component's blocks: 12pt in from the sides, 8pt above and
@@ -131,10 +139,11 @@ pub fn width_px(width_cols: u16, window_px: f32) -> f32 {
     f32::from(clamp_sidebar_width(width_cols, window_cols)) * COLUMN_PX
 }
 
-/// The width, in columns, a drag of the right edge to `pointer_x` asks for,
-/// clamped to the window by the same rule.
+/// The width, in columns, a drag of the gap after the sidebar to `pointer_x`
+/// asks for (the gap's middle follows the pointer), clamped to the window by
+/// the same rule.
 pub fn drag_width_cols(pointer_x: f32, window_px: f32) -> u16 {
-    let desired = (pointer_x / COLUMN_PX).round().clamp(0.0, f32::from(u16::MAX)) as u16;
+    let desired = ((pointer_x - EDGE - GAP / 2.0) / COLUMN_PX).round().clamp(0.0, f32::from(u16::MAX)) as u16;
     clamp_sidebar_width(desired, (window_px / COLUMN_PX).max(0.0) as u16)
 }
 
@@ -963,9 +972,7 @@ pub fn render<H: SidebarHost>(
         .collect::<Vec<_>>();
     // While the selection chip slides it is drawn here, under every row.
     let chip = props.chip.map(|bounds| {
-        motion::floating_chip(bounds, |d| {
-            style::nav_chip(d.rounded(px(NAV_RADIUS)), theme)
-        })
+        style::sliding_nav_chip(bounds, theme)
     });
     let rest = render_bodies(&entries[nav_n..], &ordinals[nav_n..], &props, theme, cx);
     let header = header_row(
@@ -1065,8 +1072,8 @@ fn render_nav_row<H: SidebarHost>(
         .role(gpui::Role::Button)
         .aria_label(shelbi_app::view::nav_accessible_label(label, *count))
         .text_color(theme.foreground)
-        .map(|d| selected_row(d, &row_selector(row), selected, props, theme));
-    let hotkey = nav_view_hotkey(view).map(|chord| style::hotkey(&chord, theme).into_any_element());
+        .map(|d| selected_row(d, &row_selector(row), selected, ROW_RADIUS, props, theme));
+    let hotkey = nav_view_hotkey(view).map(|chord| style::hotkey(&chord, theme).px_0().into_any_element());
     // The running jobs on Jobs & Reminders, in the section headers' badge.
     let badge = count.map(|n| {
         let label = label.clone();
@@ -1099,7 +1106,8 @@ fn render_nav_row<H: SidebarHost>(
 }
 
 /// The component's nav item (the sidebar's nav, the task panels' views):
-/// 34pt, 6pt in, the icon, the label growing, then `trailing` (the hotkey);
+/// 34pt, fully rounded, 6pt in on the left and 8 on the right, the icon, the
+/// label growing, then `trailing` (the hotkey, with no inset of its own);
 /// `current` turns the icon to the accent. `d` comes painted with its state
 /// (the chip and its loud, medium label, the keyboard's fill, the hover fill),
 /// so the content lands over the fill.
@@ -1117,9 +1125,10 @@ pub fn nav_item(
         .flex_none()
         .items_center()
         .gap(px(6.0))
-        .px(px(6.0))
+        .pl(px(6.0))
+        .pr(px(8.0))
         .h(px(NAV_ITEM_H))
-        .rounded(px(NAV_RADIUS))
+        .rounded(px(ROW_RADIUS))
         .cursor_pointer()
         .child(heroicon(icon).text_color(if current { theme.accent } else { theme.icon }))
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
@@ -1133,6 +1142,7 @@ fn selected_row(
     d: gpui::Stateful<gpui::Div>,
     key: &str,
     selected: bool,
+    radius: f32,
     props: &SidebarProps<'_>,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1143,7 +1153,7 @@ fn selected_row(
         selected,
         false,
         inline,
-        px(NAV_RADIUS),
+        px(radius),
         theme,
     )
     .child(motion::probe(&props.track, key.to_string()))
@@ -1306,24 +1316,25 @@ fn render_row<H: SidebarHost>(
         .flex_none();
     let selected = ordinal.is_some() && ordinal == props.selection;
     let ord = ordinal.unwrap_or_default();
-    // A selectable row's frame: 8pt in, 4pt above and below, the chip's
-    // corners, selectable and clickable.
+    // A selectable row's frame: 8pt in, 4pt above and below, fully rounded
+    // or, with two lines, a card's corners; selectable and clickable.
+    let radius = if matches!(row, SidebarRow::Review { .. }) { TALL_ROW_RADIUS } else { ROW_RADIUS };
     let item = |base: gpui::Stateful<gpui::Div>| {
         base.relative()
             .flex()
             .px_2()
             .py_1()
-            .rounded(px(NAV_RADIUS))
+            .rounded(px(radius))
             .cursor_pointer()
             .text_color(theme.foreground)
-            .map(|d| selected_row(d, &selector, selected, props, theme))
+            .map(|d| selected_row(d, &selector, selected, radius, props, theme))
             .when(ordinal.is_some(), |d| {
                 d.on_click(cx.listener(move |this, _, window, cx| {
                     this.sidebar_event(SidebarEvent::Activate(ord), window, cx)
                 }))
             })
     };
-    let shortcut = entry.shortcut.map(|n| style::hotkey(&row_hotkey(n), theme));
+    let shortcut = entry.shortcut.map(|n| style::hotkey(&row_hotkey(n), theme).px_0());
     match row {
         // The space between sections: each section's own 8pt below, the
         // next one's 8pt above. Under the nav, whose block already ends 8pt
@@ -1897,7 +1908,7 @@ mod tests {
         // ...and never past half the window.
         assert_eq!(width_px(100, 900.0), 45.0 * COLUMN_PX);
         // A drag maps the pointer to columns under the same rule.
-        assert_eq!(drag_width_cols(300.0, 1200.0), 30);
+        assert_eq!(drag_width_cols(312.0, 1200.0), 30);
         assert_eq!(drag_width_cols(50.0, 1200.0), 24);
         assert_eq!(drag_width_cols(1000.0, 1200.0), 60);
     }
@@ -1906,8 +1917,8 @@ mod tests {
     fn the_traffic_lights_center_where_figma_draws_them() {
         // macOS's 14pt buttons at (19, 19): the close button's circle centers
         // at (26, 26), on the 52pt titlebar row's middle.
-        assert_eq!(traffic_light_position(), gpui::point(px(19.0), px(19.0)));
-        assert_eq!(TITLEBAR_H / 2.0, 26.0);
+        assert_eq!(traffic_light_position(), gpui::point(px(19.0), px(18.0)));
+        assert_eq!(TITLEBAR_CENTER_Y, 25.0);
         if crate::keys::MAC {
             assert_eq!(TRAFFIC_LIGHTS_RIGHT, 79.0);
             assert_eq!(BESIDE_TRAFFIC_LIGHTS, 91.0, "Figma's 12pt gap past the zoom button");
@@ -2353,7 +2364,7 @@ mod render_tests {
         let (fixture, mut vcx) = open(cx, jobs_model(1), 0, None);
         let row = vcx.debug_bounds(JOBS_ROW).unwrap();
         let one = vcx.debug_bounds(JOBS_COUNT).expect("one job: the badge");
-        assert_eq!((row.right() - one.right()).as_f32(), 6.0, "at the row's right, 6pt in");
+        assert_eq!((row.right() - one.right()).as_f32(), 8.0, "at the row's right, 8pt in");
         assert_eq!(one.size.height.as_f32(), 16.0, "the section badge's size");
         assert!(row.top() < one.top() && one.bottom() < row.bottom());
         for other in ["sidebar-nav-count-Orchestrator", "sidebar-nav-count-Issues", "sidebar-nav-count-Changelog"] {
@@ -2391,7 +2402,7 @@ mod render_tests {
         let row = vcx.debug_bounds(JOBS_ROW).unwrap();
         let badge = vcx.debug_bounds(JOBS_COUNT).expect("the badge");
         assert!(row.size.width.as_f32() < 240.0, "narrow: {row:?}");
-        assert_eq!((row.right() - badge.right()).as_f32(), 6.0, "still at the right edge");
+        assert_eq!((row.right() - badge.right()).as_f32(), 8.0, "still at the right edge");
         assert!(badge.size.width.as_f32() >= 16.0);
         assert!(badge.left() > row.left() + px(6.0 + 20.0 + 6.0), "past the icon, the label between");
         assert_eq!(

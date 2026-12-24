@@ -35,7 +35,7 @@ use super::jobs::{JobsEvent, JobsView};
 use super::reminders::{RemindersEvent, RemindersView};
 use crate::assets::icons;
 use crate::elements::controls;
-use crate::theme::style::{self, Type, Typography, TOOLBAR_EDGE, TOOLBAR_PAD_L, TOOLBAR_PAD_R};
+use crate::theme::style::{self, Type, Typography, TOOLBAR_PAD_L, TOOLBAR_PAD_R};
 use crate::theme::Theme;
 
 /// The screen's two segments.
@@ -291,7 +291,7 @@ impl JobsRemindersView {
                     .children(summary),
             )
             .child(
-                div().flex_none().ml(px(TOOLBAR_PAD_R - TOOLBAR_PAD_L - TOOLBAR_EDGE)).child(
+                div().flex_none().ml(px(TOOLBAR_PAD_R - TOOLBAR_PAD_L)).child(
                     controls::segmented_track(theme)
                         .debug_selector(|| "jobs-reminders-segments".into())
                         .child(item(Segment::Jobs, cx))

@@ -88,7 +88,7 @@ use crate::assets::{heroicon, icons, Icon};
 use crate::keys::chord_from_keystroke;
 use crate::refresh::SessionSink;
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
-use crate::theme::style::{self, IconButtonSize, Type, Typography, NAV_RADIUS};
+use crate::theme::style::{self, IconButtonSize, Type, Typography, ROW_RADIUS};
 use crate::theme::Theme;
 
 /// Which content the left pane shows: the panel's view switch (the TUI's
@@ -1344,7 +1344,7 @@ impl WorkspaceView {
                         on,
                         selected(row) && chip.is_none(),
                         chip.is_none(),
-                        px(NAV_RADIUS),
+                        px(ROW_RADIUS),
                         theme,
                     )
                     .child(motion::probe(&self.switch_track, id));
@@ -1372,7 +1372,7 @@ impl WorkspaceView {
                         false,
                         selected(row),
                         true,
-                        px(NAV_RADIUS),
+                        px(ROW_RADIUS),
                         theme,
                     )
                     // Open, the toggle holds the overlay fill and a loud label.
@@ -1402,9 +1402,7 @@ impl WorkspaceView {
             task_panel::views_block()
                 .child(motion::origin_probe(&self.switch_track))
                 .children(chip.map(|b| {
-                    motion::floating_chip(b, |d| {
-                        style::nav_chip(d.rounded(px(NAV_RADIUS)), theme)
-                    })
+                    style::sliding_nav_chip(b, theme)
                 }))
                 .children(views)
         });
@@ -1568,8 +1566,9 @@ impl WorkspaceView {
             .min_w_0()
             .size_full()
             .bg(theme.nested(theme.canvas))
-            .children(toolbar)
-            .child(div().flex_none().h(px(1.0)).bg(theme.divider))
+            // The rule is the toolbar's: with none, the panes start at the
+            // card's top edge.
+            .children(toolbar.map(|bar| div().flex_none().border_b_1().border_color(theme.divider).child(bar)))
             // Waiting for the push to settle: an empty canvas, not the
             // pane's "no session" notice.
             .children((self.held.is_none()).then(|| self.render_panes(&theme, cx)))
@@ -2016,12 +2015,10 @@ pub(crate) mod tests {
         assert_eq!(h.cx.debug_bounds("ws-switch-diff").unwrap().size.height, px(34.0));
         assert!(h.cx.debug_bounds("workspace-header").is_none(), "no header row");
 
-        // The terminal starts at the top of the main area, under the
-        // Workspace frame's 1px rule (Figma 2167:653).
+        // The terminal fills the main area: with no toolbar there is no rule.
         let main = h.cx.debug_bounds("workspace-view").unwrap();
         let panes = h.cx.debug_bounds("ws-panes").unwrap();
-        assert_eq!(panes.origin.y, main.origin.y + px(1.0), "only the rule above the terminal");
-        assert_eq!(panes.size.height, main.size.height - px(1.0));
+        assert_eq!((panes.origin.y, panes.size.height), (main.origin.y, main.size.height));
 
         // The panel sits in its column, the panes beside it.
         let panel = h.cx.debug_bounds("workspace-panel").unwrap();

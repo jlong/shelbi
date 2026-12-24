@@ -17,6 +17,7 @@ use crate::platform::discovery::{config_path_label, CliNotFound};
 use crate::platform::install::{InstallError, InstallErrorKind};
 use crate::platform::version::{ProtocolCheck, VersionCheck};
 use crate::platform::{BootstrapState, Failure, RelaunchNotice};
+use crate::theme::card::{self, Rounded};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::Theme;
 use crate::theme::style::{Type, Typography};
@@ -1134,6 +1135,8 @@ pub fn render_machine_screen(
     );
     column = column.child(buttons);
     centered(theme)
+        // On the window's card, which paints its own canvas.
+        .bg(theme.nested(theme.canvas))
         .debug_selector(|| "machine-screen".into())
         .child(column)
         .into_any_element()
@@ -1217,7 +1220,7 @@ fn render_screen(
 }
 
 /// The relaunch bar along the foot of the window, under the sidebar and
-/// the main area.
+/// the main area: a bar of its own on the window's background.
 pub fn render_relaunch_bar(
     notice: &RelaunchNotice,
     theme: &Theme,
@@ -1239,6 +1242,9 @@ pub fn render_action_bar(
 ) -> AnyElement {
     let selector = format!("{id}-bar");
     style::notice_band(theme.opaque().notice, theme)
+        .lone()
+        .mx(px(card::EDGE))
+        .mb(px(card::EDGE))
         .debug_selector(move || selector)
         .child(
             div()

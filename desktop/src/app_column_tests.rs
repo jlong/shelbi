@@ -364,8 +364,8 @@ fn the_panel_uses_the_users_width_and_the_divider_resizes_it(cx: &mut TestAppCon
     // Drag the divider beside the panel.
     let divider = c.bounds("sidebar-resize").expect("the divider beside the panel").center();
     c.h.cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
-    c.h.cx.simulate_mouse_move(point(gpui::px(300.0), divider.y), MouseButton::Left, Modifiers::none());
-    c.h.cx.simulate_mouse_up(point(gpui::px(300.0), divider.y), MouseButton::Left, Modifiers::none());
+    c.h.cx.simulate_mouse_move(point(gpui::px(312.0), divider.y), MouseButton::Left, Modifiers::none());
+    c.h.cx.simulate_mouse_up(point(gpui::px(312.0), divider.y), MouseButton::Left, Modifiers::none());
     c.h.draw();
     let dragged = c.read(|w, _| w.client.sidebar_width());
     assert_eq!(dragged, 30);
@@ -394,8 +394,8 @@ fn a_collapsed_sidebar_lends_its_column_and_stays_collapsed(cx: &mut TestAppCont
     // Dragging the collapsed column's divider resizes the panel.
     let divider = c.bounds("sidebar-resize").expect("a divider beside the panel").center();
     c.h.cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
-    c.h.cx.simulate_mouse_move(point(gpui::px(300.0), divider.y), MouseButton::Left, Modifiers::none());
-    c.h.cx.simulate_mouse_up(point(gpui::px(300.0), divider.y), MouseButton::Left, Modifiers::none());
+    c.h.cx.simulate_mouse_move(point(gpui::px(312.0), divider.y), MouseButton::Left, Modifiers::none());
+    c.h.cx.simulate_mouse_up(point(gpui::px(312.0), divider.y), MouseButton::Left, Modifiers::none());
     c.h.draw();
     assert_eq!(c.width("review-panel"), sidebar_px(30));
 
@@ -478,10 +478,10 @@ fn a_workspace_takes_the_sidebars_column_with_a_push(cx: &mut TestAppContext) {
     let panes = c.bounds("ws-panes").unwrap();
     assert_eq!(
         panes.origin.y,
-        main.origin.y + gpui::px(1.0),
-        "the agent terminal starts at the top, under the frame's 1px rule"
+        main.origin.y,
+        "the agent terminal starts at the top"
     );
-    assert_eq!(main.origin.y, gpui::px(crate::views::tab_bar::TAB_BAR_H), "right under the tab bar");
+    assert_eq!(main.origin.y, gpui::px(crate::views::tab_bar::TAB_BAR_H + crate::theme::card::TOP), "right under the tab bar");
     assert!(!c.drawn("workspace-header"));
 }
 
@@ -1253,14 +1253,14 @@ fn close_px(a: f32, b: f32) -> bool {
 /// hidden (or on its way): the bar's first item, 17pt past the traffic
 /// lights, centered on them.
 fn toggle_origin() -> (f32, f32) {
-    (crate::views::tab_bar::LEAD_X, (crate::views::tab_bar::TAB_BAR_H - 32.0) / 2.0)
+    (crate::views::tab_bar::LEAD_X, crate::views::sidebar::TITLEBAR_CENTER_Y - 16.0)
 }
 
 #[gpui::test]
 fn the_toggle_slides_the_sidebar_out_at_its_full_width_and_back(cx: &mut TestAppContext) {
     use crate::views::sidebar_reveal::REVEAL;
     let mut c = Column::open(cx);
-    let full = c.width("leading-column");
+    let full = c.width("leading-room");
     let content = c.width("sidebar");
     assert!(!held(&mut c));
     assert!(!c.drawn("tab-bar-sidebar"), "no toggle in the tab bar while the sidebar shows");
@@ -1268,7 +1268,7 @@ fn the_toggle_slides_the_sidebar_out_at_its_full_width_and_back(cx: &mut TestApp
     // Hide, from the sidebar's header: the first frame is already a step out.
     c.h.click_selector("sidebar-toggle");
     c.advance(Duration::ZERO);
-    let first = c.width("leading-column");
+    let first = c.width("leading-room");
     assert!(first < full && first > 0.0, "a step in: {first}");
     assert!(c.read(|w, _| w.collapsed && w.window_state.sidebar_collapsed), "the state saves at once");
     assert_ne!(c.read(|w, _| w.client.focus()), Focus::Sidebar, "the keys go to the main area");
@@ -1276,10 +1276,11 @@ fn the_toggle_slides_the_sidebar_out_at_its_full_width_and_back(cx: &mut TestApp
     // Part way: the column narrower, the sidebar still at its full width,
     // slid left so its right edge rides the column's; the main area follows.
     c.advance(Duration::from_millis(30));
-    let col = c.width("leading-column");
+    let col = c.width("leading-room");
     assert!(col < first && col > 0.0, "{col}");
     assert_eq!(c.width("sidebar"), content, "clipped, never laid out narrower");
-    assert!(close_px(c.left("sidebar") + content, col), "its right edge on the column's");
+    let gap = col - (c.left("sidebar") + content);
+    assert!(gap > 0.0 && gap < 8.0, "its right edge rides the main area's, the gap closing: {gap}");
     assert!(held(&mut c), "the terminals hold their resizes");
     // The tab bar's toggle comes in with it, where it rests, its room
     // opening as the sidebar leaves.
@@ -1297,23 +1298,23 @@ fn the_toggle_slides_the_sidebar_out_at_its_full_width_and_back(cx: &mut TestApp
     assert_eq!(c.left("tab-alpha"), c.read(|w, _| w.tab_reorder.layout.borrow().first_x));
     assert_eq!(
         c.left("tab-alpha"),
-        crate::views::tab_bar::LEAD_X + crate::views::tab_bar::TOGGLE_ROOM + 1.0,
-        "the toggle's room, then the first tab's rule (no remote: no switcher)"
+        crate::views::tab_bar::LEAD_X + crate::views::tab_bar::TOGGLE_ROOM,
+        "the toggle's room, then the first tab (no remote: no switcher)"
     );
     assert!(!held(&mut c));
 
     // Show, from the tab bar: it slides back in from the left.
     c.h.click_selector("tab-bar-sidebar");
     c.advance(Duration::from_millis(30));
-    let col = c.width("leading-column");
+    let col = c.width("leading-room");
     assert!(col > 0.0 && col < full, "{col}");
     assert_eq!(c.width("sidebar"), content);
     assert!(c.left("sidebar") < 0.0);
     assert!(!c.read(|w, _| w.collapsed || w.window_state.sidebar_collapsed));
     assert!(held(&mut c));
     c.advance(REVEAL);
-    assert_eq!(c.width("leading-column"), full);
-    assert_eq!(c.left("sidebar"), 0.0);
+    assert_eq!(c.width("leading-room"), full);
+    assert_eq!(c.left("sidebar"), 8.0);
     assert!(!held(&mut c));
     assert!(!c.drawn("tab-bar-sidebar"), "the tab bar's toggle leaves with the sidebar's return");
     assert_eq!(c.left("tab-alpha"), c.read(|w, _| w.tab_reorder.layout.borrow().first_x));
@@ -1323,21 +1324,21 @@ fn the_toggle_slides_the_sidebar_out_at_its_full_width_and_back(cx: &mut TestApp
 fn a_second_toggle_mid_way_turns_the_sidebar_around(cx: &mut TestAppContext) {
     use crate::views::sidebar_reveal::REVEAL;
     let mut c = Column::open(cx);
-    let full = c.width("leading-column");
+    let full = c.width("leading-room");
     c.update(|w, _, cx| w.toggle_sidebar(cx));
     c.advance(Duration::ZERO);
     c.advance(Duration::from_millis(25));
-    let at = c.width("leading-column");
+    let at = c.width("leading-room");
     assert!(at > 0.0 && at < full);
 
     // Back before it finished: the same frame draws it where it stood.
     c.update(|w, _, cx| w.toggle_sidebar(cx));
     c.advance(Duration::ZERO);
-    assert!(close_px(c.width("leading-column"), at), "no jump from {at}");
+    assert!(close_px(c.width("leading-room"), at), "no jump from {at}");
     c.advance(Duration::from_millis(16));
-    assert!(c.width("leading-column") > at, "heading back in");
+    assert!(c.width("leading-room") > at, "heading back in");
     c.advance(REVEAL);
-    assert_eq!(c.width("leading-column"), full);
+    assert_eq!(c.width("leading-room"), full);
     assert!(!c.read(|w, _| w.collapsed));
     assert!(!held(&mut c));
 }
@@ -1353,7 +1354,7 @@ fn reduce_motion_toggles_the_sidebar_at_once(cx: &mut TestAppContext) {
     c.h.click_selector("tab-bar-sidebar");
     c.advance(Duration::ZERO);
     assert_eq!(c.width("sidebar"), c.width("leading-column"));
-    assert_eq!(c.left("sidebar"), 0.0);
+    assert_eq!(c.left("sidebar"), 8.0);
     assert!(!c.drawn("tab-bar-sidebar") && c.drawn("sidebar-toggle"), "the toggle is back in the header");
 }
 
@@ -2053,7 +2054,7 @@ impl Column {
         self.advance(Duration::from_millis(600));
         self.h.draw();
         let area = self.bounds("leading-column").expect("the column shows");
-        let at = gpui::point(area.left() + px(3.0), area.bottom() - px(3.0));
+        let at = gpui::point(area.left() + px(5.0), area.bottom() - px(5.0));
         let (fill, theme) = self
             .h
             .cx

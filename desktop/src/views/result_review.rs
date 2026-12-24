@@ -436,7 +436,7 @@ impl Render for ResultReviewView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.canvas)
+            .bg(theme.nested(theme.canvas))
             .font_family("Geist")
             .type_style(Type::Base)
             .child(

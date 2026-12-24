@@ -1250,12 +1250,12 @@ pub(crate) mod tests {
         // The same in points.
         let points = Metrics::points(Size::new(200.0, 100.0));
         let mut layout = project();
-        let area = Rect::new(0.0, 0.0, 564.0, 400.0);
+        let area = Rect::new(0.0, 0.0, 567.0, 400.0);
         assert_eq!(
             layout.split(SplitDir::Right, "/".into(), area, &points),
             Err(SplitRefused::TooSmall)
         );
-        let area = Rect::new(0.0, 0.0, 565.0, 400.0);
+        let area = Rect::new(0.0, 0.0, 568.0, 400.0);
         assert!(layout.split(SplitDir::Right, "/".into(), area, &points).is_ok());
     }
 

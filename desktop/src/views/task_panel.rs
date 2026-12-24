@@ -384,7 +384,7 @@ pub fn view_row(
     current: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let trailing = trailing.or_else(|| shortcut.map(|n| style::hotkey(&row_hotkey(n), theme).into_any_element()));
+    let trailing = trailing.or_else(|| shortcut.map(|n| style::hotkey(&row_hotkey(n), theme).px_0().into_any_element()));
     nav_item(d, icon, label, trailing, current, theme)
 }
 

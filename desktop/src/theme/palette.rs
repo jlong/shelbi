@@ -212,13 +212,12 @@ pub mod figma {
     pub mod measured {
         use super::{pair, Pair};
 
-        /// The Navigation component's fill: `Slate/400` at 10% over the
-        /// dark canvas. In Light the frames draw it at about 7% over white
-        /// (`#f9f9fc`), too close to the canvas to show which region has
-        /// the focus, so it is `Slate/400` at 15%.
-        pub const SIDEBAR: Pair = pair(0x2c3140ff, 0xf3f4f8ff);
-        /// The command palette's surface: the Navigation component's fill as
-        /// the frames draw it.
+        /// The window's background: `Slate/400` at 15% over the canvas in
+        /// both modes, far enough from it to show which region has the
+        /// focus.
+        pub const SIDEBAR: Pair = pair(0x333948ff, 0xf3f4f8ff);
+        /// The command palette's surface: `Slate/400` at 10% over the dark
+        /// canvas, about 7% over the light one.
         pub const RAISED: Pair = pair(0x2c3140ff, 0xf9f9fcff);
         /// The dark Issue detail's 1px edge (`stroke/light`'s value), the
         /// light one the raised-card ring.
@@ -728,11 +727,14 @@ pub const CONTRAST_EXCEPTIONS: &[(&str, &str)] = &[
     ("dark", "cyan on"),
     ("dark", "icon_red on pressed switcher"),
     ("dark", "red on red_tint"),
+    ("dark", "red on sidebar"),
     ("dark", "text_loud on selection"),
     ("dark", "theme_green on selection"),
     ("dark", "theme_cyan on selection"),
     ("dark", "success_label on hover button"),
     ("dark", "success_label on pressed button"),
+    ("dark", "error on sidebar"),
+    ("dark", "danger_focus_ring on sidebar"),
     ("dark", "error on rest button"),
     ("dark", "error on hover button"),
     ("dark", "error on pressed button"),
@@ -1219,7 +1221,7 @@ pub(super) mod tests {
         both(d.link, l.link, (0x30c6ffff, 0x1989c4ff));
         // The frames' surfaces: a lighter sidebar than the dark canvas,
         // near-black cards on it; white and a gray-blue tint in Light.
-        both(d.sidebar, l.sidebar, (0x2c3140ff, 0xf3f4f8ff));
+        both(d.sidebar, l.sidebar, (0x333948ff, 0xf3f4f8ff));
         both(d.card, l.card, (0x020303ff, 0xffffffff));
         let lum = |c: Rgba| c.rgb.relative_luminance();
         assert!(lum(d.card) < lum(d.canvas) && lum(d.canvas) < lum(d.sidebar));
@@ -1228,8 +1230,8 @@ pub(super) mod tests {
 
     #[test]
     fn the_sidebar_is_the_slate_overlay_over_the_canvas() {
-        // Dark: #acb4cf at 10% over #1e2330, to the unit.
-        let s = Rgba::hexa(0xacb4cf1a).over(Palette::dark().canvas.rgb);
+        // Dark: #acb4cf at 15% over #1e2330, to the unit.
+        let s = Rgba::hexa(0xacb4cf26).over(Palette::dark().canvas.rgb);
         let d = Palette::dark().sidebar.rgb;
         for (a, b) in [(s.r, d.r), (s.g, d.g), (s.b, d.b)] {
             assert!(a.abs_diff(b) <= 1, "{s:?} vs {d:?}");
