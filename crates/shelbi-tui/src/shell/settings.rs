@@ -459,6 +459,9 @@ enum Does {
     AppIcon,
     /// A tool's picker (Editor, Diff tool): Enter opens its list.
     Tool(ToolSetting),
+    /// The Default shell (Windows only): Enter or ←/→ step through the
+    /// installed shells.
+    DefaultShell,
     /// "Use Tailscale for machine status" (Enter or Space flips it, ←/→ turn
     /// it off and on).
     Tailscale,
@@ -2165,6 +2168,13 @@ impl SettingsShell {
                 for setting in [ToolSetting::Editor, ToolSetting::DiffTool] {
                     out.push(PageAction { label: setting.label().into(), note: None, does: Does::Tool(setting) });
                 }
+                if shelbi_state::shells::offers_setting() && !self.form.detected().shells.is_empty() {
+                    out.push(PageAction {
+                        label: shelbi_state::shells::SETTING_LABEL.into(),
+                        note: None,
+                        does: Does::DefaultShell,
+                    });
+                }
             }
             // Without a `tailscale` to run, its line has nothing to act on.
             let group = self.form.tailscale_group();
@@ -2310,6 +2320,7 @@ impl SettingsShell {
                 SettingsAction::Stay
             }
             Does::AppIcon => write(self.form.step_app_icon(1)),
+            Does::DefaultShell => write(self.form.step_shell(1)),
             Does::Tool(setting) => {
                 self.form.cancel_edit();
                 self.tools.open(&self.form, setting);
@@ -2624,6 +2635,8 @@ impl SettingsShell {
                     return write(self.form.step_mode(step, &crate::theme::environment()));
                 } else if sideways && on == Some(&Does::AppIcon) {
                     return write(self.form.step_app_icon(step));
+                } else if sideways && on == Some(&Does::DefaultShell) {
+                    return write(self.form.step_shell(step));
                 } else if sideways && on == Some(&Does::Tailscale) {
                     return write(self.form.set_tailscale_enabled(k.code == KeyCode::Right));
                 } else if sideways && on == Some(&Does::TailscaleSsh) {
@@ -3705,6 +3718,10 @@ fn general_rows(
                 }
             }
         }
+        if let Some(i) = at(&Does::DefaultShell) {
+            default_shell_rows(&mut rows, form, focus == Some(i), i, width);
+            rows.push(Row::blank());
+        }
         if let Some(group) = form.tailscale_group() {
             tailscale_rows(&mut rows, form, group, ssh, &at, focus, width);
             rows.push(Row::blank());
@@ -4361,6 +4378,20 @@ pub(crate) fn picker_rows(rows: &mut Vec<Row>, label: &str, value: &str, focused
     field_rows(rows, label, field, focused, dim, action, width);
 }
 
+/// The Default shell's rows (Windows only): its picker showing the current
+/// shell, what it is for, and why the saved shell isn't what runs when it
+/// isn't installed any more.
+fn default_shell_rows(rows: &mut Vec<Row>, form: &GeneralForm, selected: bool, i: usize, width: usize) {
+    let picker = form.shell_picker();
+    let label = shelbi_state::shells::SETTING_LABEL;
+    picker_rows(rows, label, &picker.current_label(), selected, !form.editable(), Some(i), width);
+    let hint = format!("{} ⏎ or ←→ picks another installed shell.", shelbi_state::shells::SETTING_HINT);
+    wrapped(rows, &hint, width, Style::default().fg(palette().muted));
+    if let Some(notice) = picker.notice() {
+        wrapped(rows, &notice, width, Style::default().fg(palette().yellow));
+    }
+}
+
 /// A tool setting's rows: its picker (the current choice), the command
 /// field under it while "Other command…" is typed, what it is for, and
 /// what Shelbi runs for it. Every row of the picker and the field is action
@@ -4723,6 +4754,7 @@ pub(crate) fn fixture_detected() -> shelbi_state::tools::DetectedTools {
         ],
         diff_tools: vec![cli("Difftastic", "difft"), app("Kaleidoscope", "/Applications/Kaleidoscope.app")],
         git_difftool: Some("vimdiff".into()),
+        ..Default::default()
     }
 }
 
@@ -5357,6 +5389,40 @@ mod tests {
             s.handle_mouse(click, Rect::new(0, 0, 28, 40), Rect::new(28, 0, 72, 40)),
             SettingsAction::Write(Change::AppIcon(AppIcon::RetroRacingS))
         );
+    }
+
+    /// The Default shell (Windows only): ⏎ and ←/→ step through the
+    /// installed shells, and a missing one says what runs instead.
+    #[test]
+    fn the_default_shell_row_steps_through_the_installed_shells() {
+        use shelbi_state::shells::{InstalledShell, ShellKind};
+        let mut s = on_general(fixture_summary(Some("proj")));
+        let mut detected = fixture_detected();
+        detected.shells = vec![
+            InstalledShell { kind: ShellKind::Pwsh, path: r"C:\Program Files\PowerShell\7\pwsh.exe".into() },
+            InstalledShell { kind: ShellKind::GitBash, path: r"C:\Program Files\Git\bin\bash.exe".into() },
+        ];
+        detected.default_shell = Some(r"C:\Program Files\PowerShell\7\pwsh.exe".into());
+        s.tools_detected(detected);
+        let text = screen(&mut s, 100, 60);
+        if !shelbi_state::shells::offers_setting() {
+            assert!(!text.contains("Default shell"), "Windows only:\n{text}");
+            return;
+        }
+        for want in ["Default shell", "PowerShell 7 (pwsh)", "Used for new terminals Shelbi opens."] {
+            assert!(text.contains(want), "{want:?}:\n{text}");
+        }
+        let km = keymaps();
+        let row = s.actions().iter().position(|a| a.does == Does::DefaultShell).unwrap();
+        while s.action != row {
+            s.handle_key(key(KeyCode::Down), &km);
+        }
+        assert_eq!(s.handle_key(key(KeyCode::Right), &km), SettingsAction::Write(Change::Shell(Some("git-bash".into()))));
+        s.config_written(Ok(UserConfig { shell: Some("wsl".into()), ..UserConfig::default() }));
+        let text = screen(&mut s, 100, 60);
+        assert!(text.contains("WSL (not installed)"), "{text}");
+        assert!(text.contains("WSL isn't installed, so Shelbi is using"), "{text}");
+        assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::Write(Change::Shell(Some("pwsh".into()))));
     }
 
     /// Too narrow for the four names, the App icon control shows the

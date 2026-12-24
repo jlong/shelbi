@@ -123,7 +123,7 @@ pub fn menu_facts(env: &LaunchEnv) -> MenuFacts {
             .collect(),
     };
 
-    let shell = env.shell.file_name().map(|n| n.to_string_lossy().into_owned());
+    let shell = env.shell_argv.first().map(std::path::Path::new).and_then(|s| s.file_name()).map(|n| n.to_string_lossy().into_owned());
     MenuFacts { has_project: env.project.is_some(), shell, editor, runners, agents }
 }
 
@@ -182,7 +182,7 @@ agents:
         });
         let env = LaunchEnv {
             project,
-            shell: PathBuf::from("/bin/sh"),
+            shell_argv: vec!["/bin/sh".into(), "-l".into()],
             home: PathBuf::from("/tmp"),
             editor_setting: None,
             editor_env: None,

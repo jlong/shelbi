@@ -22,8 +22,9 @@
 //! app's Settings shares [`SaveStatus`] (the theme's modes and their labels
 //! are [`crate::theme::resolve::modes`] and [`mode_label`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use shelbi_state::shells::{self, Chosen, InstalledShell, ShellKind};
 use shelbi_state::tools::{DetectedTools, ToolOption};
 use shelbi_state::{
     AppIcon, EditorSource, TailscaleConfig, ThemeClient, ThemePreference, ToolChoice, ToolKind, UserConfig,
@@ -86,6 +87,8 @@ pub struct Preferences {
     pub editor: Option<ToolChoice>,
     /// The `diff_tool:` setting.
     pub diff_tool: Option<ToolChoice>,
+    /// The `shell:` setting (Windows' Default shell), as written.
+    pub shell: Option<String>,
     /// The `tailscale:` block.
     pub tailscale: TailscaleConfig,
 }
@@ -99,6 +102,7 @@ impl Preferences {
             app_icon: AppIcon::from_config(&cfg.desktop),
             editor: cfg.editor.clone(),
             diff_tool: cfg.diff_tool.clone(),
+            shell: cfg.shell.clone(),
             tailscale: cfg.tailscale.clone(),
         }
     }
@@ -157,6 +161,9 @@ pub enum Change {
     Editor(Option<ToolChoice>),
     /// The diff tool; `None` clears it, so Shelbi's own diff view applies.
     DiffTool(Option<ToolChoice>),
+    /// The Default shell (`shell:`, Windows only): a [`ShellKind::id`];
+    /// `None` clears it, so the default applies.
+    Shell(Option<String>),
     /// "Use Tailscale for machine status" (`tailscale.enabled`).
     TailscaleEnabled(bool),
     /// "Connect with Tailscale SSH" (`tailscale.ssh`).
@@ -181,6 +188,7 @@ impl Change {
             Change::AppIcon(icon) => cfg.desktop.app_icon = Some(*icon),
             Change::Editor(editor) => cfg.editor = editor.clone(),
             Change::DiffTool(diff_tool) => cfg.diff_tool = diff_tool.clone(),
+            Change::Shell(shell) => cfg.shell = shell.clone(),
             Change::TailscaleEnabled(_) | Change::TailscaleSsh(_) | Change::TailscaleTag(_) => {
                 self.apply_tailscale(&mut cfg.tailscale)
             }
@@ -200,7 +208,7 @@ impl Change {
             Change::TailscaleEnabled(on) => tailscale.set_enabled(*on),
             Change::TailscaleSsh(on) => tailscale.set_ssh(*on),
             Change::TailscaleTag(tag) => tailscale.set_tag(tag),
-            Change::Theme(_) | Change::AppIcon(_) | Change::Editor(_) | Change::DiffTool(_) => {}
+            Change::Theme(_) | Change::AppIcon(_) | Change::Editor(_) | Change::DiffTool(_) | Change::Shell(_) => {}
         }
     }
 
@@ -291,6 +299,111 @@ impl ToolPicker {
         self.entries()[self.selected()].label(self.setting)
     }
 }
+
+/// One entry of the Default shell's [`ShellPicker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellEntry {
+    /// No setting, when the default is none of the installed shells listed
+    /// (`$SHELBI_SHELL` names another): its program's name.
+    Default(String),
+    /// An installed shell.
+    Shell(ShellKind),
+    /// The saved setting, which names no installed shell (uninstalled since,
+    /// or an id this build doesn't know): its name.
+    Missing(String),
+}
+
+impl ShellEntry {
+    /// The entry's label in the picker.
+    pub fn label(&self) -> String {
+        match self {
+            ShellEntry::Default(program) => format!("Default ({program})"),
+            ShellEntry::Shell(kind) => kind.label().to_string(),
+            ShellEntry::Missing(name) => format!("{name} (not installed)"),
+        }
+    }
+}
+
+/// The Default shell setting's choices (Windows only): the shells installed,
+/// with which one is current. Unset, the current one is the shell the
+/// default runs (PowerShell 7 where it's installed), so the list is only the
+/// shells; a default that is none of them leads the list as its own entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellPicker {
+    /// The installed shells, in [`ShellKind::ALL`]'s order.
+    pub installed: Vec<InstalledShell>,
+    /// What an unset setting runs (`$SHELBI_SHELL`, else `pwsh.exe`, else
+    /// `powershell.exe`); `None` before detection.
+    pub default: Option<PathBuf>,
+    /// The `shell:` setting as shown; `None` is unset.
+    pub current: Option<String>,
+}
+
+impl ShellPicker {
+    /// The installed shell the default is, if it is one of them.
+    fn default_kind(&self) -> Option<ShellKind> {
+        let default = self.default.as_ref()?;
+        let same = |p: &Path| p.as_os_str().eq_ignore_ascii_case(default.as_os_str());
+        if let Some(found) = self.installed.iter().find(|s| same(&s.path)) {
+            return Some(found.kind);
+        }
+        // A bare name (`powershell.exe`) is the installed one.
+        let bare = shells::program_name(default).as_str() == default.as_os_str();
+        shells::kind_of_program(default).filter(|kind| bare && self.installed.iter().any(|s| s.kind == *kind))
+    }
+
+    /// Every entry, top to bottom: the default when it is no listed shell,
+    /// the installed shells, then the saved setting when it is missing.
+    pub fn entries(&self) -> Vec<ShellEntry> {
+        let mut entries = Vec::new();
+        if self.default_kind().is_none() {
+            let name = self
+                .default
+                .as_deref()
+                .map(shells::program_name)
+                .unwrap_or_else(|| FALLBACK_SHELL_NAME.to_string());
+            entries.push(ShellEntry::Default(name));
+        }
+        entries.extend(self.installed.iter().map(|s| ShellEntry::Shell(s.kind)));
+        if let Chosen::Missing(name) = shells::chosen(self.current.as_deref(), &self.installed) {
+            entries.push(ShellEntry::Missing(name));
+        }
+        entries
+    }
+
+    /// The index in [`Self::entries`] of the current setting.
+    pub fn selected(&self) -> usize {
+        let entries = self.entries();
+        let want = match shells::chosen(self.current.as_deref(), &self.installed) {
+            Chosen::Shell(s) => ShellEntry::Shell(s.kind),
+            Chosen::Missing(name) => ShellEntry::Missing(name),
+            Chosen::Default => match self.default_kind() {
+                Some(kind) => ShellEntry::Shell(kind),
+                None => return 0,
+            },
+        };
+        entries.iter().position(|e| *e == want).unwrap_or(0)
+    }
+
+    /// The current setting's label (the closed picker's text).
+    pub fn current_label(&self) -> String {
+        self.entries().get(self.selected()).map(ShellEntry::label).unwrap_or_default()
+    }
+
+    /// Why the saved shell isn't what new terminals run, when it isn't
+    /// installed: the notice under the setting. `None` before detection, when
+    /// an installed shell can't be told from a missing one.
+    pub fn notice(&self) -> Option<String> {
+        let default = self.default.as_deref()?;
+        match shells::chosen(self.current.as_deref(), &self.installed) {
+            Chosen::Missing(name) => Some(shells::missing_notice(&name, default)),
+            _ => None,
+        }
+    }
+}
+
+/// What the Windows default ends with when nothing else is found.
+const FALLBACK_SHELL_NAME: &str = "powershell.exe";
 
 /// `~` or `~/…` typed at the start of a path, expanded to the home folder
 /// (as a shell would); anything else as typed.
@@ -723,6 +836,66 @@ impl GeneralForm {
         Ok(self.choose_tool(setting, Some(choice)))
     }
 
+    /// The `shell:` setting as shown: the one being saved, else the file's.
+    pub fn shell_setting(&self) -> Option<&str> {
+        match &self.pending {
+            Some(Change::Shell(shell)) => shell.as_deref(),
+            _ => self.saved.as_ref().and_then(|p| p.shell.as_deref()),
+        }
+    }
+
+    /// The Default shell's choices (Windows only: [`shells::offers_setting`]).
+    pub fn shell_picker(&self) -> ShellPicker {
+        ShellPicker {
+            installed: self.detected.shells.clone(),
+            default: self.detected.default_shell.clone(),
+            current: self.shell_setting().map(str::to_string),
+        }
+    }
+
+    /// Pick a Default shell entry: the change to write, or `None` when it is
+    /// already what's shown, it is the missing setting itself, or the form
+    /// can't save. Picking the shell the default runs while unset saves
+    /// nothing either.
+    pub fn choose_shell(&mut self, entry: &ShellEntry) -> Option<Change> {
+        if !self.editable() {
+            return None;
+        }
+        let picker = self.shell_picker();
+        if picker.entries().get(picker.selected()) == Some(entry) {
+            return None;
+        }
+        let change = match entry {
+            ShellEntry::Default(_) => Change::Shell(None),
+            ShellEntry::Shell(kind) => Change::Shell(Some(kind.id().to_string())),
+            ShellEntry::Missing(_) => return None,
+        };
+        self.cancel_edit();
+        self.begin(change)
+    }
+
+    /// Step the Default shell `steps` entries along the installed shells,
+    /// wrapping (the TUI's ⏎ and ←/→). From a missing shell, → goes to the
+    /// first and ← to the last.
+    pub fn step_shell(&mut self, steps: isize) -> Option<Change> {
+        let picker = self.shell_picker();
+        let entries = picker.entries();
+        let current = entries.get(picker.selected()).cloned();
+        let choices: Vec<ShellEntry> =
+            entries.into_iter().filter(|e| !matches!(e, ShellEntry::Missing(_))).collect();
+        let n = choices.len() as isize;
+        if n == 0 {
+            return None;
+        }
+        let next = match current.and_then(|c| choices.iter().position(|e| *e == c)) {
+            Some(i) => (i as isize + steps).rem_euclid(n),
+            None if steps < 0 => n - 1,
+            None => 0,
+        };
+        let entry = choices[next as usize].clone();
+        self.choose_shell(&entry)
+    }
+
     /// What Shelbi runs without the override.
     pub fn fallback_editor(&self) -> (String, EditorSource) {
         shelbi_state::resolve_editor_source(None, self.env_editor.as_deref())
@@ -837,6 +1010,7 @@ impl GeneralForm {
         match change {
             Change::Editor(choice) => choice.as_ref() == self.tool(ToolSetting::Editor),
             Change::DiffTool(choice) => choice.as_ref() == self.tool(ToolSetting::DiffTool),
+            Change::Shell(shell) => shell.as_deref() == self.shell_setting(),
             Change::TailscaleEnabled(on) => *on == self.tailscale().enabled(),
             Change::TailscaleSsh(on) => *on == self.tailscale().ssh(),
             Change::TailscaleTag(tag) => tag == self.tailscale().tag(),
@@ -1246,6 +1420,7 @@ mod tests {
             editors: vec![cli("Neovim", "nvim"), cli("Helix", "hx"), app("Zed", "/Applications/Zed.app")],
             diff_tools: vec![cli("Difftastic", "difft"), app("Kaleidoscope", "/Applications/Kaleidoscope.app")],
             git_difftool: Some("vimdiff".into()),
+            ..DetectedTools::default()
         }
     }
 
@@ -1452,5 +1627,112 @@ mod tests {
         }
         // The TUI's line is unchanged.
         assert_eq!(SaveStatus::Saved.message().as_deref(), Some("Saved to ~/.shelbi/config.yaml"));
+    }
+    fn with_shells(shell: Option<&str>, default: &str) -> GeneralForm {
+        let mut f = GeneralForm::default();
+        f.load(Ok(Preferences { shell: shell.map(str::to_string), ..Preferences::default() }), None);
+        let installed = |kind, path: &str| InstalledShell { kind, path: PathBuf::from(path) };
+        f.set_detected(DetectedTools {
+            shells: vec![
+                installed(ShellKind::Pwsh, r"C:\Program Files\PowerShell\7\pwsh.exe"),
+                installed(ShellKind::WindowsPowerShell, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                installed(ShellKind::GitBash, r"C:\Program Files\Git\bin\bash.exe"),
+            ],
+            default_shell: Some(default.into()),
+            ..DetectedTools::default()
+        });
+        f
+    }
+
+    fn shell_labels(p: &ShellPicker) -> Vec<String> {
+        p.entries().iter().map(ShellEntry::label).collect()
+    }
+
+    #[test]
+    fn the_default_shell_lists_the_installed_shells_and_the_default_is_one_of_them() {
+        let mut f = with_shells(None, r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let p = f.shell_picker();
+        assert_eq!(shell_labels(&p), ["PowerShell 7 (pwsh)", "Windows PowerShell 5.1", "Git Bash"]);
+        assert_eq!(p.current_label(), "PowerShell 7 (pwsh)", "unset shows what the default runs");
+        assert_eq!(p.notice(), None);
+        assert_eq!(f.choose_shell(&ShellEntry::Shell(ShellKind::Pwsh)), None, "already what runs");
+
+        let change = f.choose_shell(&ShellEntry::Shell(ShellKind::GitBash));
+        assert_eq!(change, Some(Change::Shell(Some("git-bash".into()))));
+        assert_eq!(f.shell_picker().current_label(), "Git Bash", "pending shows the pick");
+        f.saved_result(Ok(UserConfig { shell: Some("git-bash".into()), ..UserConfig::default() }));
+        assert_eq!(f.shell_setting(), Some("git-bash"));
+
+        // A failed save goes back to the file's.
+        assert!(f.choose_shell(&ShellEntry::Shell(ShellKind::WindowsPowerShell)).is_some());
+        f.saved_result(Err("Couldn't save config.yaml: denied".into()));
+        assert_eq!(f.shell_picker().current_label(), "Git Bash");
+
+        // The bare `powershell.exe` default is the installed one.
+        let f = with_shells(None, "powershell.exe");
+        assert_eq!(f.shell_picker().current_label(), "Windows PowerShell 5.1");
+    }
+
+    #[test]
+    fn a_default_that_is_no_listed_shell_leads_the_list() {
+        let mut f = with_shells(Some("git-bash"), r"C:\tools\nu.exe");
+        let p = f.shell_picker();
+        assert_eq!(shell_labels(&p)[0], "Default (nu.exe)");
+        assert_eq!(p.current_label(), "Git Bash");
+        assert_eq!(f.choose_shell(&ShellEntry::Default("nu.exe".into())), Some(Change::Shell(None)));
+    }
+
+    #[test]
+    fn an_uninstalled_shell_shows_as_missing_with_a_notice() {
+        let mut f = with_shells(Some("wsl"), r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let p = f.shell_picker();
+        assert_eq!(shell_labels(&p).last().map(String::as_str), Some("WSL (not installed)"));
+        assert_eq!(p.current_label(), "WSL (not installed)");
+        assert_eq!(
+            p.notice().as_deref(),
+            Some("WSL isn't installed, so Shelbi is using PowerShell 7 (pwsh) instead. Choose another in Shelbi's Tools settings.")
+        );
+        assert_eq!(f.choose_shell(&ShellEntry::Missing("WSL".into())), None);
+        assert!(f.choose_shell(&ShellEntry::Shell(ShellKind::Pwsh)).is_some(), "picking the default's shell saves it");
+
+        // Stepping from a missing shell lands on an installed one.
+        let mut f = with_shells(Some("wsl"), r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert_eq!(f.step_shell(-1), Some(Change::Shell(Some("git-bash".into()))));
+    }
+
+    #[test]
+    fn a_saved_shell_is_not_called_missing_before_detection() {
+        let mut f = GeneralForm::default();
+        f.load(Ok(Preferences { shell: Some("git-bash".into()), ..Preferences::default() }), None);
+        assert_eq!(f.shell_picker().notice(), None, "nothing detected yet");
+        // Detection that found no shells at all does say so.
+        f.set_detected(DetectedTools { default_shell: Some("powershell.exe".into()), ..DetectedTools::default() });
+        assert!(f.shell_picker().notice().is_some_and(|n| n.starts_with("Git Bash isn't installed")));
+    }
+
+    #[test]
+    fn a_full_path_default_that_is_not_the_installed_one_is_its_own_entry() {
+        let p = with_shells(None, r"D:\portable\pwsh.exe").shell_picker();
+        assert_eq!(p.current_label(), "Default (pwsh.exe)");
+    }
+
+    #[test]
+    fn stepping_the_default_shell_wraps_around_the_installed_shells() {
+        let mut f = with_shells(None, r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert_eq!(f.step_shell(1), Some(Change::Shell(Some("powershell".into()))));
+        f.saved_result(Ok(UserConfig { shell: Some("powershell".into()), ..UserConfig::default() }));
+        assert_eq!(f.step_shell(-2), Some(Change::Shell(Some("git-bash".into()))), "wraps");
+        let mut none = GeneralForm::default();
+        none.load(Ok(Preferences::default()), None);
+        assert_eq!(none.step_shell(1), None, "nothing detected, nothing to step");
+    }
+
+    #[test]
+    fn a_shell_change_touches_only_its_key() {
+        let mut cfg = UserConfig { editor: Some("hx".into()), ..UserConfig::default() };
+        Change::Shell(Some("cmd".into())).apply(&mut cfg);
+        assert_eq!((cfg.shell.as_deref(), cfg.editor.as_ref()), (Some("cmd"), Some(&"hx".into())));
+        Change::Shell(None).apply(&mut cfg);
+        assert_eq!(cfg.shell, None);
     }
 }

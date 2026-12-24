@@ -135,6 +135,7 @@ use super::workspaces::{WorkspacesEvent, WorkspacesPage};
 use shelbi_app::settings::workspaces::Intent;
 use crate::app_icon::{self, AppIconSetting};
 use crate::elements::controls::{Slider, SliderEvent};
+use crate::elements::select::{Search, Select, SelectEvent, SelectGroup, SelectOption};
 use crate::elements::terminal::colors::{self, AnsiOverrides};
 use crate::elements::terminal::metrics::{DEFAULT_FONT_SIZE, PRIMARY_FAMILY};
 use crate::elements::terminal::settings::{FONT_SIZE_RANGE, ZOOM_RANGE};
@@ -481,6 +482,8 @@ pub struct SettingsView {
     tools: GeneralForm,
     editor_select: Entity<ToolSelect>,
     diff_select: Entity<ToolSelect>,
+    /// The Default shell's picker (Windows only).
+    shell_select: Entity<Select>,
     command_input: Entity<InputState>,
     app_icons: AppIcons,
     /// When to look for Tailscale, its switch's keys, the field the Shelbi
@@ -603,6 +606,11 @@ impl SettingsView {
         let tools = GeneralForm::default();
         let editor_select = cx.new(|cx| ToolSelect::new(ToolSetting::Editor, tools.picker(ToolSetting::Editor), cx));
         let diff_select = cx.new(|cx| ToolSelect::new(ToolSetting::DiffTool, tools.picker(ToolSetting::DiffTool), cx));
+        let shell_select = cx.new(|cx| {
+            let mut s = Select::new(general::DEFAULT_SHELL_ID, cx);
+            s.set_search(Search::Never, "", cx);
+            s
+        });
         let command_input = cx.new(|cx| InputState::new(window, cx));
         let tag_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(shelbi_state::DEFAULT_TAILSCALE_TAG));
@@ -652,6 +660,11 @@ impl SettingsView {
             }),
             cx.subscribe_in(&diff_select, window, |this, _, event: &ToolSelectEvent, window, cx| match event {
                 ToolSelectEvent::Picked(entry) => this.pick_tool(ToolSetting::DiffTool, entry, window, cx),
+            }),
+            cx.subscribe(&shell_select, |this, _, event: &SelectEvent, cx| {
+                if let SelectEvent::Picked(ix) = *event {
+                    this.pick_shell(ix, cx);
+                }
             }),
             cx.subscribe_in(&command_input, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -709,6 +722,7 @@ impl SettingsView {
             tools,
             editor_select,
             diff_select,
+            shell_select,
             command_input,
             app_icons: AppIcons::new(),
             tailscale: Watch::default(),
@@ -2011,7 +2025,35 @@ impl SettingsView {
             self.tool_select(setting).update(cx, |s, cx| s.set(picker, icons, enabled, cx));
         }
         self.load_icons(missing, cx);
+        let shells = self.tools.shell_picker();
+        let options = shells.entries().iter().map(|e| SelectOption::new(e.label())).collect();
+        let pending = matches!(self.tools.pending(), Some(Change::Shell(_)));
+        self.shell_select.update(cx, |s, cx| {
+            s.set_groups(vec![SelectGroup::new(options)], cx);
+            s.set_selected(Some(shells.selected()), cx);
+            s.set_enabled(enabled, cx);
+            s.set_pending(pending, cx);
+        });
         cx.notify();
+    }
+
+    /// The Default shell's picker.
+    pub(crate) fn shell_select(&self) -> Entity<Select> {
+        self.shell_select.clone()
+    }
+
+    /// The Default shell's entry at `ix` was picked: saved now, unless it is
+    /// what's shown already.
+    pub(crate) fn pick_shell(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.tools.shell_picker().entries().get(ix).cloned() else {
+            return;
+        };
+        self.cancel_command(cx);
+        match self.tools.choose_shell(&entry) {
+            Some(change) => self.write_tool(change, cx),
+            // Nothing to save: the picker goes back to what's current.
+            None => self.sync_tools(cx),
+        }
     }
 
     /// Read the icons of the apps at `paths` off the UI thread (a test's view
@@ -2251,7 +2293,12 @@ fn tool_setting_of(change: &Change) -> Option<ToolSetting> {
     match change {
         Change::DiffTool(_) => Some(ToolSetting::DiffTool),
         Change::Editor(_) => Some(ToolSetting::Editor),
-        Change::Theme(_) | Change::AppIcon(_) | Change::TailscaleEnabled(_) | Change::TailscaleSsh(_) | Change::TailscaleTag(_) => None,
+        Change::Theme(_)
+        | Change::AppIcon(_)
+        | Change::Shell(_)
+        | Change::TailscaleEnabled(_)
+        | Change::TailscaleSsh(_)
+        | Change::TailscaleTag(_) => None,
     }
 }
 

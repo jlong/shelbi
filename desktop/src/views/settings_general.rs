@@ -8,7 +8,8 @@
 //!  Global                                                ✓ Saved   ⋯
 //!  General
 //!
-//!  Tools            Editor · Diff tool · Shelbi CLI, the PATH callout
+//!  Tools            Editor · Diff tool · Default shell (Windows) · Shelbi
+//!                   CLI, the missing-shell and PATH callouts
 //!  Notifications    three switches
 //!  Tailscale        Use Tailscale for machine status · Connect with Tailscale
 //!                   SSH · Shelbi tag, the machines' table
@@ -26,6 +27,7 @@ use gpui::{deferred, div, prelude::*, px, AnyElement, Context, Focusable, Shared
 use gpui_kit::component::input::{Escape, Input};
 use shelbi_app::settings::general::{SaveStatus, ToolSetting};
 use shelbi_app::settings::tailscale::{self, Group};
+use shelbi_state::shells;
 
 use super::{SettingsView, Switch};
 use crate::elements::controls;
@@ -44,6 +46,9 @@ pub const CLI_DESCRIPTION: &str = "Found on your login PATH unless you choose on
 
 /// The Shelbi CLI reset's tooltip: what reset means.
 pub const CLI_RESET_TOOLTIP: &str = "Use the one found automatically";
+
+/// The Default shell row's id, and its Select's (Windows only).
+pub const DEFAULT_SHELL_ID: &str = "settings-default-shell";
 
 /// The Other command… field's description, while a command is typed.
 pub const COMMAND_DESCRIPTION: &str = "A command with any flags, like code --wait. Blank uses the default.";
@@ -242,13 +247,35 @@ impl SettingsView {
                 ui::card("settings-general-tools-card", theme)
                     .child(self.render_tool(ToolSetting::Editor, unread, theme, window, cx))
                     .child(self.render_tool(ToolSetting::DiffTool, unread, theme, window, cx))
+                    .children(self.render_default_shell(unread, theme))
                     .child(
                         ui::row_inline("settings-general-cli", "Shelbi CLI", theme)
                             .description(CLI_DESCRIPTION)
                             .control(cli),
                     ),
             )
+            .children(self.default_shell_notice(theme))
             .children(warning)
+    }
+
+    /// Default shell (Windows only): the installed shells, in a Select.
+    fn render_default_shell(&self, unread: bool, theme: &Theme) -> Option<impl IntoElement> {
+        (shells::offers_setting() && !self.tools.detected().shells.is_empty()).then(|| {
+            ui::row_inline("settings-default-shell-row", shells::SETTING_LABEL, theme)
+                .description(shells::SETTING_HINT)
+                .disabled(unread)
+                .control(self.shell_select())
+        })
+    }
+
+    /// Why new terminals don't run the saved Default shell: it isn't
+    /// installed any more.
+    fn default_shell_notice(&self, theme: &Theme) -> Option<impl IntoElement> {
+        if !shells::offers_setting() {
+            return None;
+        }
+        let notice = self.tools.shell_picker().notice()?;
+        Some(ui::callout("settings-default-shell-missing", CalloutTone::Warning, notice, theme))
     }
 
     /// A tool setting's row: its Select, the command field under it while

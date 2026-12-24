@@ -99,8 +99,11 @@ pub struct ProjectEnv {
 pub struct LaunchEnv {
     /// The tab's project; `None` in a desktop shell tab.
     pub project: Option<ProjectEnv>,
-    /// The login shell (`$SHELL`, else the platform's).
-    pub shell: PathBuf,
+    /// What a Shell pane runs: the login shell (`$SHELL -l`, else the
+    /// platform's; on Windows the Default shell setting's, [`ShellSpec::argv`]).
+    ///
+    /// [`ShellSpec::argv`]: crate::launch::shell::ShellSpec::argv
+    pub shell_argv: Vec<String>,
     /// The user's home folder.
     pub home: PathBuf,
     /// `config.yaml`'s `editor:`.
@@ -140,7 +143,7 @@ impl LaunchEnv {
         };
         Ok(LaunchEnv {
             project,
-            shell: login.shell,
+            shell_argv: login.argv(),
             home: shelbi_core::home_dir().unwrap_or_else(|| PathBuf::from("/")),
             editor_setting: shelbi_state::load_user_config().ok().and_then(|c| c.editor),
             editor_env: std::env::var("EDITOR").ok(),
@@ -229,7 +232,7 @@ pub fn resolve(env: &LaunchEnv, pane: &PaneId, launch: &PaneLaunch) -> Result<Re
     let mut files = Vec::new();
 
     let argv = match &launch.kind {
-        LaunchKind::Shell => vec![env.shell.to_string_lossy().into_owned(), "-l".to_string()],
+        LaunchKind::Shell => env.shell_argv.clone(),
         LaunchKind::Editor => {
             let plan = editor_plan(env.editor_setting.as_ref(), env.editor_env.as_deref());
             let program = program_of(&plan.command);

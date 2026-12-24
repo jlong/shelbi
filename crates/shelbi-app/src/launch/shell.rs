@@ -51,8 +51,8 @@ pub fn open_shell_label(host: Option<&str>) -> String {
     }
 }
 
-/// The shell when `$SHELL` names none (on Windows, when neither
-/// `$SHELBI_SHELL` nor `pwsh.exe` on PATH does).
+/// The shell when `$SHELL` names none (on Windows, the last resort of
+/// [`shelbi_state::shells::windows_default`]).
 pub const FALLBACK_SHELL: &str = if cfg!(target_os = "macos") {
     "/bin/zsh"
 } else if cfg!(windows) {
@@ -60,18 +60,6 @@ pub const FALLBACK_SHELL: &str = if cfg!(target_os = "macos") {
 } else {
     "/bin/sh"
 };
-
-/// The user's interactive shell on Windows: `$SHELBI_SHELL`, else `pwsh.exe`
-/// on PATH (PowerShell 7), else `None` ([`FALLBACK_SHELL`]). There is no
-/// `$SHELL` convention there.
-#[cfg(windows)]
-fn windows_shell() -> Option<PathBuf> {
-    if let Some(shell) = std::env::var_os("SHELBI_SHELL").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(shell));
-    }
-    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    shelbi_state::tools::find_on_path("pwsh.exe", &dirs)
-}
 
 /// Whether the launch screen offers Open Shell: only as a New tab's content
 /// (`in_tab`), and only with projects or remote sessions to list. The
@@ -132,6 +120,13 @@ pub fn shell_dir(
 pub struct ShellSpec {
     /// The shell's path (`/bin/zsh`).
     pub shell: PathBuf,
+    /// What follows it: `-l` (a login shell) on macOS and Linux. On Windows,
+    /// what the Default shell setting's shell takes (Git Bash's `--login
+    /// -i`), or the command that prints [`Self::notice`] first.
+    pub args: Vec<String>,
+    /// Why this isn't the shell the Default shell setting names (it isn't
+    /// installed any more): the terminal prints it first. Windows only.
+    pub notice: Option<String>,
     /// Its working directory: the user's home folder, unless it was opened
     /// somewhere else ([`Self::in_dir`]).
     pub cwd: PathBuf,
@@ -143,10 +138,14 @@ pub struct ShellSpec {
 impl ShellSpec {
     /// The user's login shell (`$SHELL`, else [`FALLBACK_SHELL`]) in their
     /// home folder (`$HOME`, else `/`).
-    /// On Windows: [`windows_shell`] in `%USERPROFILE%`.
+    /// On Windows: the Default shell setting's shell
+    /// ([`shelbi_state::shells::terminal_shell`]) in `%USERPROFILE%`.
     pub fn login() -> Self {
         #[cfg(windows)]
-        return Self::from_env(windows_shell(), std::env::var_os("USERPROFILE").map(PathBuf::from));
+        return Self::windows(
+            shelbi_state::shells::terminal_shell(),
+            std::env::var_os("USERPROFILE").map(PathBuf::from),
+        );
         #[cfg(not(windows))]
         Self::from_env(std::env::var_os("SHELL").map(PathBuf::from), std::env::var_os("HOME").map(PathBuf::from))
     }
@@ -157,8 +156,21 @@ impl ShellSpec {
             shell: shell
                 .filter(|s| !s.as_os_str().is_empty())
                 .unwrap_or_else(|| PathBuf::from(FALLBACK_SHELL)),
+            args: if cfg!(windows) { Vec::new() } else { vec!["-l".to_string()] },
+            notice: None,
             cwd: home.filter(|h| !h.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("/")),
             place: None,
+        }
+    }
+
+    /// A Windows terminal's shell ([`shelbi_state::shells::TerminalShell`])
+    /// in `home`.
+    pub fn windows(shell: shelbi_state::shells::TerminalShell, home: Option<PathBuf>) -> Self {
+        let args = shell.argv().into_iter().skip(1).collect();
+        ShellSpec {
+            args,
+            notice: shell.notice,
+            ..Self::from_env(Some(shell.program), home)
         }
     }
 
@@ -176,7 +188,11 @@ impl ShellSpec {
     /// project, which only [`ShellPlace::Home`] needs): the project's config
     /// says where its root and workspaces are. Blocking (one config read).
     pub fn at(project: Option<&str>, place: &ShellPlace) -> Result<Self, String> {
-        let login = Self::login();
+        Self::at_from(Self::login(), project, place)
+    }
+
+    /// [`Self::at`] for a given login shell (`login`).
+    pub fn at_from(login: Self, project: Option<&str>, place: &ShellPlace) -> Result<Self, String> {
         if *place == ShellPlace::Home {
             return Ok(login);
         }
@@ -214,16 +230,14 @@ impl ShellSpec {
         }
     }
 
-    /// The command the session runs: the shell, as a login shell. Windows
-    /// shells have no login mode (`powershell.exe` rejects `-l`), so there it
-    /// is the shell alone.
+    /// The command the session runs: the shell and [`Self::args`]. A login
+    /// shell on macOS and Linux; Windows shells have no `-l`
+    /// (`powershell.exe` rejects it), so there it is what the Default shell
+    /// setting's shell takes.
     pub fn argv(&self) -> Vec<String> {
-        let shell = self.shell.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            vec![shell]
-        } else {
-            vec![shell, "-l".to_string()]
-        }
+        std::iter::once(self.shell.to_string_lossy().into_owned())
+            .chain(self.args.iter().cloned())
+            .collect()
     }
 
     /// The [`SessionRef`] a view of the shell shows (its notices name the
@@ -326,6 +340,31 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_terminal_runs_the_default_shell_settings_shell() {
+        use shelbi_state::shells::TerminalShell;
+        let bash = TerminalShell {
+            program: r"C:\Program Files\Git\bin\bash.exe".into(),
+            args: vec!["--login".into(), "-i".into()],
+            notice: None,
+        };
+        let spec = ShellSpec::windows(bash, Some(r"C:\Users\me".into()));
+        assert_eq!(spec.argv(), [r"C:\Program Files\Git\bin\bash.exe", "--login", "-i"]);
+        assert_eq!(spec.cwd, PathBuf::from(r"C:\Users\me"));
+        assert_eq!(spec.notice, None);
+
+        // A missing choice: the default shell prints why first.
+        let fallback = TerminalShell {
+            program: "pwsh.exe".into(),
+            args: vec![],
+            notice: Some("Git Bash isn't installed".into()),
+        };
+        let spec = ShellSpec::windows(fallback, None);
+        assert_eq!(spec.argv()[..3], ["pwsh.exe", "-NoExit", "-Command"]);
+        assert_eq!(spec.notice.as_deref(), Some("Git Bash isn't installed"));
+        assert_eq!(spec.label(), "pwsh.exe");
+    }
+
+    #[test]
     fn with_no_shell_or_home_set_it_falls_back() {
         let spec = ShellSpec::from_env(None, Some("".into()));
         assert_eq!(spec.shell, PathBuf::from(FALLBACK_SHELL));
@@ -409,9 +448,10 @@ mod tests {
     #[test]
     fn a_shell_at_home_reads_no_project() {
         // No project is loaded (or needed) for the home folder.
-        let spec = ShellSpec::at(None, &ShellPlace::Home).unwrap();
-        assert_eq!(spec, ShellSpec::login());
-        assert!(ShellSpec::at(None, &ShellPlace::Project).is_err());
+        let login = ShellSpec::from_env(Some("/bin/zsh".into()), Some("/Users/me".into()));
+        let spec = ShellSpec::at_from(login.clone(), None, &ShellPlace::Home).unwrap();
+        assert_eq!(spec, login);
+        assert!(ShellSpec::at_from(login, None, &ShellPlace::Project).is_err());
     }
 
     #[test]

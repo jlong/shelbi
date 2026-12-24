@@ -59,7 +59,7 @@ pub(in crate::panes) fn env_with(programs: &[&str], project: bool) -> (LaunchEnv
     });
     let env = LaunchEnv {
         project,
-        shell: PathBuf::from("/bin/zsh"),
+        shell_argv: vec!["/bin/zsh".into(), "-l".into()],
         home: PathBuf::from("/Users/me"),
         editor_setting: None,
         editor_env: None,

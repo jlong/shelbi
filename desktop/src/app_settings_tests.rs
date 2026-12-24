@@ -598,6 +598,7 @@ fn detected_tools() -> shelbi_state::tools::DetectedTools {
         ],
         diff_tools: vec![option("Kaleidoscope", ToolChoice::app("/Applications/Kaleidoscope.app"))],
         git_difftool: Some("vimdiff".into()),
+        ..Default::default()
     }
 }
 
@@ -655,6 +656,56 @@ fn the_editor_picker_lists_the_choices_and_a_pick_saves_it(cx: &mut TestAppConte
     s.key("up");
     s.key("enter");
     assert_eq!(saved(&mut s, &view).editor, None);
+}
+
+/// Shells for the Default shell's picker: PowerShell 7 (the default) and
+/// Git Bash.
+fn with_shells(mut detected: shelbi_state::tools::DetectedTools) -> shelbi_state::tools::DetectedTools {
+    use shelbi_state::shells::{InstalledShell, ShellKind};
+    detected.shells = vec![
+        InstalledShell { kind: ShellKind::Pwsh, path: r"C:\Program Files\PowerShell\7\pwsh.exe".into() },
+        InstalledShell { kind: ShellKind::GitBash, path: r"C:\Program Files\Git\bin\bash.exe".into() },
+    ];
+    detected.default_shell = Some(r"C:\Program Files\PowerShell\7\pwsh.exe".into());
+    detected
+}
+
+#[gpui::test]
+fn the_default_shell_lists_the_installed_shells_on_windows_only(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.set_detected_tools(with_shells(detected_tools()), cx)));
+    s.settle();
+    let windows = shelbi_state::shells::offers_setting();
+    assert_eq!(s.drawn("settings-default-shell-row"), windows, "the row is Windows' alone");
+    let label = |s: &mut Settings| s.h.cx.update(|_, cx| view.read(cx).tools().shell_picker().current_label());
+    assert_eq!(label(&mut s), "PowerShell 7 (pwsh)", "unset shows what the default runs");
+
+    // Git Bash saves its id, and only it.
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.pick_shell(1, cx)));
+    s.settle();
+    let cfg = saved(&mut s, &view);
+    assert_eq!((cfg.shell.as_deref(), cfg.editor.as_ref()), (Some("git-bash"), None));
+    assert_eq!(label(&mut s), "Git Bash");
+    assert!(!s.drawn("settings-default-shell-missing"));
+}
+
+#[gpui::test]
+fn an_uninstalled_default_shell_says_what_runs_instead(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let cfg = shelbi_state::UserConfig { shell: Some("wsl".into()), ..Default::default() };
+    let view = general_page(&mut s, cfg);
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.set_detected_tools(with_shells(detected_tools()), cx)));
+    s.settle();
+    let label = s.h.cx.update(|_, cx| view.read(cx).tools().shell_picker().current_label());
+    assert_eq!(label, "WSL (not installed)");
+    assert_eq!(s.drawn("settings-default-shell-missing"), shelbi_state::shells::offers_setting());
+    // Picking the missing entry again saves nothing.
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.pick_shell(2, cx)));
+    s.settle();
+    assert_eq!(saved(&mut s, &view).shell.as_deref(), Some("wsl"));
 }
 
 #[gpui::test]

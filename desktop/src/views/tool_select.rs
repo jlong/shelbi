@@ -224,6 +224,7 @@ mod tests {
             ],
             diff_tools: vec![],
             git_difftool: Some("vimdiff".into()),
+            ..DetectedTools::default()
         }
     }
 
