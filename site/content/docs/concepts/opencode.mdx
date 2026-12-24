@@ -74,7 +74,10 @@ env SHELBI_OPENCODE_SESSION=ses_shelbi215999214d9348c323d0 \
   be one you started there.
 - **`--prompt`** submits the startup prompt, which carries only the task. The
   agent's role instructions go in through the config layer instead (see
-  [Instructions and skills](#instructions-and-skills)).
+  [Instructions and skills](#instructions-and-skills)). It is there only when
+  the session is new. OpenCode doesn't submit `--prompt` into a session that
+  already has a conversation, so a [reopened one](#reopened-sessions) gets its
+  prompt after the launch.
 - **`--auto`** is passed only for a `bypassPermissions` ceiling. Under any
   other ceiling Shelbi drops an `--auto` written into the runner's `flags`,
   since it would approve the asks the ceiling exists to raise.
@@ -120,7 +123,7 @@ already adds to the worktree's git exclude file, so none of it shows in
 | `.shelbi/opencode/plugin.lock` | the plugin's single-instance lock (holds its pid) | cleared on launch; released when OpenCode exits |
 | `.shelbi/opencode/plugin.alive` | the plugin's health beacon | cleared on launch; written once the plugin loads |
 | `.shelbi/opencode/inbox/`, `ack/` | [verified sends](#messages-and-verified-sends) | swept on launch; each entry removed once handled |
-| `.shelbi/startup-prompt.md` | the task prompt `--prompt` reads | rewritten on every dispatch |
+| `.shelbi/startup-prompt.md` | the task prompt `--prompt` reads on a new session | rewritten on every dispatch |
 | `.shelbi/hooks/*.sh` | the runner-neutral hook scripts every runner uses | rewritten on every dispatch |
 
 Shelbi also records the session id in the workspace's `status.yaml`
@@ -257,6 +260,20 @@ That is a private server for the one call, never your background service. A
 session OpenCode never created counts as archived, and a failure is retried
 on later passes, up to three times.
 
+### Reopened sessions
+
+Before a launch that may reopen a session, Shelbi asks OpenCode whether it has
+it (`opencode api --standalone session.get`). If it does, or can't say, the
+launch leaves out `--prompt`, and the prompt goes in through the plugin's inbox
+as a [verified send](#messages-and-verified-sends) once the plugin is up. That
+covers a resume, a switch to another model, and every orchestrator launch but
+the first.
+
+If the plugin doesn't take the prompt, Shelbi pastes it and then checks that
+OpenCode started a new turn. A prompt that started none is reported: a worker's
+resume fails with `status=stalled` on the events log, and an orchestrator's
+shows in the project's errors and as `supervision=prompt-undelivered`.
+
 ## The plugin
 
 Shelbi's plugin is OpenCode's half of the hook contract Claude Code gets from
@@ -318,8 +335,9 @@ An OpenCode orchestrator runs in the project's config directory on its own
 session. Its config layer is inline on the launch line and names, at system
 authority, a role preamble at `.shelbi/opencode/instructions.md` and the
 composed `agents/orchestrator/instructions.md` (with any reload handoff), plus
-Shelbi's `update-shelbi-configuration` skill. Only the bootstrap request rides
-`--prompt`.
+Shelbi's `update-shelbi-configuration` skill. Only the bootstrap request is a
+prompt: `--prompt` the first time, the plugin's inbox after that (see
+[Reopened sessions](#reopened-sessions)).
 
 When the project uses the awareness event system, the layer also names the
 plugin, with `SHELBI_OPENCODE_ROLE=orchestrator`. The plugin then plays the
@@ -340,6 +358,8 @@ specifics in `detail`:
 | `status` | Means |
 | --- | --- |
 | `opencode-unsupported` | the dispatch refused an OpenCode below 2.3 |
+| `confirmed` (detail `inbox_admitted`, or `pasted_turn_started` with a reason) | a resumed worker got its prompt |
+| `stalled` (detail `opencode_paste_unconfirmed`, `opencode_inbox_unacked` or `opencode_paste_failed`) | a resumed worker didn't get its prompt; the resume failed |
 | `integration` (detail `state_observation=degraded reason=opencode-plugin-silent`) | the plugin never wrote its beacon; state is read off the screen |
 | `opencode-effort-unapplied` | an effort was set but no matching variant was reported; the model's default stands |
 | `opencode-user-config-ignored` | your `OPENCODE_CONFIG_CONTENT` wasn't a JSON object and was left out |

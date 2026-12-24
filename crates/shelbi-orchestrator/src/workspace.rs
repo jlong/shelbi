@@ -3635,6 +3635,17 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //   setup`), then launch the session running the `cd_launch` line, which
     //   carries the same `LaunchIdentity` env.
     let runner = with_recorded_session(&a.project.name, a.workspace, a.task_id, worktree, a.resume, &runner)?;
+    // A resumed OpenCode session gets its prompt after the launch, not on the
+    // command line, unless OpenCode turns out not to have it (see
+    // `crate::opencode_prompt`). Any other launch is on a new session.
+    let reopened = (opencode && a.resume)
+        .then(|| shelbi_state::current_agent_session(&a.project.name, &a.workspace.name, Some(a.task_id)))
+        .flatten()
+        .map(|session| {
+            let state = crate::opencode_prompt::session_state(a.host, &a.runner.command, &session);
+            (session, state)
+        })
+        .filter(|(_, state)| state.may_exist());
     // OpenCode's config layer: generated from the fully resolved spec (model,
     // ceiling, edit deny) plus the staged context, and read by the launch.
     // A clean slate for the observation record and the runner's own state
@@ -3657,7 +3668,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         &runner,
         a.permission_mode,
         a.resume,
-        startup_prompt_rel,
+        startup_prompt_rel.filter(|_| reopened.is_none()),
         opencode.then_some(OPENCODE_CONFIG_REL),
     );
     match a.host {
@@ -3725,8 +3736,8 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
 
     // OpenCode's plugin is its state channel: wait for its beacon, and fall
     // back to reading the pane's dialogs (reported as degraded) without it.
-    if opencode {
-        opencode::observe_opencode_plugin(
+    let plugin_up = opencode
+        && opencode::observe_opencode_plugin(
             a.host,
             worktree,
             &a.project.name,
@@ -3734,6 +3745,19 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
             &a.workspace.name,
             OPENCODE_PLUGIN_BEACON_WAIT,
         );
+
+    if let Some((session, before)) = &reopened {
+        let pane = crate::opencode_prompt::ReopenedPane {
+            host: a.host,
+            addr: a.addr,
+            workdir: worktree,
+            command: &a.runner.command,
+            session,
+            before,
+            plugin_up,
+        };
+        let outcome = crate::opencode_prompt::deliver(&pane, &startup_prompt);
+        return finish_reopened_delivery(&a.project.name, a.addr, a.task_id, &a.workspace.name, outcome);
     }
 
     if launch_seed {
@@ -3901,6 +3925,31 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         },
     );
     finish_live_delivery(&a.project.name, a.addr, a.task_id, &a.workspace.name, outcome)
+}
+
+/// [`finish_live_delivery`] for a resumed OpenCode session: `confirmed` when
+/// its prompt went in, else `stalled` and an error.
+fn finish_reopened_delivery(
+    project: &str,
+    addr: &SessionTarget,
+    task_id: &str,
+    workspace: &str,
+    outcome: crate::opencode_prompt::FirstPrompt,
+) -> Result<()> {
+    match outcome {
+        crate::opencode_prompt::FirstPrompt::Started { detail } => {
+            append_dispatch_status(project, task_id, workspace, "confirmed", &detail);
+            Ok(())
+        }
+        crate::opencode_prompt::FirstPrompt::Undelivered { detail, why } => {
+            append_dispatch_status(project, task_id, workspace, "stalled", detail);
+            Err(Error::Other(format!(
+                "OpenCode reopened its session on {} but didn't get its prompt: {why}. The agent is \
+                 sitting idle; check the workspace pane, then resume the task again.",
+                addr.label(),
+            )))
+        }
+    }
 }
 
 /// Record how a launch's prompt delivery ended and turn it into the dispatch

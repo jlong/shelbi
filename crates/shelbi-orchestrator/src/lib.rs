@@ -50,6 +50,7 @@ pub mod migration;
 pub mod mutate;
 pub mod offline;
 mod opencode_inbox;
+mod opencode_prompt;
 mod opencode_sessions;
 pub mod poll_watch;
 pub mod poller;
@@ -857,6 +858,9 @@ fn spawn_orchestrator_locked(
     // Whether the `shelbi-awareness` plugin is staged for this launch: set by
     // the deploy step, read by the spawn.
     let awareness_plugin = std::cell::Cell::new(false);
+    // The state of the OpenCode session this launch reopens, or `None` for a
+    // new one and for any other runner. Set and read like the plugin's.
+    let reopened = std::cell::RefCell::new(None);
 
     // The orchestrator runs as a detached session process (owning its own PTY,
     // no tmux pane) through the backend seam — no `$TMUX_PANE`, no duplicated
@@ -868,6 +872,14 @@ fn spawn_orchestrator_locked(
         project_name,
         OrchRelaunchTiming::default(),
         |handoff| {
+            // The orchestrator's session is the project's own, so any launch
+            // but the first reopens it.
+            let opencode = shelbi_agent::RunnerAdapter::for_spec(runner_spec).is_opencode();
+            if opencode {
+                let session = shelbi_core::opencode_orchestrator_session_id(project_name);
+                let state = opencode_prompt::session_state(host, &runner_spec.command, &session);
+                *reopened.borrow_mut() = state.may_exist().then_some(state);
+            }
             // Staged first and on its own: the launch below keys on whether it
             // landed, whatever happens to the agent context.
             let enabled = awareness == shelbi_core::AwarenessMode::Awareness
@@ -880,6 +892,13 @@ fn spawn_orchestrator_locked(
                     "staging the awareness plugin failed; the orchestrator falls back to \
                      the self-driven event drain",
                 ),
+            }
+            // Without the awareness plugin, a reopened session still needs its
+            // inbox. A failure falls back to a paste.
+            if reopened.borrow().is_some() && !awareness_plugin.get() {
+                if let Err(e) = workspace::deploy_orchestrator_opencode_plugin(host, &workdir, true) {
+                    tracing::warn!(project = project_name, error = %e, "staging the OpenCode plugin's inbox failed");
+                }
             }
             // Grok has no plugin. Its Stop hook is the only one that runner
             // can carry a batch through; stage it whenever this launch is on
@@ -894,7 +913,7 @@ fn spawn_orchestrator_locked(
                     "staging the Grok stop hook failed; urgent mid-turn events wait for the stream",
                 );
             }
-            if shelbi_agent::RunnerAdapter::for_spec(runner_spec).is_opencode() {
+            if opencode {
                 let delivery = if awareness_plugin.get() {
                     EventDelivery::AwarenessPlugin
                 } else {
@@ -919,17 +938,74 @@ fn spawn_orchestrator_locked(
             )
         },
         || {
-            ensure_orchestrator_session(
+            let reopened = reopened.borrow();
+            let prompt = ensure_orchestrator_session(
                 project_name,
                 &session,
                 runner_spec,
                 &workdir,
                 hub_work_dir,
                 awareness,
-                awareness_plugin.get(),
-            )
+                StagedForOrchestrator { awareness_plugin: awareness_plugin.get(), reopened: reopened.is_some() },
+            )?;
+            if let Some(before) = &*reopened {
+                prompt_reopened_orchestrator(project_name, host, &session, runner_spec, &workdir, before, &prompt);
+            }
+            Ok(())
         },
     )
+}
+
+/// What the deploy step of an orchestrator launch settled for its spawn.
+#[derive(Debug, Clone, Copy)]
+struct StagedForOrchestrator {
+    /// The plugin that delivers board events is in place.
+    awareness_plugin: bool,
+    /// The launch reopens an OpenCode session, so its first prompt goes in
+    /// after it is up instead of on the command line.
+    reopened: bool,
+}
+
+/// Give a reopened OpenCode orchestrator its bootstrap prompt (see
+/// [`opencode_prompt`]). One that doesn't go in is reported on the project's
+/// error log and `events.log`; the session itself is up and stays, so the
+/// launch isn't failed for it.
+fn prompt_reopened_orchestrator(
+    project_name: &str,
+    host: &Host,
+    session: &str,
+    runner_spec: &shelbi_core::AgentRunnerSpec,
+    workdir: &std::path::Path,
+    before: &opencode_prompt::SessionState,
+    prompt: &str,
+) {
+    let pane = opencode_prompt::ReopenedPane {
+        host,
+        addr: &SessionTarget::session(session),
+        workdir,
+        command: &runner_spec.command,
+        session: &shelbi_core::opencode_orchestrator_session_id(project_name),
+        before,
+        plugin_up: workspace::opencode::plugin_reports_in(host, workdir, workspace::OPENCODE_PLUGIN_BEACON_WAIT),
+    };
+    let (detail, why) = match opencode_prompt::deliver(&pane, prompt) {
+        opencode_prompt::FirstPrompt::Started { detail } => {
+            tracing::info!(project = project_name, detail, "the reopened orchestrator got its startup prompt");
+            return;
+        }
+        opencode_prompt::FirstPrompt::Undelivered { detail, why } => (detail, why),
+    };
+    let message = format!(
+        "the orchestrator's OpenCode session reopened but didn't get its startup prompt: {why}. It is sitting \
+         idle; send it a message, or restart it"
+    );
+    eprintln!("shelbi: {message}");
+    if let Err(e) = shelbi_state::append_supervision_event(project_name, None, "prompt-undelivered", detail) {
+        tracing::warn!(project = project_name, error = %e, "append_supervision_event failed");
+    }
+    if let Err(e) = shelbi_state::append_error(project_name, &message, Some("orchestrator")) {
+        tracing::warn!(project = project_name, error = %e, "append_error failed");
+    }
 }
 
 /// The orchestrator launch sequence, and the lifecycle of the handoff through it:
@@ -1455,7 +1531,7 @@ fn launch_with_bootstrap(
             spec,
             project_name,
             workdir,
-            bootstrap_prompt,
+            Some(bootstrap_prompt),
             awareness_plugin,
             opencode_user_config,
         )
@@ -1471,12 +1547,15 @@ fn launch_with_bootstrap(
 /// [`workspace::OPENCODE_INSTRUCTIONS_REL`]) and then the composed
 /// `agents/orchestrator/instructions.md` with any reload handoff
 /// ([`ORCH_AGENT_INSTRUCTIONS_REL`]). Shelbi's configuration skill is a real
-/// skill (`skills`), as it is for Claude. Only the bootstrap request rides
-/// the TUI's `--prompt` (its positional argument is a directory).
+/// skill (`skills`), as it is for Claude. Only a new session's bootstrap
+/// request rides the TUI's `--prompt` (its positional argument is a directory).
 ///
 /// - The session is the project's own (`--session`,
 ///   [`shelbi_core::opencode_orchestrator_session_id`]), so a reload, a
-///   restart or a relaunch after a crash reopens the same conversation.
+///   restart or a relaunch after a crash reopens the same conversation. Those
+///   pass no `bootstrap_prompt`: OpenCode wouldn't submit it, so it goes in
+///   through the plugin's inbox ([`opencode_prompt`]), and the layer names the
+///   plugin whatever the event system.
 /// - With `awareness_plugin` the layer names Shelbi's plugin, which the
 ///   launch tells to play the orchestrator ([`shelbi_agent::with_opencode_role`]):
 ///   it runs `shelbi orchestrator events stream` and the `shelbi orchestrator
@@ -1487,7 +1566,7 @@ fn opencode_orchestrator_launch(
     spec: &shelbi_core::AgentRunnerSpec,
     project_name: &str,
     workdir: &std::path::Path,
-    bootstrap_prompt: &str,
+    bootstrap_prompt: Option<&str>,
     awareness_plugin: bool,
     user_config: Option<&str>,
 ) -> String {
@@ -1499,7 +1578,7 @@ fn opencode_orchestrator_launch(
             abs(ORCH_AGENT_INSTRUCTIONS_REL),
         ],
         skills: vec![abs(workspace::ORCHESTRATOR_SYSTEM_SKILLS_REL)],
-        plugins: if awareness_plugin {
+        plugins: if awareness_plugin || bootstrap_prompt.is_none() {
             vec![abs(workspace::OPENCODE_PLUGIN_DIR_REL)]
         } else {
             Vec::new()
@@ -1512,14 +1591,17 @@ fn opencode_orchestrator_launch(
         &shelbi_core::opencode_orchestrator_session_id(project_name),
         &shelbi_core::opencode_orchestrator_session_title(project_name),
     );
-    let spec = if awareness_plugin {
-        shelbi_agent::with_opencode_role(&spec, shelbi_agent::OPENCODE_ORCHESTRATOR_ROLE)
-    } else {
-        spec
+    let spec = match (awareness_plugin, bootstrap_prompt) {
+        (true, _) => shelbi_agent::with_opencode_role(&spec, shelbi_agent::OPENCODE_ORCHESTRATOR_ROLE),
+        (false, None) => shelbi_agent::with_opencode_role(&spec, shelbi_agent::OPENCODE_INBOX_ROLE),
+        (false, Some(_)) => spec,
     };
     let launch =
         shelbi_agent::opencode_launch_command_with(&spec, shelbi_agent::OpenCodeConfigSource::Inline(&layer));
-    format!("{launch} --prompt {}", shelbi_agent::shell_escape(bootstrap_prompt))
+    match bootstrap_prompt {
+        Some(prompt) => format!("{launch} --prompt {}", shelbi_agent::shell_escape(prompt)),
+        None => launch,
+    }
 }
 
 /// The top of an OpenCode orchestrator's instructions: who it is (the
@@ -1759,6 +1841,9 @@ pub fn orchestrator_session_spec(
 /// is the Phase 4 TUI shell's job (`rt-tui-shell`). So this path brings up the
 /// orchestrator process itself (the AC4 scope) and leaves the view layout to a
 /// later phase. tmux stays the default runtime; this runs only behind the flag.
+///
+/// Returns the bootstrap prompt, which the launch carries itself unless
+/// `staged.reopened`.
 fn ensure_orchestrator_session(
     project_name: &str,
     session: &str,
@@ -1766,8 +1851,8 @@ fn ensure_orchestrator_session(
     workdir: &std::path::Path,
     hub_work_dir: &std::path::Path,
     awareness: shelbi_core::AwarenessMode,
-    awareness_plugin: bool,
-) -> Result<()> {
+    staged: StagedForOrchestrator,
+) -> Result<String> {
     // An OpenCode too old to drive is refused before anything starts, with the
     // same upgrade sentence a worker dispatch gives.
     workspace::require_opencode_supported(&shelbi_core::Host::Local, runner_spec)?;
@@ -1788,16 +1873,33 @@ fn ensure_orchestrator_session(
             shelbi_agent::opencode_user_config(|key| env.get(key).cloned())
         })
         .flatten();
-    let delivery = orchestrator_event_delivery(runner_spec, awareness, awareness_plugin);
-    let launch = orchestrator_launch_command(
-        &shelbi_bin,
-        runner_spec,
+    let delivery = orchestrator_event_delivery(runner_spec, awareness, staged.awareness_plugin);
+    let prompt = orchestrator_bootstrap_prompt(
         project_name,
-        workdir,
-        first_launch_repo,
+        first_launch_repo.unwrap_or(workdir),
+        first_launch_repo.is_some(),
         delivery,
-        opencode_user_config.as_deref(),
     );
+    let launch = if staged.reopened {
+        opencode_orchestrator_launch(
+            runner_spec,
+            project_name,
+            workdir,
+            None,
+            staged.awareness_plugin,
+            opencode_user_config.as_deref(),
+        )
+    } else {
+        orchestrator_launch_command(
+            &shelbi_bin,
+            runner_spec,
+            project_name,
+            workdir,
+            first_launch_repo,
+            delivery,
+            opencode_user_config.as_deref(),
+        )
+    };
     let spec = orchestrator_session_spec(project_name, session, workdir, &launch);
 
     if let Err(error) = b.spawn_orchestrator_session(spec) {
@@ -1814,7 +1916,7 @@ fn ensure_orchestrator_session(
         return Err(error);
     }
 
-    Ok(())
+    Ok(prompt)
 }
 
 
@@ -2090,6 +2192,16 @@ mod instructions_awareness_tests {
         assert!(!v1.contains("SHELBI_OPENCODE_ROLE"), "{v1}");
         assert!(v1.contains(r#""instructions":["#), "{v1}");
         assert!(v1.ends_with(&shelbi_agent::shell_escape(&orch_bootstrap_prompt_base("myapp"))), "{v1}");
+
+        // Reopened: the same launch with no `--prompt`, which OpenCode
+        // wouldn't submit, and the plugin there to take the prompt whatever
+        // the event system.
+        let reopened = |awareness| opencode_orchestrator_launch(&opencode, "myapp", workdir, None, awareness, None);
+        assert_eq!(launch, format!("{} --prompt {prompt}", reopened(true)));
+        let v1 = reopened(false);
+        assert!(v1.ends_with(&format!("--session {id}")), "{v1}");
+        assert!(v1.contains("SHELBI_OPENCODE_ROLE=inbox "), "{v1}");
+        assert!(v1.contains(r#""plugins":["/tmp/myapp/.shelbi/opencode/plugins/shelbi"]"#), "{v1}");
     }
 
     #[test]

@@ -135,8 +135,12 @@ With the worker running, look at its worktree under
   reports a verified send and the session starts a turn on it. Type a draft
   into the composer first: it is still there after the send.
 - **Resume.** Kill the worker's session from the TUI, then
-  `shelbi issue resume <id>`: the pane comes back on the same `ses_shelbi…` id
-  and the conversation is intact. A fresh `shelbi issue start` gets a new id.
+  `shelbi issue resume <id>`: the pane comes back on the same `ses_shelbi…` id,
+  the conversation is intact, and the resume note starts a turn by itself: it
+  isn't left in the composer. The events log says `status=confirmed
+  detail=inbox_admitted`. Do the same with the orchestrator: `shelbi reload`,
+  and its startup prompt starts a turn. A fresh `shelbi issue start` gets a new
+  id and takes its prompt from `--prompt`.
 - **Archive.** Move the issue to done. Within about a minute the session drops
   out of the OpenCode TUI's session list. It is archived, not deleted:
   `opencode api --standalone GET /api/session/<id>` in the sandbox shell still
