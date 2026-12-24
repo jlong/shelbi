@@ -132,7 +132,7 @@ tasks:
 - One write path: `begin_agent_session(project, ws, task, plan)` replaces `begin_opencode_session`, and returns a `SessionPlan` (below). The OpenCode archive pass reads the same file.
 - Migration: read `opencode-sessions.yaml` when `agent-sessions.yaml` is missing, write the new file, and leave the old one in place for one release. This is Shelbi's own state, not a user-forked template, so no config-upgrade sniffer is needed.
 - `status.yaml` mirrors the current ID, as it does for OpenCode today (`WorkspaceStatus::opencode_session` becomes `agent_session`), so `shelbi status`, the TUI and the desktop can show it.
-- The orchestrator gets `~/.shelbi/projects/<project>/orchestrator-session.json`: `{runner, id, id_source, generation, instructions_hash, launched_at, confirmed_at}`. Codex keeps `codex-thread.json` (the bridge owns it) and OpenCode keeps its derived ID. This file is for Claude and Grok.
+- The orchestrator gets `~/.shelbi/projects/<project>/orchestrator-session.json`: `{runner, id, id_source, generation, instructions_hash, launched_at, confirmed_at}`. Codex keeps `codex-thread.json` (the bridge owns it) and OpenCode keeps its derived ID. This file is for Claude only: a Grok orchestrator starts a new conversation on every launch, with its handoff in the instructions.
 - Never under `.claude/`, never in the worktree as the source of truth, never on the tracker. The ID is only meaningful on one machine, and a tracker write per dispatch costs GitHub budget.
 
 ### 2. Launch plan
