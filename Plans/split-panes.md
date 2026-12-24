@@ -17,6 +17,7 @@ From the task, plus one change John made after dispatch:
 - **Surface: both apps in this batch.** The desktop app and the TUI share one split model and run the same commands.
 - **The load menu has two top-level submenus, Runner and Agent** (John, after dispatch; this replaces the task's "both kinds, grouped" Agent submenu). The menu is: **Shell**, **Editor**, **Runner ›** (the coding CLIs Shelbi knows: Claude Code, Codex, OpenCode, Grok, Antigravity, Pi, and any generic runner the project configures) and **Agent ›** (the project's Shelbi agents: developer, review, qa and custom agents, launched with their instructions). They are separate choices, not two sections of one submenu.
 - **Persistence: restore live sessions.** Every pane is a daemon session, as a tab is today. After quitting and reopening Shelbi, or after a hub restart, a tab's split layout and pane sizes come back and each pane reattaches to its running session. A pane whose session is gone says so and offers to relaunch it. It never just disappears.
+- **Splits belong to the page, not the tab** (2026-12-24). A split opened in the Orchestrator shows only there; Issues, Changelog, each workspace and each review have their own layout. This replaces the "one layout per tab" rule in 2.4 and 7.2. Issue: `splits-per-page`.
 
 ## 1. Audit: how tabs, sessions and panes work today
 
