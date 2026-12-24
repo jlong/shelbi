@@ -19,7 +19,8 @@
 //!
 //! The rollouts are read as they are, not through `codex app-server`, which
 //! writes to `CODEX_HOME` just by starting. The layout isn't documented: this
-//! was written against 0.174 to 0.180.
+//! was written against 0.174 to 0.180. `session_history/codex.rs` reads whole
+//! conversations from the same files, on the hub: a change of format is for both.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

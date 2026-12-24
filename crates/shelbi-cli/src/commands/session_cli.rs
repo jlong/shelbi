@@ -14,6 +14,8 @@
 //!   session, as the raw bytes a terminal sends for them: how a modal dialog
 //!   that only a keypress clears is closed from outside the pane.
 //! - `snapshot` — print a session's visible screen as text.
+//! - `history` — list an agent's earlier conversations, or print one (see
+//!   [`super::session_history_cli`]).
 //! - `attach` — a rendered, full-screen, single-session client (see
 //!   [`super::session_attach`]).
 //!
@@ -146,6 +148,11 @@ pub enum SessionCmd {
         #[arg(long)]
         check_replay: bool,
     },
+    /// List the conversations a workspace's agent or the orchestrator has had,
+    /// or print one, from what the harness (Claude Code, Codex, OpenCode)
+    /// saved. Only sessions Shelbi started are shown. Calls no model and
+    /// changes nothing, so it works while the provider is out of usage.
+    History(super::session_history_cli::HistoryArgs),
 }
 
 /// Dispatch a `shelbi session` subcommand.
@@ -187,6 +194,7 @@ pub fn run(project: Option<String>, cmd: SessionCmd) -> Result<()> {
             window,
             check_replay,
         ),
+        SessionCmd::History(args) => super::session_history_cli::run(project, args),
     }
 }
 
@@ -301,7 +309,7 @@ fn short_time(rfc3339: &str) -> String {
 }
 
 /// Left-align every column to the widest cell in it, with a two-space gutter.
-fn format_table<const N: usize>(rows: &[[String; N]]) -> String {
+pub(super) fn format_table<const N: usize>(rows: &[[String; N]]) -> String {
     let mut widths = [0usize; N];
     for row in rows {
         for (i, cell) in row.iter().enumerate() {

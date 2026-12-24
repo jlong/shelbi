@@ -36,6 +36,9 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 signal-hook = "0.3"
 chrono = { workspace = true }
+# `session_history` reads Codex's compressed session files. Decode only, and
+# pure Rust, so no C toolchain is needed for it.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 tungstenite = { workspace = true }
 portable-pty = { workspace = true }
 libc = { workspace = true }
