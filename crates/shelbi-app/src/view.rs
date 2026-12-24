@@ -2086,7 +2086,7 @@ fn limit_name(limit: Option<&str>) -> String {
 
 /// A reset hint without its parenthesized timezone: `11pm` from
 /// `11pm (America/New_York)`.
-fn reset_wall_time(reset: &str) -> String {
+pub(crate) fn reset_wall_time(reset: &str) -> String {
     reset.split('(').next().unwrap_or(reset).trim().to_string()
 }
 
@@ -2281,6 +2281,10 @@ pub struct OrchestratorSwitchModel {
     pub scope_note: Option<String>,
     /// What the switch does, for the scope chosen.
     pub body: String,
+    /// The session is out of usage, so it can't write a handoff: which runner,
+    /// when it resets, and what the new session won't have. Hidden while a
+    /// switch runs.
+    pub warning: Option<String>,
     /// A running switch's phase ("Writing handoff…", "Starting Codex…").
     pub progress: Option<String>,
     /// Why the last switch failed (and which runner is on now), or why the
@@ -2289,12 +2293,14 @@ pub struct OrchestratorSwitchModel {
     /// The secondary button: Cancel, or Keep <previous runner> after a
     /// failure.
     pub cancel_label: String,
-    /// The primary button: Switch & reload, or Try again after a failure.
+    /// The primary button: Switch & reload, Switch without handoff (the
+    /// session is out of usage, or a running switch is waiting for its turn or
+    /// its handoff), or Try again after a failure.
     pub switch_label: String,
     /// The primary button can be pressed: the choice differs from the
-    /// current one and nothing runs.
+    /// current one and nothing runs, or a running switch's wait can be ended.
     pub can_switch: bool,
-    /// A switch is running: the pickers and buttons wait.
+    /// A switch is running: the pickers and Cancel wait.
     pub busy: bool,
 }
 

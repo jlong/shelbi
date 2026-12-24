@@ -212,6 +212,11 @@ none. The new runner takes over the next time the orchestrator starts (quit
 and reopen the project, or `shelbi reload chat`). Project default leaves
 `orchestrator.runner` as it is.
 
+To move the running orchestrator right away, use the provider chip over its
+chat or the palette's **Switch Orchestrator Provider**. It writes a handoff
+first, unless it is
+[out of usage](/docs/concepts/workspaces#when-a-session-is-out-of-usage).
+
 ## Bootstrap flow on session start
 
 The prompt instructs the orchestrator to do these things on the first

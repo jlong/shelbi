@@ -733,6 +733,21 @@ pub fn probe(host: &Host, name: &str) -> Liveness {
     }
 }
 
+/// Which live remote session carries `name`
+/// ([`Backend::slot_session`](crate::session_backend::Backend::slot_session)).
+/// A machine that can't be reached is [`SlotSession::Unknown`], never `Gone`.
+pub(crate) fn slot_session(host: &Host, name: &str) -> crate::session_backend::SlotSession {
+    use crate::session_backend::SlotSession;
+    let bin = relay_bin_for_host(host);
+    match with_channel(host, &bin, |ch| ch.list_sessions()) {
+        Ok(sessions) => match sessions.into_iter().find(|s| s.alive && s.name == name) {
+            Some(session) => SlotSession::Live(session.short_id),
+            None => SlotSession::Gone,
+        },
+        Err(_) => SlotSession::Unknown,
+    }
+}
+
 /// The task the live remote session `name` was started for: `None` when there
 /// is no live session of that name or the machine can't be reached,
 /// `Some(None)` for one that names no task.

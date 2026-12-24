@@ -40,7 +40,15 @@
 //! ("Waiting for its turn to end…", "Starting Codex…"). A failure keeps the
 //! panel open with the daemon's message, which says which runner the session
 //! is on now, and offers Keep <previous> or Try again.
+//!
+//! A session that is out of usage can't write a handoff. Opening the panel
+//! asks the project's daemon about the live session ([`SwitchState::check`],
+//! [`ask`]); when it's stopped at a limit the panel warns what the new session
+//! won't have, and its button reads Switch without handoff. While a switch
+//! waits for a turn or a handoff the same button ends the wait, whether or
+//! not a limit was found ([`SwitchState::press`]).
 
+use serde::{Deserialize, Serialize};
 use shelbi_core::RunnerKind;
 use shelbi_proto::control::{SwitchPhase, SwitchScope, SwitchSession};
 use shelbi_state::agents_config::AgentsConfig;
@@ -49,7 +57,7 @@ use crate::harness_picker::{model_label, HarnessPicker};
 use crate::settings::agents::{runner_label, sentence};
 use crate::source::ProjectLink;
 use crate::state_write::{self, StateWrite};
-use crate::view::{OrchestratorSwitchModel, ScopeOption};
+use crate::view::{reset_wall_time, OrchestratorSwitchModel, ScopeOption};
 
 /// The header chip's tooltip and the palette command's title.
 pub const OPEN_LABEL: &str = "Switch provider";
@@ -64,6 +72,9 @@ pub const BODY: &str = "The orchestrator writes a handoff, then restarts on the 
                         restart. Workers keep running.";
 pub const CANCEL: &str = "Cancel";
 pub const SWITCH: &str = "Switch & reload";
+/// The primary button for a session that is out of usage, and while a switch
+/// waits for a turn or a handoff.
+pub const WITHOUT_HANDOFF: &str = "Switch without handoff";
 pub const TRY_AGAIN: &str = "Try again";
 /// Shown in the pickers while the agents are read.
 pub const LOADING: &str = "Loading…";
@@ -177,6 +188,94 @@ pub struct SwitchJob {
     pub runner: RunnerKind,
     pub model: Option<String>,
     pub scope: SwitchScope,
+    /// Confirmed with the out-of-usage warning showing.
+    pub without_handoff: bool,
+}
+
+/// What the panel's primary button does ([`SwitchState::press`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Press {
+    /// Start the switch: [`run`] it.
+    Switch(SwitchJob),
+    /// Stop a running switch's wait: [`ask`] it.
+    Ask(SwitchAsk),
+}
+
+/// A question for the project's daemon about the panel's session, to [`ask`]
+/// off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchAsk {
+    pub project: String,
+    pub request: SwitchRequest,
+}
+
+/// What the panel asks the project's daemon besides the switch itself. An
+/// app request ([`crate::far::Request::Switch`]), so a daemon from before it
+/// answers that it can't read it instead of dropping the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchRequest {
+    /// Look at the live session.
+    Check { session: SwitchSession },
+    /// Stop waiting for the running switch's turn or handoff, and go on.
+    SkipHandoff { session: SwitchSession },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchReply {
+    Checked(SessionCheck),
+    /// Whether a switch was running to go on.
+    Skipped(bool),
+    Failed(String),
+}
+
+/// What the daemon sees of a live session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCheck {
+    /// The usage limit it's stopped at. `None` when it isn't, or when its
+    /// runner doesn't say.
+    #[serde(default)]
+    pub limit: Option<LimitFound>,
+    /// Another model of this runner kind (its token) keeps the conversation.
+    #[serde(default)]
+    pub keeps_conversation_on: Option<String>,
+    /// The project has no Git, so there's no branch.
+    #[serde(default)]
+    pub no_git: bool,
+}
+
+/// A usage limit a session stopped at, as its runner showed it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitFound {
+    /// The runner kind's token.
+    pub runner: String,
+    /// The limit's own word (`weekly`).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// When it resets (`11pm (America/New_York)`).
+    #[serde(default)]
+    pub resets: Option<String>,
+}
+
+/// Ask the daemon where the project lives through the window's `link`
+/// (`None`: this machine's). Blocking: the daemon may read a worker's screen
+/// on another machine.
+pub fn ask(question: &SwitchAsk, link: Option<&ProjectLink>) -> SwitchReply {
+    let request = crate::far::Request::Switch(question.request.clone());
+    let reply = match link.filter(|link| link.is_remote()) {
+        Some(link) => link.far_request(&request),
+        // Opening a dialog doesn't start a daemon.
+        None => match crate::exec_daemon::app_request_if_running(&question.project, &request) {
+            Some(answer) => answer.map_err(|e| e.to_string()),
+            None => Err("Shelbi's daemon isn't running.".to_string()),
+        },
+    };
+    match reply {
+        Ok(crate::far::Reply::Switch(reply)) => reply,
+        Ok(other) => SwitchReply::Failed(format!("The hub answered something else ({other:?}).")),
+        Err(e) => SwitchReply::Failed(e),
+    }
 }
 
 /// Send `job` to the project's daemon through the window's `link` (`None`:
@@ -195,6 +294,7 @@ impl SwitchJob {
             runner: self.runner.as_str().to_string(),
             model: self.model.clone(),
             scope: self.scope,
+            without_handoff: self.without_handoff,
         }
     }
 }
@@ -213,6 +313,18 @@ pub struct SwitchState {
     /// The running (or last) switch's runners: what it starts, what it
     /// would go back to.
     running: Option<(RunnerKind, RunnerKind)>,
+    /// What the daemon saw of the session since the panel opened.
+    seen: Option<SessionCheck>,
+    /// Going on without the handoff, once asked for in this switch.
+    skip: Skip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Skip {
+    No,
+    Asked,
+    /// The daemon couldn't.
+    Failed(String),
 }
 
 impl SwitchState {
@@ -233,6 +345,8 @@ impl SwitchState {
             scope: SwitchScope::Session,
             status: Status::Idle,
             running: None,
+            seen: None,
+            skip: Skip::No,
         }
     }
 
@@ -335,8 +449,41 @@ impl SwitchState {
             self.reset_picker();
             self.scope = SwitchScope::Session;
             self.status = Status::Idle;
+            self.seen = None;
         }
         self.open = true;
+    }
+
+    /// The question to [`ask`] once the panel is open: is the live session out
+    /// of usage? `None` when it's answered already, or a switch is running.
+    pub fn check(&self) -> Option<SwitchAsk> {
+        (self.open && !self.busy() && self.seen.is_none())
+            .then(|| self.question(SwitchRequest::Check { session: self.target.session() }))
+    }
+
+    fn question(&self, request: SwitchRequest) -> SwitchAsk {
+        SwitchAsk { project: self.project.clone(), request }
+    }
+
+    /// [`ask`]'s answer to `question`. A check that failed leaves the panel as
+    /// it was: Shelbi can't tell, and the switch waits as usual.
+    pub fn answered(&mut self, question: &SwitchAsk, reply: SwitchReply) {
+        match (&question.request, reply) {
+            (SwitchRequest::Check { session }, SwitchReply::Checked(check))
+                if self.open && *session == self.target.session() =>
+            {
+                self.seen = Some(check);
+            }
+            (SwitchRequest::SkipHandoff { .. }, SwitchReply::Failed(e)) if self.skip == Skip::Asked => {
+                // An older daemon's answer to a request it doesn't know.
+                let why = match e.contains("this daemon can't read") {
+                    true => "The Shelbi running this project is too old for that. Update it.".to_string(),
+                    false => sentence(&e),
+                };
+                self.skip = Skip::Failed(format!("Couldn’t go on without the handoff. {why}"));
+            }
+            _ => {}
+        }
     }
 
     /// Cancel, or Keep <previous> after a failure: close the panel. Not
@@ -436,6 +583,24 @@ impl SwitchState {
         })
     }
 
+    /// The primary button: start the switch, or, while one waits for a turn or
+    /// a handoff, go on without it.
+    pub fn press(&mut self) -> Option<Press> {
+        if !self.waiting() {
+            return self.begin().map(Press::Switch);
+        }
+        if self.skip == Skip::Asked {
+            return None;
+        }
+        self.skip = Skip::Asked;
+        Some(Press::Ask(self.question(SwitchRequest::SkipHandoff { session: self.target.session() })))
+    }
+
+    /// A switch is waiting for the session's turn to end or for its handoff.
+    fn waiting(&self) -> bool {
+        matches!(self.status, Status::Running(Phase::Waiting | Phase::Handoff))
+    }
+
     /// Switch & reload (or Try again): the job to run ([`run`]), or `None`
     /// when there's nothing to switch to, the agents aren't read, or one runs.
     pub fn begin(&mut self) -> Option<SwitchJob> {
@@ -446,12 +611,14 @@ impl SwitchState {
         let runner = self.picker.runner();
         self.running = Some((runner, from));
         self.status = Status::Running(Phase::Saving);
+        self.skip = Skip::No;
         Some(SwitchJob {
             project: self.project.clone(),
             session: self.target.session(),
             runner,
             model: self.picker.model().map(str::to_string),
             scope: self.scope,
+            without_handoff: self.warning().is_some(),
         })
     }
 
@@ -486,7 +653,11 @@ impl SwitchState {
                 self.status = Status::Idle;
                 self.open = false;
             }
-            Err(e) => self.status = Status::Failed(e),
+            Err(e) => {
+                self.status = Status::Failed(e);
+                // The session was relaunched: look at it again.
+                self.seen = None;
+            }
         }
     }
 
@@ -524,10 +695,53 @@ impl SwitchState {
         }
     }
 
+    /// The session is out of usage: what that means for the switch chosen.
+    /// `None` when it isn't, when there's no telling, and when no handoff would
+    /// be asked for anyway (a Codex orchestrator staying on its own thread).
+    pub fn warning(&self) -> Option<String> {
+        let seen = self.seen.as_ref()?;
+        let limit = seen.limit.as_ref()?;
+        let keeps = seen.keeps_conversation_on.as_deref() == Some(self.picker.runner().as_str());
+        let resets = limit.resets.as_deref().map(reset_wall_time).filter(|time| !time.is_empty());
+        let runner = [
+            RunnerKind::Claude,
+            RunnerKind::Codex,
+            RunnerKind::OpenCode,
+            RunnerKind::Grok,
+            RunnerKind::Antigravity,
+            RunnerKind::Pi,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == limit.runner)
+        .map(runner_label)
+        .unwrap_or(&limit.runner);
+        let resets = resets.map(|time| format!(" (resets {time})")).unwrap_or_default();
+        let from = if seen.no_git { "its files" } else { "its branch and files" };
+        let (who, next) = match &self.target {
+            Target::Orchestrator if keeps => return None,
+            Target::Orchestrator => {
+                ("the orchestrator", "The new session starts from the board and the docs instead.".to_string())
+            }
+            Target::Workspace { workspace, .. } if keeps => (
+                workspace.as_str(),
+                format!("The new session keeps this conversation and continues the issue from {from}."),
+            ),
+            Target::Workspace { workspace, .. } => {
+                (workspace.as_str(), format!("The new session continues the issue from {from}, without this conversation."))
+            }
+        };
+        Some(format!("{runner} is out of usage{resets}, so {who} can’t write a handoff. {next}"))
+    }
+
     /// What the switch does, for the scope chosen.
     pub fn body(&self) -> String {
         let agent = agent_title(self.target.agent());
         match (self.scope, &self.target) {
+            // The warning says what happens to the session.
+            (SwitchScope::Session, Target::Orchestrator) if self.warning().is_some() => {
+                "Workers keep running.".to_string()
+            }
+            (SwitchScope::Session, _) if self.warning().is_some() => "Other sessions keep running.".to_string(),
             (SwitchScope::Session, Target::Orchestrator) => BODY.to_string(),
             (SwitchScope::Session, Target::Workspace { workspace, .. }) => format!(
                 "{workspace} writes a handoff, then restarts on the new provider and continues its issue. Other \
@@ -569,20 +783,35 @@ impl SwitchState {
             scope_enabled: loaded && !self.busy(),
             scope_note: self.pinned(),
             body: self.body(),
+            warning: self.warning().filter(|_| !self.busy()),
             progress: match self.status {
                 Status::Running(phase) => Some(phase.message()),
                 _ => None,
             },
             error: match &self.status {
                 Status::Failed(e) => Some(e.clone()),
-                _ => self.load_error.clone(),
+                Status::Running(_) => match &self.skip {
+                    Skip::Failed(e) if self.waiting() => Some(e.clone()),
+                    _ => self.load_error.clone(),
+                },
+                Status::Idle => self.load_error.clone(),
             },
             cancel_label: match (failed, previous) {
                 (true, Some(kind)) => format!("Keep {}", runner_label(kind)),
                 _ => CANCEL.into(),
             },
-            switch_label: if failed { TRY_AGAIN.into() } else { SWITCH.into() },
-            can_switch: loaded && !self.busy() && self.changed() && self.pinned().is_none(),
+            switch_label: if failed {
+                TRY_AGAIN.into()
+            } else if self.waiting() || (!self.busy() && self.warning().is_some()) {
+                WITHOUT_HANDOFF.into()
+            } else {
+                SWITCH.into()
+            },
+            can_switch: if self.busy() {
+                self.waiting() && self.skip != Skip::Asked
+            } else {
+                loaded && self.changed() && self.pinned().is_none()
+            },
             busy: self.busy(),
         }
     }

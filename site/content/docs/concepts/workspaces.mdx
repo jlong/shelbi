@@ -307,6 +307,49 @@ are still there on disk; only the branch checkout changes. This keeps the
 on-machine cost of an issue switch small (one branch checkout, not a whole
 clone).
 
+## Switching a session's provider
+
+Every agent session names what it runs on in a chip at its top right
+(`Claude Code · Opus`). Choose it, the palette's **Switch Provider**, or Alt+S
+to move that session to another harness or model, for this session only or as
+the agent's new default.
+
+Shelbi waits for the session's turn to end, asks its agent to write a handoff,
+and starts the new session with that handoff in its prompt. The issue, its
+status, its branch and its uncommitted files stay as they are. If the new
+provider won't start, the previous one is put back and the message says which
+one is running.
+
+### When a session is out of usage
+
+An agent that has run out of usage can't write a handoff. Opening the dialog
+checks the live session, and when it is stopped at a usage limit the dialog
+says so, with the reset time when the provider gives one:
+
+```
+⚠ Claude Code is out of usage (resets 11pm), so alpha can't write a handoff.
+  The new session continues the issue from its branch and files, without this
+  conversation.
+
+                                    [ Cancel ]  [ Switch without handoff ]
+```
+
+**Switch without handoff** replaces the session at once, even in the middle of
+a turn. The new session is told there is no handoff and to read `git status`,
+`git diff` and the branch's log before it continues. A switched orchestrator
+starts from the board and the docs instead. Changing only the model of a Claude
+Code or OpenCode worker, or of a Codex orchestrator, still keeps the
+conversation.
+
+Shelbi recognizes the limit from what Claude Code and Codex show on screen, and
+from what OpenCode reports. For any other runner, or a session that is stuck for
+another reason, start the switch as usual: while it waits for the turn or the
+handoff, the same **Switch without handoff** button ends the wait. An
+auto-resume scheduled for the old session's reset is dropped with it.
+
+The [events log](/docs/concepts/events-log#provider-switches) records how each
+switch went.
+
 ## How a task completes
 
 A workspace reports issue completion by writing its issue id into a marker file

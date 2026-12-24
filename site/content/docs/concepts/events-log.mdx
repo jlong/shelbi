@@ -272,6 +272,27 @@ the sidebar shows those workspaces as `No update` with how long it has been, and
 an issue finished there isn't picked up. Here `workspaces=` and `active=` count
 only the workspaces named.
 
+### Provider switches
+
+[Switching a session's provider](/docs/concepts/workspaces#switching-a-sessions-provider)
+writes one line per step:
+
+```
+<rfc3339-timestamp> project=<name> orchestrator-switch result=<result> from=<runner>[/<model>] to=<runner>[/<model>] detail=<detail> scope=session|default
+<rfc3339-timestamp> project=<name> workspace=<name> agent-switch agent=<agent> result=<result> from=… to=… detail=<detail> scope=session|default
+```
+
+- `result=begin`, then `ok`, or `rolled-back` when the new provider didn't start
+  and the previous one was put back.
+- On `ok`, `detail=` says what became of the handoff: `written`,
+  `native-thread` (Codex kept its thread), `skipped-usage-limit` (the session was
+  out of usage), `skipped-by-user` (someone chose Switch without handoff),
+  `timeout`, `unconfirmed`, `send-failed` or `pane-not-alive`.
+- A workspace's switch also writes `waiting` (`detail=mid-turn`), `waited` when
+  the session ended (`session-exited`) or was replaced (`session-relaunched`)
+  during the wait, `still-busy` when the turn never ended, and `session-over`
+  when it finished its issue first.
+
 ### Zen and CI lines
 
 ```

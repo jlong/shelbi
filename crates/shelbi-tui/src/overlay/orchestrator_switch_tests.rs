@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{backend::TestBackend, Terminal};
+use shelbi_app::orchestrator_switch::{LimitFound, SessionCheck, SwitchRequest};
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_core::RunnerKind;
 use shelbi_proto::control::{SwitchPhase, SwitchScope, SwitchSession};
@@ -160,7 +161,7 @@ fn a_workers_dialog_switches_its_session_for_the_scope_chosen() {
         Ok(())
     });
     let target = Target::Workspace { workspace: "alpha".into(), agent: "developer".into(), task: "t-1".into() };
-    let mut d = SwitchDialog::with_target(PROJECT, target, Box::new(Inline), switcher, |p| {
+    let mut d = SwitchDialog::with_target(PROJECT, target, Box::new(Inline), switcher, answers(SessionCheck::default()).0, |p| {
         AgentsConfig::load(p).map_err(|e| e.to_string())
     });
     d.poll();
@@ -201,4 +202,115 @@ fn a_workers_dialog_switches_its_session_for_the_scope_chosen() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].session, SwitchSession::Workspace { workspace: "alpha".into() });
     assert_eq!(sent[0].scope, SwitchScope::Session);
+}
+
+type Asked = Arc<Mutex<Vec<SwitchRequest>>>;
+
+/// A daemon that sees `check`, and ends any wait it's asked to.
+fn answers(check: SessionCheck) -> (Asker, Asked) {
+    let asked: Asked = Arc::default();
+    let seen = asked.clone();
+    let asker: Asker = Arc::new(move |question| {
+        seen.lock().unwrap().push(question.request.clone());
+        match question.request {
+            SwitchRequest::Check { .. } => SwitchReply::Checked(check.clone()),
+            SwitchRequest::SkipHandoff { .. } => SwitchReply::Skipped(true),
+        }
+    });
+    (asker, asked)
+}
+
+fn alpha() -> (Target, SwitchSession) {
+    (
+        Target::Workspace { workspace: "alpha".into(), agent: "developer".into(), task: "t-1".into() },
+        SwitchSession::Workspace { workspace: "alpha".into() },
+    )
+}
+
+#[test]
+fn a_session_out_of_usage_is_warned_about_and_switched_without_a_handoff() {
+    let _home = home("limit");
+    let sent: Sent = Arc::default();
+    let seen = sent.clone();
+    let switcher: Switcher = Arc::new(move |job, _| {
+        seen.lock().unwrap().push(job.clone());
+        Ok(())
+    });
+    let limit = LimitFound { runner: "claude".into(), limit: None, resets: Some("11pm (America/New_York)".into()) };
+    let (asker, asked) = answers(SessionCheck { limit: Some(limit), ..Default::default() });
+    let (target, session) = alpha();
+    let mut d = SwitchDialog::with_target(PROJECT, target, Box::new(Inline), switcher, asker, |p| {
+        AgentsConfig::load(p).map_err(|e| e.to_string())
+    });
+    d.poll();
+    assert_eq!(*asked.lock().unwrap(), [SwitchRequest::Check { session }]);
+    key(&mut d, KeyCode::Right);
+    let screen = draw(&mut d);
+    for line in [
+        "⚠ Claude Code is out of usage (resets 11pm), so alpha can’t write a",
+        "  handoff. The new session continues the issue from its branch and",
+        "  files, without this conversation.",
+        "Switch without handoff",
+    ] {
+        assert!(screen.contains(line), "{line:?} in\n{screen}");
+    }
+    while d.focus != Item::Switch {
+        key(&mut d, KeyCode::Tab);
+    }
+    key(&mut d, KeyCode::Enter);
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].without_handoff);
+}
+
+#[test]
+fn a_running_switch_can_go_on_without_the_handoff() {
+    let _home = home("skip");
+    // The switch never finishes: it reported that it waits for the turn.
+    type Jobs = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+    struct Held(Jobs);
+    impl Worker for Held {
+        fn run(&self, job: Box<dyn FnOnce() + Send>) {
+            self.0.lock().unwrap().push(job);
+        }
+    }
+    let jobs = Jobs::default();
+    let run_jobs = |jobs: &Jobs| {
+        let taken = std::mem::take(&mut *jobs.lock().unwrap());
+        taken.into_iter().for_each(|job| job());
+    };
+    let (asker, asked) = answers(SessionCheck::default());
+    let (target, session) = alpha();
+    let switcher: Switcher = Arc::new(|_, _| Ok(()));
+    let mut d = SwitchDialog::with_target(PROJECT, target, Box::new(Held(jobs.clone())), switcher, asker, |p| {
+        AgentsConfig::load(p).map_err(|e| e.to_string())
+    });
+    run_jobs(&jobs);
+    d.poll();
+    key(&mut d, KeyCode::Right);
+    assert!(!draw(&mut d).contains('⚠'), "not out of usage: no warning");
+    while d.focus != Item::Switch {
+        key(&mut d, KeyCode::Tab);
+    }
+    key(&mut d, KeyCode::Enter);
+    d.tx.send(Done::Progress(SwitchPhase::Waiting.token())).unwrap();
+    d.poll();
+    let screen = draw(&mut d);
+    assert!(screen.contains("Waiting for its turn to end…") && screen.contains("Switch without handoff"), "{screen}");
+
+    // Enter again, by habit, isn't on that button.
+    jobs.lock().unwrap().clear();
+    key(&mut d, KeyCode::Enter);
+    assert!(jobs.lock().unwrap().is_empty() && d.state().busy());
+    let go = d.hits.iter().find(|(_, h)| *h == Hit::Item(Item::Switch)).map(|(r, _)| *r).expect("drawn");
+    d.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: go.x + 2,
+        row: go.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    run_jobs(&jobs);
+    d.poll();
+    assert_eq!(asked.lock().unwrap().last(), Some(&SwitchRequest::SkipHandoff { session }));
+    assert!(d.state().busy() && !d.state().model().can_switch, "asked once; the switch goes on");
 }

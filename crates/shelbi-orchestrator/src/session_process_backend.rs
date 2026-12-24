@@ -48,7 +48,7 @@ use shelbi_session::SpawnSpec;
 
 use crate::remote_session;
 use crate::session_backend::{
-    KillReason, SlotDeath,
+    KillReason, SlotDeath, SlotSession,
     injection_guard, InjectionGuard, Key, Liveness, RespawnOutcome, SessionBackend, SessionTarget,
     SlotInfo, TargetParts,
 };
@@ -550,6 +550,31 @@ impl SessionProcessBackend {
             .into_iter()
             .filter(|s| s.meta.name == name)
             .max_by(|a, b| a.meta.launched_at.cmp(&b.meta.launched_at))
+    }
+
+    /// See [`Backend::slot_session`](crate::session_backend::Backend::slot_session).
+    pub(crate) fn slot_session(&self, host: &Host, name: &str) -> SlotSession {
+        if host.is_ssh() {
+            return remote_session::slot_session(host, name);
+        }
+        match self.find_live(name) {
+            Some(session) => SlotSession::Live(session.short_id),
+            None => SlotSession::Gone,
+        }
+    }
+
+    /// See [`Backend::ended_since`](crate::session_backend::Backend::ended_since).
+    pub(crate) fn ended_since(&self, host: &Host, name: &str, since: chrono::DateTime<chrono::Utc>) -> bool {
+        if host.is_ssh() || self.find_live(name).is_some() {
+            return false;
+        }
+        // Its exit record, not a free lock: a session writes `meta.json` before
+        // it takes the lock.
+        self.newest_session(name).is_some_and(|session| {
+            session.exit_record().is_some()
+                && chrono::DateTime::parse_from_rfc3339(&session.meta.launched_at)
+                    .is_ok_and(|launched| launched.to_utc() >= since)
+        })
     }
 
     /// Note on the session `name` why it is being ended: the one a kill would

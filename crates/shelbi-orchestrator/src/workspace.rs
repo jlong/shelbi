@@ -2827,9 +2827,18 @@ pub fn resolve_session_launch(
     resolve_workspace_launch(project, workspace, agent, session.as_ref().or(task_override))
 }
 
-/// The prompt section carrying the handoff a switched-away session wrote
-/// for this one (`agent-provider-switcher`).
-fn session_handoff_section(text: &str) -> String {
+/// The prompt section carrying the handoff a switched-away session wrote for
+/// this one (`agent-provider-switcher`), or saying that it wrote none.
+fn session_handoff_section(
+    handoff: &shelbi_state::session_runner::WorkspaceHandoff,
+    checkout: &crate::branch::Checkout,
+    base: &str,
+) -> String {
+    use shelbi_state::session_runner::WorkspaceHandoff;
+    let text = match handoff {
+        WorkspaceHandoff::Written(text) => text,
+        WorkspaceHandoff::Missing => return missing_handoff_section(checkout, base),
+    };
     format!(
         "\n\n## Handoff from your previous session\n\n\
          This session replaces one that was switched to another provider or \
@@ -2839,12 +2848,38 @@ fn session_handoff_section(text: &str) -> String {
     )
 }
 
+/// [`session_handoff_section`] for a session switched away before it could
+/// write a handoff: it may have been stopped mid-turn, so what it did is only
+/// in the files it left.
+fn missing_handoff_section(checkout: &crate::branch::Checkout, base: &str) -> String {
+    let look = match checkout {
+        crate::branch::Checkout::NoGit => "look through the files in this folder that the issue is about".to_string(),
+        _ => format!(
+            "run `git status` and `git diff` for its uncommitted work, and `git log {base}..HEAD` for what it \
+             committed"
+        ),
+    };
+    format!(
+        "\n\n## No handoff from your previous session\n\n\
+         This session replaces one that was switched to another provider or \
+         model mid-task. It was stopped without writing a handoff, possibly in \
+         the middle of a change. Its files are as it left them. Before you \
+         continue, {look}. Keep that work and carry on from it; don't start \
+         over.\n"
+    )
+}
+
 /// Put back a handoff [`shelbi_state::session_runner::take_workspace_handoff`]
 /// claimed when the launch it was claimed for failed, so the next launch
 /// (a switch's rollback) still gets it. Best-effort.
-fn restore_session_handoff(project: &str, workspace: &str, task_id: &str, text: Option<&str>) {
-    if let Some(text) = text {
-        if let Err(error) = shelbi_state::session_runner::write_workspace_handoff(project, workspace, task_id, text) {
+fn restore_session_handoff(
+    project: &str,
+    workspace: &str,
+    task_id: &str,
+    handoff: Option<&shelbi_state::session_runner::WorkspaceHandoff>,
+) {
+    if let Some(handoff) = handoff {
+        if let Err(error) = shelbi_state::session_runner::write_workspace_handoff(project, workspace, task_id, handoff) {
             tracing::warn!(project, workspace, %error, "couldn't keep the session handoff for the next launch");
         }
     }
@@ -2992,14 +3027,14 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     //    by commit below.
     let review_slot = spec.project.effective_tags(spec.workspace).contains("review");
     let synced = match spec.checkout {
-        crate::branch::Checkout::Branch(branch) if review_slot => sync_review_worktree(
-            &host,
-            &machine,
-            &worktree,
-            branch,
-            spec.project.base_branch(),
-        )
-        .map(Some),
+        // The same session coming back (a provider switch, a stranded slot's
+        // resume) keeps the uncommitted files it had, on the commit they're on.
+        crate::branch::Checkout::Branch(branch) if review_slot => {
+            match (!spec.fresh_dispatch).then(|| commit_under_user_work(&host, &worktree)).flatten() {
+                Some(sha) => Ok(Some(sha)),
+                None => sync_review_worktree(&host, &machine, &worktree, branch, spec.project.base_branch()).map(Some),
+            }
+        }
         crate::branch::Checkout::Branch(branch) => sync_worktree(
             spec.project,
             &host,
@@ -3136,8 +3171,8 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     // review slot switched mid-review), spliced in last.
     let session_handoff =
         shelbi_state::session_runner::take_workspace_handoff(&spec.project.name, &spec.workspace.name, spec.task_id);
-    if let Some(text) = &session_handoff {
-        prompt.push_str(&session_handoff_section(text));
+    if let Some(handoff) = &session_handoff {
+        prompt.push_str(&session_handoff_section(handoff, spec.checkout, &handoff_base));
     }
     deploy_and_spawn(SpawnArgs {
         project: spec.project,
@@ -3155,7 +3190,7 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         prompt: &prompt,
     })
     .inspect_err(|_| {
-        restore_session_handoff(&spec.project.name, &spec.workspace.name, spec.task_id, session_handoff.as_deref())
+        restore_session_handoff(&spec.project.name, &spec.workspace.name, spec.task_id, session_handoff.as_ref())
     })?;
 
     Ok(addr)
@@ -3337,8 +3372,8 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
     // A provider switch's handoff from the session this one replaces.
     let session_handoff =
         shelbi_state::session_runner::take_workspace_handoff(&spec.project.name, &spec.workspace.name, spec.task_id);
-    if let Some(text) = &session_handoff {
-        prompt.push_str(&session_handoff_section(text));
+    if let Some(handoff) = &session_handoff {
+        prompt.push_str(&session_handoff_section(handoff, spec.checkout, &handoff_base));
     }
     deploy_and_spawn(SpawnArgs {
         project: spec.project,
@@ -3360,7 +3395,7 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
         prompt: &prompt,
     })
     .inspect_err(|_| {
-        restore_session_handoff(&spec.project.name, &spec.workspace.name, spec.task_id, session_handoff.as_deref())
+        restore_session_handoff(&spec.project.name, &spec.workspace.name, spec.task_id, session_handoff.as_ref())
     })?;
 
     Ok(addr)
@@ -8041,6 +8076,18 @@ fn sync_review_worktree(
     checkout_detached(host, &repo, &wt_str, worktree_exists, &target, default_branch)
 }
 
+/// The commit `worktree` is on when it holds uncommitted user work, else
+/// `None` (a clean worktree, or one that isn't there).
+fn commit_under_user_work(host: &Host, worktree: &std::path::Path) -> Option<String> {
+    let wt_str = worktree.to_string_lossy();
+    let status = shelbi_ssh::run_capture(host, ["git", "-C", &wt_str, "status", "--porcelain", "-z"]).ok()?;
+    if user_dirty_porcelain_lines(&status).is_empty() {
+        return None;
+    }
+    let head = shelbi_ssh::run_capture(host, ["git", "-C", &wt_str, "rev-parse", "HEAD"]).ok()?;
+    Some(head.trim().to_string())
+}
+
 /// The no-branch counterpart of [`sync_worktree`], for an issue whose workflow
 /// hands off a result (`produces: result`): put the worktree on the freshly
 /// fetched tip of `base` as a **detached HEAD** and return the commit.
@@ -10205,6 +10252,21 @@ transitions:
             "an unresolvable task must fall back to the project base branch"
         );
         assert_eq!(base, "main", "fixture project base is `main`");
+    }
+
+    #[test]
+    fn a_session_switched_without_a_handoff_is_told_to_look_at_its_files_first() {
+        use shelbi_state::session_runner::WorkspaceHandoff;
+        let branch = crate::branch::Checkout::Branch("shelbi/fix-login".into());
+        let text = session_handoff_section(&WorkspaceHandoff::Missing, &branch, "origin/main");
+        assert!(text.contains("## No handoff from your previous session"), "{text}");
+        for command in ["`git status`", "`git diff`", "`git log origin/main..HEAD`"] {
+            assert!(text.contains(command), "{command} in {text}");
+        }
+        let folder = session_handoff_section(&WorkspaceHandoff::Missing, &crate::branch::Checkout::NoGit, "main");
+        assert!(folder.contains("No handoff") && !folder.contains("git"), "{folder}");
+        let written = session_handoff_section(&WorkspaceHandoff::Written("Half done.\n".into()), &branch, "main");
+        assert!(written.contains("## Handoff from your previous session") && written.contains("Half done."), "{written}");
     }
 
     #[test]
@@ -17564,6 +17626,27 @@ mod sync_worktree_freshcut_tests {
         );
         verify_worktree_at_commit(&Host::Local, &wt, &served).unwrap();
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_review_session_coming_back_keeps_the_commit_its_uncommitted_files_are_on() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let (root, machine, _) = branch_in_use_fixture("review-dirty");
+        let wt = root.join("wt-review");
+        assert_eq!(commit_under_user_work(&Host::Local, &wt), None, "no worktree yet");
+        assert_git_ok(
+            &run_git_in(&machine, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), "main"]),
+            "review worktree",
+        );
+        std::fs::create_dir_all(wt.join(".shelbi")).unwrap();
+        std::fs::write(wt.join(".shelbi/review-path"), "/\n").unwrap();
+        assert_eq!(commit_under_user_work(&Host::Local, &wt), None, "Shelbi's own files don't count");
+        std::fs::write(wt.join("notes.txt"), "found a bug\n").unwrap();
+        assert_eq!(commit_under_user_work(&Host::Local, &wt), Some(rev_parse(&wt, "HEAD")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

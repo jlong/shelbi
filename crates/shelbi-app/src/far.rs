@@ -129,6 +129,10 @@ pub enum Request {
     /// ([`crate::changelog_storage`]): the hub where the project lives
     /// writes the block, sets the place up and moves the entries.
     Changelog(crate::changelog_storage::StorageRequest),
+    /// What Switch provider asks about a running session
+    /// ([`crate::orchestrator_switch::ask`]), which the hub where the project
+    /// lives reads and switches.
+    Switch(crate::orchestrator_switch::SwitchRequest),
 }
 
 /// The far daemon's answer to a [`Request`].
@@ -155,6 +159,7 @@ pub enum Reply {
     Docs(crate::docs::DocsReply),
     BoardRules(crate::settings::board_rules::RulesReply),
     Changelog(crate::changelog_storage::StorageReply),
+    Switch(crate::orchestrator_switch::SwitchReply),
 }
 
 /// The far paths a path Cmd+clicked in a far terminal may name: as

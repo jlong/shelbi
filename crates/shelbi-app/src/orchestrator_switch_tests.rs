@@ -62,6 +62,7 @@ fn a_switch_runs_once_reports_its_phases_and_closes() {
             runner: RunnerKind::Codex,
             model: Some("gpt-5".into()),
             scope: SwitchScope::Session,
+            without_handoff: false,
         }
     );
     assert!(state.busy() && state.begin().is_none(), "one at a time");
@@ -145,6 +146,7 @@ fn the_job_is_one_switch_write_to_the_projects_daemon() {
         runner: RunnerKind::OpenCode,
         model: None,
         scope: SwitchScope::AgentDefault,
+        without_handoff: false,
     };
     assert_eq!(
         job.write(),
@@ -153,6 +155,7 @@ fn the_job_is_one_switch_write_to_the_projects_daemon() {
             runner: "opencode".into(),
             model: None,
             scope: SwitchScope::AgentDefault,
+            without_handoff: false,
         }
     );
     let session = SwitchSession::Workspace { workspace: "alpha".into() };
@@ -162,6 +165,7 @@ fn the_job_is_one_switch_write_to_the_projects_daemon() {
         runner: RunnerKind::Claude,
         model: Some("sonnet".into()),
         scope: SwitchScope::Session,
+        without_handoff: true,
     };
     assert_eq!(
         job.write(),
@@ -170,6 +174,7 @@ fn the_job_is_one_switch_write_to_the_projects_daemon() {
             runner: "claude".into(),
             model: Some("sonnet".into()),
             scope: SwitchScope::Session,
+            without_handoff: true,
         }
     );
 }
@@ -339,4 +344,152 @@ fn the_waiting_phase_reads_as_waiting_for_the_turn() {
     state.begin().unwrap();
     state.progress(&SwitchPhase::Waiting.token());
     assert_eq!(state.model().progress.as_deref(), Some("Waiting for its turn to end…"));
+}
+
+// ---------------------------------------------------------------------------
+// Without a handoff
+
+fn out_of_usage(keeps: Option<RunnerKind>) -> SessionCheck {
+    SessionCheck {
+        limit: Some(LimitFound {
+            runner: "claude".into(),
+            limit: Some("weekly".into()),
+            resets: Some("11pm (America/New_York)".into()),
+        }),
+        keeps_conversation_on: keeps.map(|kind| kind.as_str().to_string()),
+        no_git: false,
+    }
+}
+
+/// Open `state` and answer its check with `seen`.
+fn opened(state: &mut SwitchState, seen: SessionCheck) {
+    state.open();
+    let question = state.check().expect("a check to ask");
+    assert_eq!(question.request, SwitchRequest::Check { session: state.target().session() });
+    state.answered(&question, SwitchReply::Checked(seen));
+    assert_eq!(state.check(), None, "asked once");
+}
+
+#[test]
+fn a_worker_out_of_usage_is_switched_without_a_handoff_after_a_warning() {
+    let _home = home("limit-worker");
+    let mut state = loaded_for(alpha());
+    opened(&mut state, out_of_usage(Some(RunnerKind::Claude)));
+    state.select_runner(RunnerKind::Codex);
+    let model = state.model();
+    assert_eq!(
+        model.warning.as_deref(),
+        Some(
+            "Claude Code is out of usage (resets 11pm), so alpha can’t write a handoff. The new session continues \
+             the issue from its branch and files, without this conversation."
+        )
+    );
+    assert_eq!(model.switch_label, WITHOUT_HANDOFF);
+    assert_eq!(model.body, "Other sessions keep running.");
+    let Some(Press::Switch(job)) = state.press() else { panic!("a switch to run") };
+    assert!(job.without_handoff);
+    assert_eq!(state.model().warning, None, "said before it runs");
+
+    // Another model of the same runner resumes the conversation.
+    let mut state = loaded_for(alpha());
+    opened(&mut state, out_of_usage(Some(RunnerKind::Claude)));
+    state.select_model(Some("haiku"));
+    assert!(state.warning().unwrap().ends_with(
+        "The new session keeps this conversation and continues the issue from its branch and files."
+    ));
+    let mut no_git = out_of_usage(None);
+    no_git.no_git = true;
+    no_git.limit.as_mut().unwrap().resets = None;
+    let mut state = loaded_for(alpha());
+    opened(&mut state, no_git);
+    assert_eq!(
+        state.warning().unwrap(),
+        "Claude Code is out of usage, so alpha can’t write a handoff. The new session continues the issue from its \
+         files, without this conversation."
+    );
+}
+
+#[test]
+fn an_orchestrator_out_of_usage_starts_again_from_the_board_and_docs() {
+    let _home = home("limit-orch");
+    let mut state = loaded();
+    opened(&mut state, out_of_usage(None));
+    state.select_runner(RunnerKind::Codex);
+    assert_eq!(
+        state.model().warning.as_deref(),
+        Some(
+            "Claude Code is out of usage (resets 11pm), so the orchestrator can’t write a handoff. The new session \
+             starts from the board and the docs instead."
+        )
+    );
+    // Its next opening looks again.
+    state.close();
+    state.open();
+    assert!(state.check().is_some() && state.warning().is_none());
+
+    // A Codex orchestrator staying on its own thread is never asked for one.
+    let mut state = loaded();
+    let mut seen = out_of_usage(Some(RunnerKind::Codex));
+    seen.limit.as_mut().unwrap().runner = "codex".into();
+    opened(&mut state, seen);
+    state.select_runner(RunnerKind::Codex);
+    assert_eq!(state.warning(), None);
+    state.select_runner(RunnerKind::OpenCode);
+    assert!(state.warning().unwrap().starts_with("Codex is out of usage"));
+}
+
+#[test]
+fn a_session_that_isnt_out_of_usage_or_cant_be_checked_switches_as_usual() {
+    let _home = home("limit-none");
+    for reply in [SwitchReply::Checked(SessionCheck::default()), SwitchReply::Failed("offline".into())] {
+        let mut state = loaded_for(alpha());
+        state.open();
+        let question = state.check().unwrap();
+        state.answered(&question, reply);
+        state.select_runner(RunnerKind::Codex);
+        let model = state.model();
+        assert_eq!((model.warning, model.error, model.switch_label.as_str()), (None, None, SWITCH));
+        assert!(!state.begin().unwrap().without_handoff);
+    }
+}
+
+#[test]
+fn a_running_switchs_wait_can_be_ended() {
+    let _home = home("skip");
+    let mut state = loaded_for(alpha());
+    state.open();
+    state.select_runner(RunnerKind::Codex);
+    assert!(matches!(state.press(), Some(Press::Switch(_))));
+    assert!(!state.model().can_switch && state.press().is_none(), "saving: nothing to end yet");
+
+    for phase in [SwitchPhase::Waiting, SwitchPhase::Handoff] {
+        state.progress(&phase.token());
+        let model = state.model();
+        assert_eq!((model.switch_label.as_str(), model.can_switch, model.busy), (WITHOUT_HANDOFF, true, true));
+    }
+    let Some(Press::Ask(question)) = state.press() else { panic!("a wait to end") };
+    let session = SwitchSession::Workspace { workspace: "alpha".into() };
+    assert_eq!(question.request, SwitchRequest::SkipHandoff { session });
+    assert!(!state.model().can_switch && state.press().is_none(), "asked once");
+
+    // An older daemon can't: the switch goes on waiting, and says why.
+    state.answered(&question, SwitchReply::Failed("a request this daemon can't read: unknown variant `switch`".into()));
+    let model = state.model();
+    assert_eq!(
+        model.error.as_deref(),
+        Some("Couldn’t go on without the handoff. The Shelbi running this project is too old for that. Update it.")
+    );
+    assert!(model.can_switch && model.busy);
+    state.progress(&SwitchPhase::Starting.token());
+    let model = state.model();
+    assert!(!model.can_switch && model.error.is_none());
+}
+
+/// The daemon and the client may be different versions, over a remote window.
+#[test]
+fn the_check_reads_an_answer_with_fields_missing() {
+    let reply: SwitchReply = serde_json::from_str(r#"{"checked":{"limit":{"runner":"codex"}}}"#).unwrap();
+    let SwitchReply::Checked(check) = reply else { panic!() };
+    assert_eq!(check.limit.unwrap(), LimitFound { runner: "codex".into(), ..Default::default() });
+    assert!(!check.no_git && check.keeps_conversation_on.is_none());
 }

@@ -542,6 +542,17 @@ pub(crate) fn set_test_snapshot(screen: Option<&str>) {
     TEST_SNAPSHOT.with(|c| *c.borrow_mut() = screen.map(str::to_string));
 }
 
+/// The session a slot runs ([`Backend::slot_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotSession {
+    /// A live one, by an id no other session (a relaunch included) has.
+    Live(String),
+    /// None is running.
+    Gone,
+    /// The slot's machine can't be asked right now.
+    Unknown,
+}
+
 /// How many consecutive polls a session must read as a not-listening zombie
 /// before [`Backend::reap_zombie_duplicates`] SIGTERMs it. Two consecutive
 /// wedged observations (a 10s window at the 5s poll cadence) rules out a
@@ -614,6 +625,20 @@ impl Backend {
             wedged_streak,
             REAP_WEDGED_THRESHOLD,
         )
+    }
+
+    /// Which session `target`'s slot runs right now, so a caller holding on to
+    /// one can tell when it ended or another took its place.
+    pub fn slot_session(&self, host: &Host, target: &SessionTarget) -> SlotSession {
+        self.0
+            .slot_session(host, &crate::session_process_backend::session_name(target))
+    }
+
+    /// Whether a session launched for `target` at or after `since` has already
+    /// ended (and none is live). Local only: a remote slot answers `false`.
+    pub fn ended_since(&self, host: &Host, target: &SessionTarget, since: chrono::DateTime<chrono::Utc>) -> bool {
+        self.0
+            .ended_since(host, &crate::session_process_backend::session_name(target), since)
     }
 
     /// Wait up to `limit` for `target`'s live session to bind its socket, so a

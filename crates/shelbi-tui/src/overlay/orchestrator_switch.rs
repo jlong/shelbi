@@ -23,7 +23,10 @@
 //! picker in place (or the Apply to choice), Enter or Space presses a
 //! button, opens a picker or flips Apply to, Esc
 //! closes an open picker or the dialog (not while a switch runs: it can't be
-//! called back). Model's "Custom model…" types a name (Enter keeps it, Esc
+//! called back). A session that is out of usage gets a ⚠ warning over the
+//! buttons and Switch without handoff in place of Switch & reload; a running
+//! switch offers that button too while it waits for a turn or a handoff.
+//! Model's "Custom model…" types a name (Enter keeps it, Esc
 //! cancels). Clicks press the buttons, open the pickers and choose their
 //! rows.
 //!
@@ -42,7 +45,7 @@ use ratatui::{
     Frame,
 };
 use shelbi_app::orchestrator_switch::{
-    self as model, SwitchJob, SwitchState, Target, HARNESS_LABEL, LOADING, MODEL_LABEL, SCOPE_LABEL,
+    self as model, Press, SwitchAsk, SwitchJob, SwitchReply, SwitchState, Target, HARNESS_LABEL, LOADING, MODEL_LABEL, SCOPE_LABEL,
 };
 use shelbi_proto::control::SwitchScope;
 use shelbi_app::view::OrchestratorSwitchModel;
@@ -77,6 +80,7 @@ enum Hit {
 /// A finished job.
 enum Done {
     Loaded(Result<AgentsConfig, String>),
+    Answered(SwitchAsk, SwitchReply),
     Progress(String),
     Switched(Result<(), String>),
 }
@@ -103,6 +107,9 @@ impl Worker for Threads {
 /// The switch itself, behind a seam so a test needn't reach a daemon.
 pub(crate) type Switcher = std::sync::Arc<dyn Fn(&SwitchJob, &mut dyn FnMut(&str)) -> Result<(), String> + Send + Sync>;
 
+/// Asks the daemon about the session ([`model::ask`]), behind the same seam.
+pub(crate) type Asker = std::sync::Arc<dyn Fn(&SwitchAsk) -> SwitchReply + Send + Sync>;
+
 /// What a key, click or poll asks of the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -122,6 +129,7 @@ pub struct SwitchDialog {
     custom: Option<String>,
     worker: Box<dyn Worker>,
     switcher: Switcher,
+    asker: Asker,
     tx: Sender<Done>,
     rx: Receiver<Done>,
     hits: Vec<(Rect, Hit)>,
@@ -137,7 +145,8 @@ impl SwitchDialog {
     /// The dialog for `target`'s session in `project`.
     pub fn for_target(project: &str, target: Target) -> SwitchDialog {
         let switcher: Switcher = std::sync::Arc::new(|job, progress| model::run(job, None, progress));
-        Self::with_target(project, target, Box::new(Threads), switcher, |p| {
+        let asker: Asker = std::sync::Arc::new(|question| model::ask(question, None));
+        Self::with_target(project, target, Box::new(Threads), switcher, asker, |p| {
             AgentsConfig::load(p).map_err(|e| e.to_string())
         })
     }
@@ -149,7 +158,8 @@ impl SwitchDialog {
         switcher: Switcher,
         load: impl FnOnce(&str) -> Result<AgentsConfig, String> + Send + 'static,
     ) -> SwitchDialog {
-        Self::with_target(project, Target::Orchestrator, worker, switcher, load)
+        let asker: Asker = std::sync::Arc::new(|_| SwitchReply::Failed("no daemon in this test".into()));
+        Self::with_target(project, Target::Orchestrator, worker, switcher, asker, load)
     }
 
     pub(crate) fn with_target(
@@ -157,6 +167,7 @@ impl SwitchDialog {
         target: Target,
         worker: Box<dyn Worker>,
         switcher: Switcher,
+        asker: Asker,
         load: impl FnOnce(&str) -> Result<AgentsConfig, String> + Send + 'static,
     ) -> SwitchDialog {
         let (tx, rx) = channel();
@@ -169,6 +180,7 @@ impl SwitchDialog {
             custom: None,
             worker,
             switcher,
+            asker,
             tx,
             rx,
             hits: Vec::new(),
@@ -178,6 +190,7 @@ impl SwitchDialog {
         dialog.worker.run(Box::new(move || {
             let _ = tx.send(Done::Loaded(load(&project)));
         }));
+        dialog.check();
         dialog
     }
 
@@ -212,6 +225,7 @@ impl SwitchDialog {
                         self.state.open();
                     }
                 }
+                Done::Answered(question, reply) => self.state.answered(&question, reply),
                 Done::Progress(line) => self.state.progress(&line),
                 Done::Switched(result) => {
                     let ok = result.is_ok();
@@ -221,6 +235,7 @@ impl SwitchDialog {
                         return (true, Step::Switched(line));
                     }
                     self.reload();
+                    self.check();
                     self.focus = Item::Cancel;
                 }
             }
@@ -234,6 +249,22 @@ impl SwitchDialog {
         let tx = self.tx.clone();
         self.worker.run(Box::new(move || {
             let _ = tx.send(Done::Loaded(AgentsConfig::load(&project).map_err(|e| e.to_string())));
+        }));
+    }
+
+    /// Look at the live session: is it out of usage?
+    fn check(&self) {
+        if let Some(question) = self.state.check() {
+            self.ask(question);
+        }
+    }
+
+    fn ask(&self, question: SwitchAsk) {
+        let tx = self.tx.clone();
+        let asker = self.asker.clone();
+        self.worker.run(Box::new(move || {
+            let reply = asker(&question);
+            let _ = tx.send(Done::Answered(question, reply));
         }));
     }
 
@@ -275,8 +306,15 @@ impl SwitchDialog {
                 self.state.close();
                 Step::Close
             }
-            Item::Switch => {
-                if let Some(job) = self.state.begin() {
+            Item::Switch => match self.state.press() {
+                None => Step::Stay,
+                Some(Press::Ask(question)) => {
+                    self.ask(question);
+                    Step::Stay
+                }
+                Some(Press::Switch(job)) => {
+                    // The button now ends the wait: a second Enter mustn't.
+                    self.focus = Item::Cancel;
                     let tx = self.tx.clone();
                     let switcher = self.switcher.clone();
                     self.worker.run(Box::new(move || {
@@ -286,9 +324,9 @@ impl SwitchDialog {
                         });
                         let _ = tx.send(Done::Switched(result));
                     }));
+                    Step::Stay
                 }
-                Step::Stay
-            }
+            },
         }
     }
 
@@ -513,6 +551,14 @@ impl SwitchDialog {
             }
         }
         rows.push((Line::default(), None));
+        if let Some(warning) = &m.warning {
+            let style = Style::default().fg(palette().yellow);
+            for (i, line) in wrap(warning, w.saturating_sub(2)).into_iter().enumerate() {
+                let mark = if i == 0 { "⚠ " } else { "  " };
+                rows.push((Line::from(Span::styled(format!("{mark}{line}"), style)), None));
+            }
+            rows.push((Line::default(), None));
+        }
         for line in wrap(&m.body, w) {
             rows.push((Line::from(Span::styled(line, Style::default().fg(palette().foreground))), None));
         }
