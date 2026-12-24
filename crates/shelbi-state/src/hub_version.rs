@@ -271,8 +271,7 @@ pub fn read_daemon_ack<R: Read>(stream: R) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::test_lock::SockGuard;
-    use std::io::{Read, Write};
-    use std::net::Shutdown;
+    use crate::test_support::ProbeDaemon;
 
     #[test]
     fn hello_round_trips_through_the_wire_line() {
@@ -335,23 +334,9 @@ mod tests {
         let sock = SockGuard::new("hello");
         let listener = UnixListener::bind(sock.path()).unwrap();
 
-        // A post-handshake daemon: waits for the empty connection's EOF,
-        // then answers with the hello. A pre-handshake daemon reads the same
-        // EOF and closes without writing.
-        let server = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            s1.read_to_end(&mut request).unwrap();
-            assert!(request.is_empty());
-            s1.write_all(DaemonHello::new("9.9.9").to_line().as_bytes())
-                .unwrap();
-            let _ = s1.shutdown(Shutdown::Both);
-            let (mut s2, _) = listener.accept().unwrap();
-            request.clear();
-            s2.read_to_end(&mut request).unwrap();
-            assert!(request.is_empty());
-            drop(s2);
-        });
+        // A post-handshake daemon, then one from before the handshake, which
+        // hangs up without a word.
+        let server = ProbeDaemon::serve(listener, vec![Some(DaemonHello::new("9.9.9")), None]);
 
         // The listener is a thread of this process, and a loaded machine can
         // take seconds to schedule it. The wait ends when the hello arrives,
@@ -370,7 +355,7 @@ mod tests {
             "a silent listener is a pre-handshake daemon"
         );
 
-        server.join().unwrap();
+        server.finish();
     }
 
     #[test]

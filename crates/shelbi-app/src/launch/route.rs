@@ -159,7 +159,7 @@ mod tests {
         // still a daemon, so still running.
         let answer = std::thread::spawn(move || {
             use std::io::Write;
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let _ = stream.write_all(b"ok\n");
         });
         assert_eq!(daemon_state(), Running);

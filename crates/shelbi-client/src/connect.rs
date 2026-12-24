@@ -502,7 +502,7 @@ fn read_session_hello<R: Read + ?Sized>(stream: &mut R) -> Result<(Vec<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shelbi_core::platform::ipc::UnixListener;
+    use shelbi_core::platform::ipc::{accept_within, UnixListener};
     use shelbi_proto::capability;
     use std::time::Instant;
 
@@ -517,7 +517,7 @@ mod tests {
         // Accept on a thread and hold the connection open without ever writing,
         // so the client's hello read has nothing to decode.
         let accepted = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept_within(&listener, Duration::from_secs(60)).unwrap();
             // Keep the accepted end alive (and silent) past the client's bound.
             std::thread::sleep(Duration::from_secs(2));
             drop(stream);

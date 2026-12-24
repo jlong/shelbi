@@ -5698,7 +5698,7 @@ mod tests {
         let listener = UnixListener::bind(&upstream_path).unwrap();
 
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let mut websocket = accept(stream).unwrap();
             let request = websocket.read().unwrap();
             let Message::Text(request) = request else {

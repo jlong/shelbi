@@ -441,7 +441,7 @@ mod tests {
         let (poll_notification_sent, wait_until_sent) = mpsc::channel();
 
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let mut websocket = accept(stream).unwrap();
 
             let initialize = read_json(&mut websocket);
@@ -586,7 +586,7 @@ mod tests {
         let (release_server, wait_for_release) = mpsc::channel();
 
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let mut websocket = accept(stream).unwrap();
             let initialize = read_json(&mut websocket);
             send_json(
@@ -656,7 +656,7 @@ mod tests {
         let (release_server, wait_for_release) = mpsc::channel();
 
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = shelbi_core::platform::ipc::accept_within(&listener, crate::TEST_WAIT).unwrap();
             let mut websocket = accept(stream).unwrap();
             let initialize = read_json(&mut websocket);
             send_json(

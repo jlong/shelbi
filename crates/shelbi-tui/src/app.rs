@@ -1762,9 +1762,8 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::ffi::OsString;
-    use std::io::{Read, Write};
-    use std::net::Shutdown;
     use shelbi_core::platform::ipc::UnixListener;
+    use shelbi_state::test_support::ProbeDaemon;
 
     use crate::test_support::ENV_LOCK as TEST_LOCK;
 
@@ -1788,25 +1787,6 @@ mod tests {
                 None => std::env::remove_var(self.key),
             }
         }
-    }
-
-    fn serve_probe_hellos(
-        listener: UnixListener,
-        hellos: Vec<shelbi_state::DaemonHello>,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            for hello in hellos {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                stream.read_to_end(&mut request).unwrap();
-                assert!(
-                    request.is_empty(),
-                    "version probes must negotiate with EOF, got {request:?}"
-                );
-                stream.write_all(hello.to_line().as_bytes()).unwrap();
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        })
     }
 
     fn fresh_home() -> std::path::PathBuf {
@@ -1928,11 +1908,11 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let _sock_env = EnvVarGuard::set("SHELBI_HUB_SOCK", &sock);
         let cli = env!("CARGO_PKG_VERSION");
-        let server = serve_probe_hellos(
+        let server = ProbeDaemon::serve(
             listener,
             vec![
-                shelbi_state::DaemonHello::new("0.1.0"),
-                shelbi_state::DaemonHello::new(cli),
+                Some(shelbi_state::DaemonHello::new("0.1.0")),
+                Some(shelbi_state::DaemonHello::new(cli)),
             ],
         );
 
@@ -1953,7 +1933,7 @@ mod tests {
             Some(format!("daemon {cli} · cli {cli}").as_str())
         );
 
-        server.join().unwrap();
+        server.finish();
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1970,7 +1950,7 @@ mod tests {
         let _sock_env = EnvVarGuard::set("SHELBI_HUB_SOCK", &sock);
         let mut hello = shelbi_state::DaemonHello::new(env!("CARGO_PKG_VERSION"));
         hello.protocol = shelbi_state::HUB_PROTOCOL_VERSION + 1;
-        let server = serve_probe_hellos(listener, vec![hello]);
+        let server = ProbeDaemon::serve(listener, vec![Some(hello)]);
 
         let mut app = App::new_sidebar("demo");
         app.refresh().unwrap();
@@ -1993,7 +1973,7 @@ mod tests {
         );
         assert!(line.contains("shelbi daemon restart"), "got: {line}");
 
-        server.join().unwrap();
+        server.finish();
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_dir_all(&home);
     }

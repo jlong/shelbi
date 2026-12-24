@@ -1,6 +1,15 @@
 //! Helpers for tests in this crate and its consumers (`test-support`).
 
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use shelbi_core::platform::ipc::{until_ready, UnixListener};
+
+use crate::DaemonHello;
 
 /// Write `body` to `path` as an executable (0755) stub a test is about to
 /// run, without ever holding the stub open for writing in this process.
@@ -37,7 +46,7 @@ pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
 #[cfg(unix)]
 pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     let path = path.as_ref();
@@ -248,4 +257,127 @@ pub fn issue_file(id: &str, column: &str) -> crate::IssueFile {
     ))
     .expect("issue fixture parses");
     crate::IssueFile { task, body: String::new(), tracker_assignees: Vec::new(), home: crate::IssueHome::Local }
+}
+
+/// A stand-in hub daemon: it answers version probes, one connection each, and
+/// nothing else.
+///
+/// It can't hang the test that runs it. [`finish`](Self::finish) ends it, and
+/// so does dropping it, as a failing test does. Until then it waits
+/// [`TEST_WAIT`](crate::TEST_WAIT) at most.
+pub struct ProbeDaemon {
+    client_done: Arc<AtomicBool>,
+    served: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl ProbeDaemon {
+    /// Answer one probe with each of `hellos`, in order. `None` hangs up without
+    /// an answer, as a daemon from before the handshake does.
+    pub fn serve(listener: UnixListener, hellos: Vec<Option<DaemonHello>>) -> Self {
+        let client_done = Arc::new(AtomicBool::new(false));
+        let done = client_done.clone();
+        let served = std::thread::spawn(move || {
+            let deadline = Instant::now() + crate::TEST_WAIT;
+            let count = hellos.len();
+            hellos.into_iter().enumerate().try_for_each(|(n, hello)| {
+                answer_probe(&listener, hello, &done, deadline)
+                    .map_err(|why| format!("probe {} of {count}: {why}", n + 1))
+            })
+        });
+        ProbeDaemon { client_done, served: Some(served) }
+    }
+
+    /// Check that every probe came and was answered. Call it once the code under
+    /// test is done probing: a probe that hasn't connected by now never will, so
+    /// a missing one fails at once.
+    #[track_caller]
+    pub fn finish(mut self) {
+        self.client_done.store(true, Ordering::SeqCst);
+        if let Err(why) = self.served.take().unwrap().join().unwrap() {
+            panic!("the stand-in daemon wasn't probed as expected: {why}");
+        }
+    }
+}
+
+impl Drop for ProbeDaemon {
+    fn drop(&mut self) {
+        self.client_done.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Both steps poll. A blocked `accept` can't be told that the client is done,
+/// and on Windows a blocked read can miss the probe's half-close for good (see
+/// [`PeerReader`](shelbi_core::platform::ipc::PeerReader)).
+fn answer_probe(
+    listener: &UnixListener,
+    hello: Option<DaemonHello>,
+    client_done: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), String> {
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let accepted = until_ready(Some(deadline), || {
+        // Read before the accept: a client that was done by then has already
+        // connected if it ever will.
+        let done = client_done.load(Ordering::SeqCst);
+        match listener.accept() {
+            Err(e) if done && e.kind() == ErrorKind::WouldBlock => Err(ErrorKind::NotConnected.into()),
+            other => other,
+        }
+    });
+    let (mut stream, _) = accepted.map_err(|e| match e.kind() {
+        ErrorKind::NotConnected => "the client finished without connecting".to_string(),
+        ErrorKind::TimedOut => format!("nobody connected within {:?}", crate::TEST_WAIT),
+        _ => format!("accept failed: {e}"),
+    })?;
+
+    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+    match until_ready(Some(deadline), || stream.read(&mut [0u8; 64])) {
+        Ok(0) => {}
+        Ok(_) => return Err("the client sent something; a probe only half-closes".into()),
+        Err(e) => return Err(format!("it connected but never half-closed: {e}")),
+    }
+    let Some(hello) = hello else { return Ok(()) };
+    stream
+        .write_all(hello.to_line().as_bytes())
+        .map_err(|e| format!("the client left before its answer: {e}"))
+}
+
+#[cfg(test)]
+mod probe_daemon_tests {
+    use super::*;
+    use shelbi_core::platform::ipc::UnixStream;
+
+    fn listening(tag: &str) -> (PathBuf, UnixListener) {
+        let sock = std::env::temp_dir().join(format!("shb-pd-{tag}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        (sock, listener)
+    }
+
+    fn failure(daemon: ProbeDaemon) -> String {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| daemon.finish())).unwrap_err();
+        *panic.downcast::<String>().unwrap()
+    }
+
+    #[test]
+    fn a_probe_that_never_connects_fails_at_once_and_says_so() {
+        let (sock, listener) = listening("none");
+        let daemon = ProbeDaemon::serve(listener, vec![Some(DaemonHello::new("0.1.0"))]);
+        let began = Instant::now();
+        let why = failure(daemon);
+        let _ = std::fs::remove_file(&sock);
+        assert!(why.contains("probe 1 of 1: the client finished without connecting"), "{why}");
+        assert!(began.elapsed() < crate::TEST_WAIT / 2, "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_client_that_sends_a_frame_is_not_a_probe() {
+        let (sock, listener) = listening("frame");
+        let daemon = ProbeDaemon::serve(listener, vec![None]);
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client.write_all(b"{}\n").unwrap();
+        let why = failure(daemon);
+        let _ = std::fs::remove_file(&sock);
+        assert!(why.contains("the client sent something"), "{why}");
+    }
 }

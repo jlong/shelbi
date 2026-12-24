@@ -18,7 +18,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use shelbi_client::{Connection, SessionEvent};
-use shelbi_core::platform::{self, ipc::{UnixListener, UnixStream}};
+use shelbi_core::platform::{self, ipc::{accept_within, UnixListener, UnixStream}};
 use shelbi_proto::{
     capability, decode_any, AnyFrame, ExtFrame, Frame, Hello, PROTOCOL_VERSION,
 };
@@ -32,6 +32,8 @@ use shelbi_session::{layout::SessionPaths, RunArgs};
 /// positive wait polls for the expected state up to this bound and reports what
 /// it actually saw on timeout, rather than sleeping a fixed amount and hoping.
 const DEADLINE: Duration = Duration::from_secs(10);
+/// How long a stand-in server waits for its client. It ends as soon as one connects.
+const TEST_WAIT: Duration = Duration::from_secs(60);
 
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -766,7 +768,7 @@ fn client_falls_back_to_core_when_a_capability_was_not_announced() {
     let sock = dir.path().join("mock.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_within(&listener, TEST_WAIT).unwrap();
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         let mut buf = Vec::new();
         // Read the client hello.
@@ -968,7 +970,7 @@ fn an_old_session_without_cwd_falls_back_to_its_spawn_dir() {
     let sock = dir.path().join("old.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_within(&listener, TEST_WAIT).unwrap();
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         let mut buf = Vec::new();
         assert!(matches!(read_any(&mut stream, &mut buf), Some(AnyFrame::Core(Frame::Hello(_)))));
