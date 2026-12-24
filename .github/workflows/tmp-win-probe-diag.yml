@@ -1,0 +1,18 @@
+name: tmp-win-probe-diag
+on:
+  push:
+    branches: [jlong/kanban-daemon-test-hang-diag]
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          save-if: false
+      - run: cargo test -p shelbi-core --test diag_probe -- --nocapture
+        env:
+          DIAG_SECS: "240"
