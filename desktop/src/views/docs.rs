@@ -253,6 +253,8 @@ pub struct DocsView {
     last_active: Option<Instant>,
     /// The link, for its subscription; `None` in a test.
     handle: Option<ProjectHandle>,
+    /// Its images, when it's on another machine.
+    pub(super) far: Option<crate::far_files::Using>,
     /// The selected row's chip sliding between rows: the main sidebar's
     /// slide ([`SlideTrack`]), measured over the tree's rows.
     track: SharedTrack,
@@ -299,9 +301,10 @@ impl DocsView {
     ) -> Self {
         #[cfg(any(test, feature = "visual-check"))]
         if let Some(ports) = cx.try_global::<DocsPorts>().cloned() {
-            let mut view = Self::with_ask(ports.ask, ports.store, true, window, cx);
+            let mut view = Self::with_ask(ports.ask, ports.store, !handle.link.is_remote(), window, cx);
             view.tree.set_expanded(expanded);
             view.open = open;
+            view.far = crate::far_files::using(&handle.link, cx);
             return view;
         }
         let link = handle.link.clone();
@@ -313,6 +316,7 @@ impl DocsView {
         let store: Store = Arc::new(handle.clone());
         let mut view = Self::with_ask(ask, store, !handle.link.is_remote(), window, cx);
         view.handle = Some(handle.clone());
+        view.far = crate::far_files::using(&handle.link, cx);
         view.tree.set_expanded(expanded);
         view.open = open;
         view
@@ -372,6 +376,7 @@ impl DocsView {
             live: None,
             last_active: None,
             handle: None,
+            far: None,
             track: SlideTrack::shared(),
             folds: Folds::default(),
             chip_filter: String::new(),
@@ -479,10 +484,18 @@ impl DocsView {
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = !self.shown;
         self.shown = true;
+        self.recheck_images(cx);
         if first {
             self.follow(window, cx);
         }
         self.reload(window, cx);
+    }
+
+    /// Ask a far project's machine about its images again as they're drawn.
+    fn recheck_images(&self, cx: &mut Context<Self>) {
+        if let Some(far) = &self.far {
+            crate::far_files::recheck(far.project(), cx);
+        }
     }
 
     /// The Documentation is no longer shown: stop following the hub.
@@ -571,6 +584,11 @@ impl DocsView {
                     }
                 }
             }
+        }
+        // An image may have changed with it, or only now be one the saved
+        // document has.
+        if tree {
+            self.recheck_images(cx);
         }
         if status {
             self.read_status(window, cx);

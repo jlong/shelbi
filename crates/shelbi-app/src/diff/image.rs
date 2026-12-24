@@ -182,7 +182,7 @@ impl<'de> Deserialize<'de> for ImageBytes {
 }
 
 /// `n` bytes, as a label has it.
-fn file_size(n: usize) -> String {
+pub(crate) fn file_size(n: usize) -> String {
     match n {
         0..=1023 => format!("{n} B"),
         1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.0),

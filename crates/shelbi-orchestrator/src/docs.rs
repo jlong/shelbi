@@ -616,6 +616,21 @@ pub fn answer(project: &str, req: DocsRequest) -> DocsReply {
     answer_for(&svc, source_kind, Some(project), req)
 }
 
+/// The folder `project`'s docs are in here, and the text of its document
+/// `path`: what an image the document shows is found by
+/// ([`shelbi_app::far_files`]).
+pub(crate) fn document(project: &str, path: &str) -> Result<(PathBuf, String), String> {
+    match service(project, Need::Docs)? {
+        Found::Running(svc) => {
+            let text = svc.read(path).map_err(|e| e.to_string())?;
+            Ok((svc.root().to_path_buf(), text))
+        }
+        Found::None => Err(format!("project `{project}` has no docs yet")),
+        Found::Starting(_) => Err("the docs are still being opened".to_string()),
+        Found::Failed(failed) => Err(failed.why),
+    }
+}
+
 /// The answer to `req` while the docs' service starts: a status that says so,
 /// for the requests answered with one, else a failure that does.
 fn starting_reply(req: &DocsRequest, starting: &Starting) -> DocsReply {
@@ -1404,6 +1419,35 @@ pub(crate) mod tests {
         match answer("demo", DocsRequest::Read { path: "Plans/plan.md".into(), section: Some("## Goals".into()) }) {
             DocsReply::Doc { content, .. } => assert!(content.contains("Ship it.") && content.contains("Soon."), "{content}"),
             other => panic!("{other:?}"),
+        }
+        // An image in it, for a window on another machine: read from beside
+        // the document as it's saved, and nothing outside the docs.
+        {
+            use shelbi_app::far::{Reply, Request};
+            use shelbi_app::far_files::{FileRef, FileRefusal, FileReply, FileRequest};
+            let docs = home.join("projects/demo/docs");
+            std::fs::write(docs.join("Plans/shot.png"), b"picture").unwrap();
+            std::fs::write(home.join("secret.png"), b"secret").unwrap();
+            let up = "../../../../secret.png";
+            assert!(docs.join("Plans").join(up).is_file());
+            let text = format!("![Shot](shot.png)\n\n![Out]({up})");
+            let append = DocsRequest::Append { path: "Plans/plan.md".into(), content: text, section: None, by: Author::Person };
+            assert_eq!(answer("demo", append), DocsReply::Done);
+            let ask = |doc: &str, url: &str| {
+                let file = FileRef::DocsImage { doc: doc.into(), url: url.into() };
+                match crate::far::answer("demo", Request::File(FileRequest { file, have: None, at: 0 })) {
+                    Reply::File(reply) => reply,
+                    other => panic!("{other:?}"),
+                }
+            };
+            match ask("Plans/plan.md", "shot.png") {
+                FileReply::Piece { bytes, .. } => assert_eq!(bytes.0, b"picture"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(ask("Plans/plan.md", up), FileReply::Refused(FileRefusal::Outside));
+            assert_eq!(ask("Plans/plan.md", "other.png"), FileReply::Refused(FileRefusal::NotReferred));
+            assert!(matches!(ask("../demo.yaml", "shot.png"), FileReply::Refused(FileRefusal::Failed(_))));
+            std::fs::remove_file(docs.join("Plans/shot.png")).unwrap();
         }
         match answer("demo", DocsRequest::Tree { path: None }) {
             DocsReply::Tree(nodes) => {

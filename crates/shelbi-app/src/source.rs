@@ -353,6 +353,10 @@ pub struct ProjectLink {
     relay: Option<Arc<dyn remote::RelayLink>>,
 }
 
+/// Asks the far daemon one request ([`ProjectLink::far_talk`]).
+pub(crate) type FarAsk<'a> =
+    dyn FnMut(&crate::far::Request) -> Result<crate::far::Reply, shelbi_client::ClientError> + 'a;
+
 impl fmt::Debug for ProjectLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProjectLink").field("key", &self.key).finish_non_exhaustive()
@@ -382,16 +386,21 @@ impl ProjectLink {
 
     /// A `control` client on the far daemon, for a remote link.
     fn far_control(relay: &dyn remote::RelayLink, project: &str) -> Result<shelbi_client::ControlClient, ExecError> {
+        Self::far_client(relay, project).map_err(|e| ExecError::Backend(format!("{}: {e}", relay.host())))
+    }
+
+    /// [`Self::far_control`], with the client's own error.
+    fn far_client(
+        relay: &dyn remote::RelayLink,
+        project: &str,
+    ) -> Result<shelbi_client::ControlClient, shelbi_client::ClientError> {
         use shelbi_client::transport::Transport;
-        let failed = |e: shelbi_client::ClientError| ExecError::Backend(format!("{}: {e}", relay.host()));
-        let stream = relay
-            .open_service(shelbi_proto::RelayService::Control {
-                project: project.to_string(),
-            })
-            .map_err(failed)?;
-        let (reader, writer, _shutdown) = Box::new(stream).split().map_err(failed)?;
+        let stream = relay.open_service(shelbi_proto::RelayService::Control {
+            project: project.to_string(),
+        })?;
+        let (reader, writer, _shutdown) = Box::new(stream).split()?;
         let reader: Box<dyn std::io::Read + Send> = reader;
-        shelbi_client::ControlClient::over(reader, writer, shelbi_state::CLIENT_VERSION).map_err(failed)
+        shelbi_client::ControlClient::over(reader, writer, shelbi_state::CLIENT_VERSION)
     }
 
     /// Run one request on a remote project's far daemon. One that is on its way
@@ -597,6 +606,48 @@ impl ProjectLink {
         })
         .map_err(|e| e.to_string())?;
         serde_json::from_value(body).map_err(|e| format!("{host} answered something this build can't read: {e}"))
+    }
+
+    /// Run `talk` with a way to ask the far daemon one request after another
+    /// on a single connection, for a remote project: a file in pieces
+    /// ([`crate::far_files`]). It keeps the client's own error, which says
+    /// whether the daemon refused or the connection went. A daemon on its way
+    /// out runs nothing, so `talk` starts again on the one that replaces it.
+    /// Blocking.
+    pub(crate) fn far_talk<T>(
+        &self,
+        mut talk: impl FnMut(&mut FarAsk<'_>) -> Result<T, shelbi_client::ClientError>,
+    ) -> Result<T, shelbi_client::ClientError> {
+        use shelbi_client::ClientError;
+        use shelbi_proto::control::{AppRequest, MutationError};
+        let relay = self
+            .relay
+            .as_ref()
+            .ok_or_else(|| ClientError::Relay("not a project on another machine".into()))?;
+        let bad = |e: serde_json::Error| ClientError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        shelbi_client::retry_through_drain(
+            shelbi_state::DAEMON_RESTART_WINDOW,
+            || Self::far_client(&**relay, &self.key.name),
+            |client| {
+                let mut request_id = 0;
+                talk(&mut |request| {
+                    request_id += 1;
+                    let body = client.app_request(&AppRequest {
+                        request_id,
+                        project: self.key.name.clone(),
+                        body: serde_json::to_value(request).map_err(bad)?,
+                    })?;
+                    serde_json::from_value(body).map_err(bad)
+                })
+            },
+            |e| matches!(e, ClientError::Mutation(MutationError::ShuttingDown)),
+        )
+    }
+
+    /// Whether the far machine can be asked now: always for a project on
+    /// this one.
+    pub fn is_up(&self) -> bool {
+        self.relay.as_ref().is_none_or(|relay| relay.is_reachable())
     }
 
     /// Save `bytes` as `file` in a fresh directory under the far machine's

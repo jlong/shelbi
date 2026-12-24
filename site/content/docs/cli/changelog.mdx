@@ -158,8 +158,13 @@ column (never larger than the image), its alt text as the caption, and lists
 the attachments with their sizes; clicking one opens it with the system's
 default app. The TUI shows `[image: <alt>]` where an image sits and an
 **Attachments** list; `Tab` reaches each file and `Enter` opens it. An image
-whose file is missing shows its alt text instead, and so does a project in a
-window on another machine, whose files can't be read from yours.
+whose file is missing shows its alt text instead.
+
+In a desktop window on another machine's project, each image is copied from that
+machine when it comes into view, up to 10 MB, and an attachment is copied when
+you click it, then opened. An image that can't be shown says why in its place: the file is
+missing, it's too large, the connection dropped (it loads when the connection
+is back), or Shelbi needs updating on that machine.
 
 ## Links
 

@@ -73,6 +73,23 @@ pub struct FarAsked {
     pub editors: Vec<(String, PathBuf, Vec<String>)>,
     /// The projects the far daemon was asked to quit, in order.
     pub quits: Vec<String>,
+    /// A far Shelbi from before it could send files.
+    pub no_files: bool,
+    /// Its connection goes as it's asked for a file.
+    pub cut_files: bool,
+    /// The folder the far project's docs are in.
+    pub docs: Option<PathBuf>,
+}
+
+impl FarAsked {
+    /// The pieces of files asked for, in order.
+    pub fn files(&self) -> Vec<shelbi_app::far_files::FileRequest> {
+        let file = |r: &shelbi_app::far::Request| match r {
+            shelbi_app::far::Request::File(file) => Some(file.clone()),
+            _ => None,
+        };
+        self.requests.iter().filter_map(file).collect()
+    }
 }
 
 pub struct FarHost {
@@ -779,10 +796,35 @@ fn serve_connection(mut stream: UnixStream, took: &Took, subscribers: &Arc<Mutex
             ClientMsg::AppRequest(req) => {
                 let request: shelbi_app::far::Request = serde_json::from_value(req.body).unwrap();
                 took.asked.lock().unwrap().requests.push(request.clone());
-                let reply = shelbi_orchestrator::far::answer_with(&took.services, &req.project, request);
-                Some(ServerMsg::Reply {
-                    request_id: req.request_id,
-                    body: serde_json::to_value(reply).unwrap(),
+                let (no_files, docs) = {
+                    let asked = took.asked.lock().unwrap();
+                    if asked.cut_files && matches!(request, shelbi_app::far::Request::File(_)) {
+                        return;
+                    }
+                    (asked.no_files, asked.docs.clone())
+                };
+                use shelbi_app::far::{Reply, Request};
+                let reply = match (request, docs) {
+                    // As the real daemon refuses a request from a newer client.
+                    (Request::File(_), _) if no_files => Err(MutationError::Backend {
+                        message: "a request this daemon can't read: unknown variant `file`, expected one of `docs`".into(),
+                    }),
+                    // The docs' service needs a repository: its folder stands in.
+                    (Request::File(file), Some(root)) => {
+                        let read = |doc: &str| {
+                            let text = std::fs::read_to_string(root.join(doc)).map_err(|e| e.to_string())?;
+                            Ok((root.clone(), text))
+                        };
+                        Ok(Reply::File(shelbi_app::far_files::answer(&req.project, &file, &read)))
+                    }
+                    (request, _) => Ok(shelbi_orchestrator::far::answer_with(&took.services, &req.project, request)),
+                };
+                Some(match reply {
+                    Ok(reply) => ServerMsg::Reply {
+                        request_id: req.request_id,
+                        body: serde_json::to_value(reply).unwrap(),
+                    },
+                    Err(error) => ServerMsg::Failed { request_id: req.request_id, error },
                 })
             }
             _ => None,

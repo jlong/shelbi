@@ -252,10 +252,15 @@ pub fn render<H: OverlayHost>(
         (Some(t), None) => (target, t),
         (None, _) => (target, 1.0),
     };
-    let picture = match &image.source {
+    // A remote project's image is drawn from its copy here.
+    let source = match crate::views::markdown::load(&image.source, win, cx) {
+        crate::views::markdown::Loaded::Image(here, _) => here,
+        _ => image.source.clone(),
+    };
+    let picture = match &source {
         ImageSource::File(path) => Some(img(path.clone())),
         ImageSource::Web(url) => Some(img(SharedUri::from(url.clone()))),
-        ImageSource::Missing(_) | ImageSource::Unavailable => None,
+        ImageSource::Missing(_) | ImageSource::Far(_) | ImageSource::Unavailable => None,
     };
     let frame = div()
         .id("lightbox-image")
@@ -270,7 +275,7 @@ pub fn render<H: OverlayHost>(
         .shadow(style::dialog_shadow(theme))
         .children(picture.map(|p| p.size_full()))
         .on_mouse_down(MouseButton::Left, close_on_press(cx))
-        .on_mouse_down(MouseButton::Right, menu_on_press(image.source.clone(), cx));
+        .on_mouse_down(MouseButton::Right, menu_on_press(source, cx));
     // The button rides the image's corner as it grows; a sibling of the
     // image, so the image's rounded clip doesn't cut it off.
     let (dx, dy) = close_offset(target.size, window, captioned);

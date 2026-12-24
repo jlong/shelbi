@@ -5524,6 +5524,7 @@ impl ShelbiWindow {
                     }
                     View::Changelog => {
                         self.ensure_changelog(window, cx);
+                        crate::far_files::recheck(self.project_handle.link.key(), cx);
                     }
                     View::Docs => {
                         let docs = self.ensure_docs(window, cx);
@@ -11495,6 +11496,10 @@ mod fold_tests;
 #[cfg(test)]
 #[path = "app_remote_tests.rs"]
 mod remote_tests;
+
+#[cfg(test)]
+#[path = "app_far_files_tests.rs"]
+mod far_files_tests;
 
 #[cfg(test)]
 #[path = "app_onboarding_tests.rs"]

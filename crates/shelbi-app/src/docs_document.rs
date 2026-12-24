@@ -23,6 +23,8 @@ use chrono::{DateTime, Utc};
 
 use crate::changelog::ImageSource;
 use crate::docs::{Author, DocsCommit};
+use crate::far_files::{FarFile, FileRef};
+use crate::source::ProjectKey;
 
 /// How long the typing has to pause before the document saves.
 pub const SAVE_AFTER: Duration = Duration::from_millis(600);
@@ -267,11 +269,14 @@ impl Updated {
 
 /// Where an open document's images (`![alt](src)`) are read from: the docs
 /// space's folder on this machine (`None` when the space is on another
-/// one) and the document's path in it.
+/// one, or isn't known yet) and the document's path in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageBase {
     pub root: Option<PathBuf>,
     pub doc: String,
+    /// The project, when it's on another machine: its images are copied from
+    /// there ([`crate::far_files`]).
+    pub far: Option<ProjectKey>,
 }
 
 impl ImageBase {
@@ -282,8 +287,9 @@ impl ImageBase {
     /// out of it), or failing that against the space's root, so
     /// `assets/a.png` from `Plans/foo.md` finds `Plans/assets/a.png` or
     /// `assets/a.png`. Percent escapes (`%20`) are read. A file that isn't
-    /// there is [`ImageSource::Missing`] (at the document-relative path), and
-    /// anything local on a space this machine can't read is
+    /// there is [`ImageSource::Missing`] (at the document-relative path). On a
+    /// far project all of that happens there: the source is
+    /// [`ImageSource::Far`]. With neither, it's
     /// [`ImageSource::Unavailable`].
     pub fn source(&self, url: &str) -> ImageSource {
         let url = url.trim();
@@ -291,7 +297,13 @@ impl ImageBase {
             return ImageSource::Web(url.to_string());
         }
         let Some(root) = &self.root else {
-            return ImageSource::Unavailable;
+            return match &self.far {
+                Some(project) => ImageSource::Far(FarFile {
+                    project: project.clone(),
+                    file: FileRef::DocsImage { doc: self.doc.clone(), url: url.to_string() },
+                }),
+                None => ImageSource::Unavailable,
+            };
         };
         let raw = url.strip_prefix("file://").unwrap_or(url);
         let raw = raw.split(['#', '?']).next().unwrap_or(raw);
@@ -321,7 +333,7 @@ impl ImageBase {
 }
 
 /// `path` with its `.` and `..` parts worked out (no file system lookups).
-fn normalized(path: &Path) -> PathBuf {
+pub(crate) fn normalized(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -536,6 +548,7 @@ mod tests {
             std::fs::write(&p, b"png").unwrap();
         }
         let base = ImageBase {
+            far: None,
             root: Some(root.clone()),
             doc: "Plans/foo.md".into(),
         };
@@ -558,9 +571,15 @@ mod tests {
         assert_eq!(base.source(" https://x.dev/a.png "), ImageSource::Web("https://x.dev/a.png".into()));
         // Missing: the path it would have had beside the document.
         assert_eq!(base.source("gone.png"), ImageSource::Missing(root.join("Plans/gone.png")));
-        // A space on another machine: only web images.
-        let far = ImageBase { root: None, doc: "Plans/foo.md".into() };
+        // A space that can't be read from here: only web images.
+        let far = ImageBase { root: None, doc: "Plans/foo.md".into(), far: None };
         assert_eq!(far.source("assets/near.png"), ImageSource::Unavailable);
+        assert_eq!(far.source("https://x.dev/a.png"), ImageSource::Web("https://x.dev/a.png".into()));
+        // Known to be another machine's: asked for there, as written.
+        let project = ProjectKey::remote("devbox", "demo");
+        let far = ImageBase { far: Some(project.clone()), ..far };
+        let file = FileRef::DocsImage { doc: "Plans/foo.md".into(), url: "assets/near.png".into() };
+        assert_eq!(far.source(" assets/near.png"), ImageSource::Far(FarFile { project, file }));
         assert_eq!(far.source("https://x.dev/a.png"), ImageSource::Web("https://x.dev/a.png".into()));
     }
 }

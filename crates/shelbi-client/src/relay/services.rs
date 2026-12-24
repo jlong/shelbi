@@ -394,8 +394,9 @@ fn private_dir_builder() -> std::fs::DirBuilder {
     builder
 }
 
-/// A fresh, private directory under `root` for one dropped file.
-fn fresh_put_dir(root: &std::path::Path) -> io::Result<std::path::PathBuf> {
+/// A fresh, private directory under `root` for files from another machine, its
+/// name starting with `prefix`.
+pub fn fresh_private_dir(root: &std::path::Path, prefix: &str) -> io::Result<std::path::PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     private_dir_builder().recursive(true).create(root)?;
@@ -404,7 +405,7 @@ fn fresh_put_dir(root: &std::path::Path) -> io::Result<std::path::PathBuf> {
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let dir = root.join(format!(
-        "{:x}-{:x}-{}",
+        "{prefix}{:x}-{:x}-{}",
         std::process::id(),
         nanos,
         SEQ.fetch_add(1, Ordering::Relaxed)
@@ -445,7 +446,7 @@ fn open_put(
             }
         }
         let saved = match want {
-            Some(len) if buf.len() >= 4 + len => fresh_put_dir(&root).and_then(|dir| {
+            Some(len) if buf.len() >= 4 + len => fresh_private_dir(&root, "").and_then(|dir| {
                 let path = dir.join(&name);
                 std::fs::write(&path, &buf[4..4 + len]).map(|_| path)
             }),

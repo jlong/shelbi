@@ -16,6 +16,9 @@
 //! - **Edit** opens a far file: in a terminal session on the far machine
 //!   running the far `$EDITOR` ([`FarFile`]), which the window shows in a
 //!   window of its own. Far paths are never opened as local files.
+//! - **Files** the changelog and docs refer to (their images, a changelog
+//!   entry's attachments) are read there and copied here
+//!   ([`crate::far_files`]).
 //!
 //! Each is one [`Request`] in a control `AppRequest` to the far daemon,
 //! answered with one [`Reply`] (`shelbi_orchestrator::far::answer` is the
@@ -133,6 +136,9 @@ pub enum Request {
     /// ([`crate::orchestrator_switch::ask`]), which the hub where the project
     /// lives reads and switches.
     Switch(crate::orchestrator_switch::SwitchRequest),
+    /// A piece of a file the project's changelog or docs refer to: an image,
+    /// or a changelog attachment ([`crate::far_files`]).
+    File(crate::far_files::FileRequest),
 }
 
 /// The far daemon's answer to a [`Request`].
@@ -160,6 +166,7 @@ pub enum Reply {
     BoardRules(crate::settings::board_rules::RulesReply),
     Changelog(crate::changelog_storage::StorageReply),
     Switch(crate::orchestrator_switch::SwitchReply),
+    File(crate::far_files::FileReply),
 }
 
 /// The far paths a path Cmd+clicked in a far terminal may name: as

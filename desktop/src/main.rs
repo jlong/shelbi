@@ -37,6 +37,7 @@ mod commands;
 mod drops;
 mod elements;
 mod feeds;
+mod far_files;
 mod keys;
 mod licenses;
 mod links;

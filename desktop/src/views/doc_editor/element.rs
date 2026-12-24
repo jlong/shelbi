@@ -10,10 +10,13 @@ use std::rc::Rc;
 use gpui::{
     fill, point, px, relative, size, transparent_black, App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle,
     DispatchPhase, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior,
-    ImgResourceLoader, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathBuilder, Pixels, ScrollWheelEvent, SharedString, Style, TextAlign, TextRun, Window,
 };
+use shelbi_app::changelog::ImageSource;
 use shelbi_app::markdown_edit::{Doc, RowKind};
+
+use crate::views::markdown::{self, Loaded};
 
 use super::layout::{self, check_box, DocLayout, Field, Figure, Gutter, Picture};
 use super::DocEditor;
@@ -347,13 +350,12 @@ fn pictures(
             if out.contains_key(&image.url) {
                 continue;
             }
-            let picture = match crate::views::markdown::image_resource(&base.source(&image.url)) {
-                Err(why) => Picture::Failed(why),
-                Ok(resource) => match window.use_asset::<ImgResourceLoader>(&resource, cx) {
-                    Some(Ok(data)) => Picture::Ready(data),
-                    Some(Err(_)) => Picture::Failed("Image couldn\u{2019}t be read"),
-                    None => Picture::Loading,
-                },
+            let source = base.source(&image.url);
+            let picture = match markdown::load(&source, window, cx) {
+                Loaded::Image(_, data) => Picture::Ready(data),
+                Loaded::Loading if matches!(source, ImageSource::Far(_)) => Picture::Failed(markdown::LOADING.into()),
+                Loaded::Loading => Picture::Loading,
+                Loaded::Failed(why) => Picture::Failed(why),
             };
             out.insert(image.url.clone(), picture);
         }

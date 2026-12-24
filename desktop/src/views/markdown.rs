@@ -10,8 +10,9 @@
 //! task list drawn as Figma's checkbox rows (a custom block, [`CHECKLIST`]);
 //! and a paragraph of images (`![alt](assets/…)`, what `shelbi changelog add
 //! --image` writes) as figures (a custom block, [`FIGURE`]), its alt text as
-//! each caption, a missing file or a remote window's image as the alt text in
-//! a placeholder. An image on its own is drawn at the column's width and at
+//! each caption, and one that can't be drawn as the alt text in a placeholder
+//! that says why (or that it's still on its way from a remote project's
+//! machine, `crate::far_files`). An image on its own is drawn at the column's width and at
 //! most 400pt tall ([`SINGLE_MAX_HEIGHT`]); two or more one after another
 //! (one paragraph, or image paragraphs with only blank lines between them,
 //! which [`with_galleries`] joins into one) are a gallery: each within 300 by
@@ -26,7 +27,6 @@
 //! (headings, lists, checkboxes, code, links) rather than plain text.
 
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ use gpui::{
 };
 use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, TextView, TextViewState, TextViewStyle};
 use markdown::mdast::Node;
-use shelbi_app::changelog::{resolve_image, ImageSource};
+use shelbi_app::changelog::{resolve_image, EntryImages, ImageSource};
 use shelbi_app::theme::Appearance;
 
 use crate::elements::controls;
@@ -87,25 +87,23 @@ pub type OnImage = Arc<dyn Fn(ImageAction, &mut Window, &mut App) + Send + Sync>
 /// A description as Markdown over a [`TextViewState`] the caller keeps, for
 /// the text it highlights (the Changelog's search matches,
 /// `TextViewState::set_range_highlights`), selectable, its task lists as
-/// checkbox rows, its image paragraphs as figures. `images` is the changelog
-/// directory relative image paths resolve against: `None` where it can't be
-/// read (a remote window), and every image shows its alt text. `open` is
+/// checkbox rows, its image paragraphs as figures. `images` is where the
+/// entry's images come from (`None`: only from the web). `open` is
 /// what a click on a figure drawn smaller than its own size, or a right-click
 /// on any drawn figure, does; `None` leaves figures inert.
 pub fn body_with_state(
     state: &Entity<TextViewState>,
     theme: &Theme,
-    images: Option<&Path>,
+    images: Option<EntryImages>,
     open: Option<OnImage>,
 ) -> TextView {
     let style = text_style(theme);
     let theme = *theme;
     let items = style.clone();
-    let dir: Option<Arc<PathBuf>> = images.map(|d| Arc::new(d.to_path_buf()));
     TextView::new(state)
         .style(style)
         .markdown_block_parser(parse_checklist)
-        .markdown_block_parser(move |node, _| parse_figures(node, dir.as_deref().map(PathBuf::as_path)))
+        .markdown_block_parser(move |node, _| parse_figures(node, images.as_ref()))
         .markdown_block_renderer(CHECKLIST, move |node, _, _| render_checklist(node, &items, &theme))
         .markdown_block_renderer(FIGURE, move |node, window, cx| render_figures(node, &theme, open.as_ref(), window, cx))
 }
@@ -139,14 +137,14 @@ fn image_paragraph(node: &Node) -> Option<Vec<(String, String)>> {
     (local && !images.is_empty()).then_some(images)
 }
 
-/// A paragraph of images as the [`FIGURE`] block, each resolved against
-/// `dir` (the parse runs off the UI thread, so the file checks do too). Its
+/// A paragraph of images as the [`FIGURE`] block, each resolved by
+/// `images` (the parse runs off the UI thread, so the file checks do too). Its
 /// text is the captions, so a search finds them.
-fn parse_figures(node: &Node, dir: Option<&Path>) -> Option<MarkdownNode> {
+fn parse_figures(node: &Node, images: Option<&EntryImages>) -> Option<MarkdownNode> {
     let figures: Vec<Figure> = image_paragraph(node)?
         .into_iter()
         .map(|(alt, url)| Figure {
-            source: resolve_image(dir, &url),
+            source: images.map_or_else(|| resolve_image(None, &url), |images| images.source(&url)),
             alt,
         })
         .collect();
@@ -160,21 +158,21 @@ fn parse_figures(node: &Node, dir: Option<&Path>) -> Option<MarkdownNode> {
 }
 
 /// The images `prose` draws as [`FIGURE`] blocks, in order, as `(alt,
-/// source)` resolved against `dir` as the figures are: what the lightbox
+/// source)` resolved by `images` as the figures are: what the lightbox
 /// steps through. Image paragraphs nested in a list or a quote count too.
-pub fn figure_images(prose: &str, dir: Option<&Path>) -> Vec<(String, ImageSource)> {
-    fn walk(node: &Node, dir: Option<&Path>, out: &mut Vec<(String, ImageSource)>) {
-        if let Some(images) = image_paragraph(node) {
-            out.extend(images.into_iter().map(|(alt, url)| (alt, resolve_image(dir, &url))));
+pub fn figure_images(prose: &str, images: &EntryImages) -> Vec<(String, ImageSource)> {
+    fn walk(node: &Node, images: &EntryImages, out: &mut Vec<(String, ImageSource)>) {
+        if let Some(figures) = image_paragraph(node) {
+            out.extend(figures.into_iter().map(|(alt, url)| (alt, images.source(&url))));
             return;
         }
         for child in node.children().map(Vec::as_slice).unwrap_or_default() {
-            walk(child, dir, out);
+            walk(child, images, out);
         }
     }
     let mut out = Vec::new();
     if let Ok(root) = markdown::to_mdast(prose, &options()) {
-        walk(&root, dir, &mut out);
+        walk(&root, images, &mut out);
     }
     out
 }
@@ -184,17 +182,20 @@ pub fn figure_images(prose: &str, dir: Option<&Path>) -> Vec<(String, ImageSourc
 /// for a source with nothing to draw. While drawing (it redraws the view
 /// when the load lands).
 pub(crate) fn image_size(source: &ImageSource, window: &mut Window, cx: &mut App) -> Option<(f32, f32)> {
-    match figure_state(source, window, cx) {
-        FigureState::Image { width, height } if width > 0.0 && height > 0.0 => Some((width, height)),
-        _ => None,
+    match load(source, window, cx) {
+        Loaded::Image(_, image) => own_size(&image),
+        Loaded::Loading | Loaded::Failed(_) => None,
     }
 }
 
 /// [`image_size`] outside a draw (a click handler): the cache as it stands,
 /// starting the load if it hasn't, with no redraw when it lands.
 pub(crate) fn cached_image_size(source: &ImageSource, cx: &mut App) -> Option<(f32, f32)> {
-    let resource = image_resource(source).ok()?;
-    let image = cx.fetch_asset::<ImgResourceLoader>(&resource)?.ok()?;
+    let image = cx.fetch_asset::<ImgResourceLoader>(&image_resource(source)?)?.ok()?;
+    own_size(&image)
+}
+
+fn own_size(image: &gpui::RenderImage) -> Option<(f32, f32)> {
     let size = image.size(0);
     let (width, height) = (size.width.0 as f32, size.height.0 as f32);
     (width > 0.0 && height > 0.0).then_some((width, height))
@@ -236,44 +237,72 @@ pub fn with_galleries(prose: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// What a figure draws once its source has been tried.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum FigureState {
     /// The image, at its own size in pixels.
     Image { width: f32, height: f32 },
     /// Still loading: the caption alone, until it lands.
     Loading,
-    /// No image to draw, and why.
-    Placeholder(&'static str),
+    /// No image to draw (yet), and why.
+    Placeholder(SharedString),
 }
 
-/// The image cache's key for `source`, or the placeholder's reason when
-/// there's nothing to load.
-pub(crate) fn image_resource(source: &ImageSource) -> Result<Resource, &'static str> {
+/// The image cache's key for `source`, when it can be read here.
+fn image_resource(source: &ImageSource) -> Option<Resource> {
     match source {
-        ImageSource::File(path) => Ok(Resource::Path(Arc::from(path.as_path()))),
-        ImageSource::Web(url) => Ok(Resource::Uri(SharedUri::from(url.clone()))),
-        ImageSource::Missing(_) => Err("Image missing"),
-        ImageSource::Unavailable => Err("Image not available here"),
+        ImageSource::File(path) => Some(Resource::Path(Arc::from(path.as_path()))),
+        ImageSource::Web(url) => Some(Resource::Uri(SharedUri::from(url.clone()))),
+        ImageSource::Missing(_) | ImageSource::Far(_) | ImageSource::Unavailable => None,
     }
 }
 
-fn figure_state(source: &ImageSource, window: &mut Window, cx: &mut App) -> FigureState {
-    let resource = match image_resource(source) {
-        Ok(resource) => resource,
-        Err(why) => return FigureState::Placeholder(why),
+/// An image, once its source has been tried.
+pub(crate) enum Loaded {
+    /// Decoded, and the source here it was read from (a remote project's
+    /// image is drawn from its copy).
+    Image(ImageSource, Arc<gpui::RenderImage>),
+    Loading,
+    /// Nothing to draw, and why.
+    Failed(SharedString),
+}
+
+/// Load `source` through the shared image cache, a remote project's from its
+/// machine first. While drawing (it redraws the view when the load lands).
+pub(crate) fn load(source: &ImageSource, window: &mut Window, cx: &mut App) -> Loaded {
+    let here = match crate::far_files::here(source, window, cx) {
+        Ok(Some(here)) => here,
+        Ok(None) => return Loaded::Loading,
+        Err(why) => return Loaded::Failed(why),
     };
     // The same cache the image element reads, so the load happens once.
-    match window.use_asset::<ImgResourceLoader>(&resource, cx) {
-        Some(Ok(image)) => {
+    match image_resource(&here).and_then(|resource| window.use_asset::<ImgResourceLoader>(&resource, cx)) {
+        Some(Ok(image)) => Loaded::Image(here, image),
+        Some(Err(_)) => Loaded::Failed("Image couldn\u{2019}t be read".into()),
+        None => Loaded::Loading,
+    }
+}
+
+/// What a far image's place says while it's on its way.
+pub(crate) const LOADING: &str = "Loading\u{2026}";
+
+/// `figure` as it's drawn now, its source the one here, and its state.
+fn figure_state(mut figure: Figure, window: &mut Window, cx: &mut App) -> (Figure, FigureState) {
+    let far = matches!(figure.source, ImageSource::Far(_));
+    let state = match load(&figure.source, window, cx) {
+        Loaded::Image(here, image) => {
+            figure.source = here;
             let size = image.size(0);
             FigureState::Image {
                 width: size.width.0 as f32,
                 height: size.height.0 as f32,
             }
         }
-        Some(Err(_)) => FigureState::Placeholder("Image couldn\u{2019}t be read"),
-        None => FigureState::Loading,
-    }
+        // It may take a while: its place says so.
+        Loaded::Loading if far => FigureState::Placeholder(LOADING.into()),
+        Loaded::Loading => FigureState::Loading,
+        Loaded::Failed(why) => FigureState::Placeholder(why),
+    };
+    (figure, state)
 }
 
 /// How a [`FIGURE`] block lays its images out.
@@ -334,7 +363,7 @@ fn render_figures(
     figure_block(
         layout,
         figures.into_iter().enumerate().map(|(ix, figure)| {
-            let state = figure_state(&figure.source, window, cx);
+            let (figure, state) = figure_state(figure, window, cx);
             figure_element(format!("changelog-figure-{start}-{ix}"), &figure, state, layout, open.cloned(), theme)
         }),
     )
@@ -371,11 +400,11 @@ fn figure_element(
             .text_color(theme.muted)
             .child(figure.alt.clone())
     });
-    let image = match (&figure.source, state) {
-        (ImageSource::File(path), FigureState::Image { width, height }) if width > 0.0 && height > 0.0 => {
+    let image = match (&figure.source, &state) {
+        (ImageSource::File(path), &FigureState::Image { width, height }) if width > 0.0 && height > 0.0 => {
             Some((img(path.clone()), width, height))
         }
-        (ImageSource::Web(url), FigureState::Image { width, height }) if width > 0.0 && height > 0.0 => {
+        (ImageSource::Web(url), &FigureState::Image { width, height }) if width > 0.0 && height > 0.0 => {
             Some((img(SharedUri::from(url.clone())), width, height))
         }
         _ => None,
@@ -412,7 +441,7 @@ fn figure_element(
     };
     match (picture, state) {
         (Some(picture), _) => out.child(picture).children(caption),
-        (None, FigureState::Placeholder(why)) => out.child(placeholder(&figure.alt, why, bound.1, theme)),
+        (None, FigureState::Placeholder(why)) => out.child(placeholder(&figure.alt, &why, bound.1, theme)),
         (None, _) => out.children(caption),
     }
 }
@@ -517,6 +546,7 @@ fn framed(
 /// What a figure shows when there is no image to draw: its alt text, and why
 /// in the muted role, at most `tallest` (its layout's box).
 fn placeholder(alt: &str, why: &str, tallest: f32, theme: &Theme) -> Div {
+    let says = why.to_string();
     let alt = if alt.trim().is_empty() { "Image" } else { alt };
     div()
         .flex()
@@ -530,6 +560,7 @@ fn placeholder(alt: &str, why: &str, tallest: f32, theme: &Theme) -> Div {
         .rounded_md()
         .border_1()
         .border_color(theme.divider)
+        .debug_selector(move || format!("figure-says: {says}"))
         .child(div().type_style(Type::Base).text_color(theme.foreground).child(alt.to_string()))
         .child(div().type_style(Type::Small).text_color(theme.muted).child(why.to_string()))
 }
@@ -692,7 +723,14 @@ fn walk(node: &Node, f: &mut impl FnMut(&Node)) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
+
+    fn images_in(dir: &Path) -> EntryImages {
+        let project = shelbi_app::source::ProjectKey::local("p");
+        EntryImages { dir: Some(dir.to_path_buf()), entry: "e".into(), project }
+    }
 
     /// The block kinds a body parses into, in document order.
     fn kinds(body: &str) -> Vec<String> {
@@ -912,16 +950,16 @@ The column keeps its cards.
         }
         let body = "Intro.\n\n![A](a.png)\n\n![B](b.png)\n![C](c.png)\n\nBetween.\n\n\
                     ![web](https://example.com/w.png)\n\n- ![D](d.png)\n\nText ![inline](x.png) here.\n\n![E](e.png)\n";
-        let got = figure_images(body, Some(&dir));
+        let got = figure_images(body, &images_in(&dir));
         let alts: Vec<&str> = got.iter().map(|(alt, _)| alt.as_str()).collect();
         // A gallery's images, a lone figure, one in a list; not a web-only
         // paragraph nor an image inside running text (neither is a figure).
         assert_eq!(alts, ["A", "B", "C", "D", "E"]);
         assert_eq!(got[0].1, ImageSource::File(dir.join("a.png")));
         // The order with_galleries hands the view is the same.
-        let joined: Vec<String> = figure_images(&with_galleries(body), Some(&dir)).into_iter().map(|(a, _)| a).collect();
+        let joined: Vec<String> = figure_images(&with_galleries(body), &images_in(&dir)).into_iter().map(|(a, _)| a).collect();
         assert_eq!(joined, alts);
-        assert!(figure_images("No images.", Some(&dir)).is_empty());
+        assert!(figure_images("No images.", &images_in(&dir)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -932,7 +970,7 @@ The column keeps its cards.
         std::fs::write(dir.join("assets/e/a.png"), b"x").unwrap();
         let root = markdown::to_mdast("![A](assets/e/a.png)\n![B](assets/e/gone.png)", &options()).unwrap();
         let paragraph = root.children().unwrap()[0].clone();
-        let node = parse_figures(&paragraph, Some(&dir)).unwrap();
+        let node = parse_figures(&paragraph, Some(&images_in(&dir))).unwrap();
         let got = node.data::<Vec<Figure>>().unwrap();
         assert_eq!(got[0].source, ImageSource::File(dir.join("assets/e/a.png")));
         assert_eq!(got[1].source, ImageSource::Missing(dir.join("assets/e/gone.png")));
@@ -1198,8 +1236,8 @@ The column keeps its cards.
                     figure_block(
                         layout,
                         [
-                            figure_element(format!("{at}-0"), &missing, FigureState::Placeholder("Image missing"), layout, Some(self.0.clone()), &theme),
-                            figure_element(format!("{at}-1"), &remote, FigureState::Placeholder("Image not available here"), layout, Some(self.0.clone()), &theme),
+                            figure_element(format!("{at}-0"), &missing, FigureState::Placeholder("Image missing".into()), layout, Some(self.0.clone()), &theme),
+                            figure_element(format!("{at}-1"), &remote, FigureState::Placeholder("Image not available here".into()), layout, Some(self.0.clone()), &theme),
                         ],
                     )
                 };

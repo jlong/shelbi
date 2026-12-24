@@ -90,7 +90,7 @@ pub fn file_name(source: &ImageSource) -> String {
             path.file_name().map(|n| n.to_string_lossy().into_owned())
         }
         ImageSource::Web(url) => url_file_name(url),
-        ImageSource::Unavailable => None,
+        ImageSource::Far(_) | ImageSource::Unavailable => None,
     };
     name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| FALLBACK_NAME.to_string())
 }
@@ -112,6 +112,7 @@ pub fn refusal(source: &ImageSource) -> Option<&'static str> {
     match source {
         ImageSource::File(_) | ImageSource::Web(_) => None,
         ImageSource::Missing(_) => Some("The image\u{2019}s file is missing."),
+        ImageSource::Far(_) => Some("The image isn\u{2019}t here yet."),
         ImageSource::Unavailable => Some("The image\u{2019}s file is on another machine."),
     }
 }
