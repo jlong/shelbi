@@ -308,7 +308,7 @@ pub use event_log::{
 };
 pub use agent_sessions::{
     adopt_agent_session, agent_sessions_path, begin_agent_session, begin_orchestrator_session,
-    confirm_agent_session, current_agent_session, end_orchestrator_session, forget_orchestrator_session,
+    capture_agent_session, confirm_agent_session, current_agent_session, end_orchestrator_session, forget_orchestrator_session,
     is_session_uuid, load_agent_sessions, load_orchestrator_session, orchestrator_session_path,
     report_orchestrator_session, resume_orchestrator_session, update_agent_sessions, update_orchestrator_session,
     AgentSession, AgentSessions, IdSource, OrchestratorSession, ResumeReason,

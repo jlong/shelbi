@@ -28,11 +28,11 @@ pub fn launch_command(spec: &AgentRunnerSpec) -> String {
         return opencode_launch_command(spec);
     }
     let mut parts = vec![shell_escape(&spec.command)];
+    parts.extend(spec.flags.iter().map(|f| shell_escape(f)));
     if adapter.is_codex() {
-        parts.extend(codex_private_server_arg(spec));
-    }
-    for f in &spec.flags {
-        parts.push(shell_escape(f));
+        // First, or after a `resume` and its flags ([`with_codex_resume`]).
+        let at = if spec.flags.first().is_some_and(|f| f == "resume") { parts.len() } else { 1 };
+        parts.splice(at..at, codex_private_server_arg(spec));
     }
     parts.join(" ")
 }
@@ -793,8 +793,9 @@ pub enum ResumeStrategy {
     /// see [`with_opencode_session`]): exactly that conversation, never
     /// whichever session in the worktree is newest.
     NamedSession,
-    /// Re-open the runner's own native conversation thread (the Codex bridge's
-    /// persisted owned thread).
+    /// Re-open the runner's own native conversation thread: the Codex bridge's
+    /// persisted owned thread, or for a worker the one Shelbi found it on
+    /// ([`with_codex_resume`]).
     NativeThread,
     /// No transcript/thread affordance: relaunch cold and let the agent
     /// re-read its own prior work from the worktree.
@@ -1246,6 +1247,12 @@ impl RunnerAdapter {
     pub fn mints_session_ids(self) -> bool {
         self.kind == RunnerKind::Claude
     }
+
+    /// Whether this runner names its conversations itself, and Shelbi reads the
+    /// id back to bring one back by it ([`with_codex_resume`]).
+    pub fn reports_session_ids(self) -> bool {
+        self.kind == RunnerKind::Codex
+    }
 }
 
 /// Return a copy of `spec` with `--permission-mode <mode>` appended when the
@@ -1296,6 +1303,13 @@ pub fn with_continue(spec: &AgentRunnerSpec, resume: bool) -> AgentRunnerSpec {
 /// Whether the runner's own `flags` already say which conversation to run, so
 /// Shelbi must not name another.
 pub fn picks_own_session(spec: &AgentRunnerSpec) -> bool {
+    if RunnerAdapter::for_spec(spec).is_codex() {
+        // Codex does it with a subcommand (`resume`, `fork`), and its `-c` sets
+        // a config value. Any other first word is a subcommand or a prompt of
+        // the user's own, which no `resume` can go in front of.
+        return spec.flags.first().is_some_and(|f| !f.starts_with('-'))
+            || spec.flags.iter().any(|f| f == "resume" || f == "fork");
+    }
     spec.flags.iter().any(|f| {
         matches!(
             f.as_str(),
@@ -1325,6 +1339,19 @@ fn with_named_session(spec: &AgentRunnerSpec, flag: &str, id: &str) -> AgentRunn
     let mut out = spec.clone();
     if RunnerAdapter::for_spec(spec).mints_session_ids() && !picks_own_session(spec) {
         out.flags.extend([flag.to_string(), id.to_string()]);
+    }
+    out
+}
+
+/// Return a copy of `spec` that reopens the Codex thread `id` in `dir` (`codex
+/// resume <id> -C <dir>`). Without `-C`, Codex stops on a menu when the thread
+/// last ran in a folder that isn't this one. Unchanged for any other runner, or
+/// one whose flags pick their own ([`picks_own_session`]).
+pub fn with_codex_resume(spec: &AgentRunnerSpec, id: &str, dir: &std::path::Path) -> AgentRunnerSpec {
+    let mut out = spec.clone();
+    if RunnerAdapter::for_spec(spec).is_codex() && !picks_own_session(spec) {
+        let resume = ["resume".to_string(), id.to_string(), "-C".into(), dir.to_string_lossy().into_owned()];
+        out.flags.splice(0..0, resume);
     }
     out
 }
@@ -2042,6 +2069,34 @@ mod tests {
                 assert_eq!(named(&spec, "7d2c"), spec);
             }
         }
+    }
+
+    /// As a shell runs it: the subcommand, the thread and the folder, the
+    /// runner's flags, then the word that keeps Codex off its shared server.
+    #[test]
+    fn a_codex_thread_is_resumed_by_id_in_its_folder() {
+        let flags = vec!["-c".to_string(), "model_reasoning_effort=\"high\"".into()];
+        let codex = AgentRunnerSpec { flags, ..runner("codex") };
+        let resumed = with_codex_resume(&codex, "01a2", std::path::Path::new("/my wt/bravo"));
+        let line = format!(
+            "codex() {{ if [ \"$1\" = --help ]; then echo ' --no-daemon '; else printf '[%s]' \"$@\"; fi; }}; {} hi",
+            launch_command(&resumed)
+        );
+        let out = shelbi_core::platform::sh_command(&line).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "[resume][01a2][-C][/my wt/bravo][-c][model_reasoning_effort=\"high\"][--no-daemon][hi]"
+        );
+
+        let same = |spec: AgentRunnerSpec| {
+            assert_eq!(with_codex_resume(&spec, "01a2", std::path::Path::new("/wt")), spec);
+        };
+        for own in [&["resume", "--last"][..], &["--search", "fork", "x"], &["exec"]] {
+            let flags: Vec<String> = own.iter().map(|f| f.to_string()).collect();
+            same(AgentRunnerSpec { flags, ..runner("codex") });
+        }
+        same(runner("claude"));
+        assert!(!picks_own_session(&codex), "`-c` is a config value here");
     }
 
     #[test]

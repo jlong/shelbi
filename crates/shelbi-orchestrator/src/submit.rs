@@ -575,6 +575,7 @@ fn verify_submitted_with(
 ///
 /// On `false` the caller falls back to a typed paste of the same prompt, whose
 /// cleared-box signal *is* trustworthy because it types the text into the box.
+/// `gone` saying that the runner has ended stops the wait early.
 ///
 /// ## The folder-trust prompt
 ///
@@ -591,6 +592,7 @@ pub fn verify_seeded(
     addr: &SessionTarget,
     baseline: &PaneBaseline,
     timeout: std::time::Duration,
+    gone: impl FnMut() -> bool,
 ) -> bool {
     let target = addr.clone();
     verify_seeded_with(
@@ -605,6 +607,7 @@ pub fn verify_seeded(
         },
         || backend().snapshot(host, &target).unwrap_or_default(),
         |key| backend().send_key(host, &target, key),
+        gone,
     )
 }
 
@@ -613,6 +616,7 @@ pub fn verify_seeded(
 /// screen plus scrollback the busy probe reads; `snapshot` is the visible
 /// screen alone, which the trust prompt is read from (a prompt already answered
 /// can linger in the scrollback). A failed keypress ends the wait unverified.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_seeded_with(
     baseline: &PaneBaseline,
     timeout: std::time::Duration,
@@ -621,6 +625,7 @@ pub(crate) fn verify_seeded_with(
     mut history: impl FnMut() -> String,
     mut snapshot: impl FnMut() -> String,
     mut send_key: impl FnMut(Key) -> Result<()>,
+    mut gone: impl FnMut() -> bool,
 ) -> bool {
     // Delivery-only runners expose no pane chrome to read; there is nothing to
     // verify here. The caller records that capability gap explicitly (an
@@ -651,7 +656,7 @@ pub(crate) fn verify_seeded_with(
                 }
             }
         }
-        if start.elapsed() >= timeout {
+        if start.elapsed() >= timeout || gone() {
             return false;
         }
         std::thread::sleep(poll);
@@ -1350,7 +1355,8 @@ mod tests {
             &Host::Local,
             &addr,
             &baseline,
-            std::time::Duration::from_millis(0)
+            std::time::Duration::from_millis(0),
+            || false,
         ));
     }
 
@@ -1363,6 +1369,7 @@ mod tests {
             || pane.screen(),
             || pane.screen(),
             |key| pane.press(key),
+            || false,
         )
     }
 
@@ -1409,9 +1416,27 @@ mod tests {
                 keys.borrow_mut().push(key);
                 Ok(())
             },
+            || false,
         );
         assert!(!busy);
         assert!(keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn seed_verify_stops_as_soon_as_the_runner_has_ended() {
+        let started = std::time::Instant::now();
+        let busy = verify_seeded_with(
+            &PaneBaseline::fresh(SubmitProfile::CodexUi),
+            crate::TEST_WAIT,
+            std::time::Duration::from_millis(1),
+            String::new,
+            || "ERROR: No saved session found".to_string(),
+            String::new,
+            |_| Ok(()),
+            || true,
+        );
+        assert!(!busy);
+        assert!(started.elapsed() < crate::TEST_WAIT);
     }
 
     #[test]
@@ -1426,6 +1451,7 @@ mod tests {
             || pane.screen(),
             || pane.screen(),
             |key| pane.press(key),
+            || false,
         );
         assert!(!busy);
         assert!(pane.keys.borrow().is_empty());

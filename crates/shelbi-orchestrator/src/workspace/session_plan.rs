@@ -1,5 +1,7 @@
 //! Which conversation a worker's launch runs in, for the runners whose
-//! conversations Shelbi names (Claude; `docs:Plans/llm-session-resume.md`).
+//! conversations Shelbi knows by id (`docs:Plans/llm-session-resume.md`). This
+//! is about Claude, whose conversations Shelbi names. Codex names its own, and
+//! [`super::codex_session`] finds out which is which.
 //!
 //! A new session gets an id of Shelbi's own (`claude --session-id <uuid>`),
 //! kept in the workspace's ledger ([`shelbi_state::agent_sessions`]). A resume
@@ -21,15 +23,16 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 
 use shelbi_core::{Error, Host, Result, RunnerKind};
-use shelbi_state::{IdSource, ResumeReason, SessionPlan};
+use shelbi_state::{AgentSession, IdSource, ResumeReason, SessionPlan};
 
 use crate::branch::Checkout;
 use crate::opencode_prompt::{session_state, SessionState};
 use crate::session_backend::{backend, SessionBackend, SessionTarget, SlotDeath};
 
 /// Where the SessionStart hook writes the pane's conversation, under the
-/// workspace's own directory: `<id> <source> <task> <pid>`. A launch removes
-/// it, so what is there was written since the last one.
+/// workspace's own directory: `<id> <source> <task> <pid>`. A `shelbi` command
+/// that Codex runs writes its thread there too. A launch removes it, so what is
+/// there was written since the last one.
 pub(crate) const AGENT_SESSION_REL: &str = ".shelbi/agent-session";
 
 /// Upper bound on [`PROBE`], so an unreachable host fails the resume.
@@ -88,6 +91,20 @@ pub(super) struct Slot<'a> {
     pub host: &'a Host,
     /// The workspace's own directory.
     pub dir: &'a Path,
+    /// The folder the agent runs in: the same one, or a No Git project's.
+    pub cwd: &'a Path,
+}
+
+impl Slot<'_> {
+    /// Why `session` can't come back here on `runner`, when it can't: it was on
+    /// another runner, or its transcript is on another machine.
+    pub(super) fn moved(&self, session: &AgentSession, runner: RunnerKind) -> Option<Conversation> {
+        if session.runner != runner {
+            return Some(Conversation::Lost("runner-changed"));
+        }
+        let elsewhere = session.machine.as_ref().is_some_and(|m| *m != self.workspace.machine);
+        elsewhere.then_some(Conversation::Lost("machine-changed"))
+    }
 }
 
 /// Decide how `slot`'s task comes back on `runner`, which mints its session
@@ -102,7 +119,7 @@ pub(super) fn plan_resume(
         return Ok(Conversation::Resume { why, prompted: false });
     }
     let kind = shelbi_agent::RunnerAdapter::for_spec(runner).kind();
-    let recorded = || -> Result<Option<shelbi_state::AgentSession>> {
+    let recorded = || -> Result<Option<AgentSession>> {
         let mut ledger = shelbi_state::load_agent_sessions(slot.project, &slot.workspace.name)?;
         if why == ResumeReason::Switch {
             // A switch to another runner that didn't start, going back: the
@@ -116,11 +133,8 @@ pub(super) fn plan_resume(
     let Some(before) = recorded()? else {
         return Ok(Conversation::Resume { why, prompted: false });
     };
-    if before.runner != kind {
-        return Ok(Conversation::Lost("runner-changed"));
-    }
-    if before.machine.as_ref().is_some_and(|m| *m != slot.workspace.machine) {
-        return Ok(Conversation::Lost("machine-changed"));
+    if let Some(moved) = slot.moved(&before, kind) {
+        return Ok(moved);
     }
 
     let found = ask_host(slot.host, slot.dir, before.id.as_deref())?;
@@ -168,17 +182,20 @@ pub(super) fn refused(host: &Host, addr: &SessionTarget, plan: &SessionPlan, sin
         && (plan.id().is_none() || backend().final_screen(host, addr).is_ok_and(|said| names_no_conversation(&said)))
 }
 
-/// The runner's last words say it has no such conversation. A narrow pane wraps
-/// them.
+/// The runner's last words say it has no such conversation: Claude's, then
+/// Codex's. A narrow pane wraps them, inside a word too.
 fn names_no_conversation(screen: &str) -> bool {
-    screen.split_whitespace().collect::<Vec<_>>().join(" ").contains("No conversation found")
+    let said: String = screen.split_whitespace().collect();
+    ["Noconversationfound", "Nosavedsessionfound", "norolloutfound"].iter().any(|words| said.contains(words))
 }
 
-/// What the SessionStart hook wrote: conversation `id`, running `task`.
+/// What the pane reported: conversation `id`, running `task`. `source` is why
+/// Claude says it began, or [`super::codex_session::REPORT_SOURCE`].
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Ran {
-    id: String,
-    task: String,
+    pub id: String,
+    pub source: String,
+    pub task: String,
 }
 
 impl Ran {
@@ -187,10 +204,10 @@ impl Ran {
     pub(super) fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_whitespace();
         let id = words.next().filter(|id| shelbi_state::is_session_uuid(id))?;
-        Some(Self { id: id.to_string(), task: words.nth(1)?.to_string() })
+        Some(Self { id: id.to_string(), source: words.next()?.to_string(), task: words.next()?.to_string() })
     }
 
-    /// Put it down as its task's conversation.
+    /// Put it down as its task's conversation in Claude.
     pub(super) fn adopt(&self, project: &str, workspace: &str, machine: &str) -> Result<()> {
         shelbi_state::adopt_agent_session(project, workspace, &self.task, RunnerKind::Claude, machine, &self.id)
     }
@@ -266,7 +283,7 @@ pub(super) fn restart_note(task: &str, checkout: &Checkout, why: ResumeReason) -
 }
 
 /// Write the launch's `session` line to `events.log`. Best-effort, and only for
-/// the runners whose conversations Shelbi names.
+/// the runners whose conversations Shelbi knows by id (Claude and Codex).
 pub(super) fn log_conversation(slot: (&str, &str, &str), runner: RunnerKind, chosen: Conversation, by_id: bool) {
     let (project, workspace, task) = slot;
     let (status, reason) = match chosen {

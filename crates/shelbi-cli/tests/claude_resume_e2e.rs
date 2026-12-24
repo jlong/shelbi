@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use shelbi_app::orchestrator_switch::{run, SwitchJob};
 use shelbi_core::RunnerKind;
 use shelbi_proto::control::{SwitchScope, SwitchSession};
-use two_machines::{exists, ok, wait_for, Machines};
+use two_machines::worker::Worker;
+use two_machines::{exists, ok, wait_for};
 
 /// Claude Code, as far as its conversations go. Each is a file in its home that
 /// it adds every prompt to. `--session-id` starts one, `--resume` needs it to be
@@ -74,127 +75,19 @@ while (sysread(STDIN, $in, 65536, length $in)) {
 }
 "#;
 
-/// `$SHELL` on the hub: `-lc <command>` runs it, and with nothing to run it
-/// prints its environment.
-const LOGIN_SHELL: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -*c) exec /bin/sh -c "$2" ;;
-    -*) shift ;;
-    *) break ;;
-  esac
-done
-exec env
-"#;
-
-struct Worker {
-    m: Machines,
-    workspace: &'static str,
-    /// The home on the worker's machine.
-    home: PathBuf,
+fn worker(tag: &str, workspace: &'static str, home: &str, secs: u32) -> Worker {
+    Worker::new(tag, ("claude", CLAUDE), workspace, home, secs)
 }
 
-impl Worker {
-    /// The poller relaunches a worker that died, on this machine. A poll an
-    /// hour leaves that to the test.
-    fn new(tag: &str, workspace: &'static str, home: &str) -> Self {
-        Self::polled(tag, workspace, home, 3600)
-    }
+fn transcript(w: &Worker, id: &str) -> PathBuf {
+    w.home.join(".claude/projects/-work").join(format!("{id}.jsonl"))
+}
 
-    fn polled(tag: &str, workspace: &'static str, home: &str, secs: u32) -> Self {
-        let mut m = Machines::new(tag, false);
-        shelbi_state::test_support::write_executable(m.root.join("bin/login-shell"), LOGIN_SHELL);
-        let rest = format!(
-            "workspace_poll_interval_secs: {secs}\n\
-             workspaces:\n  - {{ name: alice, machine: hub }}\n  - {{ name: charlie, machine: box }}\n"
-        );
-        m.dispatchable("claude", CLAUDE, &rest);
-        m.start_daemon("l1.sock");
-        let home = m.root.join(home);
-        Worker { m, workspace, home }
-    }
-
-    fn issue(&self, args: &[&str]) {
-        ok(&self.m.on_hub(&["-p", "demo", "issue"]).args(args).output().unwrap());
-    }
-
-    fn start(&self, task: &str) -> Vec<String> {
-        self.issue(&["add", &format!("Try {task}"), "--id", task, "--status", "todo"]);
-        self.launch(&["start", task, "--workspace", self.workspace])
-    }
-
-    fn resume(&self, task: &str) -> Vec<String> {
-        self.launch(&["resume", task, "--workspace", self.workspace])
-    }
-
-    /// Run a command that launches Claude once, and the flags it launched with.
-    fn launch(&self, args: &[&str]) -> Vec<String> {
-        let before = self.launches().len();
-        self.issue(args);
-        self.launched(before + 1).pop().unwrap()
-    }
-
-    /// The flags of every launch so far.
-    fn launches(&self) -> Vec<Vec<String>> {
-        let all = std::fs::read_to_string(self.home.join("launches")).unwrap_or_default();
-        all.lines().map(|l| l.split_whitespace().map(str::to_string).collect()).collect()
-    }
-
-    /// The flags of every launch once there have been `count`, and no more.
-    fn launched(&self, count: usize) -> Vec<Vec<String>> {
-        let now = wait_for("Claude", || Some(self.launches()).filter(|l| l.len() >= count));
-        assert_eq!(now.len(), count, "{now:?}");
-        now
-    }
-
-    /// Wait until the poller has seen the worker up, or a crash isn't its to
-    /// mend.
-    fn seen_up(&self) {
-        let status = self.m.root.join("hub/projects/demo/workspaces").join(self.workspace).join("status.yaml");
-        let _ = std::fs::remove_file(&status);
-        wait_for("the poller to see the worker", || exists(&status));
-    }
-
-    /// Kill the worker's session process outright.
-    fn kill(&self) {
-        let sessions = self.home.join("sessions");
-        let alive = || {
-            shelbi_client::list(&sessions)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|s| s.alive && s.meta.pid > 1 && s.meta.name.contains(self.workspace))
-        };
-        let pid = alive().expect("a running worker").meta.pid;
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        wait_for("the session to die", || alive().is_none().then_some(()));
-    }
-
-    fn transcript(&self, id: &str) -> PathBuf {
-        self.home.join(".claude/projects/-work").join(format!("{id}.jsonl"))
-    }
-
-    /// What was said in conversation `id`, once it has `words` in it.
-    fn said(&self, id: &str, words: &str) -> String {
-        wait_for(&format!("{words:?} in {id}"), || {
-            std::fs::read_to_string(self.transcript(id)).ok().filter(|t| t.contains(words))
-        })
-    }
-
-    /// The last `session` line on `events.log`, from `task=` on.
-    fn event(&self) -> String {
-        let events = self.m.events();
-        let line = events.lines().rfind(|l| l.contains(" session project=demo ")).expect("a session line");
-        line.split_once("project=demo ").unwrap().1.to_string()
-    }
-
-    fn assert_event(&self, task: &str, how: &str) {
-        assert_eq!(self.event(), format!("task={task} workspace={} runner=claude {how}", self.workspace));
-    }
-
-    /// The pane's report of its conversation, in its worktree.
-    fn report(&self) -> PathBuf {
-        self.m.root.join("work/.shelbi/wt").join(self.workspace).join(".shelbi/agent-session")
-    }
+/// What was said in conversation `id`, once it has `words` in it.
+fn said(w: &Worker, id: &str, words: &str) -> String {
+    wait_for(&format!("{words:?} in {id}"), || {
+        std::fs::read_to_string(transcript(w, id)).ok().filter(|t| t.contains(words))
+    })
 }
 
 const NOTE: &str = "Your conversation is intact";
@@ -204,40 +97,40 @@ fn a_worker_comes_back_in_its_own_conversation(w: &Worker) {
     let [flag, first] = &launched[..] else { panic!("{launched:?}") };
     assert_eq!(flag, "--session-id");
     w.assert_event("t1", "status=fresh reason=dispatch");
-    w.said(first, "Try t1");
+    said(w, first, "Try t1");
 
     // Killed, and brought back: the same conversation, told only that it was.
     w.kill();
     assert_eq!(w.resume("t1"), ["--resume", first]);
     w.assert_event("t1", "status=resumed reason=manual");
-    let said = w.said(first, NOTE);
-    assert_eq!(said.matches("Try t1").count(), 1, "the task isn't said twice:\n{said}");
+    let text = said(w, first, NOTE);
+    assert_eq!(text.matches("Try t1").count(), 1, "the task isn't said twice:\n{text}");
 
     // Another issue on the slot, whose conversation is now the newest.
     w.issue(&["move", "t1", "--to", "todo"]);
     let other = w.start("t2");
     assert_eq!(other[0], "--session-id");
     assert_ne!(&other[1], first);
-    w.said(&other[1], "Try t2");
+    said(w, &other[1], "Try t2");
     w.issue(&["move", "t2", "--to", "todo"]);
     assert_eq!(w.resume("t1"), ["--resume", first]);
-    wait_for("the second note", || (w.said(first, NOTE).matches(NOTE).count() == 2).then_some(()));
-    assert!(!w.said(&other[1], "Try t2").contains(NOTE));
+    wait_for("the second note", || (said(w, first, NOTE).matches(NOTE).count() == 2).then_some(()));
+    assert!(!said(w, &other[1], "Try t2").contains(NOTE));
 
     // Its conversation is gone: a new one, with the whole prompt.
     w.kill();
-    std::fs::remove_file(w.transcript(first)).unwrap();
+    std::fs::remove_file(transcript(w, first)).unwrap();
     let cold = w.resume("t1");
     assert_eq!(cold[0], "--session-id");
     assert_ne!(&cold[1], first);
     w.assert_event("t1", "status=unresumable reason=transcript-missing");
-    let said = w.said(&cold[1], "Try t1");
-    assert!(!said.contains(NOTE), "{said}");
+    let text = said(w, &cold[1], "Try t1");
+    assert!(!text.contains(NOTE), "{text}");
 
     // Dispatched before Shelbi kept ids: the newest conversation, once. From
     // then on its id is known.
     w.kill();
-    let ledger = w.m.root.join("hub/projects/demo/workspaces").join(w.workspace).join("agent-sessions.yaml");
+    let ledger = w.kept("agent-sessions.yaml");
     std::fs::remove_file(&ledger).unwrap();
     std::fs::remove_file(w.report()).unwrap();
     assert_eq!(w.resume("t1"), ["--continue"]);
@@ -249,12 +142,12 @@ fn a_worker_comes_back_in_its_own_conversation(w: &Worker) {
 
 #[test]
 fn a_local_worker_comes_back_in_its_own_conversation() {
-    a_worker_comes_back_in_its_own_conversation(&Worker::new("cl", "alice", "hub"));
+    a_worker_comes_back_in_its_own_conversation(&worker("cl", "alice", "hub", 3600));
 }
 
 #[test]
 fn a_remote_worker_comes_back_in_its_own_conversation() {
-    a_worker_comes_back_in_its_own_conversation(&Worker::new("cr", "charlie", "far"));
+    a_worker_comes_back_in_its_own_conversation(&worker("cr", "charlie", "far", 3600));
 }
 
 /// A Codex that isn't signed in: it answers the probes and exits when run.
@@ -266,7 +159,7 @@ const DEAD_CODEX: &str = "#!/bin/sh\n\
 /// same, and when a switch to another one has to be undone.
 #[test]
 fn a_switched_worker_keeps_the_conversation_its_runner_has() {
-    let w = Worker::new("cs", "alice", "hub");
+    let w = worker("cs", "alice", "hub", 3600);
     shelbi_state::test_support::write_executable(w.m.root.join("bin/codex"), DEAD_CODEX);
     let config = w.m.root.join("hub/projects/demo.yaml");
     let codex = format!("agent_runners:\n  codex:\n    command: {}/bin/codex\n    flags: []\n", w.m.root.display());
@@ -292,13 +185,13 @@ fn a_switched_worker_keeps_the_conversation_its_runner_has() {
     let launches = || std::fs::read_to_string(w.home.join("launches")).unwrap();
     let told = |id: &str, times: usize| {
         wait_for("the restart note", || {
-            let said = w.said(id, NOTE);
-            (said.matches(NOTE).count() == times && said.matches("## No handoff").count() == times).then_some(said)
+            let text = said(&w, id, NOTE);
+            (text.matches(NOTE).count() == times && text.matches("## No handoff").count() == times).then_some(text)
         })
     };
 
     let first = w.start("t1").remove(1);
-    w.said(&first, "Try t1");
+    said(&w, &first, "Try t1");
     let resumed = format!("--resume {first}");
 
     switch(RunnerKind::Claude, Some("sonnet")).unwrap();
@@ -310,22 +203,22 @@ fn a_switched_worker_keeps_the_conversation_its_runner_has() {
     assert!(error.contains("alice is back on Claude Code"), "{error}");
     assert_eq!(launches().lines().skip(1).collect::<Vec<_>>(), [&resumed, &resumed]);
     w.assert_event("t1", "status=resumed reason=switch");
-    let said = told(&first, 2);
-    assert_eq!(said.matches("Try t1").count(), 1, "the task isn't said twice:\n{said}");
+    let text = told(&first, 2);
+    assert_eq!(text.matches("Try t1").count(), 1, "the task isn't said twice:\n{text}");
 }
 
 /// Said once in conversation `id`: the restart note, for `why`, and not the task
 /// again.
 fn assert_noted(w: &Worker, id: &str, why: &str) {
-    let said = w.said(id, &format!("Shelbi restarted this session ({why})."));
-    assert_eq!(said.matches("Try t1").count(), 1, "the task isn't said twice:\n{said}");
+    let text = said(w, id, &format!("Shelbi restarted this session ({why})."));
+    assert_eq!(text.matches("Try t1").count(), 1, "the task isn't said twice:\n{text}");
 }
 
 #[test]
 fn a_crashed_worker_comes_back_by_itself_in_its_own_conversation() {
-    let w = Worker::polled("cc", "alice", "hub", 1);
+    let w = worker("cc", "alice", "hub", 1);
     let first = w.start("t1").remove(1);
-    w.said(&first, "Try t1");
+    said(&w, &first, "Try t1");
     let draft = w.m.root.join("work/.shelbi/wt/alice/draft.txt");
     std::fs::write(&draft, "half done").unwrap();
 
@@ -350,7 +243,7 @@ fn a_crashed_worker_comes_back_by_itself_in_its_own_conversation() {
     let second = &launches[3][1];
     assert_ne!(second, &first);
     w.assert_event("t1", "status=unresumable reason=refused");
-    assert!(!w.said(second, "Try t1").contains(NOTE));
+    assert!(!said(&w, second, "Try t1").contains(NOTE));
     assert_eq!(std::fs::read_to_string(&draft).unwrap(), "half done");
 
     // The new one is the task's from here on, and nothing else was relaunched.
@@ -364,15 +257,15 @@ fn a_crashed_worker_comes_back_by_itself_in_its_own_conversation() {
     assert_eq!(fresh[0], "--session-id");
     assert_ne!(&fresh[1], second);
     w.assert_event("t1", "status=fresh reason=manual");
-    assert!(!w.said(&fresh[1], "Try t1").contains(NOTE));
+    assert!(!said(&w, &fresh[1], "Try t1").contains(NOTE));
     assert_eq!(std::fs::read_to_string(&draft).unwrap(), "half done");
 }
 
 #[test]
 fn a_worker_comes_back_in_its_own_conversation_after_a_quit_and_after_a_reboot() {
-    let mut w = Worker::polled("cq", "alice", "hub", 1);
+    let mut w = worker("cq", "alice", "hub", 1);
     let first = w.start("t1").remove(1);
-    w.said(&first, "Try t1");
+    said(&w, &first, "Try t1");
     w.seen_up();
 
     // Quit and opened again, well within a minute of the launch.
