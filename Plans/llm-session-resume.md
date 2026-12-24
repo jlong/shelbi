@@ -338,8 +338,15 @@ Write the findings to `Research/llm-session-resume-spike.md`, and update this pl
 - `shelbi issue show` and `shelbi status` print the slot's session ID and whether the next relaunch will resume. A new `view` field needs its row in `desktop/docs/parity.md` and both clients.
 - Grok takes the Claude path (the spike confirmed its flags), with the transcript probe required before every resume.
 
-- [ ] Both clients show the session line, and `parity_doc` passes.
-- [ ] A Grok worker resumes by ID (if confirmed), otherwise stays on `--continue` with a note in the plan.
+Built 2026-12-24 (`resume-show-session`):
+
+- The line is `Claude Code 7d2c6c1e-… · resumes on relaunch`, while a slot holds the issue. The other answers are `continues the newest conversation on relaunch` (no ID, `--continue`) and `starts over on relaunch` (review slots, a changed runner or machine, a runner Shelbi can't resume).
+- `working_sessions` in `workspace/session_plan.rs` decides it, by the checks `plan_resume` makes before it asks the machine. It doesn't look for the conversation itself, so a deleted one still shows as resuming.
+- It travels on the board read (`BoardRead.sessions`), so a remote project shows it too. A Codex worker's line says `resumes` as soon as `resume-codex-workers` records an ID for it, with no change here.
+- One probe looks in Claude's and in both of Grok's session folders.
+
+- [x] Both clients show the session line, and `parity_doc` passes.
+- [x] A Grok worker resumes by ID.
 
 Follow-ups, not filed now: review slots resume their Review conversation; auto-resume of remote stranded slots (open question 2); Resume on split-pane Ended cards; `resumable-task-sessions` rework on top of the ledger; Codex workers on the app-server bridge.
 
@@ -369,4 +376,4 @@ Carrying a conversation to a different harness is separate: `Plans/read-past-ses
 - [ ] `resume-after-crash`
 - [ ] `resume-codex-workers`
 - [ ] `resume-orchestrator`
-- [ ] `resume-show-session`
+- [x] `resume-show-session`
