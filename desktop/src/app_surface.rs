@@ -11,6 +11,11 @@
 //! Focus that isn't a region's (the palette, a dialog, a menu, the machine
 //! switcher, a tab's or project's name being edited) changes nothing: the region that had it keeps the background
 //! until a region has it again.
+//!
+//! Settings' sidebar has no focus of its own: it has the keys while they are
+//! on the window. Its page has one that covers it (`views/settings_focus.rs`).
+//! Which of the two was lit last says where the keys go when nothing has them
+//! ([`ShelbiWindow::focus_settings_side`]).
 
 use gpui::Focusable;
 
@@ -21,10 +26,20 @@ use super::*;
 pub(crate) struct SurfaceState {
     /// Whether the nav had the focus at the last frame that could tell.
     on_nav: bool,
+    /// Whether the last frame drew a dialog in a region.
+    dialog: bool,
+    /// Whether what floats over the regions had the keyboard last frame.
+    elsewhere: bool,
     /// The themes drawn with, derived again only when the app's changes.
     surfaces: Option<Surfaces>,
     /// A focused handle no drawn frame had, already waited a frame for.
     waited: Option<gpui::FocusHandle>,
+    /// The focused handle a drawn frame last had: one that isn't drawn any
+    /// more has gone, and one that never was may still come.
+    seen: Option<gpui::FocusHandle>,
+    /// Whether the open workflow or agent editor was opened with the keyboard
+    /// on Settings' page, which has it again when the editor closes.
+    editor_from_page: bool,
 }
 
 /// Where the keyboard is, as far as the regions are concerned.
@@ -37,6 +52,9 @@ enum Keys {
     /// On something the last frame didn't draw (a field just opened): the
     /// frame about to be drawn can say whose it is.
     NotDrawnYet,
+    /// On nothing, over Settings: the control that had them went away or let
+    /// them go. The side that had it has them.
+    Lost,
 }
 
 impl ShelbiWindow {
@@ -44,7 +62,42 @@ impl ShelbiWindow {
     /// `nav_shown`: the leading column is on screen.
     pub(crate) fn sync_surfaces(&mut self, nav_shown: bool, window: &mut Window, cx: &mut Context<Self>) -> Surfaces {
         let dialog = surface::take_dialog_shown(window, cx);
-        let keys = if nav_shown { self.region_keys(dialog, window, cx) } else { Keys::Main };
+        self.surface.dialog = dialog;
+        let settings = self.settings_page(cx);
+        let mut keys = match nav_shown || settings.is_some() {
+            true => self.region_keys(dialog, window, cx),
+            false => Keys::Main,
+        };
+        let floated = std::mem::replace(&mut self.surface.elsewhere, keys == Keys::Elsewhere);
+        if let Some(page) = &settings {
+            // A menu or a dialog over them leaves the keys on the window as
+            // it closes: they are the side's that had them. (The sidebar is
+            // lit already when it was pressed, or Ctrl+H went to it.)
+            if floated && keys == Keys::Nav && !self.surface.on_nav {
+                page.update(cx, |v, cx| v.refocus(window, cx));
+                keys = Keys::Main;
+            }
+            // With its sidebar hidden the page is all there is, and has the
+            // sidebar's keys too.
+            if keys == Keys::Lost || (keys == Keys::Nav && !nav_shown) {
+                keys = match self.surface.on_nav && nav_shown {
+                    true => {
+                        self.focus_handle.focus(window, cx);
+                        Keys::Nav
+                    }
+                    false => {
+                        page.update(cx, |v, cx| v.focus_page(window, cx));
+                        Keys::Main
+                    }
+                };
+            }
+            if keys == Keys::Main {
+                page.update(cx, |v, cx| v.note_focus(window, cx));
+            }
+        }
+        if self.drawn_once && self.focus_handle.contains_focused(window, cx) {
+            self.surface.seen = window.focused(cx);
+        }
         match keys {
             Keys::Nav => self.surface.on_nav = true,
             Keys::Main => {
@@ -56,7 +109,9 @@ impl ShelbiWindow {
                     self.client.focus_main();
                 }
             }
-            Keys::Elsewhere | Keys::NotDrawnYet => {}
+            // The sidebar went while a palette or a dialog was up.
+            Keys::Elsewhere | Keys::NotDrawnYet if !nav_shown => self.surface.on_nav = false,
+            Keys::Elsewhere | Keys::NotDrawnYet | Keys::Lost => {}
         }
         if keys == Keys::NotDrawnYet {
             self.surface.waited = window.focused(cx);
@@ -78,7 +133,7 @@ impl ShelbiWindow {
         // bar, and gives the keys back when it closes.
         if dialog
             || self.overlay.is_some()
-            || self.modal_open()
+            || self.dialog_open(cx)
             || self.tab_menu.is_open()
             || self.switcher.is_open()
             || self.switcher_focus.is_focused(window)
@@ -103,13 +158,18 @@ impl ShelbiWindow {
                     Focus::Sidebar => Keys::Main,
                 };
             }
-            // Settings' sidebar has no focus of its own: it takes the keys
-            // the page leaves to the window.
+            // Settings' sidebar has no focus of its own: the keys are its own
+            // on the window, and the page's on the page.
             Occupant::Settings => {
-                return match (on_window || gone, drawn) {
-                    (true, _) => Keys::Nav,
-                    (false, true) => Keys::Main,
-                    (false, false) => Keys::NotDrawnYet,
+                return match &focused {
+                    None => Keys::Lost,
+                    Some(_) if on_window => Keys::Nav,
+                    Some(_) if drawn => Keys::Main,
+                    Some(_) if self.surface.seen == focused => Keys::Lost,
+                    // A control still to come (Change Theme's gallery, before
+                    // the config is read) is waited for once.
+                    Some(_) if gone => Keys::Elsewhere,
+                    Some(_) => Keys::NotDrawnYet,
                 };
             }
             Occupant::Review => self.review.as_ref().map(|r| r.focus_handle(cx)),
@@ -126,6 +186,114 @@ impl ShelbiWindow {
         } else {
             Keys::NotDrawnYet
         }
+    }
+
+    /// Settings while it shows one of its pages: not the workflow or agent
+    /// editor, which has the whole window and no sidebar.
+    pub(crate) fn settings_page(&self, cx: &App) -> Option<Entity<SettingsView>> {
+        match &self.route {
+            Route::Settings(view) if !view.read(cx).editing() => Some(view.clone()),
+            _ => None,
+        }
+    }
+
+    /// The settings sidebar is the side to light: it was pressed, or Settings
+    /// opened. The keys go to the window.
+    pub(crate) fn light_settings_sidebar(&mut self) {
+        self.surface.on_nav = true;
+    }
+
+    /// Give the keyboard to the side of Settings that was lit: the page (or
+    /// the control on it that had it), or the window for the sidebar.
+    pub(crate) fn focus_settings_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings_page(cx).filter(|_| !self.surface.on_nav) {
+            Some(page) => page.update(cx, |v, cx| v.refocus(window, cx)),
+            None => self.focus_handle.focus(window, cx),
+        }
+    }
+
+    /// Give Settings' page itself the keyboard: a control on it gave it up.
+    pub(crate) fn focus_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings_page(cx) {
+            Some(page) => page.update(cx, |v, cx| v.focus_page(window, cx)),
+            None => self.focus_handle.focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// The workflow or agent editor is opening over the page: it works from
+    /// the window's focus, as it has no page under it.
+    pub(crate) fn focus_before_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.surface.editor_from_page = self.settings_page(cx).is_some_and(|v| v.read(cx).page_has_keys(window, cx));
+        self.focus_handle.focus(window, cx);
+    }
+
+    /// The editor closed: the keyboard goes back to the side it was opened
+    /// from.
+    pub(crate) fn focus_after_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.surface.editor_from_page) {
+            self.focus_settings_page(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// A press on Settings' page, once what is under the mouse has had it:
+    /// the page has the keys, unless a control on it does.
+    pub(crate) fn pressed_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || self.dialog_open(cx) {
+            return;
+        }
+        if let Some(page) = self.settings_page(cx).filter(|v| !v.read(cx).page_has_keys(window, cx)) {
+            page.update(cx, |v, cx| v.focus_page(window, cx));
+            cx.notify();
+        }
+    }
+
+    /// A press in the window under Settings that reached its frame. On the
+    /// page or the sidebar it has moved the keys already; anywhere else (a
+    /// notice's band, the gap that resizes the sidebar) it leaves them on the
+    /// side that has them, where the window would take them for the sidebar.
+    pub(crate) fn pressed_beside_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.surface.on_nav || window.default_prevented() {
+            return;
+        }
+        if let Some(page) = self.settings_page(cx) {
+            if !page.read(cx).page_has_keys(window, cx) {
+                page.update(cx, |v, cx| v.focus_page(window, cx));
+            }
+            window.prevent_default();
+        }
+    }
+
+    /// A key for whichever side of Settings has the keyboard. Whether it was
+    /// one.
+    pub(crate) fn settings_side_key(
+        &mut self,
+        chord: shelbi_state::keymap::KeyChord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.focus_handle.is_focused(window) {
+            return self.settings_key(chord, window, cx);
+        }
+        // A dialog on the page has its own keys, and so does a shortcut being
+        // typed.
+        let Some(page) = self.settings_page(cx).filter(|v| {
+            let v = v.read(cx);
+            !self.surface.dialog && !v.holds_keys(cx) && v.page_has_keys(window, cx)
+        }) else {
+            return false;
+        };
+        if page.update(cx, |v, cx| v.page_key(chord, window, cx)) {
+            return true;
+        }
+        if chord.code == Key::Esc && chord.mods.is_empty() {
+            self.leave_settings(window, cx);
+            return true;
+        }
+        false
     }
 
     /// Whether the main area, or its main pane, has the main area's keys

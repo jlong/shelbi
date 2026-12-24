@@ -117,7 +117,7 @@ pub enum KeybindingsEvent {
     /// `keys.yaml` was written, giving these merged keymaps: the window
     /// takes them at once.
     Saved(Box<Keymaps>),
-    /// Esc in the empty search: hand the keys back to the settings sidebar.
+    /// Esc in the empty search: hand the keys to the page itself.
     Leave,
 }
 
@@ -439,6 +439,11 @@ impl KeybindingsPage {
     fn reset_all(&mut self, cx: &mut Context<Self>) {
         let outcome = self.state.reset_all();
         self.settle(outcome, cx);
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
     }
 
     /// Esc in the search: clear it, or, empty, leave it.

@@ -356,7 +356,7 @@ impl Select {
             query: None,
             typed: String::new(),
             typed_at: None,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             scroll: MenuScroll::default(),
             trigger: Anchor::default(),
             _query_changed: None,

@@ -13,7 +13,7 @@
 //! and the ⋯ menu's Open {file} the project's YAML in an editor (an editor
 //! session on the far machine for a remote project).
 
-use gpui::{div, prelude::*, Context, Entity, Subscription, Window};
+use gpui::{div, prelude::*, App, Context, Entity, ScrollHandle, Subscription, Window};
 use shelbi_app::source::ProjectHandle;
 use shelbi_state::workflow_config::WorkflowConfig;
 
@@ -106,6 +106,11 @@ impl IssuesSettingsPage {
             }
         });
         cx.notify();
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self, cx: &App) -> ScrollHandle {
+        self.tracker.read(cx).scroll().clone()
     }
 
     /// Re-read the config when next drawn (the page was shown again). A

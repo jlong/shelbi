@@ -147,6 +147,11 @@ pub struct TerminalPage {
 }
 
 impl TerminalPage {
+    /// The sections' scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
     /// The page's state, and what the settings view keeps subscribed for
     /// it: the Option key's picks.
     pub fn new(cx: &mut Context<SettingsView>) -> (Self, Vec<Subscription>) {

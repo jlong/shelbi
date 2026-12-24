@@ -40,7 +40,7 @@
 //!
 //! Keys: New workspace takes Return or Space; the tables take the keyboard
 //! as the table component does (↑↓, Return opens, ⇧F10 opens a row's ⋮,
-//! ⌘⌫ asks to remove). Esc hands the keys back to the settings sidebar.
+//! ⌘⌫ asks to remove). Esc hands the keys to the page itself.
 //! When a dialog closes, focus returns to the row it was asked for from
 //! ([`WorkspacesPage::restore_focus`]), the renamed row after a rename, the
 //! next row after a removal, or New workspace.
@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use gpui::{
     canvas, deferred, div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    FontFeatures, KeyDownEvent, MouseDownEvent, Role, SharedString, Subscription, Task, Window,
+    FontFeatures, KeyDownEvent, MouseDownEvent, Role, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::settings::general::SaveStatus;
@@ -114,7 +114,7 @@ pub enum WorkspacesEvent {
     /// A reread found the pool changed: what the window shows from the
     /// config (its sidebar's workspaces) should follow.
     Changed,
-    /// Esc on the page: the keys go back to the settings sidebar.
+    /// Esc in the rows: the keys go to the page itself.
     Leave,
     /// Show Settings ▸ General, where Tailscale's settings are.
     ShowGeneral,
@@ -139,6 +139,8 @@ enum Menu {
 
 /// The Workspaces page.
 pub struct WorkspacesPage {
+    /// The page's scroll.
+    scroll: ScrollHandle,
     state: WorkspacesState,
     /// The window's project, read through its source.
     source: Arc<dyn ProjectSource>,
@@ -197,6 +199,7 @@ impl WorkspacesPage {
             }),
         ];
         let mut page = WorkspacesPage {
+            scroll: ScrollHandle::new(),
             state: WorkspacesState::new(handle.name()),
             source: handle.source.clone(),
             project_label: None,
@@ -206,7 +209,7 @@ impl WorkspacesPage {
             save,
             menu: None,
             menu_anchor: Default::default(),
-            new_focus: cx.focus_handle(),
+            new_focus: cx.focus_handle().tab_stop(true),
             origin: None,
             reload: false,
             reload_on_return: false,
@@ -262,6 +265,11 @@ impl WorkspacesPage {
             self.tailscale = in_use;
             cx.notify();
         }
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
     }
 
     /// Re-read the config when next drawn (the page was shown again). A
@@ -449,7 +457,7 @@ impl WorkspacesPage {
         cx.notify();
     }
 
-    /// Esc: the keys go back to the settings sidebar.
+    /// Esc: the control gives up the keys, to the page.
     fn leave(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         cx.emit(WorkspacesEvent::Leave);
@@ -931,6 +939,7 @@ impl Render for WorkspacesPage {
         let machines = (!matches!(self.state.load(), Load::Failed(_))).then(|| self.render_machines(&theme, cx));
         let callouts = self.callouts(&theme, cx);
         let mut page = ui::page("settings-workspaces", eyebrow, "Workspaces", &theme)
+            .track_scroll(&self.scroll)
             .action(new_workspace)
             .save_indicator(self.save.clone());
         if let Some(button) = menu_button {

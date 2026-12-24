@@ -49,7 +49,7 @@ use std::sync::Arc;
 
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, Focusable,
-    FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful, Subscription, Window,
+    FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, SharedString, Stateful, Subscription, Window,
 };
 use gpui_kit::component::input::{Escape, InputEvent, InputState, Textarea, TextareaState};
 use shelbi_app::settings::general::SaveStatus;
@@ -114,6 +114,8 @@ pub enum AgentsEvent {
 
 /// The Agents page.
 pub struct AgentsPage {
+    /// The page's scroll.
+    scroll: ScrollHandle,
     state: AgentsState,
     /// The window's project, read through its source.
     source: Arc<dyn ProjectSource>,
@@ -171,6 +173,7 @@ impl AgentsPage {
             }),
         ];
         let mut page = AgentsPage {
+            scroll: ScrollHandle::new(),
             state: AgentsState::new(project),
             source: handle.source.clone(),
             handle: handle.clone(),
@@ -221,10 +224,20 @@ impl AgentsPage {
         .detach();
     }
 
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
     /// Re-read the files when next drawn, to pick up hand edits (the page
     /// was shown again). A test's page reads no disk unless told to.
     pub fn reload_when_drawn(&mut self) {
         self.reload = !cfg!(test);
+    }
+
+    #[cfg(test)]
+    pub fn table(&self) -> &Entity<TableState> {
+        &self.table
     }
 
     /// The page's state.
@@ -1008,6 +1021,7 @@ impl Render for AgentsPage {
         let new_agent = style::small_icon_button("agents-new", icons::PLUS, "New agent", ButtonKind::Secondary, false, &theme)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_draft(None, String::new(), window, cx)));
         let mut page = ui::page("settings-agents", eyebrow, "Agents", &theme)
+            .track_scroll(&self.scroll)
             .action(new_agent)
             .save_indicator(self.save.clone());
         for c in self.callouts(&theme, cx) {

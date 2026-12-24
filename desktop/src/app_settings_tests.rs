@@ -138,6 +138,13 @@ impl Settings {
         shelbi_app::settings::pages().find(|p| self.bounds(p.selector()).is_some_and(|b| b.contains(&at)))
     }
 
+    /// Whether the page itself has the keys, no control on it.
+    fn page_focused(&mut self) -> bool {
+        let page = self.read(|w, cx| w.settings_page(cx)).expect("a page shows");
+        let page = self.read(|_, cx| gpui::Focusable::focus_handle(page.read(cx), cx));
+        self.h.cx.update(|window, _| page.is_focused(window))
+    }
+
     fn window_focused(&mut self) -> bool {
         let handle = self.read(|w, _| w.focus_handle.clone());
         self.h.cx.update(|window, _| handle.is_focused(window))
@@ -501,10 +508,10 @@ fn the_cli_field_is_read_only_and_shows_the_cli_found_at_launch(cx: &mut TestApp
     assert_eq!(cli_shown(&mut s, &view), "/opt/homebrew/bin/shelbi");
     assert!(s.drawn("settings-cli-browse") && !s.drawn("settings-cli-reset"), "no override to reset");
 
-    // Nothing in it takes the keys: a click leaves them with the window, and
-    // a typed letter goes there (the settings sidebar's j), not into it.
+    // Nothing in it takes the keys: a click gives them to the page, and a
+    // typed letter goes there, not into it.
     s.click("settings-cli-path");
-    assert!(s.window_focused(), "the field can't be focused");
+    assert!(s.page_focused(), "the field can't be focused");
     s.key("j");
     assert_eq!(cli_shown(&mut s, &view), "/opt/homebrew/bin/shelbi");
 
@@ -1256,7 +1263,7 @@ fn the_search_and_the_context_picker_narrow_the_list(cx: &mut TestAppContext) {
     s.key("escape");
     assert!(s.drawn("keybinding-sidebar-row-nav_up"));
     s.key("escape");
-    assert!(s.window_focused());
+    assert!(s.page_focused());
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
 
     s.click("keybindings-context");
@@ -5490,7 +5497,7 @@ fn add_machine_saves_a_validated_ssh_draft(cx: &mut TestAppContext) {
     assert_eq!(s.machine_names(), ["This Mac", "Build server", "GPU box"], "the page reread");
     assert!(s.drawn("machine-row-GPU box"));
     assert_eq!(s.read(|w, _| w.pool_refreshes), refreshes + 1, "the sidebar follows");
-    assert!(s.window_focused(), "the keys go back where they were");
+    assert!(s.page_focused(), "the keys go back where they were");
 }
 
 #[gpui::test]
@@ -5642,7 +5649,7 @@ fn cancel_and_escape_discard_the_draft(cx: &mut TestAppContext) {
     s.key("escape");
     assert!(s.machine_form().is_none());
     assert_eq!(s.page(), Some(SettingsPage::Workspaces), "Esc closed only the form");
-    assert!(s.window_focused());
+    assert!(s.page_focused());
     s.click("machine-configure-Build server");
     s.type_in_form(MachineField::Tags, "zzz");
     s.click("machine-form-cancel");
@@ -7292,3 +7299,6 @@ fn the_settings_sidebar_is_dark_until_a_field_has_the_keys(cx: &mut TestAppConte
     s.settle();
     assert!(s.read(|w, _| w.nav_is_dark()));
 }
+
+#[path = "app_settings_focus_tests.rs"]
+mod focus;

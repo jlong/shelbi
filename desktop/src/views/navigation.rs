@@ -34,7 +34,7 @@
 
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, Context, CursorStyle, DragMoveEvent, Entity, EventEmitter, FocusHandle,
-    KeyDownEvent, Role, SharedString, Window,
+    KeyDownEvent, Role, ScrollHandle, SharedString, Window,
 };
 use shelbi_app::settings::navigation::{self as navpage, view_label, NavigationForm, SaveStatus};
 use shelbi_app::settings::tracker::UNREADABLE;
@@ -80,6 +80,8 @@ enum Change {
 
 /// The Navigation page.
 pub struct NavigationPage {
+    /// The page's scroll.
+    scroll: ScrollHandle,
     form: NavigationForm,
     handle: ProjectHandle,
     save: Entity<SaveIndicator>,
@@ -114,6 +116,7 @@ pub fn view_selector(view: NavView) -> &'static str {
 impl NavigationPage {
     pub fn new(handle: &ProjectHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut page = NavigationPage {
+            scroll: ScrollHandle::new(),
             form: NavigationForm::default(),
             handle: handle.clone(),
             save: cx.new(SaveIndicator::new),
@@ -150,6 +153,11 @@ impl NavigationPage {
         }
         self.form.load(config);
         cx.notify();
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
     }
 
     /// Re-read the config when next drawn (the page was shown again), and
@@ -456,6 +464,7 @@ impl Render for NavigationPage {
             self.load(window, cx);
         }
         let mut page = ui::page("settings-navigation", self.eyebrow(), SettingsPage::Navigation.label(), &theme)
+            .track_scroll(&self.scroll)
             .save_indicator(self.save.clone());
         if let Some(menu) = self.menu.render(
             "settings-navigation",

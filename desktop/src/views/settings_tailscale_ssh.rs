@@ -70,7 +70,7 @@ impl SshPart {
     pub(super) fn new(cx: &mut Context<SettingsView>) -> SshPart {
         SshPart {
             table: SshTable::default(),
-            switch: cx.focus_handle(),
+            switch: cx.focus_handle().tab_stop(true),
             rows: HashMap::new(),
             state: cx.new(|cx| TableState::new(TABLE, cx)),
             dialog: None,

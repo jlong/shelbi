@@ -52,7 +52,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{
-    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseDownEvent, SharedString,
+    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseDownEvent, ScrollHandle, SharedString,
     Subscription, Task, Window,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
@@ -270,6 +270,8 @@ pub(super) fn input_field(
 
 /// The Properties page.
 pub struct PropertiesPage {
+    /// The page's scroll.
+    scroll: ScrollHandle,
     form: PropertiesForm,
     handle: ProjectHandle,
     inputs: HashMap<Text, Entity<InputState>>,
@@ -323,6 +325,7 @@ impl PropertiesPage {
             }
         }));
         let mut page = PropertiesPage {
+            scroll: ScrollHandle::new(),
             form,
             handle: handle.clone(),
             inputs,
@@ -437,6 +440,11 @@ impl PropertiesPage {
     fn sync_save(&mut self, cx: &mut Context<Self>) {
         let status = self.form.status().clone();
         self.save.update(cx, |s, cx| s.follow(&status, cx));
+    }
+
+    /// The page's scroll, which the window's scrolling keys move.
+    pub fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
     }
 
     /// Re-read the config when next drawn (the page was shown again), and
@@ -721,6 +729,7 @@ impl Render for PropertiesPage {
             self.load(window, cx);
         }
         let mut page = ui::page("settings-properties", self.eyebrow(), TITLE, &theme)
+            .track_scroll(&self.scroll)
             .save_indicator(self.save.clone());
         if let Some(menu) = self.menu.render("settings-properties", "settings-properties-menu-panel", &self.handle.link, &theme, cx, |p: &mut Self| &mut p.menu) {
             page = page.menu(menu);
