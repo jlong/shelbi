@@ -587,7 +587,7 @@ keymap:
 ## follows Omarchy on a machine that runs Omarchy and is roadster elsewhere.
 ## appearance is Roadster's mode: auto, dark, light. auto (what a config
 ## without the key gets) follows the system appearance in the desktop app and
-## is dark in the TUI.
+## the terminal's background in the TUI.
 tui:
   # theme: roadster
   appearance: dark

@@ -55,6 +55,7 @@ pub struct Args {
 /// Dispatch `shelbi __session`.
 pub fn run(args: Args) -> Result<()> {
     shelbi_session::run(shelbi_session::RunArgs {
+        colors: Some(shelbi_app::theme::session::configured()),
         env: args.env,
         pane: args
             .pane_kind

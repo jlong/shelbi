@@ -269,6 +269,7 @@ fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> Result<PathBuf,
     let id = shelbi_session::layout::derive_id_now(name);
     let paths = SessionPaths::new(root, &id);
     let args = shelbi_session::RunArgs {
+        colors: None,
         env: Vec::new(),
         pane: None,
         id,

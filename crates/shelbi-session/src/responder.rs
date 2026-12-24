@@ -17,18 +17,29 @@
 //! for query sequences and returns the replies to write back onto the PTY master
 //! (the child's stdin). It is deliberately independent of the render emulator,
 //! reading only a [`CursorSource`] (the live emulator cursor) and a
-//! [`ColorState`] (a dark default until a client reports its real colors).
+//! [`ColorState`] (the configured theme's colors until a client reports its
+//! own).
 //!
 //! Ported from the Phase 0 `rt-spike-agents` responder, which proved it end to
 //! end against real Claude Code and Codex.
+//!
+//! A program that wants to follow the theme while it runs turns on DEC private
+//! mode **2031** (color-scheme updates). The responder tracks it, answers the
+//! DECRQM probe for it (`CSI ? 2031 $ p`) and the one-off query
+//! (`CSI ? 996 n`), and the session sends the program `CSI ? 997 ; 1 n` (dark)
+//! or `; 2 n` (light) when its colors change
+//! ([`ColorState::take_notification`]). Claude Code's `auto` theme asks for the
+//! background again only when it hears that.
 //!
 //! The same scan also notes the last **OSC 7** (`file://host/path`) naming
 //! this machine, the freshest answer to the session's `cwd` request (see
 //! [`crate::cwd`]). It is not a query, so nothing is written back for it.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+
+use shelbi_proto::{ClientColors, Rgb};
 
 use crate::vt::{Token, Tokenizer};
 
@@ -53,58 +64,93 @@ impl KittyFlags {
     }
 }
 
-/// Shared default foreground/background the session answers color queries with.
+/// The default foreground and background the session answers color queries
+/// with, and whether the program asked to hear when they change (DEC private
+/// mode 2031).
 ///
-/// Before any client has reported its real colors the session uses a **dark
-/// default** (light-grey on black). When a client connects and reports colors in
-/// its hello, the session updates this and later color queries reflect it.
-/// Packed as `0x00RRGGBB` in two atomics so the PTY reader thread can read it
-/// without locking.
+/// It starts at the colors the session was launched with (the configured
+/// theme's, or [`DARK`] when it was given none) and follows the client that is
+/// showing the session ([`Shared::report_colors`](crate::session::Shared::report_colors)).
+/// The pair is packed into one atomic, so the PTY reader thread reads it
+/// without locking and never sees half a change.
 #[derive(Clone)]
 pub struct ColorState {
-    fg: Arc<AtomicU32>,
-    bg: Arc<AtomicU32>,
+    colors: Arc<AtomicU64>,
+    /// Mode 2031, as the program last set it.
+    updates: Arc<AtomicBool>,
+    /// The colors the program last knew about: a change is told once, however
+    /// many clients report it.
+    told: Arc<AtomicU64>,
 }
+
+/// Light grey on black: the colors of a session launched with none.
+pub const DARK: ClientColors = ClientColors {
+    foreground: Rgb { r: 0xcc, g: 0xcc, b: 0xcc },
+    background: Rgb { r: 0, g: 0, b: 0 },
+};
 
 impl Default for ColorState {
     fn default() -> Self {
-        Self {
-            // Dark default: light grey foreground on a black background.
-            fg: Arc::new(AtomicU32::new(0x00cc_cccc)),
-            bg: Arc::new(AtomicU32::new(0x0000_0000)),
-        }
+        Self::new(DARK)
     }
 }
 
 impl ColorState {
-    /// Report the client's real colors (from its hello), overriding the dark
-    /// default for subsequent queries.
-    pub fn set(&self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
-        self.fg.store(pack(fg), Ordering::Relaxed);
-        self.bg.store(pack(bg), Ordering::Relaxed);
+    /// Answer with `colors` until a client reports its own.
+    pub fn new(colors: ClientColors) -> Self {
+        Self {
+            colors: Arc::new(AtomicU64::new(pack(colors))),
+            updates: Arc::new(AtomicBool::new(false)),
+            told: Arc::new(AtomicU64::new(pack(colors))),
+        }
     }
 
-    fn foreground(&self) -> (u8, u8, u8) {
-        unpack(self.fg.load(Ordering::Relaxed))
+    /// Answer every later query with `colors`. Returns whether they are new.
+    pub fn set(&self, colors: ClientColors) -> bool {
+        self.colors.swap(pack(colors), Ordering::SeqCst) != pack(colors)
     }
 
-    fn background(&self) -> (u8, u8, u8) {
-        unpack(self.bg.load(Ordering::Relaxed))
+    /// The colors queries are answered with now.
+    pub fn get(&self) -> ClientColors {
+        unpack(self.colors.load(Ordering::SeqCst))
+    }
+
+    /// What to tell the program about the colors as they are now: nothing
+    /// when they haven't changed since the last call, or when it didn't ask
+    /// (mode 2031 is off). Call it holding the child's writer and write what
+    /// it returns there, so changes that race are told once each, in order.
+    pub fn take_notification(&self) -> Option<Vec<u8>> {
+        let now = self.colors.load(Ordering::SeqCst);
+        if self.told.swap(now, Ordering::SeqCst) == now {
+            return None;
+        }
+        self.updates.load(Ordering::SeqCst).then(|| scheme_report(unpack(now)))
     }
 }
 
-fn pack((r, g, b): (u8, u8, u8)) -> u32 {
-    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+/// `CSI ? 997 ; Ps n`: 1 for a dark color scheme, 2 for a light one.
+fn scheme_report(colors: ClientColors) -> Vec<u8> {
+    let ps = if colors.is_dark() { 1 } else { 2 };
+    format!("\x1b[?997;{ps}n").into_bytes()
 }
 
-fn unpack(v: u32) -> (u8, u8, u8) {
-    (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
+fn pack(c: ClientColors) -> u64 {
+    let rgb = |c: Rgb| u64::from(u32::from_be_bytes([0, c.r, c.g, c.b]));
+    rgb(c.foreground) << 24 | rgb(c.background)
+}
+
+fn unpack(v: u64) -> ClientColors {
+    let [_, _, fr, fg, fb, br, bg, bb] = v.to_be_bytes();
+    ClientColors {
+        foreground: Rgb { r: fr, g: fg, b: fb },
+        background: Rgb { r: br, g: bg, b: bb },
+    }
 }
 
 /// An xterm `rgb:RRRR/GGGG/BBBB` string, doubling each 8-bit channel to 16-bit
 /// as terminals report.
-fn rgb_string(c: (u8, u8, u8)) -> String {
-    format!("rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}", c.0, c.1, c.2)
+fn rgb_string(c: Rgb) -> String {
+    format!("rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}", c.r, c.g, c.b)
 }
 
 /// A query the responder recognized and the bytes it decided to reply with.
@@ -130,6 +176,9 @@ impl CursorSource for FixedCursor {
         (self.0, self.1)
     }
 }
+
+/// DEC private mode 2031: tell the program when the color scheme changes.
+const COLOR_UPDATES: &[u8] = b"2031";
 
 /// The scanning state machine. One per session, fed every chunk of child output.
 pub struct Responder {
@@ -186,6 +235,12 @@ impl Responder {
                     }
                     self.queries.on_osc(body)
                 }
+                // A full reset (`reset`, after a program died without
+                // cleaning up) turns the mode off with everything else.
+                Some(Token::Reset) => {
+                    self.queries.colors.updates.store(false, Ordering::SeqCst);
+                    None
+                }
                 None => None,
             };
             answers.extend(answer);
@@ -227,8 +282,23 @@ impl Queries {
                         format!("\x1b[?{r};{c};1R").into_bytes(),
                     )
                 }
+                b"?996" => answer("color scheme", scheme_report(self.colors.get())),
                 _ => None,
             },
+            // DECSET / DECRST: a list of modes at once.
+            b'h' | b'l' => {
+                let mut modes = params.strip_prefix(b"?")?.split(|&b| b == b';');
+                if modes.any(|m| m == COLOR_UPDATES) {
+                    self.colors.updates.store(final_byte == b'h', Ordering::SeqCst);
+                }
+                None
+            }
+            // DECRQM, answered with DECRPM: 1 is set, 2 reset (0 would be
+            // "not recognized").
+            b'p' if params.strip_prefix(b"?").and_then(|p| p.strip_suffix(b"$")) == Some(COLOR_UPDATES) => {
+                let ps = if self.colors.updates.load(Ordering::SeqCst) { 1 } else { 2 };
+                answer("DECRQM color-scheme updates", format!("\x1b[?2031;{ps}$y").into_bytes())
+            }
             b'c' => {
                 if params.is_empty() || params == b"0" {
                     // Primary DA: claim a VT220 with sixel-ish extensions.
@@ -291,9 +361,9 @@ impl Queries {
             return None;
         }
         let (query, code, color) = if body.starts_with(b"10;") {
-            ("OSC 10 foreground color", 10, self.colors.foreground())
+            ("OSC 10 foreground color", 10, self.colors.get().foreground)
         } else if body.starts_with(b"11;") {
-            ("OSC 11 background color", 11, self.colors.background())
+            ("OSC 11 background color", 11, self.colors.get().background)
         } else {
             return None;
         };
@@ -345,15 +415,82 @@ mod tests {
         assert_eq!(r.scan(b"\x1b[5n", &FixedCursor(1, 1))[0].reply, b"\x1b[0n");
     }
 
+    const LIGHT: ClientColors = ClientColors {
+        foreground: Rgb { r: 0, g: 0, b: 0 },
+        background: Rgb { r: 0xff, g: 0xff, b: 0xff },
+    };
+
+    fn scan(r: &mut Responder, bytes: &[u8]) -> Vec<Vec<u8>> {
+        r.scan(bytes, &FixedCursor(1, 1)).into_iter().map(|a| a.reply).collect()
+    }
+
+    #[test]
+    fn color_updates_are_probed_set_and_reset() {
+        let mut r = resp();
+        assert_eq!(scan(&mut r, b"\x1b[?2031$p"), [b"\x1b[?2031;2$y"]);
+        assert!(scan(&mut r, b"\x1b[?2031h").is_empty(), "setting it is not a query");
+        assert_eq!(scan(&mut r, b"\x1b[?2031$p"), [b"\x1b[?2031;1$y"]);
+        assert!(scan(&mut r, b"\x1b[?2031l").is_empty());
+        assert_eq!(scan(&mut r, b"\x1b[?2031$p"), [b"\x1b[?2031;2$y"]);
+        // In a list with other modes, split across reads.
+        scan(&mut r, b"\x1b[?1004;20");
+        scan(&mut r, b"31;2004h");
+        assert_eq!(scan(&mut r, b"\x1b[?2031$p"), [b"\x1b[?2031;1$y"]);
+        // Other modes, the ANSI mode of the same number and other probes
+        // leave it alone.
+        for other in [b"\x1b[?1004l".as_slice(), b"\x1b[2031l", b"\x1b[?20310l", b"\x1b[?1004$p"] {
+            assert!(scan(&mut r, other).is_empty());
+        }
+        assert_eq!(scan(&mut r, b"\x1b[?2031$p"), [b"\x1b[?2031;1$y"]);
+        // A full reset turns it off.
+        scan(&mut r, b"\x1bc");
+        assert_eq!(scan(&mut r, b"\x1b[?2031$p"), [b"\x1b[?2031;2$y"]);
+    }
+
+    #[test]
+    fn the_color_scheme_query_reports_light_or_dark() {
+        let colors = ColorState::default();
+        let mut r = Responder::new(KittyFlags::default(), colors.clone());
+        assert_eq!(scan(&mut r, b"\x1b[?996n"), [b"\x1b[?997;1n"]);
+        colors.set(LIGHT);
+        assert_eq!(scan(&mut r, b"\x1b[?996n"), [b"\x1b[?997;2n"]);
+    }
+
+    #[test]
+    fn a_color_change_is_told_once_and_only_while_the_mode_is_on() {
+        let colors = ColorState::default();
+        let mut r = Responder::new(KittyFlags::default(), colors.clone());
+        colors.set(LIGHT);
+        assert_eq!(colors.take_notification(), None, "the program didn't ask");
+
+        scan(&mut r, b"\x1b[?2031h");
+        assert_eq!(colors.take_notification(), None, "nothing changed since");
+        colors.set(DARK);
+        assert_eq!(colors.take_notification().as_deref(), Some(b"\x1b[?997;1n".as_slice()));
+        colors.set(DARK);
+        assert_eq!(colors.take_notification(), None, "the same colors again");
+        colors.set(LIGHT);
+        assert_eq!(colors.take_notification().as_deref(), Some(b"\x1b[?997;2n".as_slice()));
+        // Another light theme: still light, but its colors are new.
+        let mut paper = LIGHT;
+        paper.background.b = 0xe0;
+        colors.set(paper);
+        assert_eq!(colors.take_notification().as_deref(), Some(b"\x1b[?997;2n".as_slice()));
+
+        scan(&mut r, b"\x1b[?2031l");
+        colors.set(DARK);
+        assert_eq!(colors.take_notification(), None);
+    }
+
     #[test]
     fn color_query_uses_dark_default_then_client_colors() {
         let colors = ColorState::default();
         let mut r = Responder::new(KittyFlags::default(), colors.clone());
-        // Dark default background is black.
+        // A session launched with no colors answers with the dark default.
         let bg = r.scan(b"\x1b]11;?\x07", &FixedCursor(1, 1));
         assert_eq!(bg[0].reply, b"\x1b]11;rgb:0000/0000/0000\x07");
         // Client reports a light background; later queries reflect it.
-        colors.set((0, 0, 0), (0xff, 0xff, 0xff));
+        colors.set(LIGHT);
         let bg2 = r.scan(b"\x1b]11;?\x07", &FixedCursor(1, 1));
         assert_eq!(bg2[0].reply, b"\x1b]11;rgb:ffff/ffff/ffff\x07");
         // A set (no "?") is never answered.

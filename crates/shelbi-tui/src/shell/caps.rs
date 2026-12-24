@@ -32,6 +32,8 @@
 //! frame with a short timeout ([`probe_terminal`]), falling back to the safe
 //! `false` defaults when no reply arrives.
 
+use shelbi_proto::{ClientColors, Rgb};
+
 /// An outer multiplexer the shell is running inside, detected from the
 /// environment. We don't branch behavior on it (the shell is just a full-screen
 /// program either way), but it tailors the keyboard-protocol notice to the
@@ -166,6 +168,9 @@ pub(crate) struct Probe {
     pub keyboard: bool,
     /// The kitty graphics protocol (an `OK` to the graphics query).
     pub graphics: bool,
+    /// The terminal answered at all (its device attributes, which end the
+    /// reply), so it can be asked for more.
+    pub answered: bool,
 }
 
 /// The id the graphics query asks about (any id: the query stores nothing).
@@ -207,25 +212,57 @@ pub(crate) fn probe_query(graphics: bool) -> Vec<u8> {
 /// isn't stolen by a concurrent reader.
 #[cfg(unix)]
 pub(crate) fn probe_terminal(timeout: std::time::Duration, graphics: bool) -> Probe {
+    ask(&probe_query(graphics), timeout, parse_probe_reply).0
+}
+
+/// Send `query` to the terminal and read its reply with `parse`, for at most
+/// `timeout`: what `parse` made of it, and whether the reply was complete.
+#[cfg(unix)]
+fn ask<T: Default>(query: &[u8], timeout: std::time::Duration, parse: fn(&[u8]) -> (T, bool)) -> (T, bool) {
     use std::io::Write;
 
-    let query = probe_query(graphics);
     // Write the query to the controlling terminal; fall back to stdout if
     // `/dev/tty` can't be opened (e.g. no controlling terminal).
     let wrote_tty = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/tty")
         .ok()
-        .and_then(|mut f| f.write_all(&query).and_then(|()| f.flush()).ok())
+        .and_then(|mut f| f.write_all(query).and_then(|()| f.flush()).ok())
         .is_some();
     if !wrote_tty {
         let mut out = std::io::stdout();
-        if out.write_all(&query).and_then(|()| out.flush()).is_err() {
-            return Probe::default();
+        if out.write_all(query).and_then(|()| out.flush()).is_err() {
+            return (T::default(), false);
         }
     }
 
-    read_probe_reply(libc::STDIN_FILENO, timeout)
+    read_reply(libc::STDIN_FILENO, timeout, parse)
+}
+
+/// How long to wait for the terminal's colors. Only a terminal that just
+/// answered is asked, so this is for a slow link, not a silent one: it's long
+/// because a reply that comes after it is read as typing.
+#[cfg(unix)]
+const COLORS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The terminal's own default foreground and background (OSC 10 and 11).
+/// `None` when it doesn't say.
+///
+/// The precondition is [`probe_terminal`]'s, and the terminal must have
+/// answered that (or this) before: the reply to an OSC query that nobody is
+/// left waiting for reaches the event loop as typed characters.
+#[cfg(unix)]
+pub(crate) fn probe_colors() -> Option<ClientColors> {
+    match ask(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c", COLORS_TIMEOUT, parse_colors_reply) {
+        (reply, true) => reply.colors(),
+        (_, false) => None,
+    }
+}
+
+/// Windows: no round-trip ([`probe_terminal`]).
+#[cfg(not(unix))]
+pub(crate) fn probe_colors() -> Option<ClientColors> {
+    None
 }
 
 /// Windows: no round-trip. crossterm reads the console's input records there,
@@ -236,28 +273,32 @@ pub(crate) fn probe_terminal(timeout: std::time::Duration, graphics: bool) -> Pr
 /// doesn't speak the kitty graphics protocol, so images are placeholders.
 #[cfg(not(unix))]
 pub(crate) fn probe_terminal(_timeout: std::time::Duration, _graphics: bool) -> Probe {
-    Probe { keyboard: true, graphics: false }
+    Probe { keyboard: true, graphics: false, answered: false }
 }
 
 /// Read bytes from `fd` until the terminal's reply ends (its device
-/// attributes, see [`parse_probe_reply`]) or `timeout` elapses. Returns what
-/// the reply showed by then: on a timeout or a read error, whatever had
+/// attributes, as `parse` finds them) or `timeout` elapses. Returns what the
+/// reply showed by then, and whether it had ended: on a timeout or a read error, whatever had
 /// arrived (nothing, usually).
 #[cfg(unix)]
-fn read_probe_reply(fd: std::os::unix::io::RawFd, timeout: std::time::Duration) -> Probe {
+fn read_reply<T>(
+    fd: std::os::unix::io::RawFd,
+    timeout: std::time::Duration,
+    parse: fn(&[u8]) -> (T, bool),
+) -> (T, bool) {
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::with_capacity(128);
     let mut chunk = [0u8; 128];
     loop {
-        let (probe, done) = parse_probe_reply(&buf);
+        let (probe, done) = parse(&buf);
         if done {
-            return probe;
+            return (probe, true);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return probe;
+            return (probe, false);
         }
         let ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
         let mut pfd = libc::pollfd {
@@ -271,11 +312,11 @@ fn read_probe_reply(fd: std::os::unix::io::RawFd, timeout: std::time::Duration) 
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return probe;
+            return (probe, false);
         }
         if r == 0 || pfd.revents & libc::POLLIN == 0 {
             // Timed out, or POLLERR / POLLHUP / POLLNVAL: no more reply coming.
-            return probe;
+            return (probe, false);
         }
         // SAFETY: `fd` is readable (POLLIN); `chunk` is a valid writable buffer.
         let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast::<libc::c_void>(), chunk.len()) };
@@ -283,10 +324,10 @@ fn read_probe_reply(fd: std::os::unix::io::RawFd, timeout: std::time::Duration) 
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return probe;
+            return (probe, false);
         }
         if n == 0 {
-            return probe; // EOF
+            return (probe, false); // EOF
         }
         buf.extend_from_slice(&chunk[..n as usize]);
     }
@@ -337,7 +378,10 @@ pub(crate) fn parse_probe_reply(buf: &[u8]) -> (Probe, bool) {
                 let private = body.first() == Some(&b'?');
                 match body[fin] {
                     b'u' if private => probe.keyboard = true,
-                    b'c' if private => return (probe, true),
+                    b'c' if private => {
+                        probe.answered = true;
+                        return (probe, true);
+                    }
                     _ => {}
                 }
                 i += 2 + fin + 1;
@@ -346,6 +390,73 @@ pub(crate) fn parse_probe_reply(buf: &[u8]) -> (Probe, bool) {
         }
     }
     (probe, false)
+}
+
+/// The colors in a reply to [`probe_colors`]' queries, so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct ColorsReply {
+    foreground: Option<Rgb>,
+    background: Option<Rgb>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl ColorsReply {
+    fn colors(self) -> Option<ClientColors> {
+        Some(ClientColors { foreground: self.foreground?, background: self.background? })
+    }
+}
+
+/// Read the terminal's reply to the color queries so far, and whether it's
+/// complete: `OSC 10 ; rgb:RRRR/GGGG/BBBB` and `OSC 11 ; …`, each ended by BEL
+/// or `ESC \`, then the device attributes. Anything else is skipped.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn parse_colors_reply(buf: &[u8]) -> (ColorsReply, bool) {
+    let mut reply = ColorsReply::default();
+    let mut rest = buf;
+    while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
+        rest = &rest[at + 1..];
+        match rest.first() {
+            Some(b']') => {
+                let Some(end) = rest.iter().position(|&b| b == 0x07 || b == 0x1b) else { break };
+                let (body, after) = (&rest[1..end], &rest[end..]);
+                if let Some(spec) = body.strip_prefix(b"10;") {
+                    reply.foreground = parse_rgb(spec);
+                } else if let Some(spec) = body.strip_prefix(b"11;") {
+                    reply.background = parse_rgb(spec);
+                }
+                // An ESC here is the terminator's, whose `\` means nothing
+                // to the next pass.
+                rest = after;
+            }
+            Some(b'[') => {
+                let body = &rest[1..];
+                let Some(fin) = body.iter().position(|b| (0x40..=0x7e).contains(b)) else { break };
+                if body[fin] == b'c' && body[0] == b'?' {
+                    return (reply, true);
+                }
+                rest = &body[fin + 1..];
+            }
+            _ => {}
+        }
+    }
+    (reply, false)
+}
+
+/// An X11 color spec as terminals reply with it: `rgb:` and three channels of
+/// one to four hex digits, or `rgba:` with an alpha, which is dropped.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_rgb(spec: &[u8]) -> Option<Rgb> {
+    let spec = std::str::from_utf8(spec).ok()?;
+    let mut channels = spec.strip_prefix("rgba:").or_else(|| spec.strip_prefix("rgb:"))?.split('/').map(|hex| {
+        if hex.is_empty() || hex.len() > 4 {
+            return None;
+        }
+        let max = (1u32 << (4 * hex.len())) - 1;
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        u8::try_from((value * 255 + max / 2) / max).ok()
+    });
+    Some(Rgb { r: channels.next()??, g: channels.next()??, b: channels.next()?? })
 }
 
 /// Pure `$TMUX` / `$STY` → nesting decision, split out for testing. tmux wins
@@ -579,23 +690,24 @@ mod tests {
 
     #[test]
     fn probe_reply_reads_each_answer_until_the_device_attributes() {
-        let both = Probe { keyboard: true, graphics: true };
+        let both = Probe { keyboard: true, graphics: true, answered: true };
+        let answered = Probe { answered: true, ..Probe::default() };
         // Ghostty / kitty: graphics OK, keyboard flags, device attributes.
         assert_eq!(parse_probe_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?1u\x1b[?62;c"), (both, true));
         // Keyboard only (the graphics query ignored): the flags, then the end.
-        let keyboard = Probe { keyboard: true, graphics: false };
+        let keyboard = Probe { keyboard: true, graphics: false, answered: true };
         assert_eq!(parse_probe_reply(b"\x1b[?1u\x1b[?62;c"), (keyboard, true));
         // Device attributes only (Terminal.app): neither.
-        assert_eq!(parse_probe_reply(b"\x1b[?62;1;6c"), (Probe::default(), true));
+        assert_eq!(parse_probe_reply(b"\x1b[?62;1;6c"), (answered, true));
         // A graphics error isn't support, and its text (`c`, `u`) decides nothing.
         let err = b"\x1b_Gi=31;ENOTSUPPORTED:cannot use u\x1b\\\x1b[?62;c";
-        assert_eq!(parse_probe_reply(err), (Probe::default(), true));
+        assert_eq!(parse_probe_reply(err), (answered, true));
         // Not all here yet: what's arrived, not done.
-        assert_eq!(parse_probe_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;1"), (Probe { keyboard: false, graphics: true }, false));
+        assert_eq!(parse_probe_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;1"), (Probe { graphics: true, ..Probe::default() }, false));
         assert_eq!(parse_probe_reply(b"\x1b_Gi=31;O"), (Probe::default(), false));
         assert_eq!(parse_probe_reply(b""), (Probe::default(), false));
         // A key typed meanwhile, or a non-private CSI, is skipped.
-        assert_eq!(parse_probe_reply(b"j\x1b[2c\x1b[?0u"), (keyboard, false));
+        assert_eq!(parse_probe_reply(b"j\x1b[2c\x1b[?0u"), (Probe { answered: false, ..keyboard }, false));
     }
 
     #[test]
@@ -624,9 +736,10 @@ mod tests {
         let (reader, _writer) = std::io::pipe().expect("pipe");
         let timeout = Duration::from_millis(80);
         let start = Instant::now();
-        let probe = super::read_probe_reply(reader.as_raw_fd(), timeout);
+        let (probe, done) = super::read_reply(reader.as_raw_fd(), timeout, parse_probe_reply);
         let elapsed = start.elapsed();
         assert_eq!(probe, Probe::default(), "a terminal that never answers is treated as no-kitty");
+        assert!(!done);
         assert!(
             elapsed < timeout + Duration::from_millis(400),
             "the probe must return near its {timeout:?} budget, not block (took {elapsed:?})"
@@ -644,8 +757,38 @@ mod tests {
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         writer.write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[?1u\x1b[?62;c").expect("seed reply");
         drop(writer); // EOF after the reply so a mis-parse can't block
-        let probe = super::read_probe_reply(reader.as_raw_fd(), crate::TEST_WAIT);
-        assert_eq!(probe, Probe { keyboard: true, graphics: true });
+        let (probe, done) = super::read_reply(reader.as_raw_fd(), crate::TEST_WAIT, parse_probe_reply);
+        assert_eq!(probe, Probe { keyboard: true, graphics: true, answered: true });
+        assert!(done);
+    }
+
+    #[test]
+    fn the_terminals_colors_read_from_its_reply() {
+        let light = Some(ClientColors {
+            foreground: Rgb { r: 0x4c, g: 0x4f, b: 0x69 },
+            background: Rgb { r: 0xff, g: 0xff, b: 0xff },
+        });
+        let read = |bytes: &[u8]| {
+            let (reply, done) = parse_colors_reply(bytes);
+            (reply.colors(), done)
+        };
+        // Ghostty and iTerm end with what was asked with; tmux and others BEL.
+        assert_eq!(
+            read(b"\x1b]10;rgb:4c4c/4f4f/6969\x1b\\\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;c"),
+            (light, true)
+        );
+        assert_eq!(read(b"\x1b]10;rgb:4c/4f/69\x07\x1b]11;rgba:f/f/f/8\x07\x1b[?1;2c"), (light, true));
+        // Not all here yet, at every cut.
+        let whole = b"\x1b]10;rgb:4c4c/4f4f/6969\x1b\\\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;c";
+        for cut in 0..whole.len() {
+            assert!(!read(&whole[..cut]).1, "cut at {cut}");
+        }
+        // A terminal that answers neither, or one; a spec that isn't a color.
+        assert_eq!(read(b"\x1b[?62;c"), (None, true));
+        assert_eq!(read(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;c"), (None, true));
+        assert_eq!(read(b"\x1b]10;black\x07\x1b]11;rgb:00000/0/0\x07\x1b[?62;c"), (None, true));
+        // Keys typed meanwhile decide nothing.
+        assert_eq!(read(b"c\x1b[A\x1b]10;rgb:4c/4f/69\x07c\x1b]11;rgb:f/f/f\x07\x1b[c\x1b[?1c"), (light, true));
     }
 
     #[test]

@@ -41,7 +41,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use shelbi_core::platform::{self, ipc::UnixListener, signal};
-use shelbi_proto::{ExtFrame, Frame, Output, Resized};
+use shelbi_proto::{ClientColors, ExtFrame, Frame, Output, Resized};
 
 use crate::emulator::{EmuEvent, Emulator};
 use crate::history::{RawLog, RawRing};
@@ -138,6 +138,9 @@ pub struct RunArgs {
     pub env: Vec<(String, String)>,
     /// What a split pane launched, recorded in `meta.json` ([`Meta::pane`]).
     pub pane: Option<crate::meta::PaneMeta>,
+    /// The colors to answer the child's color queries with until a client
+    /// reports its own: the configured theme's. `None` is a dark default.
+    pub colors: Option<ClientColors>,
     /// Whether this session acts as a daemon watchdog (see
     /// [`crate::daemon_watchdog`]). True for a real `shelbi __session`; set
     /// `false` by in-process tests that drive [`run`] on a thread. The watchdog
@@ -176,14 +179,61 @@ struct Sizing {
     closed: bool,
 }
 
-/// State shared between the PTY reader thread, the resize debouncer, the
-/// keepalive timer, and the per-client threads.
+/// The clients showing this session and the colors each draws it in, in the
+/// order they came. The first one's are the session's.
+///
+/// One program has one set of colors, and two clients can disagree (the
+/// desktop app in light beside a TUI in dark). Following whichever client was
+/// typed in or focused last would repaint the program each time the user moved
+/// between them, so the one that came first keeps it until it leaves; then the
+/// next takes over. When the last one leaves its colors stay, so reopening the
+/// same window changes nothing.
+#[derive(Default)]
+struct Viewers(Vec<(u64, ClientColors)>);
+
+impl Viewers {
+    fn report(&mut self, client_id: u64, colors: ClientColors) {
+        match self.0.iter_mut().find(|(id, _)| *id == client_id) {
+            Some((_, shown)) => *shown = colors,
+            None => self.0.push((client_id, colors)),
+        }
+    }
+
+    fn leave(&mut self, client_id: u64) {
+        self.0.retain(|(id, _)| *id != client_id);
+    }
+
+    /// The colors the program should be told, `None` with nobody watching.
+    fn colors(&self) -> Option<ClientColors> {
+        self.0.first().map(|(_, colors)| *colors)
+    }
+}
+
+/// What the color notifier thread waits on ([`spawn_color_notifier`]).
+#[derive(Default)]
+struct ColorNews {
+    /// The colors changed since the notifier last looked. A flag, not a queue:
+    /// it reads the latest ones when it gets to write.
+    changed: bool,
+    /// Set on teardown so the notifier exits.
+    closed: bool,
+}
+
+/// State shared between the PTY reader thread, the resize debouncer, the color
+/// notifier, the keepalive timer, and the per-client threads.
 pub struct Shared {
     /// The authoritative emulator (cursor source for query replies, text source
     /// for snapshots / `final.txt`, and the title/mode source for `info`).
     pub emu: Mutex<Emulator>,
-    /// Default colors answered to OSC 10/11 queries (dark until a client reports).
+    /// Default colors answered to OSC 10/11 queries (the launch's until a
+    /// client reports its own).
     pub colors: ColorState,
+    /// Whose colors those are.
+    viewers: Mutex<Viewers>,
+    /// Whether the child may have a color change to hear about.
+    color_news: Mutex<ColorNews>,
+    /// Wakes the color notifier.
+    color_news_cv: Condvar,
     /// Active kitty keyboard flags (tracked by the responder).
     pub kitty: KittyFlags,
     /// Recent raw output bytes.
@@ -235,7 +285,10 @@ impl Shared {
     /// Write raw bytes to the child (responder replies, client input, paste).
     /// Each call is whole and ordered relative to others (input arbitration).
     pub fn write_to_child(&self, bytes: &[u8]) {
-        let mut w = self.writer.lock().unwrap();
+        self.write_locked(&mut *self.writer.lock().unwrap(), bytes);
+    }
+
+    fn write_locked(&self, w: &mut (dyn Write + Send), bytes: &[u8]) {
         // One write with the input, so no resize can land between the two.
         // (An empty input types nothing: it only claims the size.)
         #[cfg(windows)]
@@ -250,6 +303,45 @@ impl Shared {
         self.capture.record(crate::capture::kind::INPUT, bytes);
         let _ = w.write_all(bytes);
         let _ = w.flush();
+    }
+
+    /// Record the colors a client draws this session in, and answer color
+    /// queries with them if it is the one the session follows ([`Viewers`]).
+    pub fn report_colors(&self, client_id: u64, colors: ClientColors) {
+        self.update_viewers(|v| v.report(client_id, colors));
+    }
+
+    /// Forget a client's colors: it stopped showing the session.
+    fn forget_colors(&self, client_id: u64) {
+        self.update_viewers(|v| v.leave(client_id));
+    }
+
+    /// Change who is watching. If that changed the session's colors, wake the
+    /// notifier to tell the child.
+    ///
+    /// This runs on a client's own thread, so it never waits for the child's
+    /// writer: a child that stopped reading can hold that forever, and the
+    /// client's next frames (its attach, a kill) must still be handled.
+    fn update_viewers(&self, change: impl FnOnce(&mut Viewers)) {
+        let changed = {
+            let mut viewers = self.viewers.lock().unwrap();
+            change(&mut viewers);
+            viewers.colors().is_some_and(|colors| self.colors.set(colors))
+        };
+        if changed {
+            self.color_news.lock().unwrap().changed = true;
+            self.color_news_cv.notify_one();
+        }
+    }
+
+    /// Tell the child its colors changed, if they did and it asked to hear
+    /// (mode 2031). Waits for the child's writer, and reads the colors only
+    /// once it has it, so what is written is never out of date.
+    fn notify_colors(&self) {
+        let mut w = self.writer.lock().unwrap();
+        if let Some(report) = self.colors.take_notification() {
+            self.write_locked(&mut *w, &report);
+        }
     }
 
     /// Deliver `text` as a paste, wrapping it in bracketed-paste markers when the
@@ -330,6 +422,7 @@ impl Shared {
     pub fn detach(&self, ch: &Arc<crate::transport::ClientChannel>) {
         ch.mark_attached(false);
         ch.clear();
+        self.forget_colors(ch.id);
     }
 
     /// Record a client sending input: it becomes the active (sizing) client, and
@@ -369,8 +462,9 @@ impl Shared {
         self.sizing_cv.notify_one();
     }
 
-    /// Forget a disconnected client's sizing state.
+    /// Forget a disconnected client's colors and sizing state.
     pub fn forget_client(&self, client_id: u64) {
+        self.forget_colors(client_id);
         let mut st = self.sizing.lock().unwrap();
         st.per_client.remove(&client_id);
         if st.active == Some(client_id) {
@@ -678,7 +772,10 @@ pub fn run(args: RunArgs) -> Result<()> {
 
     let shared = Arc::new(Shared {
         emu: Mutex::new(Emulator::new(args.cols, args.rows)),
-        colors: ColorState::default(),
+        colors: args.colors.map(ColorState::new).unwrap_or_default(),
+        viewers: Mutex::default(),
+        color_news: Mutex::default(),
+        color_news_cv: Condvar::new(),
         kitty: KittyFlags::default(),
         ring: Mutex::new(RawRing::default()),
         output: Mutex::new(OutputGate::default()),
@@ -713,6 +810,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     // --- background threads ---------------------------------------------
     let reader_thread = spawn_reader_thread(shared.clone(), reader, raw_log);
     spawn_resize_debouncer(shared.clone());
+    spawn_color_notifier(shared.clone());
     spawn_keepalive_thread(shared.clone());
     spawn_capture_thread(shared.clone(), child_pid);
 
@@ -756,12 +854,14 @@ pub fn run(args: RunArgs) -> Result<()> {
     });
     thread::sleep(EXIT_FLUSH_GRACE);
 
-    // Stop the debouncer and wind down client writers.
+    // Stop the debouncer and the color notifier, and wind down client writers.
     {
         let mut st = shared.sizing.lock().unwrap();
         st.closed = true;
         shared.sizing_cv.notify_all();
     }
+    shared.color_news.lock().unwrap().closed = true;
+    shared.color_news_cv.notify_all();
     shared.clients.close_all();
 
     write_final(&paths, &shared);
@@ -1026,6 +1126,28 @@ fn spawn_resize_debouncer(shared: Arc<Shared>) {
         if let Some((cols, rows)) = settled {
             shared.apply_resize(cols, rows);
         }
+    });
+}
+
+/// Tell the child about color changes, from a thread of the session's own: the
+/// write waits for as long as the child doesn't read, and no client may wait
+/// with it. Changes that arrive meanwhile are one wake-up, told as the latest
+/// colors, so nothing piles up behind a stuck child.
+fn spawn_color_notifier(shared: Arc<Shared>) {
+    thread::spawn(move || loop {
+        {
+            let mut news = shared.color_news.lock().unwrap();
+            while !news.changed && !news.closed {
+                news = shared.color_news_cv.wait(news).unwrap();
+            }
+            if news.closed {
+                return;
+            }
+            // Cleared before the colors are read, so a change from here on
+            // wakes this thread again.
+            news.changed = false;
+        }
+        shared.notify_colors();
     });
 }
 
@@ -1358,5 +1480,178 @@ mod tests {
         let fatal = Error::from_raw_os_error(10038);
         assert!(!is_transient_accept_error(&fatal));
         assert!(!is_resource_exhaustion(&fatal));
+    }
+
+    /// A child's stdin that takes nothing until it is let go, as a hung
+    /// program's does once its input buffer is full.
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct StuckInput(Arc<(Mutex<StuckState>, Condvar)>);
+
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct StuckState {
+        writing: bool,
+        reads: bool,
+        got: Vec<u8>,
+    }
+
+    #[cfg(unix)]
+    impl StuckInput {
+        fn wait_for(&self, what: &str, ready: impl Fn(&StuckState) -> bool) -> Vec<u8> {
+            let (state, cv) = &*self.0;
+            let (state, waited) = cv
+                .wait_timeout_while(state.lock().unwrap(), WAIT, |s| !ready(s))
+                .unwrap();
+            assert!(!waited.timed_out(), "{what}; the child got {:?}", state.got);
+            state.got.clone()
+        }
+
+        fn let_go(&self) {
+            self.0 .0.lock().unwrap().reads = true;
+            self.0 .1.notify_all();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Write for StuckInput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let (state, cv) = &*self.0;
+            let mut state = state.lock().unwrap();
+            state.writing = true;
+            cv.notify_all();
+            let mut state = cv.wait_while(state, |s| !s.reads).unwrap();
+            state.got.extend_from_slice(bytes);
+            cv.notify_all();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Generous: it only runs out when something is really stuck.
+    #[cfg(unix)]
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// A session with mode 2031 on whose child doesn't read, with one write to
+    /// it already blocked.
+    #[cfg(unix)]
+    fn stuck_session(dir: &std::path::Path) -> (Arc<Shared>, StuckInput) {
+        let input = StuckInput::default();
+        let meta = Meta {
+            pane: None,
+            id: "stuck".into(),
+            name: "stuck".into(),
+            argv: Vec::new(),
+            cwd: dir.to_path_buf(),
+            task: None,
+            launched_at: String::new(),
+            protocol_version: shelbi_proto::PROTOCOL_VERSION,
+            pid: 0,
+        };
+        let shared = Arc::new(Shared {
+            emu: Mutex::new(Emulator::new(80, 24)),
+            colors: ColorState::default(),
+            viewers: Mutex::default(),
+            color_news: Mutex::default(),
+            color_news_cv: Condvar::new(),
+            kitty: KittyFlags::default(),
+            ring: Mutex::default(),
+            output: Mutex::default(),
+            sizing: Mutex::default(),
+            sizing_cv: Condvar::new(),
+            meta: Mutex::new(meta),
+            paths: SessionPaths::new(dir, "stuck"),
+            master: Mutex::new(None),
+            writer: Mutex::new(Box::new(input.clone())),
+            child_pgid: -1,
+            live_dir: crate::cwd::LiveDir::new(-1, 0, dir.to_path_buf()),
+            clients: ClientRegistry::default(),
+            capture: crate::capture::Capture::disabled(),
+        });
+        spawn_color_notifier(shared.clone());
+        Responder::new(shared.kitty.clone(), shared.colors.clone())
+            .scan(b"\x1b[?2031h", &FixedCursor(1, 1));
+        let typing = shared.clone();
+        thread::spawn(move || typing.write_to_child(b"typed"));
+        input.wait_for("the first write starts", |s| s.writing);
+        (shared, input)
+    }
+
+    #[cfg(unix)]
+    fn background(b: u8) -> ClientColors {
+        let grey = |v| shelbi_proto::Rgb { r: v, g: v, b: v };
+        ClientColors { foreground: grey(0x80), background: grey(b) }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_client_that_leaves_while_the_child_is_stuck_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, input) = stuck_session(dir.path());
+
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (done, served) = std::sync::mpsc::channel();
+        let serving = shared.clone();
+        thread::spawn(move || {
+            serve_client(server, serving);
+            let _ = done.send(());
+        });
+        let hello = shelbi_proto::Hello {
+            protocol_version: shelbi_proto::PROTOCOL_VERSION,
+            colors: Some(background(0xff)),
+            capabilities: Vec::new(),
+        };
+        let resize = shelbi_proto::Resize { cols: 100, rows: 30 };
+        for frame in [Frame::Hello(hello), Frame::Resize(resize)] {
+            client.write_all(&frame.encode().unwrap()).unwrap();
+        }
+        let deadline = std::time::Instant::now() + WAIT;
+        while shared.sizing.lock().unwrap().per_client.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "its resize is handled");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The client the size follows, as if it had typed.
+        shared.on_input(0);
+
+        drop(client);
+        served.recv_timeout(WAIT).expect("the client's thread ends");
+        let sizing = shared.sizing.lock().unwrap();
+        assert_eq!(sizing.active, None, "its hold on the size is released");
+        assert!(sizing.per_client.is_empty());
+        drop(sizing);
+        assert!(shared.viewers.lock().unwrap().0.is_empty(), "and its colors");
+        input.let_go();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn color_changes_behind_a_stuck_child_are_told_once_as_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, input) = stuck_session(dir.path());
+
+        // On one thread, as a client's frames are: none of these waits.
+        let (done, reported) = std::sync::mpsc::channel();
+        let reporting = shared.clone();
+        thread::spawn(move || {
+            for b in [0xff, 0x10, 0xf0, 0x20, 0xe0] {
+                reporting.report_colors(1, background(b));
+            }
+            let _ = done.send(());
+        });
+        reported.recv_timeout(WAIT).expect("a color report doesn't wait for the child");
+        assert_eq!(shared.colors.get(), background(0xe0), "queries get the latest at once");
+
+        input.let_go();
+        input.wait_for("the child is told", |s| s.got.ends_with(b"n"));
+        // The next change comes after it, so anything told twice would show.
+        shared.report_colors(1, background(0x10));
+        let got = input.wait_for("the child is told again", |s| s.got.ends_with(b";1n"));
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            "typed\x1b[?997;2n\x1b[?997;1n",
+        );
     }
 }

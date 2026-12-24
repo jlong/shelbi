@@ -14,8 +14,8 @@
 //! ```
 //!
 //! - **`appearance`** picks which of the two is painted: `light` and `dark`
-//!   their own, `auto` the system appearance's (in the desktop app; the TUI
-//!   can't read one, so it's dark there), and `omarchy` neither: it follows
+//!   their own, `auto` the system appearance's (in the TUI, that of the
+//!   terminal it runs in), and `omarchy` neither: it follows
 //!   Omarchy's active theme, its palette and its mode. Unset is the client's
 //!   default ([`ClientTheme::mode_or_default`], D6): `omarchy` on a machine
 //!   where Omarchy's active `colors.toml` exists, else `auto`. It's decided
@@ -351,8 +351,8 @@ pub struct Environment {
     /// Omarchy's active theme, where Omarchy runs and its `colors.toml`
     /// reads as a palette.
     pub omarchy: Option<ThemeColors>,
-    /// The system appearance, where the client can read it (the desktop
-    /// window's); `None` in a terminal.
+    /// The system appearance, where the client can read it: the desktop
+    /// window's, or in the TUI whether its terminal's background is dark.
     pub system_is_dark: Option<bool>,
 }
 

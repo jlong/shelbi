@@ -3580,7 +3580,7 @@ fn appearance_rows(
             .filter(|n| !n.is_empty() && form.mode(&env) == ThemePreference::Omarchy);
         let note = match follows {
             Some(name) => format!("Following Omarchy's theme: {name}."),
-            None => "Auto is dark here: a terminal doesn't report its appearance.".to_string(),
+            None => "Auto follows your terminal's background, light or dark.".to_string(),
         };
         wrapped(&mut rows, &note, width, Style::default().fg(palette().muted));
         rows.push(Row::blank());

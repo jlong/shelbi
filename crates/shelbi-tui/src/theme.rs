@@ -7,8 +7,13 @@
 //! new one ([`install`] again); every surface reads it through [`palette`]
 //! (`palette().gray`, `palette().selection`, ...) as it draws, never a color
 //! literal or a color kept from an earlier frame, so the next frame paints
-//! everything in the new theme. The `auto` mode is dark here (it paints
-//! `dark_theme`), because a terminal doesn't report its appearance.
+//! everything in the new theme. The `auto` mode follows the terminal the TUI
+//! runs in: light when its background is light ([`set_host`]), and dark when
+//! it won't say.
+//!
+//! The sessions the TUI shows are told the colors it draws them in, at
+//! startup and at every change ([`session_colors`]), so an agent with an
+//! automatic theme of its own follows along.
 //!
 //! The setting is resolved by the shared resolver
 //! ([`shelbi_app::theme::resolve`]), as the desktop's is, into one of:
@@ -34,13 +39,14 @@
 
 use std::cell::Cell;
 use std::sync::{LazyLock, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::style::Color;
 use shelbi_app::theme::{
-    omarchy, resolve, Ansi, Appearance, ClientTheme, Contrast, Environment, Pairing, Paint, Rgb, Rgba, Swatch,
+    omarchy, resolve, session, Ansi, Appearance, ClientTheme, Contrast, Environment, Pairing, Paint, Rgb, Rgba, Swatch,
     TermColor, TerminalColors, Theme, ThemeClient, ThemePreference,
 };
+use shelbi_proto::ClientColors;
 
 /// The theme as ratatui colors, one field per shared token.
 pub type Palette = Theme<Color>;
@@ -222,6 +228,18 @@ static INSTALLED: RwLock<Option<&'static Installed>> = RwLock::new(None);
 /// Omarchy re-resolves it when Omarchy switches).
 static SETTING: Mutex<Option<ClientTheme>> = Mutex::new(None);
 
+/// The terminal the TUI runs in, as far as it has been asked for its colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Host {
+    /// Not asked yet: the first frame doesn't wait for a reply.
+    Unasked,
+    /// Its default foreground and background, `None` when it didn't say.
+    Asked(Option<ClientColors>),
+}
+
+#[cfg_attr(test, allow(dead_code))]
+static HOST: Mutex<Host> = Mutex::new(Host::Unasked);
+
 /// Whether the terminal advertises truecolor (`COLORTERM`), read once. A
 /// palette theme is quantized to xterm-256 when it doesn't.
 #[cfg_attr(test, allow(dead_code))]
@@ -238,6 +256,8 @@ thread_local! {
     static TEST_INSTALLED: Cell<Option<&'static Installed>> = const { Cell::new(None) };
     #[cfg(test)]
     static TEST_SETTING: Cell<Option<ClientTheme>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static TEST_HOST: Cell<Host> = const { Cell::new(Host::Unasked) };
     /// The color depth a test paints at (truecolor unless it says).
     #[cfg(test)]
     static TEST_TRUECOLOR: Cell<bool> = const { Cell::new(true) };
@@ -499,13 +519,63 @@ pub(crate) fn xterm256_rgb(index: u8) -> Rgb {
 }
 
 /// The machine the TUI resolves its theme against: Omarchy's active theme,
-/// and no system appearance (a terminal can't report one, so Roadster's
-/// `auto` resolves to dark). Tests never read the machine's Omarchy theme.
+/// and for the system appearance the terminal's own (the two can differ, and
+/// it's the terminal's background the TUI sits on). A terminal that hasn't
+/// said is `None`, which resolves `auto` to dark. Tests never read the
+/// machine's Omarchy theme.
 pub(crate) fn environment() -> Environment {
     if cfg!(test) {
-        Environment::default()
+        Environment { system_is_dark: host_is_dark(), ..Environment::default() }
     } else {
-        Environment::current(None)
+        Environment::current(host_is_dark())
+    }
+}
+
+fn host() -> Host {
+    #[cfg(test)]
+    {
+        TEST_HOST.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        *HOST.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Whether the terminal's background is dark, `None` until it has said.
+fn host_is_dark() -> Option<bool> {
+    match host() {
+        Host::Asked(Some(colors)) => Some(colors.is_dark()),
+        _ => None,
+    }
+}
+
+/// The terminal was asked for its colors: resolve the theme again against
+/// them, and tell the open sessions. Whether the look changed.
+pub(crate) fn set_host(colors: Option<ClientColors>) -> bool {
+    let asked = Host::Asked(colors);
+    #[cfg(test)]
+    TEST_HOST.with(|h| h.set(asked));
+    #[cfg(not(test))]
+    {
+        *HOST.lock().unwrap_or_else(|e| e.into_inner()) = asked;
+    }
+    let before = installed();
+    install(setting());
+    !std::ptr::eq(before, installed())
+}
+
+/// The colors a session pane's default foreground and background are drawn
+/// in: a palette theme's own, else (Roadster leaves them to the terminal) the
+/// terminal's. `None` until the terminal has been asked, so a session isn't
+/// told one thing at startup and another a moment later. A terminal that
+/// won't say is taken to match the theme it's painted with.
+fn session_colors() -> Option<ClientColors> {
+    let look = installed();
+    match host() {
+        _ if look.frame.is_some() => Some(session::painted(look.paint)),
+        Host::Unasked => None,
+        Host::Asked(colors) => Some(colors.unwrap_or_else(|| session::painted(look.paint))),
     }
 }
 
@@ -558,6 +628,10 @@ pub fn install_in(theme: ClientTheme, env: &Environment) -> Appearance {
     {
         *INSTALLED.write().unwrap_or_else(|e| e.into_inner()) = Some(look);
         *SETTING.lock().unwrap_or_else(|e| e.into_inner()) = Some(theme);
+    }
+    // Not from a test, whose theme isn't the process's.
+    if let Some(colors) = session_colors().filter(|_| !cfg!(test)) {
+        shelbi_client::colors::report(colors);
     }
     look.tokens.appearance
 }
@@ -616,6 +690,7 @@ pub(crate) fn uninstall_for_test() {
     TEST_INSTALLED.with(|t| t.set(None));
     TEST_SETTING.with(|t| t.set(None));
     TEST_TRUECOLOR.with(|t| t.set(true));
+    TEST_HOST.with(|h| h.set(Host::Unasked));
 }
 
 /// The resolved theme's colors.
@@ -677,10 +752,101 @@ impl OmarchyFollow {
         let before = installed();
         let env = Environment {
             omarchy: active.map(|a| a.colors),
-            system_is_dark: None,
+            system_is_dark: host_is_dark(),
         };
         install_in(theme, &env);
         !std::ptr::eq(before, installed())
+    }
+}
+
+/// Notices when the terminal around the TUI changes its colors, which it
+/// doesn't announce (it can, by mode 2031, but its report would reach crossterm,
+/// which holds back every key after one). So the shell asks again when it may
+/// have: on focus coming back, and when the system switches between light and
+/// dark, which most terminals follow. Only a terminal that gave its colors at
+/// startup is asked, and only while no one is typing, since the read takes
+/// whatever arrives ([`crate::shell::caps::probe_colors`]).
+pub(crate) struct HostFollow {
+    asks: bool,
+    system_is_dark: Option<bool>,
+    looked: Instant,
+    /// When to ask next, soonest first.
+    due: Vec<Instant>,
+    input: Option<Instant>,
+}
+
+impl HostFollow {
+    /// How often to look at the system appearance.
+    const LOOK: Duration = Duration::from_secs(1);
+    /// How long input must have paused before asking.
+    const QUIET: Duration = Duration::from_millis(300);
+    /// Ask once more this long after a system switch: a terminal can take a
+    /// moment to follow it.
+    const AGAIN: Duration = Duration::from_secs(2);
+
+    /// Follow the terminal, if it `answered` with its colors at startup.
+    pub(crate) fn new(answered: bool, now: Instant) -> HostFollow {
+        HostFollow {
+            asks: answered,
+            system_is_dark: if answered { system_is_dark() } else { None },
+            looked: now,
+            due: Vec::new(),
+            input: None,
+        }
+    }
+
+    /// An event came from the terminal.
+    pub(crate) fn saw(&mut self, event: &ratatui::crossterm::event::Event, now: Instant) {
+        self.input = Some(now);
+        if self.asks && matches!(event, ratatui::crossterm::event::Event::FocusGained) {
+            self.due = vec![now];
+        }
+    }
+
+    /// Ask the terminal again if it's time. Whether the look changed.
+    pub(crate) fn poll(&mut self, now: Instant) -> bool {
+        self.poll_with(now, system_is_dark, crate::shell::caps::probe_colors)
+    }
+
+    fn poll_with(
+        &mut self,
+        now: Instant,
+        system_is_dark: impl FnOnce() -> Option<bool>,
+        ask: impl FnOnce() -> Option<ClientColors>,
+    ) -> bool {
+        if !self.asks {
+            return false;
+        }
+        if now.duration_since(self.looked) >= Self::LOOK {
+            self.looked = now;
+            let dark = system_is_dark();
+            if dark != self.system_is_dark {
+                self.system_is_dark = dark;
+                self.due = vec![now, now + Self::AGAIN];
+            }
+        }
+        let quiet = self.input.is_none_or(|at| now.duration_since(at) >= Self::QUIET);
+        if !quiet || self.due.first().is_none_or(|at| now < *at) {
+            return false;
+        }
+        self.due.remove(0);
+        let Some(colors) = ask() else {
+            // It stopped answering (or too slowly to trust): a late reply
+            // reads as typing, so don't invite another.
+            self.asks = false;
+            return false;
+        };
+        host() != Host::Asked(Some(colors)) && set_host(Some(colors))
+    }
+}
+
+/// The system appearance, where reading it is a cheap call (macOS). Elsewhere
+/// the TUI asks its terminal on focus alone.
+fn system_is_dark() -> Option<bool> {
+    if cfg!(all(target_os = "macos", not(test))) {
+        shelbi_core::system_appearance::is_dark()
+    } else {
+        None
     }
 }
 
@@ -1022,10 +1188,86 @@ mod tests {
         let roadster = ClientTheme::roadster;
         assert_eq!(install(roadster(ThemePreference::Light)), Appearance::Light);
         assert_eq!(palette(), &super::roadster(Appearance::Light).palette, "the next draw paints light");
-        assert_eq!(install(roadster(ThemePreference::Auto)), Appearance::Dark, "a terminal can't report its appearance");
+        assert_eq!(install(roadster(ThemePreference::Auto)), Appearance::Dark, "the terminal hasn't said");
         assert_eq!(palette(), &super::roadster(Appearance::Dark).palette);
         install(roadster(ThemePreference::Light));
         assert_eq!(install(roadster(ThemePreference::Dark)), Appearance::Dark, "not first-call-wins any more");
+        uninstall_for_test();
+    }
+
+    fn terminal(foreground: u32, background: u32) -> ClientColors {
+        session::report(Rgb::hex(foreground), Rgb::hex(background))
+    }
+
+    #[test]
+    fn auto_follows_the_terminals_background() {
+        uninstall_for_test();
+        let (black, paper) = (terminal(0xcccccc, 0x101010), terminal(0x222222, 0xfafafa));
+        install(ClientTheme::roadster(ThemePreference::Auto));
+        assert_eq!(session_colors(), None, "nothing to tell a session until the terminal is asked");
+        assert!(set_host(Some(paper)), "the look changed");
+        assert_eq!(appearance(), Appearance::Light);
+        // Roadster's ground is the terminal's own, whichever side is painted.
+        assert_eq!(session_colors(), Some(paper));
+        install(ClientTheme::roadster(ThemePreference::Dark));
+        assert_eq!((appearance(), session_colors()), (Appearance::Dark, Some(paper)));
+
+        install(ClientTheme::roadster(ThemePreference::Auto));
+        assert!(set_host(Some(black)));
+        assert_eq!((appearance(), session_colors()), (Appearance::Dark, Some(black)));
+        // A palette paints its own ground, so its colors are the session's.
+        install(chosen("tokyo-night"));
+        let tokyo = session::painted(Paint::Palette(shelbi_app::theme::catalog::palette("tokyo-night").unwrap()));
+        assert_eq!(session_colors(), Some(tokyo));
+
+        // A terminal that won't say: dark, and sessions are told the theme's.
+        install(ClientTheme::roadster(ThemePreference::Auto));
+        set_host(None);
+        assert_eq!(appearance(), Appearance::Dark);
+        assert_eq!(session_colors(), Some(session::roadster(Appearance::Dark)));
+        uninstall_for_test();
+    }
+
+    #[test]
+    fn the_terminal_is_asked_again_on_focus_and_when_the_system_switches() {
+        use ratatui::crossterm::event::{Event, KeyCode};
+
+        uninstall_for_test();
+        let (black, paper) = (terminal(0xcccccc, 0x101010), terminal(0x222222, 0xfafafa));
+        install(ClientTheme::roadster(ThemePreference::Auto));
+        set_host(Some(black));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let never = || panic!("asked for no reason");
+        let mut follow = HostFollow::new(true, start);
+
+        assert!(!follow.poll_with(at(100), || None, never), "nothing happened");
+        // Focus: once typing pauses.
+        follow.saw(&Event::FocusGained, at(200));
+        assert!(!follow.poll_with(at(300), || None, never), "keys may be coming");
+        assert!(follow.poll_with(at(600), || None, || Some(paper)));
+        assert_eq!(appearance(), Appearance::Light);
+        assert!(!follow.poll_with(at(700), || None, never), "asked once");
+        // A key alone doesn't ask.
+        follow.saw(&Event::Key(KeyCode::Char('a').into()), at(800));
+        assert!(!follow.poll_with(at(1200), || None, never));
+
+        // The system switches: asked at once, and again for a terminal slow
+        // to follow.
+        assert!(!follow.poll_with(at(2300), || Some(true), || Some(paper)), "not yet");
+        assert!(!follow.poll_with(at(3400), || Some(true), never));
+        assert!(follow.poll_with(at(4400), || Some(true), || Some(black)));
+        assert_eq!(appearance(), Appearance::Dark);
+
+        // No answer: never asked again.
+        follow.saw(&Event::FocusGained, at(5000));
+        assert!(!follow.poll_with(at(5400), || Some(true), || None));
+        follow.saw(&Event::FocusGained, at(6000));
+        assert!(!follow.poll_with(at(7000), || Some(false), never));
+        // Nor one that never gave its colors.
+        let mut silent = HostFollow::new(false, start);
+        silent.saw(&Event::FocusGained, at(0));
+        assert!(!silent.poll_with(at(9000), || Some(true), never));
         uninstall_for_test();
     }
 

@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
 use crate::frame::{Frame, FrameType};
+use crate::message::ClientColors;
 
 const LEN_PREFIX: usize = 4;
 
@@ -58,6 +59,8 @@ pub enum ExtType {
     Cwd = 0x8c,
     /// [`CwdData`] reply.
     CwdData = 0x8d,
+    /// [`ClientColors`] — the client's default colors, now.
+    Colors = 0x8e,
 }
 
 impl ExtType {
@@ -78,6 +81,7 @@ impl ExtType {
             0x8b => Self::Pong,
             0x8c => Self::Cwd,
             0x8d => Self::CwdData,
+            0x8e => Self::Colors,
             _ => return None,
         })
     }
@@ -254,6 +258,10 @@ pub enum ExtFrame {
     Cwd(Cwd),
     /// `cwd` reply.
     CwdData(CwdData),
+    /// `colors`: what the client draws the session's default colors as, from
+    /// now on. Sent only to a session that announced
+    /// [`COLORS`](crate::capability::COLORS).
+    Colors(ClientColors),
 }
 
 impl ExtFrame {
@@ -274,6 +282,7 @@ impl ExtFrame {
             ExtFrame::Pong => ExtType::Pong,
             ExtFrame::Cwd(_) => ExtType::Cwd,
             ExtFrame::CwdData(_) => ExtType::CwdData,
+            ExtFrame::Colors(_) => ExtType::Colors,
         }
     }
 
@@ -288,6 +297,7 @@ impl ExtFrame {
             ExtFrame::EventResized(m) => serde_json::to_vec(m)?,
             ExtFrame::Cwd(m) => serde_json::to_vec(m)?,
             ExtFrame::CwdData(m) => serde_json::to_vec(m)?,
+            ExtFrame::Colors(m) => serde_json::to_vec(m)?,
             // Binary, not JSON: `[seq: u64 BE][replay bytes]` (see [`Resync`]).
             ExtFrame::Resync(m) => {
                 let mut buf = Vec::with_capacity(8 + m.replay.len());
@@ -365,6 +375,7 @@ impl ExtFrame {
             ExtType::Pong => ExtFrame::Pong,
             ExtType::Cwd => ExtFrame::Cwd(serde_json::from_slice(payload)?),
             ExtType::CwdData => ExtFrame::CwdData(serde_json::from_slice(payload)?),
+            ExtType::Colors => ExtFrame::Colors(serde_json::from_slice(payload)?),
         };
         Ok((frame, total))
     }
@@ -480,6 +491,10 @@ mod tests {
                 source,
             }));
         }
+        roundtrip(ExtFrame::Colors(ClientColors {
+            foreground: crate::Rgb { r: 2, g: 3, b: 3 },
+            background: crate::Rgb { r: 255, g: 255, b: 255 },
+        }));
     }
 
     /// A newer session may answer with a source this client has never heard
@@ -524,12 +539,12 @@ mod tests {
 
     #[test]
     fn ext_type_bytes_are_all_in_the_capability_range() {
-        for b in 0x80u8..=0x8d {
+        for b in 0x80u8..=0x8e {
             let ty = ExtType::from_u8(b).unwrap();
             assert_eq!(ty as u8, b);
             assert!(ty as u8 >= FrameType::CAPABILITY_BASE);
         }
-        assert!(ExtType::from_u8(0x8e).is_none());
+        assert!(ExtType::from_u8(0x8f).is_none());
     }
 
     #[test]

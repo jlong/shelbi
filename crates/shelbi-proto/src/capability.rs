@@ -19,8 +19,8 @@
 //!
 //! Each name gates one or more [`ExtFrame`](crate::ExtFrame) kinds, defined in
 //! [`crate::ext`]. A **request** capability ([`INFO`], [`PASTE`], [`SET_META`],
-//! [`DETACH`], [`CWD`]) is used by a client only when the *session* announced it, falling
-//! back to the frozen core otherwise. A **pushed** capability ([`EVENT_TITLE`],
+//! [`DETACH`], [`CWD`], [`COLORS`]) is used by a client only when the *session*
+//! announced it, falling back to the frozen core otherwise. A **pushed** capability ([`EVENT_TITLE`],
 //! [`EVENT_BELL`], [`EVENT_RESIZED`], [`OUTPUT_RESIZED`], [`RESYNC`]) is sent by
 //! the session only to clients that announced understanding it, so an unknown
 //! frame never lands on a peer that would reject it. [`KEEPALIVE`] is symmetric:
@@ -46,6 +46,9 @@
 //! - [`CWD`]: `cwd` request/reply — the session's *live* working directory
 //!   (the last local OSC 7, else the foreground process's cwd, else the spawn
 //!   cwd). [`InfoData::cwd`](crate::InfoData::cwd) stays the spawn cwd.
+//! - [`COLORS`]: `colors`, the client's default colors, sent when it attaches
+//!   and again whenever they change (a light/dark switch, another theme), so
+//!   the program in the session can follow them.
 
 /// `info`: request current title, size, mode flags, metadata, and child state.
 pub const INFO: &str = "info";
@@ -84,6 +87,11 @@ pub const KEEPALIVE: &str = "keepalive";
 /// [`InfoData::cwd`](crate::InfoData::cwd) and `meta.json` carry.
 pub const CWD: &str = "cwd";
 
+/// `colors`: the client's default foreground and background, now. The
+/// [`Hello`](crate::Hello) can only say what they were when it connected; a
+/// session without this keeps answering color queries with those.
+pub const COLORS: &str = "colors";
+
 /// Every additive capability name this build knows about, for use in a
 /// [`Hello`](crate::Hello)'s capability list. NOT FROZEN.
 pub const ALL: &[&str] = &[
@@ -98,4 +106,5 @@ pub const ALL: &[&str] = &[
     RESYNC,
     KEEPALIVE,
     CWD,
+    COLORS,
 ];

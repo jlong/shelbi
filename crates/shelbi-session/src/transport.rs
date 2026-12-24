@@ -521,10 +521,7 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
         AnyFrame::Core(Frame::Hello(hello)) => {
             ch.set_caps(&hello.capabilities);
             if let Some(colors) = hello.colors {
-                shared.colors.set(
-                    (colors.foreground.r, colors.foreground.g, colors.foreground.b),
-                    (colors.background.r, colors.background.g, colors.background.b),
-                );
+                shared.report_colors(ch.id, colors);
             }
             // Announce every capability this session supports.
             let reply = Hello {
@@ -569,6 +566,7 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
         }
         AnyFrame::Ext(ExtFrame::SetMeta(m)) => shared.set_meta(m.name, m.task),
         AnyFrame::Ext(ExtFrame::Detach) => shared.detach(ch),
+        AnyFrame::Ext(ExtFrame::Colors(colors)) => shared.report_colors(ch.id, colors),
         AnyFrame::Ext(ExtFrame::Ping) => {
             if let Ok(bytes) = ExtFrame::Pong.encode() {
                 ch.enqueue_priority(&bytes);

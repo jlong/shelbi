@@ -319,8 +319,8 @@ pub struct TuiConfig {
     )]
     pub theme: Option<String>,
 
-    /// The TUI's mode: `auto` (dark, since a terminal doesn't report its
-    /// appearance), `dark`, `light` or `omarchy` (Omarchy's active theme).
+    /// The TUI's mode: `auto` (its terminal's background, light or dark),
+    /// `dark`, `light` or `omarchy` (Omarchy's active theme).
     /// Unset is the default (`omarchy` where Omarchy runs, else `auto`); a
     /// value it doesn't know is unset.
     #[serde(

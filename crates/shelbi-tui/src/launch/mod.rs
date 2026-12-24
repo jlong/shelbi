@@ -402,6 +402,9 @@ pub fn run(notice: Option<String>) -> Result<LaunchExit> {
     let _guard = crate::shell::RawGuard::enter().context("entering raw mode")?;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout())).context("initializing the terminal")?;
     term.draw(|f| app.draw_themed(f))?;
+    if crate::shell::follow_terminal_colors() {
+        term.draw(|f| app.draw_themed(f))?;
+    }
     loop {
         let mut dirty = false;
         if event::poll(Duration::from_millis(50)).unwrap_or(false) {

@@ -162,6 +162,8 @@ pub(crate) enum Token<'a> {
     Csi { params: &'a [u8], final_byte: u8 },
     /// An OSC ended by BEL or ST. One aborted by anything else yields no token.
     Osc { body: &'a [u8] },
+    /// `ESC c` (RIS), a full reset of the terminal.
+    Reset,
 }
 
 /// [`State`] plus the bytes of the CSI or OSC in progress, for a consumer that
@@ -189,6 +191,7 @@ impl Tokenizer {
                 self.overflowed = false;
             }
             (State::Esc, b'\\') if osc_awaiting_st => return self.finish_osc(),
+            (State::Esc, b'c') => return Some(Token::Reset),
             (State::Csi, 0x20..=0x3f) => self.retain(b),
             (State::Csi, 0x40..=0x7e) => {
                 return (!self.overflowed).then_some(Token::Csi {
@@ -243,6 +246,7 @@ mod tests {
                     out.push(("csi", params.to_vec(), final_byte))
                 }
                 Some(Token::Osc { body }) => out.push(("osc", body.to_vec(), 0)),
+                Some(Token::Reset) => out.push(("reset", Vec::new(), 0)),
                 None => {}
             }
         }
