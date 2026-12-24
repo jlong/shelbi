@@ -46,6 +46,8 @@ use shelbi_core::{
 
 use super::config_surfaces::{live_entries, locate_key, InventoryEntry, Location, SurfaceFormat};
 
+mod review_gate;
+
 /// Bumped when the on-disk findings file (`FINDINGS_FILE`) changes shape so a
 /// mismatched orchestrator can refuse an unknown schema instead of
 /// mis-parsing it. Bumped to 2 in slice 3: each finding now carries a stable
@@ -450,6 +452,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_result_issues(entry, &text, out);
         sniff_orchestrator_project_kinds(entry, &text, out);
         sniff_orchestrator_zen_carveouts(entry, &text, out);
+        review_gate::sniff_orchestrator(entry, &text, out);
         sniff_orchestrator_changelog(entry, &text, out);
         sniff_orchestrator_docs(entry, &text, out);
         sniff_orchestrator_changelog_attachments(entry, &text, out);
@@ -481,6 +484,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_zen_pr_create_published_head(entry, &text, out);
         sniff_zen_local_project(entry, &text, out);
         sniff_zen_result_issues(entry, &text, out);
+        review_gate::sniff_zenmode(entry, &text, out);
         sniff_zen_merge_reason_format(entry, &text, out);
         sniff_zen_assignee_scope(entry, &text, out);
     }
@@ -1824,9 +1828,8 @@ fn sniff_orchestrator_result_issues(entry: &InventoryEntry, text: &str, out: &mu
          issue, tell the worker to write the ready marker (`shelbi message <task-id> directive \
          ...`) instead of moving the card, because a hand move skips saving the result. After \
          the `to_category=handoff reason=workspace:ready-marker` rule, add that a result issue \
-         has no branch, PR or diff (read it with `shelbi issue result <id>`), the \
-         review-workspace gate doesn't apply, and under Zen it takes the result path in \
-         `zenmode.md`; then add a rule for `result project=<you> ... status=<s>` lines: \
+         has no branch, PR or diff (read it with `shelbi issue result <id>`), and under Zen it \
+         takes the result path in `zenmode.md`; then add a rule for `result project=<you> ... status=<s>` lines: \
          `saved` needs nothing, `refused` is the worker's to fix (ask the user before moving \
          the issue to a workflow that produces changes), `needs-attention` means read the \
          result and ask the user whether to send it back, accept it or cancel it, and \
@@ -3945,9 +3948,8 @@ fn sniff_zen_result_issues(entry: &InventoryEntry, text: &str, out: &mut Vec<Upg
          results; read the result in full (`shelbi issue result <task-id>`) and check it \
          against the issue's acceptance criteria, sending it back with \
          `reason=zen:review-reject` if it falls short; otherwise accept with `shelbi issue \
-         move <task-id> --to <accept_to> --reason \"orchestrator:zen-accept-result\"`. Say the \
-         review-workspace gate doesn't apply to a result. Under `## Customization`, add the \
-         `Results` bullet (accepting across a `run:` edge also needs `accept_run: true` in \
+         move <task-id> --to <accept_to> --reason \"orchestrator:zen-accept-result\"`. Under \
+         `## Customization`, add the `Results` bullet (accepting across a `run:` edge also needs `accept_run: true` in \
          the workflow's `zen:` block). Mirror the shipped default `zenmode.md`.",
         locate_line_containing(text, "zen probe"),
     ));
@@ -5543,6 +5545,17 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "The project already has its own words on working without Git, which the shipped \
              section could contradict, so it isn't appended; the orchestrator reconciles the two \
              in its own copy instead."
+        }
+        review_gate::ORCH_CODE => {
+            "These are prose instructions a project may have forked and customized, and the \
+             review-workspace gate is spread over several rules that decide who accepts a \
+             handoff, so it can't be taken out mechanically without risking local edits; the \
+             orchestrator refreshes its own copy instead."
+        }
+        review_gate::ZEN_CODE => {
+            "`zenmode.md` is the project's own Zen policy, and dropping the review-workspace \
+             gate changes what Zen merges on its own, so it can't be edited mechanically without \
+             risking local edits; the orchestrator refreshes its own copy instead."
         }
         ZEN_RESULT_ISSUES_CODE => {
             "`zenmode.md` is the project's own Zen policy, and the result path changes what \

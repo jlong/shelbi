@@ -290,8 +290,8 @@ move the card to `done` (<Tui>`L` on the board</Tui><Desktop>drag it to **Done**
 `shelbi issue move <id> --to done`). The workflow's `review → done`
 transition merges the branch, so don't also ask an agent to merge it. The
 card is yours; the orchestrator only takes the `review` → `done` step
-itself when [Zen Mode](/docs/guides/getting-started/enable-zen-mode) is on
-and the project has no review workspace.
+itself under [Zen Mode](/docs/guides/getting-started/enable-zen-mode), with
+or without a review workspace.
 
 While you've been reviewing, the orchestrator has been working the
 backlog. By the time you finish accepting one branch, two more may be
@@ -335,6 +335,5 @@ The next step is *running* the change: [set up review
 workspaces](/docs/guides/getting-started/review-workspaces) to load a
 finished branch onto a live dev server and click through it before you
 accept. After that, [enable Zen Mode](/docs/guides/getting-started/enable-zen-mode)
-to let the orchestrator auto-promote eligible backlog cards and, in
-projects without a review workspace, auto-merge finished branches that
-clear a project-defined confidence bar.
+to let the orchestrator auto-promote eligible backlog cards and
+auto-merge finished branches that clear a project-defined confidence bar.

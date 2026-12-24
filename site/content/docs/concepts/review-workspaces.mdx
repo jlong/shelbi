@@ -451,15 +451,23 @@ The board's category vocabulary is unchanged: the issue sits in the
 
 ## Review and Zen Mode
 
-Routing an issue to a review workspace is the *human* path: the whole point is
-human eyes on the running app. Whether such an issue is eligible for
-[Zen Mode](/docs/concepts/zen-mode)'s auto-merge is governed by the ordinary
-action-based rule: Zen's high-confidence bar fires on any transition whose
-`actions` include `merge`. Keep `merge` off the *enter*-review edge and on the
-*accept* edge (as above) so the orchestrator holds the issue for you rather than
-crossing the accept boundary on its own. On top of that, the shipped Zen policy
-never auto-merges an issue that was routed to a review workspace; it waits for
-a human.
+A review workspace puts the running app in front of you. Who accepts the issue
+depends on [Zen Mode](/docs/concepts/zen-mode), not on the slot:
+
+- **Zen off:** you do. The issue waits in review until you approve or reject it.
+- **Zen on or paused:** the orchestrator does your part of the workflow. It
+  reads the acceptance criteria and the diff, runs the merge conditions in
+  `zenmode.md`, and moves the issue to Done or sends it back with findings. The
+  slot may still serve the branch so you can look, but the merge doesn't wait
+  for the load or for you. When the issue leaves review, the server stops and
+  the slot frees.
+
+To review one yourself under Zen, tell the orchestrator. It holds that issue
+until you decide.
+
+Zen's high-confidence bar fires on any transition whose `actions` include
+`merge`. Keep `merge` off the *enter*-review edge and on the *accept* edge (as
+above), so nothing merges before it has been reviewed.
 
 ## See also
 

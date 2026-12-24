@@ -314,15 +314,15 @@ than only git warnings.
 
 ## Next
 
-Routing an issue to a review workspace is the *human* path: the whole point is
-human eyes on the running app. Keeping `merge` on the *accept* edge and off the
-*enter*-review edge means a review issue waits for you rather than merging on
-arrival, and while a project has a review workspace, Zen Mode never auto-merges
-a handoff either. When you're ready to hand the orchestrator the cases it *can*
-judge on its own,
-[enable Zen Mode](/docs/guides/getting-started/enable-zen-mode) to auto-promote
-backlog, and (in a project without review workspaces) auto-merge finished
-branches that clear a confidence bar you define.
+A review workspace puts human eyes on the running app. Keeping `merge` on the
+*accept* edge and off the *enter*-review edge means a review issue waits for a
+decision rather than merging on arrival, and with Zen Mode off that decision is
+yours. When you're ready to hand it to the orchestrator,
+[enable Zen Mode](/docs/guides/getting-started/enable-zen-mode): it auto-promotes
+backlog, and reviews and merges finished branches that clear a confidence bar
+you define, review workspace or not. The slot still serves branches for you to
+look at, and you can ask the orchestrator to hold any issue you want to review
+yourself.
 
 ## See also
 

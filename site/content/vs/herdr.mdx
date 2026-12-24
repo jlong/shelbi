@@ -96,10 +96,11 @@ The shipped policy checks local results, conflicts, diff size and danger
 paths, then requires a review against the issue and checks CI before
 moving passing work to Done. The workflow transition owns the merge.
 
-The shipped policy leaves tasks routed to review workspaces for a human.
-Zen is an agent policy supported by CLI primitives, so its prose rules
-depend on the orchestrator following them. Herdr supplies coordination
-and customization tools; Shelbi ships this project-level policy.
+The shipped policy covers tasks routed to review workspaces too, and
+leaves one for you when you ask to review it. Zen is an agent policy
+supported by CLI primitives, so its prose rules depend on the orchestrator
+following them. Herdr supplies coordination and customization tools; Shelbi
+ships this project-level policy.
 
 ### Desktop and terminal views of the same project
 
@@ -173,8 +174,8 @@ not survive a restart.
   host routing.
 - You want the macOS app and terminal client to access the same sessions,
   including a native window for a remote project.
-- You want a supplied Zen policy you can tune, while keeping human review
-  for tasks routed to review workspaces.
+- You want a supplied Zen policy you can tune, with human review whenever
+  Zen is off or you ask for it.
 
 ## Choose Herdr if…
 

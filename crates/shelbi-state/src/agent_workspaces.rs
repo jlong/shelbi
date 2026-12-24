@@ -2469,9 +2469,7 @@ After green, run `shelbi zen pr-merge <pr-number> --match-head-commit <head_sha>
     }
 
     /// Phase 5 (review-workspaces §8/§9/§15/§16): the orchestrator prompt must
-    /// carry the auto-load trigger, the pending-load queue vocabulary, and the
-    /// Zen carve-out so a copy edit can't quietly drop the flow that makes
-    /// review-routed tasks reach a human instead of auto-merging.
+    /// carry the pending-load queue vocabulary and how a review slot frees.
     #[test]
     fn orchestrator_template_contains_review_workspace_rules() {
         let t = DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
@@ -2486,8 +2484,80 @@ After green, run `shelbi zen pr-merge <pr-number> --match-head-commit <head_sha>
         // Dev session closes on completion (§16) — the orchestrator must know
         // the freed dev slot needs no teardown from it.
         assert!(t.contains("closes its own session"));
-        // Zen gate: review-routed tasks are the human path, never auto-merged.
-        assert!(t.contains("review-workspace gate"));
+    }
+
+    /// Under Zen the orchestrator does the human's part of the workflow, review
+    /// workspace or not, in both files it reads and on either event system. The
+    /// one review-related hold is an issue the user asked to review themselves.
+    #[test]
+    fn shipped_zen_rules_own_review_routed_handoffs() {
+        let flat = |text: &str| {
+            text.replace(['*', '`'], "").split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let compose = |mode| crate::select_awareness_variant(DEFAULT_ORCHESTRATOR_INSTRUCTIONS, mode);
+        let heartbeat = flat(&compose(shelbi_core::AwarenessMode::Heartbeat));
+        let awareness = flat(&compose(shelbi_core::AwarenessMode::Awareness));
+        let zenmode = flat(crate::DEFAULT_ZENMODE);
+
+        // The old gate, which left every review-routed issue for a person.
+        for (name, text) in [("heartbeat", &heartbeat), ("awareness", &awareness), ("zenmode", &zenmode)] {
+            for gate in [
+                "review-workspace gate",
+                "never auto-merge",
+                "human-bound",
+                "human path",
+                "must not merge it yourself",
+                "not auto-merge it under Zen",
+                "Skip review-workspace-routed",
+                "no review workspace",
+            ] {
+                assert!(!text.contains(gate), "{name} is back to gating on a review workspace: {gate:?}");
+            }
+        }
+
+        for rule in [
+            "Under Zen, you own every handoff, review workspaces included.",
+            "whether or not the project has a review workspace",
+            "Hold an issue for the user only when they asked to review that one themselves.",
+        ] {
+            assert!(zenmode.contains(rule), "zenmode.md lacks {rule:?}");
+        }
+        for text in [&heartbeat, &awareness] {
+            for rule in [
+                // `## Review workspaces`
+                "Who resolves a review-routed issue depends on Zen, not on the review workspace.",
+                "an issue the user explicitly asked to review themselves: hold it in handoff",
+                // The ready-marker rule, and the `ci` rule in both modes.
+                "Under Zen it's yours, with or without a review workspace",
+                "While Zen is off, the issue is the human's: do not merge it on a green CI",
+                "the merge-conditions flow owns this issue, loaded on a review workspace or not",
+                // `### Reaction rules under Zen`
+                "instead of leaving the card for the user, whether or not the project has a review workspace",
+                // Zen off and paused are as they were.
+                "dispatch what the user promotes, leave handoffs for the user",
+                "skip new auto-promotions but keep applying the merge-conditions flow",
+            ] {
+                assert!(text.contains(rule), "the orchestrator template lacks {rule:?}");
+            }
+        }
+        // The CI backstop is a heartbeat sweep step, so only v1 has it.
+        assert!(heartbeat.contains(
+            "each issue in a handoff-category status with an open PR, on a review workspace or not"
+        ));
+        assert!(heartbeat.contains("while Zen is off leave the issue for the human"));
+
+        // The limits on what Zen may finalize stay.
+        for limit in [
+            "All local_checks must have exit_code == 0",
+            "merge_conflict.conflicts must be false",
+            "diff_size.files <= 30",
+            "danger_paths.matched must be empty",
+            "If zen_may_accept is false, leave the issue for the user.",
+            "Accept only research and planning results.",
+            "accept_run: true",
+        ] {
+            assert!(zenmode.contains(limit), "zenmode.md lacks {limit:?}");
+        }
     }
 
     /// Anti-drift guard for the docs/CLI mismatch that stalled a handoff:
