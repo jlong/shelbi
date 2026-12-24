@@ -22,7 +22,7 @@ Related docs: `Plans/resumable-task-sessions.md` (2026-10-14 draft, the rework-a
 
 ## Per-harness research
 
-Versions checked locally: Claude Code 2.1.352 and codex-cli 0.174.0 (both on the hub). OpenCode, Grok, Gemini, Amp, aider and cursor-agent are not installed on the hub, so their rows rely on the docs alone. Docs were read 2026-12-18. Note that `developers.openai.com/codex/*` now redirects to `learn.chatgpt.com/docs/*`.
+Versions checked locally: Claude Code 2.1.352 and codex-cli 0.174.0 (both on the hub). Gemini, Amp, aider and cursor-agent are not installed on the hub, so their rows rely on the docs alone. **Updated 2026-12-23** from the spike (`Research/llm-session-resume-spike.md`), which ran Claude Code 2.1.358, codex-cli 0.180.0, Grok 2.0.25 and OpenCode 2.6.6 interactively. Docs were read 2026-12-18. Note that `developers.openai.com/codex/*` now redirects to `learn.chatgpt.com/docs/*`.
 
 ### Main table
 
@@ -30,14 +30,14 @@ Versions checked locally: Claude Code 2.1.352 and codex-cli 0.174.0 (both on the
 |---|---|---|---|
 | **Resume by ID** | `claude --resume <id>` (`-r`; also takes a name or a `.jsonl` path; no value opens a picker) | `codex resume <id> [PROMPT]` (interactive), `codex exec resume <id>` (headless); app-server `thread/resume {threadId}` | `opencode --session <id>` (`-s`); reopens the session, or creates it with that ID if it doesn't exist |
 | **"Most recent" instead** | `-c/--continue`: newest conversation in the cwd | `--last` (cwd-filtered unless `--all`) | `-c/--continue`: newest session in the directory |
-| **Set the ID up front** | Yes: `--session-id <uuid>` (must be a UUID; a second launch with the same ID fails "Session ID … is already in use") | No. Codex mints a UUIDv7 | Yes in practice: Shelbi passes its own `ses_shelbi…` ID to `--session` and OpenCode creates it |
-| **Learn the ID** | Not needed when minted. Also: every hook payload carries `session_id`, `transcript_path` and `cwd`; SessionStart `source` is `startup`, `resume`, `clear`, `compact` or `fork`; `-p --output-format json` returns it; the file name is the ID | `exec --json` first event `{"type":"thread.started","thread_id":…}`; app-server `thread/start` result `thread.id`; hook payloads carry `session_id` (hooks need trust, and Shelbi wires none for Codex); the rollout's first line is `session_meta` with `id` and `cwd`; `CODEX_THREAD_ID` is exported to commands the agent runs (seen in the 0.174 binary) | Shelbi names it. Also `opencode session list --format json`, `opencode export`, and the server API (`GET /api/session?directory=…`) |
-| **Transcript location** | `~/.claude/projects/<cwd with non-alphanumerics as ->/<id>.jsonl` (`CLAUDE_CONFIG_DIR` moves the root). Deleted after 30 days by default (`cleanupPeriodDays`) | `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` (`.jsonl.zst` also seen) plus SQLite indexes (`state_5.sqlite`, `thread_history_1.sqlite`, `session_index.jsonl`). The path isn't documented and `codex migrate-rollouts` shows the format is moving | `~/.local/share/opencode/opencode.db` (`OPENCODE_DB`) |
+| **Set the ID up front** | Yes: `--session-id <uuid>` (must be a UUID; a second launch with the same ID in the same folder fails "Session ID … is already in use"; from another folder it is accepted and makes a second transcript) | No. Codex mints a UUIDv7, and `/new` mints another | Yes in practice: Shelbi passes its own `ses_shelbi…` ID to `--session` and OpenCode creates it |
+| **Learn the ID** | Not needed when minted. Also: every hook payload carries `session_id`, `transcript_path` and `cwd`; SessionStart `source` is `startup`, `resume`, `clear`, `compact` or `fork`. `/clear` changes the ID, a compaction keeps it (verified); `-p --output-format json` returns it; the file name is the ID | `exec --json` first event `{"type":"thread.started","thread_id":…}`; app-server `thread/start` result `thread.id`; hook payloads carry `session_id` (hooks need trust, and Shelbi wires none for Codex); the rollout's first line is `session_meta` with `id`, `cwd` (the real path, symlinks resolved) and `source` (`cli` for interactive, `exec` for `codex exec`); `CODEX_THREAD_ID` is exported to commands the agent runs (seen in the 0.174 binary) | Shelbi names it. Also `opencode session list --format json`, `opencode export`, and the server API (`GET /api/session?directory=…`) |
+| **Transcript location** | `~/.claude/projects/<cwd with non-alphanumerics as ->/<id>.jsonl` (`CLAUDE_CONFIG_DIR` moves the root). Deleted after 30 days by default (`cleanupPeriodDays`) | `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` (`.jsonl.zst` also seen, but compression is off by default in 0.180). Written within about 1 s of the first prompt, before the reply, and not at all while idle; plus SQLite indexes (`state_5.sqlite`, `thread_history_1.sqlite`, `session_index.jsonl`). The path isn't documented and `codex migrate-rollouts` shows the format is moving | `~/.local/share/opencode/opencode.db` (`OPENCODE_DB`) |
 | **Tied to the cwd?** | Stored by cwd, but resume by ID searches every project folder since v2.1.223. Verified: a session made in folder `a` resumed from folder `b`, and the transcript stayed in `a` | The ID lookup isn't filtered by cwd (only the picker and `--last` are). The session keeps its recorded cwd: verified that `exec resume` from `b` ran in `a`. Interactive resume asks when the cwds differ unless `-C` is passed (`tui.resume_cwd`) | Sessions carry their own directory; the list defaults to the current one |
 | **Remote (devbox, mac2)** | Local files only ("same machine only"). Works over SSH because Shelbi runs `claude` on the remote host, so its `~/.claude` is there. The relaunch must land on the same machine | Same: local files, so resume on the machine that ran it | Same: a local DB on the machine running the server |
-| **Missing or stale ID** | `No conversation found with session ID: <id>`, exit 1, no new session (verified) | `thread/resume failed: no rollout found for thread id <id>`, exit 1, no new session (verified with `exec resume`) | `--session` creates a new empty session under that ID, so a stale ID silently becomes a cold start |
-| **Caveats** | Restored on resume: history, model, and permission mode (terminal only, and never `bypassPermissions`). **Not** restored: `--plugin-dir`, `--mcp-config`, `--settings`, `--add-dir`, `--allowedTools`/`--disallowedTools`, so every relaunch must pass them again. The system prompt (including `--append-system-prompt[-file]`) is recorded on the first request and reused on resume until a compaction, unless `--system-prompt-snapshot off` (v2.1.257+). Two processes on one ID corrupt the transcript; `--fork-session` gives a copy a new ID. A big old session shows a "resume from summary" dialog (`ready.rs` already answers it for `--continue`) | Pass `-C <worktree>` so the TUI doesn't stop to ask about the cwd. Resume takes `-m`, `-s`, `-a`, `-c key=value` and the bypass flags, but not `--worktree`. A different model gets a one-time model-switch note; a different provider fails (`modelProviderMismatch`). The subcommand comes first: `codex resume <id> <flags> [prompt]` | Shelbi runs `--standalone` (a private server per pane). OpenCode V2 (shipped 2026-10-12) runs a shared background service, and V1 and V2 can't be installed side by side. Whether V1 session IDs migrate to V2 is unconfirmed |
-| **Evidence** | `claude --help` (2.1.352); local probe (below); [CLI reference](https://code.claude.com/docs/en/cli-reference), [sessions](https://code.claude.com/docs/en/sessions), [hooks](https://code.claude.com/docs/en/hooks), [SDK sessions](https://code.claude.com/docs/en/agent-sdk/sessions) | `codex resume --help`, `codex exec resume --help`, `codex fork --help`, `codex features list` (`hooks stable`), 0.174.0; local probe; [CLI commands](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [non-interactive](https://learn.chatgpt.com/docs/non-interactive-mode), [hooks](https://learn.chatgpt.com/docs/hooks), [app-server](https://learn.chatgpt.com/docs/app-server) | Not installed on the hub. [V1 CLI](https://opencode.ai/docs/en/cli), [V2 commands](https://opencode.ai/docs/cli/commands/), [server API](https://opencode.ai/docs/server/), [storage](https://opencode.ai/docs/troubleshooting/); Shelbi's own use in `crates/shelbi-agent/src/lib.rs` (`with_opencode_session`) |
+| **Missing or stale ID** | `No conversation found with session ID: <id>`, exit 1, no new session (verified) | Interactive: `No saved session found with ID <id>`, exit 1. `exec resume`: `thread/resume failed: no rollout found for thread id <id>`, exit 1. No new session from either (both verified) | `--session` creates a new empty session under that ID, so a stale ID silently becomes a cold start (verified). The ID must start with `ses` |
+| **Caveats** | Restored on resume: history, model, and permission mode (terminal only, and never `bypassPermissions`). **Not** restored: `--plugin-dir`, `--mcp-config`, `--settings`, `--add-dir`, `--allowedTools`/`--disallowedTools`, so every relaunch must pass them again. The system prompt (including `--append-system-prompt[-file]`) is recorded on the first request and reused on resume until a compaction, unless `--system-prompt-snapshot off` (v2.1.257+). Two processes on one ID corrupt the transcript; `--fork-session` gives a copy a new ID. A big old session can show a "Resume from summary" dialog (`ready.rs` answers it for `--continue`) or, on paid plans, a newer "Resume this conversation?" one that `ready.rs` doesn't recognize. The spike couldn't make either appear, so whether `--resume` shows them is still open | Pass `-C <worktree>` so the TUI doesn't stop to ask about the cwd. Resume takes `-m`, `-s`, `-a`, `-c key=value` and the bypass flags, but not `--worktree`. A different model gets a one-time model-switch note; a different provider fails (`modelProviderMismatch`). `codex resume <id> <flags> [prompt]`; flags before `resume` also parse. A second process on a live thread stays open on "This conversation is open in another app" | **`--prompt` on a session that already has a conversation is left unsent in the composer** (verified on 2.6.6). Shelbi needs OpenCode 2.3 or later. Shelbi runs `--standalone` (a private server per pane). OpenCode V2 (shipped 2026-10-12) runs a shared background service, and V1 and V2 can't be installed side by side. Whether V1 session IDs migrate to V2 is unconfirmed |
+| **Evidence** | `claude --help` (2.1.352); local probe (below); [CLI reference](https://code.claude.com/docs/en/cli-reference), [sessions](https://code.claude.com/docs/en/sessions), [hooks](https://code.claude.com/docs/en/hooks), [SDK sessions](https://code.claude.com/docs/en/agent-sdk/sessions) | `codex resume --help`, `codex exec resume --help`, `codex fork --help`, `codex features list` (`hooks stable`), 0.174.0; local probe; [CLI commands](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [non-interactive](https://learn.chatgpt.com/docs/non-interactive-mode), [hooks](https://learn.chatgpt.com/docs/hooks), [app-server](https://learn.chatgpt.com/docs/app-server) | Spike on 2.6.6. [V1 CLI](https://opencode.ai/docs/en/cli), [V2 commands](https://opencode.ai/docs/cli/commands/), [server API](https://opencode.ai/docs/server/), [storage](https://opencode.ai/docs/troubleshooting/); Shelbi's own use in `crates/shelbi-agent/src/lib.rs` (`with_opencode_session`) |
 
 ### Local probes (2026-12-18, scratch folders `a` and `b`)
 
@@ -58,7 +58,11 @@ Lesson for the spike: run harness probes from a home with no global `AGENTS.md` 
 
 `RunnerKind` (`crates/shelbi-core/src/model.rs:2061`) also has Grok, Antigravity, Pi and Generic. Today Grok, Antigravity and Pi resume with `--continue` (`ResumeStrategy::Transcript`), and Generic cold-starts.
 
-- **Grok Build** (`grok`, not installed): docs show `-s/--session-id <uuid>` naming a new session, `-r/--resume <id>`, `-c` (newest in the directory), `--fork-session`, and `--output-format json` returning `.sessionId` ([sessions](https://docs.grok.com/build/features/sessions)). That's the same shape as Claude, so it can take the same minted-ID path after the spike confirms it.
+- **Grok Build** (`grok` 2.0.25, verified by the spike): `-s/--session-id <uuid>` names a new session and `-r/--resume <id>` reopens it, after a crash and from any folder. It takes the minted-ID path, with these differences from Claude:
+  - An unknown ID doesn't exit in the interactive TUI. It opens a session picker and waits, so the transcript probe must run first.
+  - The session is in `~/.grok/agent-host/sessions/<id>/session.sqlite`, not the documented `~/.grok/sessions/<folder>/<id>/`.
+  - `/new` (alias `/clear`) mints a new ID, reported by a SessionStart hook.
+  - Tested with an API-key model, not a Grok login. [Sessions docs](https://docs.grok.com/build/features/sessions)
 - **Antigravity (`agy`) and Pi**: not checked. Keep `--continue` until someone checks their resume-by-ID support.
 
 ### Appendix: other common CLIs
@@ -152,9 +156,9 @@ It is decided in one place (`plan_session`) from `fresh_dispatch`, the ledger en
 | Runner | Fresh | Resume |
 |---|---|---|
 | Claude | `claude <flags> --session-id <uuid>` + startup prompt as today | `claude <flags> --resume <uuid>` + the resume note pasted (`PromptInjectionSpec::paste()`, as `--continue` does today). `--permission-mode`, `--plugin-dir` and `--settings` are passed again on every launch, as Shelbi already does |
-| Codex | `codex <flags> "<prompt>"` as today; capture the ID afterwards (§3) | `codex resume <id> -C <worktree> <flags> "<note>"`. The subcommand comes right after the binary |
-| OpenCode | `--session <next generation id>` | `--session <same generation id>` + the resume note |
-| Grok (after the spike) | `--session-id <uuid>` | `--resume <uuid>` |
+| Codex | `codex <flags> "<prompt>"` as today; capture the ID afterwards (§3) | `codex resume <id> -C <worktree> <flags> "<note>"`. |
+| OpenCode | `--session <next generation id>` | `--session <same generation id>` **without `--prompt`**, then the resume note through the plugin's inbox (`send_through_opencode_inbox`). `--prompt` isn't sent on an existing conversation |
+| Grok (confirmed by the spike) | `--session-id <uuid>` | `--resume <uuid>` + the resume note, only after the transcript probe passes |
 | Antigravity, Pi | unchanged | `--continue` (unchanged) |
 | Generic | unchanged | cold banner (unchanged) |
 
@@ -166,11 +170,12 @@ It is decided in one place (`plan_session`) from `fresh_dispatch`, the ledger en
 - **Claude `/clear`**: a `/clear` starts a new session ID mid-task. Shelbi's deployed `session-start.sh` (`MESSAGE_SESSION_START_SH`, `workspace.rs:5106`) already runs on every SessionStart, so it also writes the payload's `session_id` and `source` to `<worktree>/.shelbi/agent-session` (one line: `<id> <source>`). `plan_session` prefers that file over the ledger when it is newer and the runner is Claude, and copies it into the ledger. The hook script is rewritten on every dispatch, so this needs no sniffer. The payload is JSON on stdin, so read it with `sed`, the same way the Stop hook reads `msg_id` without `jq`.
 - **Codex**: no up-front ID and no hooks Shelbi may wire (the only hook layers are user-owned `~/.codex` and `<repo>/.codex`; see `deploy_runner_hooks`, `workspace.rs:5298`). After the pane is ready, the hub runs a discovery script on the workspace's host:
   - List rollouts under `${CODEX_HOME:-~/.codex}/sessions` modified since `launched_at`.
-  - Read each one's first line (`session_meta`) and keep those whose `cwd` is the worktree and whose `source` is the interactive CLI.
-  - If more than one remains, pick the one whose first user message matches the startup prompt Shelbi wrote.
+  - Read each one's first line (`session_meta`) and keep those whose `cwd` is the worktree (compare real paths: Codex resolves symlinks) and whose `source` is `cli`.
+  - If more than one remains, pick the one whose user messages include the startup prompt Shelbi wrote. The first `user` line is Codex's own `<environment_context>`, not the prompt.
+  - A `/new` in the pane starts another thread that this match won't find; `CODEX_THREAD_ID` (below) is the only signal for it.
   - Record it as `id_source: captured`.
 
-  The script is plain `sh` + `head` + `sed`, because remote hosts have no `shelbi`. It handles `.jsonl.zst` with `zstd -dc` when present. Retry for up to 60 s, since the rollout appears on the first turn. If nothing matches, the entry stays `id_source: none` and the next relaunch cold-starts as today.
+  The script is plain `sh` + `head` + `sed`, because remote hosts have no `shelbi`. It handles `.jsonl.zst` with `zstd -dc` when present. Retry for up to 60 s, since the rollout appears within about 1 s of the first prompt. If nothing matches, the entry stays `id_source: none` and the next relaunch cold-starts as today.
   - `CODEX_THREAD_ID` (exported to every command Codex runs) is a second signal worth taking for free: any `shelbi` CLI call from inside a Codex pane that finds it set can report it to the hub alongside `TASK_ID`.
   - The durable answer is running Codex workers on the app-server bridge the orchestrator already uses (`thread/start` returns the ID), which `Plans/codex-parity-with-claude.md` proposes. Discovery is the bridge until that lands.
 - **OpenCode**: derived, as today.
@@ -214,9 +219,10 @@ For the orchestrator it also says to redo its first-reply steps (the template's 
 5. **The transcript is gone**. A cheap probe on the workspace's host before the launch:
    - Claude: `ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/<id>.jsonl`.
    - Codex: `ls "${CODEX_HOME:-$HOME/.codex}"/sessions/*/*/*/rollout-*-<id>.jsonl*`.
+   - Grok: `ls -d "${GROK_HOME:-$HOME/.grok}"/agent-host/sessions/<id> "${GROK_HOME:-$HOME/.grok}"/sessions/*/<id>`. Required, not just cheap: Grok doesn't exit on an unknown ID.
    - OpenCode: `opencode api --standalone session.get --param sessionID=<id>` (the archive pass's call), because `--session` would silently create an empty session.
    - Missing transcript: reason `transcript-missing`. A probe that errors (host unreachable) is not "missing": the launch fails the way it does today.
-6. **The harness refuses the ID anyway**: the pane exits within a few seconds with exit 1 and `No conversation found` or `no rollout found` in its final output. The session's `exit.json` and `final.txt` hold both. That records `unresumable`, clears the ID, and relaunches cold **once**, without spending the crash budget.
+6. **The harness refuses the ID anyway**: the pane exits within a few seconds with exit 1 and `No conversation found` (Claude), or `No saved session found` or `no rollout found` (Codex), in its final output. Grok never gets here: it stays open on a picker. The session's `exit.json` and `final.txt` hold both. That records `unresumable`, clears the ID, and relaunches cold **once**, without spending the crash budget.
 7. **No ID recorded**: slots launched before this ships, or a Codex capture that failed. Claude and the other `Transcript` runners take `Legacy` (`--continue`) for this one launch; Codex takes the cold banner. Both match today's behavior.
 
 A resume never blocks or fails a dispatch for a reason the cold path wouldn't also hit.
@@ -255,8 +261,8 @@ In an isolated folder with a home that has no global `AGENTS.md` or `CLAUDE.md`:
 
 Write the findings to `Research/llm-session-resume-spike.md`, and update this plan's tables where they differ.
 
-- [ ] The findings doc exists and answers each question with a command and its output.
-- [ ] The tables in this plan are updated wherever the spike disagreed.
+- [ ] The findings doc exists and answers each question with a command and its output. (Exists: `Research/llm-session-resume-spike.md`. One answer is missing: whether the resume dialogs show for `--resume`.)
+- [x] The tables in this plan are updated wherever the spike disagreed.
 
 ### 1. Runner-neutral session ledger (`shelbi-state`)
 
@@ -273,6 +279,7 @@ Write the findings to `Research/llm-session-resume-spike.md`, and update this pl
 - A resume gets `--resume <id>` plus the pasted resume note.
 - The transcript probe runs over the host's shell.
 - `Legacy` falls back to `--continue` when there is no ID.
+- `ready.rs` handles "Resume this conversation?" as well as "Resume from summary". The spike couldn't reproduce either, so capture the real screen first.
 - `session-start.sh` records `session_id` and `source` for `/clear`.
 - Event lines as in §5.
 - Golden fixtures for the new argv (`golden.rs`).
@@ -287,7 +294,7 @@ Write the findings to `Research/llm-session-resume-spike.md`, and update this pl
 
 - `redispatch_workspace` (`poller.rs:5553`) goes through the resume path with reason `crash`.
 - `resume_dev_workspace` and `resume_stood_down_workspace` pass `quit`, `reboot` or `reopen`.
-- An OpenCode crash relaunch reuses the generation.
+- An OpenCode crash relaunch reuses the generation, and its resume note goes through the plugin's inbox, not `--prompt`.
 - Early-exit detection (rule 6) relaunches cold once without spending the supervision budget.
 - `issue resume --fresh` forces a cold relaunch.
 
@@ -329,7 +336,7 @@ Write the findings to `Research/llm-session-resume-spike.md`, and update this pl
 ### 6. Show it, and Grok (small, after 2)
 
 - `shelbi issue show` and `shelbi status` print the slot's session ID and whether the next relaunch will resume. A new `view` field needs its row in `desktop/docs/parity.md` and both clients.
-- Grok takes the Claude path if the spike confirmed its flags.
+- Grok takes the Claude path (the spike confirmed its flags), with the transcript probe required before every resume.
 
 - [ ] Both clients show the session line, and `parity_doc` passes.
 - [ ] A Grok worker resumes by ID (if confirmed), otherwise stays on `--continue` with a note in the plan.

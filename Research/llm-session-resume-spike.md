@@ -25,7 +25,7 @@ Resume by ID works in all four harnesses, including after `kill -9`. Five things
 
 - Each ran interactively in a real terminal (a private tmux server), in a throwaway `HOME` with no logins and no global `AGENTS.md` or `CLAUDE.md`.
 - All of them talked to a small fake model server on localhost. It answers `I see N user messages. The word is X`, and knows the word only if the request contains it. A right answer after a resume means the harness really sent the old conversation.
-- Real models, logins and conversations weren't used. One exception: an OpenCode process fell back to OpenCode's free hosted model before its config loaded, and sent it "Remember the word MAGIC-GULL" and "What word?". The service refused both.
+- Real models, logins and conversations weren't used. Two OpenCode launches did reach a real service with test lines such as "Remember the word MAGIC-GULL": one went to Anthropic with the dummy key, one to OpenCode's free hosted model before its config had loaded. Both services refused them.
 - The limit of this method: it shows what the CLIs do, not what depends on a real account.
 
 ## Claude Code
