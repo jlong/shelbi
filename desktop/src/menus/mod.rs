@@ -380,7 +380,7 @@ mod tests {
         // its chord (on Linux through `keys::normalized`, since gpui reports
         // Ctrl+Shift+, as `ctrl-<`).
         let mut chords: Vec<KeyChord> = FIXED_SHORTCUTS.iter().filter_map(|(c, _)| tree::fixed_chord(*c)).collect();
-        chords.extend(crate::keys::app_shortcuts().into_iter().map(|s| s.chord));
+        chords.extend(crate::keys::app_shortcuts().into_iter().filter_map(|s| s.keys.chord().copied()));
         for chord in chords {
             let keys = tree::keystroke(&chord).unwrap();
             let parsed = gpui::Keystroke::parse(&keys).unwrap_or_else(|e| panic!("{keys}: {e:?}"));

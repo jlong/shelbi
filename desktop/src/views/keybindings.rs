@@ -321,6 +321,11 @@ impl KeybindingsPage {
         self.settle(outcome, cx)
     }
 
+    /// Whether a capture waits for a chord.
+    pub fn capturing(&self) -> bool {
+        self.state.capture().is_some()
+    }
+
     /// Act on what a capture, reset or Reset all did; whether it was one.
     fn settle(&mut self, outcome: KeyOutcome, cx: &mut Context<Self>) -> bool {
         match outcome {
@@ -836,7 +841,7 @@ impl KeybindingsPage {
                     ix.to_string(),
                     vec![
                         Cell::Name(Name::new(s.label).badge(BUILT_IN)),
-                        Cell::Keys(vec![chord_label(&s.chord).into()]),
+                        Cell::Keys(vec![shortcut_label(&s.keys).into()]),
                     ],
                 )
                 .inert()
@@ -981,6 +986,11 @@ fn chord_label(chord: &KeyChord) -> String {
     keycap_keys(chord).join(if MAC { "" } else { "+" })
 }
 
+/// A fixed shortcut's keys as one label ([`chord_label`], or `⌘⌘`).
+fn shortcut_label(keys: &crate::keys::ShortcutKeys) -> String {
+    keys.chord().map_or_else(|| crate::keys::DOUBLE_COMMAND.to_string(), chord_label)
+}
+
 /// Open `keys.yaml` in a text editor. A missing file is created first as the
 /// shared stub plus this platform's list of the app's fixed shortcuts
 /// ([`crate::keys::keys_stub_shortcuts`]): comments only, binding nothing.
@@ -1007,7 +1017,7 @@ fn matching_app_shortcuts(query: &str) -> Vec<crate::keys::AppShortcut> {
         .filter(|s| {
             query.is_empty()
                 || s.label.to_lowercase().contains(&query)
-                || keycap_text(&s.chord).to_lowercase().contains(&query)
+                || s.keys.chord().map_or_else(|| shortcut_label(&s.keys), keycap_text).to_lowercase().contains(&query)
         })
         .collect()
 }

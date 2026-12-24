@@ -1026,6 +1026,11 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Whether the machine dialog or a shortcut's capture has the keyboard.
+    pub fn holds_keys(&self, cx: &App) -> bool {
+        self.machine_form.is_some() || self.keybindings.read(cx).capturing()
+    }
+
     /// Whether the workflow editor or the agent editor shows.
     pub fn editing(&self) -> bool {
         self.editor.is_some() || self.agent_editor.is_some()

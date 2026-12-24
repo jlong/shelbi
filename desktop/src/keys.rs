@@ -345,13 +345,39 @@ pub fn font_zoom(chord: &KeyChord) -> Option<FontZoom> {
     }
 }
 
-/// One of the app's fixed shortcuts: what it does and its chord on this
+/// One of the app's fixed shortcuts: what it does and its keys on this
 /// platform. A numbered pair (the tabs, the rows) is listed once, by its
 /// first chord, with a label that names the range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppShortcut {
     pub label: &'static str,
-    pub chord: KeyChord,
+    pub keys: ShortcutKeys,
+}
+
+/// What a fixed shortcut is pressed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutKeys {
+    Chord(KeyChord),
+    /// ⌘ tapped twice on its own (`crate::command_taps`): no key, so no
+    /// chord. macOS only.
+    DoubleCommand,
+}
+
+/// [`ShortcutKeys::DoubleCommand`] as it is shown.
+pub const DOUBLE_COMMAND: &str = "⌘⌘";
+
+impl ShortcutKeys {
+    pub fn chord(&self) -> Option<&KeyChord> {
+        match self {
+            Self::Chord(chord) => Some(chord),
+            Self::DoubleCommand => None,
+        }
+    }
+
+    /// As the `keys.yaml` stub spells it.
+    fn label(&self) -> String {
+        self.chord().map_or_else(|| DOUBLE_COMMAND.to_string(), chord_label)
+    }
 }
 
 /// The app's fixed shortcuts on this platform, in the order Settings ▸
@@ -365,7 +391,7 @@ pub fn app_shortcuts() -> Vec<AppShortcut> {
     let mut out = Vec::new();
     let mut push = |label: &'static str, chord: Option<KeyChord>| {
         if let Some(chord) = chord {
-            out.push(AppShortcut { label, chord });
+            out.push(AppShortcut { label, keys: ShortcutKeys::Chord(chord) });
         }
     };
     push("Command palette", Some(palette_chord()));
@@ -400,6 +426,11 @@ pub fn app_shortcuts() -> Vec<AppShortcut> {
     push("Terminal font smaller", Some(font_zoom_chord(FontZoom::Smaller)));
     push("Terminal font actual size", Some(font_zoom_chord(FontZoom::ActualSize)));
     push("Delete the open issue", Some(app_chord("super-backspace")));
+    if MAC {
+        // Beside the chord that does the same.
+        let at = out.iter().position(|s| s.label == "Switch machine").map_or(out.len(), |i| i + 1);
+        out.insert(at, AppShortcut { label: "Switch machine (tap twice)", keys: ShortcutKeys::DoubleCommand });
+    }
     out
 }
 
@@ -411,9 +442,9 @@ pub fn keys_stub_shortcuts() -> String {
         "#\n# The desktop app's own shortcuts on {platform} are built in, not read from\n\
          # this file:\n"
     );
-    let width = app_shortcuts().iter().map(|s| chord_label(&s.chord).chars().count()).max().unwrap_or(0);
+    let width = app_shortcuts().iter().map(|s| s.keys.label().chars().count()).max().unwrap_or(0);
     for s in app_shortcuts() {
-        let chord = chord_label(&s.chord);
+        let chord = s.keys.label();
         out.push_str(&format!("#   {chord:<width$}  {}\n", s.label));
     }
     if !MAC {
@@ -1291,14 +1322,24 @@ mod tests {
         assert!(shortcuts.len() > 15);
         let mut seen = std::collections::HashMap::new();
         for s in &shortcuts {
-            if let Some(other) = seen.insert(s.chord.canonical(), s.label) {
-                panic!("{} and {other} share {}", s.label, s.chord.canonical());
+            let Some(chord) = s.keys.chord() else {
+                continue;
+            };
+            if let Some(other) = seen.insert(chord.canonical(), s.label) {
+                panic!("{} and {other} share {}", s.label, chord.canonical());
             }
             if !MAC {
-                assert!(!s.chord.mods.contains(Mods::SUPER), "{}: Super is Hyprland's", s.label);
-                assert_ne!(s.chord.mods, Mods::CONTROL, "{}: plain Ctrl is the terminal's", s.label);
-                assert!(!s.chord.mods.is_empty(), "{}", s.label);
+                assert!(!chord.mods.contains(Mods::SUPER), "{}: Super is Hyprland's", s.label);
+                assert_ne!(chord.mods, Mods::CONTROL, "{}: plain Ctrl is the terminal's", s.label);
+                assert!(!chord.mods.is_empty(), "{}", s.label);
             }
+        }
+        // ⌘⌘ is macOS's alone, listed after the chord that does the same.
+        let double = shortcuts.iter().position(|s| s.keys == ShortcutKeys::DoubleCommand);
+        assert_eq!(double.is_some(), MAC);
+        if let Some(at) = double {
+            assert_eq!(shortcuts[at - 1].keys, ShortcutKeys::Chord(switch_machine_chord()));
+            assert!(keys_stub_shortcuts().contains(DOUBLE_COMMAND));
         }
         // The stub documents every one.
         let stub = keys_stub_shortcuts();

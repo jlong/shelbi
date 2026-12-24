@@ -18,6 +18,49 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-new-tab-machines` | Landed (below) |
 | `ms-command` | Landed (below) |
 | `ms-qa` | Landed (below) |
+| `double-tap-cmd` | Follow-up, straight to `main` (below) |
+
+## `double-tap-cmd`: ⌘⌘ opens the menu
+
+On macOS, ⌘ pressed and let go twice with nothing else in between opens the
+switcher's menu, the keyboard in it, and closes it again. It does what ⇧⌘M
+does, through the same `toggle_machine_menu`, and only while the switcher
+shows. Linux and Windows have no such tap: the app's modifiers are Ctrl+Shift
+there, and Super is the window manager's.
+
+- **The state machine** (`command_taps.rs`, plain data): a tap is at most
+  250 ms, the gap between two at most 300 ms, and the second counts as ⌘ comes
+  up, so ⌘ then ⌘C copies. Another key or modifier, Caps Lock, a click, a drag,
+  a scroll, or the window losing the keyboard cancels it. Either ⌘ key counts:
+  gpui doesn't tell them apart.
+- **The window's events** (`app_command_taps.rs`): modifiers at the window's
+  root, which covers the tab bar and the dialogs; the mouse in the capture
+  phase; keys through `intercept_keystrokes`. A `capture_key_down` isn't
+  enough: a key binding that runs (⌘C in a text field) keeps its key from
+  every key handler, and ⌘C ⌘V would look like two bare taps.
+- **Presses gpui doesn't report.** gpui's macOS window drops a modifier change
+  equal to the last one that window saw, and doesn't forget it when the window
+  goes to the back. After ⌘Tab away and a click back, the next ⌘ press isn't
+  reported, only its release. The state machine expects that, so the first ⌘⌘
+  after coming back works. The length of that one unreported press is unknown,
+  so a long hold there counts as a tap.
+- **With nothing focused** (some Settings controls clear the focus) gpui tells
+  no element about modifiers, only the interceptors, and only as ⌘ comes up.
+  ⌘⌘ works there from those releases, without the limit on how long the first
+  tap is held.
+- **The open menu keeps the keyboard** over a split pane, a shell tab and the
+  New tab. They took it back on the next frame, however the menu was opened, so
+  a key such as Ctrl+C went to the terminal behind it.
+- **An overlay or a dialog with the keyboard** keeps it: the palette, the modal
+  dialogs, the Machines form and a shortcut being recorded.
+- **Listed** as `⌘⌘` in Settings ▸ Keybindings' app shortcuts and the
+  `keys.yaml` stub, on macOS (`keys::ShortcutKeys::DoubleCommand`).
+- **Type to Siri** can use the same double press. Shelbi doesn't look for it or
+  override it. Someone who uses it can pick another shortcut for Siri in System
+  Settings.
+
+Not checked by hand: the real key events in a running app, both ⌘ keys and
+⌘Tab included. The tests simulate them.
 
 ## `ms-qa`: the failure catalog end to end, and the real host
 

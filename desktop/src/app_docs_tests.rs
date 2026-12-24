@@ -370,3 +370,38 @@ fn renaming_the_tab_leaves_the_tree_dark_and_focused(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// ⌘ tapped twice while typing in a document opens the machine switcher's
+/// menu, and again gives the document the keyboard back (`double-tap-cmd`).
+#[gpui::test]
+fn a_double_tap_of_command_works_from_a_document(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.h.hold_a_remote();
+    w.update(|w, window, cx| {
+        w.tap = None;
+        w.observe_places(window, cx);
+        w.perform(HostCall::OpenDoc("README.md".into()), window, cx);
+    });
+    for _ in 0..3 {
+        w.h.cx.run_until_parked();
+        w.settle();
+    }
+    w.update(|w, window, cx| {
+        let editor = w.docs.as_ref().unwrap().read(cx).doc_editor().expect("the editor shows");
+        editor.update(cx, |e, cx| e.focus_at(true, window, cx));
+    });
+    w.settle();
+    let document = w.update(|_, window, cx| window.focused(cx)).expect("the document has the keyboard");
+    assert!(!w.update(|w, window, _| w.focus_handle.is_focused(window)));
+    let double = |w: &mut W| {
+        for held in [gpui::Modifiers::command(), gpui::Modifiers::none()].repeat(2) {
+            w.h.cx.simulate_modifiers_change(held);
+        }
+        w.settle();
+    };
+    double(&mut w);
+    assert_eq!(w.read(|w, _| w.switcher.is_open()), crate::keys::MAC);
+    double(&mut w);
+    assert!(!w.read(|w, _| w.switcher.is_open()));
+    assert!(w.update(|_, window, _| document.is_focused(window)), "the document has it back");
+}
