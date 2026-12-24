@@ -108,7 +108,8 @@ pub fn opencode_launch_command(spec: &AgentRunnerSpec) -> String {
 ///   directory's newest session instead.
 /// - `SHELBI_OPENCODE_ROLE` (from [`with_opencode_role`]) tells the plugin
 ///   which part to play: `orchestrator` delivers board events to the session
-///   instead of running a worker's hook scripts.
+///   instead of running a worker's hook scripts, and `inbox` only takes the
+///   messages Shelbi sends.
 /// - `--standalone` gives the pane a private server instead of OpenCode's
 ///   shared background service, so the server (and Shelbi's plugin inside it)
 ///   inherits this pane's environment (`TASK_ID`, the hub address). The
@@ -555,6 +556,11 @@ pub const OPENCODE_ROLE_ENV: &str = "SHELBI_OPENCODE_ROLE";
 /// hook` calls, the awareness contract Claude's `shelbi-awareness` plugin
 /// runs.
 pub const OPENCODE_ORCHESTRATOR_ROLE: &str = "orchestrator";
+
+/// The [`OPENCODE_ROLE_ENV`] value of an orchestrator's pane on the heartbeat
+/// system, reopened on its session: its plugin only serves the inbox its first
+/// prompt arrives through.
+pub const OPENCODE_INBOX_ROLE: &str = "inbox";
 
 /// Return a copy of `spec` whose launch tells Shelbi's plugin to play
 /// `role` ([`OPENCODE_ROLE_ENV`]), replacing any role already set. Other

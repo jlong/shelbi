@@ -507,6 +507,78 @@ test("verified sends: each inbox entry is admitted once, in order, and answered"
   assert.ok(!existsSync(path.join(ackDir, "notes.json")));
 });
 
+// Drop one inbox entry and return a reader of its answer.
+const send = (root, id, text) => {
+  const inbox = path.join(root, ".shelbi/opencode/inbox");
+  mkdirSync(inbox, { recursive: true });
+  writeFileSync(path.join(inbox, `${id}.json`), JSON.stringify({ id, text }));
+  const ack = path.join(root, ".shelbi/opencode/ack", `${id}.json`);
+  return () => (existsSync(ack) ? JSON.parse(readFileSync(ack, "utf8")) : null);
+};
+
+test("a prompt waiting at launch goes in once the plugin hears events, so its turn is reported", async (t) => {
+  const root = worktree("inbox-early");
+  const hub = await fakeHub(t);
+  paneEnv({
+    SHELBI_OPENCODE_SESSION: OWN,
+    SHELBI_HUB_ADDR: hub.addr,
+    PROJECT: "demo",
+    SHELBI_WORKSPACE: "alpha",
+    TASK_ID: "fix-it",
+  });
+  const ctx = fakeCtx(root, {
+    sessions: { [OWN]: { id: OWN } },
+    prompt: (input) => {
+      ctx.emit("session.execution.started", { sessionID: OWN });
+      return { id: input.id };
+    },
+  });
+  const id = deliveryId(0x19b1);
+  const ack = send(root, id, "you were resumed");
+  await start(t, ctx.api);
+  const prompts = () => ctx.calls.filter((c) => c.call === "prompt");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(prompts().length, 0, "nothing is hearing events yet");
+
+  ctx.emit("server.connected", {});
+  await until("the ack", ack);
+  assert.deepEqual(ack(), { id, status: "admitted" });
+  assert.deepEqual(prompts().map((p) => p.text), ["you were resumed"]);
+  await until("the turn's report", () => hub.reports.length > 0);
+  assert.equal(summary(hub.reports[0]), "working");
+});
+
+test("an orchestrator takes its reopened session's first prompt through the inbox, on either event system", async (t) => {
+  for (const role of ["orchestrator", "inbox"]) {
+    // No hook scripts: the orchestrator's directory has none.
+    const root = worktree(`inbox-${role}`, { hooks: false });
+    const log = path.join(root, "shelbi.log");
+    const shelbi = path.join(root, "shelbi");
+    script(shelbi, `#!/bin/sh\necho "$*" >> '${log}'\n`);
+    paneEnv({
+      SHELBI_OPENCODE_SESSION: OWN,
+      SHELBI_OPENCODE_TITLE: TITLE,
+      SHELBI_OPENCODE_ROLE: role,
+      SHELBI_BIN: shelbi,
+    });
+    const ctx = fakeCtx(root, { sessions: { [OWN]: { id: OWN } } });
+    await start(t, ctx.api);
+    const id = deliveryId(0x19c1);
+    const ack = send(root, id, "bootstrap");
+    await until(`the ${role} role's ack`, ack);
+    assert.deepEqual(ack(), { id, status: "admitted" });
+    const prompts = ctx.calls.filter((c) => c.call === "prompt");
+    assert.deepEqual(prompts.map((p) => [p.sessionID, p.text]), [[OWN, "bootstrap"]]);
+    if (role === "inbox") {
+      assert.ok(ctx.calls.some((c) => c.call === "update" && c.title === TITLE));
+      // The heartbeat orchestrator drains its own events.
+      assert.ok(!existsSync(log), "the inbox role runs no shelbi command");
+    } else {
+      await until("the event stream", () => existsSync(log) && readFileSync(log, "utf8").includes("events stream"));
+    }
+  }
+});
+
 test("reports over a Unix socket, retrying once when the hub doesn't answer ok", async (t) => {
   const root = worktree("unix");
   // Short: a Unix socket path has a ~100 byte limit on macOS.

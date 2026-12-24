@@ -41,7 +41,9 @@
 //   or `failed`. Nothing is typed into the TUI, so the user's draft in the
 //   composer stays put. An id is admitted once: the plugin remembers the ids
 //   it admitted, and OpenCode answers a repeated prompt id with the original
-//   admission.
+//   admission. The first prompt of a pane reopened on an existing session comes
+//   the same way: OpenCode sends `--prompt` only into a session with no
+//   conversation, and otherwise leaves it in the composer.
 //
 // - In the orchestrator's pane (SHELBI_OPENCODE_ROLE=orchestrator) the
 //   plugin is the awareness plugin instead: the same contract Claude's
@@ -56,7 +58,10 @@
 //   `hook stop` (an urgent event still queued sends the orchestrator back to
 //   work, once). `hook session-start` runs as the plugin loads; its answer
 //   goes in with the first turn. The Shelbi CLI owns the queue, its cursor,
-//   its lock and its acks; the plugin only carries batches across.
+//   its lock and its acks; the plugin only carries batches across. Its inbox
+//   works like a worker's. An orchestrator on the heartbeat system drains its
+//   own events, so there the plugin does nothing but serve the inbox
+//   (SHELBI_OPENCODE_ROLE=inbox).
 //
 // A pane Shelbi didn't launch (no SHELBI_OPENCODE_SESSION) is left alone.
 import { execFile, spawn } from "node:child_process";
@@ -81,7 +86,7 @@ const HOOKS = ".shelbi/hooks";
 const STATE = ".shelbi/opencode";
 const LOCK = "plugin.lock";
 const BEACON = "plugin.alive";
-const PLUGIN_VERSION = 6;
+const PLUGIN_VERSION = 7;
 const HOOK_TIMEOUT_MS = 15000;
 const IDLE_DRAIN_MS = 5000;
 const INBOX = "inbox";
@@ -154,6 +159,9 @@ const sendHub = (target, body) =>
 
 // The orchestrator's role (SHELBI_OPENCODE_ROLE).
 const ORCHESTRATOR = "orchestrator";
+// An orchestrator on the heartbeat system, which watches the log itself: the
+// plugin only serves its inbox.
+const INBOX_ONLY = "inbox";
 // The event stream is restarted after it exits, backing off to this.
 const STREAM_BACKOFF_MAX_MS = 60000;
 // Attempts at admitting one batch before it's given up.
@@ -301,6 +309,118 @@ const sameModelRef = (actual, target) =>
   actual.providerID === target.providerID &&
   actual.id === target.id &&
   variantOf(actual) === variantOf(target);
+
+// Verified sends: admit each inbox entry into the pane's session and answer
+// it. Entries are taken in id (send) order, one at a time. Returns a function
+// that stops reading.
+const serveInbox = ({ api, own, root }) => {
+  const inboxDir = path.join(root, STATE, INBOX);
+  const ackDir = path.join(root, STATE, ACK);
+  const admitted = new Set();
+  const answer = (id, status, error) => {
+    try {
+      mkdirSync(ackDir, { recursive: true });
+      const file = path.join(ackDir, `${id}.json`);
+      const tmp = path.join(ackDir, `.${id}.${process.pid}.tmp`);
+      writeFileSync(tmp, `${JSON.stringify(error ? { id, status, error } : { id, status })}\n`);
+      renameSync(tmp, file);
+    } catch {
+      // Shelbi then takes the message for lost and says so.
+    }
+  };
+  const admit = async (id) => {
+    const entry = path.join(inboxDir, `${id}.json`);
+    const taken = path.join(inboxDir, `${id}.taken`);
+    try {
+      renameSync(entry, taken);
+    } catch {
+      // Shelbi took it back first.
+      return;
+    }
+    try {
+      if (admitted.has(id)) {
+        answer(id, "duplicate");
+        return;
+      }
+      let text;
+      try {
+        const body = JSON.parse(readFileSync(taken, "utf8"));
+        if (body?.id !== id) throw new Error("its id doesn't match its name");
+        text = typeof body.text === "string" ? body.text : "";
+      } catch (err) {
+        answer(id, "failed", `unreadable entry: ${err?.message ?? err}`);
+        return;
+      }
+      if (!text.trim()) {
+        answer(id, "failed", "empty message");
+        return;
+      }
+      try {
+        await api.session.prompt({
+          sessionID: own,
+          id: `msg_${id}`,
+          text,
+          metadata: { source: "shelbi", delivery: id },
+        });
+      } catch (err) {
+        answer(id, "failed", String(err?.message ?? err));
+        return;
+      }
+      admitted.add(id);
+      answer(id, "admitted");
+    } finally {
+      try {
+        unlinkSync(taken);
+      } catch {
+        // Already gone.
+      }
+    }
+  };
+  let reading = false;
+  const readInbox = async () => {
+    if (reading) return;
+    reading = true;
+    try {
+      let names;
+      try {
+        names = readdirSync(inboxDir);
+      } catch {
+        return;
+      }
+      const ids = names
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => name.slice(0, -".json".length))
+        .filter((id) => DELIVERY_ID.test(id))
+        .sort();
+      for (const id of ids) await admit(id);
+    } finally {
+      reading = false;
+    }
+  };
+  const inboxTimer = setInterval(() => {
+    readInbox().catch(() => {});
+  }, INBOX_POLL_MS);
+  inboxTimer.unref?.();
+  return () => clearInterval(inboxTimer);
+};
+
+// Hand each OpenCode event to `handle`, one at a time, until `controller`
+// aborts. Resolves once events are arriving (OpenCode opens the stream with
+// one), or after a moment without any, so a prompt admitted next has its
+// turn's events heard from the first.
+const LISTEN_WAIT_MS = 1000;
+const listen = (api, controller, handle) =>
+  new Promise((resolve) => {
+    setTimeout(resolve, LISTEN_WAIT_MS).unref?.();
+    (async () => {
+      for await (const event of api.event.subscribe({ signal: controller.signal })) {
+        resolve();
+        await handle(event).catch(() => {});
+      }
+    })()
+      .catch(() => {})
+      .finally(resolve);
+  });
 
 // The orchestrator's half: board events in through the awareness contract.
 // See the header.
@@ -535,13 +655,13 @@ const orchestrate = ({ api, own, root, title, applyTitle, isTitled, applyModel, 
   };
 
   const controller = new AbortController();
-  (async () => {
-    for await (const event of api.event.subscribe({ signal: controller.signal })) {
-      await handle(event).catch(() => {});
-    }
-  })().catch(() => {});
+  let stopInbox = () => {};
+  listen(api, controller, handle).then(() => {
+    if (!controller.signal.aborted) stopInbox = serveInbox({ api, own, root });
+  });
   return () => {
     controller.abort();
+    stopInbox();
     stopStream();
     process.removeListener("exit", stopStream);
     release();
@@ -553,12 +673,13 @@ export default {
   setup: async (api) => {
     const own = process.env.SHELBI_OPENCODE_SESSION;
     const title = process.env.SHELBI_OPENCODE_TITLE;
-    const orchestrator = process.env.SHELBI_OPENCODE_ROLE === ORCHESTRATOR;
+    const role = process.env.SHELBI_OPENCODE_ROLE;
+    const worker = role !== ORCHESTRATOR && role !== INBOX_ONLY;
     const root = api.location?.directory || process.cwd();
     if (!own) return;
     // A worker runs the worktree's hook scripts; without them it has nothing
     // to do. The orchestrator's workdir has none.
-    if (!orchestrator && !existsSync(path.join(root, HOOKS))) return;
+    if (worker && !existsSync(path.join(root, HOOKS))) return;
     const release = claim(root);
     if (!release) return;
     beacon(root);
@@ -675,7 +796,16 @@ export default {
     };
     await applyModel();
 
-    if (orchestrator) {
+    if (role === INBOX_ONLY) {
+      await applyTitle();
+      const stopInbox = serveInbox({ api, own, root });
+      return () => {
+        stopInbox();
+        release();
+      };
+    }
+
+    if (role === ORCHESTRATOR) {
       return orchestrate({
         api,
         own,
@@ -770,96 +900,6 @@ export default {
         }, IDLE_DRAIN_MS)
       : null;
     timer?.unref?.();
-
-    // Verified sends: admit each inbox entry into the pane's session and
-    // answer it. Entries are taken in id (send) order, one at a time.
-    const inboxDir = path.join(root, STATE, INBOX);
-    const ackDir = path.join(root, STATE, ACK);
-    const admitted = new Set();
-    const answer = (id, status, error) => {
-      try {
-        mkdirSync(ackDir, { recursive: true });
-        const file = path.join(ackDir, `${id}.json`);
-        const tmp = path.join(ackDir, `.${id}.${process.pid}.tmp`);
-        writeFileSync(tmp, `${JSON.stringify(error ? { id, status, error } : { id, status })}\n`);
-        renameSync(tmp, file);
-      } catch {
-        // Shelbi then takes the message for lost and says so.
-      }
-    };
-    const admit = async (id) => {
-      const entry = path.join(inboxDir, `${id}.json`);
-      const taken = path.join(inboxDir, `${id}.taken`);
-      try {
-        renameSync(entry, taken);
-      } catch {
-        // Shelbi took it back first.
-        return;
-      }
-      try {
-        if (admitted.has(id)) {
-          answer(id, "duplicate");
-          return;
-        }
-        let text;
-        try {
-          const body = JSON.parse(readFileSync(taken, "utf8"));
-          if (body?.id !== id) throw new Error("its id doesn't match its name");
-          text = typeof body.text === "string" ? body.text : "";
-        } catch (err) {
-          answer(id, "failed", `unreadable entry: ${err?.message ?? err}`);
-          return;
-        }
-        if (!text.trim()) {
-          answer(id, "failed", "empty message");
-          return;
-        }
-        try {
-          await api.session.prompt({
-            sessionID: own,
-            id: `msg_${id}`,
-            text,
-            metadata: { source: "shelbi", delivery: id },
-          });
-        } catch (err) {
-          answer(id, "failed", String(err?.message ?? err));
-          return;
-        }
-        admitted.add(id);
-        answer(id, "admitted");
-      } finally {
-        try {
-          unlinkSync(taken);
-        } catch {
-          // Already gone.
-        }
-      }
-    };
-    let reading = false;
-    const readInbox = async () => {
-      if (reading) return;
-      reading = true;
-      try {
-        let names;
-        try {
-          names = readdirSync(inboxDir);
-        } catch {
-          return;
-        }
-        const ids = names
-          .filter((name) => name.endsWith(".json"))
-          .map((name) => name.slice(0, -".json".length))
-          .filter((id) => DELIVERY_ID.test(id))
-          .sort();
-        for (const id of ids) await admit(id);
-      } finally {
-        reading = false;
-      }
-    };
-    const inboxTimer = setInterval(() => {
-      readInbox().catch(() => {});
-    }, INBOX_POLL_MS);
-    inboxTimer.unref?.();
 
     await run("session-start.sh");
     await applyTitle();
@@ -956,15 +996,15 @@ export default {
     };
 
     const controller = new AbortController();
-    (async () => {
-      for await (const event of api.event.subscribe({ signal: controller.signal })) {
-        await handle(event).catch(() => {});
-      }
-    })().catch(() => {});
+    // Not awaited: OpenCode waits for `setup` before it goes on.
+    let stopInbox = () => {};
+    listen(api, controller, handle).then(() => {
+      if (!controller.signal.aborted) stopInbox = serveInbox({ api, own, root });
+    });
     return async () => {
       controller.abort();
       if (timer) clearInterval(timer);
-      clearInterval(inboxTimer);
+      stopInbox();
       release();
       await outbox.catch(() => {});
     };

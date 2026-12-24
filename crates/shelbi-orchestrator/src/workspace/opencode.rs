@@ -340,7 +340,8 @@ pub(crate) fn deploy_opencode_plugin(host: &Host, worktree: &Path) -> Result<()>
 
 /// Stage Shelbi's plugin for an OpenCode orchestrator in `workdir` (the
 /// project config dir) at [`OPENCODE_PLUGIN_DIR_REL`], when `enabled` (the
-/// project runs the awareness system). Otherwise the directory is removed,
+/// project runs the awareness system, or the launch reopens a session and so
+/// needs the plugin's inbox). Otherwise the directory is removed,
 /// so a heartbeat orchestrator, or one on another runner, never has a stale
 /// copy lying around. Returns whether the plugin was staged.
 pub(crate) fn deploy_orchestrator_opencode_plugin(host: &Host, workdir: &Path, enabled: bool) -> Result<bool> {
@@ -491,6 +492,27 @@ fn parse_remote_env_probe(out: &str) -> Option<String> {
     })
 }
 
+/// Wait up to `wait` for the beacon of the plugin in an OpenCode pane launched
+/// in `workdir`. Returns whether it came.
+pub(crate) fn plugin_reports_in(host: &Host, workdir: &Path, wait: Duration) -> bool {
+    let beacon = workdir.join(OPENCODE_PLUGIN_ALIVE_REL);
+    let deadline = Instant::now() + wait;
+    // Each look at a remote worktree is an SSH round trip, so look less often.
+    let every = match host {
+        Host::Local => Duration::from_millis(250),
+        Host::Ssh { .. } => Duration::from_secs(1),
+    };
+    loop {
+        if worktree_entry_exists(host, &beacon) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(every);
+    }
+}
+
 /// After an OpenCode launch, wait up to `wait` for the plugin's beacon. When
 /// it never comes, the pane's state can only be read off its screen: record
 /// that hub-side (the poller then matches OpenCode's own dialogs) and report
@@ -503,21 +525,8 @@ pub(crate) fn observe_opencode_plugin(
     workspace: &str,
     wait: Duration,
 ) -> bool {
-    let beacon = worktree.join(OPENCODE_PLUGIN_ALIVE_REL);
-    let deadline = Instant::now() + wait;
-    // Each look at a remote worktree is an SSH round trip, so look less often.
-    let every = match host {
-        Host::Local => Duration::from_millis(250),
-        Host::Ssh { .. } => Duration::from_secs(1),
-    };
-    loop {
-        if worktree_entry_exists(host, &beacon) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(every);
+    if plugin_reports_in(host, worktree, wait) {
+        return true;
     }
     if let Err(e) = shelbi_state::mark_observation_degraded(project, workspace, OPENCODE_PLUGIN_SILENT_REASON) {
         eprintln!("shelbi: couldn't record degraded state observation for `{workspace}`: {e}");

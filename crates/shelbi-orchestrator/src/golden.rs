@@ -210,8 +210,9 @@ fn opencode_config(spec: &AgentRunnerSpec, layer: &shelbi_agent::OpenCodeLayer) 
 
 /// The worker's launch line: the dispatch's named session, the config layer
 /// read from its file, and the startup prompt through `--prompt`. A resume
-/// reopens the same session and launches identically (never `--continue`);
-/// only `bypassPermissions` adds `--auto`.
+/// reopens the same session (never `--continue`); its dispatch passes no prompt
+/// when OpenCode has that session, and otherwise launches identically. Only
+/// `bypassPermissions` adds `--auto`.
 #[test]
 fn opencode_worker_argv_is_frozen() {
     let id = shelbi_core::opencode_session_id("myapp", "alpha", "fix-it", 0);
