@@ -2137,7 +2137,14 @@ impl GitHubStore {
 
     /// Incremental board read: issues touched at/after `since` (both open and
     /// just-closed), via the `BoardIndexDelta` query.
+    ///
+    /// GitHub keeps `updatedAt` in whole seconds and compares it with `since`
+    /// as sent, so an issue changed at 53.9 s reads as 53 and a `since` of 53.3
+    /// skips it: a change in the second a refresh starts would stay unseen
+    /// until the next cold read. Asking from the start of that second can only
+    /// return an issue again, which changes nothing on the board.
     fn graphql_board_delta(&self, since: DateTime<Utc>, with_projects: bool) -> Result<GraphQlBoardPage> {
+        let since = chrono::SubsecRound::trunc_subsecs(since, 0);
         self.graphql_paginate(&board_delta_query(with_projects), Some(since), None)
     }
 
@@ -4772,6 +4779,11 @@ impl GitHubStore {
         let mut facts = gh.rule_facts(&self.repo);
         let entering = !gh.is_closed() && gh.status_label().is_none();
         let issue = self.unruled_issue_file(gh);
+        // An issue that closes leaves the index, and its number with it. The
+        // process that read the board keeps the number, so a later `get` (the
+        // poller confirming a closed issue before it ends a session) is one
+        // request rather than a search and then a read.
+        self.remember_number(&issue.task.id, number);
         let status = issue.task.column.to_string();
         facts.status = Some(shelbi_core::matching::FactRef::new(crate::board_rules::github_id(&status), status));
         crate::board_rules::ScanRow { issue, number, facts, entering }
@@ -11652,10 +11664,51 @@ pub(crate) mod tests {
         );
     }
 
+    /// The orphaned-session check reads an issue that may have just closed, and
+    /// so left the index with its number. The process that refreshed the board
+    /// remembers it: one REST read, no id search first.
+    #[test]
+    fn an_issue_that_closed_is_read_in_one_request() {
+        let _iso = IsolatedHome::new("closed-one-read");
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let world: crate::tracker_sim::github::GhShared = Default::default();
+        world.lock().unwrap().issues.push(serde_json::json!({
+            "number": 7, "title": "Fresh", "body": "", "state": "open",
+            "labels": [{ "name": "shelbi:id/fresh" }, { "name": "shelbi:status/in-progress" }],
+            "assignees": [{ "login": "ada" }],
+            "html_url": "https://github.com/owner/repo/issues/7",
+            "created_at": "2026-08-01T00:00:00Z", "updated_at": "2026-08-01T00:00:00Z",
+        }));
+        let answer = crate::tracker_sim::github::gh_world_runner(world.clone());
+        let log = sent.clone();
+        let store = GitHubStore::with_runner("owner/repo", move |args| {
+            log.lock().unwrap().push(args.join(" "));
+            answer(args)
+        });
+        let open = store.refresh_board(None, &[]).unwrap();
+        assert_eq!(open.board.len(), 1);
+        {
+            let mut w = world.lock().unwrap();
+            w.issues[0]["state"] = serde_json::json!("closed");
+            w.issues[0]["state_reason"] = serde_json::json!("completed");
+            w.touch(7);
+        }
+        assert!(store.refresh_board(Some(Utc::now()), &open.board).unwrap().board.is_empty());
+
+        sent.lock().unwrap().clear();
+        let read = store.get("fresh").unwrap().expect("a closed issue still reads");
+        assert_eq!(read.task.column, Column::done());
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains("repos/owner/repo/issues/7"), "{sent:#?}");
+    }
+
     #[test]
     fn refresh_board_incremental_sends_the_since_variable() {
         let _iso = IsolatedHome::new("since-var");
-        let since = DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")
+        // GitHub's `updatedAt` has whole seconds, so the watermark goes out as
+        // the start of its second.
+        let since = DateTime::parse_from_rfc3339("2026-09-01T12:00:00.654321Z")
             .unwrap()
             .with_timezone(&Utc);
         let json = r#"{"data":{"rateLimit":{"remaining":5000,"resetAt":"2026-09-08T06:00:00Z"},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}"#;

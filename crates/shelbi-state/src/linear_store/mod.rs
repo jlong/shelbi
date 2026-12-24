@@ -905,7 +905,11 @@ impl IssueStore for LinearStore {
         // Warm tick: every team issue touched since the watermark, archived
         // ones included, so a card that closed, was archived, or stopped
         // matching the rules is seen.
-        let filter = with(ctx.team(), json!({ "updatedAt": { "gt": since.to_rfc3339() } }));
+        // Linear's `updatedAt` has milliseconds and the watermark is finer, so
+        // ask from the start of its millisecond, inclusive: a change later in
+        // that same millisecond would otherwise read as older than it.
+        let since = chrono::SubsecRound::trunc_subsecs(since, 3);
+        let filter = with(ctx.team(), json!({ "updatedAt": { "gte": since.to_rfc3339() } }));
         let touched = ctx.client.issues(
             &IssueQuery::new(filter)
                 .order(IssueOrder::UpdatedAt)

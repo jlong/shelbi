@@ -153,6 +153,76 @@ fn world() -> GhWorld {
     world
 }
 
+/// Answer deltas as GitHub does: every issue whose `updatedAt`, in whole
+/// seconds, is at or after `since` as sent. Records how many each one returned.
+fn honest_deltas(world: &GhShared) -> Arc<Mutex<Vec<usize>>> {
+    let returned = Arc::new(Mutex::new(Vec::new()));
+    let answer = shelbi_state::tracker_sim::github::gh_world_runner(world.clone());
+    let (world, counts) = (world.clone(), returned.clone());
+    shelbi_state::set_test_gh_runner(move |args| {
+        if args.iter().any(|a| a.contains("query BoardIndexDelta")) {
+            let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+            let since = parse(args.iter().find_map(|a| a.strip_prefix("since=")).expect("a delta sends since"));
+            let mut w = world.lock().unwrap();
+            w.touched = w
+                .issues
+                .iter()
+                .filter(|i| parse(i["updated_at"].as_str().unwrap()) >= since)
+                .filter_map(|i| i["number"].as_i64())
+                .collect();
+            counts.lock().unwrap().push(w.touched.len());
+        }
+        answer(args)
+    });
+    returned
+}
+
+/// A dispatch written in the same second a refresh started (2026-12-24, issue
+/// #2964): the refresh had already read, and the next one asked for changes
+/// since a fraction of a second after the write's whole-second `updatedAt`, so
+/// GitHub left it out and the published board went back to `todo` until the
+/// next cold read.
+#[test]
+fn a_change_in_the_second_a_refresh_starts_reaches_the_next_one() {
+    let rig = Rig::new("same-second", "");
+    rig.tick();
+    let returned = honest_deltas(&rig.world);
+    let column = || {
+        let board = rig.index().board;
+        board.iter().find(|f| f.task.id == "mine-a").expect("on the board").task.column.to_string()
+    };
+    assert_eq!(column(), "todo");
+    let refreshed_lines = || rig.events().matches("board refreshed=").count();
+
+    // The refresh started at 0.3 s into a second; the write lands later in it.
+    let second = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+    let started = second + chrono::Duration::milliseconds(300);
+    let mut idx = rig.index();
+    idx.fetched_at = started.to_rfc3339();
+    board_index::write_board_index("proj", &idx).unwrap();
+    let store = shelbi_state::raw_issue_store_for("proj").unwrap();
+    store.move_status("mine-a", &shelbi_core::Column::in_progress(), "test").unwrap();
+    rig.world.lock().unwrap().issues[0]["updated_at"] = json!(second.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    assert_eq!(column(), "in_progress", "the write publishes itself");
+    let before = refreshed_lines();
+
+    rig.tick();
+    assert_eq!(column(), "in_progress", "the next refresh keeps it");
+    assert_eq!(*returned.lock().unwrap(), [1], "it returned the changed issue and no other");
+    assert_eq!(refreshed_lines(), before, "nothing changed since the write, so nothing is announced");
+
+    // Asked again within that second, it comes back once more and is still not
+    // news; a refresh from any later second doesn't read it at all.
+    for (since, reads) in [(started, 1), (second + chrono::Duration::milliseconds(1300), 0)] {
+        let mut idx = rig.index();
+        idx.fetched_at = since.to_rfc3339();
+        board_index::write_board_index("proj", &idx).unwrap();
+        rig.tick();
+        assert_eq!(returned.lock().unwrap().last(), Some(&reads));
+        assert_eq!(refreshed_lines(), before);
+    }
+}
+
 #[test]
 fn three_include_rules_and_an_exclusion_publish_exactly_their_issues() {
     let rig = Rig::new("membership", RULES);

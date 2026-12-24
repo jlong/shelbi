@@ -227,7 +227,7 @@ fn workspace_session(project: &Project, workspace: &str) -> Option<(Host, String
 /// The task the live session `name` on `host` serves: `None` when there is no
 /// live session of that name (or its machine can't be asked), `Some(None)` for
 /// one serving no task. Over SSH for another machine, so it can block.
-fn live_session_task(host: &Host, name: &str) -> Option<Option<String>> {
+pub(crate) fn live_session_task(host: &Host, name: &str) -> Option<Option<String>> {
     match host {
         Host::Local => SessionProcessBackend.live_session_task(name),
         Host::Ssh { .. } => crate::remote_session::live_session_task(host, name),

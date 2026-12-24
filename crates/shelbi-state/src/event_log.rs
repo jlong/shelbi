@@ -3587,6 +3587,48 @@ pub fn append_workspace_pane_event(
     emit_event_body(&body)
 }
 
+/// The direct issue read the orphaned-slot reaper closed a session on, for
+/// [`append_orphan_reaped_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanReapRead {
+    /// The issue the session was launched on.
+    pub issue: String,
+    /// Where the issue was read from: `file_system`, `github`, `linear`.
+    pub source: String,
+    /// The status the read found, or `None` when the issue no longer exists.
+    pub status: Option<String>,
+    /// The workspace the issue is assigned to now.
+    pub owner: Option<String>,
+    /// How old that read was when the session was closed.
+    pub read_age: std::time::Duration,
+    /// How old the published board was, on a tracker that publishes one.
+    pub index_age: Option<std::time::Duration>,
+}
+
+/// Append `<rfc3339> project=<project> workspace=<name> pane_alive=false reason=orphaned-slot-reaped
+/// issue=<id> issue_status=<status|missing> issue_owner=<workspace|none> board_read=<source>
+/// read_age_ms=<n> [index_age=<secs>s]` to `~/.shelbi/events.log`: the
+/// [`append_workspace_pane_event`] line for a session the poller closed as
+/// orphaned, with the read it relied on and how old that was. `index_age` is
+/// the age of the published board that first suggested it.
+pub fn append_orphan_reaped_event(project: &str, workspace: &str, read: &OrphanReapRead) -> Result<()> {
+    let mut body = format!(
+        "project={} workspace={} pane_alive=false reason=orphaned-slot-reaped issue={} issue_status={} \
+         issue_owner={} board_read={} read_age_ms={}",
+        sanitize_field(project),
+        sanitize_field(workspace),
+        sanitize_field(&read.issue),
+        sanitize_field(read.status.as_deref().unwrap_or("missing")),
+        sanitize_field(read.owner.as_deref().unwrap_or("none")),
+        sanitize_field(&read.source),
+        read.read_age.as_millis(),
+    );
+    if let Some(age) = read.index_age {
+        body.push_str(&format!(" index_age={}s", age.as_secs()));
+    }
+    emit_event_body(&body)
+}
+
 /// Append `<rfc3339> project=<project> workspace=<name> orphan_reap=failed attempt=<n> retry_in=<secs>s reason=<short>`
 /// to `~/.shelbi/events.log`. Emitted by the poller's orphaned-slot reaper when
 /// its kill did not take (a remote session that survived the kill, or a machine

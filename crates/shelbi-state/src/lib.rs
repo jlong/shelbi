@@ -273,7 +273,7 @@ pub use event_log::{
     append_ci_event, append_clarification_event, append_job_event, append_reminder_event,
     append_job_overdue_event, append_machine_event, append_task_overdue_event, machine_event_wakes, MachineEvent, MachineWork, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
     append_handoff_action_failed_event, append_handoff_refused_event, append_result_event,
-    append_orphan_reap_failed_event,
+    append_orphan_reap_failed_event, append_orphan_reaped_event, OrphanReapRead,
     append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_agent_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,
     append_limit_resume_event, append_marker_deferred_event, append_marker_skipped_event,
     append_transition_marker_event,

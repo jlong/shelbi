@@ -7570,7 +7570,10 @@ fn maybe_reap_orphaned_review_slot(
     true
 }
 
-/// How long the orphaned-by-board condition must hold before the reaper acts.
+/// How long the orphaned-by-board condition must hold before the reaper asks
+/// whether it is true. This only spaces the attempts out: a warm board can stay
+/// wrong for longer than any wait here (a refresh can miss a change until the
+/// next full read), so what closes a session is [`confirm_orphaned`].
 ///
 /// The poller reads a remote board through the process-local cache, which
 /// serves a snapshot up to [`shelbi_state::BOARD_CACHE_TTL`] old plus one
@@ -7602,9 +7605,10 @@ struct OrphanReap {
     /// When this slot first read as orphaned-by-board. `None` = not currently
     /// orphaned. The grace clock behind [`ORPHAN_REAP_GRACE`].
     since: Option<Instant>,
-    /// Consecutive failed reap attempts on the current orphan.
+    /// Consecutive failed attempts on the current orphan: a kill that did not
+    /// take, or an issue that couldn't be read to confirm it.
     failures: u32,
-    /// After a failed reap, the earliest instant the next attempt may run.
+    /// After a failed attempt, the earliest instant the next one may run.
     retry_at: Option<Instant>,
 }
 
@@ -7616,6 +7620,78 @@ impl OrphanReap {
             .saturating_mul(1u32 << shift)
             .min(ORPHAN_REAP_RETRY_MAX)
     }
+
+    /// Count a failed attempt and hold the next one off. Returns the backoff.
+    fn back_off(&mut self) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let backoff = Self::backoff(self.failures);
+        self.retry_at = Some(Instant::now() + backoff);
+        backoff
+    }
+}
+
+/// What reading a session's own issue says about closing the session.
+#[derive(Debug)]
+enum OrphanCheck {
+    /// The issue isn't active on this workspace any more: the session is
+    /// orphaned, on the strength of this read.
+    Orphaned(shelbi_state::OrphanReapRead),
+    /// The issue is active and assigned here: the board is behind.
+    StillWorking,
+    /// The read doesn't settle it, with why.
+    Unknown(String),
+}
+
+/// Read `issue`, the one `workspace`'s session was launched on, straight from
+/// its store and say whether the session is orphaned. One request on a tracker,
+/// a file read for a local issue.
+///
+/// Anything short of an answer is [`OrphanCheck::Unknown`]: a failed read, a
+/// workflow that doesn't load (its statuses' categories aren't known), and an
+/// issue a tracker doesn't return, which a lost token scope or a changed board
+/// filter causes as well as a deletion. Only a file board's missing issue is
+/// known to be gone.
+fn confirm_orphaned(project: &Project, workspace: &str, issue: &str) -> OrphanCheck {
+    let index_age = project
+        .issue_tracker
+        .backend
+        .is_remote()
+        .then(|| shelbi_state::read_board_index(&project.name))
+        .flatten()
+        .and_then(|idx| DateTime::parse_from_rfc3339(&idx.fetched_at).ok())
+        .and_then(|at| Utc::now().signed_duration_since(at).to_std().ok());
+    // Taken before the read, so the age never understates.
+    let asked = Instant::now();
+    let found = match shelbi_state::issue_store_for_project(project).and_then(|store| store.get(issue)) {
+        Ok(found) => found,
+        Err(e) => return OrphanCheck::Unknown(e.to_string()),
+    };
+    let (status, owner, source) = match found {
+        Some(tf) => {
+            let owner = tf.task.assigned_to.clone();
+            if owner.as_deref() == Some(workspace) {
+                match task_activity(project, &tf.task) {
+                    Some(true) => return OrphanCheck::StillWorking,
+                    Some(false) => {}
+                    None => return OrphanCheck::Unknown(format!("the workflow of issue `{issue}` doesn't load")),
+                }
+            }
+            let source = tf.home.backend().unwrap_or(IssueTrackerBackend::FileSystem);
+            (Some(tf.task.column.to_string()), owner, source)
+        }
+        None if project.issue_tracker.backend.is_remote() => {
+            return OrphanCheck::Unknown(format!("the tracker returned no issue `{issue}`"));
+        }
+        None => (None, None, IssueTrackerBackend::FileSystem),
+    };
+    OrphanCheck::Orphaned(shelbi_state::OrphanReapRead {
+        issue: issue.to_string(),
+        source: source.to_string(),
+        status,
+        owner,
+        read_age: asked.elapsed(),
+        index_age,
+    })
 }
 
 /// Reap a dev workspace pane orphaned by a manual board move. Fires when a
@@ -7659,14 +7735,23 @@ impl OrphanReap {
 /// flight. Reaping then kills the live pane out from under the dispatch (the
 /// confirm-wait then sees no busy signal and aborts). We therefore debounce:
 /// the orphaned-by-board condition must persist past [`ORPHAN_REAP_GRACE`]
-/// (which outlasts the cache's staleness bound) before we act. By then the
-/// snapshot has refreshed from the backend, so a card still absent is genuinely
-/// gone (a real hand move-away), not a stale read. `state.since` carries the
-/// grace clock across ticks; it is reset whenever the condition clears.
+/// before we act. `state.since` carries the grace clock across ticks; it is
+/// reset whenever the condition clears.
 ///
-/// A reap is logged (`pane_alive=false reason=orphaned-slot-reaped`) only once
-/// the kill is confirmed: [`crate::workspace::kill_workspace_pane`] verifies a
-/// remote session actually died. A kill that did not take logs a distinct
+/// Waiting isn't confirmation, though: a refresh can miss a change, and the
+/// board then reads warm and wrong until the next full read, up to ten minutes
+/// later. So the board only *suggests* an orphan. Before closing anything the
+/// reaper reads the issue the session was launched on straight from its store
+/// ([`confirm_orphaned`]), a read that is always newer than the launch. The
+/// session stays open when that issue is still active here, when it can't be
+/// read, and when the session records no issue (a user's shell). That is at
+/// most one read per attempt, and attempts are at least a grace window or a
+/// backoff apart.
+///
+/// A reap is logged (`pane_alive=false reason=orphaned-slot-reaped`, with the
+/// read it relied on and how old that was) only once the kill is confirmed:
+/// [`crate::workspace::kill_workspace_pane`] verifies a remote session actually
+/// died. A kill that did not take logs a distinct
 /// `orphan_reap=failed` line instead (never a `pane_alive=false`, which would
 /// read as a death to the orchestrator and crash supervision) and backs off
 /// ([`ORPHAN_REAP_RETRY_BASE`], doubling to [`ORPHAN_REAP_RETRY_MAX`]) so a
@@ -7701,7 +7786,7 @@ fn maybe_reconcile_orphaned_pane(
 
     // Orphaned by the (possibly stale) cached board. Start — or continue — the
     // grace clock and bail until it elapses, so a dispatch racing a stale
-    // remote-board snapshot is never reaped mid-flight. A `file_system` board
+    // remote-board snapshot costs no read of its own. A `file_system` board
     // reads live, so its grace window is spent against an already-authoritative
     // read; the cost is a bounded delay before a genuinely orphaned pane is
     // reclaimed, which teardown tolerates.
@@ -7710,9 +7795,9 @@ fn maybe_reconcile_orphaned_pane(
         return false;
     }
 
-    // A previous reap of this orphan failed: hold off until its backoff
-    // elapses, so a session that will not die is not re-killed (and re-logged)
-    // every poll.
+    // A previous attempt on this orphan failed: hold off until its backoff
+    // elapses, so a session that will not die is not re-killed (and re-logged),
+    // nor an unreadable issue re-requested, every poll.
     if state.retry_at.is_some_and(|at| Instant::now() < at) {
         return false;
     }
@@ -7726,8 +7811,10 @@ fn maybe_reconcile_orphaned_pane(
     // launch-age grace covers the overlap for as long as a launch is entitled to
     // keep settling. A slot with no stamp (an older shelbi, or a pane not
     // brought up by the dispatch path) carries no age and falls through to the
-    // normal probe. The grace clock is left armed, so once the pane ages past
-    // the deadline a genuine orphan is still reclaimed on a later tick.
+    // normal probe; session processes keep no such stamp, so today that is
+    // every slot, and the read below is what protects a fresh launch. The grace
+    // clock is left armed, so once the pane ages past the deadline a genuine
+    // orphan is still reclaimed on a later tick.
     if let Some(age) = crate::workspace::workspace_launch_age(host, addr) {
         if age < crate::workspace::launch_timeout() {
             return false;
@@ -7752,6 +7839,46 @@ fn maybe_reconcile_orphaned_pane(
         | crate::workspace::SlotProbe::Unreachable { .. } => return false,
     }
 
+    // Confirm it against the issue the session was launched on: the board that
+    // brought us here can be warm and still be missing the dispatch. A session
+    // that records no issue is a shell the user opened, never ours to close.
+    let session = crate::session_process_backend::session_name(addr);
+    let launched_on = || crate::job_route::live_session_task(host, &session).flatten();
+    let Some(issue) = launched_on() else {
+        return false;
+    };
+    let read = match confirm_orphaned(project, &workspace.name, &issue) {
+        OrphanCheck::Orphaned(read) => read,
+        OrphanCheck::StillWorking => {
+            tracing::info!(
+                workspace = %workspace.name,
+                %issue,
+                "the board shows no active issue here, but the session's own issue is active; leaving it open",
+            );
+            // Start over rather than ask again next poll: if the board is still
+            // behind after another grace window, that earns one more read.
+            *state = OrphanReap::default();
+            return false;
+        }
+        OrphanCheck::Unknown(why) => {
+            let backoff = state.back_off();
+            tracing::warn!(
+                workspace = %workspace.name,
+                %issue,
+                retry_in_secs = backoff.as_secs(),
+                %why,
+                "couldn't confirm that a session is orphaned; leaving it open",
+            );
+            return false;
+        }
+    };
+    // The read can take a while (a slow tracker, retries). If the slot was
+    // dispatched to another issue meanwhile, this is no longer the session it
+    // was about.
+    if launched_on().as_ref() != Some(&issue) {
+        return false;
+    }
+
     // Orphan confirmed. Close the slot and record the reap. Our own
     // `pane_alive=false reason=orphaned-slot-reaped` is the trail the
     // orchestrator (and `shelbi events tail`) sees for the freed slot.
@@ -7769,13 +7896,8 @@ fn maybe_reconcile_orphaned_pane(
             if let Err(e) = shelbi_state::clear_workspace_status(&project.name, &workspace.name) {
                 tracing::warn!(workspace = %workspace.name, error = %e, "clear_workspace_status failed");
             }
-            if let Err(e) = shelbi_state::append_workspace_pane_event(
-                &project.name,
-                &workspace.name,
-                false,
-                "orphaned-slot-reaped",
-            ) {
-                tracing::warn!(workspace = %workspace.name, error = %e, "append_workspace_pane_event failed");
+            if let Err(e) = shelbi_state::append_orphan_reaped_event(&project.name, &workspace.name, &read) {
+                tracing::warn!(workspace = %workspace.name, error = %e, "append_orphan_reaped_event failed");
             }
             tracing::info!(
                 workspace = %workspace.name,
@@ -7791,9 +7913,7 @@ fn maybe_reconcile_orphaned_pane(
             // The kill did not take (or could not be confirmed). Record it once
             // per attempt as a failure, not a death, and back off before the
             // next try. The grace clock stays armed: the slot is still orphaned.
-            state.failures = state.failures.saturating_add(1);
-            let backoff = OrphanReap::backoff(state.failures);
-            state.retry_at = Some(Instant::now() + backoff);
+            let backoff = state.back_off();
             if let Err(log_err) = shelbi_state::append_orphan_reap_failed_event(
                 &project.name,
                 &workspace.name,
@@ -7861,6 +7981,12 @@ pub(crate) fn current_task_for(project: &Project, workspace_name: &str) -> Optio
 /// be loaded fails closed; only the legacy implicit `default` workflow uses
 /// the built-in fallback.
 fn task_is_active(project: &Project, task: &shelbi_core::Issue) -> bool {
+    task_activity(project, task).unwrap_or(false)
+}
+
+/// [`task_is_active`], or `None` when the issue's workflow can't be loaded, for
+/// a caller that must not take "can't tell" for "not active".
+fn task_activity(project: &Project, task: &shelbi_core::Issue) -> Option<bool> {
     let workflow = match shelbi_state::load_task_workflow(&project.name, project, task) {
         Ok(workflow) => workflow,
         Err(_)
@@ -7869,9 +7995,9 @@ fn task_is_active(project: &Project, task: &shelbi_core::Issue) -> bool {
         {
             default_workflow()
         }
-        Err(_) => return false,
+        Err(_) => return None,
     };
-    workflow_status_is_active(&workflow, task.column.clone())
+    Some(workflow_status_is_active(&workflow, task.column.clone()))
 }
 
 fn workflow_status_is_active(workflow: &Workflow, column: Column) -> bool {
@@ -16358,7 +16484,7 @@ transitions:
                 cwd: std::env::temp_dir(),
                 cols: spec.cols,
                 rows: spec.rows,
-                task: None,
+                task: spec.task.clone(),
                 raw_output_log: false,
                 child_argv: vec![crate::local_posix_sh().into(), "-c".into(), line],
                 manage_daemon: false,
@@ -16410,6 +16536,12 @@ transitions:
         /// the board reads the slot as orphaned, and a live stub agent running
         /// `launch_line` in the slot's remote session.
         fn new(launch_line: &str) -> Self {
+            Self::launched_on(launch_line, Some("t-supplanted"))
+        }
+
+        /// [`Self::new`], with the session recording `issue` as the one it was
+        /// launched on, as a dispatch does (`None`: a shell the user opened).
+        fn launched_on(launch_line: &str, issue: Option<&str>) -> Self {
             let home = tempfile::tempdir().unwrap();
             let prior_home = std::env::var_os("SHELBI_HOME");
             let prior_hub_sock = std::env::var_os("SHELBI_HUB_SOCK");
@@ -16448,7 +16580,14 @@ transitions:
                 prior_home,
                 prior_hub_sock,
             };
-            backend().spawn(&fixture.host, &fixture.addr, Some(launch_line)).unwrap();
+            let spec = crate::remote_session::remote_launch_spec(
+                crate::session_process_backend::session_name(&fixture.addr),
+                std::env::temp_dir(),
+                issue.map(str::to_string),
+                launch_line.to_string(),
+            );
+            let bin = crate::remote_session::relay_bin_for_host(&fixture.host);
+            crate::remote_session::spawn_remote_session(&fixture.host, &bin, &spec).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while !backend().probe(&fixture.host, &fixture.addr, None).is_alive() {
                 assert!(Instant::now() < deadline, "stub remote session never came up");
@@ -16470,10 +16609,37 @@ transitions:
         }
 
         fn event_lines(&self, needle: &str) -> usize {
+            self.events(needle).len()
+        }
+
+        fn events(&self, needle: &str) -> Vec<String> {
             let log = shelbi_state::events_log_path().unwrap();
             std::fs::read_to_string(log)
-                .map(|b| b.lines().filter(|l| l.contains(needle)).count())
-                .unwrap_or(0)
+                .map(|b| b.lines().filter(|l| l.contains(needle)).map(str::to_string).collect())
+                .unwrap_or_default()
+        }
+
+        fn alive(&self) -> bool {
+            backend().probe(&self.host, &self.addr, None).is_alive()
+        }
+
+        /// Move the project's issues to a tracker, whose published board (warm,
+        /// read `age` ago) is `board`.
+        fn on_tracker(
+            &mut self,
+            tracker: shelbi_core::IssueTrackerConfig,
+            board: Vec<(shelbi_state::IssueFile, i64)>,
+            age: Duration,
+        ) {
+            self.project.issue_tracker = tracker;
+            shelbi_state::save_project(&self.project).unwrap();
+            let numbers = board.iter().map(|(tf, n)| (tf.task.id.clone(), *n)).collect();
+            let board = board.into_iter().map(|(tf, _)| tf).collect();
+            let fetched_at = (Utc::now() - age).to_rfc3339();
+            let mut idx = shelbi_state::BoardIndex::fresh_at(board, numbers, fetched_at, None, None);
+            idx.repo = shelbi_state::board_index::expected_board_repo(&self.project.issue_tracker);
+            shelbi_state::write_board_index(&self.project.name, &idx).unwrap();
+            assert!(warm_board(&self.project).is_some(), "the board under test reads warm");
         }
     }
 
@@ -16815,6 +16981,222 @@ transitions:
         state.retry_at = Some(Instant::now());
         assert!(!fx.reap(&mut state));
         assert_eq!(fx.event_lines("orphan_reap=failed attempt=2 retry_in=120s"), 1);
+        assert_eq!(fx.event_lines("pane_alive=false"), 0);
+    }
+
+    /// A GitHub issue #7, `fresh`, as the API returns it.
+    fn gh_fresh(status: &str, state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "number": 7, "title": "Fresh", "body": "", "state": state,
+            "labels": [{ "name": "shelbi:id/fresh" }, { "name": format!("shelbi:status/{status}") }],
+            "assignees": [{ "login": "ada" }],
+            "html_url": "https://github.com/owner/repo/issues/7",
+            "created_at": "2026-08-01T00:00:00Z", "updated_at": "2026-08-01T00:00:00Z",
+        })
+    }
+
+    /// A session launched on GitHub issue `fresh`, with every request recorded.
+    struct GithubReap {
+        fx: RemoteReapFixture,
+        world: shelbi_state::tracker_sim::github::GhShared,
+        sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// While set, every request fails.
+        down: std::sync::Arc<AtomicBool>,
+    }
+
+    impl GithubReap {
+        fn new(on_github: serde_json::Value, board: Vec<shelbi_state::IssueFile>) -> Self {
+            let mut fx = RemoteReapFixture::launched_on("exec sleep 600", Some("fresh"));
+            let world: shelbi_state::tracker_sim::github::GhShared = Default::default();
+            world.lock().unwrap().issues.push(on_github);
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let down = std::sync::Arc::new(AtomicBool::new(false));
+            let answer = shelbi_state::tracker_sim::github::gh_world_runner(world.clone());
+            let (log, off) = (sent.clone(), down.clone());
+            shelbi_state::set_test_gh_runner(move |args| {
+                log.lock().unwrap().push(args.join(" "));
+                if off.load(Ordering::SeqCst) {
+                    return Err(Error::Other("gh: connection refused".into()));
+                }
+                answer(args)
+            });
+            let tracker = shelbi_core::IssueTrackerConfig {
+                backend: IssueTrackerBackend::Github,
+                github: Some(shelbi_core::GithubConnection { repo: "owner/repo".into(), rules: Vec::new() }),
+                ..Default::default()
+            };
+            let board = board.into_iter().map(|tf| (tf, 7)).collect();
+            fx.on_tracker(tracker, board, Duration::from_secs(20));
+            shelbi_state::set_task_assignment(&fx.project.name, "fresh", Some("delta")).unwrap();
+            Self { fx, world, sent, down }
+        }
+
+        fn requests(&self) -> usize {
+            self.sent.lock().unwrap().len()
+        }
+    }
+
+    impl Drop for GithubReap {
+        fn drop(&mut self) {
+            shelbi_state::clear_test_gh_runner();
+        }
+    }
+
+    /// The incident of 2026-12-24: a refresh missed the dispatch's own write,
+    /// so the board read warm with the issue still in `todo`, and the reaper
+    /// closed a worker 90 seconds into its work. Past every wait, a session
+    /// whose issue is active on GitHub stays open, for one request, however
+    /// many polls go by before the board catches up.
+    #[test]
+    fn a_warm_board_missing_a_dispatch_never_closes_the_session() {
+        let _g = crate::test_lock::acquire();
+        let stale = || vec![idx_issue("fresh", "todo", Some("delta"))];
+        let gh = GithubReap::new(gh_fresh("in-progress", "open"), stale());
+        let ws = &gh.fx.project.workspaces[0];
+        assert!(workspace_orphaned_by_board(&gh.fx.project, ws, &warm_board(&gh.fx.project).unwrap()));
+
+        let mut state = RemoteReapFixture::past_grace();
+        assert!(!gh.fx.reap(&mut state), "the issue is active on GitHub");
+        assert!(gh.fx.alive(), "the session is left running");
+        assert_eq!(gh.requests(), 1);
+
+        // The next refresh puts the stale row back: still no request until
+        // another grace window has gone by.
+        let mut idx = shelbi_state::read_board_index(&gh.fx.project.name).unwrap();
+        idx.board = stale();
+        shelbi_state::write_board_index(&gh.fx.project.name, &idx).unwrap();
+        for _ in 0..5 {
+            assert!(!gh.fx.reap(&mut state));
+        }
+        assert_eq!(gh.requests(), 1, "one read per attempt, not one per poll");
+        assert!(gh.fx.alive());
+        assert_eq!(gh.fx.event_lines("pane_alive=false"), 0);
+        assert_eq!(gh.fx.event_lines("orphan_reap="), 0);
+    }
+
+    /// An issue someone moved out of the active status on GitHub: one read
+    /// confirms it, the session is closed, and the line says what it relied on.
+    #[test]
+    fn a_session_whose_github_issue_was_moved_away_is_closed() {
+        let _g = crate::test_lock::acquire();
+        let gh = GithubReap::new(gh_fresh("todo", "open"), vec![idx_issue("fresh", "todo", Some("delta"))]);
+        assert!(gh.fx.reap(&mut RemoteReapFixture::past_grace()));
+        assert!(!gh.fx.alive());
+        assert_eq!(gh.requests(), 1);
+        let lines = gh.fx.events("reason=orphaned-slot-reaped");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(
+                " project=remote-reap workspace=delta pane_alive=false reason=orphaned-slot-reaped \
+                 issue=fresh issue_status=todo issue_owner=delta board_read=github read_age_ms="
+            ),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains(" index_age=2"), "{lines:?}");
+    }
+
+    /// A closed issue is off the published board altogether; reading it by id
+    /// still confirms the session is done with. (That the daemon pays one
+    /// request for it is `an_issue_that_closed_is_read_in_one_request`, in the
+    /// GitHub store: a store built on a test's `gh` starts with empty caches.)
+    #[test]
+    fn a_session_whose_github_issue_was_closed_is_closed() {
+        let _g = crate::test_lock::acquire();
+        let gh = GithubReap::new(gh_fresh("done", "closed"), Vec::new());
+        assert!(gh.fx.reap(&mut RemoteReapFixture::past_grace()));
+        assert!(!gh.fx.alive());
+        assert_eq!(gh.fx.event_lines(" issue=fresh issue_status=done "), 1);
+    }
+
+    /// An issue that can't be read confirms nothing: the session stays open and
+    /// the reads back off. Once GitHub answers, a real orphan is still closed.
+    #[test]
+    fn a_session_whose_issue_cant_be_read_stays_open() {
+        let _g = crate::test_lock::acquire();
+        let gh = GithubReap::new(gh_fresh("todo", "open"), vec![idx_issue("fresh", "todo", Some("delta"))]);
+        gh.down.store(true, Ordering::SeqCst);
+        let mut state = RemoteReapFixture::past_grace();
+        assert!(!gh.fx.reap(&mut state));
+        assert!(gh.fx.alive());
+        let asked = gh.requests();
+        assert!(asked > 0);
+        assert!(!gh.fx.reap(&mut state));
+        assert_eq!(gh.requests(), asked, "no read inside the backoff");
+        assert!(state.retry_at.is_some_and(|at| at > Instant::now()));
+        assert_eq!(gh.fx.event_lines("pane_alive=false"), 0);
+
+        gh.down.store(false, Ordering::SeqCst);
+        state.retry_at = Some(Instant::now());
+        assert!(gh.fx.reap(&mut state));
+        assert!(!gh.fx.alive());
+    }
+
+    /// An issue GitHub doesn't return may be deleted, or out of the token's
+    /// reach. Neither says the work is over.
+    #[test]
+    fn a_session_whose_issue_the_tracker_doesnt_return_stays_open() {
+        let _g = crate::test_lock::acquire();
+        let gh = GithubReap::new(gh_fresh("todo", "open"), vec![idx_issue("fresh", "todo", Some("delta"))]);
+        gh.world.lock().unwrap().issues.clear();
+        assert!(!gh.fx.reap(&mut RemoteReapFixture::past_grace()));
+        assert!(gh.fx.alive());
+    }
+
+    /// The same two answers from Linear, one `Issues` query each.
+    #[test]
+    fn linear_confirms_an_orphan_or_keeps_the_session() {
+        let _g = crate::test_lock::acquire();
+        for (state_id, status, closes) in [("state-progress", "in_progress", false), ("state-todo", "todo", true)] {
+            let mut fx = RemoteReapFixture::launched_on("exec sleep 600", Some("eng-1"));
+            shelbi_state::linear_store::clear_linear_caches_for_test();
+            let sim = shelbi_state::tracker_sim::linear::Sim::new();
+            let _guard = sim.install();
+            sim.seed("Fresh", state_id, 1.0, serde_json::json!({}));
+            let tracker = yaml_serde::from_str("backend: linear\nlinear:\n  team: ENG\n").unwrap();
+            fx.on_tracker(tracker, vec![(idx_issue("eng-1", "todo", Some("delta")), 1)], Duration::from_secs(20));
+            shelbi_state::set_task_assignment(&fx.project.name, "eng-1", Some("delta")).unwrap();
+            // What the daemon's refreshes keep cached: the team and its states.
+            let seen = shelbi_state::issue_store_for_project(&fx.project).unwrap().get("eng-1").unwrap().unwrap();
+            assert_eq!(seen.task.column, Column::from_status_id(status));
+            // That read also refreshed the board's row; put the old one back.
+            let mut idx = shelbi_state::read_board_index(&fx.project.name).unwrap();
+            idx.board = vec![idx_issue("eng-1", "todo", Some("delta"))];
+            shelbi_state::write_board_index(&fx.project.name, &idx).unwrap();
+
+            let before = sim.calls("Issues").len();
+            assert_eq!(fx.reap(&mut RemoteReapFixture::past_grace()), closes, "{status}");
+            assert_eq!(sim.calls("Issues").len() - before, 1, "{status}");
+            assert_eq!(fx.alive(), !closes, "{status}");
+            let logged = " issue=eng-1 issue_status=todo issue_owner=delta board_read=linear ";
+            assert_eq!(fx.event_lines(logged), usize::from(closes), "{status}");
+        }
+    }
+
+    /// On a file board the closure names the read it made there; a deleted
+    /// issue is known to be gone.
+    #[test]
+    fn a_file_board_confirms_from_the_issue_file() {
+        let _g = crate::test_lock::acquire();
+        let fx = RemoteReapFixture::new("exec sleep 600");
+        assert!(fx.reap(&mut RemoteReapFixture::past_grace()));
+        let lines = fx.events(" issue=t-supplanted issue_status=review issue_owner=delta board_read=file_system ");
+        assert_eq!(lines.len(), 1, "{:?}", fx.events("pane_alive"));
+        assert!(!lines[0].contains("index_age="), "a file board publishes no index: {lines:?}");
+        drop(fx);
+
+        let fx = RemoteReapFixture::launched_on("exec sleep 600", Some("t-deleted"));
+        assert!(fx.reap(&mut RemoteReapFixture::past_grace()));
+        assert_eq!(fx.event_lines(" issue=t-deleted issue_status=missing issue_owner=none "), 1);
+    }
+
+    /// A session that records no issue is a shell the user opened on an idle
+    /// workspace: nothing to confirm, and never the reaper's to close.
+    #[test]
+    fn a_session_that_records_no_issue_is_left_alone() {
+        let _g = crate::test_lock::acquire();
+        let fx = RemoteReapFixture::launched_on("exec sleep 600", None);
+        assert!(!fx.reap(&mut RemoteReapFixture::past_grace()));
+        assert!(fx.alive());
         assert_eq!(fx.event_lines("pane_alive=false"), 0);
     }
 
