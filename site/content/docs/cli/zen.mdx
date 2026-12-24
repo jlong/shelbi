@@ -226,7 +226,8 @@ shelbi zen pr-create <TASK_ID> --match-repository <REPOSITORY> --match-repositor
 Push the task's named branch and open a PR. Idempotent. If an open PR for
 the branch already exists, Shelbi updates the branch and returns its number
 only after the PR head matches the exact task branch commit that was pushed.
-Otherwise, it opens a new PR. Prints the PR number on stdout.
+Otherwise, it opens a new PR, [named after the work on the
+branch](/docs/cli/action#open-pr). Prints the PR number on stdout.
 
 Exits `0` on success. Exits `75` with empty stdout when the push landed but
 GitHub could not yet confirm the PR head; that's retry-safe, so re-run the same
@@ -349,7 +350,9 @@ Rulesets are checked rule by rule. Non-PR rules such as `deletion` and
 `pull_request` rule Zen can satisfy (no required approvals or code-owner
 review, and squash allowed), Zen lands through GitHub's own squash merge of the
 PR, pinned to `integration_sha`, instead of the leased push; the landed commit
-is then a new GitHub-authored SHA. Classic branch protection (or protection
+is then a new GitHub-authored SHA. Zen lands the same way when the PR's title
+isn't the candidate's, for example because someone edited it on GitHub, so the
+commit takes the PR's title. Classic branch protection (or protection
 state that can't be read), a merge-queue rule, required approvals or
 code-owner review, a disallowed squash method, auto-merge or a merge queue on
 the PR, fork heads, or a non-squash `merge_strategy` all stop the flow: Zen

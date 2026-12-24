@@ -42,6 +42,14 @@ branch already exists, prints that PR's number instead. The PR base is
 `--target` if given, else the branch of the first not-done `depends_on` parent,
 else the project's base branch.
 
+A new PR is named after the work on the branch, not after its newest commit.
+Merges, empty commits, fixups, and commits whose files aren't in the final diff
+(screenshots added and then removed) don't count. If one commit is left, the PR
+takes its subject. If several are left and each has a conventional type, the only
+`feat`, `fix`, or `perf` names the PR. Otherwise the PR takes the issue's title.
+Shelbi never changes the title of a PR that's already open, so you can edit it on
+GitHub.
+
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--target <TARGET>` | string | resolved as above | Override the PR base branch. Mirrors a transition's `target:` field. |
@@ -65,7 +73,8 @@ shelbi action merge [--target <TARGET>] <TASK_ID>
 Integrate the issue's branch into the target branch using the project's
 `git.merge_strategy` (`squash` or `merge`; `rebase` isn't supported yet and
 errors). A workflow's own `merge_strategy` isn't consulted. If a PR is open for
-the branch, Shelbi merges it through GitHub into the PR's own base. Otherwise the hub fetches the branch from `origin`, merges it locally, and
+the branch, Shelbi merges it through GitHub into the PR's own base, and a squash
+commit takes the title the PR has at that moment. Otherwise the hub fetches the branch from `origin`, merges it locally, and
 pushes the result.
 
 The first line says which path ran:

@@ -609,7 +609,9 @@ fn pr_create_impl(
         return Ok(num);
     }
 
-    let title = commit_subject(&host, &wt, &operation_head)?;
+    // The probe chose what the change is called when it built this commit
+    // (`change_title`). The PR takes the same title.
+    let title = commit_subject(&host, &wt, &expected.integration_sha)?;
     let task_path = shelbi_state::task_path(project_name, &task.id)?
         .to_string_lossy()
         .into_owned();
@@ -2223,8 +2225,18 @@ fn land_pr(
         BaseMergeCapability::PullRequestMerge => {
             return merge_via_pull_request(&host, &wt, &repository, &push_target, pr, expected);
         }
-        // No rule requires a PR: keep the cryptographically pinned leased push.
-        BaseMergeCapability::LeasedPush => {}
+        // No rule requires a PR: keep the cryptographically pinned leased push,
+        // unless it would land under another title than the PR has now (edited
+        // on GitHub, or given before the branch's later commits). Renaming a
+        // commit makes one CI never graded, but GitHub's squash merge of the
+        // graded head takes the PR's title.
+        BaseMergeCapability::LeasedPush => {
+            let title = pr_title(&host, &wt, pr, Some(&repository.selector))?;
+            let subject = commit_subject(&host, &wt, &expected.integration_sha)?;
+            if subject != title && subject != squash_merge_subject(&title, pr) {
+                return merge_via_pull_request(&host, &wt, &repository, &push_target, pr, expected);
+            }
+        }
     }
 
     let base_ref = format!("refs/heads/{}", expected.base_branch);
@@ -2272,9 +2284,11 @@ fn land_pr(
 /// Land the reviewed integration candidate through GitHub's own PR squash
 /// merge. Used when the base branch carries a satisfiable `pull_request` rule:
 /// the direct leased push is forbidden, but the PR merge is the repository's
-/// required workflow. `--match-head-commit` pins the merge to the exact
-/// reviewed head so GitHub can only act on what Zen verified — if the head
-/// moved, GitHub refuses and nothing lands.
+/// required workflow. Also used when the PR's title isn't the candidate's:
+/// GitHub can land the graded commit under it, a push can't.
+/// `--match-head-commit` pins the merge to the exact reviewed head so GitHub can
+/// only act on what Zen verified — if the head moved, GitHub refuses and nothing
+/// lands.
 fn merge_via_pull_request(
     host: &Host,
     wt: &str,
@@ -2305,7 +2319,7 @@ fn merge_via_pull_request(
         return Err(unsupported_exact_ref_message(
             pr,
             &format!(
-                "GitHub declined the required PR squash-merge: {}",
+                "GitHub declined the PR squash-merge: {}",
                 String::from_utf8_lossy(&merge.stderr).trim()
             ),
         ));
@@ -4026,6 +4040,9 @@ esac
         let log_file = stub_home.join("gh.log");
         let pr_base = stub_home.join("pr-base");
         std::fs::write(&pr_base, "main\n").unwrap();
+        // The title the PR was opened with: the candidate's, as `setup_repo` has it.
+        let pr_title = stub_home.join("pr-title");
+        std::fs::write(&pr_title, "initial task work\n").unwrap();
         let rules = stub_home.join("rules.json");
         let protected = stub_home.join("protected");
         std::fs::write(&rules, "[]\n").unwrap();
@@ -4116,7 +4133,7 @@ case "$1 $2" in
         cat {merge_commit}
         ;;
       *"--json title"*)
-        printf 'reviewed feature title\n'
+        cat {pr_title}
         ;;
       *headRefName*)
         printf '%s\n' {task_branch}
@@ -4208,6 +4225,7 @@ esac
             json_guard = gh_json_field_guard(),
             log = q(&log_file.to_string_lossy()),
             pr_base = q(&pr_base.to_string_lossy()),
+            pr_title = q(&pr_title.to_string_lossy()),
             rules = q(&rules.to_string_lossy()),
             protected = q(&protected.to_string_lossy()),
             queued_marker = q(&queued_marker.to_string_lossy()),
@@ -5362,7 +5380,7 @@ esac
 
         // The exact pin the incident's probe handed over: the head is the base,
         // and the published tip is whitelisted as the flow's own prior state.
-        let integration = create_squash_integration_commit(&Host::Local, &worktree, &main, &main, "squash")
+        let integration = create_squash_integration_commit(&Host::Local, &worktree, &main, &main, "squash", &task())
             .unwrap();
         let mut identity = pinned_identity(&main, &main);
         identity.integration_sha = integration.clone();
@@ -5416,6 +5434,36 @@ esac
             "{calls}"
         );
         assert!(!calls.contains("pr create"), "{calls}");
+    }
+
+    /// The PR and the commit Zen would push both take the work's name, not that
+    /// of the empty commit the branch ends in.
+    #[test]
+    fn new_pr_and_its_integration_commit_are_named_after_the_work() {
+        let _lock = crate::test_lock::acquire();
+        let (base, origin, worktree) = setup_repo(false);
+        run_git(&worktree, &["commit", "-q", "--allow-empty", "-m", "Run CI again"]);
+        let head = task_branch_head(&worktree);
+        let mut identity = pr_identity(&worktree, &origin, &head);
+        identity.integration_sha = create_squash_integration_commit(
+            &Host::Local, &worktree, &identity.base_sha, &head, "squash", &task(),
+        )
+        .unwrap();
+
+        let stub = tempfile::tempdir().unwrap();
+        let log = install_gh_stub(stub.path(), &origin, None, None);
+        let result = {
+            let _env = EnvGuard::install(stub.path());
+            pr_create_at_head(&project(base.path()), PROJECT_NAME, &task(), "body", &identity)
+        };
+
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(
+            git_stdout(&worktree, &["show", "-s", "--format=%B", &identity.integration_sha]),
+            "initial task work"
+        );
+        let calls = gh_calls(&log);
+        assert!(calls.contains("--title initial task work --body"), "{calls}");
     }
 
     #[test]
@@ -6339,7 +6387,7 @@ esac
         let (base, origin, worktree) = setup_repo(true);
         let main = git_stdout(&worktree, &["rev-parse", "origin/main"]);
         let integration =
-            create_squash_integration_commit(&Host::Local, &worktree, &main, &main, "squash")
+            create_squash_integration_commit(&Host::Local, &worktree, &main, &main, "squash", &task())
                 .unwrap();
         let mut expected = pinned_identity(&main, &main);
         expected.integration_sha = integration;
@@ -6439,7 +6487,7 @@ esac
         let head_sha = git_stdout(&worktree, &["rev-parse", "HEAD"]);
 
         let integration =
-            create_squash_integration_commit(&Host::Local, &worktree, &base_sha, &head_sha, "squash")
+            create_squash_integration_commit(&Host::Local, &worktree, &base_sha, &head_sha, "squash", &task())
                 .unwrap();
 
         // Authored and committed by the worktree's configured identity, not a
@@ -6455,6 +6503,68 @@ esac
         assert_eq!(subject, "initial task work");
         let raw = git_stdout(&worktree, &["show", "-s", "--format=%an%n%ae%n%B", &integration]);
         assert!(!raw.contains("Shelbi"), "{raw}");
+    }
+
+    /// Longer than a Windows command line, shorter than where a message is cut.
+    fn long_message() -> String {
+        format!("Hold the tabs still\n\n{}", ["It's \"quoted\", $HOME and `é`."; 1500].join("\n"))
+    }
+
+    #[test]
+    fn a_message_too_long_for_a_command_line_lands_whole() {
+        let _lock = crate::test_lock::acquire();
+        let (_base, _origin, worktree) = setup_repo(false);
+        let message = long_message();
+        assert!((40_000..60_000).contains(&message.len()), "{}", message.len());
+        std::fs::write(worktree.join("long.txt"), "long").unwrap();
+        run_git(&worktree, &["reset", "-q", "--soft", "main"]);
+        run_git(&worktree, &["add", "long.txt"]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &message).unwrap();
+        run_git(&worktree, &["commit", "-q", "-F", file.path().to_str().unwrap()]);
+        let base_sha = git_stdout(&worktree, &["rev-parse", "main"]);
+        let head_sha = git_stdout(&worktree, &["rev-parse", "HEAD"]);
+
+        let integration = create_squash_integration_commit(
+            &Host::Local, &worktree, &base_sha, &head_sha, "squash", &task(),
+        )
+        .unwrap();
+
+        assert_eq!(git_stdout(&worktree, &["show", "-s", "--format=%B", &integration]), message);
+    }
+
+    /// `ssh` is a stand-in that runs what it's given here, in a shell as a real
+    /// one does.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_made_over_ssh_gets_its_whole_message() {
+        let _lock = crate::test_lock::acquire();
+        let (_base, _origin, worktree) = setup_repo(false);
+        let stub = tempfile::tempdir().unwrap();
+        shelbi_state::test_support::write_executable(
+            stub.path().join("ssh"),
+            "#!/bin/sh\nwhile [ \"$1\" != mac2 ]; do shift; done\nshift\n\
+             [ \"$1\" = -- ] && shift\nexec sh -c \"$*\"\n",
+        );
+        let wt = worktree.to_string_lossy();
+        let tree = git_stdout(&worktree, &["rev-parse", "HEAD^{tree}"]);
+        let parent = git_stdout(&worktree, &["rev-parse", "main"]);
+        let commit = |message: &str, tree: &str| {
+            let _env = EnvGuard::install(stub.path());
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::iter::once(stub.path().to_path_buf()).chain(std::env::split_paths(&path));
+            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+            let made = commit_tree(&Host::Ssh { host: "mac2".into() }, &wt, tree, &parent, message);
+            std::env::set_var("PATH", path);
+            made
+        };
+
+        let made = commit(&long_message(), &tree).unwrap();
+        assert_eq!(git_stdout(&worktree, &["show", "-s", "--format=%B", &made]), long_message());
+        assert_eq!(git_stdout(&worktree, &["rev-parse", &format!("{made}^")]), parent);
+
+        let error = commit("A title", "not-a-tree").unwrap_err().to_string();
+        assert!(error.contains("not-a-tree"), "{error}");
     }
 
     #[test]
@@ -6604,6 +6714,38 @@ esac
             &["--git-dir", origin.to_str().unwrap(), "rev-parse", "refs/heads/main"],
         );
         assert_eq!(remote_base, expected.base_sha);
+    }
+
+    /// The PR was renamed on GitHub after the candidate was built. A leased push
+    /// would land the old name, so GitHub squashes the same graded head under the
+    /// new one. The other landing tests cover a title that is still the same.
+    #[test]
+    fn a_pr_renamed_on_github_lands_under_its_new_title() {
+        let _lock = crate::test_lock::acquire();
+        let (base, origin, worktree) = setup_repo(true);
+        let expected = pinned_pr_identity(&worktree, &task_branch_head(&worktree));
+        let stub = tempfile::tempdir().unwrap();
+        let (log, _pr_base) = install_pr_merge_stub(stub.path(), &expected, false);
+        std::fs::write(stub.path().join("pr-title"), "A title someone typed\n").unwrap();
+        let outcome = {
+            let _env = EnvGuard::install(stub.path());
+            pr_merge(&ci_project(base.path(), &worktree), 379, &expected).unwrap()
+        };
+        assert_eq!(outcome, PrMergeOutcome::Merged(Some("pr-merge-commit".to_string())));
+        let calls = gh_calls(&log);
+        assert!(
+            calls.contains(&format!(
+                "--subject A title someone typed (#379) --match-head-commit {}",
+                expected.integration_sha
+            )),
+            "{calls}"
+        );
+        assert!(!calls.contains("pr edit"), "{calls}");
+        let remote_base = git_stdout(
+            origin.parent().unwrap(),
+            &["--git-dir", origin.to_str().unwrap(), "rev-parse", "refs/heads/main"],
+        );
+        assert_eq!(remote_base, expected.base_sha, "Zen pushed the candidate itself");
     }
 
     /// `deletion` / `non_fast_forward` rules alone never require a PR: Zen keeps
@@ -7520,7 +7662,7 @@ case "$1 $2" in
   "pr view")
     case "$*" in
       *mergeCommit*) echo "MERGED feedfacecafebeef" ;;
-      *"--json title"*) echo "reviewed feature title" ;;
+      *"--json title"*) echo "initial task work" ;;
       *changedFiles*) if [ -f {empty_diff} ]; then echo 0; else echo 1; fi ;;
       *baseRefName*) echo main ;;
     esac
@@ -8560,6 +8702,7 @@ fn probe_isolated_task_ref(
             &base_sha,
             &head_sha,
             project.merge_strategy().as_str(),
+            task,
         )?)
     };
     if let Some(integration_sha) = &integration_sha {
@@ -8885,6 +9028,7 @@ fn create_squash_integration_commit(
     base_sha: &str,
     head_sha: &str,
     strategy: &str,
+    task: &Issue,
 ) -> Result<String> {
     require_squash_strategy(strategy)?;
     let wt = worktree.to_string_lossy();
@@ -8893,25 +9037,32 @@ fn create_squash_integration_commit(
     // would otherwise auto-synthesize a `user@host` identity, silently
     // attributing the landed commit to a fabricated author.
     require_git_identity(host, &wt)?;
-    // Land the worker's real subject + body so the commit that lands on the
-    // base describes the actual change, not a generic integration marker.
-    let message = commit_message(host, &wt, head_sha)?;
-    let out = run_in_dir(
-        host,
-        &wt,
-        &["git", "commit-tree", &tree, "-p", base_sha, "-m", &message],
-    )?;
-    if !out.status.success() {
-        return Err(Error::Command {
-            cmd: "git commit-tree <integration-tree> -p <reviewed-base>".into(),
-            status: out.status.to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
-    }
-    let integration_sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // Land the worker's own words, so the commit that lands on the base says
+    // what the change does: not a generic marker, nor whichever commit was last.
+    let message =
+        crate::change_title::describe_change(host, &wt, base_sha, head_sha, task).message;
+    let integration_sha = commit_tree(host, &wt, &tree, base_sha, &message)?;
     verify_integration_commit(host, &wt, base_sha, head_sha, &integration_sha)?;
     verify_integration_scope(host, worktree, base_sha, head_sha, &integration_sha)?;
     Ok(integration_sha)
+}
+
+/// Commit `tree` on `parent` and return the commit. The message goes in on
+/// standard input: a long one doesn't fit on a Windows command line (32,767
+/// characters). No login shell, whose profile could read the message first.
+fn commit_tree(host: &Host, wt: &str, tree: &str, parent: &str, message: &str) -> Result<String> {
+    // Unlike `-m`, `-F` doesn't end the message with a newline.
+    let message = format!("{}\n", message.trim_end());
+    // The usual deadline, unless the caller already runs under one.
+    let _deadline = shelbi_ssh::current_cancel_scope()
+        .is_none()
+        .then(|| shelbi_ssh::enter_cancel_scope(PROBE_OP_DEADLINE, Default::default()));
+    let commit = shelbi_ssh::run_with_stdin(
+        host,
+        ["git", "-C", wt, "commit-tree", tree, "-p", parent, "-F", "-"],
+        message.as_bytes(),
+    )?;
+    Ok(commit.trim().to_string())
 }
 
 /// The tree a squash integration of `head_sha` onto `base_sha` must carry:
@@ -9142,21 +9293,6 @@ fn refuse_conflicted_merge_history(
             rebase_conflict.files.join(", ")
         }
     )))
-}
-
-/// Resolve the worker's real commit message (subject + body) from `head_sha`
-/// via `git show -s --format=%B`, so the integration commit reads like the
-/// change it lands rather than a generic marker.
-fn commit_message(host: &Host, wt: &str, head_sha: &str) -> Result<String> {
-    let out = run_in_dir(host, wt, &["git", "show", "-s", "--format=%B", head_sha])?;
-    if !out.status.success() {
-        return Err(Error::Command {
-            cmd: format!("git -C {wt} show -s --format=%B {head_sha}"),
-            status: out.status.to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
 /// Require an ambient `user.name`/`user.email` before creating the integration
@@ -14081,7 +14217,10 @@ mod probe_tests {
 
         // The real integration passes both checks.
         let integration =
-            create_squash_integration_commit(&host, &wt, &new_base, &tip, "squash").unwrap();
+            create_squash_integration_commit(
+                &host, &wt, &new_base, &tip, "squash", &probe_task("shelbi/task1"),
+            )
+            .unwrap();
         verify_integration_scope(&host, &wt, &new_base, &tip, &integration).unwrap();
         assert_eq!(
             probe_git_stdout(&wt, &["show", &format!("{integration}:textbox.rs")]),

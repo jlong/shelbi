@@ -27,6 +27,7 @@ pub mod job_route;
 pub mod board_rules_settings;
 pub mod branch;
 pub mod cancel;
+mod change_title;
 mod ci_poll;
 pub(crate) mod codex_rpc;
 pub mod diagnosis;
