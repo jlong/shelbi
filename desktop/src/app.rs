@@ -1847,6 +1847,9 @@ pub struct ShelbiWindow {
     /// and the palette's machine rows ([`Self::command_model`], which has
     /// no `cx`). A change resyncs the menus.
     switcher_shown: bool,
+    /// ⌘ tapped twice on its own, which opens the switcher's menu
+    /// (`app_command_taps`).
+    command_taps: command_taps::Taps,
     /// A Changelog image's context menu (a right-click on it, in the column
     /// or the lightbox).
     pub(crate) image_menu: Option<crate::views::image_menu::ImageMenu>,
@@ -2708,6 +2711,24 @@ impl ShelbiWindow {
             }
         }
         cx.notify();
+    }
+
+    /// ⇧⌘M (Ctrl+Shift+M on Linux) or ⌘⌘: run Switch Machine…, or close its
+    /// menu again (focus back where it was) while it's open.
+    fn toggle_machine_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher.is_open() {
+            self.close_machine_menu(true, window, cx);
+        } else {
+            self.run(CommandKind::SwitchMachine, window, cx);
+        }
+    }
+
+    /// Whether an overlay or a dialog has the keyboard, so ⌘⌘ does nothing.
+    fn keys_are_a_dialogs(&self, cx: &App) -> bool {
+        self.overlay.is_some()
+            || self.modal_open()
+            || self.ssh_dialog(cx).is_some()
+            || matches!(&self.route, Route::Settings(view) if view.read(cx).holds_keys(cx))
     }
 
     /// The switcher's keys while its menu is open: ↑/↓ (Tab too), Return,
@@ -3589,6 +3610,7 @@ impl ShelbiWindow {
             switcher: machine_switcher::MachineSwitcher::new(),
             switcher_focus: cx.focus_handle().tab_stop(true),
             switcher_shown: false,
+            command_taps: Default::default(),
             image_menu: None,
             save_panel: crate::views::image_menu::system_save_panel(),
             plus_morph: tab_bar::PlusMorph::default(),
@@ -4548,7 +4570,7 @@ impl ShelbiWindow {
     /// leave ↑/↓, Return and Esc dead until a click. The palette, the tab
     /// menu or a dialog open over it keep them where they are.
     fn keep_new_tab_keys(&self, launch: &Entity<LaunchView>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || self.tab_menu.is_open() || self.modal_open() {
+        if self.overlay.is_some() || self.tab_menu.is_open() || self.switcher.is_open() || self.modal_open() {
             return;
         }
         let on_window = window.focused(cx).is_none_or(|f| f == self.focus_handle);
@@ -9693,11 +9715,7 @@ impl ShelbiWindow {
         // switcher shows: it opens the menu, and closes it again (focus back
         // where it was) while open. Without the switcher the key goes on.
         if crate::keys::is_switch_machine(&chord) && self.switcher_shown {
-            if self.switcher.is_open() {
-                self.close_machine_menu(true, window, cx);
-            } else {
-                self.run(CommandKind::SwitchMachine, window, cx);
-            }
+            self.toggle_machine_menu(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -10886,6 +10904,9 @@ impl ShelbiWindow {
             .flex()
             .flex_col()
             .size_full()
+            .capture_key_up(cx.listener(Self::command_taps_key_up))
+            .on_modifiers_changed(cx.listener(Self::command_taps_modifiers))
+            .children(self.command_taps_mouse())
             .on_action(cx.listener(Self::menu_invoke))
             .on_action(cx.listener(|_, _: &menus::Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|_, _: &menus::Zoom, window, _| window.zoom_window()))
@@ -11491,6 +11512,11 @@ mod window_machine_tests;
 mod switcher_tests;
 #[path = "app_places.rs"]
 pub(crate) mod places;
+#[path = "app_command_taps.rs"]
+mod command_taps;
+#[cfg(test)]
+#[path = "app_command_taps_tests.rs"]
+mod command_taps_tests;
 #[cfg(test)]
 #[path = "app_places_tests.rs"]
 mod places_tests;

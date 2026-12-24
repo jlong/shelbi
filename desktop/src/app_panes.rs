@@ -852,7 +852,12 @@ impl ShelbiWindow {
     /// (a pane that closed took focus with it, say), as
     /// [`Self::keep_shell_keys`] does for a shell's tab.
     pub(crate) fn keep_pane_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || self.tab_menu.is_open() || self.modal_open() || self.client.focus() != Focus::Main {
+        if self.overlay.is_some()
+            || self.tab_menu.is_open()
+            || self.switcher.is_open()
+            || self.modal_open()
+            || self.client.focus() != Focus::Main
+        {
             return;
         }
         if !window.focused(cx).is_none_or(|f| f == self.focus_handle) {

@@ -32,6 +32,7 @@ mod bench_board;
 mod bench_builder;
 #[cfg(feature = "visual-check")]
 mod bench_push;
+mod command_taps;
 mod commands;
 mod drops;
 mod elements;

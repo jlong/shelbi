@@ -1680,3 +1680,40 @@ fn a_machine_switch_parks_the_panes_and_brings_them_back(cx: &mut TestAppContext
     assert_eq!(state.spawned(&shell), [true], "the same link: nothing started");
     assert!(state.ended().is_empty());
 }
+
+// ----- ⌘⌘ over a focused terminal (`double-tap-cmd`) -----------------------------
+
+/// ⌘ tapped twice with a terminal focused opens the machine switcher's menu,
+/// sends its program nothing, and tapped twice again gives it the keys back.
+/// On Linux and Windows Super does nothing.
+#[gpui::test]
+fn a_double_tap_of_command_over_a_terminal_sends_it_nothing(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    let registry = super::machine_tests::machines(cx);
+    let host = crate::remote_fixture::HOST;
+    cx.update(|cx| registry.update(cx, |r, cx| r.stage(host, shelbi_app::launch::machines::Dot::Green, cx)));
+    update(cx, h, |w, _, _| w.tap = None);
+    draw(cx, h);
+    assert!(pane_has_keys(cx, h, &shell));
+    let sent = inputs(&state);
+    let double = |cx: &mut TestAppContext| {
+        for held in [Modifiers::command(), Modifiers::none(), Modifiers::command(), Modifiers::none()] {
+            vcx(cx, h).simulate_modifiers_change(held);
+        }
+        cx.run_until_parked();
+        draw(cx, h);
+    };
+    let switcher_open = |cx: &mut TestAppContext| read(cx, h, |w, _| w.switcher.is_open());
+
+    double(cx);
+    assert_eq!(switcher_open(cx), crate::keys::MAC);
+    assert_eq!(pane_has_keys(cx, h, &shell), !crate::keys::MAC, "the menu has the keys");
+    double(cx);
+    assert!(!switcher_open(cx));
+    assert!(pane_has_keys(cx, h, &shell), "the terminal has them back");
+    assert_eq!(inputs(&state), sent, "nothing reached its program");
+    // And it still types.
+    keys(cx, h, "x");
+    assert_eq!(inputs(&state), sent + 1);
+}

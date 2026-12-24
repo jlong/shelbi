@@ -45,6 +45,11 @@ fn history(cx: &mut App) -> &mut PlaceHistory {
     cx.global_mut::<PlaceHistory>()
 }
 
+/// The time a double tap is measured by (⌘⌘'s too, `app_command_taps`).
+pub(super) fn now(cx: &mut App) -> Instant {
+    (history(cx).clock)()
+}
+
 /// Whether a walk is in progress (⌘ held since a tap).
 pub(crate) fn walking(cx: &App) -> bool {
     cx.try_global::<PlaceHistory>().is_some_and(|h| h.places.walking())
@@ -116,7 +121,7 @@ fn tap(current: Place<WindowId>, backward: bool, menu: bool, cx: &mut App) {
     let live: Vec<Place<WindowId>> =
         recent.into_iter().filter(|p| reachable(p, &open, registry.read(cx))).collect();
     let is_live = |p: &Place<WindowId>| live.contains(p);
-    let now = (history(cx).clock)();
+    let now = now(cx);
     let step = history(cx).places.tap(current, backward, now, menu, is_live);
     tracing::debug!(?step, "a place step");
     match step {
@@ -226,6 +231,7 @@ impl ShelbiWindow {
                 this.place_deactivated(cx);
             }
         }));
+        self.observe_command_taps(window, cx);
     }
 
     /// The user is on this window's place, when it's the window in front
