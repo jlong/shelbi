@@ -10317,7 +10317,7 @@ transitions:
         );
         assert_eq!(
             launch,
-            "codex --model gpt-5 \"$(cat .shelbi/startup-prompt.md)\"",
+            format!("{} \"$(cat .shelbi/startup-prompt.md)\"", shelbi_agent::launch_command(&codex)),
         );
         assert!(
             !launch.contains("--permission-mode"),
@@ -11484,7 +11484,7 @@ statuses:
         // Codex doesn't understand --permission-mode; injecting it would crash
         // the runner on launch. It also gets no hook wiring — the installed CLI
         // rejects `-c core.hooksPath` under strict validation — so the launch
-        // is just the runner command plus its own flags.
+        // is just the runner's own line and flags.
         let mut p = fixture_project();
         p.agent_runners.insert(
             "codex".into(),
@@ -11498,7 +11498,8 @@ statuses:
         );
         let runner = p.runner("codex").unwrap().clone();
         let launch = workspace_launch_command(&runner, p.workspace_permissions_mode.as_deref(), false);
-        assert_eq!(launch, "codex --print");
+        assert_eq!(launch, shelbi_agent::launch_command(&runner));
+        assert!(launch.ends_with(" --print"), "{launch}");
         assert!(!launch.contains("--permission-mode"));
         assert!(!launch.contains("core.hooksPath"));
         assert!(!launch.contains("bypass-hook-trust"));

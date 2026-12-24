@@ -1,6 +1,7 @@
 pub mod action;
 pub mod agent;
 pub mod changelog;
+pub(crate) mod codex_server;
 pub mod config;
 pub mod doctor;
 mod doctor_remotes;
@@ -57,6 +58,7 @@ pub mod zen;
 pub mod zen_lifecycle;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, Result};
 
@@ -87,9 +89,47 @@ pub(crate) fn can_prompt() -> bool {
     stdin_is_interactive() && std::io::stderr().is_terminal()
 }
 
+/// Set once by `main`: this run has no `--project`, so a project it gets came
+/// from the environment. Clap folds `$SHELBI_PROJECT` into the same option.
+static PROJECT_NOT_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// Record whether `--project` was on the command line.
+pub fn note_project_flag(given: bool) {
+    PROJECT_NOT_GIVEN.store(!given, Ordering::Relaxed);
+}
+
+/// Refuse to take the project from an environment that names a worker other
+/// than the one whose directory this runs in ([`shelbi_state::identity_conflict`]).
+/// Acting on it would read or change someone else's project. `--project`
+/// always goes ahead.
+pub(crate) fn refuse_foreign_identity() -> Result<()> {
+    if !PROJECT_NOT_GIVEN.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    match shelbi_state::identity_conflict() {
+        Some(conflict) => Err(foreign_identity_error(&conflict)),
+        None => Ok(()),
+    }
+}
+
+fn foreign_identity_error(conflict: &shelbi_state::IdentityConflict) -> anyhow::Error {
+    let name = conflict.project.as_deref().unwrap_or("NAME");
+    // A state error, so a bare `shelbi` reports it rather than taking it for a
+    // folder with no project and offering to set one up.
+    anyhow!(shelbi_core::Error::Other(format!(
+        "{conflict}. Nothing was done, because it can't tell which one you mean.\n\
+         To go ahead, name the project: --project {name}\n\
+         Codex's shared background server causes this: it runs every session's commands with the \
+         environment of the session that started it. `shelbi doctor --project {name}` says whether \
+         one is running and how to restart it."
+    )))
+}
+
 /// Resolve the active project name. Precedence:
 ///
-/// 1. The `--project` / `$SHELBI_PROJECT` value passed in.
+/// 1. The `--project` / `$SHELBI_PROJECT` value passed in. One from the
+///    environment is refused when it is another worker's
+///    ([`refuse_foreign_identity`]).
 /// 2. Reverse-lookup: scan `~/.shelbi/projects/*.yaml` and match the
 ///    current directory (or an ancestor) against each project's local
 ///    `work_dir`, deepest match wins. See
@@ -98,6 +138,7 @@ pub(crate) fn can_prompt() -> bool {
 /// Errors if nothing resolves.
 pub fn require_project(explicit: Option<String>) -> Result<String> {
     if let Some(p) = explicit {
+        refuse_foreign_identity()?;
         return Ok(p);
     }
     if let Ok(cwd) = std::env::current_dir() {

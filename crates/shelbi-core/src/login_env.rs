@@ -360,6 +360,7 @@ pub const PROJECT_SCOPED_VARS: &[&str] = &[
     "SHELBI_TASK",
     "SHELBI_MANAGED_CONTEXT",
     "SHELBI_REVIEW_PGID_FILE",
+    "SHELBI_WORKSPACE_DIR",
     "TASK_ID",
     "PROJECT",
 ];

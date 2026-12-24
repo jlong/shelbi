@@ -168,7 +168,7 @@ fn selected_projects(
     if all {
         return super::config_surfaces::discover_project_names();
     }
-    Ok(resolve_project(project).into_iter().collect())
+    Ok(resolve_project(project)?.into_iter().collect())
 }
 
 fn inventory(
@@ -326,16 +326,20 @@ fn applied_json(applied: &[super::config_upgrade_apply::AppliedChange]) -> serde
 
 /// Resolve the project name without erroring when none is configured —
 /// `list-actions` and `check` should still work outside a project (they
-/// just skip the per-project override layer).
-fn resolve_project(explicit: Option<String>) -> Option<String> {
-    crate::commands::require_project(explicit).ok()
+/// just skip the per-project override layer). An environment naming another
+/// worker's project is still an error.
+fn resolve_project(explicit: Option<String>) -> Result<Option<String>> {
+    if explicit.is_some() {
+        crate::commands::refuse_foreign_identity()?;
+    }
+    Ok(crate::commands::require_project(explicit).ok())
 }
 
 // ---------------------------------------------------------------------------
 // list-actions
 
 fn list_actions(project: Option<String>) -> Result<()> {
-    let project_name = resolve_project(project);
+    let project_name = resolve_project(project)?;
     let (keymaps, _diags) = load_keymaps(project_name.as_deref());
     print!("{}", render_actions_table(&keymaps));
     Ok(())
@@ -495,7 +499,7 @@ fn render_default_keymap() -> String {
 // check
 
 fn check(project: Option<String>) -> Result<()> {
-    let project_name = resolve_project(project);
+    let project_name = resolve_project(project)?;
     let (errors, text) = run_check(project_name.as_deref());
     print!("{text}");
     if errors > 0 {

@@ -55,6 +55,9 @@ pub fn run(project: Option<String>) -> Result<()> {
     // the most actionable thing `doctor` can surface (it's why agents silently
     // lost DNS/SSH/user lookups).
     report_session_health();
+    if let Some(line) = super::codex_server::stale_line() {
+        println!("{line}\n");
+    }
     report_event_log_rotation();
 
     let loaded = shelbi_state::load_project(&project).map_err(|e| anyhow!(e))?;

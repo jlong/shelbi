@@ -24,6 +24,16 @@ It checks:
   `events.log rotation: ok`, or `DEFERRED` with each blocking project, its
   position, and when it last read. Rotation is forced at 32 MiB, and the project
   that lost history gets a `data-lost` line in `events.log`.
+- **Codex's background server.** Shown only when there is something to fix. Codex
+  keeps one shared server per user, and it runs every session's commands with the
+  environment of the session that started it. If a Shelbi worker started it, that
+  worker's project and issue reach every other session that uses it. Shelbi starts
+  its own Codex workers with `--no-daemon`, so they never use it, but workers
+  started by an older Shelbi and a `codex` you run yourself can. The warning names
+  the project and workspace it carries and the command that restarts it. Shelbi
+  never restarts it for you, because other Codex sessions may be using it. The
+  same warning is in [`shelbi status`](/docs/cli/status). Windows has no way to read
+  another program's environment, so there is no such check there.
 - **Remotes.** For a project with SSH machines, a row for each: whether SSH gets
   in, whether Shelbi's own connection starts there, and the version of `shelbi`
   that answered. A row that fails says what to run. If you use Tailscale, the

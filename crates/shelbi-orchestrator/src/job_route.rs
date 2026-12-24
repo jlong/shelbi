@@ -156,8 +156,14 @@ fn whole_minutes(d: Duration) -> Duration {
 
 /// The worker running this process, for a job it is starting in `project`:
 /// `None` outside a workspace's agent session (the orchestrator, the user's
-/// shell), or when the session belongs to another project.
+/// shell), when the session belongs to another project, or when the
+/// environment names a worker whose directory this isn't
+/// ([`shelbi_state::identity_conflict`]): that worker didn't start the job, so
+/// it reports to `project`'s orchestrator instead.
 pub fn starter_from_env(project: &str) -> Option<JobStarter> {
+    if shelbi_state::identity_conflict().is_some() {
+        return None;
+    }
     starter_from(project, |key| std::env::var(key).ok(), |task| {
         let project = shelbi_state::load_project(project).ok()?;
         workspace_serving(&project, task, |name| live_session_task(&Host::Local, name))

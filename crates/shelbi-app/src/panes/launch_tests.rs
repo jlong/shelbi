@@ -255,7 +255,8 @@ fn an_agent_pane_gets_its_instructions_and_the_addendum() {
     // Codex: the opening message, with the agent's model.
     let spawn = resolve(&env, &pane(), &launch(LaunchKind::Agent("qa".into()))).unwrap().spawn;
     let line = &spawn.argv[2];
-    assert!(line.starts_with("codex --model gpt-5-codex '# QA"), "{line}");
+    assert!(line.starts_with("codex $(codex --help "), "out of Codex's shared server: {line}");
+    assert!(line.contains(" --model gpt-5-codex '# QA"), "{line}");
     assert!(line.contains(PANE_ADDENDUM), "{line}");
     assert!(!line.contains("--append-system-prompt"), "{line}");
 

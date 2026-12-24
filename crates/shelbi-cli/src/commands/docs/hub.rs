@@ -87,6 +87,7 @@ impl FarHub {
         if !session.sure && !session.addr.accepts() {
             return Ok(None);
         }
+        super::super::refuse_foreign_identity().map_err(|e| Failure::invalid(e.to_string()))?;
         // Never looked up from the folder: that would be this machine's project.
         let project = named.or_else(env_project).ok_or_else(|| {
             Failure::invalid("this session's environment names no project; pass --project with its name on the hub")
