@@ -21,7 +21,10 @@ again.
 
 The handoff is the project's `handoff.md`
 (`~/.shelbi/projects/<name>/handoff.md`). The next orchestrator launch puts it
-in the new orchestrator's prompt and deletes it once that launch is up. Each
+in the new orchestrator's prompt and deletes it once that launch is up. A Claude
+orchestrator gets it in
+[the conversation it was in](/docs/concepts/orchestrator#restarts-and-the-conversation).
+Each
 request logs a `project=<name> handoff outcome=<outcome>` line to
 `~/.shelbi/events.log` (`written`, `pane-not-alive` when the orchestrator isn't
 running, `timeout`, and so on), and each launch logs whether it injected one.

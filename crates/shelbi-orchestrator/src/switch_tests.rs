@@ -99,7 +99,12 @@ impl SwitchOps for Ops {
     }
 
     fn replace(&self, project: &str) -> Result<()> {
-        self.replaced.borrow_mut().push(current_choice(project).unwrap());
+        let now = current_choice(project).unwrap();
+        if now.runner != RunnerKind::Claude {
+            // As the launch of a runner Shelbi doesn't name conversations for does.
+            shelbi_state::forget_orchestrator_session(project).unwrap();
+        }
+        self.replaced.borrow_mut().push(now);
         Ok(())
     }
 
@@ -191,6 +196,7 @@ fn a_runner_that_wont_start_puts_the_previous_one_back() {
     let (yaml_path, manifest_path) =
         project("claude", "name: orchestrator\npreferred_runner: claude\nrunners:\n  claude:\n    model: opus\n");
     let before = (fs::read(&yaml_path).unwrap(), fs::read(&manifest_path).unwrap());
+    let conversation = shelbi_state::begin_orchestrator_session(PROJECT, RunnerKind::Claude, None).unwrap();
 
     let ops = Ops::new(&[false, true]);
     let (result, phases) = run(&ops, RunnerKind::Codex, Some("gpt-5"));
@@ -207,6 +213,8 @@ fn a_runner_that_wont_start_puts_the_previous_one_back() {
         "tried the new runner, then relaunched the old one"
     );
     assert_eq!((fs::read(&yaml_path).unwrap(), fs::read(&manifest_path).unwrap()), before, "byte for byte");
+    let recorded = shelbi_state::load_orchestrator_session(PROJECT).unwrap().unwrap();
+    assert_eq!(recorded.id, Some(conversation), "Claude goes back to its conversation");
     assert!(events_log().contains("orchestrator-switch result=rolled-back from=claude/opus to=codex/gpt-5"));
 }
 

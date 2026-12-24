@@ -4064,6 +4064,28 @@ pub fn append_session_event(
     ))
 }
 
+/// [`append_session_event`] for a launch of the project's orchestrator, which has
+/// no task:
+///
+/// ```text
+/// <rfc3339> session project=<p> workspace=orchestrator runner=<kind> status=<status> reason=<why>
+/// ```
+pub fn append_orchestrator_session_event(
+    project: &str,
+    runner: shelbi_core::RunnerKind,
+    status: &str,
+    reason: &str,
+) -> Result<()> {
+    append_event_line(&format!(
+        "{} session project={} workspace=orchestrator runner={} status={} reason={}",
+        Utc::now().to_rfc3339(),
+        sanitize_field(project),
+        runner.as_str(),
+        sanitize_field(status),
+        sanitize_reason(reason),
+    ))
+}
+
 /// Append a **ready-handoff transition-action failure** line to
 /// `~/.shelbi/events.log`. Emitted by the poller's ready-marker handoff when a
 /// review edge's action (`push_branch` / `open_pr`) errors: the card is left in

@@ -66,6 +66,9 @@ pub enum HookEvent {
     Stop,
     /// `SessionStart`: the Zen policy summary, when Zen Mode is on.
     SessionStart,
+    /// `SessionStart`, wired by the configuration plugin on either event system:
+    /// record which conversation Claude is in, so the next launch resumes it.
+    Conversation,
 }
 
 /// Which pending events a delivery takes.
@@ -588,6 +591,11 @@ fn hook_answer(
                 .to_string(),
             ))
         }
+        HookEvent::Conversation => {
+            let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or_default();
+            shelbi_state::report_orchestrator_session(project, field("session_id"), field("source"))?;
+            Ok(None)
+        }
     }
 }
 
@@ -742,6 +750,20 @@ mod tests {
         let compact = json!({"source": "compact"});
         let out = hook_answer("demo", HookEvent::SessionStart, &compact, None).unwrap().unwrap();
         assert!(out.contains("awareness plugin delivers"), "{out}");
+    }
+
+    #[test]
+    fn the_conversation_hook_records_where_a_clear_moved_claude() {
+        const CLEARED: &str = "c1ea4ed0-0000-4000-8000-000000000000";
+        let (_g, _home) = setup_home();
+        shelbi_state::begin_orchestrator_session("demo", shelbi_core::RunnerKind::Claude, None).unwrap();
+        let input = json!({"session_id": CLEARED, "source": "clear"});
+        assert_eq!(hook_answer("demo", HookEvent::Conversation, &input, None).unwrap(), None);
+        let recorded = shelbi_state::load_orchestrator_session("demo").unwrap().unwrap();
+        assert_eq!(recorded.id.as_deref(), Some(CLEARED));
+        // A payload without an id changes nothing.
+        assert_eq!(hook_answer("demo", HookEvent::Conversation, &json!({}), None).unwrap(), None);
+        assert_eq!(shelbi_state::load_orchestrator_session("demo").unwrap().unwrap(), recorded);
     }
 
     #[test]

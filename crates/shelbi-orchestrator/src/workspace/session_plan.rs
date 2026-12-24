@@ -186,9 +186,7 @@ impl Ran {
     /// glob, so only one shaped like a UUID counts.
     pub(super) fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_whitespace();
-        let id = words.next().filter(|id| {
-            id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') && !id.starts_with('-')
-        })?;
+        let id = words.next().filter(|id| shelbi_state::is_session_uuid(id))?;
         Some(Self { id: id.to_string(), task: words.nth(1)?.to_string() })
     }
 
@@ -196,6 +194,11 @@ impl Ran {
     pub(super) fn adopt(&self, project: &str, workspace: &str, machine: &str) -> Result<()> {
         shelbi_state::adopt_agent_session(project, workspace, &self.task, RunnerKind::Claude, machine, &self.id)
     }
+}
+
+/// Whether conversation `id`, last run in `dir`, is still on `host`.
+pub(crate) fn is_kept(host: &Host, dir: &Path, id: &str) -> Result<bool> {
+    Ok(ask_host(host, dir, Some(id))?.kept.iter().any(|kept| kept == id))
 }
 
 #[derive(Debug, Default)]

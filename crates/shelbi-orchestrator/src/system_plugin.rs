@@ -18,6 +18,29 @@ pub(crate) const EMBEDDED_CLAUDE_MANIFEST: &str =
     include_str!("../../../plugins/update-shelbi-configuration/.claude-plugin/plugin.json");
 pub(crate) const EMBEDDED_CODEX_MANIFEST: &str =
     include_str!("../../../plugins/update-shelbi-configuration/.codex-plugin/plugin.json");
+/// Where Claude looks for a plugin's hooks.
+pub(crate) const CLAUDE_HOOKS_REL: &str = "hooks/hooks.json";
+/// The hooks staged with the plugin. It is the one bundle every Claude
+/// orchestrator is launched with, on either event system, so this is where Claude
+/// tells Shelbi which conversation it is in: `/clear` moves it to a new one, and
+/// the next launch has to ask for that one (`orchestrator-session.json`). Not
+/// part of the packaged bundle: this wiring is Shelbi's own, not a file to edit.
+pub(crate) const CLAUDE_HOOKS: &str = r#"{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shelbi orchestrator hook conversation || true",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
 const EMBEDDED_SKILL: &str = include_str!(
     "../../../plugins/update-shelbi-configuration/skills/update-shelbi-configuration/SKILL.md"
 );
