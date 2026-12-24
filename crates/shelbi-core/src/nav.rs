@@ -13,9 +13,8 @@
 //! - `nav_order:` lists every view, shown and hidden, in the order the nav
 //!   draws them, so a hidden view keeps its place and comes back to it when
 //!   it is turned on again. No `nav_order:` key is the fixed
-//!   [`NavView::ALL`] order (what every project had before the nav could be
-//!   reordered, so a file without the key reads as it always did). A view
-//!   the list leaves out (one a newer Shelbi added) goes after the ones it
+//!   [`NavView::ALL`] order, whichever views `nav:` turns on. A view the
+//!   list leaves out (one a newer Shelbi added) goes after the ones it
 //!   names, in the fixed order.
 //!
 //! A name this binary doesn't know is skipped in either list, and a name
@@ -30,12 +29,12 @@ pub enum NavView {
     Orchestrator,
     /// The issues board.
     Issues,
-    /// The segmented Jobs & Reminders screen.
-    JobsReminders,
     /// The project's docs (the wiki).
     Docs,
     /// The changelog.
     Changelog,
+    /// The segmented Jobs & Reminders screen.
+    JobsReminders,
 }
 
 impl NavView {
@@ -43,9 +42,9 @@ impl NavView {
     pub const ALL: [NavView; 5] = [
         NavView::Orchestrator,
         NavView::Issues,
-        NavView::JobsReminders,
         NavView::Docs,
         NavView::Changelog,
+        NavView::JobsReminders,
     ];
 
     /// The views a project with no `nav:` key shows.
@@ -212,7 +211,7 @@ mod tests {
         let nav = NavConfig::from_project_tree(&tree("nav: [changelog, jobs, someday, orchestrator, jobs]\n"));
         assert_eq!(
             nav.shown(),
-            vec![NavView::Orchestrator, NavView::JobsReminders, NavView::Changelog]
+            vec![NavView::Orchestrator, NavView::Changelog, NavView::JobsReminders]
         );
         assert_eq!(nav.order_key(), None);
         let none = NavConfig::from_project_tree(&tree("nav: []\n"));
@@ -257,20 +256,34 @@ mod tests {
     }
 
     #[test]
+    fn jobs_and_reminders_is_last_until_a_saved_order_moves_it() {
+        use NavView::*;
+        let on = NavConfig::from_project_tree(&tree("nav: [orchestrator, issues, jobs, docs, changelog]\n"));
+        assert_eq!(on.shown(), [Orchestrator, Issues, Docs, Changelog, JobsReminders]);
+        assert!(!NavConfig::default().shown().contains(&JobsReminders), "off by default");
+        // The order every project had before stays where a project saved it.
+        let saved = NavConfig::from_project_tree(&tree(
+            "nav: [orchestrator, issues, jobs, docs, changelog]\nnav_order: [orchestrator, issues, jobs, docs, changelog]\n",
+        ));
+        assert_eq!(saved.shown(), [Orchestrator, Issues, JobsReminders, Docs, Changelog]);
+        assert_eq!(saved.order(), saved.shown());
+    }
+
+    #[test]
     fn moving_a_view() {
         let nav = NavConfig::default();
         let down = nav.moved(NavView::Issues, 1).unwrap();
         assert_eq!(
             down.order(),
-            [NavView::Orchestrator, NavView::JobsReminders, NavView::Issues, NavView::Docs, NavView::Changelog]
+            [NavView::Orchestrator, NavView::Docs, NavView::Issues, NavView::Changelog, NavView::JobsReminders]
         );
         assert_eq!(
             down.shown(),
-            [NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::Changelog]
+            [NavView::Orchestrator, NavView::Docs, NavView::Issues, NavView::Changelog]
         );
         assert_eq!(down.shown_key(), None, "a move leaves `nav:` unset");
         assert!(nav.moved(NavView::Orchestrator, -1).is_none(), "already first");
-        assert!(nav.moved(NavView::Changelog, 3).is_none(), "already last");
+        assert!(nav.moved(NavView::JobsReminders, 3).is_none(), "already last");
         let first = nav.moved(NavView::Changelog, -10).unwrap();
         assert_eq!(first.order()[0], NavView::Changelog);
         assert_eq!(

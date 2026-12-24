@@ -2336,14 +2336,14 @@ mod render_tests {
         (root, vcx)
     }
 
-    /// The fixture with Jobs & Reminders in the nav (third), `running` jobs.
+    /// The fixture with Jobs & Reminders in the nav (last), `running` jobs.
     fn jobs_model(running: usize) -> SidebarModel {
         let mut model = fixture_model();
         model.nav = shelbi_app::view::nav_items(&[
             shelbi_core::NavView::Orchestrator,
             shelbi_core::NavView::Issues,
-            shelbi_core::NavView::JobsReminders,
             shelbi_core::NavView::Changelog,
+            shelbi_core::NavView::JobsReminders,
         ]);
         model.active_jobs = running;
         model
@@ -2392,7 +2392,7 @@ mod render_tests {
     /// inside the row: the label is what gives way.
     #[gpui::test]
     fn the_count_survives_the_narrowest_sidebar_and_the_selection(cx: &mut TestAppContext) {
-        let (fixture, mut vcx) = open(cx, jobs_model(12), 2, None);
+        let (fixture, mut vcx) = open(cx, jobs_model(12), 3, None);
         fixture.update(&mut vcx, |f, cx| {
             f.width = f32::from(shelbi_app::nav::SIDEBAR_MIN_COLS) * COLUMN_PX;
             cx.notify();

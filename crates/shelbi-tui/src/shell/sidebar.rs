@@ -1625,7 +1625,7 @@ mod tests {
 
     // --- nav ----------------------------------------------------------------
 
-    /// A model whose nav shows Jobs & Reminders (third), with `running` jobs.
+    /// A model whose nav shows Jobs & Reminders (third here), with `running` jobs.
     fn jobs_model(running: usize) -> SidebarModel {
         use shelbi_core::NavView;
         let mut model = empty_model();

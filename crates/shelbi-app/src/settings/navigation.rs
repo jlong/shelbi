@@ -9,9 +9,9 @@
 //!
 //!  ═ Orchestrator              [■■ on ]
 //!  ═ Issues                    [■■ on ]
-//!  ═ Jobs & Reminders          [ off  ]
 //!  ═ Documentation             [■■ on ]
 //!  ═ Changelog                 [■■ on ]
+//!  ═ Jobs & Reminders          [ off  ]
 //! ```
 //!
 //! The rows are every view, shown or hidden, in the nav's order; a move
@@ -252,7 +252,7 @@ mod tests {
     fn the_labels_match_the_wireframe() {
         assert_eq!(
             NavigationForm::default().rows().into_iter().map(view_label).collect::<Vec<_>>(),
-            ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation", "Changelog"]
+            ["Orchestrator", "Issues", "Documentation", "Changelog", "Jobs & Reminders"]
         );
         assert_eq!(
             HELP,
@@ -284,7 +284,7 @@ mod tests {
         form.load(store.workflows());
         assert!(form.editable());
         // The defaults: Orchestrator, Issues, Documentation, Changelog.
-        assert_eq!(NavView::ALL.map(|v| form.is_on(v)), [true, true, false, true, true]);
+        assert_eq!(NavView::ALL.map(|v| form.is_on(v)), [true, true, true, true, false]);
         assert!(form.set(NavView::Issues, true).is_none(), "already on");
 
         let next = form.toggle(NavView::JobsReminders).expect("a change to save");
@@ -295,7 +295,7 @@ mod tests {
         assert!(form.status_message().unwrap().starts_with("Saved to "));
         assert_eq!(
             shelbi_state::workflow_config::project_nav("nav-page"),
-            [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog],
+            [NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::Changelog, NavView::JobsReminders],
             "the sidebar reads it in the fixed order"
         );
 
@@ -304,7 +304,7 @@ mod tests {
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(
             shelbi_state::workflow_config::project_nav("nav-page"),
-            [NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog]
+            [NavView::Issues, NavView::Docs, NavView::Changelog, NavView::JobsReminders]
         );
 
         // A reload (a new visit, a restart) reads the same.
@@ -333,9 +333,9 @@ mod tests {
         use NavView::*;
         assert_eq!(form.rows(), NavView::ALL);
 
-        // Changelog dragged above Jobs & Reminders.
+        // Changelog dragged above Documentation.
         let next = form.move_to(Changelog, 2).expect("a move to save");
-        assert_eq!(form.rows(), [Orchestrator, Issues, Changelog, JobsReminders, Docs], "pending shows at once");
+        assert_eq!(form.rows(), [Orchestrator, Issues, Changelog, Docs, JobsReminders], "pending shows at once");
         assert!(form.move_by(Docs, -1).is_none(), "one save at a time");
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.status(), &SaveStatus::Saved);

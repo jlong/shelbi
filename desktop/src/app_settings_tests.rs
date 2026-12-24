@@ -7122,9 +7122,9 @@ fn the_navigation_page_toggles_the_sidebars_views(cx: &mut TestAppContext) {
     // On: written, and the sidebar lists it at once, in the fixed order.
     s.click("navigation-jobs-switch");
     s.saved();
-    let on = [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog];
+    let on = [NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::Changelog, NavView::JobsReminders];
     assert_eq!(shown(&s), on);
-    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation", "Changelog"]);
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Documentation", "Changelog", "Jobs & Reminders"]);
     assert_eq!(
         shelbi_state::workflow_config::project_nav("alpha"),
         on,
@@ -7134,7 +7134,7 @@ fn the_navigation_page_toggles_the_sidebars_views(cx: &mut TestAppContext) {
     // Off: gone from the sidebar.
     s.click("navigation-issues-switch");
     s.saved();
-    assert_eq!(s.nav_labels(), ["Orchestrator", "Jobs & Reminders", "Documentation", "Changelog"]);
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Documentation", "Changelog", "Jobs & Reminders"]);
     assert!(!s.read(|w, _| w.model.nav_shows(&shelbi_app::nav::View::Issues)), "no ⌘I for a hidden view");
 }
 
@@ -7150,23 +7150,24 @@ fn the_navigation_page_reorders_by_drag_and_by_keys(cx: &mut TestAppContext) {
         let handle: &'static str = Box::leak(format!("{}-handle", view_selector(view)).into_boxed_str());
         assert!(s.drawn(handle), "{view:?} has a handle");
     }
-    assert!(s.above("navigation-jobs", "navigation-changelog"));
+    assert!(s.above("navigation-docs", "navigation-changelog"));
+    assert!(s.above("navigation-changelog", "navigation-jobs"), "Jobs & Reminders is last");
 
-    // Changelog dragged by its handle onto the top half of Jobs &
-    // Reminders: the line shows above Jobs while it's carried, and the
-    // drop lands it there and saves.
+    // Changelog dragged by its handle onto the top half of Documentation:
+    // the line shows above it while Changelog is carried, and the drop
+    // lands it there and saves.
     let handle = s.center("navigation-changelog-handle");
     s.mouse_down(handle);
     s.mouse_move(gpui::point(handle.x, handle.y - px(6.0)), true);
-    let jobs = s.bounds("navigation-jobs").expect("Jobs' row is drawn");
-    let over = gpui::point(jobs.center().x, jobs.top() + px(4.0));
+    let docs = s.bounds("navigation-docs").expect("Documentation's row is drawn");
+    let over = gpui::point(docs.center().x, docs.top() + px(4.0));
     s.mouse_move(over, true);
-    assert!(s.drawn("navigation-jobs-drop-line"), "the drop line shows where it lands");
+    assert!(s.drawn("navigation-docs-drop-line"), "the drop line shows where it lands");
     s.mouse_up(over);
     s.saved();
-    assert!(!s.drawn("navigation-jobs-drop-line"), "gone once dropped");
-    assert_eq!(rows(&s), [Orchestrator, Issues, Changelog, JobsReminders, Docs]);
-    assert!(s.above("navigation-changelog", "navigation-jobs"), "drawn in the new order");
+    assert!(!s.drawn("navigation-docs-drop-line"), "gone once dropped");
+    assert_eq!(rows(&s), [Orchestrator, Issues, Changelog, Docs, JobsReminders]);
+    assert!(s.above("navigation-changelog", "navigation-docs"), "drawn in the new order");
     assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Changelog", "Documentation"]);
     assert_eq!(shelbi_state::workflow_config::project_nav("alpha"), [Orchestrator, Issues, Changelog, Docs]);
 
@@ -7176,9 +7177,11 @@ fn the_navigation_page_reorders_by_drag_and_by_keys(cx: &mut TestAppContext) {
     s.update(|_, window, cx| jobs.focus(window, cx));
     s.key("alt-up");
     s.saved();
-    assert_eq!(rows(&s), [Orchestrator, Issues, JobsReminders, Changelog, Docs]);
-    s.key("alt-up");
-    s.saved();
+    assert_eq!(rows(&s), [Orchestrator, Issues, Changelog, JobsReminders, Docs]);
+    for _ in 0..2 {
+        s.key("alt-up");
+        s.saved();
+    }
     assert_eq!(rows(&s), [Orchestrator, JobsReminders, Issues, Changelog, Docs]);
     s.click("navigation-jobs-switch");
     s.saved();

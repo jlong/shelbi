@@ -1650,7 +1650,7 @@ fn the_nav_saves_to_the_project_yaml_in_the_fixed_order() {
     let yaml = home.project_yaml();
     assert!(yaml.starts_with("## Project header.\n"), "the comments stay: {yaml}");
     assert!(yaml.contains("nav:"), "{yaml}");
-    let want = vec![NavView::Orchestrator, NavView::JobsReminders, NavView::Changelog];
+    let want = vec![NavView::Orchestrator, NavView::Changelog, NavView::JobsReminders];
     assert_eq!(load().nav(), want);
     assert_eq!(project_nav(PROJECT), want);
     crate::load_project(PROJECT).expect("the loader still takes the file");
@@ -1688,7 +1688,7 @@ fn the_nav_order_saves_beside_the_nav_and_a_toggle_keeps_it() {
     let cfg = load();
     assert_eq!(
         cfg.nav_config().order(),
-        [NavView::Changelog, NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs]
+        [NavView::Changelog, NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::JobsReminders]
     );
     assert!(!cfg.set_nav_config(cfg.nav_config().clone()).is_dirty(), "no change, no write");
 }
