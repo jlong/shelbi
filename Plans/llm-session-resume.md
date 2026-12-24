@@ -56,12 +56,12 @@ Lesson for the spike: run harness probes from a home with no global `AGENTS.md` 
 
 ### Other runners Shelbi knows (`RunnerKind`)
 
-`RunnerKind` (`crates/shelbi-core/src/model.rs:2061`) also has Grok, Antigravity, Pi and Generic. Today Grok, Antigravity and Pi resume with `--continue` (`ResumeStrategy::Transcript`), and Generic cold-starts.
+`RunnerKind` (`crates/shelbi-core/src/model.rs:2061`) also has Grok, Antigravity, Pi and Generic. Antigravity and Pi resume with `--continue`, and Grok by ID since `resume-show-session` (`ResumeStrategy::Transcript`), and Generic cold-starts.
 
 - **Grok Build** (`grok` 2.0.25, verified by the spike): `-s/--session-id <uuid>` names a new session and `-r/--resume <id>` reopens it, after a crash and from any folder. It takes the minted-ID path, with these differences from Claude:
   - An unknown ID doesn't exit in the interactive TUI. It opens a session picker and waits, so the transcript probe must run first.
   - The session is in `~/.grok/agent-host/sessions/<id>/session.sqlite`, not the documented `~/.grok/sessions/<folder>/<id>/`.
-  - `/new` (alias `/clear`) mints a new ID, reported by a SessionStart hook.
+  - `/new` (alias `/clear`) mints a new ID, reported by a SessionStart hook. Shelbi deploys no hook to Grok workers (one brings up Grok's folder-trust question), so a relaunch after `/new` returns to the conversation from before it.
   - Tested with an API-key model, not a Grok login. [Sessions docs](https://docs.grok.com/build/features/sessions)
 - **Antigravity (`agy`) and Pi**: not checked. Keep `--continue` until someone checks their resume-by-ID support.
 
