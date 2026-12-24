@@ -18,6 +18,7 @@ use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::{IssueFile, OwnershipGate, WorkspaceState, ZenModeState};
 
 use crate::activity::{ActivityData, Event, SystemEvent, SystemKind, TaskCacheEntry, TaskMeta};
+use crate::agent_session::{AgentSessionInfo, Relaunch};
 use crate::board::{BoardOutcome, BoardProject, BoardRead, ClosedPage};
 use crate::changelog::{ChangelogAttachment, ChangelogData, ChangelogEntryView, ChangelogLink};
 use crate::command::EditItem;
@@ -207,6 +208,13 @@ fn board_read_round_trips() {
             next_alert_at: "2026-11-15T12:00:00Z".parse().unwrap(),
             workspace: Some("alpha".into()),
         }]),
+        sessions: Some(vec![AgentSessionInfo {
+            task_id: "t-1".into(),
+            workspace: "alpha".into(),
+            runner: shelbi_core::RunnerKind::Claude,
+            id: Some("7d2c6c1e".into()),
+            relaunch: Relaunch::Resumes,
+        }]),
         membership: None,
     };
     // The workflow's own form is its on-disk YAML shape, pinned by
@@ -241,6 +249,13 @@ fn board_read_round_trips() {
                 "started_at": "2026-11-15T10:00:00Z",
                 "next_alert_at": "2026-11-15T12:00:00Z",
                 "workspace": "alpha"
+            }],
+            "sessions": [{
+                "task_id": "t-1",
+                "workspace": "alpha",
+                "runner": "claude",
+                "id": "7d2c6c1e",
+                "relaunch": "resumes"
             }]
         }),
     );
@@ -256,8 +271,10 @@ fn board_read_round_trips() {
     assert_eq!(empty.workflows, Ok(vec![]));
     assert_eq!(empty.project_statuses, Ok(ProjectStatuses::default()));
     assert_eq!(empty.board, BoardOutcome::Cold { banner: None });
-    // A far machine that sends no estimates leaves the last-known ones.
+    // A far machine that sends no estimates or sessions leaves the last-known
+    // ones.
     assert_eq!(empty.estimates, None);
+    assert_eq!(empty.sessions, None);
     let project: BoardProject = serde_json::from_str("{}").unwrap();
     assert_eq!(project.ownership, OwnershipGate::FailClosed);
 
@@ -276,6 +293,7 @@ fn board_read_round_trips() {
         }),
         board: BoardOutcome::Failed("refresh failed: x".into()),
         estimates: None,
+        sessions: None,
         membership: None,
     };
     assert_round_trip(

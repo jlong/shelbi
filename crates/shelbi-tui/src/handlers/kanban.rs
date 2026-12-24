@@ -586,6 +586,7 @@ mod tests {
             project_statuses: Ok(shelbi_core::default_project_statuses()),
             board: BoardOutcome::Warm { banner: None, base_tasks: tasks },
             estimates: None,
+            sessions: None,
             membership: None,
         });
         app.tasks = app.input.tasks();
@@ -1034,6 +1035,7 @@ mod tests {
                 base_tasks: vec![a, b],
             },
             estimates: None,
+            sessions: None,
             membership: None,
         });
         let km = Keymaps::default();

@@ -32,6 +32,7 @@ pub(crate) mod opencode;
 pub(crate) mod codex_session;
 pub(crate) mod session_plan;
 pub use codex_session::report_thread as report_codex_thread;
+pub use session_plan::{read_board_with_sessions, working_sessions};
 pub use opencode::{
     LEGACY_OPENCODE_PLUGIN_REL, OPENCODE_CONFIG_REL, OPENCODE_DIR_REL, OPENCODE_INSTRUCTIONS_REL,
     OPENCODE_PLUGIN_ALIVE_REL, OPENCODE_PLUGIN_BEACON_WAIT, OPENCODE_PLUGIN_DIR_REL,
@@ -3234,8 +3235,8 @@ fn cancelled_launch(task_id: &str, workspace: &str) -> Error {
 ///   worker left them. It only *recreates* the worktree when it's missing
 ///   entirely (e.g. a prior teardown removed it), checking out the existing
 ///   task branch.
-/// - **Conversation resumed when the runner supports it.** A Claude runner
-///   relaunches on the conversation it had (`--resume <id>`, the id in the
+/// - **Conversation resumed when the runner supports it.** A Claude or Grok
+///   runner relaunches on the conversation it had (`--resume <id>`, the id in the
 ///   workspace's session ledger) and gets a short note instead of its task
 ///   again, as long as that conversation is still on the host (see
 ///   `workspace/session_plan.rs`). One from before Shelbi kept ids relaunches
@@ -3381,9 +3382,10 @@ fn relaunch_in_place(
     // pane that exits before its prompt.
     require_runner_available(&host, &runner)?;
 
-    // Prefer true conversation-resume: Claude's and Codex's own conversation by
-    // id, OpenCode's named session, `--continue`. Every other runner falls back
-    // to plain prompt re-injection (the agent reads its own prior work).
+    // Prefer true conversation-resume: Claude's, Grok's and Codex's own
+    // conversation by id, OpenCode's named session, `--continue`. Every other
+    // runner falls back to plain prompt re-injection (the agent reads its own
+    // prior work).
     let adapter = shelbi_agent::RunnerAdapter::for_spec(&runner);
     let slot = session_plan::Slot {
         project: &spec.project.name,
@@ -6919,9 +6921,9 @@ pub fn workspace_launch_command_with_layer(
     startup_prompt_rel: Option<&str>,
     opencode_config_rel: Option<&str>,
 ) -> String {
-    // Which conversation the pane runs. An id is Claude's alone here: OpenCode
-    // was given its session along with its title, and Codex its thread along
-    // with its folder ([`with_recorded_session`]).
+    // Which conversation the pane runs. An id is Claude's or Grok's here:
+    // OpenCode was given its session along with its title, and Codex its thread
+    // along with its folder ([`with_recorded_session`]).
     let runner_with_mode = shelbi_agent::with_permission_mode(runner, permissions_mode);
     let runner_resolved = match plan {
         SessionPlan::Fresh { id: Some(id) } => shelbi_agent::with_session_id(&runner_with_mode, id),

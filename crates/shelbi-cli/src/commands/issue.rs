@@ -1184,6 +1184,15 @@ fn show(project: &str, id: &str) -> Result<()> {
         );
     }
 
+    // Footer: the session its agent runs, while a slot holds the issue.
+    let occupancy = shelbi_state::BoardOccupancy::from_board(&project_yaml, vec![tf.clone()]);
+    for session in shelbi_orchestrator::workspace::working_sessions(&project_yaml, &occupancy) {
+        if !text.ends_with('\n') {
+            println!();
+        }
+        println!("→ session: {}", session.label());
+    }
+
     // Footer: the review entry point, with the URL the review browser opens
     // when the issue's workflow declares a review server.
     if let Some(line) = review_path_line(&tf.task, || {

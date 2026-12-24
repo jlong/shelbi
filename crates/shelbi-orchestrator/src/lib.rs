@@ -873,7 +873,7 @@ fn spawn_orchestrator_locked(
     // The state of the OpenCode session this launch reopens, or `None` for a
     // new one and for any other runner. Set and read like the plugin's.
     let reopened = std::cell::RefCell::new(None);
-    // A runner whose conversations Shelbi names gets the handoff in its first
+    // An orchestrator whose conversations Shelbi names gets the handoff in its first
     // prompt instead of its instructions: set by the deploy step once those are
     // in place, read by the spawn (see [`orchestrator_conversation`]).
     let names_conversations = orchestrator_conversation::names_conversations(runner_spec);
@@ -1015,7 +1015,7 @@ struct StagedForOrchestrator<'a> {
     /// after it is up instead of on the command line.
     reopened: bool,
     /// The conversation the launch runs in and the handoff its first prompt
-    /// carries, for a runner whose conversations Shelbi names.
+    /// carries, for an orchestrator whose conversations Shelbi names.
     conversation: Option<(&'a orchestrator_conversation::Conversation, Option<&'a str>)>,
 }
 

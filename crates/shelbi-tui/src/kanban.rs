@@ -34,6 +34,7 @@ use shelbi_app::board::{
     BoardInput, BoardRules, MoreRequest, LOADING_MORE_STATUS,
 };
 use shelbi_app::board_search::{BoardSearch, SearchWorker};
+use shelbi_app::agent_session::AgentSessionInfo;
 use shelbi_app::estimate::IssueEstimate;
 #[cfg(test)]
 use shelbi_app::board::resolve_task_status;
@@ -407,7 +408,7 @@ pub struct TaskPopover {
 /// [`KanbanApp::read_board_data`] (pure IO, safe on a background worker) and
 /// folded into the app by [`KanbanApp::apply_board_data`] on the UI thread. The
 /// read itself is shared with the desktop board
-/// ([`shelbi_app::board::read_open_board`]).
+/// ([`shelbi_orchestrator::workspace::read_board_with_sessions`]).
 pub(crate) type BoardData = shelbi_app::board::BoardRead;
 
 /// The on-demand terminal `done`/`canceled` page a refresh read, from
@@ -899,7 +900,7 @@ impl KanbanApp {
     /// list of its own. On a cold process with no index published yet the read
     /// returns `Cold` without blocking.
     pub(crate) fn read_board_data(project_name: &str) -> BoardData {
-        shelbi_app::board::read_open_board(project_name)
+        shelbi_orchestrator::workspace::read_board_with_sessions(project_name)
     }
 
     /// Read the first page of terminal `done`/`canceled` history for `project` —
@@ -3481,6 +3482,7 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
     let style = app.display_style();
     let owner = tf.as_ref().and_then(|tf| app.input.tracker_owner(tf));
     let estimate = tf.as_ref().and_then(|tf| app.input.estimate(&tf.task.id));
+    let session = tf.as_ref().and_then(|tf| app.input.agent_session(&tf.task.id)).cloned();
     let move_label = tf.as_ref().and_then(|tf| app.popover_move_label(tf));
     let reason = tf.as_ref().and_then(|tf| app.input.board_reason(&tf.task.id));
     let why_open = app.popover_why;
@@ -3493,6 +3495,7 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
         tf.as_ref(),
         owner.as_ref(),
         estimate.as_ref(),
+        session.as_ref(),
         reason.as_ref().map(|r| PopoverReason { reason: r, open: why_open }),
         &columns,
         &mut pop.scroll,
@@ -3510,8 +3513,9 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
 /// `tf` is the task to show (`None` renders the "issue no longer exists" stub);
 /// `owner` is its tracker ownership (`None` off a remote tracker, or where the
 /// caller has no gate); `estimate` its estimate while it has one (`None` where
-/// the caller has no board); `columns` resolves dependency labels; `scroll` is clamped against the wrapped
-/// body height in place. Returns where the pull-request row landed, when there
+/// the caller has no board); `session` what its agent runs, likewise; `columns`
+/// resolves dependency labels; `scroll` is clamped against the wrapped body
+/// height in place. Returns where the pull-request row landed, when there
 /// is one to open, for the caller's click map. `move_label` is the card's
 /// Move to Linear / Make local (`t`), where the caller offers it.
 #[allow(clippy::too_many_arguments)]
@@ -3521,6 +3525,7 @@ pub(crate) fn render_task_popover_into(
     tf: Option<&IssueFile>,
     owner: Option<&TrackerOwner>,
     estimate: Option<&IssueEstimate>,
+    session: Option<&AgentSessionInfo>,
     reason: Option<PopoverReason<'_>>,
     columns: &HashMap<String, Column>,
     scroll: &mut u16,
@@ -3530,7 +3535,7 @@ pub(crate) fn render_task_popover_into(
 ) -> Option<Rect> {
     let (header_lines, body_text, title) = match tf {
         Some(tf) => (
-            popover_header(tf, owner, estimate, reason, columns),
+            popover_header(tf, owner, estimate, session, reason, columns),
             // The title is in the frame: a first heading repeating it is left out.
             shelbi_app::board::body_without_title(&tf.task.title, &tf.body).to_string(),
             tf.task.title.clone(),
@@ -3676,6 +3681,7 @@ pub(crate) fn popover_header(
     tf: &IssueFile,
     owner: Option<&TrackerOwner>,
     estimate: Option<&IssueEstimate>,
+    session: Option<&AgentSessionInfo>,
     reason: Option<PopoverReason<'_>>,
     columns: &HashMap<String, Column>,
 ) -> Vec<Line<'static>> {
@@ -3732,6 +3738,15 @@ pub(crate) fn popover_header(
             Style::default()
         };
         lines.push(Line::from(vec![meta_label("estimate"), Span::styled(progress.label(), style)]));
+    }
+
+    // What its agent runs, while a slot holds the issue.
+    if let Some(session) = session {
+        lines.push(meta_row("session", &session.name()));
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat("session: ".len())),
+            Span::styled(session.relaunch.label(), Style::default().fg(palette().ansi_dark_gray)),
+        ]));
     }
 
     if let Some(pr) = shelbi_app::board::task_pr(task) {
@@ -4066,6 +4081,7 @@ mod tests {
                 base_tasks,
             },
             estimates: None,
+            sessions: None,
             membership: None,
         }
     }
@@ -4596,19 +4612,54 @@ mod tests {
     fn the_task_sheet_shows_the_estimate_while_the_issue_has_one() {
         let tf = task_file("a", Column::from_status_id("in-progress"), 0, "2026-06-20T10:00:00Z");
         let est = shelbi_app::estimate::IssueEstimate::from(&estimate_from("a", 120, 72));
-        let header = popover_header(&tf, None, Some(&est), None, &HashMap::new());
+        let header = popover_header(&tf, None, Some(&est), None, None, &HashMap::new());
         let row = header.iter().map(line_text).find(|l| l.starts_with("estimate: ")).expect("estimate row");
         assert!(row.starts_with("estimate: 2h · 1h 1"), "{row}");
         assert!(row.ends_with("%)"), "{row}");
 
         let late = shelbi_app::estimate::IssueEstimate::from(&estimate_from("a", 120, 150));
-        let header = popover_header(&tf, None, Some(&late), None, &HashMap::new());
+        let header = popover_header(&tf, None, Some(&late), None, None, &HashMap::new());
         let line = header.iter().find(|l| line_text(l).starts_with("estimate: ")).unwrap();
         assert!(line_text(line).ends_with("elapsed (overdue)"), "{}", line_text(line));
         assert_eq!(line.spans[1].style.fg, Some(palette().ansi_yellow));
 
-        let header = popover_header(&tf, None, None, None, &HashMap::new());
+        let header = popover_header(&tf, None, None, None, None, &HashMap::new());
         assert!(!header.iter().any(|l| line_text(l).starts_with("estimate: ")));
+    }
+
+    #[test]
+    fn the_task_sheet_shows_the_session_its_agent_runs() {
+        use shelbi_app::agent_session::Relaunch;
+        let mut app = KanbanApp::new("demo");
+        let mut data = warm_board(vec![
+            task_file("a", Column::from_status_id("in-progress"), 0, "2026-06-20T10:00:00Z"),
+            task_file("b", Column::from_status_id("in-progress"), 1, "2026-06-20T10:00:00Z"),
+        ]);
+        data.sessions = Some(vec![AgentSessionInfo {
+            task_id: "a".into(),
+            workspace: "alpha".into(),
+            runner: shelbi_core::RunnerKind::Claude,
+            id: Some("7d2c6c1e-0f1a-4b2c-8d3e-4f5a6b7c8d9e".into()),
+            relaunch: Relaunch::Resumes,
+        }]);
+        app.apply_board_data(data);
+
+        // Whole on an 80-column terminal.
+        let mut shown = |id: &str| {
+            app.popover = Some(TaskPopover { task_id: id.into(), scroll: 0, pr_row: None });
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 40)).unwrap();
+            terminal.draw(|f| render_popover(f, &mut app, f.area())).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let a = shown("a");
+        assert!(a.contains("session: Claude Code 7d2c6c1e-0f1a-4b2c-8d3e-4f5a6b7c8d9e"), "{a}");
+        assert!(a.contains("resumes on relaunch"), "{a}");
+        let b = shown("b");
+        assert!(!b.contains("session: "), "{b}");
     }
 
     #[test]
@@ -4632,13 +4683,13 @@ mod tests {
         assert!(matches!(why.outcome, WhyOutcome::Held { .. }));
         let reason = shelbi_app::view::BoardReason::from_why(&why);
 
-        let closed = popover_header(&tf, None, None, Some(PopoverReason { reason: &reason, open: false }), &HashMap::new());
+        let closed = popover_header(&tf, None, None, None, Some(PopoverReason { reason: &reason, open: false }), &HashMap::new());
         let texts: Vec<String> = closed.iter().map(line_text).collect();
         assert_eq!(texts[1], "board: Held: no longer matches, kept while alpha is working on it");
         assert_eq!(closed[1].spans[1].style.fg, Some(palette().ansi_yellow), "held reads as a warning");
         assert!(!texts.iter().any(|t| t.contains("assignee is me")));
 
-        let open = popover_header(&tf, None, None, Some(PopoverReason { reason: &reason, open: true }), &HashMap::new());
+        let open = popover_header(&tf, None, None, None, Some(PopoverReason { reason: &reason, open: true }), &HashMap::new());
         let texts: Vec<String> = open.iter().map(line_text).collect();
         assert!(
             texts.iter().any(|t| t.contains("✗ My work") && t.contains("assignee is me") && t.ends_with("✗ (bob)")),
@@ -4657,6 +4708,7 @@ mod tests {
                     f,
                     f.area(),
                     Some(tf),
+                    None,
                     None,
                     None,
                     None,

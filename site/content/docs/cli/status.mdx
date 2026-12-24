@@ -61,10 +61,17 @@ Get a quick human read on the board:
 shelbi status
 # board: 2 backlog / 0 ready / 4 active / 0 handoff / 0 done
 # workspaces: 5 idle, 4 busy
+#   alpha: fix-login, Claude Code 7d2c6c1e-0f1a-4b2c-8d3e-4f5a6b7c8d9e · resumes on relaunch
+#   bravo: add-search, Codex 01a2a826-8d3b-7531-a3d4-bf5cfec2f307 · resumes on relaunch
 # zen: on
 # handoff: none
 # daemon: 0.11.0; cli: 0.11.0 (match)
 ```
+
+Under `workspaces:`, each workspace at work gets a line with its issue, the ID of
+the session its agent runs, and
+[what the next relaunch does with it](/docs/cli/issue#show). `--full` lists them
+under `sessions:` in `## Workspaces`.
 
 Extra `github:`, `disk:`, `session:`, and `review: <task> — no PR` lines appear
 only when they apply.

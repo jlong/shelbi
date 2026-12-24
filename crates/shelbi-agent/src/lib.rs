@@ -1243,9 +1243,11 @@ impl RunnerAdapter {
 
     /// Whether Shelbi names the conversations of this runner itself, with a
     /// UUID ([`with_session_id`]), and brings one back by that id
-    /// ([`with_resume_id`]).
+    /// ([`with_resume_id`]). Grok takes the same two flags as Claude, but opens
+    /// a session picker and waits when it doesn't have the id, so look for the
+    /// conversation before a resume.
     pub fn mints_session_ids(self) -> bool {
-        self.kind == RunnerKind::Claude
+        matches!(self.kind, RunnerKind::Claude | RunnerKind::Grok)
     }
 
     /// Whether this runner names its conversations itself, and Shelbi reads the
@@ -1289,8 +1291,8 @@ pub fn with_permission_mode(spec: &AgentRunnerSpec, mode: Option<&str>) -> Agent
 /// up mid-thought with its full prior context — the session transcript lives
 /// under the user's `~/.claude/` and survives a killed agent session or a
 /// recreated worktree (the cwd path is stable). It is the wrong conversation
-/// when anything else has run in that folder since, so a Claude worker is
-/// brought back by id ([`with_resume_id`]) and this is only for a session
+/// when anything else has run in that folder since, so a Claude or Grok worker
+/// is brought back by id ([`with_resume_id`]) and this is only for a session
 /// Shelbi has no id for.
 ///
 /// Non-claude runners and `resume == false` return the spec unchanged.
@@ -1310,8 +1312,10 @@ pub fn picks_own_session(spec: &AgentRunnerSpec) -> bool {
         return spec.flags.first().is_some_and(|f| !f.starts_with('-'))
             || spec.flags.iter().any(|f| f == "resume" || f == "fork");
     }
+    // Grok's short `--session-id`. Elsewhere `-s` is something else.
+    let short_id = RunnerAdapter::for_spec(spec).is_grok();
     spec.flags.iter().any(|f| {
-        matches!(
+        (short_id && f == "-s") || matches!(
             f.as_str(),
             "--continue" | "-c" | "--resume" | "-r" | "--conversation" | "--session" | "--session-id"
         ) || f.starts_with("--resume=")
@@ -1322,8 +1326,8 @@ pub fn picks_own_session(spec: &AgentRunnerSpec) -> bool {
 }
 
 /// Return a copy of `spec` that starts a new conversation named `id`
-/// (`claude --session-id <id>`). Unchanged for a runner Shelbi doesn't name
-/// conversations for, or one whose flags pick their own.
+/// (`claude --session-id <id>`; Grok's flag is the same). Unchanged for a runner
+/// Shelbi doesn't name conversations for, or one whose flags pick their own.
 pub fn with_session_id(spec: &AgentRunnerSpec, id: &str) -> AgentRunnerSpec {
     with_named_session(spec, "--session-id", id)
 }
@@ -2055,13 +2059,15 @@ mod tests {
     }
 
     #[test]
-    fn a_named_session_is_claudes_alone_and_never_beside_the_users_own_choice() {
+    fn a_named_session_is_claudes_or_groks_and_never_beside_the_users_own_choice() {
         for (named, flag) in [
             (with_session_id as fn(&AgentRunnerSpec, &str) -> AgentRunnerSpec, "--session-id"),
             (with_resume_id, "--resume"),
         ] {
-            assert_eq!(named(&runner("claude"), "7d2c").flags, vec![flag.to_string(), "7d2c".into()]);
-            for other in ["codex", "grok", "agy", "pi", "opencode", "aider"] {
+            for own in ["claude", "grok"] {
+                assert_eq!(named(&runner(own), "7d2c").flags, vec![flag.to_string(), "7d2c".into()]);
+            }
+            for other in ["codex", "agy", "pi", "opencode", "aider"] {
                 assert_eq!(named(&runner(other), "7d2c"), runner(other));
             }
             for pinned in ["--continue", "-c", "--resume=x", "--session-id=x"] {
@@ -2097,6 +2103,8 @@ mod tests {
         }
         same(runner("claude"));
         assert!(!picks_own_session(&codex), "`-c` is a config value here");
+        let sandboxed = AgentRunnerSpec { flags: vec!["-s".into(), "workspace-write".into()], ..runner("codex") };
+        assert!(!picks_own_session(&sandboxed), "`-s` is the sandbox here, and Grok's `--session-id`");
     }
 
     #[test]
@@ -2946,6 +2954,19 @@ mod tests {
         }
         let scoped = AgentRunnerSpec { flags: vec!["--deny".into(), "Edit(src/**)".into()], ..runner("grok") };
         assert_eq!(with_edits_denied(&scoped, true).unwrap().flags, vec!["--deny", "Edit(src/**)", "--deny", "Edit"]);
+    }
+
+    #[test]
+    fn grok_names_a_conversation_and_comes_back_to_it_as_claude_does() {
+        let spec = with_permission_mode(&with_model(&runner("grok"), Some("grok-4.7")), Some("auto"));
+        let line = |spec| launch_command(&spec);
+        assert_eq!(line(with_session_id(&spec, "7d2c")), "grok --model grok-4.7 --permission-mode auto --session-id 7d2c");
+        assert_eq!(line(with_resume_id(&spec, "7d2c")), "grok --model grok-4.7 --permission-mode auto --resume 7d2c");
+        // The user's own flags pick the conversation, in either spelling.
+        for own in ["-r", "-s", "-c", "--resume=mine"] {
+            let spec = AgentRunnerSpec { flags: vec![own.into()], ..runner("grok") };
+            assert_eq!(with_resume_id(&spec, "7d2c"), spec, "{own}");
+        }
     }
 
     /// Antigravity: a `write_file(*)` deny rule through `--settings` (deny

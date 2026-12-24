@@ -183,8 +183,21 @@ Print an issue's frontmatter and body, plus the resolved status of each
 estimate and time elapsed. An issue that lives in the connected tracker also
 gets a line naming it there, such as `→ id: tpw  linear: ENG-482 <url>`. An
 issue with a [review entry point](/docs/concepts/review-workspaces#the-review-entry-point)
-gets `→ review path: /about (opens http://localhost:4101/about)`. The
-same view the orchestrator reads before deciding whether an issue is ready to
+gets `→ review path: /about (opens http://localhost:4101/about)`. While a
+workspace holds the issue, a line gives the ID of the session its agent runs and
+what the next relaunch does with it, such as
+`→ session: Claude Code 7d2c6c1e-0f1a-4b2c-8d3e-4f5a6b7c8d9e · resumes on relaunch`:
+
+- `resumes on relaunch`: that conversation comes back, by its ID.
+- `continues the newest conversation on relaunch`: Shelbi has no ID for it, so the
+  runner continues the newest conversation in the worktree.
+- `starts over on relaunch`: a new conversation starts with the issue prompt. This
+  is so for a review workspace, after the runner or the machine changed, for a
+  Codex conversation Shelbi hasn't found yet, and for a runner Shelbi can't resume.
+
+Shelbi doesn't ask the workspace's machine for this line, so a conversation that
+was deleted there still shows as resuming. The same
+view the orchestrator reads before deciding whether an issue is ready to
 dispatch.
 
 ## why
@@ -402,20 +415,20 @@ in-flight state:
 2. The runner session is recreated or reclaimed: a killed session is stood back
    up, and a stale or wedged one (the duplicate-session case) is torn down
    before the fresh session comes up.
-3. For a **claude** runner the session relaunches in the conversation the issue
+3. For a **claude** or **grok** runner the session relaunches in the conversation the issue
    had on that workspace (`--resume <id>`), even when other issues have run there
-   since, and gets a short note that it was restarted. Shelbi names each Claude
+   since, and gets a short note that it was restarted. Shelbi names each
    conversation when it starts one and looks for it on the workspace's machine
-   first. If Claude has deleted it, or won't open it, the worker starts a new
-   conversation with the issue prompt. A conversation from before Shelbi kept these ids comes back with
-   `--continue`. [`events.log`](/docs/concepts/events-log#agent-sessions) says
+   first. If it's gone, or Claude won't open it, the worker starts a new
+   conversation with the issue prompt. A conversation from before Shelbi kept
+   these ids comes back with `--continue`. [`events.log`](/docs/concepts/events-log#agent-sessions) says
    which one happened.
    A **codex** runner comes back in its own conversation the same way
    (`codex resume <id>`). Codex names its conversations itself, so Shelbi finds
    the worker's among the ones Codex saved, by the prompt it was started with. A
    `codex` you run yourself in the worktree is never taken for it. If Shelbi
    didn't find one, the worker starts a new conversation with the issue prompt.
-   A **grok**, **agy** or **pi** runner relaunches with `--continue` too (see
+   An **agy** or **pi** runner always relaunches with `--continue` (see
    [Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi#launch-and-resume)). An
    **opencode** runner reopens the exact session Shelbi started it on
    (`--session <id>`), never another session in the worktree. Other runners fall

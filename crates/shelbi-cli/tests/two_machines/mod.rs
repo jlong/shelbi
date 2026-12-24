@@ -42,6 +42,19 @@ done
 exec /usr/bin/env -i HOME="$FAR_HOME" SHELBI_HOME="$FAR_HOME" SHELL=/bin/sh PATH="$PATH" TMPDIR="$TMPDIR" /bin/sh -c "$*"
 "#;
 
+/// `$SHELL` on the hub: `-lc <command>` runs it, and with nothing to run it
+/// prints its environment.
+pub const LOGIN_SHELL: &str = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -*c) exec /bin/sh -c "$2" ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+exec env
+"#;
+
 const STATUSES: &str = "statuses:\n\
     \x20 - { id: backlog, name: Backlog, category: backlog }\n\
     \x20 - { id: todo, name: Todo, category: ready }\n\

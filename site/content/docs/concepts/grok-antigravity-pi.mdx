@@ -55,7 +55,7 @@ install and sign in to Grok, Antigravity or Pi with the CLI's own instructions.
 | Permission modes | `--permission-mode <mode>` | `--mode`, or `--dangerously-skip-permissions` | `--tools`, or `--approve` for full access |
 | No-edit posture | `--deny Edit` | `--settings` with a `write_file(*)` deny rule | `--exclude-tools edit,write` |
 | First prompt | positional argument | `--prompt-interactive <prompt>` | positional argument |
-| Resume | `--continue` | `--continue` | `--continue` |
+| Resume | `--resume <id>` | `--continue` | `--continue` |
 | Messages from the orchestrator | polled | polled | polled |
 | As orchestrator | polls the event feed | polls the event feed | polls the event feed |
 
@@ -178,13 +178,25 @@ its interactive UI with that prompt. Shelbi also stages the agent's skills in
 the worktree's `.claude/skills/` and `.agents/skills/`, but it doesn't point
 these CLIs at them.
 
-[`shelbi issue resume`](/docs/cli/issue) relaunches the worker with
-`--continue`, so the CLI picks up its previous conversation in the worktree. So
-does a relaunch after a crash or a quit. If the CLI exits with an error in its
-first few seconds, Shelbi starts it once more without `--continue`.
-Shelbi skips it when the runner's `flags` already name a conversation
-(`--continue`, `-c`, `--resume`, `-r`, `--conversation`, `--session` or
-`--session-id`).
+[`shelbi issue resume`](/docs/cli/issue#resume), or a relaunch after a crash or a
+quit, brings the worker back in its conversation:
+
+- **Grok** starts each new conversation under an ID Shelbi chose
+  (`--session-id <uuid>`) and comes back to that one with `--resume <uuid>`, even
+  when other issues have run in the worktree since. Shelbi looks for the
+  conversation in `$GROK_HOME` (or `~/.grok`) on the workspace's machine first,
+  because Grok opens a session picker for an ID it doesn't have. If it's gone, the
+  worker starts a new one with the issue prompt. Shelbi has no hook in Grok that
+  would tell it about a `/new`, so after one, a relaunch returns to the
+  conversation from before it.
+- **Antigravity** and **Pi** relaunch with `--continue`, which picks up the newest
+  conversation in the worktree. So does a Grok conversation from before Shelbi
+  kept these IDs. If the CLI exits with an error in its first few seconds, Shelbi
+  starts it once more without `--continue`.
+
+Shelbi adds neither flag when the runner's `flags` already name a conversation
+(`--continue`, `-c`, `--resume`, `-r`, `--conversation`, `--session`,
+`--session-id`, or Grok's `-s`).
 
 ## What these runners can't do yet
 

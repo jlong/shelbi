@@ -63,8 +63,10 @@ fn recorded() -> OrchestratorSession {
 fn only_claude_orchestrators_are_named_and_not_when_the_user_names_one() {
     assert!(names_conversations(&runner("claude", &[])));
     assert!(!names_conversations(&runner("claude", &["--continue"])));
-    assert!(!names_conversations(&runner("codex", &[])));
-    assert!(!names_conversations(&runner("opencode", &[])));
+    // Grok's workers are named, its orchestrator isn't.
+    for other in ["codex", "opencode", "grok", "agy", "pi"] {
+        assert!(!names_conversations(&runner(other, &[])), "{other}");
+    }
 }
 
 #[test]

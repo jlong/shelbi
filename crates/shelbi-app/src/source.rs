@@ -774,6 +774,7 @@ pub mod null {
                 project_statuses: Err(NOTHING.into()),
                 board: BoardOutcome::Cold { banner: None },
                 estimates: None,
+                sessions: None,
                 membership: None,
             }
         }

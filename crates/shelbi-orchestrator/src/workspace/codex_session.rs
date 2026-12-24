@@ -29,7 +29,7 @@ use serde_json::Value;
 use shelbi_core::{Error, Host, Machine, Project, Result, RunnerKind, WorkspaceSpec};
 use shelbi_state::{AgentSession, ResumeReason};
 
-use super::session_plan::{Conversation, Ran, Slot, AGENT_SESSION_REL};
+use super::session_plan::{left_behind, Conversation, Ran, Slot, AGENT_SESSION_REL};
 use super::WORKTREE_STARTUP_PROMPT_REL;
 
 /// The source a `shelbi` command run by Codex gives in [`AGENT_SESSION_REL`].
@@ -272,8 +272,8 @@ pub(super) fn plan_resume(slot: &Slot<'_>, why: ResumeReason) -> Result<Conversa
         _ => ledger.tasks.remove(slot.task),
     };
     let Some(session) = session else { return Ok(Conversation::Lost("no-id")) };
-    if let Some(moved) = slot.moved(&session, RunnerKind::Codex) {
-        return Ok(moved);
+    if let Some(why) = left_behind(&session, RunnerKind::Codex, slot.workspace) {
+        return Ok(Conversation::Lost(why));
     }
 
     // The prompt on disk is the last launch's.

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use shelbi_core::Host;
 use shelbi_orchestrator::session_backend::{backend, SessionBackend, SessionTarget};
-use two_machines::{ok, wait_for, Machines};
+use two_machines::{ok, wait_for, Machines, LOGIN_SHELL};
 
 /// Claude Code, as far as an orchestrator's conversations go. Each is a file in
 /// its home that it adds every prompt to, beside the instructions it was started
@@ -77,17 +77,6 @@ while (sysread(STDIN, $in, 65536, length $in)) {
     draw();
   }
 }
-"#;
-
-const LOGIN_SHELL: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -*c) exec /bin/sh -c "$2" ;;
-    -*) shift ;;
-    *) break ;;
-  esac
-done
-exec env
 "#;
 
 const RESTARTED: &str = "Shelbi restarted you";

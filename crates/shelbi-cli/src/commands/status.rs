@@ -136,6 +136,9 @@ fn print_summary(project: &str) -> Result<()> {
     );
 
     println!("workspaces: {}", workspace_counts(project)?.summary_line());
+    for line in session_lines(project) {
+        println!("  {line}");
+    }
 
     let zen = zen_snapshot(project)?;
     println!("zen: {}", zen.summary_line());
@@ -183,6 +186,21 @@ fn print_summary(project: &str) -> Result<()> {
 fn session_lost_line() -> Option<String> {
     shelbi_state::read_session_lost()
         .map(|r| format!("session: ⚠ {}", r.banner()))
+}
+
+/// The session each slot at work runs, and whether its next relaunch brings it
+/// back: `alpha: fix-login, Claude Code 7d2c6c1e-… · resumes on relaunch`. In
+/// the project's order of workspaces; best-effort, like the other lines here.
+fn session_lines(project: &str) -> Vec<String> {
+    let Ok(p) = shelbi_state::load_project(project) else {
+        return Vec::new();
+    };
+    let Ok(occupancy) = shelbi_state::BoardOccupancy::read(&p) else {
+        return Vec::new();
+    };
+    let mut sessions = shelbi_orchestrator::workspace::working_sessions(&p, &occupancy);
+    sessions.sort_by_key(|s| p.workspaces.iter().position(|w| w.name == s.workspace));
+    sessions.iter().map(|s| format!("{}: {}, {}", s.workspace, s.task_id, s.label())).collect()
 }
 
 fn disk_warning_line(project: &str) -> Option<String> {
@@ -282,6 +300,13 @@ fn print_full(project: &str) -> Result<()> {
     println!("## Workspaces");
     println!();
     super::workspace::print_workspaces(project)?;
+    let sessions = session_lines(project);
+    if !sessions.is_empty() {
+        println!("\nsessions:");
+        for line in sessions {
+            println!("  {line}");
+        }
+    }
     print_orchestrator_integration(project)?;
 
     println!();
