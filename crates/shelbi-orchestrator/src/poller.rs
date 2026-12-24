@@ -5523,7 +5523,7 @@ fn decide(
             state: new_state,
             last_transition,
             last_seen: now,
-            opencode_session: None,
+            agent_session: None,
             pause: None,
         },
     }
@@ -10283,7 +10283,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             state,
             last_transition: Utc::now(),
             last_seen: Utc::now(),
-            opencode_session: None,
+            agent_session: None,
             pause: None,
         };
         save_workspace_status(&project.name, &status(WorkspaceState::Serving, "t")).unwrap();
@@ -10308,6 +10308,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
     /// a cap.
     #[test]
     fn a_done_tasks_opencode_sessions_are_archived_once() {
+        use shelbi_core::RunnerKind;
+
         use crate::opencode_sessions::{archive_done_sessions, ArchiveOutcome, SessionArchiver, MAX_ARCHIVE_ATTEMPTS};
         struct Fake {
             calls: std::sync::Mutex<Vec<(String, String)>>,
@@ -10331,21 +10333,38 @@ Auto mode works better when it knows your environment. Takes about a minute.
         let home = ReviewSlotHome::new();
         let project = home.project();
         save_review_task(&project, "landed", Column::done());
+        save_review_task(&project, "switched", Column::done());
         save_review_task(&project, "busy", Column::in_progress());
         // `landed` was started fresh twice (two sessions), `busy` once.
-        shelbi_state::begin_opencode_session(&project.name, "alpha", "landed", false, "opencode").unwrap();
-        shelbi_state::begin_opencode_session(&project.name, "alpha", "landed", false, "opencode").unwrap();
-        shelbi_state::begin_opencode_session(&project.name, "alpha", "busy", false, "opencode").unwrap();
+        let launch = |task: &str, runner: RunnerKind| {
+            let launch = shelbi_state::SessionLaunch {
+                runner,
+                command: runner.as_str(),
+                machine: "hub",
+                cwd: std::path::Path::new("/wt"),
+                resume: false,
+            };
+            shelbi_state::begin_agent_session(&project.name, "alpha", task, &launch).unwrap();
+        };
+        launch("landed", RunnerKind::OpenCode);
+        launch("landed", RunnerKind::OpenCode);
+        launch("busy", RunnerKind::OpenCode);
+        // `switched` moved from OpenCode to Claude before it was done.
+        launch("switched", RunnerKind::OpenCode);
+        launch("switched", RunnerKind::Claude);
 
         let live = fake(false);
         archive_done_sessions(&project, &live);
-        let landed: Vec<_> = (0..2)
-            .map(|g| ("opencode".to_string(), shelbi_core::opencode_session_id(&project.name, "alpha", "landed", g)))
-            .collect();
-        assert_eq!(*live.calls.lock().unwrap(), landed, "both of the done task's sessions, none of the busy one's");
-        let ledger = shelbi_state::load_opencode_sessions(&project.name, "alpha").unwrap();
+        let archived: Vec<_> = [("landed", 0), ("landed", 1), ("switched", 0)]
+            .map(|(task, g)| {
+                ("opencode".to_string(), shelbi_core::opencode_session_id(&project.name, "alpha", task, g))
+            })
+            .to_vec();
+        assert_eq!(*live.calls.lock().unwrap(), archived, "every session of the done tasks, none of the busy one's");
+        let ledger = shelbi_state::load_agent_sessions(&project.name, "alpha").unwrap();
         assert!(ledger.tasks["landed"].archived);
         assert!(!ledger.tasks["busy"].archived);
+        assert!(ledger.earlier["switched"][0].archived);
 
         // Already archived: the next pass leaves it alone.
         let again = fake(false);
@@ -10357,7 +10376,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
         for _ in 0..MAX_ARCHIVE_ATTEMPTS + 2 {
             archive_done_sessions(&project, &fake(true));
         }
-        let ledger = shelbi_state::load_opencode_sessions(&project.name, "alpha").unwrap();
+        let ledger = shelbi_state::load_agent_sessions(&project.name, "alpha").unwrap();
         assert!(!ledger.tasks["busy"].archived);
         assert_eq!(ledger.tasks["busy"].archive_attempts, MAX_ARCHIVE_ATTEMPTS);
     }

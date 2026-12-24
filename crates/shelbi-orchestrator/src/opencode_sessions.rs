@@ -1,8 +1,8 @@
 //! Archiving Shelbi's OpenCode sessions once their task is done.
 //!
 //! Every OpenCode pane Shelbi launches runs on a session Shelbi names
-//! (`--session <id>`, recorded in the workspace's OpenCode ledger, see
-//! [`shelbi_state::opencode_sessions`]). Those sessions live in the user's own
+//! (`--session <id>`, recorded in the workspace's session ledger, see
+//! [`shelbi_state::agent_sessions`]). Those sessions live in the user's own
 //! OpenCode history, titled `Shelbi · <workspace> · <task>`. Once the task
 //! reaches a done status, this pass archives them (never deletes): they drop
 //! out of OpenCode's session lists but stay restorable.
@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use shelbi_core::{Host, Project, StatusCategory};
+use shelbi_core::{Host, Project, RunnerKind, StatusCategory};
 
 /// How often the pass looks for done tasks with unarchived sessions.
 const ARCHIVE_CADENCE: Duration = Duration::from_secs(60);
@@ -97,12 +97,12 @@ pub(crate) fn maybe_archive_done_sessions(project: &Project, next_due: &mut Opti
 pub(crate) fn archive_done_sessions(project: &Project, archiver: &dyn SessionArchiver) {
     let mut pending = Vec::new();
     for workspace in &project.workspaces {
-        let Ok(ledger) = shelbi_state::load_opencode_sessions(&project.name, &workspace.name) else {
+        let Ok(ledger) = shelbi_state::load_agent_sessions(&project.name, &workspace.name) else {
             continue;
         };
-        for (task, session) in ledger.tasks {
+        for (task, session) in ledger.opencode_sessions() {
             if !session.archived && session.archive_attempts < MAX_ARCHIVE_ATTEMPTS {
-                pending.push((workspace, task, session));
+                pending.push((workspace, task.to_string(), session.clone()));
             }
         }
     }
@@ -127,22 +127,22 @@ pub(crate) fn archive_done_sessions(project: &Project, archiver: &dyn SessionArc
             continue;
         };
         let host = machine.host();
-        let ids = session.all_ids(&project.name, &workspace.name, &task);
+        let ids = session.opencode_ids(&project.name, &workspace.name, &task);
         let failure = ids.iter().find_map(|id| match archiver.archive(&host, &session.command, id) {
             ArchiveOutcome::Archived | ArchiveOutcome::Missing => None,
             ArchiveOutcome::Failed(why) => Some(why),
         });
-        let recorded = shelbi_state::update_opencode_sessions(&project.name, &workspace.name, |ledger| {
+        let recorded = shelbi_state::update_agent_sessions(&project.name, &workspace.name, |ledger| {
             // A launch since the read above owns the entry now: leave it to
             // the next pass.
-            let Some(entry) = ledger.tasks.get_mut(&task).filter(|e| e.generation == session.generation) else {
-                return (false, ());
+            let entry = ledger.session_mut(&task, RunnerKind::OpenCode);
+            let Some(entry) = entry.filter(|e| e.generation == session.generation) else {
+                return;
             };
             match &failure {
                 None => entry.archived = true,
                 Some(_) => entry.archive_attempts += 1,
             }
-            (true, ())
         });
         if let Err(e) = recorded {
             tracing::warn!(workspace = %workspace.name, task = %task, error = %e, "recording OpenCode archive failed");

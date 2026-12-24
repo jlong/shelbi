@@ -534,12 +534,14 @@ pub struct WorkspaceStatus {
     /// When the marker was most recently observed (any state). Bumped on
     /// every successful poll regardless of transition.
     pub last_seen: DateTime<Utc>,
-    /// The OpenCode session (`opencode --session <id>`) the slot's pane runs
-    /// for `current_task`. Written by [`save_workspace_status`] from the
-    /// workspace's OpenCode ledger ([`crate::opencode_sessions`]), whatever
-    /// the caller set, so a poll that rebuilds the status keeps it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opencode_session: Option<String>,
+    /// The harness's own id for the session the slot's pane runs for
+    /// `current_task`, when Shelbi knows it. Written by
+    /// [`save_workspace_status`] from the workspace's session ledger
+    /// ([`crate::agent_sessions`]), whatever the caller set, so a poll that
+    /// rebuilds the status keeps it. Reads the `opencode_session` key of
+    /// earlier releases.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "opencode_session")]
+    pub agent_session: Option<String>,
     /// What a [`WorkspaceState::Paused`] slot read on its pane when the poller
     /// recorded the pause: which limit stopped the runner and when it resets.
     /// Only the usage-limit pause the poller reads off a Claude pane sets it;
@@ -576,7 +578,7 @@ pub fn save_workspace_status(project: &str, status: &WorkspaceStatus) -> Result<
         ensure_dir(parent)?;
     }
     let status = WorkspaceStatus {
-        opencode_session: crate::current_opencode_session(
+        agent_session: crate::current_agent_session(
             project,
             &status.workspace,
             status.current_task.as_deref(),
@@ -943,7 +945,7 @@ mod tests {
             state: WorkspaceState::Working,
             last_transition: now,
             last_seen: now,
-            opencode_session: None,
+            agent_session: None,
             pause: None,
         };
         save_workspace_status("demo", &status).unwrap();
@@ -977,7 +979,7 @@ mod tests {
             state: WorkspaceState::Working,
             last_transition: now,
             last_seen: now,
-            opencode_session: None,
+            agent_session: None,
             pause: None,
         })
         .unwrap();
@@ -1032,7 +1034,7 @@ mod tests {
             state,
             last_transition: Utc::now(),
             last_seen: Utc::now(),
-            opencode_session: None,
+            agent_session: None,
             pause: None,
         };
         save_workspace_status("app", &status("app-task", WorkspaceState::Serving)).unwrap();

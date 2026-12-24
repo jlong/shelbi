@@ -21,6 +21,7 @@ use shelbi_core::{
 };
 
 mod agent_workspaces;
+pub mod agent_sessions;
 pub mod awareness;
 mod awareness_variants;
 pub mod board_index;
@@ -55,7 +56,6 @@ mod issue_cache;
 pub mod machine_state;
 pub mod migration;
 pub mod occupancy;
-pub mod opencode_sessions;
 pub mod orchestrator_setup;
 pub mod ownership;
 pub mod issue_rules;
@@ -305,9 +305,10 @@ pub use event_log::{
     GITHUB_MERGE_RECONCILE_CAUSE, ISSUE_ADOPTION_CAUSE, ORCH_EVENT_CALLBACK_SOCK_ENV,
     READY_MARKER_HANDOFF_ALIASES, READY_MARKER_HANDOFF_CAUSE,
 };
-pub use opencode_sessions::{
-    begin_opencode_session, current_opencode_session, end_opencode_session, load_opencode_sessions,
-    opencode_sessions_path, update_opencode_sessions, OpenCodeSessions, OpenCodeTaskSession,
+pub use agent_sessions::{
+    agent_sessions_path, begin_agent_session, current_agent_session, load_agent_sessions,
+    load_orchestrator_session, orchestrator_session_path, update_agent_sessions, update_orchestrator_session,
+    AgentSession, AgentSessions, IdSource, OrchestratorSession, SessionLaunch, SessionPlan,
 };
 pub use runner_state::{
     clear_runner_state, read_runner_state, runner_state_path, sanitize_runner_reason,
