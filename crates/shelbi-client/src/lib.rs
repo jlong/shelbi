@@ -65,7 +65,7 @@ pub use discovery::{
 pub use error::ClientError;
 pub use reader::SessionEvent;
 pub use relay::{
-    put_file, serve_relay, serve_relay_with, PaneHandler, QueryHandler, QueryStream, RelayChannel, RelayServices,
+    link_lost, put_file, serve_relay, serve_relay_with, PaneHandler, QueryHandler, QueryStream, RelayChannel, RelayServices,
     RelayStream, SessionOpener,
 };
 pub use snapshot::{snapshot, Snapshot, SnapshotSource};

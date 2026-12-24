@@ -157,10 +157,16 @@ impl RelayHandle {
         }
     }
 
+    /// Whether `e`, from an operation on this relay, says the relay itself is
+    /// down ([`shelbi_client::link_lost`]).
+    fn lost(&self, e: &ClientError) -> bool {
+        shelbi_client::link_lost(e, self.reachable().then(|| self.channel.silent_for()))
+    }
+
     /// `e` from an operation on this relay, with the relay's reason when the
     /// relay itself is what failed.
     fn op_error(&self, e: ClientError) -> OpError {
-        if channel_down(&e) {
+        if self.lost(&e) {
             OpError::Unreachable(self.failure())
         } else {
             OpError::Client(e)
@@ -544,17 +550,6 @@ impl std::fmt::Display for OpError {
     }
 }
 
-/// Whether `e` says the relay channel itself is down. A broken pipe is the
-/// same news, when an `ssh` that exited at once is written to before its
-/// output is seen to end.
-fn channel_down(e: &ClientError) -> bool {
-    match e {
-        ClientError::RelayUnreachable => true,
-        ClientError::Io(e) => e.kind() == std::io::ErrorKind::BrokenPipe,
-        _ => false,
-    }
-}
-
 /// Run `f` against a reachable relay for `host`, reconnecting once if the
 /// channel turns out to be dead — the SSH-drop recovery path. A relay that
 /// cannot be opened at all, or that dies again, is [`OpError::Unreachable`]
@@ -579,7 +574,7 @@ fn with_channel<T>(
     let attempt = || {
         let handle = get_relay(host, bin)?;
         match on_relay(&handle) {
-            Err(e) if channel_down(&e) => {
+            Err(e) if handle.lost(&e) => {
                 // The relay died mid-request: start a fresh one and retry. The
                 // session kept running; the client reconnects by sequence number.
                 drop_relay(host);
@@ -1007,25 +1002,19 @@ pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, Remo
             exited: sessions.iter().any(|s| s.name == name),
         });
     };
-    let (conn, events) = with_channel(host, &bin, |ch| {
+    with_channel(host, &bin, |ch| {
         let stream = ch.open(&session.short_id)?;
-        Connection::connect(Box::new(stream), None, capability::ALL)
+        let (conn, events) = Connection::connect(Box::new(stream), None, capability::ALL)?;
+        let (cols, rows) = match conn.info() {
+            Ok(info) => (info.cols.max(1), info.rows.max(1)),
+            Err(_) => (80, 24),
+        };
+        conn.attach(None)?;
+        Ok(RemoteAttach { conn, events, cols, rows })
     })
     .map_err(|e| match e {
         OpError::Offline(_) | OpError::Unreachable(_) => unreachable(host, e),
         other => RemoteAttachError::Failed(format!("attaching to `{name}` on `{}`: {other}", host_label(host))),
-    })?;
-    let (cols, rows) = match conn.info() {
-        Ok(info) => (info.cols.max(1), info.rows.max(1)),
-        Err(_) => (80, 24),
-    };
-    conn.attach(None)
-        .map_err(|e| RemoteAttachError::Failed(format!("attaching to `{name}`: {e}")))?;
-    Ok(RemoteAttach {
-        conn,
-        events,
-        cols,
-        rows,
     })
 }
 

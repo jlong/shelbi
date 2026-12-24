@@ -103,6 +103,37 @@ pub const DATA_CHUNK: usize = 1024 * 1024;
 /// The largest single `query` message, either way.
 pub const MAX_QUERY_LEN: usize = 32 * 1024 * 1024;
 
+/// How long a channel that is up can have been quiet: its far side answers a
+/// ping every [`DEFAULT_KEEPALIVE_INTERVAL`]. A request that timed out on one
+/// quiet for longer was lost with the link, which the keepalive gives up on
+/// only later ([`DEFAULT_UNREACHABLE_DEADLINE`]).
+const QUIET_LIMIT: Duration = Duration::from_secs(20);
+
+/// Whether `error`, from something done over a relay channel, is the link
+/// going away rather than the far side's answer: nothing is known then about
+/// the session it was for, which most likely still runs. `silent_for` is how
+/// long ago the far side was last heard from, or `None` once the channel is
+/// down.
+///
+/// A dropped link shows up as whatever was under way: a request refused
+/// ([`ClientError::RelayUnreachable`]), a write to a closed pipe, a session's
+/// stream that ended, or, when nobody said the link is gone, a timeout.
+pub fn link_lost(error: &ClientError, silent_for: Option<Duration>) -> bool {
+    match error {
+        ClientError::RelayUnreachable => true,
+        // A stream's writer wraps the channel's own error.
+        ClientError::Io(e) => match e.get_ref().and_then(|e| e.downcast_ref::<ClientError>()) {
+            Some(channel) => link_lost(channel, silent_for),
+            None => true,
+        },
+        // The far side closes one stream when its session ends; with the
+        // channel, they all end.
+        ClientError::UnexpectedEof | ClientError::ReaderGone => silent_for.is_none(),
+        ClientError::HandshakeTimeout | ClientError::NoReply(_) => silent_for.is_none_or(|quiet| quiet > QUIET_LIMIT),
+        _ => false,
+    }
+}
+
 /// Keepalive timing, overridable for tests.
 #[derive(Debug, Clone, Copy)]
 pub struct Keepalive {
@@ -1224,6 +1255,38 @@ mod tests {
         let ka = Keepalive { interval: Duration::from_millis(20), deadline: Duration::from_millis(200) };
         let channel = RelayChannel::with_keepalive(Box::new(read), Box::new(write), ka).unwrap();
         Silent { channel, stuck, pipe, _far }
+    }
+
+    #[test]
+    fn a_lost_link_is_told_from_the_far_side_s_answer() {
+        let heard = Some(Duration::from_secs(9));
+        let quiet = Some(Duration::from_secs(30));
+        let wrapped = |e: ClientError| ClientError::Io(io::Error::other(e));
+        let pipe = || ClientError::Io(io::ErrorKind::BrokenPipe.into());
+
+        // Whatever the channel looks like: it couldn't be written to.
+        for e in [ClientError::RelayUnreachable, pipe(), wrapped(ClientError::RelayUnreachable), wrapped(pipe())] {
+            assert!(link_lost(&e, heard), "{e}");
+        }
+        // The stream ended: with the channel, or alone.
+        for e in [ClientError::UnexpectedEof, ClientError::ReaderGone] {
+            assert!(link_lost(&e, None), "{e}");
+            assert!(!link_lost(&e, heard), "{e}");
+        }
+        // No answer: from a machine that still answers pings, or from none.
+        for e in [ClientError::HandshakeTimeout, ClientError::NoReply(SOON)] {
+            assert!(link_lost(&e, None) && link_lost(&e, quiet), "{e}");
+            assert!(!link_lost(&e, heard), "{e}");
+        }
+        // The far side's own answers, even if the link went right after.
+        for e in [
+            ClientError::Relay("no such session".into()),
+            ClientError::RelayServicesUnsupported { version: 1 },
+            ClientError::RelayPanesUnsupported { version: 2 },
+            wrapped(ClientError::Protocol(ProtoError::FrameTooLarge(1))),
+        ] {
+            assert!(!link_lost(&e, None), "{e}");
+        }
     }
 
     const SOON: Duration = Duration::from_secs(10);
