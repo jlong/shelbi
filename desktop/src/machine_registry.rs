@@ -735,7 +735,7 @@ impl MachineRegistry {
         machine.sync_link();
         tracing::info!(host, status = ?machine.life.status(), "a machine connect landed");
         if answered {
-            note_answer(&host, self.clock.wall().into(), cx);
+            note_answer(&host, self.clock.wall().into(), self.watching, cx);
         }
         let waiters = std::mem::take(&mut machine.waiters);
         let told = held.then_some(reached);
@@ -936,7 +936,7 @@ impl MachineRegistry {
             tracing::info!(host, status = ?machine.life.status(), "a held machine's status changed");
         }
         if answered {
-            note_answer(host, self.clock.wall().into(), cx);
+            note_answer(host, self.clock.wall().into(), self.watching, cx);
         }
         let next = machine.connect_next.take();
         let recheck = next.is_none() && std::mem::take(&mut machine.recheck);
@@ -1017,7 +1017,7 @@ impl MachineRegistry {
         match listing {
             Ok(listing) => {
                 held.listing = listing;
-                note_answer(host, self.clock.wall().into(), cx);
+                note_answer(host, self.clock.wall().into(), self.watching, cx);
                 cx.emit(MachineEvent::Listed(host.to_string()));
                 cx.notify();
             }
@@ -1300,7 +1300,7 @@ impl MachineRegistry {
                         machine.acting = machine.acting.saturating_sub(1);
                     }
                     if result.is_ok() {
-                        note_answer(&host, this.clock.wall().into(), cx);
+                        note_answer(&host, this.clock.wall().into(), this.watching, cx);
                     }
                     cx.notify();
                 });
@@ -1361,7 +1361,7 @@ impl MachineRegistry {
     fn action_landed(&mut self, host: &str, result: &Result<(), RemoteError>, cx: &mut Context<Self>) {
         let now = self.clock.now();
         if result.as_ref().err().is_none_or(came_from_the_machine) {
-            note_answer(host, self.clock.wall().into(), cx);
+            note_answer(host, self.clock.wall().into(), self.watching, cx);
         }
         let Some(machine) = self.machines.get_mut(host) else {
             return;
@@ -1576,8 +1576,12 @@ fn came_from_the_machine(error: &RemoteError) -> bool {
 }
 
 /// Tell every Shelbi process that `host` just answered (off the UI thread: a
-/// file).
-fn note_answer(host: &str, at: DateTime<Utc>, cx: &mut App) {
+/// file). Only from a registry that's `watching`, as only that one reads the
+/// file: a test's that isn't may have another test's home mounted.
+fn note_answer(host: &str, at: DateTime<Utc>, watching: bool, cx: &mut App) {
+    if !watching {
+        return;
+    }
     let host = host.to_string();
     cx.background_executor()
         .spawn(async move { tailnet::note_answer_at(&host, at) })

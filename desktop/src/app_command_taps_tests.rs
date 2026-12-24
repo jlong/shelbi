@@ -14,7 +14,7 @@ use gpui::{point, px, Modifiers, MouseButton, MouseMoveEvent, ScrollDelta, Scrol
 use shelbi_app::launch::machines::{Dot, MachineId};
 
 use super::machine_tests::{machines, open_far_in};
-use super::places::set_place_clock;
+use super::places::hold_tap_clock;
 use super::remote_tests::reach;
 use super::window_tests::{bounds_in, draw, frame, open_at, read, tearoff_fixture, update, vcx, Fixture};
 use super::*;
@@ -36,9 +36,7 @@ struct Rig<'a> {
 impl<'a> Rig<'a> {
     /// With no remote in use: no switcher.
     fn alone(cx: &'a mut TestAppContext) -> Self {
-        let now = Rc::new(Cell::new(Instant::now()));
-        let read = now.clone();
-        cx.update(|cx| set_place_clock(Rc::new(move || read.get()), cx));
+        let now = hold_tap_clock(cx);
         let f = tearoff_fixture(cx, &["alpha"]);
         let h = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
         update(cx, h, |w, window, cx| {

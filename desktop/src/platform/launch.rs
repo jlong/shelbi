@@ -94,6 +94,9 @@ pub fn ssh_actions(cx: &App) -> Arc<dyn SshActions> {
 pub type PeersFn = dyn Fn() -> Vec<TailnetPeer> + Send + Sync;
 
 /// The machines every picker offers, when a test or a visual check sets them.
+/// By default those offer none. The live read isn't harmless there: it
+/// refreshes `tailnet.json` in whichever home is mounted, and that can be the
+/// one another test, running beside this one, just wrote its own into.
 #[cfg(any(test, feature = "visual-check"))]
 pub struct StagedPeers(pub Arc<PeersFn>);
 
@@ -114,7 +117,8 @@ pub fn project_peers(project: Arc<dyn ProjectSource>, cx: &App) -> Arc<PeersFn> 
 
 #[cfg(any(test, feature = "visual-check"))]
 fn staged_peers(cx: &App) -> Option<Arc<PeersFn>> {
-    cx.try_global::<StagedPeers>().map(|staged| staged.0.clone())
+    let staged = cx.try_global::<StagedPeers>().map(|staged| staged.0.clone());
+    Some(staged.unwrap_or_else(|| Arc::new(Vec::new)))
 }
 
 #[cfg(not(any(test, feature = "visual-check")))]

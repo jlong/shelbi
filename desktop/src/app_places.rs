@@ -61,10 +61,14 @@ pub(crate) fn recent_places(cx: &App) -> Vec<Place<WindowId>> {
     cx.try_global::<PlaceHistory>().map(|h| h.places.recent().to_vec()).unwrap_or_default()
 }
 
-/// Time the double tap by `clock` (tests).
+/// Time a double tap (⌘⌘'s too) by a clock that only the test moves, so how
+/// long the test takes between two taps doesn't matter.
 #[cfg(test)]
-pub(crate) fn set_place_clock(clock: Rc<dyn Fn() -> Instant>, cx: &mut App) {
-    history(cx).clock = clock;
+pub(crate) fn hold_tap_clock(cx: &mut gpui::TestAppContext) -> Rc<std::cell::Cell<Instant>> {
+    let now = Rc::new(std::cell::Cell::new(Instant::now()));
+    let read = now.clone();
+    cx.update(|cx| history(cx).clock = Rc::new(move || read.get()));
+    now
 }
 
 /// A window closed: its places go.

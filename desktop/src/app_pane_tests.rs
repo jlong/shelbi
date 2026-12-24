@@ -1805,6 +1805,7 @@ fn a_machine_switch_parks_the_panes_and_brings_them_back(cx: &mut TestAppContext
 /// On Linux and Windows Super does nothing.
 #[gpui::test]
 fn a_double_tap_of_command_over_a_terminal_sends_it_nothing(cx: &mut TestAppContext) {
+    super::places::hold_tap_clock(cx);
     let (_f, h, state) = setup(cx);
     let shell = shell_pane(cx, h);
     let registry = super::machine_tests::machines(cx);

@@ -58,14 +58,12 @@ pub(super) fn watch_with_clock(cx: &mut TestAppContext) -> Arc<ManualClock> {
 }
 
 /// Time passes while awake: the manual clock and gpui's both move by
-/// [`REMOTE_WATCH`], `n` times (one look of each watch each time), letting
-/// the far relay's threads answer.
+/// [`REMOTE_WATCH`], `n` times (one look of each watch each time). All that a
+/// look starts runs on gpui's executor, so it has landed when this returns.
 pub(super) fn tick(cx: &mut TestAppContext, clock: &ManualClock, n: usize) {
     for _ in 0..n {
         clock.advance(REMOTE_WATCH);
         cx.executor().advance_clock(REMOTE_WATCH);
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
         cx.run_until_parked();
     }
 }
@@ -785,6 +783,54 @@ fn a_first_connect_that_failed_offline_retries_once(cx: &mut TestAppContext) {
     assert!(read(cx, b, |w, cx| w.machine_screen(cx).is_none() && w.on_new_tab() && !w.machine.is_local()));
 }
 
+/// Tailscale can take a while to notice, so its "offline" may come after the
+/// app has given up on the machine. The next look still hears it.
+#[gpui::test]
+fn an_offline_answer_that_comes_late_still_counts(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-late");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    tailscale.says("online");
+    tick(cx, &clock, 2);
+    far.drop_link();
+    tick(cx, &clock, 40);
+    assert_eq!(status_of(cx, &far), MachineStatus::Error(MachineError::Unreachable { retrying: true }));
+    tailscale.says("offline");
+    tick(cx, &clock, 1);
+    assert!(is_offline(cx, &far), "{:?}", status_of(cx, &far));
+    assert!(far.link.is_offline(), "the panes stop trying it");
+}
+
+/// Most tests mount no home, so what they do runs with the home of whichever
+/// test has one mounted, and must leave its `tailnet.json` alone. The pickers'
+/// live read would delete it, since a test has no `tailscale`.
+#[gpui::test]
+fn a_test_that_watches_no_machine_leaves_the_tailnet_file_alone(cx: &mut TestAppContext) {
+    let far = FarHost::new("ms-bystander");
+    reach(cx, &far);
+    let clock = Arc::new(ManualClock::new());
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    tailscale.says("offline");
+    let written = std::fs::read(&tailscale.file).unwrap();
+
+    let project = shelbi_orchestrator::source::local_handle(PROJECT).source;
+    let (here, there) = cx.update(|cx| {
+        (crate::platform::launch::tailnet_peers(cx), crate::platform::launch::project_peers(project, cx))
+    });
+    assert!(here().is_empty() && there().is_empty());
+    assert_eq!(std::fs::read(&tailscale.file).ok().as_ref(), Some(&written), "the pickers");
+
+    let machines = machines(cx);
+    cx.update(|cx| machines.update(cx, |r, cx| r.connect_machine(HOST, Box::new(|_, _| {}), cx)));
+    cx.run_until_parked();
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+    assert_eq!(std::fs::read(&tailscale.file).ok().as_ref(), Some(&written), "a connect");
+}
+
 #[gpui::test]
 fn try_now_reaches_the_tab_waiting_on_an_offline_machine(cx: &mut TestAppContext) {
     let f = tearoff_fixture(cx, &["alpha"]);
@@ -915,8 +961,6 @@ fn a_live_link_beats_an_offline_peer(cx: &mut TestAppContext) {
     // It only lost Tailscale's control plane. The relay keeps answering, for
     // longer than any one answer counts.
     for _ in 0..ANSWER_FADES {
-        // The keepalive's next answer, which comes in real time.
-        far.link.live().unwrap().list_sessions().unwrap();
         tick(cx, &clock, 1);
         assert_eq!(status_of(cx, &far), MachineStatus::Connected);
         assert_eq!(dot_of(cx, &far), Dot::Green);
@@ -938,7 +982,6 @@ fn every_process_agrees_on_a_machine(cx: &mut TestAppContext) {
     // The app has a link: the CLI and the daemon, which have none, hear so.
     let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
     open_far_in(cx, &far, a);
-    far.link.live().unwrap().list_sessions().unwrap();
     tick(cx, &clock, 1);
     assert_eq!(tailscale.elsewhere(), MachineState::Reachable);
     assert_eq!(status_of(cx, &far), MachineStatus::Connected);

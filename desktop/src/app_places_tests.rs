@@ -15,7 +15,7 @@ use shelbi_app::launch::machines::MachineId;
 use shelbi_app::launch::remote::RemoteError;
 
 use super::machine_tests::{machines, open_far_in};
-use super::places::{recent_places, set_place_clock, walking};
+use super::places::{hold_tap_clock, recent_places, walking};
 use super::remote_tests::reach;
 use super::window_tests::{draw, frame, open_at, read, tearoff_fixture, update, vcx, Fixture};
 use super::*;
@@ -31,10 +31,7 @@ struct Clock(Rc<Cell<Instant>>);
 
 impl Clock {
     fn install(cx: &mut TestAppContext) -> Self {
-        let now = Rc::new(Cell::new(Instant::now()));
-        let read = now.clone();
-        cx.update(|cx| set_place_clock(Rc::new(move || read.get()), cx));
-        Self(now)
+        Self(hold_tap_clock(cx))
     }
 
     fn pass(&self, ms: u64) {
