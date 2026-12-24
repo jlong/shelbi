@@ -1311,10 +1311,15 @@ mod tests {
     /// What `shelbi workspace list` puts in the cell.
     #[cfg_attr(windows, allow(dead_code))]
     fn unreachable_reason(script: &str) -> String {
-        with_relay_script(script, |host| match probe(host, "p/ws/a") {
+        with_relay_script(script, probed_reason)
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    fn probed_reason(host: &Host) -> String {
+        match probe(host, "p/ws/a") {
             Liveness::Unreachable { reason } => reason,
             other => panic!("expected Unreachable, got {other:?}"),
-        })
+        }
     }
 
     // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
@@ -1379,10 +1384,14 @@ mod tests {
     #[test]
     fn a_relays_stderr_held_open_doesnt_hold_up_the_reason() {
         // A ControlMaster left behind keeps the pipe open after `ssh` exits.
-        let started = Instant::now();
-        let reason = unreachable_reason("sleep 20 <&- >&- & echo 'Connection refused' >&2; exit 255");
+        let script = "sleep 20 <&- >&- & echo 'Connection refused' >&2; exit 255";
+        // Timed in here, once the home lock is held: other tests can hold it for longer than the limit.
+        let (reason, took) = with_relay_script(script, |host| {
+            let started = Instant::now();
+            (probed_reason(host), started.elapsed())
+        });
         assert_eq!(reason, "relay to `box`: Connection refused");
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     // Unix only: the relay is a `/bin/sh` stand-in for `ssh`, and a Windows hub runs no SSH.
