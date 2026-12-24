@@ -410,6 +410,11 @@ in-flight state:
    conversation with the issue prompt. A conversation from before Shelbi kept these ids comes back with
    `--continue`. [`events.log`](/docs/concepts/events-log#agent-sessions) says
    which one happened.
+   A **codex** runner comes back in its own conversation the same way
+   (`codex resume <id>`). Codex names its conversations itself, so Shelbi finds
+   the worker's among the ones Codex saved, by the prompt it was started with. A
+   `codex` you run yourself in the worktree is never taken for it. If Shelbi
+   didn't find one, the worker starts a new conversation with the issue prompt.
    A **grok**, **agy** or **pi** runner relaunches with `--continue` too (see
    [Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi#launch-and-resume)). An
    **opencode** runner reopens the exact session Shelbi started it on

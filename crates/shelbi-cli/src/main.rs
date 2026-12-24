@@ -659,6 +659,8 @@ fn main() -> Result<()> {
         std::env::set_var(commands::hub_version::ASSUME_YES_ENV, "1");
     }
     init_tracing(cli.cmd.as_ref());
+    // Run by a worker's Codex: say which of its threads that worker is in.
+    shelbi_orchestrator::workspace::report_codex_thread();
 
     match cli.cmd {
         None => default_entry(cli.project.clone()),

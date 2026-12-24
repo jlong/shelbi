@@ -29,7 +29,9 @@ use session_plan::Conversation;
 use shelbi_state::{ResumeReason, SessionPlan};
 
 pub(crate) mod opencode;
+pub(crate) mod codex_session;
 pub(crate) mod session_plan;
+pub use codex_session::report_thread as report_codex_thread;
 pub use opencode::{
     LEGACY_OPENCODE_PLUGIN_REL, OPENCODE_CONFIG_REL, OPENCODE_DIR_REL, OPENCODE_INSTRUCTIONS_REL,
     OPENCODE_PLUGIN_ALIVE_REL, OPENCODE_PLUGIN_BEACON_WAIT, OPENCODE_PLUGIN_DIR_REL,
@@ -3237,10 +3239,13 @@ fn cancelled_launch(task_id: &str, workspace: &str) -> Error {
 ///   workspace's session ledger) and gets a short note instead of its task
 ///   again, as long as that conversation is still on the host (see
 ///   `workspace/session_plan.rs`). One from before Shelbi kept ids relaunches
-///   with `--continue`. An OpenCode runner reopens the session Shelbi named at
-///   its last launch (`--session <id>`, the same generation in the ledger). For
-///   every other runner we fall back to re-injecting the task prompt — the agent
-///   continues by reading the work already in its worktree.
+///   with `--continue`. A Codex runner comes back the same way (`codex resume
+///   <id>`), once Shelbi has found out which thread it was in
+///   (`workspace/codex_session.rs`). An OpenCode runner reopens the session
+///   Shelbi named at its last launch (`--session <id>`, the same generation in
+///   the ledger). For every other runner, and a Codex thread Shelbi never found,
+///   we fall back to re-injecting the task prompt — the agent continues by
+///   reading the work already in its worktree.
 ///
 /// The pane is still recreated (that's how a killed/wedged session is
 /// reclaimed — the `duplicate session` case is handled by
@@ -3376,9 +3381,9 @@ fn relaunch_in_place(
     // pane that exits before its prompt.
     require_runner_available(&host, &runner)?;
 
-    // Prefer true conversation-resume: Claude's own conversation by id,
-    // OpenCode's named session, `--continue`. Every other runner falls back to
-    // plain prompt re-injection (the agent reads its own prior work).
+    // Prefer true conversation-resume: Claude's and Codex's own conversation by
+    // id, OpenCode's named session, `--continue`. Every other runner falls back
+    // to plain prompt re-injection (the agent reads its own prior work).
     let adapter = shelbi_agent::RunnerAdapter::for_spec(&runner);
     let slot = session_plan::Slot {
         project: &spec.project.name,
@@ -3386,19 +3391,24 @@ fn relaunch_in_place(
         task: spec.task_id,
         host: &host,
         dir: &worktree,
+        cwd: AgentDir::of(spec.project, &dir).path(),
+    };
+    let probe_failed = |e: &Error| {
+        append_dispatch_status(
+            &spec.project.name,
+            spec.task_id,
+            &spec.workspace.name,
+            "resume-probe-failed",
+            &e.to_string(),
+        );
     };
     let conversation = match back {
         Err(reason) => Conversation::New(reason),
         Ok(why) if adapter.mints_session_ids() => {
-            session_plan::plan_resume(&slot, &runner, why).inspect_err(|e| {
-                append_dispatch_status(
-                    &spec.project.name,
-                    spec.task_id,
-                    &spec.workspace.name,
-                    "resume-probe-failed",
-                    &e.to_string(),
-                );
-            })?
+            session_plan::plan_resume(&slot, &runner, why).inspect_err(probe_failed)?
+        }
+        Ok(why) if adapter.reports_session_ids() && !shelbi_agent::picks_own_session(&runner) => {
+            codex_session::plan_resume(&slot, why).inspect_err(probe_failed)?
         }
         Ok(why) => match adapter.resume_strategy() {
             shelbi_agent::ResumeStrategy::NamedSession => {
@@ -3639,7 +3649,12 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<Launched> {
     // Which conversation the slot's last pane ended up in, before this launch's
     // own report replaces it.
     if let Some(ran) = ran {
-        if let Err(e) = ran.adopt(&a.project.name, &a.workspace.name, &a.workspace.machine) {
+        let adopted = if ran.source == codex_session::REPORT_SOURCE {
+            codex_session::adopt_report(&a.project.name, a.workspace, a.host, worktree, &ran)
+        } else {
+            ran.adopt(&a.project.name, &a.workspace.name, &a.workspace.machine)
+        };
+        if let Err(e) = adopted {
             tracing::warn!(workspace = %a.workspace.name, error = %e, "recording the last session's id failed");
         }
     }
@@ -3911,7 +3926,7 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<Launched> {
         // re-dispatching to bravo: the pane sat idle at an empty prompt while
         // the board read `in_progress`). `verify_seeded` leans only on the
         // `shelbi:working` title marker / active-processing footer.
-        if crate::submit::verify_seeded(a.host, a.addr, &baseline, crate::ready::READY_TIMEOUT) {
+        if crate::submit::verify_seeded(a.host, a.addr, &baseline, crate::ready::READY_TIMEOUT, refused) {
             confirm_session();
             append_dispatch_status(
                 &a.project.name,
@@ -3921,6 +3936,9 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<Launched> {
                 "seed_busy_observed",
             );
             return Ok(Launched::Up);
+        }
+        if refused() {
+            return Ok(Launched::Refused);
         }
 
         // The seed did not drive the pane busy. Fall back to a readiness-gated
@@ -4567,7 +4585,8 @@ fn require_runner_available(host: &Host, runner: &shelbi_core::AgentRunnerSpec) 
 ///
 /// OpenCode runs on a session Shelbi names (`--session <id>`), never the
 /// directory's newest one: a resume reopens this task's session on this slot,
-/// any other launch starts the next one. Any other runner comes back unchanged
+/// any other launch starts the next one. Codex comes back on the thread that is
+/// resumed (`codex resume <id> -C <cwd>`). Any other runner comes back unchanged
 /// ([`workspace_launch_command_with_layer`] adds a Claude conversation's id),
 /// and failing to record it doesn't stop the launch, which then runs without an
 /// id.
@@ -4606,11 +4625,15 @@ fn with_recorded_session(
             None => SessionPlan::Fresh { id: None },
         }
     });
-    if mint {
+    if mint || adapter.reports_session_ids() {
         let by_id = matches!(plan, SessionPlan::Resume { .. });
         session_plan::log_conversation((project, &workspace.name, task_id), adapter.kind(), conversation, by_id);
     }
-    Ok((runner.clone(), plan))
+    let runner = match &plan {
+        SessionPlan::Resume { id, .. } => shelbi_agent::with_codex_resume(runner, id, cwd),
+        _ => runner.clone(),
+    };
+    Ok((runner, plan))
 }
 
 /// Refuse to launch an OpenCode too old for Shelbi to drive (below
@@ -6897,7 +6920,8 @@ pub fn workspace_launch_command_with_layer(
     opencode_config_rel: Option<&str>,
 ) -> String {
     // Which conversation the pane runs. An id is Claude's alone here: OpenCode
-    // was given its session along with its title ([`with_recorded_session`]).
+    // was given its session along with its title, and Codex its thread along
+    // with its folder ([`with_recorded_session`]).
     let runner_with_mode = shelbi_agent::with_permission_mode(runner, permissions_mode);
     let runner_resolved = match plan {
         SessionPlan::Fresh { id: Some(id) } => shelbi_agent::with_session_id(&runner_with_mode, id),
@@ -12136,6 +12160,20 @@ statuses:
             with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), new, &codex).unwrap();
         assert_eq!((runner.flags, plan), (Vec::new(), NEW));
         assert_eq!(recorded(), None);
+
+        // Its thread, once it's known, is what the slot shows, and what comes back.
+        let thread = "01a2a826-8d3b-7531-a3d4-bf5cfec2f307";
+        let ledger = shelbi_state::load_agent_sessions("demo", "bravo").unwrap();
+        let launch = ledger.current_session().unwrap();
+        assert!(shelbi_state::capture_agent_session("demo", "bravo", "fix-it", launch, thread).unwrap());
+        assert_eq!(recorded().as_deref(), Some(thread));
+        let back = Conversation::Resume { why: ResumeReason::Crash, prompted: true };
+        let (runner, plan) =
+            with_recorded_session("demo", &workspace, "fix-it", Path::new("/wt/bravo"), back, &codex).unwrap();
+        assert_eq!(plan, SessionPlan::Resume { id: thread.into(), note: ResumeReason::Crash });
+        let line = workspace_launch_command_with_startup_prompt(&runner, None, &plan, Some(WORKTREE_STARTUP_PROMPT_REL));
+        assert!(line.starts_with(&format!("codex resume {thread} -C /wt/bravo ")), "{line}");
+        assert!(line.ends_with(&format!(" \"$(cat {WORKTREE_STARTUP_PROMPT_REL})\"")), "{line}");
     }
 
     #[test]

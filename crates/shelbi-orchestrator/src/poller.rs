@@ -667,6 +667,10 @@ fn run_workspace_poll_loop(
     // window for a slot that was already mid-reap — harmless.
     let mut orphan_reap = OrphanReap::default();
 
+    // When this thread last looked for the Codex thread the slot is in. A
+    // restart looks again at once.
+    let mut codex_look = crate::workspace::codex_session::LastLook::default();
+
     // Bring this poll thread under the cancellation model
     // (`rt-daemon-cancellation`). The job guard, scoped to this (project,
     // workspace), is tripped when the project is quit; the scope installed from
@@ -738,6 +742,9 @@ fn run_workspace_poll_loop(
         );
         if heard {
             pulse.heard();
+            if let Some(machine) = machine {
+                crate::workspace::codex_session::maybe_capture(&project, workspace, machine, &mut codex_look);
+            }
         }
 
         sleep_interruptible(

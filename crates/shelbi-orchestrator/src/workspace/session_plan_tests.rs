@@ -85,6 +85,7 @@ impl Rig {
             task,
             host: &Host::Local,
             dir: &self.dir.path().join("wt"),
+            cwd: &self.dir.path().join("wt"),
         };
         plan_resume(&slot, &runner, why).unwrap()
     }
@@ -188,6 +189,8 @@ fn a_runner_that_knows_no_such_conversation_is_told_from_any_other_failure() {
     assert!(names_no_conversation("$ claude\nNo conversation found with session ID: 82937768-0000\n"));
     assert!(names_no_conversation("No conversation\nfound with session ID:\n82937768-0000"), "a narrow pane");
     assert!(names_no_conversation("No conversation found to continue"));
+    assert!(names_no_conversation("ERROR: No saved session found with ID 01a2a646-0000. Run `codex resume` witho\nut an ID"));
+    assert!(names_no_conversation("Error: thread/resume failed: no rollo\nut found for thread id 01a2a646-0000"));
     assert!(!names_no_conversation("Invalid API key. Please run /login"));
     assert!(!names_no_conversation(""));
 }

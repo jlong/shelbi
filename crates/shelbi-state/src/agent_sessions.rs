@@ -22,8 +22,10 @@
 //!   on the slot reads back ([`adopt_agent_session`]).
 //! - OpenCode's id is derived from the project, workspace, task and generation
 //!   ([`shelbi_core::opencode_session_id`]).
-//! - Launches on the other runners are recorded with no id
-//!   ([`IdSource::None`]).
+//! - Codex makes its own id up. A launch is recorded with none
+//!   ([`IdSource::None`]), and once Codex has saved the conversation Shelbi
+//!   reads the id from there ([`capture_agent_session`]).
+//! - Launches on the other runners are recorded with no id.
 //! - The slot's current id is mirrored into `status.yaml`
 //!   ([`crate::WorkspaceStatus::agent_session`]) on every save, and the
 //!   poller archives a task's OpenCode sessions once the task is done
@@ -416,6 +418,31 @@ pub fn adopt_agent_session(
         refresh_status_mirror(project, workspace);
     }
     Ok(())
+}
+
+/// The conversation launched as `launch` for `task` turned out to be `id`. Put
+/// it down, unless the ledger has something else for the task by now: another
+/// launch, or an id that was found first.
+pub fn capture_agent_session(
+    project: &str,
+    workspace: &str,
+    task: &str,
+    launch: &AgentSession,
+    id: &str,
+) -> Result<bool> {
+    let captured = update_agent_sessions(project, workspace, |ledger| {
+        let Some(session) = ledger.session_mut(task, launch.runner).filter(|s| *s == launch) else {
+            return false;
+        };
+        session.id = Some(id.to_string());
+        session.id_source = IdSource::Captured;
+        session.confirmed_at = Some(Utc::now());
+        true
+    })?;
+    if captured {
+        refresh_status_mirror(project, workspace);
+    }
+    Ok(captured)
 }
 
 /// Whether `id` is shaped like a UUID. An id a harness reports goes on a command
@@ -867,6 +894,28 @@ mod tests {
 
     /// A task that moves to another runner and back goes on from its OpenCode
     /// generation, and its OpenCode sessions stay findable in between.
+    #[test]
+    fn a_captured_id_belongs_to_the_launch_it_was_found_for() {
+        const THREAD: &str = "01a2a826-8d3b-7531-a3d4-bf5cfec2f307";
+        let _home = Home::new();
+        let begin = || {
+            begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Codex, false)).unwrap();
+            load_agent_sessions("demo", "bravo").unwrap().tasks["fix"].clone()
+        };
+        let first = begin();
+        let second = begin();
+        let capture = |of: &AgentSession, id: &str| capture_agent_session("demo", "bravo", "fix", of, id).unwrap();
+        assert!(!capture(&first, THREAD), "launched again since");
+        assert!(capture(&second, THREAD));
+        assert!(!capture(&second, "another"), "found already");
+
+        let kept = load_agent_sessions("demo", "bravo").unwrap().tasks["fix"].clone();
+        assert_eq!((kept.id.as_deref(), kept.id_source), (Some(THREAD), IdSource::Captured));
+        assert!(kept.confirmed_at.is_some());
+        let plan = begin_agent_session("demo", "bravo", "fix", &launch(RunnerKind::Codex, true)).unwrap();
+        assert_eq!(plan, SessionPlan::Resume { id: THREAD.into(), note: ResumeReason::Manual });
+    }
+
     #[test]
     fn a_switch_of_runner_keeps_the_opencode_generation() {
         let _home = Home::new();
