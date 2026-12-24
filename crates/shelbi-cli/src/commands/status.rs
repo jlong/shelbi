@@ -154,6 +154,9 @@ fn print_summary(project: &str) -> Result<()> {
     if let Some(line) = session_lost_line() {
         println!("{line}");
     }
+    if let Some(line) = super::codex_server::stale_line() {
+        println!("{line}");
+    }
     if let Some(line) = tracker_summary_line(project) {
         println!("github: {line}");
     }
@@ -302,6 +305,9 @@ fn print_full(project: &str) -> Result<()> {
     println!();
     println!("daemon: {}", super::hub_version::status_line());
     if let Some(line) = session_lost_line() {
+        println!("{line}");
+    }
+    if let Some(line) = super::codex_server::stale_line() {
         println!("{line}");
     }
 

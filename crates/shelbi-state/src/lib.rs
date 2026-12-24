@@ -109,6 +109,7 @@ pub mod tracker_config;
 #[cfg(any(test, feature = "test-support"))]
 pub mod tracker_sim;
 mod user_config;
+mod worker_identity;
 mod workflows;
 mod workspace_state_migration;
 mod workspace_status;
@@ -238,6 +239,7 @@ pub use hub_version::{
 pub use resolve::{
     cleanup_legacy_markers, project_roots, resolve_project_for_cwd, MarkerCleanup, ProjectRoot,
 };
+pub use worker_identity::{identity_conflict, identity_conflict_in, IdentityConflict, WorkerEnv};
 pub use ssh_control::{
     cleanup_stale_control_masters, daemon_pid_file_path, ensure_ssh_control_dir,
     effective_forward, forward_state_path, is_process_alive, load_forward_state, load_host_forward, read_daemon_pid,

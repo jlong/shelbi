@@ -225,7 +225,7 @@ struct LocalHalf {
 /// another host). Paths that no longer canonicalize are dropped, and read/parse
 /// failures are swallowed: a broken registration simply yields no trusted roots
 /// — the caller then falls through to the registry rather than exploding.
-fn registered_local_work_dirs(name: &str) -> Result<Vec<PathBuf>> {
+pub(crate) fn registered_local_work_dirs(name: &str) -> Result<Vec<PathBuf>> {
     let projects = projects_dir()?;
     let mut out = Vec::new();
 

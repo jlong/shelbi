@@ -337,6 +337,7 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     // Restart=always loop can't fight the on-demand daemon. Idempotent; disclose
     // whatever it removed on events.log.
     timed("supervisor units", retire_leftover_supervisor_units);
+    timed("codex server", crate::commands::codex_server::disclose_stale);
     eprintln!(
         "shelbi daemon: startup before bind took {}ms",
         started.elapsed().as_millis()

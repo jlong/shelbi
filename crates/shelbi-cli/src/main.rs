@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod commands;
 mod issue_tracker_setup;
@@ -556,10 +556,11 @@ enum Cmd {
 
 /// [`Cli::parse`], except that a bad `shelbi docs` command line exits 3
 /// ("invalid", as `cstore` does) instead of clap's 2, which `shelbi docs`
-/// uses for "not found".
-fn parse_cli() -> Cli {
-    match Cli::try_parse() {
-        Ok(cli) => cli,
+/// uses for "not found". Also says whether `--project` was given
+/// ([`project_flag_given`]).
+fn parse_cli() -> (Cli, bool) {
+    match try_parse_cli(std::env::args_os()) {
+        Ok(parsed) => parsed,
         Err(e) => {
             let code = if e.use_stderr() && commands::docs::is_docs_invocation(std::env::args_os().skip(1)) {
                 3
@@ -626,7 +627,8 @@ fn main() -> Result<()> {
             }
         }
     }
-    let cli = parse_cli();
+    let (cli, project_given) = parse_cli();
+    commands::note_project_flag(project_given);
     let init_has_project_root = matches!(cli.cmd.as_ref(), Some(Cmd::Init(_)))
         && init_project_root_was_explicit(std::env::args_os());
     // `init` has historically used `--root` for the project root while the
@@ -708,8 +710,7 @@ fn main() -> Result<()> {
             // `Some` in every Shelbi session even without a CLI flag. `config`
             // needs to distinguish an env-derived project from an explicit one
             // so `--all` doesn't spuriously collide with the ambient value.
-            let explicit_project = project_flag_was_explicit(std::env::args_os());
-            commands::config::run(cli.project, explicit_project, cmd)
+            commands::config::run(cli.project, project_given, cmd)
         }
         Some(Cmd::Doctor) => commands::doctor::run(cli.project),
         Some(Cmd::Tailscale { cmd }) => commands::tailscale::run(cmd, cli.yes),
@@ -783,26 +784,26 @@ fn main() -> Result<()> {
     }
 }
 
+fn try_parse_cli<I, S>(args: I) -> Result<(Cli, bool), clap::Error>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString> + Clone,
+{
+    let mut matches = Cli::command().try_get_matches_from(args)?;
+    let given = project_flag_given(&matches);
+    let cli = Cli::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut Cli::command()))?;
+    Ok((cli, given))
+}
+
 /// Did `--project` / `-p` appear on the command line (as opposed to being
 /// resolved from `$SHELBI_PROJECT`)? The top-level flag declares
 /// `[env: SHELBI_PROJECT]`, so `cli.project` is `Some` in every Shelbi
-/// session; commands that must treat an env-derived project differently from
-/// an explicit one (currently `config`, for its `--all` mutual-exclusion
-/// check) use this to tell them apart.
-fn project_flag_was_explicit<I, S>(args: I) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<std::ffi::OsStr>,
-{
-    args.into_iter().skip(1).any(|arg| {
-        let arg = arg.as_ref().to_string_lossy();
-        arg == "--project"
-            || arg.starts_with("--project=")
-            || arg == "-p"
-            // Short flag with an attached value, e.g. `-pshelbi`. Guard against
-            // long flags (`--…`) which never start a short group.
-            || (arg.starts_with("-p") && !arg.starts_with("--"))
-    })
+/// session; a command that must treat an env-derived project differently from
+/// an explicit one can't tell from it. Asked of clap, not of the raw
+/// arguments, which also hold the command a `job run` is given
+/// (`shelbi job run -- cargo test -p foo`).
+fn project_flag_given(matches: &clap::ArgMatches) -> bool {
+    matches.value_source("project") == Some(clap::parser::ValueSource::CommandLine)
 }
 
 fn init_project_root_was_explicit<I, S>(args: I) -> bool
@@ -1180,26 +1181,27 @@ mod cli_tests {
     }
 
     #[test]
-    fn project_flag_explicit_only_for_cli_forms() {
-        // Explicit on the command line, in every spelling.
-        assert!(project_flag_was_explicit([
-            "shelbi", "config", "lint", "--project", "demo"
-        ]));
-        assert!(project_flag_was_explicit([
-            "shelbi",
-            "config",
-            "lint",
-            "--project=demo"
-        ]));
-        assert!(project_flag_was_explicit(["shelbi", "config", "lint", "-p", "demo"]));
-        assert!(project_flag_was_explicit(["shelbi", "config", "lint", "-pdemo"]));
-        // No `--project` on the line → env-derived, treated as not explicit.
-        assert!(!project_flag_was_explicit(["shelbi", "config", "lint", "--all"]));
-        assert!(!project_flag_was_explicit(["shelbi", "config", "inventory"]));
-        // A long flag that merely shares the `--p…` prefix must not match.
-        assert!(!project_flag_was_explicit([
-            "shelbi", "config", "lint", "--pretty"
-        ]));
+    fn project_flag_given_only_for_cli_forms() {
+        let given = |args: &[&str]| try_parse_cli(args).unwrap().1;
+        // On the command line, in every spelling and position.
+        for args in [
+            &["shelbi", "config", "lint", "--project", "demo"][..],
+            &["shelbi", "config", "lint", "--project=demo"],
+            &["shelbi", "config", "lint", "-p", "demo"],
+            &["shelbi", "config", "lint", "-pdemo"],
+            &["shelbi", "-p", "demo", "job", "list"],
+        ] {
+            assert!(given(args), "{args:?}");
+        }
+        // From the environment, or not at all. A job's own command can have a
+        // `-p` too.
+        for args in [
+            &["shelbi", "config", "lint", "--all"][..],
+            &["shelbi", "config", "inventory"],
+            &["shelbi", "job", "run", "--", "cargo", "test", "-p", "demo"],
+        ] {
+            assert!(!given(args), "{args:?}");
+        }
     }
 
     #[test]

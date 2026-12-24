@@ -58,6 +58,14 @@ another issue, the job writes its `job` line to the events log as above, and
 the orchestrator handles it. `job list` marks a worker's job `by <workspace>`,
 `job list --all` adds a `by:` line, and `job log` names who started it.
 
+A command's environment can name one worker while it runs in another's
+directory, for example when Codex's shared background server hands a session the
+environment of the worker that started it. `shelbi` can't tell which worker is
+meant, so `job run`, and every other command that takes its project from
+`$SHELBI_PROJECT`, stops with an error that names both. Pass `--project` to go
+ahead. A job started that way reports to that project's orchestrator.
+[`shelbi doctor`](/docs/cli/doctor) says whether such a server is running.
+
 ### On a remote machine
 
 A worker on a remote machine starts jobs the same way. The command runs on the

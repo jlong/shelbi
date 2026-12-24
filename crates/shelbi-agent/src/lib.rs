@@ -20,16 +20,54 @@ pub use shelbi_core::shell_escape;
 /// Construct the shell command to launch the agent CLI. Returns a single
 /// string suitable for a session process's child command.
 ///
-/// OpenCode's line is assembled by [`opencode_launch_command`].
+/// OpenCode's line is assembled by [`opencode_launch_command`]. Codex's opts
+/// out of its shared background server ([`codex_private_server_arg`]).
 pub fn launch_command(spec: &AgentRunnerSpec) -> String {
-    if RunnerAdapter::for_spec(spec).is_opencode() {
+    let adapter = RunnerAdapter::for_spec(spec);
+    if adapter.is_opencode() {
         return opencode_launch_command(spec);
     }
     let mut parts = vec![shell_escape(&spec.command)];
+    if adapter.is_codex() {
+        parts.extend(codex_private_server_arg(spec));
+    }
     for f in &spec.flags {
         parts.push(shell_escape(f));
     }
     parts.join(" ")
+}
+
+/// Codex's flag for running a session in its own process.
+const CODEX_NO_DAEMON_FLAG: &str = "--no-daemon";
+
+/// The word that keeps a Codex session off Codex's shared background server
+/// (`codex app-server daemon`), or `None` when the runner's own flags settle
+/// where it runs (`--no-daemon`, or a `--remote` server, which Codex refuses
+/// to combine with it).
+///
+/// Since 0.157 a plain `codex` joins one server per `CODEX_HOME`, starting it
+/// if it isn't up, and the server runs every session's commands with its *own*
+/// environment: the environment of whichever session started it. So one
+/// worker's `SHELBI_PROJECT`, `TASK_ID` and `PORT` reached every later Codex
+/// worker, in any project, and their jobs were filed under that first worker
+/// (`codex-wrong-project`). `--no-daemon` runs the session in the pane's own
+/// process, even when a server is already up.
+///
+/// Codex before 0.156 has no such flag and exits on one it doesn't know, so
+/// the launch line asks the binary it is about to run. That is right on every
+/// host, and after an upgrade, with nothing for Shelbi to probe or remember.
+/// The word expands to nothing on an older Codex, which never starts a server
+/// by itself.
+fn codex_private_server_arg(spec: &AgentRunnerSpec) -> Option<String> {
+    let settled = spec.flags.iter().any(|f| {
+        f == CODEX_NO_DAEMON_FLAG || f == "--remote" || f.starts_with("--remote=")
+    });
+    (!settled).then(|| {
+        format!(
+            "$({command} --help 2>/dev/null </dev/null | grep -o -e {CODEX_NO_DAEMON_FLAG} | head -n 1)",
+            command = shell_escape(&spec.command),
+        )
+    })
 }
 
 /// Where an OpenCode launch takes its `OPENCODE_CONFIG_CONTENT` from.
@@ -1601,7 +1639,39 @@ mod tests {
             dialog_signatures: vec![],
             integration: None,
         };
-        assert_eq!(launch_command(&spec), "codex --print thinking");
+        assert_eq!(launch_command(&spec), format!("codex {CODEX_ASK} --print thinking"));
+    }
+
+    /// What a Codex launch line asks the binary, between it and its flags.
+    const CODEX_ASK: &str = "$(codex --help 2>/dev/null </dev/null | grep -o -e --no-daemon | head -n 1)";
+
+    #[test]
+    fn a_codex_launch_leaves_a_choice_of_server_alone() {
+        for flag in ["--no-daemon", "--remote", "--remote=unix:///tmp/s"] {
+            let spec = AgentRunnerSpec { flags: vec![flag.into()], ..bare("codex") };
+            assert_eq!(launch_command(&spec), format!("codex {}", shell_escape(flag)));
+        }
+        // No other runner is asked.
+        assert_eq!(launch_command(&bare("claude")), "claude");
+    }
+
+    /// The line as a shell runs it: a Codex with the flag gets it first, one
+    /// without it (before 0.156, which would exit on it) gets nothing extra.
+    #[test]
+    fn a_codex_launch_passes_no_daemon_only_to_a_codex_that_has_it() {
+        let spec = AgentRunnerSpec { flags: vec!["--model".into(), "gpt-5".into()], ..bare("codex") };
+        for (version, help, want) in [
+            ("new", "      --no-daemon  Run without the server", "[--no-daemon][--model][gpt-5]"),
+            ("old", "  -m, --model <MODEL>", "[--model][gpt-5]"),
+        ] {
+            // A shell function stands in for the binary.
+            let codex = format!(
+                "codex() {{ if [ \"$1\" = --help ]; then echo '{help}'; else printf '[%s]' \"$@\"; fi; }}"
+            );
+            let line = format!("{codex}; {}", launch_command(&spec));
+            let out = shelbi_core::platform::sh_command(&line).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{version}: {out:?}");
+        }
     }
 
     #[test]
