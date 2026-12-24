@@ -100,8 +100,19 @@ fn shell_tabs(cx: &mut TestAppContext, h: Win) -> Vec<String> {
     tabs_of(cx, h).into_iter().filter(|t| is_shell_tab(t)).collect()
 }
 
-/// The phase of each of tab `id`'s panes, in pane order.
+/// The first card one of tab `id`'s panes shows, saying how it ended.
+fn card(cx: &mut TestAppContext, h: Win, id: &str) -> Option<String> {
+    read(cx, h, |w, _| w.panes.get(id)?.sessions.values().find_map(|s| s.ended.as_ref().map(|e| e.how.clone())))
+}
+
+/// The phase of each of tab `id`'s panes, in pane order. A pane that shows a
+/// card (its session never started, or refused the attach) fails the test
+/// here, with what the card says: it doesn't try again by itself, so nothing
+/// a test waits for would come.
 fn phases(cx: &mut TestAppContext, h: Win, id: &str) -> Vec<SessionPhase> {
+    if let Some(how) = card(cx, h, id) {
+        panic!("a far shell gave up: {how}");
+    }
     read(cx, h, |w, cx| {
         w.panes
             .get(id)
@@ -436,7 +447,7 @@ fn a_dropped_connection_keeps_the_shells_and_attaches_again(cx: &mut TestAppCont
     rig.far.cut_link();
     settle(cx, "the drop", |cx| phases(cx, h, &id).iter().all(|p| *p != SessionPhase::Live));
     assert_eq!(phases(cx, h, &id).len(), 2, "still its panes, reconnecting");
-    assert!(read(cx, h, |w, _| w.panes[&id].sessions.values().all(|s| s.ended.is_none())), "no ended card");
+    assert_eq!(card(cx, h, &id), None, "no ended card");
     assert_eq!(rig.panes().running(), names, "they run on there");
     rig.far.restore_link();
     live(cx, h, &id, 2);
@@ -572,6 +583,8 @@ fn reopen_brings_a_changed_machines_shells_back(cx: &mut TestAppContext) {
     let native = shelbi_app::launch::NativeCapability::current();
     rig.far.remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(native));
     click(cx, h, "machine-screen-action");
+    // Its pane gave up on the changed Shelbi, and says so until it's let go.
+    settle(cx, "the pane let go", |cx| card(cx, h, &id).is_none());
     live(cx, h, &id, 1);
     assert_eq!(status_of(cx, &rig.far), MachineStatus::Connected);
     assert!(read(cx, h, |w, _| w.shows(&id)));
