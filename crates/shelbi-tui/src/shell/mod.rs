@@ -15658,20 +15658,21 @@ mod tests {
         }
         assert!(!text.contains("(Wiki)"), "Documentation's row drops \"(Wiki)\":\n{text}");
 
-        // Into the page, down to Jobs & Reminders, Enter turns it on.
+        // Into the page, down to Jobs & Reminders (last), Enter turns it on.
         press(&mut st, KeyCode::Tab);
-        press(&mut st, KeyCode::Down);
-        press(&mut st, KeyCode::Down);
+        for _ in 0..4 {
+            press(&mut st, KeyCode::Down);
+        }
         press(&mut st, KeyCode::Enter);
         assert!(st.settings.navigation().is_on(NavView::JobsReminders), "shown at once, pending");
         settle_agents(&mut st, "the save lands", |st| st.settings.navigation().status() == &SaveStatus::Saved);
         assert_eq!(
             shelbi_state::workflow_config::project_nav("proj"),
-            [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog]
+            [NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::Changelog, NavView::JobsReminders]
         );
         // The sidebar lists it without waiting for a refresh.
         let labels: Vec<String> = st.sidebar_model.as_ref().unwrap().nav.iter().map(|n| n.label.clone()).collect();
-        assert_eq!(labels, ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation", "Changelog"]);
+        assert_eq!(labels, ["Orchestrator", "Issues", "Documentation", "Changelog", "Jobs & Reminders"]);
 
         // ← turns it off again.
         press(&mut st, KeyCode::Left);
@@ -15680,38 +15681,38 @@ mod tests {
         });
         assert_eq!(shelbi_state::workflow_config::project_nav("proj"), NavView::DEFAULTS.to_vec());
 
-        // Down to Changelog, Shift+↑ twice: it moves above Jobs &
-        // Reminders, the focus going with it, and the sidebar follows.
-        press(&mut st, KeyCode::Down);
-        press(&mut st, KeyCode::Down);
+        // Up to Changelog, Shift+↑ twice: it moves above Issues, the
+        // focus going with it, and the sidebar follows.
+        press(&mut st, KeyCode::Up);
         let shift = |st: &mut ShellState, code| st.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::SHIFT)));
         shift(&mut st, KeyCode::Up);
         settle_agents(&mut st, "the move lands", |st| st.settings.navigation().status() == &SaveStatus::Saved);
         shift(&mut st, KeyCode::Up);
         settle_agents(&mut st, "the second move lands", |st| {
-            st.settings.navigation().status() == &SaveStatus::Saved && st.settings.navigation().rows()[2] == NavView::Changelog
+            st.settings.navigation().status() == &SaveStatus::Saved && st.settings.navigation().rows()[1] == NavView::Changelog
         });
         assert_eq!(
             st.settings.navigation().rows(),
-            [NavView::Orchestrator, NavView::Issues, NavView::Changelog, NavView::JobsReminders, NavView::Docs]
+            [NavView::Orchestrator, NavView::Changelog, NavView::Issues, NavView::Docs, NavView::JobsReminders]
         );
         assert_eq!(
             shelbi_state::workflow_config::project_nav("proj"),
-            [NavView::Orchestrator, NavView::Issues, NavView::Changelog, NavView::Docs]
+            [NavView::Orchestrator, NavView::Changelog, NavView::Issues, NavView::Docs]
         );
         let labels: Vec<String> = st.sidebar_model.as_ref().unwrap().nav.iter().map(|n| n.label.clone()).collect();
-        assert_eq!(labels, ["Orchestrator", "Issues", "Changelog", "Documentation"]);
+        assert_eq!(labels, ["Orchestrator", "Changelog", "Issues", "Documentation"]);
         // The page draws the new order.
         draw_frame(&mut term, &mut st).unwrap();
         let text = screen_text(&term);
-        // Row by row: each screen line holds the settings sidebar, then the
-        // page.
+        // Row by row: each screen line holds the settings sidebar (which
+        // has an Issues page too), then the page: a label padded to its
+        // toggle.
         let at = |label: &str| {
             text.lines()
-                .position(|l| l.contains(label) && l.contains(" ]"))
+                .position(|l| l.contains(&format!("{label:<18}[")))
                 .unwrap_or_else(|| panic!("{label:?} on the page:\n{text}"))
         };
-        assert!(at("Changelog") < at("Jobs & Reminders"), "{text}");
+        assert!(at("Changelog") < at("Issues") && at("Issues") < at("Jobs & Reminders"), "{text}");
         // Enter on the moved row (the focus followed it) turns Changelog off.
         press(&mut st, KeyCode::Enter);
         assert!(!st.settings.navigation().is_on(NavView::Changelog));

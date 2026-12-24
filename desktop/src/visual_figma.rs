@@ -3079,15 +3079,8 @@ impl Run {
     /// `-narrow-selected`). The sidebar model is the fixture's, with the row
     /// turned on in the nav and the count the hub would read.
     fn jobs_nav_count(&mut self, running: usize) {
-        use shelbi_core::NavView;
         let plain = self.sidebar.clone();
-        self.sidebar.nav = shelbi_app::view::nav_items(&[
-            NavView::Orchestrator,
-            NavView::Issues,
-            NavView::JobsReminders,
-            NavView::Docs,
-            NavView::Changelog,
-        ]);
+        self.sidebar.nav = shelbi_app::view::nav_items(&shelbi_core::NavView::ALL);
         self.sidebar.active_jobs = running;
         let narrow = shelbi_app::nav::SIDEBAR_MIN_COLS;
         for (name, view, width) in [

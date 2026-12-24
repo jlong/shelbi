@@ -471,6 +471,10 @@ mod tests {
                 assert_eq!(views.iter().filter(|v| v.view == *want).count(), 1, "{want:?} with nav {nav:?}");
             }
         }
+        // Every view on: the palette lists them in the nav's order, Jobs &
+        // Reminders last.
+        let on: Vec<String> = palette_views(&NavView::ALL).into_iter().filter(|v| v.in_nav).map(|v| v.title).collect();
+        assert_eq!(on, ["Orchestrator", "Issues", "Documentation", "Changelog", "Jobs & Reminders"]);
         // Nothing on the nav: every view is palette-only, none carries a chord.
         assert!(palette_views(&[]).iter().all(|v| !v.in_nav));
         // Jobs & Reminders on the nav is the palette's Jobs entry, by its
