@@ -23,13 +23,16 @@
 //! launch without a session file migrates that one to a single window on the
 //! launch project.
 //!
-//! The files are the desktop app's alone. A missing or unreadable file is the
+//! The files are the desktop app's to write. Only the slots' tabs are read by
+//! another program: `shelbi remote list`, for this machine's tab order
+//! ([`shelbi_app::launch::desktop_windows`]). A missing or unreadable file is the
 //! default state, never an error: a window must always open.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+pub use shelbi_app::launch::desktop_windows::{SavedMachineTabs, SESSION_FILE_NAME};
 use shelbi_app::nav::{DEFAULT_SIDEBAR_WIDTH, LEGACY_DOCS_VIEW};
 use shelbi_app::panes::PaneId;
 use shelbi_app::View;
@@ -39,8 +42,6 @@ use crate::views::pane_width::DEFAULT_W;
 
 /// The pre-slot per-project window file, read only to migrate it.
 pub const LEGACY_FILE_NAME: &str = "desktop-window.json";
-/// The window slots, under the Shelbi home.
-pub const SESSION_FILE_NAME: &str = "desktop-windows.json";
 /// A project's view state, under its state directory.
 pub const VIEW_FILE_NAME: &str = "desktop-view.json";
 
@@ -188,20 +189,6 @@ pub struct SavedShellTab {
     /// It was the selected tab: the window comes back showing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub selected: bool,
-}
-
-/// One machine's tab set, saved for a window that isn't on it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedMachineTabs {
-    /// The machine: `None` is this Mac.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    /// Its project tabs, in order.
-    #[serde(default)]
-    pub tabs: Vec<ProjectKey>,
-    /// The project selected there, if a project was.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected: Option<ProjectKey>,
 }
 
 /// `state` with every tab on its machine's set, the window on `machine`
@@ -640,7 +627,7 @@ impl ProjectViewState {
 }
 
 /// Read `path` as JSON, the default for a missing or malformed file.
-fn load_json<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
+pub(crate) fn load_json<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -1148,6 +1135,32 @@ mod tests {
         let path = temp_dir("session").join(SESSION_FILE_NAME);
         write_json(&path, &session).unwrap();
         assert_eq!(load_json::<WindowSession>(&path), session);
+    }
+
+    /// The file as this app writes it, read by what `shelbi remote list`
+    /// tells other machines with.
+    #[test]
+    fn the_saved_slots_say_this_machines_tab_order() {
+        use shelbi_app::launch::desktop_windows::own_tab_order_in;
+        let local = |names: &[&str]| names.iter().map(|n| ProjectKey::local(*n)).collect::<Vec<_>>();
+        let mut session = WindowSession::default();
+        let open = |state: WindowState| Slot { project: None, open: true, state };
+        // Away on devbox, its tabs here waiting, a shell among devbox's.
+        let state = WindowState {
+            tabs: vec![ProjectKey::remote("devbox", "far")],
+            away: vec![SavedMachineTabs { host: None, tabs: local(&["web", "api"]), selected: None }],
+            machine: Some("devbox".into()),
+            far_shell_tabs: vec![SavedShellTab { set: Some("devbox".into()), ..shell_tab(1, false) }],
+            ..WindowState::default()
+        };
+        session.set(0, open(state));
+        session.set(1, open(WindowState { tabs: local(&["old"]), ..WindowState::default() }));
+        session.close(1);
+        let state = WindowState { tabs: local(&["docs", "web"]), shell_tabs: vec![shell_tab(0, true)], ..WindowState::default() };
+        session.set(2, open(state));
+        let path = temp_dir("order").join(SESSION_FILE_NAME);
+        write_json(&path, &session).unwrap();
+        assert_eq!(own_tab_order_in(&path).unwrap(), ["web", "api", "docs"]);
     }
 
     #[test]

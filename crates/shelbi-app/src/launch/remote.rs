@@ -232,6 +232,8 @@ pub struct FakeRemote {
     versions: std::sync::Mutex<std::collections::HashMap<String, (String, Option<super::NativeCapability>)>>,
     /// `(host, project)` pairs whose listing marks the project open.
     open: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// The hosts that say how their own app's tabs are ordered.
+    tab_orders: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// Hosts whose `shelbi` is the copy Shelbi manages there.
     managed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -362,6 +364,16 @@ impl FakeRemote {
         }
     }
 
+    /// `host`'s listing says its own app has its tabs in the order `names`
+    /// ([`super::RemoteListing::tab_order`]). Unset, it says nothing, as an
+    /// older Shelbi.
+    pub fn set_far_tab_order(&self, host: &str, names: &[&str]) {
+        self.tab_orders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_string(), names.iter().map(|n| n.to_string()).collect());
+    }
+
     /// The hosts searched, in order.
     pub fn searched(&self) -> Vec<String> {
         self.searched.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -464,6 +476,7 @@ impl RemoteConnector for FakeRemote {
                     path: s.path,
                 })
                 .collect(),
+            tab_order: self.tab_orders.lock().unwrap_or_else(|p| p.into_inner()).get(&host).cloned(),
             native,
             binary: self
                 .managed

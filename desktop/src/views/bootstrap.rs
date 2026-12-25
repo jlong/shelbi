@@ -1797,6 +1797,7 @@ mod tests {
                     path: "~/web".into(),
                     open: true,
                 }],
+                tab_order: None,
                 native: Some(shelbi_app::launch::NativeCapability::current()),
                 binary: None,
             };

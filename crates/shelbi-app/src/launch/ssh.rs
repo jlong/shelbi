@@ -227,6 +227,13 @@ pub struct RemoteListing {
     pub daemon_running: bool,
     /// The registered projects, most recently opened first.
     pub projects: Vec<RemoteProject>,
+    /// The names of the projects with a tab in this machine's own desktop
+    /// app, in its tabs' order ([`super::desktop_windows::own_tab_order`]): a
+    /// window on another machine puts its tabs here in it. `None` from a host
+    /// with no desktop app, or that predates this. Additive, so
+    /// [`REMOTE_PROTOCOL`] is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_order: Option<Vec<String>>,
     /// The protocols this Shelbi speaks for a native remote window. `None`
     /// from a host that predates it (its listing has no `native`), which
     /// then opens in the terminal view. Additive, so [`REMOTE_PROTOCOL`] is
@@ -251,7 +258,7 @@ impl RemoteListing {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let projects = shelbi_state::list_projects()?
+        let projects: Vec<RemoteProject> = shelbi_state::list_projects()?
             .into_iter()
             .map(|p| RemoteProject {
                 path: super::display_path(&p.repo_path, home.as_deref()),
@@ -260,12 +267,17 @@ impl RemoteListing {
                 name: p.name,
             })
             .collect();
+        let tab_order = super::desktop_windows::own_tab_order().map(|mut names| {
+            names.retain(|name| projects.iter().any(|p| p.name == *name));
+            names
+        });
         Ok(RemoteListing {
             protocol: REMOTE_PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_string(),
             user: local_user(),
             daemon_running: super::route::daemon_state() == super::DaemonState::Running,
             projects,
+            tab_order,
             native: Some(NativeCapability::current()),
             binary: None,
         })
@@ -1046,6 +1058,7 @@ mod tests {
                     open: false,
                 },
             ],
+            tab_order: None,
             native: None,
             binary: None,
         }
@@ -1719,6 +1732,22 @@ mod tests {
         // A project object written by hand, with `open` alone missing.
         let one: RemoteProject = serde_json::from_str(r#"{"name":"api","path":"~/api"}"#).unwrap();
         assert!(!one.open);
+    }
+
+    /// Either side may predate the tab order: it connects as before.
+    #[test]
+    fn the_tab_order_is_optional_both_ways() {
+        let mut new = listing("0.42.0", true);
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(!text.contains("tab_order"), "{text}");
+        assert_eq!(serde_json::from_str::<RemoteListing>(&text).unwrap().tab_order, None);
+
+        new.tab_order = Some(vec!["web".into(), "shelbi".into()]);
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<RemoteListing>(&text).unwrap(), new);
+        // An older client ignores it.
+        let old: ListingV2 = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.protocol, old.projects.len()), (REMOTE_PROTOCOL, 2));
     }
 
     fn native_listing(version: &str, native: Option<NativeCapability>) -> RemoteListing {

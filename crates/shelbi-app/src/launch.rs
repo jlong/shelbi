@@ -28,6 +28,7 @@
 //!   wizard; connecting remembers the session.
 
 pub mod connect;
+pub mod desktop_windows;
 pub mod link;
 pub mod machine_palette;
 pub mod machine_rows;

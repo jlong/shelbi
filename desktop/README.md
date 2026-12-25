@@ -145,6 +145,10 @@ it's attached, else on the primary display. It reopens at exactly its saved
 frame when that fits the display's visible area (a window filling the screen
 included, even under Stage Manager); a frame that no longer fits is shrunk
 and moved onto it.
+Another machine's tabs come up in the order you last dragged them into, kept
+per machine in `~/.shelbi/desktop-tab-order.json`; until you drag one, in the
+order that machine's own app has them. A window orders them as it arrives there
+and moves none while it stays.
 Where each project was left (view, sidebar selection and scroll, open review,
 board filter) is in `~/.shelbi/projects/<project>/desktop-view.json`, so a
 switch back lands there. (The old per-project `desktop-window.json` is read
