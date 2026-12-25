@@ -109,7 +109,7 @@ pub(super) fn draw(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) 
 }
 
 /// Draw one frame of `handle` and nothing else: what the user sees first.
-fn draw_only(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) {
+pub(super) fn draw_only(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) {
     cx.update(|cx| {
         cx.update_window(*handle, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap()

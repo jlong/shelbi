@@ -42,7 +42,7 @@ use shelbi_app::command::CommandRegistry;
 use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 
 /// The shells' panes: the pane fakes ([`super::pane_tests::FakePanes`]).
-struct FakeShells {
+pub(super) struct FakeShells {
     panes: Arc<PaneState>,
     /// Each place looked up, with the project it was looked up in.
     places: Mutex<Vec<(Option<String>, ShellPlace)>>,
@@ -59,7 +59,7 @@ impl FakeShells {
     }
 
     /// The last pane linked.
-    fn last_pane(&self) -> PaneId {
+    pub(super) fn last_pane(&self) -> PaneId {
         self.panes.linked().last().map(|(id, _)| id.clone()).expect("a shell opened")
     }
 
@@ -79,7 +79,7 @@ impl FakeShells {
     }
 }
 
-fn setup(cx: &mut TestAppContext) -> (Fixture, Arc<FakeShells>) {
+pub(super) fn setup(cx: &mut TestAppContext) -> (Fixture, Arc<FakeShells>) {
     let f = fixture(cx);
     launch_deps(cx);
     let panes = Arc::new(PaneState::default());
@@ -118,7 +118,7 @@ fn age(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) {
 }
 
 /// alpha, beta, then a shell opened from the New tab after them.
-fn with_shell(cx: &mut TestAppContext, f: &Fixture) -> (WindowHandle<ShelbiWindow>, String) {
+pub(super) fn with_shell(cx: &mut TestAppContext, f: &Fixture) -> (WindowHandle<ShelbiWindow>, String) {
     let h = with_new_tab(cx, f);
     click(cx, h, "launch-open-shell");
     let id = tabs_of(cx, h).into_iter().find(|t| is_shell_tab(t)).expect("a shell's tab");
@@ -427,7 +427,7 @@ fn a_shell_tab_keeps_running_while_the_window_is_on_a_remote(cx: &mut TestAppCon
 
 /// Split the shown shell tab with pane chord `cmd`, and load a Shell in it:
 /// the new pane.
-fn split_shell(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
+pub(super) fn split_shell(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
     vcx(cx, h).simulate_resize(gpui::size(px(1600.0), px(1000.0)));
     draw(cx, h);
     vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::pane_spec(shelbi_app::panes::PaneCommand::SplitRight));

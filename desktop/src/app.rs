@@ -10877,8 +10877,6 @@ impl ShelbiWindow {
                 )
         }));
         let main_theme = *surfaces.pane(self.main_has_pane_focus());
-        // Where the main area starts: a machine dialog centers over it.
-        let main_left = placement.map_or(card::EDGE, |p| p.main_left());
         let handle = column_shown.then(|| {
             // The gap beside the column: nothing is drawn in it, all of it
             // resizes whichever panel the column shows, and a drag lights a
@@ -10919,7 +10917,7 @@ impl ShelbiWindow {
         // The workflow editor takes the whole window: no column and no tab
         // bar, its own titlebar row beside the traffic lights.
         let editing_workflow = self.editing_workflow(cx);
-        let (column, handle) = if editing_workflow { (None, None) } else { (column, handle) };
+        let leading = column.zip(handle).filter(|_| !editing_workflow);
         // The tab bar, over the column and the main area alike, put whether
         // the sidebar shows or not. The chooser (no project) has none; the
         // New tab (no project either) has it.
@@ -11056,30 +11054,29 @@ impl ShelbiWindow {
             .font_family("Geist")
             .type_style(Type::Base)
             // The regions' place in the window; the backdrop under them
-            // paints it. A full-window editor places its own.
-            .when(!editing_workflow, |d| {
-                d.pt(px(card::TOP)).pr(px(card::EDGE)).pb(px(card::EDGE)).when(!column_shown, |d| d.pl(px(card::EDGE)))
-            });
+            // paints it (the left edge's below, once what shows is known).
+            // A full-window editor places its own.
+            .when(!editing_workflow, |d| d.pt(px(card::TOP)).pr(px(card::EDGE)).pb(px(card::EDGE)));
         // Pane layouts whose save is due are written.
         self.poll_pane_saves(cx);
-        let shell = if self.settings_alone() {
+        // What the window shows, after the column if that is drawn beside it.
+        let (leading, main) = if self.settings_alone() {
             // Settings with no project, in place of what it was opened over.
             let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
-            shell.children(column).children(handle).child(main)
+            (leading, main.into_any_element())
         } else if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
             self.keep_new_tab_keys(&launch, window, cx);
             // The New tab: the launch screen fills the window under the bar,
             // in place of the sidebar and the main area alike.
-            shell.child(
-                div()
-                    .debug_selector(|| "new-tab".into())
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(launch),
-            )
+            let main = div()
+                .debug_selector(|| "new-tab".into())
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(launch);
+            (None, main.into_any_element())
         } else if let Some(tab) = self
             .shell
             .clone()
@@ -11095,18 +11092,17 @@ impl ShelbiWindow {
                 .get(&tab)
                 .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, cx.background_executor().now(), cx));
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
-            shell.child(
-                div()
-                    .debug_selector(|| "shell-tab".into())
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    // Its panes say which of them is the card.
-                    .when(!laid_out, |d| d.child(card::here()))
-                    .children(panes),
-            )
+            let main = div()
+                .debug_selector(|| "shell-tab".into())
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                // Its panes say which of them is the card.
+                .when(!laid_out, |d| d.child(card::here()))
+                .children(panes);
+            (None, main.into_any_element())
         } else if let Some(screen) = self.machine_screen(cx) {
             // The window's remote machine isn't up for it (its selected
             // tab's host opening or couldn't, no tab yet, or the shown
@@ -11131,20 +11127,18 @@ impl ShelbiWindow {
             let screen = boot_view::render_machine_screen(&screen, &theme, move |click, window, cx| {
                 let _ = weak.update(cx, |this, cx| this.machine_click(click, window, cx));
             });
-            shell.child(
-                div()
-                    .debug_selector(|| "remote-tab".into())
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(card::here())
-                    .child(screen),
-            )
+            let main = div()
+                .debug_selector(|| "remote-tab".into())
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(card::here())
+                .child(screen);
+            (None, main.into_any_element())
         } else if self.chooser {
-            let chooser = self.render_chooser(tab_bar.is_none(), &theme, cx);
-            shell.child(chooser)
+            (None, self.render_chooser(tab_bar.is_none(), &theme, cx))
         } else {
             self.sync_worker_switch(window, cx);
             self.prune_panes(cx);
@@ -11156,8 +11150,15 @@ impl ShelbiWindow {
             self.sync_pane_insets(cx);
             self.keep_pane_keys(window, cx);
             let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
-            shell.children(column).children(handle).child(main)
+            (leading, main.into_any_element())
         };
+        // Where the main area starts: a machine dialog centers over it.
+        let main_left = placement.filter(|_| leading.is_some()).map_or(card::EDGE, |p| p.main_left());
+        // The column brings the window's left margin with it. Without one
+        // (hidden, or a tab that has none) the main area keeps it.
+        let shell = shell.when(leading.is_none() && !editing_workflow, |d| d.pl(px(card::EDGE)));
+        let (column, handle) = leading.unzip();
+        let shell = shell.children(column).children(handle).child(main);
 
         // Settings ▸ Workspaces' machine dialog, over the whole window (under
         // an overlay opened on top of it).
@@ -11886,6 +11887,9 @@ mod machine_scope_tests;
 #[cfg(test)]
 #[path = "app_machine_screen_tests.rs"]
 mod machine_screen_tests;
+#[cfg(test)]
+#[path = "app_window_gap_tests.rs"]
+mod window_gap_tests;
 #[cfg(test)]
 #[path = "app_new_tab_machines_tests.rs"]
 mod new_tab_machines_tests;
