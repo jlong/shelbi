@@ -314,8 +314,9 @@ pub struct SessionView {
     inset_top: f32,
     inset_bottom: f32,
     /// What the live pane's default background is: the main area's terminals
-    /// (the orchestrator's, a workspace's agent and shell) sit on its canvas,
-    /// [`MAIN_AREA_SURFACE`]; every other session keeps the terminals' own.
+    /// (the orchestrator's, a workspace's agent and shell, the task pane's)
+    /// sit on its canvas, [`MAIN_AREA_SURFACE`]; every other session keeps
+    /// the terminals' own.
     surface: TerminalSurface,
     /// The daemon supervisor's reason a dead orchestrator is not coming back
     /// (the sidebar model's `orchestrator_status`); the orchestrator view's

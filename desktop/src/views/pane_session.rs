@@ -27,7 +27,7 @@ use shelbi_app::view::{ReviewRow, WorkspaceRow};
 
 use super::issues::{IssuesEvent, IssuesView};
 use super::pane_split::PaneSplit;
-use super::session_view::{SessionDeps, SessionView, SessionViewEvent};
+use super::session_view::{SessionDeps, SessionView, SessionViewEvent, MAIN_AREA_SURFACE};
 use crate::refresh::SessionSink;
 
 /// The terminal grid's inset in the pane's session area: the frame's 20pt
@@ -78,6 +78,7 @@ impl PaneSession {
         let view = cx.new(|cx| {
             let mut v = SessionView::new(project, shelbi_app::session::SessionRef::Workspace(String::new()), "", window, deps, sink, cx);
             v.set_idle_placeholder(false);
+            v.set_surface(MAIN_AREA_SURFACE);
             v.set_inset_x(INSET_X);
             v.set_inset_y(INSET_TOP, INSET_BOTTOM);
             v

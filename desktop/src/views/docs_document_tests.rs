@@ -468,24 +468,78 @@ fn the_document_column_is_centered_and_scales_with_the_body(cx: &mut TestAppCont
     assert!((col_w - (body_w - 64.0)).abs() < 0.5);
 }
 
+/// Every screen of the main area sits on the canvas, as the other pages do,
+/// with none of the terminals' own background left on it, at a contrast that
+/// tells the two apart. (Against Issues and the Orchestrator themselves, in
+/// the window: `app_docs_tests.rs`.)
 #[gpui::test]
-fn the_main_area_is_the_terminals_surface_in_every_theme(cx: &mut TestAppContext) {
+fn every_screen_sits_on_the_canvas(cx: &mut TestAppContext) {
+    use crate::app::surface_host::painted;
     use crate::theme::Theme;
-    use gpui::WindowAppearance;
+    use gpui::{px, WindowAppearance};
+    use shelbi_app::docs::DocsStatus;
     use shelbi_app::theme::ThemePreference;
-    for pref in [ThemePreference::Light, ThemePreference::Dark] {
-        let theme = Theme::resolve(pref, WindowAppearance::Light);
-        assert_eq!(super::surface(&theme), theme.terminal_canvas(), "{pref:?}");
-        // At a contrast that moves the canvas, still the terminals' own.
-        let contrasted = theme.with_contrast(40);
-        assert_eq!(super::surface(&contrasted), contrasted.terminal_canvas(), "{pref:?} at contrast");
-        // Translucent: the glass, as under a terminal pane.
-        let glass = theme.with_opacity(0.8);
-        assert_eq!(super::surface(&glass).a, 0.0, "{pref:?} on glass");
-    }
+
+    const TEXT: &str = "# Title\n\nSome `code` and words.\n\n```sh\nls -la\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> Quoted\n\n- [ ] Do it\n";
+    let theme = Theme::resolve(ThemePreference::Dark, WindowAppearance::Dark).with_contrast(50);
+    let old = theme.terminal_canvas();
+    assert!(!painted::same(theme.canvas, old), "50% contrast tells the canvas from the terminals' own");
+    // Every fill on a grid over the main area: the canvas at its foot, the
+    // old color nowhere.
+    let check = |t: &mut T, screen: &str, shown: &str| {
+        t.cx.update(|window, cx| {
+            cx.set_global(theme);
+            window.refresh();
+        });
+        t.frame();
+        assert!(t.drawn(shown), "{screen}: {shown} is drawn");
+        let area = t.bounds("docs-main").expect("the main area");
+        t.cx.update(|window, _| {
+            let foot = gpui::point(area.left() + px(5.0), area.bottom() - px(5.0));
+            let fill = painted::fill(window, foot).expect("painted");
+            assert!(painted::same(fill, theme.canvas), "{screen}: on {fill:?}");
+            let steps = |from: gpui::Pixels, to: gpui::Pixels| {
+                (0..).map(move |i| from + px(2.0 + 9.0 * i as f32)).take_while(move |at| *at < to)
+            };
+            for y in steps(area.top(), area.bottom()) {
+                for x in steps(area.left(), area.right()) {
+                    let coats = painted::coats(window, gpui::point(x, y));
+                    assert!(!coats.iter().any(|c| painted::same(*c, old)), "{screen}: a patch of the old color at {x:?}, {y:?}");
+                }
+            }
+        });
+    };
+
     let mut t = T::open(cx, FakeHub::sample());
-    t.open_doc();
-    assert!(t.drawn("docs-main"));
+    check(&mut t, "nothing open", "docs-main-empty");
+    t.open_doc_with(TEXT);
+    check(&mut t, "a document", "docs-doc-body");
+    t.select_all();
+    t.click_drawn("fmt-heading");
+    check(&mut t, "the editor's toolbar and its menu", "fmt-heading-menu");
+    t.update(|v, _, cx| {
+        v.status = None;
+        cx.notify();
+    });
+    check(&mut t, "loading", "docs-main-loading");
+    t.update(|v, _, cx| {
+        v.status = Some(Err("no hub".into()));
+        cx.notify();
+    });
+    check(&mut t, "unreachable", "docs-main-error");
+
+    let mut hub = FakeHub::sample();
+    hub.hold(DOC, "# Awareness v2\n\nOurs.\n", "# Awareness v2\n\nTheirs.\n");
+    let mut t = T::open(cx, hub);
+    t.click("docs-conflict-notice-resolve");
+    check(&mut t, "the conflict view", "docs-conflict");
+
+    let mut hub = FakeHub::sample();
+    hub.status = Some(DocsStatus::not_set_up());
+    let mut t = T::open(cx, hub);
+    check(&mut t, "setup's intro", "docs-setup-intro");
+    t.click("docs-setup-get-started");
+    check(&mut t, "setup's question", "docs-setup-choose");
 }
 
 /// Every heading level, then body text.

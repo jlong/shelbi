@@ -11735,7 +11735,7 @@ mod panes_host;
 mod far_shells;
 
 #[path = "app_surface.rs"]
-mod surface_host;
+pub(crate) mod surface_host;
 
 #[path = "app_pane_restore.rs"]
 mod panes_restore;
