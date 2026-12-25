@@ -19,7 +19,7 @@ one engine both clients share ([Themes and palettes](#themes-and-palettes)).
   focus ring and glow, empty states, tooltips).
 - `src/theme/diff.rs`: the diff view's colors, as meanings over the roles
   (`DiffColors`, `syntax_color`). Derived, since Figma has no diff frame yet.
-- `src/theme/motion.rs`: the motion: the easing curve, the spring the
+- `src/theme/motion.rs`: the motion: the easing curve, the springs the
   selection chip slides on, and the fades every hover and press runs.
 - `src/theme/omarchy.rs`: a shared-engine palette (a catalog theme or
   Omarchy's active one) laid over the desktop's roles, with the contrast
@@ -413,10 +413,17 @@ tiles follow the galleries.
   project switcher's menu (in and out) and the board's and Activity's filter
   menus (in), 400ms for the palette and dialogs, their scrim fading with
   them.
-- **The selection chip** slides between rows on a damped spring (damping
-  ratio 0.75 at 22 rad/s: framer-motion's `bounce: 0.25`), reaching its row
-  in about 200ms with a 3% overshoot and settling by 350ms. A retarget
-  mid-slide starts from where the chip is, with its velocity.
+- **The selection chip** slides between rows on a damped spring, and the
+  farther it goes the longer it takes (`slide_time`: it grows with the square
+  root of the distance). It arrives in 170ms over 40px (the next sidebar
+  row), 215ms over 120px, 280ms over 300px, 350ms over 600px and 455ms over
+  1200px, never sooner than 166ms or later than 480ms. The distance is how
+  far its farthest corner has to go, so growing counts too. The damping ratio
+  is 0.75 (framer-motion's `bounce: 0.25`, a 3% overshoot), and higher on a
+  long slide, so the chip never passes its row by more than 3.5px. A retarget
+  mid-slide starts from where the chip is, with its velocity, and takes the
+  time of the distance left. Every `SlideTrack` does this by itself: no
+  caller passes a duration.
 - **Hover and press** fade a control's fill over about 200ms (a critically
   damped spring, no overshoot).
 - **Switches** (`controls::switch` and `controls::settings_switch`, so every

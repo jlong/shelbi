@@ -12,9 +12,9 @@
 //! first tab, with the sidebar's own reveal, to bring it back (the sidebar's
 //! header row has the toggle otherwise). The selected tab is a raised chip of
 //! the canvas; the rest are unfilled, and fade a fill in under the pointer.
-//! Selecting another tab slides that chip to it, under the names, on the
-//! sidebar selection's spring ([`motion::SlideTrack`], [`sliding_pill`]); at
-//! rest the selected tab draws it itself. While the tabs themselves move (a
+//! Selecting another tab slides that chip to it, under the names, as the
+//! sidebar's selection slides, longer to a farther tab
+//! ([`motion::SlideTrack`], [`sliding_pill`]); at rest the selected tab draws it itself. While the tabs themselves move (a
 //! drag, the toggle or the switcher coming in) it jumps instead, so it is
 //! always on its tab.
 //! Hovering a tab swaps

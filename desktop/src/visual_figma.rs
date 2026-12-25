@@ -7865,7 +7865,7 @@ impl Run {
         handle
             .update(&mut self.cx, |w, window, cx| w.offscreen_switch_to("32pixels", window, cx))
             .unwrap();
-        self.slide_frames(handle, "state-tab-slide", &[0, 32, 64, 96, 128, 160]);
+        self.slide_frames(handle, "state-tab-slide", &[0, 48, 96, 144, 192, 240, 288]);
         self.slide_frames(handle, "state-tab-slide-landed", &[1000]);
         handle
             .update(&mut self.cx, |w, window, cx| w.offscreen_new_tab(window, cx))
