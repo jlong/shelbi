@@ -24,7 +24,7 @@ use shelbi_app::settings::tracker::SWITCH_ANYWAY;
 use super::{PAGE_MAX_W, PAGE_PAD_X};
 use crate::elements::spinner;
 use crate::theme::style::{self, tooltip, ButtonKind, ButtonSize, Type, Typography};
-use crate::theme::Theme;
+use crate::theme::{card, Theme};
 
 /// What the bar says.
 pub const UNSAVED_CHANGES: &str = "Unsaved changes";
@@ -167,6 +167,8 @@ impl RenderOnce for FormBar {
             .border_t_1()
             .border_color(theme.divider)
             .bg(theme.solid().canvas)
+            .relative()
+            .children(card::ground(&theme))
             // Clicks on the bar never reach the page under it.
             .occlude()
             .child(row)

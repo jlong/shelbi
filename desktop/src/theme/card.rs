@@ -19,15 +19,37 @@
 //! Nothing can be painted back over glass, so there [`corners`] does nothing
 //! and whatever has a fill of its own at a card's corner rounds it
 //! ([`Rounded`]).
+//!
+//! In the main window the card slides to the region the keyboard went to
+//! (`app_surface.rs` decides when), on the [`SlideTrack`] the tabs' pill and
+//! the sidebar's chip slide on. Each region says where it is under its name
+//! ([`NAV`], [`MAIN`], a pane's), the same every frame, card or not. On the
+//! way:
+//!
+//! - the backdrop paints the card where the slide has it, and the regions
+//!   paint no background of their own over it ([`Theme::nested`]);
+//! - a region's colors go from one of its themes to the other as the card
+//!   covers it ([`covered`]);
+//! - what has to hide something under it, and so can't let the card show
+//!   through, paints the card itself ([`ground`]);
+//! - it is the regions' corners that are cleaned up, not the card's, which
+//!   is passing under them ([`region_corners`]).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use gpui::{
     canvas, div, point, px, quad, size, App, BorderStyle, Bounds, ContentMask, Corners, Div, Edges, Global, Hsla, IntoElement,
-    ParentElement, Pixels, Styled, Window, WindowId,
+    ParentElement, Pixels, SharedString, Styled, Window, WindowId,
 };
 
+use super::motion::{SharedTrack, SlideTrack};
 use super::{style, Theme};
+
+/// The leading column, among the regions the card slides between.
+pub const NAV: &str = "nav";
+/// The main area, or in a split tab its main pane.
+pub const MAIN: &str = "main";
 
 /// A region's corners.
 pub const RADIUS: f32 = 12.0;
@@ -71,31 +93,89 @@ pub fn backdrop(theme: &Theme) -> impl IntoElement {
     canvas(
         // Before the regions say: a frame with no card has none.
         |_, window, cx| set(None, window, cx),
+        move |all, _, window, cx| paint(&theme, all, bounds(window, cx), window),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// [`backdrop`] in a window whose card slides between the regions in `track`:
+/// it is at `sliding`, or where [`here`] says at rest.
+pub fn sliding_backdrop(theme: &Theme, track: &SharedTrack, sliding: Option<Bounds<Pixels>>) -> impl IntoElement {
+    let (theme, track) = (*theme, track.clone());
+    canvas(
+        move |_, window, cx| {
+            set(None, window, cx);
+            // The regions this frame draws say where they are again, and one
+            // it doesn't is gone.
+            track.borrow_mut().retain(|_| false);
+        },
         move |all, _, window, cx| {
-            let ground = theme.sidebar;
-            let Some(card) = bounds(window, cx) else {
-                window.paint_quad(gpui::fill(all, ground));
-                return;
-            };
-            let shadow = style::raised_drops(&theme);
-            let radii = Corners::all(px(RADIUS));
-            if theme.translucent() {
-                around(card, all, ground, window);
-                let below = Bounds::from_corners(point(all.left(), card.bottom()), all.bottom_right());
-                window.with_content_mask(Some(ContentMask { bounds: below }), |window| {
-                    window.paint_drop_shadows(card, radii, &shadow);
-                });
-            } else {
-                window.paint_quad(gpui::fill(all, ground));
-                window.paint_drop_shadows(card, radii, &shadow);
+            if sliding.is_some() {
+                set(sliding, window, cx);
             }
-            window.paint_quad(gpui::fill(card, theme.canvas).corner_radii(radii));
+            paint(&theme, all, bounds(window, cx), window);
         },
     )
     .absolute()
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// `theme`'s window background over `all`, with `card` on it.
+fn paint(theme: &Theme, all: Bounds<Pixels>, card: Option<Bounds<Pixels>>, window: &mut Window) {
+    let ground = theme.sidebar;
+    let Some(card) = card else {
+        window.paint_quad(gpui::fill(all, ground));
+        return;
+    };
+    let shadow = style::raised_drops(theme);
+    let radii = Corners::all(px(RADIUS));
+    if theme.translucent() {
+        around(card, all, ground, window);
+        let below = Bounds::from_corners(point(all.left(), card.bottom()), all.bottom_right());
+        window.with_content_mask(Some(ContentMask { bounds: below }), |window| {
+            window.paint_drop_shadows(card, radii, &shadow);
+        });
+    } else {
+        window.paint_quad(gpui::fill(all, ground));
+        window.paint_drop_shadows(card, radii, &shadow);
+    }
+    window.paint_quad(gpui::fill(card, theme.canvas).corner_radii(radii));
+}
+
+/// While the card slides, the window's background and the card as they are
+/// behind this element's parent, opaque: for a bar that hides what scrolls
+/// under it and would otherwise look like one. The parent's first child; it
+/// must be `relative` or `absolute`. `theme` is the region's.
+pub fn ground(theme: &Theme) -> Option<impl IntoElement> {
+    let moving = theme.card_moving();
+    let theme = theme.opaque();
+    moving.then(|| {
+        canvas(
+            |_, _, _| {},
+            move |all, _, window, cx| {
+                let card = bounds(window, cx);
+                window.with_content_mask(Some(ContentMask { bounds: all }), |window| paint(&theme, all, card, window));
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    })
+}
+
+/// How much of each region in `track` a card at `card` covers, 0 to 1.
+pub fn covered(track: &SlideTrack, card: Bounds<Pixels>) -> HashMap<SharedString, f32> {
+    let area = |b: Bounds<Pixels>| b.size.width.as_f32().max(0.0) * b.size.height.as_f32().max(0.0);
+    track
+        .rows()
+        .map(|(key, region)| (key.clone(), area(region.intersect(&card)) / area(region).max(1.0)))
+        .collect()
 }
 
 /// The region this fills is the card. A child of the region, which must be
@@ -124,6 +204,59 @@ pub fn corners(theme: &Theme) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// [`corners`] in a window whose card slides between the regions in `track`:
+/// what is behind each region, over whatever poked past its corners, whether
+/// it is the card or not. So nothing changes at a region's corners as the
+/// card leaves it or arrives. Under a card on its way (`sliding`) that is the
+/// card where it covers the corner.
+pub fn region_corners(theme: &Theme, track: &SharedTrack, sliding: bool) -> impl IntoElement {
+    let (theme, track) = (*theme, track.clone());
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, cx| {
+            let Some(card) = bounds(window, cx).filter(|_| !theme.translucent()) else {
+                return;
+            };
+            if !sliding {
+                around(card, card, theme.sidebar, window);
+            }
+            for (_, region) in track.borrow().rows() {
+                if !sliding && region == card {
+                    continue;
+                }
+                around(region, region, theme.sidebar, window);
+                let under = region.intersect(&card);
+                if sliding && under.size.width > px(0.0) && under.size.height > px(0.0) {
+                    around(region, under, theme.canvas, window);
+                    // The card's own corners, only where they are in the
+                    // region's: anywhere else they pass under its content.
+                    for corner in corner_boxes(region) {
+                        let corner = corner.intersect(&under);
+                        if corner.size.width > px(0.0) && corner.size.height > px(0.0) {
+                            around(card, corner, theme.sidebar, window);
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The squares the corners of `b` are rounded in.
+fn corner_boxes(b: Bounds<Pixels>) -> [Bounds<Pixels>; 4] {
+    let r = size(px(RADIUS), px(RADIUS));
+    [
+        Bounds::new(b.origin, r),
+        Bounds::new(point(b.right() - r.width, b.top()), r),
+        Bounds::new(point(b.left(), b.bottom() - r.height), r),
+        Bounds::new(point(b.right() - r.width, b.bottom() - r.height), r),
+    ]
 }
 
 /// `color` over `area` except inside the rounded `card`: the border of a
@@ -207,4 +340,89 @@ pub fn under_title_bar() -> Div {
         .mx(px(EDGE))
         .mb(px(EDGE))
         .child(here())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::div;
+
+    use super::*;
+    use crate::app::surface_host::painted;
+    use crate::theme::motion::{origin_probe, probe};
+
+    /// Two regions painted red up to their square corners, over a card at
+    /// `card`.
+    struct Poking {
+        theme: Theme,
+        track: SharedTrack,
+        card: Option<Bounds<Pixels>>,
+    }
+
+    fn at(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    fn left() -> Bounds<Pixels> {
+        at(10.0, 10.0, 100.0, 200.0)
+    }
+
+    fn right() -> Bounds<Pixels> {
+        at(120.0, 10.0, 100.0, 200.0)
+    }
+
+    impl gpui::Render for Poking {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let region = |b: Bounds<Pixels>, key: &'static str| {
+                let place = div().absolute().left(b.left()).top(b.top()).w(b.size.width).h(b.size.height);
+                place.bg(gpui::red()).child(probe(&self.track, key))
+            };
+            div()
+                .relative()
+                .size_full()
+                .child(sliding_backdrop(&self.theme, &self.track, self.card))
+                .child(origin_probe(&self.track))
+                .child(region(left(), NAV).child(here()))
+                .child(region(right(), MAIN))
+                .child(region_corners(&self.theme, &self.track, self.card.is_some()))
+        }
+    }
+
+    /// What pokes past a region's rounded corner is painted over with what is
+    /// under it: the card where the card is, the window's background
+    /// elsewhere. Nothing inside the corner is touched.
+    #[gpui::test]
+    fn a_regions_corners_show_what_is_under_them(cx: &mut gpui::TestAppContext) {
+        let theme = Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark);
+        let track = SharedTrack::default();
+        let (view, cx) = cx.add_window_view(move |_, _| Poking { theme, track, card: None });
+        let corners = |b: Bounds<Pixels>, i: f32| {
+            let i = px(i);
+            [b.origin + point(i, i), b.top_right() + point(-i, i), b.bottom_left() + point(i, -i), b.bottom_right() + point(-i, -i)]
+        };
+        let (on, off) = (theme.canvas, theme.sidebar);
+        for (card, in_left, in_right) in [
+            (None, [off; 4], [off; 4]),
+            // Under the one's right half and the other's left.
+            (Some(at(60.0, 10.0, 110.0, 200.0)), [off, on, off, on], [on, off, on, off]),
+            // Its own round corners just inside the left region's.
+            (Some(at(11.0, 10.0, 107.0, 200.0)), [off, on, off, on], [off; 4]),
+        ] {
+            view.update(cx, |v, cx| {
+                v.card = card;
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, _| {
+                let fill = |at| painted::fill(window, at).expect("painted");
+                for (region, want) in [(left(), in_left), (right(), in_right)] {
+                    for (at, want) in corners(region, 1.0).into_iter().zip(want) {
+                        assert!(painted::same(fill(at), want), "card {card:?}, {at:?}: {:?}, not {want:?}", fill(at));
+                    }
+                    for at in corners(region, 6.0) {
+                        assert!(painted::same(fill(at), gpui::red()), "card {card:?}, {at:?}: {:?}", fill(at));
+                    }
+                }
+            });
+        }
+    }
 }

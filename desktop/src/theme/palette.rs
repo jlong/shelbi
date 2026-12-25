@@ -273,6 +273,15 @@ macro_rules! palette {
                 }
             }
 
+            /// Each role of this palette and the same one of `other`, put
+            /// together with `f`.
+            pub fn zip<D>(&self, other: &Self, mut f: impl FnMut(C, C) -> D) -> Palette<D> {
+                Palette {
+                    appearance: self.appearance,
+                    $( $role: f(self.$role, other.$role), )+
+                }
+            }
+
             /// Convert every role with `f`, which is told the role's name
             /// (the contrast setting adjusts a role by what it is for).
             pub fn map_named<D>(&self, mut f: impl FnMut(&'static str, C) -> D) -> Palette<D> {

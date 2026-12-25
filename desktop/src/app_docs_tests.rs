@@ -77,6 +77,9 @@ impl W {
         self.h.draw();
         self.now.set(self.now.get() + SLIDE.max(REVEAL) + Duration::from_millis(1));
         self.h.draw();
+        if self.update(|w, _, _| w.land_card()) {
+            self.h.draw();
+        }
     }
 
     /// Show the Documentation as its nav row does (the tap records commands, so the

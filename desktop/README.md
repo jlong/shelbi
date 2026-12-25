@@ -479,6 +479,7 @@ desktop/
   src/visual_fixtures.rs `--visual-figma-fixtures <root>` (feature `visual-check`): the Figma fixture project, any OS
   src/bench/           `--bench-term` (feature `bench`): the terminal performance bench and its helpers
   src/bench_push.rs    `--bench-push` (feature `visual-check`): frame timing of the column push
+  src/bench_slide.rs   `--bench-slide` (feature `visual-check`): frame timing of the focus card's slide between two busy terminals
 ```
 
 Which subtask fills what:

@@ -691,7 +691,7 @@ Zed-git comparison is in "The channel evaluation" above.
   | `--visual-check` | yes | no |
   | `--visual-views`, `--visual-workspace`, `--visual-review` | yes | no |
   | `--visual-figma` (the offscreen Figma QA) | yes | no |
-  | `--bench-board`, `--bench-builder`, `--bench-activity` | yes | no |
+  | `--bench-board`, `--bench-builder`, `--bench-activity`, `--bench-slide` | yes | no |
 
   The run's theme helpers (`visual_theme`) and the fixture project
   (`visual_fixtures`) moved out of `visual_check` and `visual_figma` so the

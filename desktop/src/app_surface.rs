@@ -12,14 +12,20 @@
 //! switcher, a tab's or project's name being edited) changes nothing: the region that had it keeps the background
 //! until a region has it again.
 //!
+//! When the focus moves, the card slides from the one region to the other
+//! ([`ShelbiWindow::slide_card`]), unless what is on screen changed with it.
+//! Only the card: the keyboard is already where it went.
+//!
 //! Settings' sidebar has no focus of its own: it has the keys while they are
 //! on the window. Its page has one that covers it (`views/settings_focus.rs`).
 //! Which of the two was lit last says where the keys go when nothing has them
 //! ([`ShelbiWindow::focus_settings_side`]).
 
-use gpui::Focusable;
+use gpui::{Bounds, Focusable, Pixels, Size};
 
 use super::*;
+use crate::panes::PaneHome;
+use crate::theme::motion::SharedTrack;
 
 /// What [`ShelbiWindow`] remembers between frames to place its regions.
 #[derive(Default)]
@@ -28,6 +34,8 @@ pub(crate) struct SurfaceState {
     on_nav: bool,
     /// Whether the last frame drew a dialog in a region.
     dialog: bool,
+    /// Whether the last look couldn't tell yet.
+    unsure: bool,
     /// Whether what floats over the regions had the keyboard last frame.
     elsewhere: bool,
     /// The themes drawn with, derived again only when the app's changes.
@@ -40,6 +48,29 @@ pub(crate) struct SurfaceState {
     /// Whether the open workflow or agent editor was opened with the keyboard
     /// on Settings' page, which has it again when the editor closes.
     editor_from_page: bool,
+    /// The regions as last drawn, and the card's way between them.
+    pub(crate) track: SharedTrack,
+    /// What the last frame showed.
+    scene: Option<Scene>,
+    /// The last frame's was still being put up: whose the keyboard is may
+    /// not have been known.
+    arriving: bool,
+}
+
+/// What a window shows, as far as the card goes: when any of it changes the
+/// regions are other ones, or elsewhere, and the card is put on its region
+/// rather than sent there. The panes of a split aren't in it: opening or
+/// closing one is the focus moving to or from it.
+#[derive(Debug, Clone, PartialEq)]
+struct Scene {
+    tab: Option<String>,
+    page: Option<PaneHome>,
+    settings: Option<SettingsPage>,
+    /// What the leading column holds, while it shows.
+    column: Option<Occupant>,
+    /// Whether the tab's machine screen stands in for it.
+    machine: bool,
+    window: Size<Pixels>,
 }
 
 /// Where the keyboard is, as far as the regions are concerned.
@@ -58,6 +89,70 @@ enum Keys {
 }
 
 impl ShelbiWindow {
+    /// Send the card to the region with the focus, and give `surfaces` as
+    /// they are with it on its way. Where the card is now, while it slides;
+    /// `None` once it is there, and at once when what the window shows
+    /// changed or is changing (`moving`: the regions themselves are).
+    pub(crate) fn slide_card(
+        &mut self,
+        surfaces: Surfaces,
+        nav_shown: bool,
+        moving: bool,
+        now: Instant,
+        window: &Window,
+        cx: &App,
+    ) -> (Surfaces, Option<Bounds<Pixels>>) {
+        let scene = Some(Scene {
+            tab: self.tabs.order().iter().find(|id| self.shows(id)).cloned(),
+            page: self.pane_home(),
+            settings: self.settings_page(cx).map(|_| self.settings_nav.selected()),
+            column: nav_shown.then(|| self.column.target()),
+            machine: self.machine_screen(cx).is_some(),
+            window: window.viewport_size(),
+        });
+        let changed = std::mem::replace(&mut self.surface.scene, scene.clone()) != scene;
+        let place = changed || moving || std::mem::take(&mut self.surface.arriving);
+        // A project's first frame, or a view's, can come before the keyboard
+        // is given to what it shows.
+        self.surface.arriving = self.switch_hold.is_some() || (place && self.surface.unsure);
+        let to = match surfaces.nav_is_card() {
+            true => card::NAV.into(),
+            false => match self.shown_panes().filter(|set| set.lays_out()) {
+                Some(set) => set.region(set.layout.focused()),
+                None => card::MAIN.into(),
+            },
+        };
+        let mut track = self.surface.track.borrow_mut();
+        // A pane just opened grows out of the one it split.
+        if let Some(from) = track.selected().cloned() {
+            track.expect(&to, &from);
+        }
+        track.select(Some(to), now, || place);
+        if place {
+            track.land();
+        }
+        track.pace(now);
+        match track.frame(now) {
+            Some(at) => (surfaces.sliding(card::covered(&track, at)), Some(at)),
+            None => (surfaces, None),
+        }
+    }
+
+    /// Whether the card is on its way.
+    #[cfg(test)]
+    pub(crate) fn card_slides(&self) -> bool {
+        self.surface.track.borrow().is_sliding()
+    }
+
+    /// Put the card on its region from the next frame: whether it was on its
+    /// way.
+    #[cfg(test)]
+    pub(crate) fn land_card(&mut self) -> bool {
+        let slid = self.card_slides();
+        self.surface.track.borrow_mut().land();
+        slid
+    }
+
     /// Work out which region has the focus and the theme each is drawn with.
     /// `nav_shown`: the leading column is on screen.
     pub(crate) fn sync_surfaces(&mut self, nav_shown: bool, window: &mut Window, cx: &mut Context<Self>) -> Surfaces {
@@ -113,16 +208,17 @@ impl ShelbiWindow {
             Keys::Elsewhere | Keys::NotDrawnYet if !nav_shown => self.surface.on_nav = false,
             Keys::Elsewhere | Keys::NotDrawnYet | Keys::Lost => {}
         }
+        self.surface.unsure = keys == Keys::NotDrawnYet;
         if keys == Keys::NotDrawnYet {
             self.surface.waited = window.focused(cx);
             cx.defer_in(window, |_, _, cx| cx.notify());
         }
         let app = *cx.global::<Theme>();
-        let surfaces = match self.surface.surfaces {
+        let surfaces = match self.surface.surfaces.take() {
             Some(was) => was.follow(app, self.surface.on_nav),
             None => Surfaces::new(app, self.surface.on_nav),
         };
-        self.surface.surfaces = Some(surfaces);
+        self.surface.surfaces = Some(surfaces.clone());
         surfaces
     }
 

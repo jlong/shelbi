@@ -1,0 +1,552 @@
+//! The card slides to the region the keyboard went to (`pane-focus-slide`),
+//! and is on its region at once when what the window shows changed instead.
+//!
+//! The windows are the pane tests' ones, on a clock run by hand. What a frame
+//! shows is read off what it painted, at points all over the window.
+
+use std::cell::Cell;
+use std::time::Instant;
+
+use gpui::{Hsla, Point, WindowAppearance};
+use shelbi_app::panes::Direction;
+use shelbi_app::theme::resolve::ClientTheme;
+use shelbi_app::theme::ThemePreference;
+
+use super::super::window_tests::{click_in, draw_only, move_to};
+use super::*;
+use crate::theme::card::{self, EDGE, RADIUS, TOP};
+
+/// A frame at 60Hz.
+const FRAME: Duration = Duration::from_millis(16);
+
+struct Rig<'a> {
+    cx: &'a mut TestAppContext,
+    _f: Fixture,
+    h: WindowHandle<ShelbiWindow>,
+    state: Arc<State>,
+    now: Rc<Cell<Instant>>,
+}
+
+impl<'a> Rig<'a> {
+    /// A window with one pane, the main area focused.
+    fn open(cx: &'a mut TestAppContext) -> Rig<'a> {
+        // Some pages read on threads of their own.
+        cx.executor().allow_parking();
+        let (f, h, state) = setup(cx);
+        let now = Rc::new(Cell::new(Instant::now()));
+        let clock = now.clone();
+        update(cx, h, move |w, window, cx| {
+            w.clock = Rc::new(move || clock.get());
+            w.reduce_motion = Rc::new(|| false);
+            w.tap = None;
+            w.focus_main(window, cx);
+        });
+        let mut rig = Rig { cx, _f: f, h, state, now };
+        rig.land();
+        rig
+    }
+
+    /// The same with a shell beside the main pane, focused.
+    fn split(cx: &'a mut TestAppContext) -> (Rig<'a>, &'static str) {
+        let mut rig = Rig::open(cx);
+        let shell = shell_pane(rig.cx, rig.h);
+        rig.land();
+        (rig, leak(format!("pane-{shell}")))
+    }
+
+    fn draw(&mut self) {
+        draw(self.cx, self.h);
+    }
+
+    /// Draw the next frame.
+    fn frame(&mut self) {
+        self.now.set(self.now.get() + FRAME);
+        self.draw();
+    }
+
+    fn frames(&mut self, n: u32) {
+        (0..n).for_each(|_| self.frame());
+    }
+
+    /// Draw until everything has settled.
+    fn land(&mut self) {
+        self.frames(60);
+        assert!(!self.sliding(), "landed");
+    }
+
+    fn sliding(&mut self) -> bool {
+        read(self.cx, self.h, |w, _| w.card_slides())
+    }
+
+    /// The card in the frame last drawn.
+    fn card(&mut self) -> Bounds<Pixels> {
+        update(self.cx, self.h, |_, window, cx| card::bounds(window, cx)).expect("a card")
+    }
+
+    /// `selector`'s place in the frame last drawn.
+    fn at(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        vcx(self.cx, self.h).debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"))
+    }
+
+    fn focus(&mut self, nav: bool) {
+        update(self.cx, self.h, |w, window, cx| if nav { w.focus_sidebar(window, cx) } else { w.focus_main(window, cx) });
+        self.draw();
+    }
+
+    fn command(&mut self, cmd: PaneCommand) {
+        update(self.cx, self.h, |w, window, cx| w.run_pane_command(cmd, window, cx));
+        self.draw();
+    }
+
+    fn show(&mut self, view: View) {
+        update(self.cx, self.h, |w, window, cx| w.perform(HostCall::ShowView(view), window, cx));
+        self.draw();
+    }
+
+    /// The card slides now, from `from`, and lands on `to`; each edge stays
+    /// between the two on the way, but for the slide's small overshoot.
+    #[track_caller]
+    fn slides(&mut self, from: Bounds<Pixels>, to: &'static str, why: &str) {
+        assert!(self.sliding(), "{why}: it slides");
+        assert_near(self.card(), from, &format!("{why}: from where it was"));
+        let mut frames = 0;
+        let mut between = 0;
+        while self.sliding() {
+            self.frame();
+            frames += 1;
+            assert!(frames < 60, "{why}: it lands");
+            let (card, to) = (self.card(), self.at(to));
+            for (edge, a, b) in [
+                (card.left(), from.left(), to.left()),
+                (card.right(), from.right(), to.right()),
+                (card.top(), from.top(), to.top()),
+                (card.bottom(), from.bottom(), to.bottom()),
+            ] {
+                assert!(edge >= a.min(b) - px(3.6) && edge <= a.max(b) + px(3.6), "{why}: {card:?}");
+            }
+            between += usize::from(!near(card, from) && !near(card, to));
+        }
+        let to = self.at(to);
+        assert_eq!(self.card(), to, "{why}: exactly there");
+        assert!(between >= 5, "{why}: {between} frames on the way");
+    }
+
+    /// The card is on `on` in this frame and stays on it.
+    #[track_caller]
+    fn is_on(&mut self, on: &'static str, why: &str) {
+        for _ in 0..3 {
+            assert!(!self.sliding(), "{why}: no slide");
+            let at = self.at(on);
+            assert_eq!(self.card(), at, "{why}");
+            self.frame();
+        }
+    }
+}
+
+fn near(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    let off = |a: Pixels, b: Pixels| (a - b).abs() > px(1.0);
+    !off(a.left(), b.left()) && !off(a.right(), b.right()) && !off(a.top(), b.top()) && !off(a.bottom(), b.bottom())
+}
+
+#[track_caller]
+fn assert_near(got: Bounds<Pixels>, want: Bounds<Pixels>, why: &str) {
+    assert!(near(got, want), "{got:?} vs {want:?}: {why}");
+}
+
+// ----- it slides ----------------------------------------------------------------
+
+#[gpui::test]
+fn the_card_slides_between_panes_by_click_and_by_key(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let id = focused(r.cx, r.h);
+    let (left, right) = (r.at("pane-main"), r.at(shell));
+    assert_eq!(r.card(), right);
+    let resizes = r.state.resizes();
+
+    // A click in the main pane.
+    vcx(r.cx, r.h).simulate_click(left.center(), Modifiers::none());
+    r.draw();
+    assert_eq!(focused(r.cx, r.h), main_id(r.cx, r.h), "the focus doesn't wait for it");
+    r.slides(right, "pane-main", "a click");
+
+    // The chord, back. The shell has the keyboard while the card is still
+    // on the main pane.
+    vcx(r.cx, r.h).simulate_keystrokes(&pane_spec(PaneCommand::Focus(Direction::Right)));
+    r.draw();
+    assert_near(r.card(), left, "at its start");
+    assert!(pane_has_keys(r.cx, r.h, &id));
+    let typed = *r.state.inputs.lock().unwrap();
+    vcx(r.cx, r.h).simulate_keystrokes("x");
+    assert_eq!(*r.state.inputs.lock().unwrap(), typed + 1, "typing goes to it");
+    r.slides(left, shell, "a chord");
+
+    // A click on the terminal, over the cover an unfocused one has.
+    r.command(PaneCommand::Focus(Direction::Left));
+    r.land();
+    vcx(r.cx, r.h).simulate_click(right.center(), Modifiers::none());
+    r.draw();
+    assert!(pane_has_keys(r.cx, r.h, &id));
+    r.slides(left, shell, "a click on a terminal");
+
+    assert_eq!((r.at("pane-main"), r.at(shell)), (left, right), "no pane moved");
+    r.cx.executor().advance_clock(Duration::from_secs(1));
+    r.cx.run_until_parked();
+    assert_eq!(r.state.resizes(), resizes, "no terminal was resized");
+}
+
+#[gpui::test]
+fn it_slides_between_the_sidebar_and_the_main_area_on_every_page(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx);
+    let pages = [
+        View::Session("orch".into()),
+        View::Issues,
+        View::Activity,
+        View::Machines,
+        View::Jobs,
+        View::Changelog,
+    ];
+    for page in pages {
+        r.show(page.clone());
+        r.land();
+        let why = format!("{page:?}");
+        r.focus(false);
+        r.land();
+        let (nav, main) = (r.at("leading-column"), r.at("main-area"));
+        assert_eq!(r.card(), main, "{why}");
+        r.focus(true);
+        r.slides(main, "leading-column", &why);
+        r.focus(false);
+        r.slides(nav, "main-area", &why);
+    }
+}
+
+#[gpui::test]
+fn from_the_sidebar_it_passes_under_the_pane_in_between(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let right = r.at(shell);
+    r.focus(true);
+    r.slides(right, "leading-column", "to the sidebar");
+    let nav = r.at("leading-column");
+    r.focus(false);
+    r.slides(nav, shell, "and back");
+}
+
+#[gpui::test]
+fn a_change_halfway_turns_the_card_from_where_it_is(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let (left, right) = (r.at("pane-main"), r.at(shell));
+    r.command(PaneCommand::Focus(Direction::Left));
+    r.frames(7);
+    let mid = r.card();
+    assert!(!near(mid, left) && !near(mid, right), "{mid:?}");
+    r.command(PaneCommand::Focus(Direction::Right));
+    assert_near(r.card(), mid, "no jump");
+    r.frames(6);
+    assert!(r.card().left() > mid.left(), "on its way back");
+    // And off to a third region.
+    let mid = r.card();
+    r.focus(true);
+    assert_near(r.card(), mid, "no jump");
+    r.land();
+    assert_eq!(r.card(), r.at("leading-column"));
+}
+
+#[gpui::test]
+fn a_slow_frame_holds_the_card_up_instead_of_skipping_it(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let (left, right) = (r.at("pane-main"), r.at(shell));
+    r.command(PaneCommand::Focus(Direction::Left));
+    r.now.set(r.now.get() + Duration::from_millis(400));
+    r.draw();
+    let card = r.card();
+    assert!(card.left() > left.left() + px(20.0) && card.left() <= right.left(), "{card:?}");
+    r.land();
+}
+
+/// A new pane grows out of the one it split, and a closed one gives the card
+/// back; zooming puts it where the pane is.
+#[gpui::test]
+fn opening_and_closing_a_pane_slides_the_card_and_zooming_does_not(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx);
+    let main = r.at("main-area");
+    r.command(PaneCommand::SplitRight);
+    let new = leak(format!("pane-choosing-{}", focused(r.cx, r.h)));
+    r.slides(main, new, "a new pane");
+    update(r.cx, r.h, |w, window, cx| w.apply_overlay_event(OverlayEvent::LoadPane(LaunchKind::Shell), window, cx));
+    r.land();
+    let shell = leak(format!("pane-{}", focused(r.cx, r.h)));
+
+    r.command(PaneCommand::Zoom);
+    r.is_on(shell, "zoomed");
+    assert_eq!(r.card(), main);
+    r.command(PaneCommand::Zoom);
+    r.is_on(shell, "unzoomed");
+
+    let right = r.at(shell);
+    r.command(PaneCommand::Close);
+    assert_eq!(layout(r.cx, r.h).len(), 1);
+    r.slides(right, "main-area", "a closed pane");
+}
+
+// ----- it doesn't ---------------------------------------------------------------
+
+#[gpui::test]
+fn the_first_frame_has_the_card_in_place(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    let h = open(cx, &f, "alpha", 0);
+    draw_only(cx, h);
+    let (card, main, nav) = {
+        let mut v = vcx(cx, h);
+        let at = |v: &mut gpui::VisualTestContext, s| v.debug_bounds(s).expect("drawn");
+        let (main, nav) = (at(&mut v, "main-area"), at(&mut v, "leading-column"));
+        (v.update(|window, cx| card::bounds(window, cx)).expect("a card"), main, nav)
+    };
+    assert!(card == main || card == nav, "{card:?}");
+    assert!(!read(cx, h, |w, _| w.card_slides()));
+}
+
+#[gpui::test]
+fn another_page_or_tab_has_the_card_in_place(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx);
+    // From the sidebar to a page's main area, by a click on its row.
+    for (row, view) in [("sidebar-nav-Issues", View::Issues), ("sidebar-nav-Activity", View::Activity)] {
+        r.focus(true);
+        r.land();
+        update(r.cx, r.h, |w, window, cx| w.activate_target(SidebarTarget::View(view.clone()), window, cx));
+        r.draw();
+        assert!(!read(r.cx, r.h, |w, _| w.nav_is_dark()), "{row}: the page has the keyboard");
+        r.is_on("main-area", row);
+    }
+    // To a split page, whose focused pane is another region again.
+    let shell = shell_pane(r.cx, r.h);
+    r.land();
+    r.show(View::Machines);
+    r.is_on("main-area", "a page with one pane");
+    r.show(View::Activity);
+    let on = if focused(r.cx, r.h) == shell { leak(format!("pane-{shell}")) } else { "pane-main" };
+    r.is_on(on, "a split page");
+    // Another tab, the sidebar focused in this one.
+    r.focus(true);
+    r.land();
+    update(r.cx, r.h, |w, window, cx| w.switch_to("beta", window, cx));
+    r.draw();
+    let on = if read(r.cx, r.h, |w, _| w.nav_is_dark()) { "leading-column" } else { "main-area" };
+    r.is_on(on, "another tab");
+}
+
+/// Mid-slide, each of these puts the card on its region, and it stays on it
+/// while the region moves.
+#[gpui::test]
+fn it_stays_on_its_region_while_that_is_resized(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    // The window.
+    r.command(PaneCommand::Focus(Direction::Left));
+    r.frames(3);
+    assert!(r.sliding());
+    for width in [1500.0, 1400.0, 1450.0] {
+        vcx(r.cx, r.h).simulate_resize(size(px(width), px(900.0)));
+        // The panes are laid out in the split area as last measured.
+        r.draw();
+        r.draw();
+        assert!(!r.sliding(), "the window at {width}");
+        assert_eq!(r.card(), r.at("pane-main"), "the window at {width}");
+    }
+    // A divider, then the sidebar's edge.
+    for (grab, on, nav) in [("pane-grab-0", shell, false), ("sidebar-resize", "leading-column", true)] {
+        r.focus(false);
+        r.command(PaneCommand::Focus(Direction::Left));
+        r.land();
+        match nav {
+            true => r.focus(true),
+            false => r.command(PaneCommand::Focus(Direction::Right)),
+        }
+        r.frames(3);
+        assert!(r.sliding(), "{grab}");
+        let start = r.at(grab).center();
+        vcx(r.cx, r.h).simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for dx in [10.0, 25.0, 40.0] {
+            move_to(r.cx, r.h, start + point(px(dx), px(0.0)));
+            assert!(!r.sliding(), "{grab}");
+            assert_eq!(r.card(), r.at(on), "{grab} at {dx}");
+        }
+        release_at(r.cx, r.h, start + point(px(40.0), px(0.0)));
+        r.draw();
+        r.is_on(on, grab);
+    }
+}
+
+#[gpui::test]
+fn hiding_and_showing_the_sidebar_has_the_card_in_place(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx);
+    r.focus(true);
+    r.land();
+    // Its keyboard goes to the main area with it.
+    update(r.cx, r.h, |w, _, cx| w.toggle_sidebar(cx));
+    r.draw();
+    for _ in 0..40 {
+        assert!(!r.sliding(), "hiding");
+        let on = if read(r.cx, r.h, |w, _| w.nav_is_dark()) { "leading-column" } else { "main-area" };
+        assert_eq!(r.card(), r.at(on), "hiding");
+        r.frame();
+    }
+    assert_eq!(r.card(), r.at("main-area"));
+    // The sidebar's chord shows it and gives it the keyboard.
+    update(r.cx, r.h, |w, window, cx| {
+        w.toggle_sidebar(cx);
+        w.focus_sidebar(window, cx);
+    });
+    r.draw();
+    for _ in 0..40 {
+        assert!(!r.sliding(), "showing");
+        assert_eq!(r.card(), r.at("leading-column"), "showing");
+        r.frame();
+    }
+}
+
+#[gpui::test]
+fn what_floats_over_the_regions_moves_nothing(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    update(r.cx, r.h, |w, window, cx| w.open_palette(window, cx));
+    r.is_on(shell, "the palette");
+    keys(r.cx, r.h, "escape");
+    r.is_on(shell, "the palette closed");
+    click_in(r.cx, r.h, shell);
+    r.is_on(shell, "a click where the keyboard is");
+}
+
+#[gpui::test]
+fn reduce_motion_puts_the_card_there_at_once(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let still = |r: &mut Rig, on: bool| update(r.cx, r.h, move |w, _, _| w.reduce_motion = Rc::new(move || on));
+    still(&mut r, true);
+    r.command(PaneCommand::Focus(Direction::Left));
+    r.is_on("pane-main", "to a pane");
+    r.focus(true);
+    r.is_on("leading-column", "to the sidebar");
+    // Turned on mid-slide, it lands.
+    still(&mut r, false);
+    r.focus(false);
+    r.command(PaneCommand::Focus(Direction::Right));
+    r.frames(3);
+    assert!(r.sliding());
+    still(&mut r, true);
+    r.draw();
+    r.is_on(shell, "turned on on the way");
+}
+
+// ----- what each frame shows ------------------------------------------------------
+
+/// Whether the rounded `card` is at `at`; `None` within a point of its edge.
+fn on_card(card: Bounds<Pixels>, at: Point<Pixels>) -> Option<bool> {
+    let r = RADIUS;
+    let half = (card.size.width.as_f32() / 2.0, card.size.height.as_f32() / 2.0);
+    let from = at - card.center();
+    let (x, y) = (from.x.as_f32().abs() - half.0 + r, from.y.as_f32().abs() - half.1 + r);
+    let past = x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - r;
+    (past.abs() > 1.0).then_some(past < 0.0)
+}
+
+/// Every frame of a slide shows one card, whole and rounded, on one
+/// background: at every point that is bare in the frames before and after it,
+/// the regions' corners among them, the screen has the canvas where the card
+/// is and the window's background elsewhere. On glass that is one coat.
+#[gpui::test]
+fn every_frame_shows_one_whole_card_and_nothing_else_changing(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let latte = shelbi_app::theme::ThemeChoice::parse("catppuccin-latte").unwrap();
+    let light = ClientTheme::roadster(ThemePreference::Light);
+    let light = light.with_slot(shelbi_app::theme::Appearance::Light, latte);
+    let dark = ClientTheme::roadster(ThemePreference::Dark);
+    let themes = [
+        Theme::resolve_in(None, dark, 50, WindowAppearance::Dark),
+        Theme::resolve_in(None, light, 50, WindowAppearance::Light),
+        Theme::resolve_in(None, dark, 0, WindowAppearance::Dark).with_opacity(0.7),
+    ];
+    type Move = (&'static str, fn(&mut Rig));
+    let moves: [Move; 4] = [
+        ("to the main pane", |r| r.command(PaneCommand::Focus(Direction::Left))),
+        ("to the sidebar", |r| r.focus(true)),
+        ("to the shell", |r| {
+            update(r.cx, r.h, |w, window, cx| {
+                w.focus_main(window, cx);
+                w.run_pane_command(PaneCommand::Focus(Direction::Right), window, cx);
+            });
+            r.draw();
+        }),
+        ("back to the sidebar", |r| r.focus(true)),
+    ];
+    for theme in themes {
+        let glass = theme.translucent();
+        r.cx.update(|cx| crate::theme::install(theme, cx));
+        r.command(PaneCommand::Focus(Direction::Right));
+        r.land();
+        let regions = ["leading-column", "pane-main", shell].map(|s| r.at(s));
+        let mut points: Vec<Point<Pixels>> = Vec::new();
+        for x in 0..64 {
+            points.extend((0..40).map(|y| point(px(3.0 + 25.0 * x as f32), px(2.0 + 25.0 * y as f32))));
+        }
+        for b in regions {
+            for i in [1.0, 6.0, 14.0] {
+                let i = px(i);
+                points.push(b.origin + point(i, i));
+                points.push(b.top_right() + point(-i, i));
+                points.push(b.bottom_left() + point(i, -i));
+                points.push(b.bottom_right() + point(-i, -i));
+            }
+        }
+        // What the screen has at each point: every coat on glass, the last
+        // opaque one and whatever is over it else.
+        let shown = |r: &mut Rig, points: &[Point<Pixels>]| -> Vec<Vec<Hsla>> {
+            update(r.cx, r.h, |_, window, _| {
+                let coats = points.iter().map(|at| painted::coats(window, *at));
+                coats
+                    .map(|c| {
+                        let from = if glass { 0 } else { c.iter().rposition(|c| c.a >= 1.0).unwrap_or(0) };
+                        c[from..].to_vec()
+                    })
+                    .collect()
+            })
+        };
+        let bare = |coats: &[Hsla], card: Option<bool>| {
+            card.is_some_and(|on| coats.len() == 1 && painted::same(coats[0], if on { theme.canvas } else { theme.sidebar }))
+        };
+        for (what, go) in moves {
+            // The points with nothing on them before and after.
+            let rest = |r: &mut Rig, points: &mut Vec<Point<Pixels>>| {
+                let (card, coats) = (r.card(), shown(r, points));
+                let mut at = 0;
+                points.retain(|p| {
+                    at += 1;
+                    bare(&coats[at - 1], on_card(card, *p))
+                });
+            };
+            let mut open = points.clone();
+            rest(&mut r, &mut open);
+            go(&mut r);
+            let mut frames = Vec::new();
+            while r.sliding() {
+                let card = r.card();
+                frames.push((card, shown(&mut r, &open)));
+                r.frame();
+            }
+            let all = open.clone();
+            rest(&mut r, &mut open);
+            assert!(open.len() > 700, "{what}: {} points to go by", open.len());
+            assert!(frames.len() > 8, "{what}: {} frames", frames.len());
+            for (ix, (card, coats)) in frames.iter().enumerate() {
+                assert!(card.top() >= px(56.0 - TOP), "{what}, frame {ix}: under the title bar: {card:?}");
+                assert!(card.left() > px(0.0) && card.right() < px(1600.0) && card.bottom() < px(1000.0), "{what}, frame {ix}: {card:?}");
+                assert!(card.left() >= px(EDGE - 3.6), "{what}, frame {ix}: {card:?}");
+                for (at, coats) in all.iter().zip(coats).filter(|(at, _)| open.contains(at)) {
+                    let on = on_card(*card, *at);
+                    assert!(
+                        on.is_none() || bare(coats, on),
+                        "{what}, opacity {}, {:?}, frame {ix}: at {at:?} on the card: {on:?}, card {card:?}: {coats:?}",
+                        theme.opacity(),
+                        theme.appearance,
+                    );
+                }
+            }
+        }
+    }
+}

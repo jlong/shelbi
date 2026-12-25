@@ -154,7 +154,7 @@ use crate::projects::{self, Catalog, ProjectEntry};
 use crate::refresh::{ControlWatcher, DaemonLink, FeedEvent, SessionNoticeKind};
 use crate::tab_order::{self, Arrangements, Dragged};
 use crate::theme::card::{self, BandShape, Rounded};
-use crate::theme::motion::{SharedTrack, SlideTrack};
+use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style;
 use crate::theme::surface::{self, Surfaces};
 use crate::theme::{self, Hue, Theme};
@@ -10230,7 +10230,7 @@ impl ShelbiWindow {
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
             Some(set) => match self.pane_home() {
-                Some(at) => crate::panes::render::render(set, &at, body, surfaces, cx.background_executor().now(), cx),
+                Some(at) => crate::panes::render::render(set, &at, body, surfaces, &self.surface.track, cx.background_executor().now(), cx),
                 None => body,
             },
             None => body,
@@ -10344,6 +10344,7 @@ impl ShelbiWindow {
             .overflow_hidden()
             .h_full()
             .when(laid_out, |main| main.gap(px(card::GAP)))
+            .when(!laid_out && !self.editing_workflow(cx), |main| main.child(motion::probe(&self.surface.track, card::MAIN)))
             .when(is_card, |main| main.child(card::here()))
             .child(body)
             .children(bands)
@@ -10771,8 +10772,18 @@ impl ShelbiWindow {
         // The region with the focus is on the canvas, every other on the
         // sidebar: each is drawn with its own theme.
         let nav_shown = column_shown && (!self.chooser || self.settings_alone()) && !self.editing_workflow(cx);
+        // A split made now is part of this frame, its new pane's focus with it.
+        if self.panes_show(cx) {
+            self.run_waiting_split(window, cx);
+        }
         let surfaces = self.sync_surfaces(nav_shown, window, cx);
-        let column = placement.map(|place| surface::on(surfaces.nav(), cx, |theme, cx| {
+        let regions_moving = frame.animating || reveal.animating || self.dragging || self.panes_dragging();
+        let (surfaces, card_at) = self.slide_card(surfaces, nav_shown, regions_moving || reduce_motion, now, window, cx);
+        if card_at.is_some() {
+            window.request_animation_frame();
+        }
+        let card_track = self.surface.track.clone();
+        let column = placement.map(|place| surface::on(&surfaces.nav(), cx, |theme, cx| {
             let width = place.content;
             let layer = |selector: &'static str, l: Layer| {
                 div()
@@ -10880,6 +10891,7 @@ impl ShelbiWindow {
                         // the width it is headed for.
                         .w(px(place.visible - place.offset))
                         .overflow_hidden()
+                        .child(motion::probe(&card_track, card::NAV))
                         .when(surfaces.nav_is_card(), |d| d.child(card::here()))
                         .children(sidebar)
                         .children(review)
@@ -10888,7 +10900,7 @@ impl ShelbiWindow {
                         .children(docs),
                 )
         }));
-        let main_theme = *surfaces.pane(self.main_has_pane_focus());
+        let main_theme = surfaces.pane(card::MAIN, self.main_has_pane_focus());
         let handle = column_shown.then(|| {
             // The gap beside the column: nothing is drawn in it, all of it
             // resizes whichever panel the column shows, and a drag lights a
@@ -11096,13 +11108,12 @@ impl ShelbiWindow {
             .filter(|at| self.chooser && self.panes.contains_key(at) && self.machine_screen(cx).is_none())
         {
             // A shell's tab: its panes fill the window under the bar.
-            self.run_waiting_split(window, cx);
             self.sync_pane_insets(cx);
             self.keep_pane_keys(window, cx);
             let panes = self
                 .panes
                 .get(&tab)
-                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, cx.background_executor().now(), cx));
+                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, &card_track, cx.background_executor().now(), cx));
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             let main = div()
                 .debug_selector(|| "shell-tab".into())
@@ -11158,7 +11169,6 @@ impl ShelbiWindow {
             if !self.panes_checked.contains(&self.shown_id()) {
                 cx.defer_in(window, |this, window, cx| this.restore_shown_panes(window, cx));
             }
-            self.run_waiting_split(window, cx);
             self.sync_pane_insets(cx);
             self.keep_pane_keys(window, cx);
             let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
@@ -11279,7 +11289,8 @@ impl ShelbiWindow {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(card::backdrop(&theme))
+                    .child(card::sliding_backdrop(&theme, &card_track, card_at))
+                    .child(motion::origin_probe(&card_track))
                     .children(tab_bar)
                     .child(shell.flex_1().min_h_0())
                     // The relaunch bar along the foot of the window,
@@ -11292,7 +11303,7 @@ impl ShelbiWindow {
                         }))
                     })
                     // An editor's own, under the dialogs it draws.
-                    .when(!editing_workflow, |d| d.child(card::corners(&theme))),
+                    .when(!editing_workflow, |d| d.child(card::region_corners(&theme, &card_track, card_at.is_some()))),
             )
             .children(machine_form)
             .children(ssh_dialog)
@@ -11598,6 +11609,11 @@ impl ShelbiWindow {
         self.focus_sidebar(window, cx);
     }
 
+    /// Give the focus back to the main area.
+    pub(crate) fn offscreen_focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_main(window, cx);
+    }
+
     /// The shown set's session panes, in layout order, as a restore left
     /// them (the restore scenes): each `Some` card replaces the pane's
     /// terminal; `restoring` panes are still being looked for.
@@ -11720,6 +11736,11 @@ impl ShelbiWindow {
     /// Carry out `call` as a command dispatch would.
     pub(crate) fn bench_perform(&mut self, call: HostCall, window: &mut Window, cx: &mut Context<Self>) {
         self.perform(call, window, cx);
+    }
+
+    /// Whether the focus card is on its way.
+    pub(crate) fn bench_card_slides(&self) -> bool {
+        self.surface.track.borrow().is_sliding()
     }
 
     /// The open panel's Back.

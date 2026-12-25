@@ -154,6 +154,12 @@ impl ShelbiWindow {
         }))
     }
 
+    /// Whether the window draws panes: not Settings alone, the New tab, the
+    /// chooser or a machine screen, which take the main area's place.
+    pub(crate) fn panes_show(&self, cx: &App) -> bool {
+        !self.settings_alone() && (!self.chooser || (self.shell.is_some() && self.new_tab.is_none())) && self.machine_screen(cx).is_none()
+    }
+
     /// Whether a divider is being dragged in the shown page (the window
     /// holds its terminals' resizes until it's let go).
     pub(crate) fn panes_dragging(&self) -> bool {

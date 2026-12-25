@@ -12,7 +12,8 @@
 //!   tab's pill slides between the tabs the same way. The farther it goes,
 //!   the longer it takes, as a thing pushed by a steady force does
 //!   ([`slide_time`], [`slide_spring`]). Nothing below travels, so it keeps
-//!   one time.
+//!   one time. The window's card ([`super::card`]) slides so between its
+//!   regions when the keyboard moves.
 //! - Clickable things fade their fill on hover and press ([`fill_layer`])
 //!   instead of switching it, over about 200ms (Taskpage's
 //!   `transition-colors`).
@@ -293,12 +294,22 @@ impl SlideTrack {
         }
     }
 
+    /// Where each row is, as last painted.
+    pub fn rows(&self) -> impl Iterator<Item = (&SharedString, Bounds<Pixels>)> {
+        self.measured.iter().map(|(key, bounds)| (key, *bounds))
+    }
+
+    /// The row selected.
+    pub fn selected(&self) -> Option<&SharedString> {
+        self.target.as_ref()
+    }
+
     /// Forget the rows `keep` doesn't, gone from the layer.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.measured.retain(|key, _| keep(key));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn is_sliding(&self) -> bool {
         self.motion.is_some()
     }
@@ -1252,5 +1263,40 @@ mod pointer_tests {
         hold_pointer("held-a", false);
         assert!(is_hovered("held-a") && !is_pressed("held-a"), "held again, unpressed");
         reset_pointers();
+    }
+
+    /// The window's card (`theme::card`), sent from region to region at any
+    /// moment, never reaches the window's edge or the title bar.
+    #[test]
+    fn a_card_sent_anywhere_at_any_moment_stays_in_the_window() {
+        use crate::theme::card::{EDGE, GAP, TOP};
+        let bar = 52.0;
+        let (w, h) = (1600.0, 1000.0);
+        let place = |x: f32, y: f32, w: f32, h: f32| Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(w), px(h)));
+        let (top, tall, main) = (bar + TOP, h - bar - TOP - EDGE, 280.0 + EDGE + GAP);
+        let half = (w - main - EDGE - GAP) / 2.0;
+        let short = (tall - GAP) / 2.0;
+        let mut t = SlideTrack { origin: Some(gpui::point(px(0.0), px(0.0))), ..Default::default() };
+        t.measure("a".into(), place(EDGE, top, 280.0, tall));
+        t.measure("b".into(), place(main, top, half, tall));
+        t.measure("c".into(), place(main + half + GAP, top, half, short));
+        t.measure("d".into(), place(main + half + GAP, top + short + GAP, half, short));
+        let mut now = Instant::now();
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for turn in 0..4000 {
+            t.select(Some(["a", "b", "c", "d"][next(4) as usize].into()), now, || false);
+            for _ in 0..=next(24) {
+                now += Duration::from_millis(8);
+                t.pace(now);
+                let Some(card) = t.frame(now) else { continue };
+                assert!(card.left() > px(0.0) && card.right() < px(w), "turn {turn}: {card:?}");
+                assert!(card.top() >= px(bar) && card.bottom() < px(h), "turn {turn}: {card:?}");
+                assert!(card.size.width > px(200.0) && card.size.height > px(300.0), "turn {turn}: {card:?}");
+            }
+        }
     }
 }
