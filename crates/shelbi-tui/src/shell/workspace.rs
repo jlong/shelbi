@@ -662,7 +662,7 @@ fn map_effect(effect: WsEffect) -> WorkspaceAction {
         WsEffect::Close => WorkspaceAction::Close,
         // The TUI's panel has no user-shell row (the desktop's), so this
         // never comes out of it.
-        WsEffect::ToggleShell => WorkspaceAction::None,
+        WsEffect::OpenShell => WorkspaceAction::None,
     }
 }
 

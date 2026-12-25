@@ -1,7 +1,6 @@
 //! The Workspace view (`dt-workspace-view`): a dev workspace's agent session
-//! (`<project>/ws/<name>`) in the terminal element, with the user's own shell
-//! beside it on demand, and the workspace panel in the sidebar's column
-//! (`dt-workspace-sidebar`).
+//! (`<project>/ws/<name>`) in the terminal element, and the workspace panel in
+//! the sidebar's column (`dt-workspace-sidebar`).
 //!
 //! It follows the TUI's workspace interface (`crates/shelbi-tui/src/shell/workspace.rs`,
 //! `workspace_panel.rs`) and its idle-workspace open (`rt-tui-idle-workspace-open`):
@@ -17,7 +16,7 @@
 //!   lines, More opening the task detail over the screen (the window
 //!   draws it, `dt-more-opens-detail`); the worktree with Open (reveal it in
 //!   Finder); then the views, numbered ⌃1 to ⌃N: the agent, View Diff, Edit
-//!   in <editor>, and the Shell toggle. Its rows, selection and keys are the
+//!   in <editor>, and Shell. Its rows, selection and keys are the
 //!   shared [`WorkspacePanelState`] (the TUI's panel navigates by the same
 //!   functions).
 //! - **An idle workspace** (no task) leaves the navigation sidebar where it
@@ -41,21 +40,19 @@
 //!   is a [`DiffView`] of the workspace's live changes in the left pane, not a
 //!   daemon session, on any machine. It re-reads while it's up and rests while
 //!   it isn't.
-//! - **The user shell.** The Shell row opens a second terminal beside the
-//!   agent, split with a draggable divider ([`super::workspace_layout`]),
-//!   attached to the workspace's user shell (`<project>/ws/<name>/shell`, a
-//!   login shell in the worktree on the workspace's machine) that the daemon
-//!   starts (`WorkspaceSessionOp::EnsureShell`). Toggling it off, leaving the
-//!   view, or exiting the shell closes it.
+//! - **The shell.** The Shell row, its key and the idle page's Shell button
+//!   ask the window for a shell in the worktree
+//!   ([`WorkspaceEvent::OpenShell`]): a split pane of this workspace's page,
+//!   on the workspace's machine (`app_panes.rs`).
 //! - **Remote workspaces** have full parity: every session (agent, diff,
-//!   editor, shell) runs on that machine and attaches through its relay
+//!   editor) runs on that machine and attaches through its relay
 //!   (`shelbi_orchestrator::session_connect`), the panel names the machine,
 //!   and a dropped SSH connection reconnects ([`super::session_view`]). The
 //!   worktree row copies the remote `host:path` rather than revealing it.
 //! - **Back** (the back button, Esc) asks the window to return to the view
 //!   the workspace was opened over, leaving its sessions as they are.
 //! - **Restart states** are the shared session view's (the Chat view's).
-//! - **Drop to paste.** Files dropped on either terminal paste their paths.
+//! - **Drop to paste.** Files dropped on the terminal paste their paths.
 //!
 //! While the window's column push runs, the window holds the agent pane's
 //! attach ([`WorkspaceView::hold_content`], `dt-instant-panel-push`): the
@@ -80,10 +77,9 @@ use shelbi_app::{ReviewRole, WorkspaceSessionOp};
 use shelbi_core::{Column, StatusCategory};
 
 use super::diff_view::{DiffDeps, DiffView, DiffViewEvent, FilePlace};
-use super::session_view::{OnDeath, SessionDeps, SessionView, SessionViewEvent, MAIN_AREA_SURFACE};
+use super::session_view::{SessionDeps, SessionView, SessionViewEvent, MAIN_AREA_SURFACE};
 use super::sidebar;
 use super::task_panel;
-use super::workspace_layout::{render_split, ShellSplit};
 use crate::assets::{heroicon, icons, Icon};
 use crate::keys::chord_from_keystroke;
 use crate::refresh::SessionSink;
@@ -220,6 +216,9 @@ pub enum WorkspaceEvent {
     Back,
     /// More: open this task's detail over the screen.
     OpenTask(String),
+    /// Shell: open one in the worktree, in a pane of this page, or go to the
+    /// one that's open.
+    OpenShell,
     /// Put this toast up over the main area (`Launching Zed…`), or take the
     /// one showing down (`None`: a terminal editor takes the main area).
     Toast(Option<Toast>),
@@ -257,13 +256,6 @@ pub struct WorkspaceView {
     /// view): the next frame hands it the keys
     /// ([`Self::land_wanted_content`]), unless they've left the view since.
     content_wanted: bool,
-    /// The user shell beside it.
-    shell: Entity<SessionView>,
-    shell_open: bool,
-    /// The daemon is starting the shell (the pane shows "Starting a shell…").
-    shell_starting: bool,
-    /// The agent | shell split, and its divider's drag.
-    split: ShellSplit,
     /// A failure or note at the foot of the panel (the TUI panel's status
     /// line).
     status_line: Option<String>,
@@ -289,8 +281,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let make = deps.sessions.clone();
-        // Both panes sit on the orchestrator's surface: the main area shows
-        // one terminal background whichever view is in it.
+        // It sits on the orchestrator's surface: the main area shows one
+        // terminal background whichever view is in it.
         let content = cx.new(|cx| {
             let mut v = SessionView::new(
                 project,
@@ -304,35 +296,12 @@ impl WorkspaceView {
             v.set_surface(MAIN_AREA_SURFACE);
             v
         });
-        let shell = cx.new(|cx| {
-            let mut v = SessionView::new(project, SessionRef::workspace_shell(""), "", window, make(), None, cx);
-            v.set_on_death(OnDeath::Close);
-            v.set_surface(MAIN_AREA_SURFACE);
-            v
-        });
-        let subscriptions = vec![
-            cx.subscribe(&content, |this, _, ev: &SessionViewEvent, cx| {
-                if *ev == SessionViewEvent::Focused {
-                    this.focus = WsFocus::Content;
-                    cx.emit(WorkspaceEvent::Focused);
-                }
-            }),
-            cx.subscribe(&shell, |this, _, ev: &SessionViewEvent, cx| match ev {
-                SessionViewEvent::Focused => {
-                    this.focus = WsFocus::Content;
-                    cx.emit(WorkspaceEvent::Focused);
-                }
-                // The user exited the shell: close the split.
-                SessionViewEvent::Ended => {
-                    this.shell_open = false;
-                    this.shell_starting = false;
-                    cx.notify();
-                }
-                // Only a split pane's view reports these (`OnDeath::Pane`), and a
-                // bell isn't the shell's to show.
-                SessionViewEvent::PaneEnded(_) | SessionViewEvent::PaneFailed(_) | SessionViewEvent::Bell => {}
-            }),
-        ];
+        let subscriptions = vec![cx.subscribe(&content, |this, _, ev: &SessionViewEvent, cx| {
+            if *ev == SessionViewEvent::Focused {
+                this.focus = WsFocus::Content;
+                cx.emit(WorkspaceEvent::Focused);
+            }
+        })];
         Self {
             project: project.to_string(),
             ops: deps.ops,
@@ -349,10 +318,6 @@ impl WorkspaceView {
             diff_deps: deps.diff,
             refocus: false,
             content_wanted: false,
-            shell,
-            shell_open: false,
-            shell_starting: false,
-            split: ShellSplit::default(),
             status_line: None,
             generation: 0,
             hold: false,
@@ -428,13 +393,12 @@ impl WorkspaceView {
         self.content.update(cx, |c, cx| c.show_target(target, cx));
     }
 
-    /// Hide the view: detach the panes and close the user shell.
+    /// Hide the view: detach its pane.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.shown {
             return;
         }
         self.shown = false;
-        self.split.dragging = false;
         self.held = None;
         self.content_wanted = false;
         self.close_panes(cx);
@@ -610,7 +574,6 @@ impl WorkspaceView {
     pub fn contains_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.focus_handle.is_focused(window)
             || self.content.read(cx).contains_focus(window, cx)
-            || self.shell.read(cx).contains_focus(window, cx)
             || self.diff_with_focus(window, cx).is_some()
     }
 
@@ -660,8 +623,7 @@ impl WorkspaceView {
 
     fn set_row(&mut self, row: Option<WorkspaceRow>, cx: &mut Context<Self>) {
         let remote = row.as_ref().filter(|r| r.is_remote).map(|r| r.machine.clone());
-        self.content.update(cx, |c, _| c.set_remote_machine(remote.clone()));
-        self.shell.update(cx, |c, _| c.set_remote_machine(remote));
+        self.content.update(cx, |c, _| c.set_remote_machine(remote));
         let stale = match &row {
             Some(r) => WorkspaceHeader::needs_details(r, self.details.as_ref()),
             None => self.details.is_none(),
@@ -790,7 +752,7 @@ impl WorkspaceView {
     // --- the panel ---------------------------------------------------------
 
     /// Carry out a panel effect.
-    fn apply(&mut self, effect: WsEffect, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(&mut self, effect: WsEffect, cx: &mut Context<Self>) {
         match effect {
             WsEffect::None => {}
             WsEffect::Back => cx.emit(WorkspaceEvent::Back),
@@ -828,7 +790,7 @@ impl WorkspaceView {
                     cx.emit(WorkspaceEvent::OpenTask(task));
                 }
             }
-            WsEffect::ToggleShell => self.toggle_shell(window, cx),
+            WsEffect::OpenShell => cx.emit(WorkspaceEvent::OpenShell),
         }
     }
 
@@ -840,7 +802,7 @@ impl WorkspaceView {
         let effect = self.panel.click(row);
         // A view picked with the mouse is ready for the keyboard.
         let view = matches!(effect, WsEffect::ShowAgent | WsEffect::ShowDiff | WsEffect::ShowEditor);
-        self.apply(effect, window, cx);
+        self.apply(effect, cx);
         if view {
             self.want_content(cx);
         }
@@ -849,13 +811,13 @@ impl WorkspaceView {
 
     /// ⌃N (the window's chord while the panel holds the column): the
     /// panel's N-th view, as its hints number them. Focus stays where it is.
-    pub fn view_shortcut(&mut self, n: u8, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn view_shortcut(&mut self, n: u8, cx: &mut Context<Self>) {
         let row = (n as usize)
             .checked_sub(1)
             .and_then(|i| self.panel.rows().iter().copied().filter(|r| is_view_row(*r)).nth(i));
         if let Some(row) = row {
             let effect = self.panel.click(row);
-            self.apply(effect, window, cx);
+            self.apply(effect, cx);
             cx.notify();
         }
     }
@@ -878,7 +840,7 @@ impl WorkspaceView {
             return;
         }
         cx.stop_propagation();
-        self.apply(effect, window, cx);
+        self.apply(effect, cx);
         cx.notify();
     }
 
@@ -1025,29 +987,10 @@ impl WorkspaceView {
         });
     }
 
-    // --- the user shell ----------------------------------------------------
-
-    /// Open or close the user shell beside the agent.
-    pub fn toggle_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_open {
-            self.close_shell(cx);
-            let target = self.focus_target(cx);
-            window.focus(&target, cx);
-        } else {
-            self.open_shell(cx);
-        }
-        cx.notify();
-    }
-
     /// The panel row the keys are on (the window's tests).
     #[cfg(test)]
     pub fn panel_selected_row(&self) -> Option<WsRow> {
         self.panel.selected_row()
-    }
-
-    #[cfg(any(test, feature = "visual-check"))]
-    pub fn shell_open(&self) -> bool {
-        self.shell_open
     }
 
     /// What the agent pane says instead of a terminal (the offscreen check).
@@ -1056,49 +999,8 @@ impl WorkspaceView {
         self.content.read(cx).notice()
     }
 
-    fn open_shell(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.is_none() {
-            return;
-        }
-        self.shell_open = true;
-        self.shell_starting = true;
-        self.status_line = None;
-        self.session_op(WorkspaceSessionOp::EnsureShell, cx, |this, result, cx| {
-            if !this.shell_open {
-                return;
-            }
-            this.shell_starting = false;
-            match result {
-                Ok(()) => {
-                    let target = SessionRef::workspace_shell(this.workspace.as_deref().unwrap_or_default());
-                    this.shell.update(cx, |s, cx| s.show_target(target, cx));
-                }
-                Err(e) => {
-                    this.shell_open = false;
-                    this.status_line = Some(format!("couldn't open a shell: {e}"));
-                }
-            }
-        });
-    }
-
-    fn close_shell(&mut self, cx: &mut Context<Self>) {
-        if !self.shell_open {
-            return;
-        }
-        self.shell_open = false;
-        self.shell_starting = false;
-        self.shell.update(cx, |s, cx| s.hide(cx));
-        self.session_op(WorkspaceSessionOp::CloseShell, cx, |_, result, _| {
-            if let Err(e) = result {
-                tracing::warn!(error = %e, "couldn't close the user shell");
-            }
-        });
-    }
-
-    /// Detach both panes and close the shell (leaving the view or the
-    /// workspace).
+    /// Detach the pane (leaving the view or the workspace).
     fn close_panes(&mut self, cx: &mut Context<Self>) {
-        self.close_shell(cx);
         self.content.update(cx, |c, cx| c.hide(cx));
         if let Some((diff, _)) = &self.diff {
             diff.update(cx, |d, _| d.set_visible(false));
@@ -1365,32 +1267,19 @@ impl WorkspaceView {
                     );
                 }
                 WsRow::Shell => {
-                    let open = self.shell_open;
                     let painted = style::row_state_rounded(
-                        div().id("ws-shell-toggle").debug_selector(|| "ws-shell-toggle".into()),
-                        "ws-shell-toggle",
+                        div().id("ws-shell-row").debug_selector(|| "ws-shell-row".into()),
+                        "ws-shell-row",
                         false,
                         selected(row),
                         true,
                         px(ROW_RADIUS),
                         theme,
                     )
-                    // Open, the toggle holds the overlay fill and a loud label.
-                    .when(open, |d| d.bg(theme.background).text_color(theme.text_loud))
-                    .tooltip(style::tooltip(if open { "Close the shell" } else { "Open a shell in the worktree" }));
-                    let starting = self.shell_starting.then(|| {
-                        div()
-                            .debug_selector(|| "ws-shell-state".into())
-                            .flex_none()
-                            .px(px(4.0))
-                            .type_style(Type::XSmall)
-                            .text_color(theme.muted)
-                            .child("starting…")
-                            .into_any_element()
-                    });
+                    .tooltip(style::tooltip("Open a shell in the worktree"));
                     let n = next();
                     views.push(
-                        task_panel::view_row(painted, icons::COMMAND_LINE, "Shell", n, starting, false, theme)
+                        task_panel::view_row(painted, icons::COMMAND_LINE, "Shell", n, None, false, theme)
                             .on_click(listen(row))
                             .into_any_element(),
                     );
@@ -1416,26 +1305,17 @@ impl WorkspaceView {
             })
     }
 
-    fn render_panes(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = self.shell_open.then(|| {
-            if self.shell_starting {
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted)
-                    .child("Starting a shell…")
-                    .into_any_element()
-            } else {
-                self.shell.clone().into_any_element()
-            }
-        });
-        let left = match self.diff_on_show() {
-            Some(diff) => diff.clone().into_any_element(),
-            None => self.content.clone().into_any_element(),
-        };
-        render_split("ws", &self.split, |this: &mut Self| &mut this.split, left, shell, theme, cx)
+    fn render_panes(&self) -> impl IntoElement {
+        div()
+            .debug_selector(|| "ws-panes".into())
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(match self.diff_on_show() {
+                Some(diff) => diff.clone().into_any_element(),
+                None => self.content.clone().into_any_element(),
+            })
     }
 }
 
@@ -1478,17 +1358,15 @@ impl WorkspaceView {
             Some(path) => format!("{machine} · {path}"),
             None => header.location_line(),
         };
-        let open = self.shell_open;
         // The frame's Shell: 8 across, 4 down, 8 between a 14pt icon and the
         // X-Small label (24pt tall).
         let shell = style::button_base("ws-shell-button", style::ButtonKind::Ghost, style::ButtonSize::XSmall, false, theme)
             .gap_2()
-            .when(open, |d| d.bg(theme.background))
             .type_style(Type::XSmall)
-            .text_color(if open { theme.text_loud } else { theme.muted })
-            .tooltip(style::tooltip(if open { "Close the shell" } else { "Open a shell in the worktree" }))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_shell(window, cx)))
-            .child(heroicon(icons::COMMAND_LINE_SMALL).text_color(if open { theme.text_loud } else { theme.muted }))
+            .text_color(theme.muted)
+            .tooltip(style::tooltip("Open a shell in the worktree"))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenShell)))
+            .child(heroicon(icons::COMMAND_LINE_SMALL).text_color(theme.muted))
             .child("Shell");
         Some(
             div()
@@ -1571,7 +1449,7 @@ impl WorkspaceView {
             .children(toolbar.map(|bar| div().flex_none().border_b_1().border_color(theme.divider).child(bar)))
             // Waiting for the push to settle: an empty canvas, not the
             // pane's "no session" notice.
-            .children((self.held.is_none()).then(|| self.render_panes(&theme, cx)))
+            .children((self.held.is_none()).then(|| self.render_panes()))
             .into_any_element()
     }
 }
@@ -1627,7 +1505,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use futures::channel::mpsc::{unbounded, UnboundedSender};
-    use gpui::{MouseButton, TestAppContext, VisualTestContext, WindowAppearance};
+    use gpui::{TestAppContext, VisualTestContext, WindowAppearance};
     use shelbi_app::session::{
         self as app_session, ConnectFailure, IdleInfo, ReconnectPolicy, Relauncher, RetryPolicy,
     };
@@ -1670,12 +1548,6 @@ pub(crate) mod tests {
                 .filter(|(_, tx)| !tx.is_closed())
                 .map(|(n, _)| n.clone())
                 .collect()
-        }
-
-        /// The newest attach of `name`.
-        fn stream(&self, name: &str) -> UnboundedSender<SessionEvent> {
-            let attaches = self.attaches.lock().unwrap();
-            attaches.iter().rev().find(|(n, _)| n == name).unwrap().1.clone()
         }
 
         /// Drop every stream of `name`: their connections close with no exit.
@@ -1728,6 +1600,13 @@ pub(crate) mod tests {
         revealed: Mutex<Vec<String>>,
         opened_apps: Mutex<Vec<ReviewRole>>,
         opened_urls: Mutex<Vec<String>>,
+    }
+
+    impl FakeOps {
+        /// What the daemon was asked to do, in order.
+        pub(crate) fn asked(&self) -> Vec<WorkspaceSessionOp> {
+            self.ops.lock().unwrap().clone()
+        }
     }
 
     impl WorkspaceOps for FakeOps {
@@ -1798,13 +1677,6 @@ pub(crate) mod tests {
             self.cx.update(|_, cx| {
                 let content = self.view.read(cx).content.clone();
                 content.read(cx).phase()
-            })
-        }
-
-        fn shell_phase(&mut self) -> SessionPhase {
-            self.cx.update(|_, cx| {
-                let shell = self.view.read(cx).shell.clone();
-                shell.read(cx).phase()
             })
         }
 
@@ -1992,7 +1864,7 @@ pub(crate) mod tests {
             "ws-switch-agent",
             "ws-switch-diff",
             "ws-switch-editor",
-            "ws-shell-toggle",
+            "ws-shell-row",
         ] {
             assert!(h.cx.debug_bounds(selector).is_some(), "{selector} is drawn");
         }
@@ -2150,7 +2022,7 @@ pub(crate) mod tests {
         let mut h = open(cx);
         h.update(|v, cx| v.show("alpha", Some(working()), cx));
         let shortcut = |h: &mut Harness, n: u8| {
-            h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.view_shortcut(n, window, cx)));
+            h.update(|v, cx| v.view_shortcut(n, cx));
             h.cx.run_until_parked();
         };
         shortcut(&mut h, 2);
@@ -2158,13 +2030,13 @@ pub(crate) mod tests {
         shortcut(&mut h, 3);
         assert_eq!(h.active(), ContentView::Editor, "⌃3 is Edit in Vim");
         shortcut(&mut h, 4);
-        assert!(h.view.read_with(&h.cx, |v, _| v.shell_open()), "⌃4 toggles the shell");
+        assert_eq!(h.events().last(), Some(&WorkspaceEvent::OpenShell), "⌃4 is Shell");
         shortcut(&mut h, 1);
         assert_eq!(h.active(), ContentView::Agent, "⌃1 is the agent");
         shortcut(&mut h, 5);
         assert_eq!(h.active(), ContentView::Agent, "no fifth view");
-        // Only the Vim pane's "no toast over me".
-        assert_eq!(h.events(), vec![WorkspaceEvent::Toast(None)]);
+        // The Vim pane's "no toast over me", and the shell.
+        assert_eq!(h.events(), vec![WorkspaceEvent::Toast(None), WorkspaceEvent::OpenShell]);
     }
 
     #[gpui::test]
@@ -2226,7 +2098,7 @@ pub(crate) mod tests {
             "ws-more",
             "ws-switch-agent",
             "ws-switch-diff",
-            "ws-shell-toggle",
+            "ws-shell-row",
         ] {
             assert!(h.cx.debug_bounds(selector).is_none(), "{selector} is not drawn while idle");
         }
@@ -2247,7 +2119,7 @@ pub(crate) mod tests {
         // And the panel grows the task, the switch and the shell.
         h.draw();
         assert!(h.cx.debug_bounds("ws-switch-agent").is_some());
-        assert!(h.cx.debug_bounds("ws-shell-toggle").is_some());
+        assert!(h.cx.debug_bounds("ws-shell-row").is_some());
     }
 
     #[gpui::test]
@@ -2275,14 +2147,11 @@ pub(crate) mod tests {
         let content = h.view.read_with(&h.cx, |v, cx| v.content.read(cx).focus_target(cx));
         assert_eq!(target, content);
 
-        // The Shell button opens the user shell beside the placeholder.
+        // The Shell button asks the window for a shell: it is a pane of the
+        // page, not this view's.
         h.click("ws-shell-button");
-        h.cx.run_until_parked();
-        assert_eq!(h.ops(), vec![WorkspaceSessionOp::EnsureShell]);
-        assert_eq!(h.shell_phase(), SessionPhase::Live);
-        h.click("ws-shell-button");
-        h.cx.run_until_parked();
-        assert_eq!(h.ops(), vec![WorkspaceSessionOp::EnsureShell, WorkspaceSessionOp::CloseShell]);
+        assert_eq!(h.events().last(), Some(&WorkspaceEvent::OpenShell));
+        assert!(h.ops().is_empty(), "nothing asked of the daemon");
 
         // A dispatch gives it a task: the panel, and no toolbar.
         h.sessions.idle.lock().unwrap().clear();
@@ -2303,113 +2172,22 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn the_user_shell_opens_beside_the_agent_resizes_and_closes_with_the_view(
-        cx: &mut TestAppContext,
-    ) {
-        let mut h = open(cx);
-        h.update(|v, cx| v.show("alpha", Some(working()), cx));
-        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.toggle_shell(window, cx)));
-        h.cx.run_until_parked();
-        assert_eq!(h.ops(), vec![WorkspaceSessionOp::EnsureShell]);
-        assert_eq!(h.shell_phase(), SessionPhase::Live);
-        assert_eq!(h.sessions.attached(), vec!["demo/ws/alpha", "demo/ws/alpha/shell"]);
-        assert_eq!(h.content_phase(), SessionPhase::Live, "the agent stays attached");
-
-        // Both panes are laid out side by side, split by the divider.
-        h.draw();
-        h.draw();
-        let shell = h.cx.debug_bounds("ws-shell-pane").expect("the shell pane is drawn");
-        let divider = h.cx.debug_bounds("ws-split-divider").expect("the divider is drawn");
-        assert!(divider.origin.x < shell.origin.x);
-        let before = h.view.read_with(&h.cx, |v, _| v.split.split.ratio());
-
-        // Drag the divider left.
-        let start = divider.center();
-        let to = gpui::point(start.x - px(120.0), start.y);
-        h.cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
-        h.cx.simulate_mouse_move(to, Some(MouseButton::Left), gpui::Modifiers::none());
-        h.cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
-        h.draw();
-        let after = h.view.read_with(&h.cx, |v, _| v.split.split.ratio());
-        assert!(after < before, "the drag moved the split ({before} -> {after})");
-        assert!(!h.view.read_with(&h.cx, |v, _| v.split.dragging));
-        let moved = h.cx.debug_bounds("ws-split-divider").unwrap();
-        assert!(moved.origin.x < divider.origin.x, "the divider follows the drag");
-
-        // Leaving the view closes the shell.
-        h.update(|v, cx| v.hide(cx));
-        assert_eq!(h.ops(), vec![WorkspaceSessionOp::EnsureShell, WorkspaceSessionOp::CloseShell]);
-        assert_eq!(h.shell_phase(), SessionPhase::Empty);
-        assert!(!h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        assert_eq!(h.content_phase(), SessionPhase::Empty, "the agent detaches too");
-    }
-
-    #[gpui::test]
-    fn the_agent_and_shell_sit_on_the_orchestrators_surface(cx: &mut TestAppContext) {
+    fn the_agent_sits_on_the_orchestrators_surface(cx: &mut TestAppContext) {
         // The orchestrator's chat paints `MAIN_AREA_SURFACE` (its own test
-        // pins that); a workspace's terminals paint the same, so the main
+        // pins that); a workspace's terminal paints the same, so the main
         // area's background doesn't change between the two views.
         let mut h = open(cx);
         h.update(|v, cx| v.show("alpha", Some(working()), cx));
-        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.toggle_shell(window, cx)));
-        h.cx.run_until_parked();
-        assert_eq!(h.shell_phase(), SessionPhase::Live);
         let surfaces = h.cx.update(|_, cx| {
-            let v = h.view.read(cx);
-            [&v.content, &v.shell].map(|pane| {
-                let view = pane.read(cx);
-                (view.surface(), view.pane().map(|p| p.read(cx).surface()))
-            })
+            let content = h.view.read(cx).content.read(cx);
+            (content.surface(), content.pane().map(|p| p.read(cx).surface()))
         });
-        assert_eq!(
-            surfaces,
-            [(MAIN_AREA_SURFACE, Some(MAIN_AREA_SURFACE)); 2],
-            "the agent's and the shell's views and live panes"
-        );
+        assert_eq!(surfaces, (MAIN_AREA_SURFACE, Some(MAIN_AREA_SURFACE)), "the view and its live pane");
 
         // The insets around the grid are the grid's color: the main area's
         // canvas, as around the orchestrator's.
         let theme = h.cx.update(|_, cx| Theme::of(cx));
         assert_eq!(theme.terminal_surface(MAIN_AREA_SURFACE), theme.canvas);
-    }
-
-    #[gpui::test]
-    fn exiting_the_shell_closes_the_split(cx: &mut TestAppContext) {
-        let mut h = open(cx);
-        h.update(|v, cx| v.show("alpha", Some(working()), cx));
-        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.toggle_shell(window, cx)));
-        h.cx.run_until_parked();
-        h.sessions
-            .stream("demo/ws/alpha/shell")
-            .unbounded_send(SessionEvent::Exited(shelbi_proto::Exited {
-                code: Some(0),
-                signal: None,
-                reason: None,
-            }))
-            .unwrap();
-        h.cx.run_until_parked();
-        assert!(!h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        assert_eq!(h.shell_phase(), SessionPhase::Empty);
-        assert_eq!(h.sessions.attached().len(), 2, "the shell isn't restarted");
-
-        // Toggling it again starts a fresh one.
-        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.toggle_shell(window, cx)));
-        h.cx.run_until_parked();
-        assert_eq!(h.shell_phase(), SessionPhase::Live);
-    }
-
-    #[gpui::test]
-    fn a_shell_the_daemon_refuses_reports_why(cx: &mut TestAppContext) {
-        let mut h = open(cx);
-        *h.ops.fail_ops.lock().unwrap() = true;
-        h.update(|v, cx| v.show("alpha", Some(working()), cx));
-        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.toggle_shell(window, cx)));
-        h.cx.run_until_parked();
-        assert!(!h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        assert_eq!(
-            h.view.read_with(&h.cx, |v, _| v.status_line.clone()).as_deref(),
-            Some("couldn't open a shell: the daemon said no")
-        );
     }
 
     /// `open`, its details saying View Diff is Shelbi's own.
@@ -2465,7 +2243,7 @@ pub(crate) mod tests {
         h.click("ws-switch-diff");
         h.draw();
         let chord = |h: &mut Harness, n: u8| {
-            h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.view_shortcut(n, window, cx)));
+            h.update(|v, cx| v.view_shortcut(n, cx));
             h.cx.run_until_parked();
             h.draw();
         };
@@ -2624,14 +2402,10 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn switching_workspaces_closes_the_shell_and_retargets(cx: &mut TestAppContext) {
+    fn switching_workspaces_retargets(cx: &mut TestAppContext) {
         let mut h = open(cx);
         h.update(|v, cx| v.show("alpha", Some(working()), cx));
-        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.toggle_shell(window, cx)));
-        h.cx.run_until_parked();
         h.update(|v, cx| v.show("bravo", Some(row("bravo", None, WorkspaceBadge::Idle, false)), cx));
-        assert_eq!(h.ops().last(), Some(&WorkspaceSessionOp::CloseShell));
-        assert!(!h.view.read_with(&h.cx, |v, _| v.shell_open()));
         assert_eq!(h.sessions.attached().last().map(String::as_str), Some("demo/ws/bravo"));
         let header = h.view.read_with(&h.cx, |v, _| v.header()).unwrap();
         assert_eq!(header.name, "bravo");
@@ -2653,7 +2427,7 @@ pub(crate) mod tests {
         h.draw();
         // Full parity with a hub workspace: every view, the shell, and the
         // worktree row.
-        for id in ["ws-switch-agent", "ws-switch-diff", "ws-switch-editor", "ws-shell-toggle", "ws-folder"] {
+        for id in ["ws-switch-agent", "ws-switch-diff", "ws-switch-editor", "ws-shell-row", "ws-folder"] {
             assert!(h.cx.debug_bounds(id).is_some(), "{id} off the hub too");
         }
 
@@ -2702,16 +2476,15 @@ pub(crate) mod tests {
         assert_eq!(h.ops(), vec![WorkspaceSessionOp::Ensure { role: ReviewRole::Diff }]);
         assert_eq!(h.sessions.attached().last().map(String::as_str), Some("demo/ws/alpha/diff"));
 
-        // Down twice more to the shell, and toggle it.
+        // Down twice more to the shell, and ask for it.
         h.key("j");
         h.key("j");
         h.key("space");
-        assert!(h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        assert_eq!(h.ops().last(), Some(&WorkspaceSessionOp::EnsureShell));
+        assert_eq!(h.events(), vec![WorkspaceEvent::OpenShell]);
 
         // `m` opens the task's detail.
         h.key("m");
-        assert_eq!(h.events(), vec![WorkspaceEvent::OpenTask("t-1".into())]);
+        assert_eq!(h.events(), vec![WorkspaceEvent::OpenShell, WorkspaceEvent::OpenTask("t-1".into())]);
 
         // So does Enter on the More row, up past the branch and the worktree.
         for _ in 0..6 {
@@ -2721,7 +2494,11 @@ pub(crate) mod tests {
         h.key("enter");
         assert_eq!(
             h.events(),
-            vec![WorkspaceEvent::OpenTask("t-1".into()), WorkspaceEvent::OpenTask("t-1".into())]
+            vec![
+                WorkspaceEvent::OpenShell,
+                WorkspaceEvent::OpenTask("t-1".into()),
+                WorkspaceEvent::OpenTask("t-1".into())
+            ]
         );
 
         // Esc goes back.
@@ -2778,14 +2555,9 @@ pub(crate) mod tests {
         assert_eq!(h.active(), ContentView::Agent);
         assert_eq!(h.sessions.attached().last().map(String::as_str), Some("demo/ws/alpha"));
 
-        // The shell toggles on and off.
-        h.click("ws-shell-toggle");
-        assert!(h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        h.draw();
-        assert!(h.cx.debug_bounds("ws-shell-pane").is_some());
-        h.click("ws-shell-toggle");
-        assert!(!h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        assert_eq!(h.ops().last(), Some(&WorkspaceSessionOp::CloseShell));
+        // The shell is the window's to open.
+        h.click("ws-shell-row");
+        assert_eq!(h.events().last(), Some(&WorkspaceEvent::OpenShell));
 
         // Back.
         h.click("ws-back");
@@ -2798,7 +2570,10 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|e| !matches!(e, WorkspaceEvent::Focused | WorkspaceEvent::Toast(None)))
             .collect();
-        assert_eq!(rest, vec![WorkspaceEvent::OpenTask("t-1".into()), WorkspaceEvent::Back]);
+        assert_eq!(
+            rest,
+            vec![WorkspaceEvent::OpenTask("t-1".into()), WorkspaceEvent::OpenShell, WorkspaceEvent::Back]
+        );
     }
 
     #[gpui::test]

@@ -18,8 +18,8 @@ project at a time, with a tab across its top for each open project (⌘1 to
 ⌘9 pick them, the `+` tab opens another, a tab's `×` closes its project),
 and switches projects in place (File ▸ New Window, ⌘⇧N, opens another),
 with the sidebar (its rows on ⌃1 to ⌃9), the Orchestrator chat, the Issues board and task
-detail, Activity, Machines, the Workspace view (an agent with a user shell
-beside it, local or remote), and the Review view; the command palette and the
+detail, Activity, Machines, the Workspace view (an agent, local or
+remote, and a shell in a pane beside it), and the Review view; the command palette and the
 overlays (error log, load for review, reject, Zen intro); the Add Project
 wizard (what a first launch with no project opens, after its tools and CLI
 checks); the startup requirements check (git, gh, a coding agent, brew),

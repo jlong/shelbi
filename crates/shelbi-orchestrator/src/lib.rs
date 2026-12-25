@@ -43,6 +43,7 @@ mod idle_messages;
 pub mod lifecycle;
 pub mod load;
 pub mod machine;
+pub mod machine_panes;
 pub mod machine_readiness;
 mod machine_watch;
 pub mod machines_model;

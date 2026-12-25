@@ -11,6 +11,12 @@
 //!   main pane's workspace worktree, else the project's checkout), splits,
 //!   and opens the palette's load menu for the new pane. Esc in the menu is
 //!   a Shell.
+//! - **A workspace's Shell** ([`ShelbiWindow::open_workspace_shell`]) is a
+//!   split too, to the right of the page, whose pane runs a login shell in
+//!   the worktree instead of asking. It runs on the workspace's machine, or
+//!   not at all. A split from that pane, when its machine isn't the tab's,
+//!   starts on the tab's machine in the project's folder, as every pane but
+//!   it does.
 //! - **Close** (⌘W, pane first): an editor, runner or agent still running,
 //!   or a shell with a full-screen program in front, asks first; the second
 //!   ⌘W within [`CLOSE_CONFIRM`] closes it. The main pane never closes, and
@@ -22,13 +28,15 @@
 use std::time::Instant;
 
 use gpui::{Bounds, Context, Pixels, Point, Window};
-use shelbi_app::panes::{Arranged, Axis, DividerPath, LaunchKind, PaneContent, PaneId, PaneLaunch, SplitDir, Step};
+use shelbi_app::panes::{
+    Arranged, Axis, DividerPath, LaunchKind, Page, PaneContent, PaneId, PaneLaunch, SplitDir, Step, WorkspaceShell,
+};
 use shelbi_app::session::{GridSize, NoopRelauncher, ReconnectPolicy, RetryPolicy, SessionRef, Shown};
 use shelbi_app::toast::Toast;
 
 use super::*;
 use shelbi_app::panes::PaneCommand;
-use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession};
+use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession, WaitingSplit};
 use crate::panes::{self, PaneHome, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
 use crate::views::session_view::{OnDeath, PaneExit, SessionDeps, MAIN_AREA_SURFACE};
 
@@ -44,6 +52,18 @@ enum StartFrom {
     Workspace(String),
     /// The main pane showing anything else: the project's checkout.
     Checkout,
+    /// A workspace's Shell button: its worktree, on its machine. There is
+    /// nowhere else for it to start.
+    Shell(String),
+}
+
+/// What a split read off the UI thread.
+struct SplitStart {
+    facts: panes::PaneFacts,
+    /// Where its new pane starts (`None`: the project's checkout).
+    dir: Option<std::path::PathBuf>,
+    /// What the new pane runs (`None`: the load menu asks).
+    run: Option<LaunchKind>,
 }
 
 impl ShelbiWindow {
@@ -115,15 +135,15 @@ impl ShelbiWindow {
 
     /// Where the shown project tab's panes run: here, or on the remote
     /// tab's machine over its link (`None` while that isn't up).
-    pub(crate) fn pane_machine(&self) -> Option<panes::set::PaneMachine> {
+    pub(crate) fn pane_machine(&self) -> Option<PaneMachine> {
         let key = self.project_handle.key();
         let Some(host) = key.host() else {
-            return Some(panes::set::PaneMachine::Local);
+            return Some(PaneMachine::Local);
         };
         let remote = self.hosts.get(host)?.remote.as_ref()?;
         let sessions = remote.sessions()?.clone();
         let checkout = Some(remote.session.path.clone()).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
-        Some(panes::set::PaneMachine::Remote(panes::remote::RemotePanes {
+        Some(PaneMachine::Remote(panes::remote::RemotePanes {
             host: host.to_string(),
             project: key.name.clone(),
             sessions,
@@ -187,6 +207,42 @@ impl ShelbiWindow {
     /// Split the shown page's focused pane `how`, once where the new pane
     /// starts is known, and open the load menu for it.
     fn split_pane(&mut self, how: SplitDir, window: &mut Window, cx: &mut Context<Self>) {
+        self.split(how, None, window, cx);
+    }
+
+    /// The shown workspace's Shell (its toolbar's button, its panel's row and
+    /// that row's key): the shell this already opened on the page takes the
+    /// keyboard, started again in its place when it has ended; with none, one
+    /// opens to the right.
+    pub(crate) fn open_workspace_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.pane_home() else {
+            return;
+        };
+        let Some(Page::Workspace(ws)) = at.page.clone() else {
+            return;
+        };
+        let Some((set, id)) = self.panes.get_mut(&at).and_then(|set| {
+            let id = set.workspace_shell(&ws)?;
+            Some((set, id))
+        }) else {
+            self.split(SplitDir::Right, Some(ws), window, cx);
+            return;
+        };
+        if set.sessions.get(&id).is_some_and(|s| s.ended.is_some()) {
+            self.restart_pane(&at, &id, Some(true), window, cx);
+            return;
+        }
+        set.close_confirm = None;
+        set.layout.focus_pane(&id);
+        self.client.focus_main();
+        self.focus_main_view(window, cx);
+        cx.notify();
+    }
+
+    /// Split the shown page `how`: its focused pane, the new one asking what
+    /// to run, or, for the `shell_of` a workspace, its main pane, the new one
+    /// running that shell.
+    fn split(&mut self, how: SplitDir, shell_of: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.pane_home() else {
             return;
         };
@@ -197,7 +253,7 @@ impl ShelbiWindow {
             }
             return;
         };
-        if set.splitting {
+        if set.splitting || set.split_waiting.is_some() {
             return;
         }
         if !set.can_split() {
@@ -205,9 +261,12 @@ impl ShelbiWindow {
             self.show_toast(Some(Toast::info(why)), cx);
             return;
         }
-        let from = match set.focused_session() {
-            Some((id, s)) => StartFrom::Session(s.view.read(cx).ask_cwd(cx), set.start_dir(id)),
-            None => match (set.main_focused(), workspace) {
+        let from = match (shell_of, set.focused_session()) {
+            (Some(ws), _) => StartFrom::Shell(ws),
+            // Its folder is another machine's, where the new pane won't be.
+            (None, Some((_, s))) if s.launch.kind.machine().is_some() => StartFrom::Checkout,
+            (None, Some((id, s))) => StartFrom::Session(s.view.read(cx).ask_cwd(cx), set.start_dir(id)),
+            (None, None) => match (set.main_focused(), workspace) {
                 (true, Some(ws)) => StartFrom::Workspace(ws),
                 (true, None) => StartFrom::Checkout,
                 // A pane still choosing: where it was going to start.
@@ -221,35 +280,48 @@ impl ShelbiWindow {
         let project = set.project.clone();
         let machine = set.machine.clone();
         let env = panes::env(cx);
+        let source = self.project_handle.source.clone();
         let work = cx.background_executor().spawn(async move {
             let facts = match (facts, &machine) {
                 (Some(f), _) => Ok(f),
-                (None, panes::set::PaneMachine::Local) => env.facts(&project),
-                (None, panes::set::PaneMachine::Remote(far)) => far.facts(),
+                (None, PaneMachine::Local) => env.facts(&project),
+                (None, PaneMachine::Remote(far)) => far.facts(),
             };
+            // A far Shelbi too old for panes says so (catalog row 31).
+            let facts = facts.map_err(|why| format!("Couldn't split: {why}"))?;
+            let place = |ws: &str| match &machine {
+                PaneMachine::Local => env.workspace_place(&project, ws),
+                PaneMachine::Remote(far) => far.workspace_place(&*source, ws),
+            };
+            let mut run = None;
             let dir = match from {
                 StartFrom::Session(rx, start) => {
                     // A far pane's answer crosses the link.
                     let wait = match &machine {
-                        panes::set::PaneMachine::Local => std::time::Duration::from_millis(500),
-                        panes::set::PaneMachine::Remote(_) => std::time::Duration::from_secs(3),
+                        PaneMachine::Local => std::time::Duration::from_millis(500),
+                        PaneMachine::Remote(_) => std::time::Duration::from_secs(3),
                     };
                     rx.and_then(|rx| rx.recv_timeout(wait).ok().flatten()).or(start)
                 }
-                StartFrom::Workspace(ws) => match &machine {
-                    panes::set::PaneMachine::Local => env.workspace_dir(&project, &ws),
-                    // Its worktree there, which the far config knows.
-                    panes::set::PaneMachine::Remote(far) if facts.is_ok() => far.workspace_dir(&ws),
-                    panes::set::PaneMachine::Remote(_) => None,
+                StartFrom::Workspace(ws) => match place(&ws) {
+                    Ok(place) => place.machine.is_none().then_some(place.dir),
+                    Err(error) => {
+                        tracing::info!(ws, %error, "no worktree to split in");
+                        None
+                    }
                 },
+                StartFrom::Shell(ws) => {
+                    let place = place(&ws).map_err(|why| format!("Couldn't open a shell: {why}"))?;
+                    run = Some(LaunchKind::WorkspaceShell(WorkspaceShell { workspace: ws, machine: place.machine }));
+                    Some(place.dir)
+                }
                 StartFrom::Checkout => None,
             };
-            (facts, dir)
+            Ok(SplitStart { facts, dir, run })
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (facts, dir) = work.await;
-            this.update_in(cx, |this, window, cx| this.finish_split(&at, how, facts, dir, window, cx))
-                .ok();
+            let start = work.await;
+            this.update_in(cx, |this, window, cx| this.finish_split(&at, how, start, window, cx)).ok();
         })
         .detach();
     }
@@ -264,12 +336,13 @@ impl ShelbiWindow {
         }
     }
 
+    /// The split `how` of the panes `at` has what it needs, or the line that
+    /// says why it can't be made.
     fn finish_split(
         &mut self,
         at: &PaneHome,
         how: SplitDir,
-        facts: Result<panes::PaneFacts, String>,
-        dir: Option<std::path::PathBuf>,
+        start: Result<SplitStart, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -277,16 +350,15 @@ impl ShelbiWindow {
             return;
         };
         set.splitting = false;
-        let facts = match facts {
-            Ok(f) => f,
-            Err(why) => {
-                // A far Shelbi too old for panes says so (catalog row 31);
-                // the tab stays as it was.
+        let SplitStart { facts, dir, run } = match start {
+            Ok(start) => start,
+            Err(line) => {
+                // The tab stays as it was.
                 if !set.is_split() && !set.is_shell_tab() {
                     set.write();
                     self.panes.remove(at);
                 }
-                self.show_toast(Some(Toast::error(format!("Couldn't split: {why}"))), cx);
+                self.show_toast(Some(Toast::error(line)), cx);
                 return;
             }
         };
@@ -296,7 +368,7 @@ impl ShelbiWindow {
         set.facts = Some(facts);
         // The split area is measured on the frame after the split was asked
         // for (a tab of one pane draws its view bare): until then it waits.
-        set.split_waiting = Some((how, dir));
+        set.split_waiting = Some(WaitingSplit { how, dir, run });
         cx.notify();
         self.run_waiting_split(window, cx);
     }
@@ -314,22 +386,35 @@ impl ShelbiWindow {
         let Some(area) = set.area_rect() else {
             return;
         };
-        let Some((how, dir)) = set.split_waiting.take() else {
+        let Some(WaitingSplit { how, dir, run }) = set.split_waiting.take() else {
             return;
         };
         let at = &at;
         let metrics = set.metrics;
         let sessions: Vec<PaneId> = set.sessions.keys().cloned().collect();
+        // A workspace's shell opens beside the page, whichever pane has focus.
+        let focused = set.layout.focused().clone();
+        if let Some(main) = set.layout.main_pane().filter(|_| run.is_some()).cloned() {
+            set.layout.focus_pane(&main);
+        }
         let split = set.layout.split_avoiding(how, dir, area, &metrics, &|id| sessions.contains(id) || beside.contains(id));
         match split {
             Ok(id) => {
                 set.close_confirm = None;
                 set.choosing.insert(id.clone(), cx.focus_handle());
-                self.client.focus_main();
-                self.focus_main_view(window, cx);
-                self.pane_open_menu(at, &id, window, cx);
+                match run {
+                    Some(kind) => self.load_into(at, &id, kind, window, cx),
+                    None => {
+                        self.client.focus_main();
+                        self.focus_main_view(window, cx);
+                        self.pane_open_menu(at, &id, window, cx);
+                    }
+                }
             }
-            Err(why) => self.show_toast(Some(Toast::info(why.to_string())), cx),
+            Err(why) => {
+                set.layout.focus_pane(&focused);
+                self.show_toast(Some(Toast::info(why.to_string())), cx);
+            }
         }
         cx.notify();
     }
@@ -372,12 +457,20 @@ impl ShelbiWindow {
         let Some(id) = set.menu_for.take() else {
             return;
         };
-        let Some(PaneContent::Choosing { dir }) = set.layout.pane(&id).cloned() else {
+        self.load_into(&at, &id, kind, window, cx);
+    }
+
+    /// Pane `id`, still choosing, runs `kind`, and takes the keyboard.
+    fn load_into(&mut self, at: &PaneHome, id: &PaneId, kind: LaunchKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.panes_of(at) else {
+            return;
+        };
+        let Some(PaneContent::Choosing { dir }) = set.layout.pane(id).cloned() else {
             return;
         };
         // A session another pane already shows isn't shown twice: that
         // pane takes focus, and this one stays choosing (catalog row 25).
-        if let Some(other) = set.shown.pane_of(&set.session_name(&id)).filter(|o| **o != id).cloned() {
+        if let Some(other) = set.shown.pane_of(&set.session_name(id)).filter(|o| *o != id).cloned() {
             set.layout.focus_pane(&other);
             self.client.focus_main();
             self.focus_main_view(window, cx);
@@ -385,11 +478,11 @@ impl ShelbiWindow {
             return;
         }
         let launch = PaneLaunch { kind, dir };
-        if set.layout.load(&id, launch.clone()).is_err() {
+        if set.layout.load(id, launch.clone()).is_err() {
             return;
         }
-        set.choosing.remove(&id);
-        self.start_pane(&at, &id, launch, true, None, window, cx);
+        set.choosing.remove(id);
+        self.start_pane(at, id, launch, true, None, window, cx);
         self.client.focus_main();
         self.focus_main_view(window, cx);
         cx.notify();
@@ -426,10 +519,7 @@ impl ShelbiWindow {
         }
         let project = set.project.clone();
         let size = set.grid_of(id);
-        let link = match &set.machine {
-            panes::set::PaneMachine::Local => env.link(&project, id, &launch, size, spawn),
-            panes::set::PaneMachine::Remote(far) => far.link(id, &launch, size, spawn),
-        };
+        let link = set.machine.link(&*env, &project, id, &launch, size, spawn);
         let (inset_x, inset_y) = set.pane_insets();
         let attach = ended.is_none() && set.visible;
         let deps = SessionDeps {
@@ -590,12 +680,9 @@ impl ShelbiWindow {
         let launch = session.launch.clone();
         let (project, machine) = (set.project.clone(), set.machine.clone());
         let env = panes::env(cx);
-        let look = id.clone();
+        let (look, on) = (id.clone(), launch.kind.machine().map(str::to_string));
         let work = cx.background_executor().spawn(async move {
-            crate::panes::store::look_for_session(&|| match &machine {
-                PaneMachine::Local => env.probe(&project, &look),
-                PaneMachine::Remote(far) => far.probe(&look),
-            })
+            crate::panes::store::look_for_session(&|| machine.probe(&*env, &project, &look, on.as_deref()))
         });
         let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {
@@ -737,7 +824,7 @@ impl ShelbiWindow {
         if s.ended.is_some() {
             return None;
         }
-        if s.launch.kind == LaunchKind::Shell && !s.view.read(cx).on_alt_screen(cx) {
+        if s.launch.kind.is_shell() && !s.view.read(cx).on_alt_screen(cx) {
             return None;
         }
         let home = set.facts.as_ref().map(|f| f.home.clone()).unwrap_or_default();

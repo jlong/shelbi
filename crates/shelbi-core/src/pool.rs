@@ -378,12 +378,24 @@ fn check_workspace_name(p: &Project, name: &str, except: Option<&str>) -> Result
 
 /// Where `workspace`'s worktree is on `machine`:
 /// `<machine.work_dir>/.shelbi/wt/<name>`.
+///
+/// Written for the machine it is on: this one's separator here, `/` on one
+/// reached over SSH. `Path::join` adds this machine's separator, so a Windows
+/// hub would send a macOS or Linux machine `/srv/app\.shelbi\wt\alpha`, a
+/// folder it doesn't have.
 pub fn workspace_worktree(machine: &Machine, workspace: &WorkspaceSpec) -> PathBuf {
-    machine
-        .work_dir
-        .join(".shelbi")
-        .join("wt")
-        .join(&workspace.name)
+    let parts = [".shelbi", "wt", &workspace.name];
+    if machine.host().is_local() {
+        return parts.iter().fold(machine.work_dir.clone(), |path, part| path.join(part));
+    }
+    let mut path = machine.work_dir.clone().into_os_string();
+    for part in parts {
+        if !path.is_empty() && !path.to_string_lossy().ends_with('/') {
+            path.push("/");
+        }
+        path.push(part);
+    }
+    path.into()
 }
 
 /// A directory Shelbi made for a workspace, and so the only kind of path a
@@ -525,5 +537,47 @@ mod shelbi_dir_tests {
         ] {
             assert!(ShelbiDir::under(work, Path::new(path)).is_none(), "{path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod worktree_tests {
+    use super::{workspace_worktree, ShelbiDir};
+    use crate::Project;
+    use std::path::Path;
+
+    /// Workspace `alpha`'s worktree with the machine working in `work_dir`,
+    /// as text: `Path` compares equal whichever separator Windows is given.
+    fn worktree(machine: &str, work_dir: &str) -> String {
+        let project = Project::from_yaml_str(&format!(
+            "name: demo\nrepo: ''\ndefault_branch: main\norchestrator:\n  runner: claude\n\
+             agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+             machines:\n  - {{ name: m, {machine}, work_dir: '{work_dir}' }}\n\
+             workspaces:\n  - {{ name: alpha, machine: m, runner: claude }}\n"
+        ))
+        .unwrap();
+        let path = workspace_worktree(&project.machines[0], &project.workspaces[0]);
+        assert!(ShelbiDir::within(&project.machines[0], &path).is_some(), "{path:?}");
+        path.to_str().unwrap().to_string()
+    }
+
+    /// Fails on Windows when the path is built with `Path::join`.
+    #[test]
+    fn a_worktree_on_an_ssh_machine_is_written_with_slashes() {
+        let far = |work_dir| worktree("kind: ssh, host: far.local", work_dir);
+        assert_eq!(far("/srv/far"), "/srv/far/.shelbi/wt/alpha");
+        assert_eq!(far("/srv/far/"), "/srv/far/.shelbi/wt/alpha");
+        assert_eq!(far("/"), "/.shelbi/wt/alpha");
+        assert_eq!(far(r"/srv/a\b"), r"/srv/a\b/.shelbi/wt/alpha", "a backslash can be part of a name there");
+    }
+
+    #[test]
+    fn a_worktree_on_this_machine_keeps_its_own_separator() {
+        let (work_dir, expected) = match cfg!(windows) {
+            true => (r"C:\src\demo", r"C:\src\demo\.shelbi\wt\alpha"),
+            false => ("/src/demo", "/src/demo/.shelbi/wt/alpha"),
+        };
+        assert_eq!(worktree("kind: local", work_dir), expected);
+        assert_eq!(Path::new(expected), Path::new(work_dir).join(".shelbi").join("wt").join("alpha"));
     }
 }

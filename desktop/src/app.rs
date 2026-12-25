@@ -779,14 +779,24 @@ pub(crate) fn hosts_in_use(cx: &App) -> BTreeSet<String> {
 /// `host` is. Not while one of them is being updated, which hides its own.
 pub(crate) fn shells_on(host: &str, cx: &App) -> usize {
     use crate::panes::set::PaneMachine;
-    let is_there = |set: &&crate::panes::PaneSet| match &set.machine {
-        PaneMachine::Local => false,
-        PaneMachine::Remote(far) => shelbi_state::tailnet::ssh::is_same_machine(&far.host, host),
+    use shelbi_state::tailnet::ssh::is_same_machine;
+    let env = crate::panes::env(cx);
+    // A pane may run on another machine than its tab: a workspace's shell.
+    let its_own = |set: &crate::panes::PaneSet, session: &crate::panes::set::PaneSession| {
+        let machine = session.launch.kind.machine()?;
+        env.machine_host(&set.project, machine)
+    };
+    let is_there = |set: &crate::panes::PaneSet, session: &crate::panes::set::PaneSession| match &set.machine {
+        PaneMachine::Local => its_own(set, session).is_some_and(|there| is_same_machine(&there, host)),
+        PaneMachine::Remote(far) => is_same_machine(&far.host, host),
     };
     shelbi_windows(cx)
         .into_iter()
         .filter_map(|h| h.read(cx).ok())
-        .map(|w| w.panes.values().filter(is_there).flat_map(|set| set.sessions.values()).filter(|s| s.ended.is_none()).count())
+        .map(|w| {
+            let sessions = w.panes.values().flat_map(|set| set.sessions.values().map(move |s| (set, s)));
+            sessions.filter(|(set, s)| s.ended.is_none() && is_there(set, s)).count()
+        })
         .sum()
 }
 
@@ -3896,6 +3906,7 @@ impl ShelbiWindow {
         self.load_keymaps(cx);
         self.load_notify_prefs(cx);
         self.refresh_palette_inputs(cx);
+        self.settle_far_ends(cx);
     }
 
     /// Rebuild the menu bar from this window's state, when it is the active
@@ -5486,7 +5497,7 @@ impl ShelbiWindow {
                 }
                 Occupant::Workspace => {
                     if let Some(ws) = self.workspace.clone() {
-                        ws.update(cx, |w, cx| w.view_shortcut(n, window, cx));
+                        ws.update(cx, |w, cx| w.view_shortcut(n, cx));
                     }
                     return;
                 }
@@ -6542,6 +6553,7 @@ impl ShelbiWindow {
             }
             WorkspaceEvent::Back => this.leave_workspace(window, cx),
             WorkspaceEvent::OpenTask(id) => this.open_task_over(id, window, cx),
+            WorkspaceEvent::OpenShell => this.open_workspace_shell(window, cx),
             WorkspaceEvent::Toast(toast) => this.show_toast(toast.clone(), cx),
             WorkspaceEvent::ToggleSidebar => this.toggle_sidebar(cx),
         });

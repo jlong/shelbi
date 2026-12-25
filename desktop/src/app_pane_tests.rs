@@ -15,7 +15,7 @@ use futures::channel::mpsc::{unbounded, UnboundedSender};
 use gpui::{point, size, Modifiers, MouseButton, Pixels, TestAppContext};
 use shelbi_app::panes::facts::{EditorFact, MenuFacts};
 use shelbi_app::panes::launch::Availability;
-use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, MAX_PANES};
+use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, WorkspacePlace, WorkspaceShell, MAX_PANES};
 use shelbi_app::session::{ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_client::SessionEvent;
 use shelbi_term::Size;
@@ -61,6 +61,10 @@ pub(super) struct State {
     layouts: Mutex<Option<PathBuf>>,
     /// What each pane's session is doing (none listed: nobody can tell).
     doing: Mutex<std::collections::HashMap<PaneId, PaneActivity>>,
+    /// The project's machine each workspace is on, when it isn't this one.
+    machines: Mutex<std::collections::HashMap<String, String>>,
+    /// The machine each look was made on.
+    looked_on: Mutex<Vec<(PaneId, Option<String>)>>,
     /// The panes whose sessions can't be attached to.
     refuse: Mutex<std::collections::HashSet<PaneId>>,
 }
@@ -139,8 +143,17 @@ impl PaneEnv for FakePanes {
         })
     }
 
-    fn workspace_dir(&self, project: &str, ws: &str) -> Option<PathBuf> {
-        Some(format!("/repo/{project}/.shelbi/wt/{ws}").into())
+    fn workspace_place(&self, project: &str, ws: &str) -> Result<WorkspacePlace, String> {
+        if ws == "gone" {
+            return Err("There's no workspace named gone.".into());
+        }
+        let machine = self.0.machines.lock().unwrap().get(ws).cloned();
+        let root = if machine.is_some() { "/srv" } else { "/repo" };
+        Ok(WorkspacePlace { dir: format!("{root}/{project}/.shelbi/wt/{ws}").into(), machine })
+    }
+
+    fn machine_host(&self, _: &str, machine: &str) -> Option<String> {
+        Some(format!("{machine}.local"))
     }
 
     fn link(&self, _: &str, id: &PaneId, launch: &PaneLaunch, _: GridSize, spawn: bool) -> PaneLink {
@@ -157,11 +170,13 @@ impl PaneEnv for FakePanes {
         }
     }
 
-    fn probe(&self, _: &str, id: &PaneId) -> Result<Found, String> {
+    fn probe(&self, _: &str, id: &PaneId, on: Option<&str>) -> Result<Found, String> {
+        self.0.looked_on.lock().unwrap().push((id.clone(), on.map(str::to_string)));
         self.0.found.lock().unwrap().get(id).cloned().unwrap_or(Ok(Found::Live))
     }
 
-    fn activity(&self, _: &str, id: &PaneId) -> PaneActivity {
+    fn activity(&self, _: &str, id: &PaneId, on: Option<&str>) -> PaneActivity {
+        self.0.looked_on.lock().unwrap().push((id.clone(), on.map(str::to_string)));
         self.0.doing.lock().unwrap().get(id).copied().unwrap_or(PaneActivity::Unknown)
     }
 

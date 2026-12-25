@@ -39,7 +39,7 @@ use crate::panel::{
 // The rows, their activation and the effects are the shared panel
 // navigation (`shelbi_app::workspace_panel`), so the TUI and the desktop
 // navigate the workspace panel by one state machine. The TUI asks for no
-// user-shell row (the desktop's), so `WsEffect::ToggleShell` never comes
+// user-shell row (the desktop's), so `WsEffect::OpenShell` never comes
 // out of it.
 use shelbi_app::workspace_panel::{
     activate_row, description_effect, panel_rows, WsPanelShape, WsRow as PanelRow,

@@ -447,7 +447,7 @@ pub fn pane_activity(root: &Path, name: &str) -> PaneActivity {
 /// The activity the session `open` connects to reports, within
 /// [`ACTIVITY_DEADLINE`]. `info` has no timeout of its own, so it is asked on
 /// a thread: one that never answers is given up on.
-pub(super) fn ask_activity(
+fn ask_activity(
     open: impl FnOnce() -> Result<(Connection, shelbi_client::SessionEvents), ClientError> + Send + 'static,
 ) -> PaneActivity {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -459,6 +459,12 @@ pub(super) fn ask_activity(
         Ok(_) => rx.recv_timeout(ACTIVITY_DEADLINE).unwrap_or(PaneActivity::Unknown),
         Err(_) => PaneActivity::Unknown,
     }
+}
+
+/// What the session behind `transport`, a stream nothing was sent on yet, is
+/// doing: a pane on another machine. Blocking, within [`ACTIVITY_DEADLINE`].
+pub fn transport_activity(transport: Box<dyn shelbi_client::Transport>) -> PaneActivity {
+    ask_activity(move || Connection::connect(transport, None, &[capability::INFO]))
 }
 
 fn activity_of(info: &shelbi_proto::InfoData) -> PaneActivity {

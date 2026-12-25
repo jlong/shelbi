@@ -1,5 +1,5 @@
 //! A split tab's main area (`Plans/split-panes.md` 5, 6 and 9.1): the
-//! generalization of `workspace_layout::render_split` to the layout tree.
+//! panes of the layout tree and the dividers between them.
 //!
 //! The split area is measured each frame (a canvas reports its bounds to the
 //! window) and the shared solver places every pane and divider in it, in

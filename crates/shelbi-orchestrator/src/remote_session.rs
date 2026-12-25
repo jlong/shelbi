@@ -976,6 +976,41 @@ fn unreachable(host: &Host, e: OpError) -> RemoteAttachError {
     })
 }
 
+/// Sign in to `host` for something the user just opened, when no relay is up:
+/// see [`attach`].
+pub(crate) fn sign_in_for_user(host: &Host) -> std::result::Result<(), RemoteAttachError> {
+    if relay_cached(host) {
+        return Ok(());
+    }
+    match offline(host) {
+        Some(offline) => Err(RemoteAttachError::Unreachable(offline)),
+        None => seam().sign_in(host),
+    }
+}
+
+/// Whether `host` has a session named `name`, and it is live (`Some(false)`:
+/// only ones that ended).
+pub(crate) fn found(host: &Host, name: &str) -> std::result::Result<Option<bool>, RemoteAttachError> {
+    let bin = relay_bin_for_host(host);
+    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
+    Ok(sessions.iter().filter(|s| s.name == name).map(|s| s.alive).max())
+}
+
+/// Ask `host`'s own relay about one of `project`'s panes there
+/// (`shelbi_app::panes::remote`). [`RemoteAttachError::Failed`] from a relay
+/// that can't be asked.
+pub(crate) fn ask_panes(
+    host: &Host,
+    project: &str,
+    request: &[u8],
+) -> std::result::Result<Vec<u8>, RemoteAttachError> {
+    let bin = relay_bin_for_host(host);
+    with_channel(host, &bin, |ch| ch.open_pane(project)?.call(request)).map_err(|e| match e {
+        OpError::Client(e) => RemoteAttachError::Failed(e.to_string()),
+        e => unreachable(host, e),
+    })
+}
+
 /// Attach to the live session `name` on `host` through the machine's relay,
 /// with a full replay, for streaming into a client's terminal view. A relay
 /// that turns out dead is replaced once (the SSH-drop recovery path), so a
@@ -989,12 +1024,7 @@ fn unreachable(host: &Host, e: OpError) -> RemoteAttachError {
 /// connection. Not to a machine that is offline: the client keeps retrying, so
 /// the workspace opens once it's back.
 pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, RemoteAttachError> {
-    if !relay_cached(host) {
-        if let Some(offline) = offline(host) {
-            return Err(RemoteAttachError::Unreachable(offline));
-        }
-        seam().sign_in(host)?;
-    }
+    sign_in_for_user(host)?;
     let bin = relay_bin_for_host(host);
     let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
     let Some(session) = sessions.iter().find(|s| s.alive && s.name == name) else {

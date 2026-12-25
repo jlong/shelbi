@@ -344,7 +344,10 @@ impl SessionManager {
             SessionRef::Review { slot, role } => format!("{slot}/{role}"),
             SessionRef::WorkspaceContent { workspace, role } => format!("{workspace}/{role}"),
             // A split pane's session is the user's own: nothing restarts it.
-            SessionRef::Orchestrator | SessionRef::Workspace(_) | SessionRef::Pane(_) => return,
+            SessionRef::Orchestrator
+            | SessionRef::Workspace(_)
+            | SessionRef::Pane(_)
+            | SessionRef::MachinePane { .. } => return,
         };
         let _ = shelbi_state::append_supervision_event(&self.project, Some(&label), action, reason);
     }

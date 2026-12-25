@@ -1402,3 +1402,48 @@ leftmost place. The decision is shared, `shelbi_app::panes::focus_keys::step`:
 - **Raw-mode terminals send Ctrl+J as LF** (crossterm reads it as Ctrl+J,
   Enter is CR), so the Keybindings page no longer says Ctrl+J arrives as
   Enter. Backspace (and a legacy terminal's Ctrl+H) never moves focus.
+
+## workspace-shell-pane
+
+Shell on a workspace's page (the idle page's button, the panel's row, its key)
+opens a login shell in the worktree in a pane on the right, in place of the
+Workspace view's own agent-and-shell split. `ShelbiWindow::open_workspace_shell`
+(`app_panes.rs`) is the one path, and the split itself is Split Right's
+(`split`, `finish_split`, `run_waiting_split`), with the shell loaded instead
+of the load menu opened.
+
+- **What the pane is.** `LaunchKind::WorkspaceShell { workspace, machine }`,
+  saved in `panes.json` as `workspace_shell`. The kind is how Shell knows its
+  own pane, and `machine` is set only when the workspace isn't on the tab's
+  machine. A shell the user split off by hand is not it.
+- **Shell again** focuses it. One that ended, or can't be attached to, starts
+  afresh in the same pane.
+- **Where it runs.** `WorkspacePlace::of` reads the project's config; a remote
+  tab asks its machine. There is no default: a workspace that can't be placed
+  is a toast ("Couldn't open a shell: …") and no pane.
+
+| Tab | Workspace on | The shell |
+|---|---|---|
+| This Mac | this Mac | spawned here, as any pane |
+| This Mac | another machine | started over SSH with `shelbi session new` and attached through that machine's relay (`shelbi_orchestrator::machine_panes::MachinePane`) |
+| A remote | that remote | started by its relay's `pane` service, as any far pane |
+| A remote | another machine of that project | `PaneRequest::On { machine, … }` to the remote, which does the second row; attached through its `session` service (`SessionTarget::MachinePane`) |
+
+- **A machine out of reach**: the pane says "Reconnecting to …" with the reason
+  and starts its shell when the machine answers. A remote Shelbi too old for
+  `On` is refused with "Shelbi on devbox is too old to open a shell on gpu-box:
+  update it on devbox."
+- **Closed out of reach**: `FarEnd::on` names the machine, and the end is owed
+  as other far ends are. This Mac's own are listed under an empty host and
+  tried every round without a connected machine (`FarEnd::from_here`).
+- **A split from a shell on another machine** starts on the tab's machine in
+  the project's folder: its own folder isn't there.
+- **Too many panes, or no room**: Split Right's messages; the focus stays.
+- **Files** dropped on a shell two machines away aren't copied: this Mac has
+  no link to that machine.
+
+Tests: `app_workspace_shell_tests.rs` (every row of the task, over fakes and,
+for the last two rows, over real relays), `a_workspaces_shell_pane_runs_on_its_own_machine`
+(`crates/shelbi-orchestrator/tests/remote_sessions.rs`), and the model's in
+`shelbi_app::panes`. Pictures: `panes-workspace-idle` and
+`panes-workspace-shell` (`SHELBI_VISUAL_ONLY=panes`).

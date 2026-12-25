@@ -473,7 +473,7 @@ fn a_workspace_takes_the_sidebars_column_with_a_push(cx: &mut TestAppContext) {
     assert!(!c.drawn("column-sidebar") && !c.drawn("sidebar"));
     assert!(c.drawn("workspace-panel"));
     assert_eq!(c.width("workspace-panel"), column_w, "the panel fills the sidebar's width");
-    assert!(c.drawn("ws-switch-agent") && c.drawn("ws-shell-toggle"));
+    assert!(c.drawn("ws-switch-agent") && c.drawn("ws-shell-row"));
     let main = c.bounds("workspace-view").unwrap();
     let panes = c.bounds("ws-panes").unwrap();
     assert_eq!(

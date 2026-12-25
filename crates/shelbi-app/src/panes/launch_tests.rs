@@ -99,6 +99,22 @@ fn a_shell_pane_runs_the_login_shell_with_its_pane_env() {
     assert_eq!(var(&spawn, "SHELBI_PROJECT"), None);
 }
 
+/// Its machine is part of what it is: here it runs only when that is here.
+#[test]
+fn a_workspaces_shell_never_runs_on_the_wrong_machine() {
+    let (env, _bin) = env_with(&[], true);
+    let shell = |machine: Option<&str>| {
+        launch(LaunchKind::WorkspaceShell(crate::panes::WorkspaceShell {
+            workspace: "alpha".into(),
+            machine: machine.map(String::from),
+        }))
+    };
+    let here = resolve(&env, &pane(), &shell(None)).unwrap();
+    assert_eq!(here.spawn.argv, resolve(&env, &pane(), &launch(LaunchKind::Shell)).unwrap().spawn.argv);
+    let refused = resolve(&env, &pane(), &shell(Some("mac2"))).unwrap_err();
+    assert_eq!(refused, LaunchRefused::Elsewhere("mac2".into()));
+}
+
 #[test]
 fn a_split_from_a_deleted_directory_opens_in_its_nearest_parent() {
     let root = tempfile::tempdir().unwrap();

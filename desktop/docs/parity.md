@@ -667,7 +667,8 @@ paths on every `cargo test`.
   - **The worktree row has an Open button** that reveals it in Finder.
   - **The views carry ⌃1 to ⌃N hints**, and those chords pick them while
     the panel holds the column (the sidebar's rows otherwise).
-  - **A Shell row** opens the user shell beside the agent (the TUI has no
+  - **A Shell row** opens a login shell in the worktree, in a pane beside the
+    page, on the workspace's machine (the TUI has no
     user shell), and the active Diff or Editor row has a × that ends those
     sessions without leaving.
   - **A remote workspace** has the same rows as a local one (its sessions
@@ -743,8 +744,8 @@ Found by this audit and not closed by it; each is a follow-up.
   tooltip once serving. It also offers a user shell in the slot's worktree
   (Shell, ⌃5 when every view is listed), which the TUI does not: a view like
   the others, filling the main area and keeping its session while another view
-  is up (`review-shell-main-area`). The workspace panel's Shell row still
-  splits the main area.
+  is up (`review-shell-main-area`). The workspace panel's Shell row opens
+  a split pane of the page (`workspace-shell-pane`).
 - **Board details shown in one client only**: the desktop shows a card's
   excerpt, workflow badge (even on a one-workflow board) and dependencies on
   the card, "Loading history…" in the done

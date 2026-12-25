@@ -37,7 +37,7 @@ struct Programs {
 
 fn kind_key(kind: &LaunchKind) -> &'static str {
     match kind {
-        LaunchKind::Shell => "shell",
+        LaunchKind::Shell | LaunchKind::WorkspaceShell(_) => "shell",
         LaunchKind::Editor => "editor",
         LaunchKind::Runner(_) => "runner",
         LaunchKind::Agent(_) => "agent",

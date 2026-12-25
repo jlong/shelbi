@@ -6,17 +6,15 @@
 //! - `workspace-working.png`: a working workspace, its panel and agent;
 //! - `workspace-back-focused.png`: the same, the keyboard on Back (its
 //!   focus ring);
-//! - `workspace-shell.png`: the user shell open beside the agent;
-//! - `workspace-diff.png`: Shelbi's own diff in the left pane, split beside
-//!   the user shell in `workspace-diff-shell.png`;
+//! - `workspace-diff.png`: Shelbi's own diff in the agent's place;
 //! - `workspace-idle.png`: an idle workspace's reduced panel and placeholder;
 //! - `workspace-remote-reconnecting.png`: a remote workspace whose SSH
 //!   connection dropped, reconnecting.
 //!
 //! Beside it, in a second window of the same size and layout, the
-//! orchestrator's chat (`orchestrator.png`): the agent's, the shell's and the
-//! split's terminal background must be its pixels exactly, in whichever
-//! theme, contrast and opacity the run paints.
+//! orchestrator's chat (`orchestrator.png`): the agent's terminal background
+//! must be its pixels exactly, in whichever theme, contrast and opacity the
+//! run paints.
 //!
 //! The view renders as its panel; a host lays it out in a sidebar-width
 //! column beside [`WorkspaceView::render_main`], as the window does.
@@ -162,10 +160,6 @@ const AGENT_SCREEN: &str = "\x1b[1m╭──────────────
   \x1b[32m+ cache::warm(&config)?;\x1b[0m\r\n\r\n\
 \x1b[2m✳ Thinking… (esc to interrupt)\x1b[0m\r\n";
 
-const SHELL_SCREEN: &str = "\x1b[32mme@hub\x1b[0m \x1b[34m~/src/demo/.shelbi/wt/alpha\x1b[0m $ git status -sb\r\n\
-## jlong/cold-start\r\n M src/boot.rs\r\n\
-\x1b[32mme@hub\x1b[0m \x1b[34m~/src/demo/.shelbi/wt/alpha\x1b[0m $ ";
-
 /// The window's layout in small: the panel in a sidebar-width column, the
 /// main area beside it.
 struct Host {
@@ -236,8 +230,6 @@ pub fn run(out: PathBuf) -> ! {
     let sessions = Arc::new(Sessions::default());
     sessions.screens.lock().unwrap().extend([
         ("demo/ws/alpha".to_string(), AGENT_SCREEN.as_bytes().to_vec()),
-        ("demo/ws/alpha/shell".to_string(), SHELL_SCREEN.as_bytes().to_vec()),
-        ("demo/ws/gpu/shell".to_string(), SHELL_SCREEN.as_bytes().to_vec()),
         ("demo/ws/gpu".to_string(), AGENT_SCREEN.as_bytes().to_vec()),
     ]);
     sessions.idle.lock().unwrap().push("demo/ws/bravo".into());
@@ -455,27 +447,11 @@ impl Run {
             self.update(|v, _, cx| v.select_row_for_check(was, cx));
         }
 
-        // The user shell beside it.
-        self.update(|v, window, cx| v.toggle_shell(window, cx));
-        self.settle();
-        let shell = self.view().read_with(&self.cx, |v, _| v.shell_open());
-        self.expect("the shell opens beside the agent", shell);
-        let split = self.save("workspace-shell.png");
-        self.expect_orchestrator_background(
-            "the split (agent | shell)",
-            &split,
-            &orch,
-            &[(main_x + 4.0, grid_y), (main_x + 200.0, grid_y), (WINDOW_W - 100.0, grid_y), (WINDOW_W - 4.0, grid_y), (WINDOW_W - 100.0, inset_y)],
-        );
-
-        // Shelbi's own diff, beside the shell, then alone.
+        // Shelbi's own diff in the agent's place.
         self.update(|v, _, cx| v.select_view(ContentView::Diff, cx));
         self.settle();
         let drawn = self.view().read_with(&self.cx, |v, _| v.diff_on_show().is_some());
-        self.expect("View Diff shows the built-in view in the left pane", drawn);
-        self.save("workspace-diff-shell.png");
-        self.update(|v, window, cx| v.toggle_shell(window, cx));
-        self.settle();
+        self.expect("View Diff shows the built-in view", drawn);
         self.save("workspace-diff.png");
         self.update(|v, _, cx| v.select_view(ContentView::Agent, cx));
         self.settle();
@@ -483,8 +459,6 @@ impl Run {
         // An idle workspace.
         self.update(|v, _, cx| v.show("bravo", Some(row("bravo", "hub", false, None, WorkspaceBadge::Idle)), cx));
         self.settle();
-        let closed = !self.view().read_with(&self.cx, |v, _| v.shell_open());
-        self.expect("switching workspaces closes the shell", closed);
         let rows = self.rows();
         self.expect("an idle workspace's panel is reduced", rows == [WsRow::Back, WsRow::Folder]);
         self.save("workspace-idle.png");

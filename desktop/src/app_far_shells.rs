@@ -52,12 +52,16 @@ pub(crate) struct Ending {
 }
 
 impl PaneSet {
-    /// What ends pane session `s` of this tab. `None` for a far one that's
-    /// known to be over: nothing is left there to end, reached or not.
+    /// What ends pane session `s` of this tab. `None` for one on another
+    /// machine that's known to be over: nothing is left there to end, reached
+    /// or not.
     pub(crate) fn ending(&self, s: &PaneSession) -> Option<Ending> {
+        let far = matches!(self.machine, PaneMachine::Remote(_)) || s.launch.kind.machine().is_some();
+        if far && s.is_over() {
+            return None;
+        }
         let out_of_reach = match &self.machine {
             PaneMachine::Local => None,
-            PaneMachine::Remote(_) if s.is_over() => return None,
             PaneMachine::Remote(far) => (!far.link.is_up()).then(|| far.host.clone()),
         };
         Some(Ending {
@@ -71,7 +75,7 @@ impl PaneSet {
     fn far_unfound(&self) -> Vec<FarEnd> {
         match &self.machine {
             PaneMachine::Local => Vec::new(),
-            PaneMachine::Remote(far) => self.restoring.iter().map(|id| far.far_end(id)).collect(),
+            PaneMachine::Remote(far) => self.restoring.iter().map(|id| far.far_end(id, None)).collect(),
         }
     }
 }
@@ -88,6 +92,7 @@ fn saved_ends(host: &str, saved: &SavedShellTab) -> Vec<FarEnd> {
             host: host.to_string(),
             project: String::new(),
             id: id.clone(),
+            on: None,
         })
         .collect()
 }
@@ -494,9 +499,16 @@ impl ShelbiWindow {
                     left = Some(line);
                 }
             }
-            if let Some(line) = left.filter(|_| !told) {
-                this.update(cx, |this, cx| this.show_toast(Some(Toast::info(line)), cx)).ok();
-            }
+            let Some(line) = left else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if !told {
+                    this.show_toast(Some(Toast::info(line)), cx);
+                }
+                this.settle_far_ends(cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -534,16 +546,35 @@ impl ShelbiWindow {
         self.end_unlinked(unlinked, cx);
     }
 
-    /// Ask every connected machine that has closed panes left to end them.
+    /// Ask every connected machine that has closed panes left to end them,
+    /// and end those this Mac reaches by itself. No connection's change says
+    /// when to try those again, so a round that leaves some comes back.
     pub(crate) fn settle_far_ends(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         for host in self.far_ends.due(now) {
+            if host == far_ends::HERE {
+                self.far_ends.begin(&host);
+                let ends = self.far_ends.clone();
+                let round = cx
+                    .background_executor()
+                    .spawn(async move { ends.settle(&host, &FarEnd::end_from_here, now) });
+                cx.spawn(async move |this, cx| {
+                    round.await;
+                    cx.background_executor().timer(far_ends::RETRY).await;
+                    this.update(cx, |this, cx| this.settle_far_ends(cx)).ok();
+                })
+                .detach();
+                continue;
+            }
             let Some(far) = self.far_shell_panes(&host, cx) else {
                 continue;
             };
             self.far_ends.begin(&host);
             cx.background_executor()
-                .spawn(async move { far.ends.settle(&host, &far.sessions, now) })
+                .spawn(async move {
+                    let end = |end: &FarEnd| far.sessions.end_pane(&end.project, &end.id, end.on.as_deref());
+                    far.ends.settle(&host, &end, now)
+                })
                 .detach();
         }
     }
@@ -585,7 +616,7 @@ impl ShelbiWindow {
                 PaneMachine::Remote(there) => {
                     owed.extend(set.far_unfound());
                     for (id, s) in set.sessions.iter().filter(|(_, s)| !s.is_over()) {
-                        owed.push(there.far_end(id));
+                        owed.push(there.far_end(id, None));
                         far.push(s.end.clone());
                     }
                 }

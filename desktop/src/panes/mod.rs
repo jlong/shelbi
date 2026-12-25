@@ -24,7 +24,11 @@
 //! menu's pick on the connect worker (`shelbi_app::panes::launch::resolve`)
 //! and attaches or spawns by name with [`PaneConnector`]; a test sets its own
 //! ([`TestPanes`]). A remote tab's panes run on its machine instead
-//! ([`remote::RemotePanes`], over the tab's relay link).
+//! ([`remote::RemotePanes`], over the tab's relay link). One kind of pane may
+//! run on another of the project's machines than its tab: the shell a
+//! workspace's Shell button opens ([`shelbi_app::panes::WorkspaceShell`]),
+//! which runs where the workspace is. Its launch names the machine, and
+//! [`set::PaneMachine`] passes that on wherever its session is reached.
 //!
 //! [`store`] keeps the layouts (`sp-desktop-restore`): a project tab's, page
 //! by page, in its `panes.json`, a shell tab's in the window's
@@ -50,7 +54,7 @@ use std::time::Duration;
 
 use gpui::App;
 use shelbi_app::panes::facts::MenuFacts;
-use shelbi_app::panes::{Page, PaneId, PaneLaunch};
+use shelbi_app::panes::{Page, PaneId, PaneLaunch, WorkspacePlace};
 #[cfg(not(test))]
 use shelbi_app::session::{self as app_session, Connector, PaneConnector};
 use shelbi_app::session::{ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
@@ -147,24 +151,28 @@ pub struct PaneLink {
 
 /// Where a window's panes get their facts and their sessions on this
 /// machine: the real one, or a test's fakes. `project` is empty for a shell
-/// tab's panes (named `/pane/<id>`).
+/// tab's panes (named `/pane/<id>`). `on` is the project's machine a pane
+/// runs on when that isn't this one.
 pub trait PaneEnv: Send + Sync {
     /// The load menu's facts for `project`. Blocking: it reads the config
     /// and the login `PATH`.
     fn facts(&self, project: &str) -> Result<PaneFacts, String>;
-    /// The worktree of workspace `ws`, where a split from the main pane
-    /// starts while it shows that workspace. Blocking (a config read).
-    fn workspace_dir(&self, project: &str, ws: &str) -> Option<PathBuf>;
-    /// The link for pane `id` running `launch`. With `spawn`, a connect
+    /// Where workspace `ws` is: its worktree, and its machine when that isn't
+    /// this one. Blocking (a config read).
+    fn workspace_place(&self, project: &str, ws: &str) -> Result<WorkspacePlace, String>;
+    /// The SSH host of the project's machine `machine`. Blocking (a config
+    /// read).
+    fn machine_host(&self, project: &str, machine: &str) -> Option<String>;
+    /// The link for pane `id` running `launch`, on the machine it names. With `spawn`, a connect
     /// starts the session when none runs under its name, once; without, it
     /// only attaches (a restored pane: a gone session shows its card).
     fn link(&self, project: &str, id: &PaneId, launch: &PaneLaunch, size: GridSize, spawn: bool) -> PaneLink;
     /// The attach-only look at pane `id`'s session (a restore asks before
-    /// it attaches). Blocking: a directory scan.
-    fn probe(&self, project: &str, id: &PaneId) -> Result<store::Found, String>;
+    /// it attaches). Blocking: a directory scan, or a question to `on`.
+    fn probe(&self, project: &str, id: &PaneId, on: Option<&str>) -> Result<store::Found, String>;
     /// What pane `id`'s session is doing, when its page is gone. Blocking: a
     /// directory scan and one question to the session.
-    fn activity(&self, project: &str, id: &PaneId) -> PaneActivity;
+    fn activity(&self, project: &str, id: &PaneId, on: Option<&str>) -> PaneActivity;
     /// Where project `key`'s layouts are kept (`panes.json`); `None` keeps
     /// none.
     fn layout_path(&self, key: &ProjectKey) -> Option<PathBuf>;
@@ -198,7 +206,8 @@ pub fn env(cx: &App) -> Arc<dyn PaneEnv> {
         let exe = crate::app::running_cli(cx)
             .map(|(cli, _)| cli)
             .unwrap_or_else(|| PathBuf::from("shelbi"));
-        Arc::new(LivePaneEnv { exe })
+        let ends = cx.try_global::<far_ends::FarEnds>().cloned().unwrap_or_default();
+        Arc::new(LivePaneEnv { exe, ends })
     }
 }
 
@@ -213,7 +222,11 @@ impl PaneEnv for NoPanes {
         Err("a test runs no panes".into())
     }
 
-    fn workspace_dir(&self, _: &str, _: &str) -> Option<PathBuf> {
+    fn workspace_place(&self, _: &str, _: &str) -> Result<WorkspacePlace, String> {
+        Err("a test runs no panes".into())
+    }
+
+    fn machine_host(&self, _: &str, _: &str) -> Option<String> {
         None
     }
 
@@ -225,11 +238,11 @@ impl PaneEnv for NoPanes {
         }
     }
 
-    fn probe(&self, _: &str, _: &PaneId) -> Result<store::Found, String> {
+    fn probe(&self, _: &str, _: &PaneId, _: Option<&str>) -> Result<store::Found, String> {
         Err("a test runs no panes".into())
     }
 
-    fn activity(&self, _: &str, _: &PaneId) -> PaneActivity {
+    fn activity(&self, _: &str, _: &PaneId, _: Option<&str>) -> PaneActivity {
         PaneActivity::Unknown
     }
 
@@ -250,11 +263,14 @@ impl SessionConnector for NoPane {
 
 /// The real machine: [`LaunchEnv::live`](shelbi_app::panes::launch::LaunchEnv::live)
 /// for the facts, and [`PaneConnector`] (spawned by this client, no daemon)
-/// for the sessions.
+/// for the sessions. A pane on another of the project's machines is
+/// [`shelbi_orchestrator::machine_panes`]'s.
 #[cfg(not(test))]
 pub struct LivePaneEnv {
     /// The `shelbi` that runs a spawned session.
     exe: PathBuf,
+    /// The panes closed on machines that couldn't be reached.
+    ends: far_ends::FarEnds,
 }
 
 #[cfg(not(test))]
@@ -268,14 +284,22 @@ impl PaneEnv for LivePaneEnv {
         })
     }
 
-    fn workspace_dir(&self, project: &str, ws: &str) -> Option<PathBuf> {
-        use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
-        ShellSpec::at(Some(project), &ShellPlace::Workspace(ws.to_string()))
-            .ok()
-            .map(|spec| spec.cwd)
+    fn workspace_place(&self, project: &str, ws: &str) -> Result<WorkspacePlace, String> {
+        let project = shelbi_state::load_project(project).map_err(|e| e.to_string())?;
+        WorkspacePlace::of(&project, ws)
+    }
+
+    fn machine_host(&self, project: &str, machine: &str) -> Option<String> {
+        match shelbi_state::load_project(project).ok()?.machine(machine)?.host() {
+            shelbi_core::Host::Ssh { host } => Some(host),
+            shelbi_core::Host::Local => None,
+        }
     }
 
     fn link(&self, project: &str, id: &PaneId, launch: &PaneLaunch, size: GridSize, spawn: bool) -> PaneLink {
+        if let Some(machine) = launch.kind.machine() {
+            return self.machine_link(project, id, machine, launch, size, spawn);
+        }
         let link = Arc::new(LaunchLink {
             project: project.to_string(),
             id: id.clone(),
@@ -297,12 +321,22 @@ impl PaneEnv for LivePaneEnv {
         }
     }
 
-    fn probe(&self, project: &str, id: &PaneId) -> Result<store::Found, String> {
+    fn probe(&self, project: &str, id: &PaneId, on: Option<&str>) -> Result<store::Found, String> {
+        if let Some(machine) = on {
+            return match shelbi_orchestrator::machine_panes::probe(project, machine, id) {
+                Ok(probe) => Ok(probe.into()),
+                Err(ConnectFailure::Unreachable(_)) => Ok(store::Found::Unreachable),
+                Err(error) => Err(remote::said(error)),
+            };
+        }
         let root = shelbi_state::sessions_dir().map_err(|e| e.to_string())?;
         Ok(shelbi_app::session::probe_pane(&root, &app_session::pane_session_name(project, id)).into())
     }
 
-    fn activity(&self, project: &str, id: &PaneId) -> PaneActivity {
+    fn activity(&self, project: &str, id: &PaneId, on: Option<&str>) -> PaneActivity {
+        if let Some(machine) = on {
+            return shelbi_orchestrator::machine_panes::activity(project, machine, id);
+        }
         match shelbi_state::sessions_dir() {
             Ok(root) => app_session::pane_activity(&root, &app_session::pane_session_name(project, id)),
             Err(_) => PaneActivity::Unknown,
@@ -317,6 +351,66 @@ impl PaneEnv for LivePaneEnv {
                 None
             }
         }
+    }
+}
+
+#[cfg(not(test))]
+impl LivePaneEnv {
+    /// The link for pane `id`, a shell on `machine`, another of the project's:
+    /// started there over SSH, and attached through that machine's relay.
+    fn machine_link(
+        &self,
+        project: &str,
+        id: &PaneId,
+        machine: &str,
+        launch: &PaneLaunch,
+        size: GridSize,
+        spawn: bool,
+    ) -> PaneLink {
+        use shelbi_orchestrator::machine_panes::MachinePane;
+        let pane = Arc::new(if spawn {
+            MachinePane::attach_or_spawn(machine, id.clone(), launch.dir.clone(), size)
+        } else {
+            MachinePane::attach_only(machine, id.clone())
+        });
+        let (ender, ends) = (pane.clone(), self.ends.clone());
+        let end = far_ends::FarEnd::from_here(project, machine, id);
+        PaneLink {
+            connector: Arc::new(MachineLink {
+                pane,
+                machine: machine.to_string(),
+                name: app_session::pane_session_name(project, id),
+            }),
+            end: Arc::new(move || {
+                ends.end(&end, || {
+                    ender.end(&end.project).map_err(shelbi_app::session::remote::RemotePaneError::Failed)
+                })
+            }),
+            end_in_background: true,
+        }
+    }
+}
+
+/// The [`SessionConnector`] of a pane on another of this project's machines.
+/// It names the machine, so one that can't be reached is waited for, and
+/// nothing opens here meanwhile.
+#[cfg(not(test))]
+struct MachineLink {
+    pane: Arc<shelbi_orchestrator::machine_panes::MachinePane>,
+    machine: String,
+    name: String,
+}
+
+#[cfg(not(test))]
+impl SessionConnector for MachineLink {
+    fn machine(&self) -> Option<&str> {
+        Some(&self.machine)
+    }
+
+    fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
+        let c = app_session::retry_connect(self.pane.as_ref(), project, target, retry)?;
+        crate::elements::terminal::session::wire(c.conn, c.events, Size::new(c.size.cols, c.size.rows), self.name.clone())
+            .map_err(ConnectFailure::Message)
     }
 }
 

@@ -43,7 +43,7 @@ use serde_json::{Map, Value};
 
 use super::layout::{Layout, LayoutError, Node, TabKind};
 use super::pages::Page;
-use super::{LaunchKind, PaneContent, PaneId, PaneLaunch, RunnerKey};
+use super::{LaunchKind, PaneContent, PaneId, PaneLaunch, RunnerKey, WorkspaceShell};
 use crate::source::ProjectKey;
 
 /// The format version this build writes and reads.
@@ -103,6 +103,14 @@ pub enum SavedPane {
     Editor { dir: PathBuf },
     Runner { dir: PathBuf, runner: RunnerKey },
     Agent { dir: PathBuf, agent: String },
+    /// A kind of its own, not a Shell with a machine: a Shelbi from before
+    /// it can't read its page, where it would take the shell for one of its
+    /// own machine's.
+    WorkspaceShell {
+        dir: PathBuf,
+        #[serde(flatten)]
+        shell: WorkspaceShell,
+    },
 }
 
 impl From<&PaneContent> for SavedPane {
@@ -123,6 +131,10 @@ impl From<&PaneContent> for SavedPane {
                         dir,
                         agent: agent.clone(),
                     },
+                    LaunchKind::WorkspaceShell(shell) => SavedPane::WorkspaceShell {
+                        dir,
+                        shell: shell.clone(),
+                    },
                 }
             }
         }
@@ -139,6 +151,7 @@ impl From<SavedPane> for PaneContent {
             SavedPane::Editor { dir } => session(LaunchKind::Editor, dir),
             SavedPane::Runner { dir, runner } => session(LaunchKind::Runner(runner), dir),
             SavedPane::Agent { dir, agent } => session(LaunchKind::Agent(agent), dir),
+            SavedPane::WorkspaceShell { dir, shell } => session(LaunchKind::WorkspaceShell(shell), dir),
         }
     }
 }
@@ -468,6 +481,7 @@ mod tests {
                 SavedPane::Editor { .. } => "editor",
                 SavedPane::Runner { .. } => "runner",
                 SavedPane::Agent { .. } => "agent",
+                SavedPane::WorkspaceShell { .. } => "workspace_shell",
             }
         }
     }
@@ -514,6 +528,25 @@ mod tests {
 
         // A shell tab's layout restores only as a shell tab.
         assert!(saved.restore(TabKind::Shell).is_err());
+    }
+
+    #[test]
+    fn a_workspaces_shell_is_saved_with_its_machine() {
+        for (machine, on) in [(None, ""), (Some("mac2"), r#","machine":"mac2""#)] {
+            let shell = WorkspaceShell { workspace: "alpha".into(), machine: machine.map(String::from) };
+            let launch = PaneLaunch { kind: LaunchKind::WorkspaceShell(shell), dir: "/srv/wt/alpha".into() };
+            let mut layout = Layout::project();
+            let id = layout
+                .split(SplitDir::Right, launch.dir.clone(), Rect::new(0, 0, 400, 120), &Metrics::cells())
+                .unwrap();
+            layout.load(&id, launch.clone()).unwrap();
+            let json = serde_json::to_string(&layout.save()).unwrap();
+            let pane = format!(r#"{{"kind":"workspace_shell","dir":"/srv/wt/alpha","workspace":"alpha"{on}}}"#);
+            assert!(json.contains(&pane), "{json}");
+            let back = serde_json::from_str::<SavedLayout>(&json).unwrap().restore(TabKind::Project).unwrap();
+            assert_eq!(back.pane(&id), Some(&PaneContent::Session(launch)));
+            assert_eq!(back.pane(&id).unwrap().machine(), machine);
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ pub enum WsRow {
     /// The task's pull request: open it in the browser. Only with a link.
     Pr,
     Switch(WsSwitch),
-    /// The user shell beside the agent, on or off (desktop).
+    /// The shell in the worktree, in a pane of the workspace's page (desktop).
     Shell,
 }
 
@@ -97,8 +97,9 @@ pub enum WsEffect {
     /// that role. The main area keeps what it shows.
     OpenApp(ReviewRole),
     ShowDescription,
-    /// Open or close the user shell beside the agent.
-    ToggleShell,
+    /// Open a shell in the worktree, in a pane of the workspace's page, or
+    /// focus the one this already opened.
+    OpenShell,
 }
 
 /// Which rows a panel has.
@@ -114,7 +115,7 @@ pub struct WsPanelShape {
     pub pr: bool,
     /// The view switch's entries, in order (none for an idle workspace).
     pub switches: Vec<WsSwitch>,
-    /// The user-shell toggle is offered.
+    /// The Shell row is offered.
     pub shell: bool,
     /// Which of Edit and View Diff open an app.
     pub apps: AppTools,
@@ -123,7 +124,7 @@ pub struct WsPanelShape {
 impl WsPanelShape {
     /// A workspace's panel: with a task, `More` (when it has a body), the
     /// view switch (the agent, View Diff and Edit in <editor>) and, when
-    /// `shell`, the shell toggle; idle, only the back button and the folder.
+    /// `shell`, the Shell row; idle, only the back button and the folder.
     /// The same on any machine: a remote workspace's sessions run there and
     /// attach through its relay, and its folder row copies the remote
     /// address (there's no local folder to reveal).
@@ -197,7 +198,7 @@ pub fn activate_row(row: WsRow, has_body: bool, apps: AppTools) -> (WsEffect, Op
         WsRow::Switch(WsSwitch::Diff) => (WsEffect::ShowDiff, Some(WsSwitch::Diff)),
         WsRow::Switch(WsSwitch::Editor) if apps.editor => (WsEffect::OpenApp(ReviewRole::Editor), None),
         WsRow::Switch(WsSwitch::Editor) => (WsEffect::ShowEditor, Some(WsSwitch::Editor)),
-        WsRow::Shell => (WsEffect::ToggleShell, None),
+        WsRow::Shell => (WsEffect::OpenShell, None),
     }
 }
 
@@ -419,7 +420,7 @@ mod tests {
         assert_eq!(panel.handle_key(chord(Key::Char('j'))), WsEffect::None);
         assert_eq!(panel.handle_key(chord(Key::Char('j'))), WsEffect::None);
         assert_eq!(panel.selected_row(), Some(WsRow::Shell));
-        assert_eq!(panel.handle_key(chord(Key::Char(' '))), WsEffect::ToggleShell);
+        assert_eq!(panel.handle_key(chord(Key::Char(' '))), WsEffect::OpenShell);
         assert_eq!(panel.active(), WsSwitch::Diff, "the shell is not a switch entry");
         panel.nav(1);
         assert_eq!(panel.selected_row(), Some(WsRow::Back), "wraps to the top");

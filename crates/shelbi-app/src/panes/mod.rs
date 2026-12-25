@@ -186,6 +186,15 @@ impl PaneContent {
         matches!(self, PaneContent::Main)
     }
 
+    /// The project's machine its session runs on, when that isn't the one its
+    /// tab is on ([`LaunchKind::machine`]).
+    pub fn machine(&self) -> Option<&str> {
+        match self {
+            PaneContent::Session(launch) => launch.kind.machine(),
+            PaneContent::Main | PaneContent::Choosing { .. } => None,
+        }
+    }
+
     /// The directory the pane starts (or started) in; `None` for the main
     /// pane, whose directory is whatever it shows.
     pub fn dir(&self) -> Option<&PathBuf> {
@@ -217,6 +226,62 @@ pub enum LaunchKind {
     Runner(RunnerKey),
     /// One of the project's Shelbi agents, by name, with its instructions.
     Agent(String),
+    /// The login shell a workspace's Shell button opens in its worktree. Not
+    /// a load menu choice.
+    WorkspaceShell(WorkspaceShell),
+}
+
+impl LaunchKind {
+    /// Whether it is the user's login shell, however it was opened.
+    pub fn is_shell(&self) -> bool {
+        matches!(self, LaunchKind::Shell | LaunchKind::WorkspaceShell(_))
+    }
+
+    /// The project's machine it runs on, by name, when that isn't the one
+    /// its tab is on.
+    pub fn machine(&self) -> Option<&str> {
+        match self {
+            LaunchKind::WorkspaceShell(shell) => shell.machine.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// What a [`LaunchKind::WorkspaceShell`] is the shell of. Saved with its
+/// pane, so the button still knows its shell after a restart. The machine is
+/// kept apart from the workspace: a shell that moved to the Orchestrator when
+/// its workspace was removed is still found where it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceShell {
+    pub workspace: String,
+    /// The machine the workspace is on, by its name in the project's config,
+    /// when that isn't the one its tab is on. The shell runs there, or not at
+    /// all: never on the tab's machine instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// Where a workspace is: its worktree, and its machine's name when that isn't
+/// the machine that was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePlace {
+    pub dir: PathBuf,
+    pub machine: Option<String>,
+}
+
+impl WorkspacePlace {
+    /// Workspace `name` of `project`, whose config is this machine's.
+    pub fn of(project: &shelbi_core::Project, name: &str) -> Result<Self, String> {
+        let ws = project.workspace(name).ok_or_else(|| format!("There's no workspace named {name}."))?;
+        let machine = project
+            .machine(&ws.machine)
+            .ok_or_else(|| format!("{name}'s machine, {}, isn't set up.", ws.machine))?;
+        Ok(WorkspacePlace {
+            // A No Git project's folder workspace works in the folder.
+            dir: shelbi_core::pool::workspace_dir(project, machine, ws).cwd().to_path_buf(),
+            machine: (!machine.host().is_local()).then(|| machine.name.clone()),
+        })
+    }
 }
 
 /// Which coding CLI a Runner pane runs: one Shelbi knows by kind, or a
@@ -269,6 +334,29 @@ mod tests {
         // The real source spells valid ids.
         let id = PaneId::fresh(&|_| false);
         assert_eq!(PaneId::parse(id.as_str()), Some(id.clone()), "{id}");
+    }
+
+    #[test]
+    fn a_workspace_is_placed_on_its_own_machine() {
+        let project = shelbi_core::Project::from_yaml_str(
+            "name: demo\nrepo: ''\ndefault_branch: main\norchestrator:\n  runner: claude\n\
+             agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+             machines:\n  - name: hub\n    kind: local\n    work_dir: /src/demo\n\
+             \x20 - name: mac2\n    kind: ssh\n    host: mac2.local\n    work_dir: /srv/demo\n\
+             workspaces:\n  - { name: alpha, machine: hub, runner: claude }\n\
+             \x20 - { name: gamma, machine: mac2, runner: claude }\n",
+        )
+        .unwrap();
+        let at = |name: &str| WorkspacePlace::of(&project, name);
+        assert_eq!(at("alpha"), Ok(WorkspacePlace { dir: "/src/demo/.shelbi/wt/alpha".into(), machine: None }));
+        assert_eq!(
+            at("gamma"),
+            Ok(WorkspacePlace { dir: "/srv/demo/.shelbi/wt/gamma".into(), machine: Some("mac2".into()) })
+        );
+        // As text: on Windows a `Path` equals the same one with backslashes,
+        // but the far shell is given, and the pane shows, what it says.
+        assert_eq!(at("gamma").unwrap().dir.to_str(), Some("/srv/demo/.shelbi/wt/gamma"));
+        assert!(at("nope").unwrap_err().contains("nope"));
     }
 
     #[test]

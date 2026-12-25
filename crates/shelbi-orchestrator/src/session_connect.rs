@@ -24,8 +24,12 @@
 //! the workspace: the second hop.
 //!
 //! A split pane's session (`SessionTarget::Pane`, relay protocol v3) is
-//! always on this machine: the relay's `pane` service spawned it here, under
-//! `<project>/pane/<id>`, so it takes the local path, never a hop.
+//! on this machine: the relay's `pane` service spawned it here, under
+//! `<project>/pane/<id>`, so it takes the local path, never a hop. One on
+//! another of the project's machines ([`SessionRef::MachinePane`], a
+//! workspace's shell) names it, and always takes the hop: a machine the
+//! project doesn't have is an error, never a look on this one
+//! ([`crate::machine_panes`]).
 //!
 //! A remote workspace's **agent** is not registered under the client's
 //! discovery name (`<project>/ws/<ws>`): dispatch spawns it at
@@ -47,7 +51,7 @@ use crate::remote_session::{self, RemoteAttachError};
 /// Attach to `target` in `project` with a full replay, locally or through the
 /// workspace machine's relay. Blocking: run it off the UI thread.
 pub fn connect(project: &str, target: &SessionRef) -> Result<Connected, ConnectFailure> {
-    if let Some((host, want)) = remote_lookup(project, target) {
+    if let Some((host, want)) = remote_lookup(project, target).map_err(ConnectFailure::Message)? {
         return connect_remote(project, target, &host, &want);
     }
     app_session::connect(project, target, local_idle_info)
@@ -61,7 +65,8 @@ pub fn connect(project: &str, target: &SessionRef) -> Result<Connected, ConnectF
 /// one that answered with no live session is [`SessionOpenError::NoSession`].
 /// Blocking.
 pub fn open_transport(project: &str, target: &SessionRef) -> Result<Box<dyn Transport>, SessionOpenError> {
-    if let Some((host, want)) = remote_lookup(project, target) {
+    let failed = |message: String| SessionOpenError::Failed { message };
+    if let Some((host, want)) = remote_lookup(project, target).map_err(failed)? {
         return crate::remote_session::open_stream(&host, &want)
             .map(|stream| Box::new(stream) as Box<dyn Transport>)
             .map_err(|e| match e {
@@ -70,7 +75,6 @@ pub fn open_transport(project: &str, target: &SessionRef) -> Result<Box<dyn Tran
                 RemoteAttachError::Failed(message) => SessionOpenError::Failed { message },
             });
     }
-    let failed = |message: String| SessionOpenError::Failed { message };
     let root = shelbi_state::sessions_dir().map_err(|e| failed(e.to_string()))?;
     let want = app_session::discovery_name(project, target);
     let sessions = shelbi_client::list(&root).map_err(|e| failed(e.to_string()))?;
@@ -95,18 +99,26 @@ pub fn relay_opener() -> SessionOpener {
     })
 }
 
-/// For a target on a remote workspace: the SSH host it lives on and the name
-/// its session registers under there. `None` for a local (or unknown)
-/// workspace, which takes the local path.
-fn remote_lookup(project: &str, target: &SessionRef) -> Option<(Host, String)> {
-    let p = shelbi_state::load_project(project).ok()?;
-    let spec = p.workspace(target.workspace()?)?;
-    let host = p.machine(&spec.machine)?.host();
-    if !host.is_ssh() {
-        return None;
+/// For a target on another machine: the SSH host it lives on and the name its
+/// session registers under there. `None` for a local (or unknown) workspace,
+/// which takes the local path. `Err` for a pane whose machine can't be found:
+/// it has no local path to take.
+fn remote_lookup(project: &str, target: &SessionRef) -> Result<Option<(Host, String)>, String> {
+    if let SessionRef::MachinePane { machine, .. } = target {
+        let host = crate::machine_panes::host_of(project, machine)?;
+        return Ok(Some((host, app_session::discovery_name(project, target))));
     }
-    let name = remote_session_name(&p, spec, target)?;
-    Some((host, name))
+    let workspace = || {
+        let p = shelbi_state::load_project(project).ok()?;
+        let spec = p.workspace(target.workspace()?)?;
+        let host = p.machine(&spec.machine)?.host();
+        if !host.is_ssh() {
+            return None;
+        }
+        let name = remote_session_name(&p, spec, target)?;
+        Some((host, name))
+    };
+    Ok(workspace())
 }
 
 /// The name `target`, on the remote workspace `spec`, is registered under on
@@ -163,6 +175,10 @@ fn classify_remote(
         // content session it was just ensured and hasn't registered yet.
         Err(RemoteAttachError::NoSession { exited: false }) => match target {
             SessionRef::Workspace(name) => Err(ConnectFailure::Idle(idle(name))),
+            // A pane is asked for only once it's up.
+            SessionRef::MachinePane { .. } => {
+                Err(ConnectFailure::Message(app_session::no_live_session_error(want, None)))
+            }
             _ => Err(ConnectFailure::Starting(app_session::starting_error(want))),
         },
         Err(RemoteAttachError::NoSession { exited: true }) => {
