@@ -95,6 +95,35 @@ fn the_nav_chip_slides_to_the_new_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_nav_chip_takes_longer_to_a_farther_row(cx: &mut TestAppContext) {
+    let mut d = Design::open(cx);
+    let select = |d: &mut Design, view: View| {
+        d.update(|w, _, cx| {
+            w.select_row(SidebarTarget::View(view), cx);
+            cx.notify();
+        });
+    };
+    let mut slide = |view: View, row: &'static str| {
+        select(&mut d, View::Session("orch".into()));
+        d.advance(Duration::from_secs(1));
+        let to = d.bounds(row).expect("its row is drawn").top();
+        select(&mut d, view);
+        let from = d.bounds("sliding-chip").expect("slides").top();
+        let mut arrives = 0;
+        while d.bounds("sliding-chip").expect("arrives before it settles").top() < to {
+            d.advance(Duration::from_millis(4));
+            arrives += 4;
+        }
+        println!("{row}: {:.0}pt in {arrives}ms", (to - from).as_f32());
+        arrives
+    };
+    let next = slide(View::Issues, "sidebar-nav-Issues");
+    let farther = slide(View::Changelog, "sidebar-nav-Changelog");
+    assert!((160..=180).contains(&next), "the next row as quick as ever: {next}ms");
+    assert!(farther >= next + 20, "{farther}ms after {next}ms");
+}
+
+#[gpui::test]
 fn reduce_motion_moves_the_chip_at_once(cx: &mut TestAppContext) {
     let mut d = Design::open(cx);
     d.reduce_motion.set(true);

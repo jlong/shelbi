@@ -2243,7 +2243,7 @@ fn drawn_rows(tree: &DocsTree, folds: &Folds<String>, now: Instant) -> (Vec<Tree
 
 impl DocsView {
     /// Point the selection chip at the selected row and give its floating
-    /// bounds while it slides: from row to row on the sidebar's spring;
+    /// bounds while it slides: from row to row as the sidebar's does;
     /// placed while the column moves, and snapped when the filter changes
     /// the rows. A selection with no row drawn (or one folding away) has no
     /// chip, so a slide never heads for a row that isn't there.
@@ -3361,7 +3361,7 @@ pub(crate) mod tests {
         let mid = t.top("sliding-chip");
         assert!(mid > from + 1.0 && mid < to + 2.0, "part-way: {mid} from {from} to {to}");
 
-        // The sidebar's spring: settled within about 350ms, on its row.
+        // Two rows' slide is settled within 400ms, on its row.
         t.advance(Duration::from_millis(400));
         assert!(!t.read(|v| v.chip_sliding()), "settled");
         assert!(chip_on(&mut t, "docs-row-Plans/awareness-v2.md"));

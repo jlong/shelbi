@@ -1,5 +1,5 @@
 //! The selected tab's pill slides to the tab picked (`tab-selection-slide`),
-//! on the sidebar selection's spring, and is on its tab at once whenever the
+//! as the sidebar's selection does, and is on its tab at once whenever the
 //! tabs themselves move.
 //!
 //! The windows are `app_window_tests`'s, which switch for real, on a clock
@@ -105,6 +105,32 @@ fn the_pill_slides_to_the_tab_picked_and_takes_its_width(cx: &mut TestAppContext
     assert_eq!(b.bounds("tab-pill-beta"), beta, "no tab moves");
     b.land();
     assert_eq!(b.bounds("tab-pill-beta"), beta);
+}
+
+#[gpui::test]
+fn the_pill_takes_longer_to_a_farther_tab(cx: &mut TestAppContext) {
+    let mut b = Bar::open(cx, "alpha", &["alpha", "beta", "gamma"]);
+    // How long it takes to reach `tab`, and how far that is.
+    let mut slide = |id: &str, tab: &'static str| {
+        let (from, to) = (b.now.get(), b.bounds(tab).left());
+        b.switch(id);
+        let distance = (to - b.pill().expect("slides").left()).as_f32();
+        while b.pill().is_some_and(|pill| pill.left() < to) {
+            b.now.set(b.now.get() + Duration::from_millis(4));
+            draw(b.cx, b.h);
+        }
+        let took = b.now.get() - from;
+        b.land();
+        b.switch("alpha");
+        b.land();
+        println!("{id}: {distance:.0}pt in {}ms", took.as_millis());
+        (distance, took)
+    };
+    let (near, soon) = slide("beta", "tab-pill-beta");
+    let (far, late) = slide("gamma", "tab-pill-gamma");
+    assert!(far > near + 50.0, "{far} vs {near}");
+    assert!(late > soon + Duration::from_millis(15), "{late:?} for {far}pt, {soon:?} for {near}pt");
+    assert!(late < Duration::from_millis(400), "{late:?}");
 }
 
 #[gpui::test]

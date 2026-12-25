@@ -1,6 +1,6 @@
-//! Taskpage's motion, in gpui: its easing curve, the spring its nav
-//! selection slides on, the sliding selection itself, and the color fades
-//! its controls hover with.
+//! Taskpage's motion, in gpui: its easing curve, the springs its selections
+//! slide on, the sliding selection itself, and the color fades its controls
+//! hover with.
 //!
 //! - Menus, popovers and the palette open with Taskpage's slide-and-fade:
 //!   8px of travel and opacity on `cubic-bezier(0.16, 1, 0.3, 1)`
@@ -8,9 +8,11 @@
 //!   palette ([`DIALOG_IN`]). The tab bar's `+` turns into the New tab on the
 //!   same curve over 240ms ([`TAB_MORPH`]).
 //! - The selected row's chip slides to a newly selected row on a spring with
-//!   a slight overshoot ([`NAV_SPRING`], framer-motion's `bounce: 0.25`),
-//!   tracked by a [`SlideTrack`]. The selected project tab's pill slides
-//!   between the tabs the same way.
+//!   a slight overshoot, tracked by a [`SlideTrack`]. The selected project
+//!   tab's pill slides between the tabs the same way. The farther it goes,
+//!   the longer it takes, as a thing pushed by a steady force does
+//!   ([`slide_time`], [`slide_spring`]). Nothing below travels, so it keeps
+//!   one time.
 //! - Clickable things fade their fill on hover and press ([`fill_layer`])
 //!   instead of switching it, over about 200ms (Taskpage's
 //!   `transition-colors`).
@@ -49,10 +51,21 @@ pub const SLIDE_PX: f32 = 8.0;
 /// lightbox ([`ease_out_smooth`]), the scrim fading in with it.
 pub const LIGHTBOX_GROW: Duration = Duration::from_millis(380);
 
-/// The nav selection's spring: a damping ratio of 0.75 (framer-motion's
-/// `bounce: 0.25`) at 22 rad/s, so the chip reaches its row in about 200ms
-/// with a 3% overshoot and settles within half a pixel by about 350ms.
-pub const NAV_SPRING: SpringConfig = SpringConfig::new(484.0, 33.0, 1.0);
+/// The damping ratio of a slide's spring: framer-motion's `bounce: 0.25`,
+/// which passes its target by 3% of the way there. A slide long enough for
+/// that to be more than [`SLIDE_OVERSHOOT`] is damped harder.
+const SLIDE_DAMPING: f32 = 0.75;
+/// The hardest a slide's spring is damped. Past this it creeps the last few
+/// points instead of arriving.
+const SLIDE_DAMPING_MAX: f32 = 0.95;
+/// The most points a slide passes its target by, at any distance.
+const SLIDE_OVERSHOOT: f32 = 3.5;
+/// The quickest a slide arrives in seconds, however near its target. The
+/// next row of the sidebar is about here.
+const SLIDE_MIN: f32 = 0.166;
+/// The longest a slide takes to arrive in seconds, from about 1400pt on: far
+/// enough to see it travel, short of waiting for it.
+const SLIDE_MAX: f32 = 0.48;
 /// The most of a slide's time one frame plays where the slide is paced
 /// ([`SlideTrack::pace`]): a frame and a half at 60Hz.
 const SLIDE_STEP: Duration = Duration::from_millis(25);
@@ -161,14 +174,17 @@ pub struct SlideTrack {
     motion: Option<Slide>,
 }
 
-/// A slide under way: the spring's state (x, y, width, height) when it last
-/// retargeted.
+/// A slide under way: the state of x, y, width and height when it last
+/// retargeted, and the one spring that moves all four.
 #[derive(Debug, Clone, Copy)]
 struct Slide {
     start: Instant,
     /// When [`SlideTrack::pace`] last saw a frame of it.
     paced_at: Instant,
     from: [SpringState; 4],
+    spring: SpringConfig,
+    /// A frame has shown it away from `from`: its spring is settled on.
+    moved: bool,
 }
 
 pub type SharedTrack = Rc<RefCell<SlideTrack>>;
@@ -180,8 +196,9 @@ impl SlideTrack {
 
     /// Point the chip at `key` (`None`: no row is selected). When it moves
     /// from one measured row to another, the chip slides from where it is
-    /// (mid-slide included, keeping its velocity); otherwise, and under
-    /// `reduce_motion` (asked only on a change), it jumps.
+    /// (mid-slide included, keeping its velocity, in the time the distance
+    /// left takes); otherwise, and under `reduce_motion` (asked only on a
+    /// change), it jumps.
     pub fn select(&mut self, key: Option<SharedString>, now: Instant, reduce_motion: impl FnOnce() -> bool) {
         if key == self.target {
             return;
@@ -196,9 +213,15 @@ impl SlideTrack {
                     velocity: 0.0,
                 }))
             });
-        let lands = key.as_ref().is_some_and(|k| self.measured.contains_key(k));
-        self.motion = match from {
-            Some(from) if lands && !reduce_motion() => Some(Slide { start: now, paced_at: now, from }),
+        let to = key.as_ref().and_then(|k| self.measured.get(k)).map(|to| rect(*to));
+        self.motion = match (from, to) {
+            (Some(from), Some(to)) if !reduce_motion() => Some(Slide {
+                start: now,
+                paced_at: now,
+                from,
+                spring: slide_spring(from, to),
+                moved: false,
+            }),
             _ => None,
         };
         self.target = key;
@@ -207,18 +230,27 @@ impl SlideTrack {
     /// The floating chip's bounds now, relative to the layer, while a slide
     /// runs; `None` once it has settled (the row draws its own chip again).
     pub fn frame(&mut self, now: Instant) -> Option<Bounds<Pixels>> {
-        let motion = self.motion?;
+        let mut motion = self.motion?;
         let to = self.target.as_ref().and_then(|t| self.measured.get(t)).copied();
         let (Some(to), Some(origin)) = (to, self.origin) else {
             self.motion = None;
             return None;
         };
         let target = rect(to);
+        // Until it moves, its row may still turn out to be elsewhere (one
+        // not painted yet ([`Self::expect`]), or closing the gap a closed
+        // tab left): the distance is the one to where it is by then. No
+        // spring has moved it yet, so changing it can't show.
+        if !motion.moved {
+            motion.spring = slide_spring(motion.from, target);
+            motion.moved = now > motion.start;
+            self.motion = Some(motion);
+        }
         let state = state_at(motion, target, now);
         let settled = state
             .iter()
             .zip(target)
-            .all(|(s, t)| NAV_SPRING.is_settled(*s, t, SETTLE_PX));
+            .all(|(s, t)| motion.spring.is_settled(*s, t, SETTLE_PX));
         // Its first frame is always drawn: a row standing in for one not yet
         // painted ([`Self::expect`]) may be the one it starts on.
         if settled && now > motion.start {
@@ -289,9 +321,88 @@ fn state_at(m: Slide, target: [f32; 4], now: Instant) -> [SpringState; 4] {
     let dt = now.saturating_duration_since(m.start).as_secs_f32();
     let mut out = m.from;
     for (s, t) in out.iter_mut().zip(target) {
-        *s = NAV_SPRING.step(*s, t, dt);
+        *s = m.spring.step(*s, t, dt);
     }
     out
+}
+
+/// How long a slide of `distance` points takes to arrive, in seconds. A
+/// thing pushed by a steady force takes time in proportion to the square
+/// root of the distance; this adds a start, so that a near one is as quick
+/// as it needs to be without a far one being slow. 40pt take 170ms, 120pt
+/// 215ms, 300pt 280ms, 600pt 350ms and 1200pt 455ms.
+fn slide_time(distance: f32) -> f32 {
+    (0.105 + 0.0101 * distance.sqrt()).clamp(SLIDE_MIN, SLIDE_MAX)
+}
+
+/// The spring that takes a shape in the state `from` (x, y, width, height)
+/// to `to`: one for all four, so that it arrives as one piece.
+///
+/// The distance is how far the corner with the farthest to go is from its
+/// place. A shape that grows without moving has corners that travel, so
+/// growing counts as moving does.
+///
+/// The spring's frequency is the one that gets there in [`slide_time`] from
+/// rest. One already under way keeps its speed, and gets there sooner or
+/// later for it. If any edge would pass its place by more than
+/// [`SLIDE_OVERSHOOT`], the spring is damped harder; if that isn't enough
+/// (it comes in fast at a target close by), it is made stiffer, to brake in
+/// the room there is.
+fn slide_spring(from: [SpringState; 4], to: [f32; 4]) -> SpringConfig {
+    // The left, top, right and bottom edges, each from its place.
+    let [x, y, w, h] = [0, 1, 2, 3].map(|i| SpringState {
+        position: from[i].position - to[i],
+        velocity: from[i].velocity,
+    });
+    let far = |near: SpringState, size: SpringState| SpringState {
+        position: near.position + size.position,
+        velocity: near.velocity + size.velocity,
+    };
+    let edges = [x, y, far(x, w), far(y, h)];
+    let gap = |a: SpringState, b: SpringState| a.position.abs().max(b.position.abs());
+    let distance = gap(edges[0], edges[2]).hypot(gap(edges[1], edges[3]));
+
+    let (mut damping, mut time) = (SLIDE_DAMPING, slide_time(distance));
+    loop {
+        let spring = spring_arriving_in(time, damping);
+        if edges.iter().all(|edge| overshoot(spring, *edge) <= SLIDE_OVERSHOOT) {
+            return spring;
+        }
+        if damping < SLIDE_DAMPING_MAX {
+            damping = (damping + 0.01).min(SLIDE_DAMPING_MAX);
+        } else {
+            time *= 0.9;
+        }
+    }
+}
+
+/// The spring with the ratio `damping` (under 1) that first reaches its
+/// target `time` seconds after it leaves rest.
+fn spring_arriving_in(time: f32, damping: f32) -> SpringConfig {
+    let frequency = (std::f32::consts::PI - damping.acos()) / ((1.0 - damping * damping).sqrt() * time);
+    SpringConfig::new(frequency * frequency, 2.0 * damping * frequency, 1.0)
+}
+
+/// How far `spring` (underdamped) takes `edge`, whose place is 0, past that
+/// place. An edge moving away from its place carries on that way first; that
+/// is not counted.
+fn overshoot(spring: SpringConfig, edge: SpringState) -> f32 {
+    let (frequency, damping) = spring.canonical();
+    let decay = damping * frequency;
+    let damped = frequency * (1.0 - damping * damping).sqrt();
+    // It turns around every half period. The first turn is past its place,
+    // or on the side it came from (at once, from rest) and the next one is.
+    let half = std::f32::consts::PI / damped;
+    let first = (edge.velocity * damped)
+        .atan2(frequency * frequency * edge.position + decay * edge.velocity)
+        .rem_euclid(std::f32::consts::PI)
+        / damped;
+    let turn = spring.step(edge, 0.0, first).position;
+    if turn * edge.position <= 0.0 {
+        turn.abs()
+    } else {
+        spring.step(edge, 0.0, first + half).position.abs()
+    }
 }
 
 /// An invisible element filling its row that records the row's bounds into
@@ -658,26 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn the_nav_spring_overshoots_slightly_and_settles_in_time() {
-        let mut s = SpringState {
-            position: 0.0,
-            velocity: 0.0,
-        };
-        let mut peak = 0.0f32;
-        let mut settled_at = None;
-        for frame in 1..=60 {
-            s = NAV_SPRING.step(s, 100.0, 1.0 / 120.0);
-            peak = peak.max(s.position);
-            if settled_at.is_none() && NAV_SPRING.is_settled(s, 100.0, SETTLE_PX) {
-                settled_at = Some(frame);
-            }
-        }
-        assert!(peak > 100.5 && peak < 106.0, "a slight overshoot: {peak}");
-        let ms = settled_at.expect("settles") as f32 * 1000.0 / 120.0;
-        assert!((200.0..=420.0).contains(&ms), "settles in {ms}ms");
-    }
-
-    #[test]
     fn the_switch_spring_lands_in_150_to_200ms_without_overshoot() {
         let mut s = SpringState {
             position: 0.0,
@@ -778,6 +869,166 @@ mod tests {
         t.select(Some("c".into()), at, || false);
         let restart = t.frame(at).unwrap().origin.y;
         assert!((restart - y).abs() < px(0.01), "no jump: {y:?} -> {restart:?}");
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn shape(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(w), px(h)))
+    }
+
+    /// A slide from `from` to `to`, about to start at `t0`.
+    fn slide(from: Bounds<Pixels>, to: Bounds<Pixels>, t0: Instant) -> SlideTrack {
+        let mut t = track();
+        t.measure("from".into(), from);
+        t.measure("to".into(), to);
+        t.select(Some("from".into()), t0, || false);
+        t.select(Some("to".into()), t0, || false);
+        t
+    }
+
+    /// `t`'s left, top, right and bottom at each millisecond from `t0`
+    /// until it settles.
+    fn play(t: &mut SlideTrack, t0: Instant) -> Vec<[f32; 4]> {
+        (0..2000)
+            .map_while(|ms| t.frame(t0 + MS * ms))
+            .map(|b| [b.left(), b.top(), b.right(), b.bottom()].map(|p| p.as_f32()))
+            .collect()
+    }
+
+    /// A slide of a tab-sized pill `distance` to the right, from rest: when
+    /// it arrives and settles (ms), and how far past it goes.
+    fn measured(distance: f32) -> (usize, usize, f32) {
+        let t0 = Instant::now();
+        let mut t = slide(shape(0.0, 0.0, 120.0, 28.0), shape(distance, 0.0, 120.0, 28.0), t0);
+        let xs: Vec<f32> = play(&mut t, t0).iter().map(|e| e[0]).collect();
+        let arrives = xs.iter().position(|x| *x >= distance).expect("arrives");
+        let peak = xs.iter().fold(0.0f32, |a, b| a.max(*b));
+        (arrives, xs.len(), peak - distance)
+    }
+
+    #[test]
+    fn a_longer_slide_takes_longer_within_limits() {
+        let mut last = 0;
+        // `--nocapture` prints the table.
+        for (distance, about) in [(40.0, 170), (120.0, 220), (300.0, 285), (600.0, 355), (1200.0, 455)] {
+            let (arrives, settles, past) = measured(distance);
+            println!("{distance:>5}pt: arrives {arrives}ms, settles {settles}ms, {past:.1}pt past");
+            assert!(arrives.abs_diff(about) <= 8, "{distance}pt arrives in {arrives}ms, not about {about}");
+            assert!(arrives > last + 30, "{distance}pt arrives in {arrives}ms, after {last}");
+            last = arrives;
+        }
+        // The next row is as quick as it was on the one fixed spring (166ms),
+        // and nothing is quicker.
+        assert!((165..=172).contains(&measured(40.0).0));
+        assert!((165..=168).contains(&measured(20.0).0), "the shortest");
+        // Nor does the longest go on: past the ceiling they all take as long.
+        for distance in [1500.0, 3000.0, 6000.0] {
+            let (arrives, settles, _) = measured(distance);
+            assert!((478..=482).contains(&arrives), "{distance}pt: {arrives}ms");
+            assert!(settles < 850, "{distance}pt settles in {settles}ms");
+        }
+    }
+
+    #[test]
+    fn a_slide_passes_its_target_by_a_few_points_at_most() {
+        for distance in (1..=600).map(|n| n as f32 * 10.0) {
+            let (_, _, past) = measured(distance);
+            assert!(past <= SLIDE_OVERSHOOT + 0.05, "{distance}pt: {past}pt past");
+            assert!(distance < 40.0 || past > 1.0, "{distance}pt still bounces: {past}pt");
+        }
+        // A short one bounces as it did: 3% of the way.
+        for distance in [40.0, 100.0] {
+            let share = measured(distance).2 / distance;
+            assert!((0.027..=0.03).contains(&share), "{distance}pt: {share}");
+        }
+    }
+
+    #[test]
+    fn growing_counts_as_distance_and_the_shape_arrives_as_one() {
+        let t0 = Instant::now();
+        // A narrow sidebar becoming the wide pane beside it, which moves its
+        // left edge little and its right one far.
+        let (from, to) = (shape(0.0, 40.0, 240.0, 700.0), shape(248.0, 60.0, 900.0, 640.0));
+        let frames = play(&mut slide(from, to, t0), t0);
+        let start = frames[0];
+        let end = [248.0, 60.0, 1148.0, 700.0];
+        let arrives = frames.iter().position(|e| e[2] >= end[2]).expect("arrives");
+        assert!(arrives.abs_diff(measured(908.0).0) <= 2, "as a 908pt move takes: {arrives}ms");
+        for e in &frames {
+            let share = |i: usize| (e[i] - start[i]) / (end[i] - start[i]);
+            assert!((0..4).all(|i| (share(i) - share(2)).abs() < 0.01), "all as far along: {e:?}");
+        }
+        // Growing in place, too.
+        let grown = play(&mut slide(shape(0.0, 0.0, 100.0, 30.0), shape(0.0, 0.0, 700.0, 30.0), t0), t0);
+        let arrives = grown.iter().position(|e| e[2] >= 700.0).expect("arrives");
+        assert!(arrives.abs_diff(measured(600.0).0) <= 1, "{arrives}ms");
+    }
+
+    #[test]
+    fn a_new_target_halfway_keeps_the_place_and_the_speed() {
+        let pill = |x: f32| shape(x, 0.0, 120.0, 28.0);
+        // Across the window, turned at each point of the way toward a
+        // target farther on, one just ahead, and one behind.
+        for turn_at in [1u32, 40, 120, 200, 300, 400, 470] {
+            for next in [2000.0, 1250.0, 1160.0, 700.0, 400.0, 0.0] {
+                let t0 = Instant::now();
+                let mut t = slide(pill(0.0), pill(1200.0), t0);
+                t.measure("next".into(), pill(next));
+                let left = |t: &mut SlideTrack, at| t.frame(at).expect("sliding").origin.x.as_f32();
+                let at = t0 + MS * turn_at;
+                let half = Duration::from_micros(100);
+                let (before, here) = (left(&mut t, at - half), left(&mut t, at));
+                t.select(Some("next".into()), at, || false);
+                assert!((left(&mut t, at) - here).abs() < 0.01, "no jump at {turn_at}ms");
+                let speed = (here - before) / half.as_secs_f32();
+                let after = (left(&mut t, at + half) - here) / half.as_secs_f32();
+                // What the spring itself changes it by in that time is the
+                // most it may differ.
+                assert!(
+                    (after - speed).abs() < 150.0 + speed.abs() * 0.12,
+                    "{turn_at}ms, to {next}: {speed}pt/s -> {after}pt/s"
+                );
+                let xs: Vec<f32> = play(&mut t, at).iter().map(|e| e[0]).collect();
+                let ahead = next >= here;
+                let past = xs.iter().map(|x| if ahead { x - next } else { next - x }).fold(0.0, f32::max);
+                assert!(past <= SLIDE_OVERSHOOT + 0.1, "{turn_at}ms, to {next}: {past}pt past");
+                assert!(xs.len() < 1000, "{turn_at}ms, to {next}: settles in {}ms", xs.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_target_halfway_takes_its_time_from_the_distance_left() {
+        let pill = |x: f32| shape(x, 0.0, 120.0, 28.0);
+        let t0 = Instant::now();
+        // Near the end of a long slide, on to the next tab.
+        let arrives = |next: f32| {
+            let mut t = slide(pill(0.0), pill(1200.0), t0);
+            t.measure("next".into(), pill(next));
+            let at = t0 + MS * 440;
+            t.frame(at);
+            t.select(Some("next".into()), at, || false);
+            play(&mut t, at).iter().position(|e| e[0] >= next).expect("arrives")
+        };
+        let (near, far) = (arrives(1320.0), arrives(2400.0));
+        assert!(near <= measured(120.0).0 + 15, "{near}ms for what is left, not for the whole way");
+        assert!(far > near + 100, "{far}ms on across the next window");
+    }
+
+    #[test]
+    fn a_row_that_paints_elsewhere_is_timed_to_where_it_is() {
+        let mut t = track();
+        let t0 = Instant::now();
+        t.select(Some("a".into()), t0, || false);
+        // Stood in for by the row the chip is on, and painted 600pt away.
+        t.expect(&"new".into(), "a");
+        t.select(Some("new".into()), t0, || false);
+        t.frame(t0).expect("its first frame");
+        t.measure("new".into(), b(600.0));
+        let ys: Vec<f32> = play(&mut t, t0).iter().map(|e| e[1]).collect();
+        let arrives = ys.iter().position(|y| *y >= 600.0).expect("arrives");
+        assert!(arrives.abs_diff(measured(600.0).0) <= 1, "{arrives}ms");
     }
 
     #[test]
