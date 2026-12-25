@@ -63,7 +63,7 @@ use crate::elements::select::{Search, Select, SelectEvent, SelectGroup, SelectOp
 use crate::keys::{chord_from_keystroke, keycap_keys, MAC};
 use crate::menus::tree::{reserved_conflicts, ShortcutConflict};
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
-use crate::theme::Theme;
+use crate::theme::{card, Theme};
 
 /// The page's scroll (and its parts' debug selectors: `settings-keybindings-title`).
 const PAGE: &str = "settings-keybindings";
@@ -722,6 +722,7 @@ impl KeybindingsPage {
             .flex()
             .flex_col()
             .bg(opaque.canvas)
+            .children(card::ground(theme))
             .occlude()
             .child(
                 div()

@@ -42,6 +42,7 @@ use super::{PaneHome, CANT_ATTACH_TEXT, CHOOSING_TEXT, REATTACHING_TEXT};
 use crate::app::ShelbiWindow;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::card::{self, Rounded};
+use crate::theme::motion::{self, SharedTrack};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::surface::{self, Surfaces};
 use crate::theme::{Hue, Theme};
@@ -50,13 +51,16 @@ use crate::theme::{Hue, Theme};
 const CHIP_INSET: f32 = 8.0;
 
 /// `main` and the tab's other panes, laid out, each on its own of
-/// `surfaces`. `main` is the main pane's view (the body the main area always
-/// drew); a tab of one pane returns it as it is.
+/// `surfaces` and telling `track` where it is. `main` is the main pane's view
+/// (the body the main area always drew); a tab of one pane returns it as it
+/// is.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     set: &PaneSet,
     at: &PaneHome,
     main: AnyElement,
     surfaces: &Surfaces,
+    track: &SharedTrack,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
@@ -64,7 +68,7 @@ pub fn render(
         return main;
     }
     let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, at, surfaces.app(), cx));
-    let panes = render_panes(set, at, main, surfaces, now, cx);
+    let panes = render_panes(set, at, main, surfaces, track, now, cx);
     match band {
         // The band sits over the split area, which is measured under it.
         Some(band) => div()
@@ -117,6 +121,7 @@ fn render_panes(
     at: &PaneHome,
     main: AnyElement,
     surfaces: &Surfaces,
+    track: &SharedTrack,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
@@ -156,7 +161,7 @@ fn render_panes(
     if solved.squeezed {
         // Too small for the layout: the focused pane alone, and the band.
         let focused = set.layout.focused().clone();
-        let pane = pane_element(set, &at, &focused, &mut main, true, surfaces, now, cx);
+        let pane = pane_element(set, &at, &focused, &mut main, true, surfaces, track, now, cx);
         let theme = surfaces.app();
         let band = lone_band(theme)
             .debug_selector(|| "pane-squeezed".into())
@@ -173,12 +178,12 @@ fn render_panes(
     let zoomed = set.layout.zoomed().cloned();
     let mut children: Vec<AnyElement> = Vec::new();
     for (id, rect) in &solved.panes {
-        let pane = pane_element(set, &at, id, &mut main, *id == focused, surfaces, now, cx);
+        let pane = pane_element(set, &at, id, &mut main, *id == focused, surfaces, track, now, cx);
         let chip = (zoomed.as_ref() == Some(id)).then(|| zoom_chip(&at, count, surfaces.app(), cx));
         children.push(place(*rect).child(pane).children(chip).into_any_element());
     }
     let dragging = set.drag.as_ref().map(|d| d.path.clone());
-    let theme = surfaces.pane(false);
+    let theme = surfaces.between_panes();
     for (i, d) in solved.dividers.iter().enumerate() {
         // Nothing is drawn between two panes at rest: the window's
         // background shows, and a drag lights a line in the middle of it.
@@ -258,16 +263,19 @@ fn pane_element(
     main: &mut Option<AnyElement>,
     focused: bool,
     surfaces: &Surfaces,
+    track: &SharedTrack,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
-    let content = surface::on(surfaces.pane(focused), cx, |theme, cx| pane_content(set, at, id, main, focused, theme, now, cx));
+    let key = set.region(id);
+    let content = surface::on(&surfaces.pane(&key, focused), cx, |theme, cx| pane_content(set, at, id, main, focused, theme, now, cx));
     div()
         .relative()
         .flex()
         .size_full()
         .min_w_0()
         .min_h_0()
+        .child(motion::probe(track, key))
         .when(surfaces.pane_is_card(focused), |d| d.child(card::here()))
         .child(content)
         .into_any_element()

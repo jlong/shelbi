@@ -542,9 +542,10 @@ impl Element for TerminalElement {
 /// while the window is opaque; while it is translucent, nothing when it is
 /// `own` (the canvas the pane sits on is that color, already at the window's
 /// opacity), and a program's own (OSC 11) at the window's opacity. Cells
-/// with a color of their own stay opaque, as in Ghostty.
+/// with a color of their own stay opaque, as in Ghostty. While the window's
+/// card slides under the pane an opaque window's is clear too, to show it.
 pub(crate) fn default_background(theme: &Theme, own: TermRgb, background: Hsla) -> Hsla {
-    if !theme.translucent() {
+    if !theme.translucent() && !theme.card_moving() {
         background
     } else if background == rgb_hsla(own) {
         background.opacity(0.0)

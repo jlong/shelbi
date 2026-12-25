@@ -545,12 +545,75 @@ fn what_is_pinned_to_a_page_follows_it(cx: &mut TestAppContext) {
     }
 }
 
+/// The card slides between the sidebar and the page, and what is pinned to
+/// the page, opaque over the rows under it, shows it pass.
+#[gpui::test]
+fn the_card_slides_in_settings_and_under_the_pinned_search(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    s.update(|w, window, cx| w.open_settings(Some(SettingsPage::Keybindings), window, cx));
+    s.settle();
+    s.key("ctrl-l");
+    let page = s.view();
+    s.update(|_, _, cx| {
+        let scroll = page.read(cx).page_scroll(cx);
+        scroll.set_offset(point(px(0.0), -scroll.max_offset().y));
+        cx.notify();
+    });
+    assert_eq!(s.lit(), Page);
+    // Along the bar's top, clear of the page's corners, where nothing in
+    // it is.
+    let bar = s.bounds("keybindings-toolbar-pinned").expect("the search is pinned");
+    let spots: Vec<Point<Pixels>> = s.h.cx.update(|window, cx| {
+        let theme = *cx.global::<Theme>();
+        let along = |i: i32| point(bar.left() + px(14.0) + (bar.size.width - px(28.0)) * (i as f32 / 47.0), bar.top() + px(3.0));
+        let bare = |at: &Point<Pixels>| {
+            painted::fill(window, *at).is_some_and(|fill| painted::same(fill, theme.canvas) || painted::same(fill, theme.sidebar))
+        };
+        (0..48).map(along).filter(bare).collect()
+    });
+    assert!(spots.len() > 20, "{} spots", spots.len());
+    s.h.key("ctrl-h");
+    s.h.draw();
+    let (mut frames, mut both) = (0, 0);
+    while s.read(|w, _| w.card_slides()) {
+        let (card, fills, theme) = s.h.cx.update(|window, cx| {
+            let card = crate::theme::card::bounds(window, cx).expect("a card");
+            let fills: Vec<_> = spots
+                .iter()
+                // Clear of the card's edge.
+                .filter(|at| [card.left(), card.right()].iter().all(|edge| (at.x - *edge).abs() > px(crate::theme::card::RADIUS)))
+                .map(|at| (card.contains(at), painted::fill(window, *at).expect("painted")))
+                .collect();
+            (card, fills, *cx.global::<Theme>())
+        });
+        for (on, fill) in &fills {
+            let want = if *on { theme.canvas } else { theme.sidebar };
+            assert!(painted::same(*fill, want), "frame {frames}: on the card: {on}, {card:?}: {fill:?}");
+        }
+        both += usize::from(fills.iter().any(|(on, _)| *on) && fills.iter().any(|(on, _)| !*on));
+        frames += 1;
+        s.now.set(s.now.get() + Duration::from_millis(16));
+        s.h.draw();
+    }
+    assert!(frames > 8 && both > 2, "{frames} frames, {both} with the card's edge in the bar");
+    let region = s.bounds("leading-column").expect("drawn");
+    let card = s.h.cx.update(|window, cx| crate::theme::card::bounds(window, cx)).expect("a card");
+    assert!((card.left() - region.left()).abs() < px(1.0), "{card:?} on {region:?}");
+    // And back.
+    s.h.key("ctrl-l");
+    s.h.draw();
+    assert!(s.read(|w, _| w.card_slides()));
+    assert_eq!(s.lit(), Page);
+}
+
 /// Settings with no project has both sides too.
 #[gpui::test]
 fn settings_with_no_project_has_both_sides(cx: &mut TestAppContext) {
     let f = windows::fixture(cx);
     cx.update(|cx| cx.set_global(TerminalSettings::default()));
     let h = windows::open(cx, &f, "alpha", 0);
+    windows::update(cx, h, |w, _, _| w.reduce_motion = Rc::new(|| true));
     windows::update(cx, h, |w, window, cx| w.after_quit_project(ProjectKey::local("alpha"), window, cx));
     windows::update(cx, h, |w, window, cx| w.perform(HostCall::OpenSettings, window, cx));
     let lit = |cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>| {

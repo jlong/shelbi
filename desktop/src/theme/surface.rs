@@ -18,6 +18,11 @@
 //! Only a few roles differ per region ([`Palette::placed`]): its surface,
 //! what is worked out from it, and a text color that wouldn't read there.
 //!
+//! While the card slides from one region to another ([`super::card`]), each
+//! region it touches paints from a mix of its two themes, by how much of it
+//! the card covers ([`Surfaces::sliding`], [`Theme::between`]): what differs
+//! between them changes with what the region sits on.
+//!
 //! What floats over the window (menus, dialogs, the palette, a notice band)
 //! isn't a region: it paints from [`Theme::opaque`], which is the app's own
 //! theme wherever it is asked for. The task pane over the board is part of
@@ -29,16 +34,16 @@
 
 use std::borrow::BorrowMut;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use gpui::{
     canvas, prelude::*, AnyElement, App, Bounds, Element, ElementId, Global, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Window, WindowId,
+    Pixels, SharedString, Window, WindowId,
 };
 use shelbi_app::theme::{Appearance, Rgb};
 
 use super::palette::{pairing_list, Pairing, Palette, Rgba, AA};
-use super::Theme;
+use super::{card, Theme};
 
 /// Where a theme is painted. Anything but [`Place::App`] is one region's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,7 +59,7 @@ pub enum Place {
 }
 
 /// The themes a window's regions paint from.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Surfaces {
     app: Theme,
     nav_focused: Theme,
@@ -62,6 +67,8 @@ pub struct Surfaces {
     /// Whether the nav has the focus now (else the main area, or one of its
     /// panes, does).
     on_nav: bool,
+    /// How much of each region the card covers (0 to 1), while it slides.
+    covered: Option<HashMap<SharedString, f32>>,
 }
 
 impl Surfaces {
@@ -72,15 +79,32 @@ impl Surfaces {
             nav_focused: app.placed(Place::NavFocused),
             main_resting: app.placed(Place::MainResting),
             on_nav,
+            covered: None,
         }
     }
 
-    /// These for a window painted with `app`, re-deriving only what changed.
+    /// These for a window painted with `app`, its card at rest, re-deriving
+    /// only what changed.
     pub fn follow(self, app: Theme, on_nav: bool) -> Self {
         if self.app == app {
-            Self { on_nav, ..self }
+            Self { on_nav, covered: None, ..self }
         } else {
             Self::new(app, on_nav)
+        }
+    }
+
+    /// These while the card is on its way, covering this much of each region.
+    pub fn sliding(self, covered: HashMap<SharedString, f32>) -> Self {
+        Self { covered: Some(covered), ..self }
+    }
+
+    /// The theme of region `key`, `away` without the card and `on` with it:
+    /// `is_card` says which at rest.
+    fn region(&self, key: &str, is_card: bool, away: &Theme, on: &Theme) -> Theme {
+        match &self.covered {
+            Some(covered) => Theme::between(away, on, covered.get(key).copied().unwrap_or(0.0)),
+            None if is_card => *on,
+            None => *away,
         }
     }
 
@@ -90,33 +114,33 @@ impl Surfaces {
     }
 
     /// The nav's theme.
-    pub fn nav(&self) -> &Theme {
-        if self.on_nav {
-            &self.nav_focused
-        } else {
-            &self.app
-        }
+    pub fn nav(&self) -> Theme {
+        self.region(card::NAV, self.on_nav, &self.app, &self.nav_focused)
     }
 
-    /// Whether the nav is the window's card ([`super::card`]).
+    /// Whether the nav is the window's card ([`super::card`]), or will be
+    /// once it has slid there.
     pub fn nav_is_card(&self) -> bool {
         self.on_nav
     }
 
-    /// Whether the main area, or a pane, is the card: `focused` as for
-    /// [`Self::pane`].
+    /// Whether the main area, or a pane, is the card (or will be, once it
+    /// has slid there): `focused` as for [`Self::pane`].
     pub fn pane_is_card(&self, focused: bool) -> bool {
         focused && !self.on_nav
     }
 
-    /// The theme of the main area, or of one pane: `focused` when the main
-    /// area's keys are its (a lone main area's always are).
-    pub fn pane(&self, focused: bool) -> &Theme {
-        if self.pane_is_card(focused) {
-            &self.app
-        } else {
-            &self.main_resting
-        }
+    /// The theme of the main area, or of one pane, which is region `key`:
+    /// `focused` when the main area's keys are its (a lone main area's always
+    /// are).
+    pub fn pane(&self, key: &str, focused: bool) -> Theme {
+        self.region(key, self.pane_is_card(focused), &self.main_resting, &self.app)
+    }
+
+    /// The theme of what is drawn on the window's background, in the main
+    /// area but in no pane (a divider's line).
+    pub fn between_panes(&self) -> &Theme {
+        &self.main_resting
     }
 }
 

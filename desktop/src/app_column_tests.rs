@@ -2053,6 +2053,9 @@ impl Column {
         use super::surface_host::painted;
         self.advance(Duration::from_millis(600));
         self.h.draw();
+        if self.update(|w, _, _| w.land_card()) {
+            self.h.draw();
+        }
         let area = self.bounds("leading-column").expect("the column shows");
         let at = gpui::point(area.left() + px(5.0), area.bottom() - px(5.0));
         let (fill, theme) = self
@@ -2157,5 +2160,91 @@ fn ctrl_h_and_l_step_through_the_panel_and_the_panes_in_order(cx: &mut TestAppCo
         c.settle();
         assert_eq!(focused(&c), Some(shell), "review={review}");
         assert!(!content(&mut c) && !panel(&mut c));
+    }
+}
+
+/// A review page's terminals sit on the background the Orchestrator sits on,
+/// focused or not, where the contrast tells it from the terminals' own.
+#[gpui::test]
+fn a_review_page_sits_on_the_orchestrators_background(cx: &mut TestAppContext) {
+    use super::surface_host::painted;
+    use shelbi_app::theme::resolve::ClientTheme;
+    use shelbi_app::theme::{Appearance, ThemeChoice, ThemePreference};
+
+    // Roadster Light's canvas is white at any contrast; Latte's moves.
+    let latte = ThemeChoice::parse("catppuccin-latte").expect("a palette");
+    let light = ClientTheme::roadster(ThemePreference::Light).with_slot(Appearance::Light, latte);
+    let themes = [
+        crate::theme::Theme::resolve_in(None, ClientTheme::roadster(ThemePreference::Dark), 50, gpui::WindowAppearance::Dark),
+        crate::theme::Theme::resolve_in(None, light, 50, gpui::WindowAppearance::Light),
+    ];
+    let mut c = Column::open_on_orchestrator(cx);
+    c.live();
+    // The foot of the main area, below what a page's bar draws.
+    let fills = |c: &mut Column, page: &str| -> Vec<gpui::Hsla> {
+        let mut fills = Vec::new();
+        for on_nav in [false, true] {
+            match on_nav {
+                true => c.update(|w, window, cx| w.focus_sidebar(window, cx)),
+                // Not `focus_main`: a review's panel is in the column.
+                false => {
+                    let main = c.bounds("main-area").expect("drawn");
+                    c.h.cx.simulate_click(main.center(), Modifiers::none());
+                }
+            }
+            c.settle();
+            for theme in themes {
+                c.h.cx.update(|_, cx| crate::theme::install(theme, cx));
+                assert_eq!(c.nav_dark(), on_nav, "{page}");
+                let main = c.bounds("main-area").expect("drawn");
+                let at = main.bottom_right() - point(px(40.0), px(40.0));
+                let fill = c.h.cx.update(|window, _| painted::fill(window, at)).expect("painted");
+                assert!(!painted::same(fill, theme.terminal_canvas()), "{page}: not the terminals' own");
+                fills.push(fill);
+            }
+        }
+        fills
+    };
+    let orchestrator = fills(&mut c, "the Orchestrator");
+    c.open_review();
+    c.settle();
+    assert!(c.bounds("review-content").is_some(), "the review shows");
+    let review = fills(&mut c, "the review");
+    for (review, orchestrator) in review.iter().zip(&orchestrator) {
+        assert!(painted::same(*review, *orchestrator), "{review:?}, not {orchestrator:?}");
+    }
+    // The user's shell beside it, which only shows once asked for.
+    c.review().read_with(&c.h.cx, |v, cx| {
+        for view in v.terminals() {
+            assert_eq!(view.read(cx).surface(), crate::views::session_view::MAIN_AREA_SURFACE);
+        }
+    });
+}
+
+/// Opening a workspace or a review from its row gives its terminal the keys
+/// once the column has been pushed and the terminal attaches. The page is
+/// new, so the card is on it then rather than on its way there.
+#[gpui::test]
+fn the_card_never_slides_to_a_page_being_opened(cx: &mut TestAppContext) {
+    let mut c = Column::open_on_orchestrator(cx);
+    c.live();
+    c.settle();
+    for row in ["sidebar-ws-alpha-1", "sidebar-review-t-1"] {
+        c.update(|w, window, cx| w.focus_sidebar(window, cx));
+        c.nav_dark();
+        c.h.click_selector(row);
+        for frame in 0..70 {
+            assert!(!c.read(|w, _| w.card_slides()), "{row}, frame {frame}");
+            c.advance(Duration::from_millis(16));
+            c.h.draw();
+        }
+        assert!(!c.nav_dark(), "{row}: its terminal has the keys");
+        // Back to the list, whose place in the column is another page's too.
+        c.update(|w, window, cx| w.perform(HostCall::ShowView(View::Session("orch".into())), window, cx));
+        for frame in 0..70 {
+            assert!(!c.read(|w, _| w.card_slides()), "back from {row}, frame {frame}");
+            c.advance(Duration::from_millis(16));
+            c.h.draw();
+        }
     }
 }

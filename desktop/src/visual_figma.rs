@@ -7255,6 +7255,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "card-slide") {
+            self.card_slide(&orch);
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "focus") {
             self.focus_backgrounds(&orch);
             return;
@@ -7911,15 +7916,63 @@ impl Run {
         self.slide_frames(handle, "state-tab-slide-new-tab-landed", &[1000]);
     }
 
+    /// The card sliding to the region the focus went to (no Figma frame;
+    /// checked by eye), each at points along its spring
+    /// (`state-card-<move>-<ms>`): between the panes of a split, to the
+    /// sidebar and back, a pane opened, closed and zoomed, and a page.
+    /// `SHELBI_VISUAL_ONLY=card-slide` renders just these.
+    fn card_slide(&mut self, orch: &View) {
+        use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
+        const AT: [u64; 8] = [0, 48, 96, 144, 192, 240, 288, 400];
+        type Move<'a> = (&'a str, &'a dyn Fn(&mut ShelbiWindow, &mut gpui::Window, &mut gpui::Context<ShelbiWindow>));
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        let play = |run: &mut Self, moves: &[Move]| {
+            for (name, go) in moves {
+                handle.update(&mut run.cx, |w, window, cx| go(w, window, cx)).unwrap();
+                run.slide_frames(handle, &format!("state-card-{name}"), &AT);
+                run.slide_frames(handle, "", &[1000]);
+            }
+        };
+        play(self, &[("open", &|w, window, cx| w.run_pane_command(PaneCommand::SplitRight, window, cx))]);
+        handle.update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
+        self.slide_frames(handle, "", &[1000]);
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+        self.slide_frames(handle, "", &[1000]);
+        play(
+            self,
+            &[
+                ("left", &|w, window, cx| w.run_pane_command(PaneCommand::Focus(Direction::Left), window, cx)),
+                ("right", &|w, window, cx| w.run_pane_command(PaneCommand::Focus(Direction::Right), window, cx)),
+                ("nav", &|w, window, cx| w.offscreen_focus_nav(window, cx)),
+                ("main", &|w, window, cx| w.offscreen_focus_main(window, cx)),
+                ("zoom", &|w, window, cx| w.run_pane_command(PaneCommand::Zoom, window, cx)),
+                ("unzoom", &|w, window, cx| w.run_pane_command(PaneCommand::Zoom, window, cx)),
+                ("close", &|w, window, cx| w.run_pane_command(PaneCommand::Close, window, cx)),
+            ],
+        );
+        self.click(handle, View::Issues);
+        self.wait_for_board(handle);
+        self.slide_frames(handle, "", &[1000]);
+        play(
+            self,
+            &[
+                ("issues-nav", &|w, window, cx| w.offscreen_focus_nav(window, cx)),
+                ("issues-main", &|w, window, cx| w.offscreen_focus_main(window, cx)),
+            ],
+        );
+    }
+
     /// Draw `handle` at 60Hz from now, saving it `at` those milliseconds as
     /// `<screen>-<ms>` (a slide plays no more than a frame or so of itself
-    /// between two draws).
+    /// between two draws). Only draws with no name for the screen.
     fn slide_frames(&mut self, handle: WindowHandle<ShelbiWindow>, screen: &str, at: &[u64]) {
         let start = self.now.get();
         for ms in (0..=at.last().copied().unwrap_or(0)).step_by(8) {
             self.now.set(start + Duration::from_millis(ms));
             self.cx.run_until_parked();
-            if at.contains(&ms) {
+            if at.contains(&ms) && !screen.is_empty() {
                 self.capture_frame(handle, &format!("{screen}-{ms}"));
             } else if ms % 16 == 0 {
                 self.cx

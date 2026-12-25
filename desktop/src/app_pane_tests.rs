@@ -35,6 +35,10 @@ use crate::views::session_view::SessionConnector;
 #[path = "app_pane_page_tests.rs"]
 mod pages;
 
+/// The card sliding to the focused region (`pane-focus-slide`).
+#[path = "app_card_slide_tests.rs"]
+mod card_slide;
+
 /// What the fake panes saw.
 #[derive(Default)]
 pub(super) struct State {
@@ -241,6 +245,8 @@ fn setup(cx: &mut TestAppContext) -> (Fixture, WindowHandle<ShelbiWindow>, Arc<S
     let env = FakePanes(state.clone());
     cx.update(|cx| cx.set_global(TestPanes(Arc::new(env))));
     let h = open(cx, &f, "alpha", 0);
+    // The card is where the focus is at once; `card_slide` has its slides.
+    update(cx, h, |w, _, _| w.reduce_motion = Rc::new(|| true));
     vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
     draw(cx, h);
     (f, h, state)

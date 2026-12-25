@@ -92,12 +92,15 @@ with one pane, `2980:34541` and `2980:34799` with two):
   and no content. Regions sit 8pt from the window's left, right and bottom
   edges, 4pt under the title bar and 8pt from each other
   (`card::EDGE`, `TOP`, `GAP`).
+- **It slides** to the region the focus goes to, on the spring of the tabs'
+  pill and the sidebar's chip; see "The card's slide" below.
 - **Resizing**: the whole 8pt gap beside the nav, or between two panes,
   takes the drag. A 2pt line in `icon` shows in its middle meanwhile.
 - **Its corners** are drawn, not clipped: gpui clips to rectangles.
   `card::backdrop` paints the background and the card under the regions,
-  `card::here` in a region says it is the card, and `card::corners` paints
-  the background back over whatever reached past the corners. A band or a
+  `card::here` in a region says it is the card, and `card::corners` (in the
+  main window `card::region_corners`, for every region) paints what is
+  behind it back over whatever reached past the corners. A band or a
   panel with a fill of its own at a region's edge also rounds itself
   (`card::Rounded`), for the glass, where nothing can be painted back.
 - **The title bar** (52pt) has no fill: 4pt of room, then a 48pt row that its
@@ -112,6 +115,36 @@ with one pane, `2980:34541` and `2980:34799` with two):
 - **Notice bands** run along the foot of the main area's card and take its
   corners. Under a split tab's panes, and across the window's foot, each is
   a bar of its own with 12pt corners.
+
+### The card's slide
+
+When the focus moves between the panes of a split, or between the nav and
+the main area, the card slides and resizes from the one region to the other
+(`ShelbiWindow::slide_card` in `src/app_surface.rs`, on a
+`motion::SlideTrack`). Only the card moves: the keyboard is in the new region
+at once, and no content moves and no terminal is resized.
+
+- **It slides** when a click, a key or a command moved the focus. A new pane's
+  card starts as the pane it was split from and draws in to the new one; a
+  closed pane's card grows over the pane that takes its place. A change on
+  the way turns it from where it is.
+- **It is in place at once** when the regions themselves changed or are
+  moving: the first frame, another tab, page or Settings page, a machine
+  screen, the window or a divider or the nav's edge being resized, the nav
+  hiding or showing, a pane zoomed (the card is the same pane's, which is
+  drawn at its new size at once) and with Reduce Motion on.
+- **Under the content.** `card::sliding_backdrop` paints the card where it is
+  on its way, and the regions paint no background of their own over it:
+  `theme.nested` is clear for `canvas` and `sidebar` while
+  `theme.card_moving()`. So a view that fills its region has to go through
+  `nested`. One that must stay opaque, such as a bar pinned over rows that
+  scroll under it, takes `card::ground` as its first child, which paints the
+  background and the card there itself.
+- **Colors.** A region's other colors go from the one theme to the other by
+  how much of the region the card covers (`Theme::between`), so text and
+  tints change with the card's passing. A terminal's own change once, half
+  way, so its rows are shaped again once and not every frame.
+- `--bench-slide` times its frames between two busy terminals.
 
 ### The focused region
 

@@ -79,6 +79,10 @@ impl Settings {
         self.now
             .set(self.now.get() + SLIDE.max(REVEAL) + Duration::from_millis(1));
         self.h.draw();
+        // The card's slide goes by frames, however long each took.
+        if self.update(|w, _, _| w.land_card()) {
+            self.h.draw();
+        }
     }
 
     fn key(&mut self, keystroke: &str) {

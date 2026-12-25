@@ -295,7 +295,7 @@ impl SettingsView {
             .border_color(theme.divider)
             // The terminal's background, as a terminal pane on the page
             // shows it (the page's own glass while translucent).
-            .bg(theme.nested(rgb_hsla(theme.terminal.background)))
+            .bg(theme.nested(theme.terminal_canvas()))
             .overflow_hidden()
             .child(self.preview.clone())
     }

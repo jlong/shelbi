@@ -32,6 +32,8 @@ mod bench_board;
 mod bench_builder;
 #[cfg(feature = "visual-check")]
 mod bench_push;
+#[cfg(all(feature = "visual-check", target_os = "macos"))]
+mod bench_slide;
 mod command_taps;
 mod commands;
 mod drops;
@@ -137,6 +139,10 @@ enum Mode {
     /// fixture board, offscreen (feature `visual-check`).
     #[cfg(all(feature = "visual-check", target_os = "macos"))]
     BenchBoard(Vec<String>),
+    /// `--bench-slide [options]`: time the frames of the focus card's slide
+    /// between two busy terminals, offscreen (feature `visual-check`).
+    #[cfg(all(feature = "visual-check", target_os = "macos"))]
+    BenchSlide(Vec<String>),
     /// `--bench-builder [options]`: time the workflow editor's Builder
     /// frames on a 20-status, 40-transition workflow, offscreen (feature
     /// `visual-check`).
@@ -187,6 +193,8 @@ fn parse_args() -> Mode {
         #[cfg(all(feature = "visual-check", target_os = "macos"))]
         Some("--bench-board") => Mode::BenchBoard(args.collect()),
         #[cfg(all(feature = "visual-check", target_os = "macos"))]
+        Some("--bench-slide") => Mode::BenchSlide(args.collect()),
+        #[cfg(all(feature = "visual-check", target_os = "macos"))]
         Some("--bench-builder") => Mode::BenchBuilder(args.collect()),
         #[cfg(all(feature = "visual-check", target_os = "macos"))]
         Some("--bench-activity") => Mode::BenchActivity(args.collect()),
@@ -195,7 +203,8 @@ fn parse_args() -> Mode {
         #[cfg(all(feature = "visual-check", not(target_os = "macos")))]
         Some(
             flag @ ("--visual-check" | "--visual-views" | "--visual-workspace" | "--visual-review"
-            | "--visual-figma" | "--bench-board" | "--bench-builder" | "--bench-activity"),
+            | "--visual-figma" | "--bench-board" | "--bench-builder" | "--bench-activity"
+            | "--bench-slide"),
         ) => macos_only(flag),
         #[cfg(feature = "bench")]
         Some(flag @ ("--bench-term" | "--bench-feed" | "--bench-record" | "--bench-client")) => {
@@ -328,6 +337,10 @@ fn main() {
     #[cfg(all(feature = "visual-check", target_os = "macos"))]
     if let Mode::BenchBoard(args) = &mode {
         bench_board::run(args);
+    }
+    #[cfg(all(feature = "visual-check", target_os = "macos"))]
+    if let Mode::BenchSlide(args) = &mode {
+        bench_slide::run(args);
     }
     #[cfg(all(feature = "visual-check", target_os = "macos"))]
     if let Mode::BenchBuilder(args) = &mode {

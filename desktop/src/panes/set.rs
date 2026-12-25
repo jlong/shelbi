@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Subscription, Window};
+use gpui::{App, Bounds, Entity, FocusHandle, Pixels, SharedString, Subscription, Window};
 use shelbi_app::panes::store::{SaveDebounce, SavedLayout};
 use shelbi_app::panes::{
     self, Axis, DividerPath, Layout, LaunchKind, Metrics, Page, PaneContent, PaneId, PaneLaunch, Size, SplitDir,
@@ -22,6 +22,7 @@ use shelbi_app::session::{GridSize, PaneActivity, ShownSessions};
 use super::remote::RemotePanes;
 use super::store::Found;
 use super::{EndSession, PaneEnv, PaneFacts, PaneLink};
+use crate::theme::card;
 use crate::views::session_view::SessionView;
 
 /// Where a tab's pane sessions run. A workspace's shell may run on another of
@@ -285,6 +286,15 @@ impl PaneSet {
     /// Whether the focused pane is the main pane.
     pub fn main_focused(&self) -> bool {
         self.layout.focused_content().is_main()
+    }
+
+    /// Pane `id`'s name among the window's regions ([`crate::theme::card`]).
+    /// The main pane is the main area, split or not.
+    pub fn region(&self, id: &PaneId) -> SharedString {
+        match self.layout.main_pane() == Some(id) {
+            true => card::MAIN.into(),
+            false => format!("pane-{id}").into(),
+        }
     }
 
     /// The keyboard target of pane `id`: its terminal (or its view, until

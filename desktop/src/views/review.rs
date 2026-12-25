@@ -91,7 +91,7 @@ use shelbi_core::{Column, StatusCategory};
 
 use super::diff_view::{DiffDeps, DiffView, DiffViewEvent, FilePlace};
 use super::session_view::{
-    OnDeath, SessionDeps, SessionPhase, SessionView, SessionViewEvent, REVIEW_TERMINAL_INSET_X,
+    OnDeath, SessionDeps, SessionPhase, SessionView, SessionViewEvent, MAIN_AREA_SURFACE, REVIEW_TERMINAL_INSET_X,
 };
 use super::sidebar;
 use super::task_panel;
@@ -409,6 +409,7 @@ impl ReviewView {
             let mut v = SessionView::new(project, SessionRef::workspace_shell(""), "", window, (deps.sessions)(""), None, cx);
             v.set_on_death(OnDeath::Close);
             v.set_inset_x(REVIEW_TERMINAL_INSET_X);
+            v.set_surface(MAIN_AREA_SURFACE);
             v
         });
         let shell_events = cx.subscribe(&shell, |this, _, ev: &SessionViewEvent, cx| match ev {
@@ -600,6 +601,7 @@ impl ReviewView {
             // placeholder doesn't fit it (the TUI's review interface).
             v.set_idle_placeholder(false);
             v.set_inset_x(REVIEW_TERMINAL_INSET_X);
+            v.set_surface(MAIN_AREA_SURFACE);
             v
         });
         let events = cx.subscribe(&content, |this, _, ev: &SessionViewEvent, cx| {
@@ -857,6 +859,12 @@ impl ReviewView {
     /// column, so the window's Ctrl+L leaves it for the panes).
     pub fn panel_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
+    }
+
+    /// The agent's terminal and the user's shell.
+    #[cfg(test)]
+    pub(crate) fn terminals(&self) -> [&Entity<SessionView>; 2] {
+        [&self.review.as_ref().expect("a review shows").content, &self.shell]
     }
 
     /// Whether the content's terminal has the keys, for the window's tests.

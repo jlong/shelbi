@@ -73,6 +73,9 @@ pub struct Theme {
     /// color: the default background of a pane on
     /// [`TerminalSurface::Canvas`] ([`Theme::terminal_palette`]).
     canvas_rgb: TermRgb,
+    /// `terminal`'s default background, as the views under a terminal paint
+    /// it ([`Theme::terminal_canvas`]).
+    terminal_ground: Hsla,
     /// The window opacity the surface roles carry, 0 to 1 (1 is opaque).
     opacity: f32,
     /// The contrast setting the roles were moved by, in percent (0 is the
@@ -92,6 +95,12 @@ pub struct Theme {
     window: WindowAppearance,
     /// Which of a window's regions this paints ([`surface`]).
     place: Place,
+    /// While the window's card slides over the region ([`Theme::between`]):
+    /// the region's other theme, and how far this one is toward it.
+    toward: Option<(Place, f32)>,
+    /// The window's card is on its way somewhere, and shows through every
+    /// region ([`Theme::nested`]).
+    card_moving: bool,
 }
 
 impl Deref for Theme {
@@ -188,6 +197,7 @@ impl Theme {
             setting: b.setting,
             choice: b.choice,
             terminal,
+            terminal_ground: rgb_hsla(terminal.background),
             canvas_rgb: TermRgb::new(canvas.r, canvas.g, canvas.b),
             colors: colors.map(hsla),
             opacity: 1.0,
@@ -196,7 +206,33 @@ impl Theme {
             painted: b.painted,
             window: if is_dark(b.window) { WindowAppearance::Dark } else { WindowAppearance::Light },
             place: b.place,
+            toward: None,
+            card_moving: false,
         }
+    }
+
+    /// The theme of a region the window's card is sliding over: `away`'s
+    /// (without the card) and `on`'s (with it), `t` of the way from the first
+    /// to the second. Every role is mixed, so what differs between the two
+    /// changes as smoothly as the card moves. A terminal's own colors are the
+    /// nearer theme's: mixing them would lay every row out again in every
+    /// frame, and what differs in them is slight.
+    pub fn between(away: &Theme, on: &Theme, t: f32) -> Theme {
+        let (near, far, t) = if t < 0.5 { (away, on, t) } else { (on, away, 1.0 - t) };
+        let mix = |a: Hsla, b: Hsla| if a == b { a } else { motion::mix(a, b, t) };
+        Theme {
+            colors: near.colors.zip(&far.colors, mix),
+            terminal_ground: mix(near.terminal_ground, far.terminal_ground),
+            toward: (t > 0.0).then_some((far.place, t)),
+            card_moving: true,
+            ..*near
+        }
+    }
+
+    /// Whether the window's card is on its way somewhere, showing through
+    /// this region.
+    pub fn card_moving(&self) -> bool {
+        self.card_moving
     }
 
     /// What this theme was built from, at `contrast`, for `place`:
@@ -259,7 +295,7 @@ impl Theme {
     /// hosting a terminal paints it (through [`Theme::nested`]) so the
     /// grid's insets match the grid whatever the contrast.
     pub fn terminal_canvas(&self) -> Hsla {
-        rgb_hsla(self.terminal.background).opacity(self.opacity)
+        self.terminal_ground.opacity(self.opacity)
     }
 
     /// The terminal colors for a pane on `surface`: [`Theme::terminal`],
@@ -315,10 +351,12 @@ impl Theme {
     /// what is under it and sits on the region's surface, dark with the
     /// focus. What floats over the window paints from [`Theme::opaque`].
     pub fn solid(&self) -> Self {
-        if !self.translucent() {
-            return *self;
-        }
-        self.rebuilt(self.contrast, self.place)
+        let solid = match self.toward {
+            _ if !self.translucent() => *self,
+            None => self.rebuilt(self.contrast, self.place),
+            Some((far, t)) => Self::between(&self.rebuilt(self.contrast, self.place), &self.rebuilt(self.contrast, far), t),
+        };
+        Self { card_moving: false, ..solid }
     }
 
     /// The tint for the fill role `fill` laid on the fill role `base`
@@ -352,7 +390,7 @@ impl Theme {
     /// show through it. It is the same whichever region it's asked for in:
     /// what floats over a window looks alike wherever the focus is.
     pub fn opaque(&self) -> Self {
-        if self.place == Place::App {
+        if self.place == Place::App && self.toward.is_none() {
             self.solid()
         } else {
             self.rebuilt(self.contrast, Place::App)
@@ -363,8 +401,13 @@ impl Theme {
     /// main area, a panel in the leading column): the role while the window
     /// is opaque, where it still hides what slides beneath it, and nothing
     /// while it is translucent, where a second coat would thicken the glass.
+    /// Nothing either while the window's card slides under the regions
+    /// ([`Theme::between`]): the window's background, which is what the
+    /// region sits on anyway, has the card in it. A `surface` that isn't the
+    /// region's own (a band's fill) stays.
     pub fn nested(&self, surface: Hsla) -> Hsla {
-        if self.translucent() {
+        let shows_card = self.card_moving && (surface == self.canvas || surface == self.sidebar);
+        if self.translucent() || shows_card {
             surface.opacity(0.0)
         } else {
             surface
