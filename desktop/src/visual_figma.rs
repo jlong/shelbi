@@ -116,6 +116,8 @@
 //! (`Plans/tracker-per-workflow.md` D3, D16): the workflows list's Linear
 //! column, the editor's Track in Linear switch with its note, and the board's
 //! tracked cards (`SHELBI_VISUAL_ONLY=tracked`, with the issues frames).
+//! `state-tab-slide-*` is the selected tab's pill on its way to another
+//! project's tab and to the New tab (`SHELBI_VISUAL_ONLY=tab-slide`).
 //! `state-settings-focus-sidebar` and `-page` are General with the keyboard
 //! on each side (`SHELBI_VISUAL_ONLY=settings-focus` renders just those).
 //! `state-settings-narrow-<page>` is every Settings page in a 940pt window
@@ -7104,6 +7106,10 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "tab-slide") {
+            self.tab_slide();
+            return;
+        }
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "lightbox") {
             self.lightbox();
             return;
@@ -7793,6 +7799,50 @@ impl Run {
         self.changelog_pages();
         if let Some(text) = before {
             std::fs::write(&yaml, text).expect("restore the project");
+        }
+    }
+
+    /// The selected tab's pill sliding to the tab picked (no Figma frame;
+    /// checked by eye): `state-tab-slide-rest`, then to another project's tab
+    /// at points along its spring (`-<ms>`) and landed (`-landed`), and to
+    /// the New tab as the `+` turns into it (`state-tab-slide-new-tab-<ms>`).
+    /// `SHELBI_VISUAL_ONLY=tab-slide` renders just these.
+    fn tab_slide(&mut self) {
+        if let Some(catalog) = self.cx.update(|cx| cx.try_global::<crate::projects::Catalog>().cloned()) {
+            catalog.set_open(&[PROJECT, "shelbi", "contextstore", "32pixels"]);
+        }
+        let handle = self.open();
+        self.click(handle, View::Session("orch".into()));
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_sync_tabs(cx)).unwrap();
+        self.settle(handle);
+        self.capture_frame(handle, "state-tab-slide-rest");
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_switch_to("32pixels", window, cx))
+            .unwrap();
+        self.slide_frames(handle, "state-tab-slide", &[0, 32, 64, 96, 128, 160]);
+        self.slide_frames(handle, "state-tab-slide-landed", &[1000]);
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_new_tab(window, cx))
+            .unwrap();
+        self.slide_frames(handle, "state-tab-slide-new-tab", &[0, 32, 64, 96, 128, 160]);
+        self.slide_frames(handle, "state-tab-slide-new-tab-landed", &[1000]);
+    }
+
+    /// Draw `handle` at 60Hz from now, saving it `at` those milliseconds as
+    /// `<screen>-<ms>` (a slide plays no more than a frame or so of itself
+    /// between two draws).
+    fn slide_frames(&mut self, handle: WindowHandle<ShelbiWindow>, screen: &str, at: &[u64]) {
+        let start = self.now.get();
+        for ms in (0..=at.last().copied().unwrap_or(0)).step_by(8) {
+            self.now.set(start + Duration::from_millis(ms));
+            self.cx.run_until_parked();
+            if at.contains(&ms) {
+                self.capture_frame(handle, &format!("{screen}-{ms}"));
+            } else if ms % 16 == 0 {
+                self.cx
+                    .update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
         }
     }
 
