@@ -102,8 +102,8 @@ pub enum Step<U> {
     Share(f32),
 }
 
-/// Whether a layout is a project tab's (exactly one main pane) or a desktop
-/// shell tab's (none).
+/// Whether a layout is a project's page's (exactly one main pane) or a
+/// desktop shell tab's (none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TabKind {
@@ -138,7 +138,7 @@ impl Child {
 pub enum SplitRefused {
     /// One of the two halves would fall under its minimum size.
     TooSmall,
-    /// The tab already has [`MAX_PANES`].
+    /// The layout already has [`MAX_PANES`].
     TooMany,
 }
 
@@ -148,7 +148,7 @@ impl fmt::Display for SplitRefused {
             SplitRefused::TooSmall => {
                 f.write_str("No room to split: make the window bigger or close a pane")
             }
-            SplitRefused::TooMany => write!(f, "A tab holds at most {MAX_PANES} panes"),
+            SplitRefused::TooMany => write!(f, "No more than {MAX_PANES} panes fit here: close one first"),
         }
     }
 }
@@ -206,7 +206,8 @@ impl fmt::Display for LayoutError {
 
 impl std::error::Error for LayoutError {}
 
-/// A tab's panes: the tree, what each pane shows, focus and zoom.
+/// A page's (or shell tab's) panes: the tree, what each pane shows, focus
+/// and zoom.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     tab: TabKind,
@@ -227,8 +228,8 @@ type UnitRect = [f64; 4];
 const EPS: f64 = 1e-9;
 
 impl Layout {
-    /// A project tab that isn't split: its main pane alone. A project with
-    /// no saved layout opens with this, which is today's single main area.
+    /// A page that isn't split: its main pane alone, which is what a page
+    /// with no saved layout opens with.
     pub fn project() -> Self {
         Self::single(TabKind::Project, PaneContent::Main)
     }
@@ -390,7 +391,7 @@ impl Layout {
         let id = PaneId::fresh(&|id| self.panes.contains_key(id) || taken(id));
         let mut next = self.clone();
         next.zoomed = None;
-        next.insert_after_focused(how.axis(), id.clone());
+        next.insert_after(&self.focused, how.axis(), id.clone());
         next.panes
             .insert(id.clone(), PaneContent::Choosing { dir: start_in });
         next.set_focus(id.clone());
@@ -402,8 +403,8 @@ impl Layout {
         Ok(id)
     }
 
-    fn insert_after_focused(&mut self, axis: Axis, id: PaneId) {
-        let path = self.path_of(&self.focused).expect("the focused pane is a leaf");
+    fn insert_after(&mut self, pane: &PaneId, axis: Axis, id: PaneId) {
+        let path = self.path_of(pane).expect("every pane is a leaf");
         if let Some((idx, parent)) = path.split_last() {
             if let Node::Split { axis: a, children } = self.node_at_mut(parent) {
                 if *a == axis {
@@ -420,6 +421,43 @@ impl Layout {
             axis,
             children: vec![Child::new(old, 1.0), Child::new(Node::Leaf(id), 1.0)],
         };
+    }
+
+    /// Take in pane `id`, showing `content`, from another layout (its page is
+    /// gone, [`super::pages`]). It halves the largest pane along its longer
+    /// side, a pane other than the main one when they're as large. Focus and
+    /// zoom stay where they are: this happens to a layout the user may be
+    /// working in, or can't see. False, with nothing changed, at
+    /// [`MAX_PANES`], when the pane is already here, or for the main pane.
+    ///
+    /// Unlike a split it doesn't ask for room, since the pane has nowhere
+    /// else to be: a window too small for the result shows it squeezed.
+    pub fn adopt(&mut self, id: &PaneId, content: PaneContent) -> bool {
+        if self.len() >= MAX_PANES || content.is_main() || self.panes.contains_key(id) {
+            return false;
+        }
+        let area = |r: &UnitRect| (r[2] - r[0]) * (r[3] - r[1]);
+        let rects = self.unit_rects();
+        let main = self.main_pane().cloned();
+        let mut best: Option<&(PaneId, UnitRect)> = None;
+        for next in &rects {
+            let larger = best.is_none_or(|b| {
+                let by = area(&next.1) - area(&b.1);
+                by > EPS || (by.abs() <= EPS && Some(&b.0) == main.as_ref())
+            });
+            if larger {
+                best = Some(next);
+            }
+        }
+        let (beside, rect) = best.expect("a layout has a pane");
+        // Windows are wider than they are tall, so a square share of one is
+        // split side by side.
+        let axis = if rect[2] - rect[0] + EPS >= rect[3] - rect[1] { Axis::Row } else { Axis::Column };
+        self.insert_after(&beside.clone(), axis, id.clone());
+        self.panes.insert(id.clone(), content);
+        self.recent.push(id.clone());
+        self.debug_check();
+        true
     }
 
     /// Close pane `id`. Its siblings share its space by their weights, and
@@ -1349,6 +1387,34 @@ pub(crate) mod tests {
         let model = layout.pane_model();
         assert!(model.focused_is_session && model.can_split && !model.zoomed);
         assert_eq!(model.count, 2);
+    }
+
+    #[test]
+    fn an_adopted_pane_halves_the_largest_one_and_leaves_focus_alone() {
+        let shell = || PaneContent::Session(PaneLaunch { kind: LaunchKind::Shell, dir: "/src".into() });
+        let id = |n: usize| PaneId::parse(&format!("aaaaaa{}a", (b'a' + n as u8) as char)).unwrap();
+        let mut layout = Layout::project();
+        let main = layout.main_pane().unwrap().clone();
+        assert!(!layout.adopt(&id(0), PaneContent::Main), "a page keeps its one main pane");
+        assert!(layout.adopt(&id(0), shell()));
+        assert_eq!(layout.leaves(), [main.clone(), id(0)], "beside the main pane");
+        assert_eq!(layout.focused(), &main);
+        assert!(!layout.adopt(&id(0), shell()), "never twice");
+        // Equal halves: the main pane keeps its size, and a tall half stacks.
+        layout.zoom();
+        assert!(layout.adopt(&id(1), shell()));
+        assert_eq!(layout.leaves(), [main.clone(), id(0), id(1)]);
+        let Node::Split { axis: Axis::Row, children } = layout.root() else { panic!("{layout:?}") };
+        assert!(matches!(&children[1].node, Node::Split { axis: Axis::Column, .. }));
+        assert_eq!((layout.focused(), layout.zoomed()), (&main, Some(&main)));
+        for n in 2..MAX_PANES - 1 {
+            assert!(layout.adopt(&id(n), shell()));
+            layout.check().unwrap();
+        }
+        assert_eq!(layout.len(), MAX_PANES);
+        let full = layout.clone();
+        assert!(!layout.adopt(&PaneId::parse("zzzzzzzz").unwrap(), shell()));
+        assert_eq!(layout, full);
     }
 
     #[test]

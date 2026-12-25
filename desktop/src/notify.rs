@@ -368,6 +368,7 @@ mod tests {
             workspaces,
             reviews,
             board_loading: false,
+            board_failed: false,
             ..SidebarModel::skeleton("web")
         }
     }

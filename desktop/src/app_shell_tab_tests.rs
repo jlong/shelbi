@@ -30,6 +30,7 @@ use super::window_tests::{
     bounds_in, click_in, draw, fixture, open, read, right_click_in, shown, tabs_of, update, vcx, windows, Fixture,
 };
 use super::*;
+use crate::panes::PaneHome;
 use super::pane_tests::{FakePanes, State as PaneState};
 use crate::panes::store::Found;
 use shelbi_app::panes::LaunchKind;
@@ -110,7 +111,7 @@ fn setup(cx: &mut TestAppContext) -> (Fixture, Arc<FakeShells>) {
 /// clean exit then closes the pane, not a card).
 fn age(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) {
     update(cx, h, |w, _, cx| {
-        for s in w.panes.get_mut(id).unwrap().sessions.values_mut() {
+        for s in w.panes.get_mut(&PaneHome::shell(id)).unwrap().sessions.values_mut() {
             s.started = cx.background_executor().now() - std::time::Duration::from_secs(10);
         }
     });
@@ -134,7 +135,7 @@ fn drawn(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: Strin
 
 /// Shell tab `id`'s (first) pane's session phase.
 fn phase(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) -> SessionPhase {
-    read(cx, h, |w, cx| w.panes[id].sessions.values().next().expect("a pane").view.read(cx).phase())
+    read(cx, h, |w, cx| w.panes[&PaneHome::shell(id)].sessions.values().next().expect("a pane").view.read(cx).phase())
 }
 
 #[gpui::test]
@@ -448,8 +449,8 @@ fn a_shell_tab_splits_and_its_last_pane_closes_it(cx: &mut TestAppContext) {
     let first = shells.last_pane();
     let second = split_shell(cx, h);
     assert_ne!(first, second);
-    assert_eq!(read(cx, h, |w, _| w.panes[&id].layout().len()), 2);
-    assert!(read(cx, h, |w, _| w.panes[&id].layout().main_pane().is_none()), "no main pane");
+    assert_eq!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&id)].layout().len()), 2);
+    assert!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&id)].layout().main_pane().is_none()), "no main pane");
     assert_eq!(shells.panes.connects(&second), 1);
     // ⌘W closes the focused pane, then the tab with its last.
     vcx(cx, h).dispatch_action(CloseWindow);
@@ -460,7 +461,7 @@ fn a_shell_tab_splits_and_its_last_pane_closes_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(tabs_of(cx, h), ["alpha", "beta"]);
     assert_eq!(shells.ended(), 2);
-    assert!(read(cx, h, |w, _| !w.panes.contains_key(&id)), "its set went with it");
+    assert!(read(cx, h, |w, _| !w.panes.contains_key(&PaneHome::shell(&id))), "its set went with it");
 }
 
 #[gpui::test]
@@ -469,7 +470,7 @@ fn a_shell_tab_comes_back_after_quit(cx: &mut TestAppContext) {
     let (h, id) = with_shell(cx, &f);
     let first = shells.last_pane();
     let second = split_shell(cx, h);
-    let before = read(cx, h, |w, _| w.panes[&id].layout().save());
+    let before = read(cx, h, |w, _| w.panes[&PaneHome::shell(&id)].layout().save());
     // ⌘Q: the layouts are written with the window, nothing ends.
     update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
     let mut state = read(cx, h, |w, _| w.window_state.clone());
@@ -492,7 +493,7 @@ fn a_shell_tab_comes_back_after_quit(cx: &mut TestAppContext) {
     assert!(is_shell_tab(&back), "at its place: {tabs:?}");
     let tab = read(cx, h, |w, cx| w.tab_props(cx).into_iter().find(|t| t.name == back).unwrap());
     assert_eq!((tab.label.as_ref(), tab.shell), ("zsh", true));
-    assert_eq!(read(cx, h, |w, _| w.panes[&back].layout().save()), before, "its panes, as they were");
+    assert_eq!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&back)].layout().save()), before, "its panes, as they were");
     for pane in [&first, &second] {
         assert_eq!(shells.panes.spawned(pane), [true, false], "reattached, never started again");
         assert_eq!(shells.panes.connects(pane), 2);
@@ -531,7 +532,7 @@ fn a_shell_tab_comes_back_after_a_reboot(cx: &mut TestAppContext) {
     let (h, id) = with_shell(cx, &f);
     let first = shells.last_pane();
     let second = split_shell(cx, h);
-    let before = read(cx, h, |w, _| w.panes[&id].layout().save());
+    let before = read(cx, h, |w, _| w.panes[&PaneHome::shell(&id)].layout().save());
 
     // The shells `cd` somewhere; the window asks where they are.
     let went = TempDir::new("went");
@@ -560,12 +561,12 @@ fn a_shell_tab_comes_back_after_a_reboot(cx: &mut TestAppContext) {
     draw(cx, h);
     let back = shell_tab(cx, h);
     assert_eq!(tabs_of(cx, h), ["alpha", "beta", back.as_str()], "at its place");
-    assert_eq!(read(cx, h, |w, _| w.panes[&back].layout().save()), before, "its panes, as they were");
+    assert_eq!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&back)].layout().save()), before, "its panes, as they were");
     assert_eq!(shells.panes.spawned(&first), [true, true], "a fresh shell under its name");
     let fresh = shells.panes.linked().into_iter().rfind(|(p, _)| *p == first).unwrap().1;
     assert_eq!((fresh.kind, fresh.dir), (LaunchKind::Shell, went.0.clone()), "where it was last");
     assert_eq!(shells.panes.spawned(&second), [true, false], "reattached, never started again");
-    let ended = read(cx, h, |w, _| w.panes[&back].sessions.values().filter(|s| s.ended.is_some()).count());
+    let ended = read(cx, h, |w, _| w.panes[&PaneHome::shell(&back)].sessions.values().filter(|s| s.ended.is_some()).count());
     assert_eq!(ended, 0, "no card: both panes run");
     // The folders it knew are kept for the next save.
     let kept = read(cx, h, |w, _| w.saved_shell_tabs()[0].1.cwds.clone());

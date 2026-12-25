@@ -1,13 +1,13 @@
-//! Keeping a tab's layout and bringing its panes back (`Plans/split-panes.md`
+//! Keeping a page's layout and bringing its panes back (`Plans/split-panes.md`
 //! 2.4 and 2.5, `sp-desktop-restore`).
 //!
-//! - **Where**: a project tab's layout is the `desktop` section of the
-//!   project's `panes.json` (`shelbi_app::panes::store`), here or under
+//! - **Where**: a project tab's layouts, one per page, are in the project's
+//!   `panes.json` (`shelbi_app::panes::store`), here or under
 //!   `remote/<host>/` for a remote project. A shell tab has no project: its
 //!   layout is saved with the window (`WindowState::shell_tabs`).
 //! - **When**: [`SAVE_DELAY`](shelbi_app::panes::store::SAVE_DELAY) after
-//!   the last change (a burst of resizes is one write), before the tab moves
-//!   to another window or the window to another machine, and on quit.
+//!   the last change (a burst of resizes is one write), as its page or tab
+//!   leaves, and on quit.
 //! - **Restore**: each session pane's name is looked up first, off the UI
 //!   thread ([`look_for_session`]). A live session attaches with its replay;
 //!   a shell that exited cleanly while nobody watched closes; anything else
@@ -17,11 +17,12 @@
 //!   last was ([`outcome_in`], [`fresh_launch`]), so the tab comes back as
 //!   it was left.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use shelbi_app::panes::store::{self as layouts, Client, SavedLayout};
-use shelbi_app::panes::{self, LaunchKind, Layout, PaneLaunch, TabKind};
+use shelbi_app::panes::{self, LaunchKind, Layout, Page, PaneLaunch, TabKind};
 use shelbi_app::session::pane::EXIT_WAIT;
 use shelbi_app::session::{PaneEnded, PaneProbe};
 
@@ -163,14 +164,14 @@ impl Ended {
     }
 }
 
-/// `client`'s saved layout of the project whose layout file is `path`: one
-/// main pane for none or a bad one (kept as `panes.json.bad`, logged).
-pub fn load(path: &std::path::Path) -> Layout {
+/// The desktop's saved layouts of the project whose file is `path`, by page:
+/// none for a missing file or a bad one (kept as `panes.json.bad`, logged).
+pub fn load(path: &std::path::Path) -> BTreeMap<Page, Layout> {
     let loaded = layouts::load(path, Client::Desktop);
     if let Some(problem) = &loaded.problem {
-        tracing::warn!(%problem, "the panes' saved layout was set aside");
+        tracing::warn!(%problem, "some of the panes' saved layouts were set aside");
     }
-    loaded.layout
+    loaded.pages
 }
 
 impl PaneSet {
@@ -211,15 +212,16 @@ impl PaneSet {
         Some(current)
     }
 
-    /// Write a project tab's layout to its `panes.json` now, if it changed.
+    /// Write a page's layout to its project's `panes.json` now, if it
+    /// changed.
     pub(crate) fn write(&mut self) {
-        let Some(path) = self.path.clone() else {
+        let (Some(path), Some(page)) = (self.path.clone(), self.page.clone()) else {
             return;
         };
         if self.take_unsaved().is_none() {
             return;
         }
-        if let Err(error) = layouts::save(&path, Client::Desktop, &self.layout) {
+        if let Err(error) = layouts::save(&path, Client::Desktop, &[(&page, &self.layout)]) {
             tracing::warn!(%error, "couldn't save the panes' layout");
         }
     }

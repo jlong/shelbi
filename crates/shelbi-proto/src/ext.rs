@@ -121,6 +121,13 @@ pub struct InfoData {
     /// Whether the child is still running (always true while a session serves;
     /// a client learns of exit from the [`Exited`](crate::Exited) event).
     pub child_running: bool,
+    /// Whether the terminal's foreground process group is the child's own.
+    /// For a shell that is sitting at its prompt it is, and while a command
+    /// runs in front of it it isn't. `None` when the session can't tell (a
+    /// ConPTY has no foreground group) or is older than this field: a client
+    /// must not read that as "nothing runs".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_in_front: Option<bool>,
 }
 
 /// Deliver `text` as a paste. The session wraps it in bracketed-paste markers
@@ -454,6 +461,7 @@ mod tests {
             argv: vec!["claude".into()],
             cwd: "/tmp/wt".into(),
             child_running: true,
+            child_in_front: Some(true),
         }));
         roundtrip(ExtFrame::Paste(Paste {
             text: "hello\nworld".into(),

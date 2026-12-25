@@ -605,6 +605,7 @@ pub fn info_data(shared: &Shared) -> InfoData {
         argv: meta.argv.clone(),
         cwd: meta.cwd.to_string_lossy().into_owned(),
         child_running: true,
+        child_in_front: shared.live_dir.child_in_front(),
     }
 }
 

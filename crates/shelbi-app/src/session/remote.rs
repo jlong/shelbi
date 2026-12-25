@@ -75,7 +75,7 @@ use shelbi_proto::capability;
 
 use super::{
     discovery_name, no_live_session_error, starting_error, ConnectFailure, Connected, Connector,
-    GridSize, IdleInfo, SessionRef,
+    GridSize, IdleInfo, PaneActivity, SessionRef,
 };
 use crate::launch::link::{sign_in_refused, HostLink};
 use crate::panes::launch::LaunchRefused;
@@ -532,6 +532,20 @@ pub fn pane_menu_over(link: &dyn RelayLink, project: &str) -> Result<FarMenu, Re
     }
 }
 
+/// What pane `id`'s session of `project` on `link`'s machine is doing, asked
+/// over a session stream that never attaches, so any far Shelbi that has
+/// panes takes the question (one that can't answer it is
+/// [`PaneActivity::Unknown`]). Blocking.
+pub fn pane_activity_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> PaneActivity {
+    use shelbi_proto::SessionOpenError;
+    match pane_stream(link, project, &SessionRef::Pane(id.clone())) {
+        Ok(stream) => super::pane::ask_activity(move || Connection::connect(Box::new(stream), None, &[capability::INFO])),
+        // Exiting counts as over: its exit is written.
+        Err(PaneStreamError::Far(SessionOpenError::NoSession { .. })) => PaneActivity::Ended,
+        Err(_) => PaneActivity::Unknown,
+    }
+}
+
 /// Where a shell at `place` opens on `link`'s machine, in `project` there
 /// (`""` for none), and what its tab says. A far Shelbi from before remote
 /// shells is [`RemotePaneError::ShellsUnsupported`]. Blocking.
@@ -738,6 +752,12 @@ impl RemoteSessionConnector {
     pub fn place_shell(&self, project: &str, place: FarPlace) -> Result<PlacedShell, RemotePaneError> {
         let link = self.pane_channel()?;
         place_shell_over(&*link, project, place)
+    }
+
+    /// What pane `id`'s session of `project` there is doing
+    /// ([`pane_activity_over`]). Blocking.
+    pub fn pane_activity(&self, project: &str, id: &PaneId) -> PaneActivity {
+        self.pane_channel().map_or(PaneActivity::Unknown, |link| pane_activity_over(&*link, project, id))
     }
 
     /// End pane `id` of `project` there, whichever connector started it

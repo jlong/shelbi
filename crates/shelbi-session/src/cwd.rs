@@ -163,6 +163,14 @@ impl LiveDir {
         *self.reported.lock().unwrap() = Some(Reported { dir, pgrp });
     }
 
+    /// Whether the child itself holds the terminal's foreground: a shell at
+    /// its prompt does, one running a command doesn't. `None` when the
+    /// platform can't say.
+    pub fn child_in_front(&self) -> Option<bool> {
+        // The child leads its own session, so its group is its pid.
+        procinfo::foreground_pgrp(self.master_fd).map(|pgrp| pgrp == self.child_pid)
+    }
+
     /// The session's best answer for its live directory.
     pub fn current(&self) -> CwdData {
         let reported = self.reported.lock().unwrap().clone();

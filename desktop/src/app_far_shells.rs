@@ -33,7 +33,7 @@ use super::*;
 use crate::panes::far_ends::{self, FarEnd};
 use crate::panes::remote::RemotePanes;
 use crate::panes::set::{PaneMachine, PaneSession, PaneSet};
-use crate::panes::EndSession;
+use crate::panes::{EndSession, PaneHome};
 use crate::views::shell_tab::Waiting;
 use crate::window_state::SavedShellTab;
 
@@ -310,7 +310,7 @@ impl ShelbiWindow {
         let mut set = PaneSet::with_layout("", PaneMachine::Remote(far), layout);
         set.keep_in(None);
         set.cwds = saved.cwds.into_iter().collect();
-        self.adopt_panes(id, set, window, cx);
+        self.adopt_panes(&PaneHome::shell(id), set, window, cx);
         self.sync_shell_ends(window, cx);
         self.watch_pane_cwds(cx);
         if self.shows(id) {
@@ -321,18 +321,18 @@ impl ShelbiWindow {
     /// Pane `id`'s machine couldn't say whether its session runs: look
     /// again in a moment. Its machine screen, or the pane's Reattaching line,
     /// shows meanwhile.
-    pub(crate) fn look_again(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.panes.get_mut(tab) else {
+    pub(crate) fn look_again(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         set.restoring.insert(id.clone());
         let timer = cx.background_executor().timer(ASK_AGAIN);
-        let (tab, id) = (tab.to_string(), id.clone());
+        let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {
             timer.await;
             this.update_in(cx, |this, window, cx| {
-                if this.panes.get(&tab).is_some_and(|set| set.restoring.contains(&id)) {
-                    this.look_for_pane(&tab, &id, window, cx);
+                if this.panes.get(&at).is_some_and(|set| set.restoring.contains(&id)) {
+                    this.look_for_pane(&at, &id, window, cx);
                 }
             })
             .ok();
@@ -345,14 +345,14 @@ impl ShelbiWindow {
     /// ([`RemotePanes::folder`]).
     pub(crate) fn recreate_far_shell(
         &mut self,
-        tab: &str,
+        at: &PaneHome,
         id: &PaneId,
         far: RemotePanes,
         launch: PaneLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(set) = self.panes.get_mut(tab) else {
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         set.restoring.insert(id.clone());
@@ -362,15 +362,15 @@ impl ShelbiWindow {
         let work = cx
             .background_executor()
             .spawn(async move { far.folder(last.as_deref(), &opened_in) });
-        let (tab, id) = (tab.to_string(), id.clone());
+        let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let found = work.await;
             this.update_in(cx, |this, window, cx| {
                 if matches!(found, Err(RemotePaneError::Unreachable(_))) {
-                    this.look_again(&tab, &id, window, cx);
+                    this.look_again(&at, &id, window, cx);
                     return;
                 }
-                let waited = this.panes.get_mut(&tab).is_some_and(|set| set.restoring.remove(&id));
+                let waited = this.panes.get_mut(&at).is_some_and(|set| set.restoring.remove(&id));
                 if !waited {
                     // Closed meanwhile.
                     return;
@@ -381,8 +381,8 @@ impl ShelbiWindow {
                     Err(_) => cwd.unwrap_or(launch.dir),
                 };
                 let launch = PaneLaunch { kind: launch.kind, dir };
-                this.start_pane(&tab, &id, launch, true, None, window, cx);
-                if this.pane_tab_shown(&tab) {
+                this.start_pane(&at, &id, launch, true, None, window, cx);
+                if this.pane_home_shown(&at) {
                     this.keep_shell_focus(window, cx);
                 }
                 cx.notify();
@@ -401,7 +401,7 @@ impl ShelbiWindow {
     /// shows (their layout is in its `panes.json`).
     pub(crate) fn check_far_links(&mut self, window: &Window, cx: &mut Context<Self>) {
         let registry = self.registry.read(cx);
-        let stale: Vec<String> = self
+        let stale: HashSet<String> = self
             .panes
             .iter()
             .filter(|(_, set)| match &set.machine {
@@ -410,17 +410,17 @@ impl ShelbiWindow {
                     !registry.remote(&far.host).is_some_and(|held| Arc::ptr_eq(&held.link, &far.link))
                 }
             })
-            .map(|(id, _)| id.clone())
+            .map(|(at, _)| at.tab.clone())
             .collect();
         self.let_go_of_panes(stale, window, cx);
     }
 
-    fn let_go_of_panes(&mut self, tabs: Vec<String>, window: &Window, cx: &mut Context<Self>) {
+    fn let_go_of_panes(&mut self, tabs: HashSet<String>, window: &Window, cx: &mut Context<Self>) {
         for id in tabs {
             if !is_shell_tab(&id) {
                 // The shown project's go with its views (its window leaves,
                 // or its machine screen covers them).
-                if !self.pane_tab_shown(&id) {
+                if self.chooser || self.shown_id() != id {
                     self.release_tab_panes(&id, cx);
                 }
                 continue;
@@ -428,7 +428,7 @@ impl ShelbiWindow {
             let Some(saved) = self.saved_shell_tabs().into_iter().find(|(tab, _)| *tab == id).map(|(_, s)| s) else {
                 continue;
             };
-            if let Some(set) = self.panes.remove(&id) {
+            if let Some(set) = self.panes.remove(&PaneHome::shell(&id)) {
                 for s in set.sessions.values() {
                     s.view.update(cx, |v, cx| v.hide(cx));
                 }
@@ -447,10 +447,10 @@ impl ShelbiWindow {
         let there = self
             .panes
             .iter()
-            .filter(|(id, set)| {
-                is_shell_tab(id) && matches!(&set.machine, PaneMachine::Remote(far) if far.host == host)
+            .filter(|(at, set)| {
+                at.is_shell_tab() && matches!(&set.machine, PaneMachine::Remote(far) if far.host == host)
             })
-            .map(|(id, _)| id.clone())
+            .map(|(at, _)| at.tab.clone())
             .collect();
         self.let_go_of_panes(there, window, cx);
         self.registry
@@ -553,7 +553,7 @@ impl ShelbiWindow {
     pub(crate) fn shell_ends(&self) -> Vec<EndSession> {
         let mut ends: Vec<EndSession> = Vec::new();
         let mut unlinked = Vec::new();
-        for (_, set) in self.panes.iter().filter(|(tab, _)| is_shell_tab(tab)) {
+        for (_, set) in self.panes.iter().filter(|(at, _)| at.is_shell_tab()) {
             ends.extend(set.sessions.values().filter_map(|s| set.ending(s)).map(|e| e.end));
             unlinked.extend(set.far_unfound());
         }
@@ -575,7 +575,7 @@ impl ShelbiWindow {
     pub(crate) fn end_shell_tabs_on_quit(&mut self) {
         let mut far = Vec::new();
         let mut owed: Vec<FarEnd> = self.shells.values().flat_map(far_ends_of).collect();
-        for (_, set) in self.panes.iter().filter(|(tab, _)| is_shell_tab(tab)) {
+        for (_, set) in self.panes.iter().filter(|(at, _)| at.is_shell_tab()) {
             match &set.machine {
                 PaneMachine::Local => {
                     for s in set.sessions.values() {

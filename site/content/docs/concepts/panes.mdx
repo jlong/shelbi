@@ -1,20 +1,33 @@
 ---
 title: Split panes
 order: 13.7
-summary: "Split a tab into panes in the desktop app and the TUI, the way tmux, iTerm and Ghostty split a window. Each new pane runs a shell, your editor, a coding CLI or one of the project's agents, and every pane comes back attached after Shelbi quits and reopens."
+summary: "Split a page into panes in the desktop app and the TUI, the way tmux, iTerm and Ghostty split a window. Each new pane runs a shell, your editor, a coding CLI or one of the project's agents, and every pane comes back attached after Shelbi quits and reopens."
 ---
 
-A tab can be split into panes, in both the desktop app and the TUI. **Split
+A page can be split into panes, in both the desktop app and the TUI. **Split
 Right** puts a new pane beside the focused one and **Split Down** puts it
 below. Splits nest, so you can build any arrangement of rows and columns, up
-to 16 panes in a tab.
+to 16 panes on a page.
 
 A project tab keeps its own view (the orchestrator chat, the board, a
-workspace, a review, the docs or Settings) in one pane, the **main pane**.
-Navigation works there exactly as it does in a tab that isn't split. Every
+workspace, a review or the docs) in one pane, the **main pane**. Every
 other pane runs its own session on the [daemon](/docs/cli/daemon), so it
 keeps running while Shelbi is closed and reattaches when it opens again. In
 the desktop app a shell tab is a tab of panes too, with no main pane.
+
+## Each page has its own splits
+
+A split belongs to the page you opened it on: the Orchestrator, Issues, the
+Documentation, each workspace, each review, and every other item in the
+sidebar has a layout of its own. A shell split open beside the Orchestrator
+isn't there on Issues, and is back, still running, when you return to the
+Orchestrator, with the same sizes, focus and zoom. Moving around inside a page
+(another document, another issue) keeps its layout. Settings can't be split,
+and a shell tab has one layout.
+
+When a review is approved or rejected, or a workspace is removed, its page
+goes away. A shell sitting at its prompt closes with it. A pane that is still
+running something moves to the Orchestrator, and Shelbi says so.
 
 ## Splitting and the load menu
 
@@ -49,7 +62,7 @@ level opens a Shell, so a split is as quick as in tmux; in a submenu it goes
 back one level. A runner whose program isn't installed is dimmed, and so is an
 agent whose runner is missing. Picking one says why, and the menu stays open.
 
-If the menu closes some other way (a tab switch, say), the pane waits with
+If the menu closes some other way (going to another page, say), the pane waits with
 "Open a shell, editor, runner or agent". Click it or press Return to open the
 menu again.
 
@@ -142,7 +155,7 @@ while unfocused flashes its edge.
 
 ## Zoom and small windows
 
-**Zoom Pane** fills the tab with the focused pane and hides the others. In the
+**Zoom Pane** fills the page with the focused pane and hides the others. In the
 desktop app a chip at the pane's top right says "Zoomed · 3 panes"; click it,
 or zoom again, to put the layout back. The TUI marks a zoomed tab with `[Z 3]`
 on its bottom row.
@@ -167,9 +180,9 @@ can't be closed: zoom another pane to hide it.
 
 ## Quitting and reopening
 
-Each project keeps its layout in `panes.json` in its state directory, with a
+Each project keeps its pages' layouts in `panes.json` in its state directory, with a
 section for the desktop app and one for the TUI, so the two clients each keep
-their own arrangement. The layout is saved shortly after every change and
+their own arrangement. A layout is saved shortly after every change and
 when Shelbi quits.
 
 - **Quit Shelbi and reopen** (⌘Q in the desktop app, or leaving the TUI):
@@ -186,8 +199,8 @@ when Shelbi quits.
 - **A pane that can't be reattached** keeps trying for a few seconds, then
   says so, with **Try Again**, **Relaunch** and **Close Pane**. Shelbi never
   starts a second session for a pane while the first still holds its name.
-- **A pane that ended while its tab was hidden** closes or shows its card when
-  the tab shows again, by the same rules.
+- **A pane that ended while its page was hidden** closes or shows its card when
+  the page shows again, by the same rules.
 - If `panes.json` can't be read, the project opens with one pane, and the bad
   file is kept beside it as `panes.json.bad`.
 

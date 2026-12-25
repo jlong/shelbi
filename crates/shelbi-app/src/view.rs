@@ -65,6 +65,12 @@ pub struct SidebarModel {
     /// True on a cold process whose board hasn't loaded yet — drives the dim
     /// "Loading…" placeholder so the chrome paints instantly.
     pub board_loading: bool,
+    /// The last read of the board, or of the project it is in, failed: the
+    /// sections are empty because nobody knows what is in them. Not shown;
+    /// it keeps a failed read from passing for every workspace and review
+    /// having gone ([`SidebarModel::knows_its_rows`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub board_failed: bool,
     /// Machines the user has collapsed in the Workspaces tree (their workspace
     /// rows are hidden, the group header shows a count suffix).
     pub collapsed_machines: BTreeSet<String>,
@@ -831,6 +837,7 @@ impl SidebarModel {
             reviews: Vec::new(),
             config_error: None,
             board_loading: true,
+            board_failed: false,
             collapsed_machines: BTreeSet::new(),
             board_banner: None,
             daemon_version_line: None,
@@ -868,6 +875,12 @@ impl SidebarModel {
             Some(status) => format!("Orchestrator: {status}"),
             None => self.status_line.clone(),
         }
+    }
+
+    /// Whether the workspaces and reviews listed are all there are: the board
+    /// is read, and neither it nor the project's config failed to.
+    pub fn knows_its_rows(&self) -> bool {
+        !self.board_loading && !self.board_failed && self.config_error.is_none()
     }
 
     /// The pending (or failed) bump of review issue `task_id`, if any.
@@ -1055,6 +1068,7 @@ impl SidebarModel {
             reviews,
             config_error: None,
             board_loading: false,
+            board_failed: false,
             collapsed_machines: BTreeSet::new(),
             board_banner: None,
             daemon_version_line: None,

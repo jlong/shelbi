@@ -11,14 +11,26 @@
 //! { "version": 1,
 //!   "desktop": { "root": …, "panes": { "k3v7q2xa": { "kind": "shell", "dir": "/Users/j/src/api" } },
 //!                "focused": "k3v7q2xa", "zoomed": null },
-//!   "tui": { … } }
+//!   "desktop_pages": { "issues": { "root": … }, "review:fix-login": { "root": … } },
+//!   "tui": { … },
+//!   "tui_pages": { … } }
 //! ```
 //!
+//! A client has a layout per [`Page`]. The Orchestrator's is its own section
+//! (`desktop`, `tui`), where the one layout a project had before pages was
+//! kept, and the others are under `<client>_pages` by [`Page::key`]. So a
+//! file from before pages opens with its layout on the Orchestrator, and a
+//! Shelbi from before pages reads the Orchestrator's layout as the project's
+//! and carries the other pages along untouched (it keeps every field it
+//! doesn't know). That is why the version is still 1. A page this build
+//! doesn't have is carried along the same way. An unsplit page isn't saved.
+//!
 //! It is its own file, not part of the desktop's window files, so a bad one
-//! costs only that project's layout: it opens as one pane, the file is kept
-//! as `panes.json.bad`, and nothing else resets. Writes are atomic (a temp
-//! file, then a rename), and a client's write leaves the other client's
-//! section exactly as it found it.
+//! costs only that project's layouts: they open as one pane each, the file is
+//! kept as `panes.json.bad`, and nothing else resets. A bad page costs only
+//! that page. Writes are atomic (a temp file, then a rename), and a client's
+//! write leaves the other client's layouts, and its own other pages',
+//! exactly as it found them.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -30,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::layout::{Layout, LayoutError, Node, TabKind};
+use super::pages::Page;
 use super::{LaunchKind, PaneContent, PaneId, PaneLaunch, RunnerKey};
 use crate::source::ProjectKey;
 
@@ -42,7 +55,7 @@ pub const FILE_NAME: &str = "panes.json";
 /// How long after a layout change the clients wait to write it.
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 
-/// Which client's section of `panes.json`.
+/// Which client's layouts in `panes.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Client {
     Desktop,
@@ -54,6 +67,14 @@ impl Client {
         match self {
             Client::Desktop => "desktop",
             Client::Tui => "tui",
+        }
+    }
+
+    /// Where its layouts of the pages other than the Orchestrator are.
+    fn pages_key(self) -> &'static str {
+        match self {
+            Client::Desktop => "desktop_pages",
+            Client::Tui => "tui_pages",
         }
     }
 }
@@ -200,19 +221,50 @@ impl PanesFile {
         }
     }
 
-    /// `client`'s saved layout: `None` when it has none, an error when its
-    /// section doesn't read as one.
-    pub fn section(&self, client: Client) -> Option<Result<SavedLayout, String>> {
-        let raw = self.fields.get(client.key())?;
-        if raw.is_null() {
-            return None;
-        }
-        Some(SavedLayout::deserialize(raw).map_err(|e| e.to_string()))
+    /// `client`'s saved layouts, each an error when it doesn't read as one.
+    /// A page this build doesn't have is left out.
+    pub fn pages(&self, client: Client) -> BTreeMap<Page, Result<SavedLayout, String>> {
+        let own = self.fields.get(client.key()).map(|raw| (Page::Orchestrator, raw));
+        let others = self.fields.get(client.pages_key()).and_then(Value::as_object);
+        let others = others.into_iter().flatten().filter_map(|(key, raw)| match Page::parse(key)? {
+            // Its layout is the client's own section, never here.
+            Page::Orchestrator => None,
+            page => Some((page, raw)),
+        });
+        own.into_iter()
+            .chain(others)
+            .filter(|(_, raw)| !raw.is_null())
+            .map(|(page, raw)| (page, SavedLayout::deserialize(raw).map_err(|e| e.to_string())))
+            .collect()
     }
 
-    pub fn set_section(&mut self, client: Client, layout: &SavedLayout) {
-        let value = serde_json::to_value(layout).expect("a saved layout serializes");
-        self.fields.insert(client.key().into(), value);
+    /// Set `client`'s layout of `page`; `None` takes the page out.
+    pub fn set_page(&mut self, client: Client, page: &Page, layout: Option<&SavedLayout>) {
+        let value = layout.map(|l| serde_json::to_value(l).expect("a saved layout serializes"));
+        if *page == Page::Orchestrator {
+            match value {
+                Some(value) => self.fields.insert(client.key().into(), value),
+                None => self.fields.remove(client.key()),
+            };
+            return;
+        }
+        let key = client.pages_key();
+        if !self.fields.get(key).is_some_and(Value::is_object) {
+            if value.is_none() {
+                return;
+            }
+            self.fields.insert(key.into(), Value::Object(Map::new()));
+        }
+        let Some(Value::Object(pages)) = self.fields.get_mut(key) else {
+            return;
+        };
+        match value {
+            Some(value) => pages.insert(page.key(), value),
+            None => pages.remove(&page.key()),
+        };
+        if pages.is_empty() {
+            self.fields.remove(key);
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -235,68 +287,84 @@ pub fn bad_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// A project's layout as a client opens it.
-#[derive(Debug, Clone, PartialEq)]
+/// A project's layouts as a client opens them.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Loaded {
-    pub layout: Layout,
-    /// Why the saved layout wasn't used, when there was one and it was bad:
+    /// The layout of each page that has one saved. Any other page opens as
+    /// its main pane alone ([`Layout::project`]).
+    pub pages: BTreeMap<Page, Layout>,
+    /// Why a saved layout wasn't used, when there was one and it was bad:
     /// for the client's log. `None` for a good file or no file.
     pub problem: Option<String>,
 }
 
-/// `client`'s layout of the project whose layout file is `path`.
+impl Loaded {
+    /// The layout `page` opens with.
+    pub fn take(&mut self, page: &Page) -> Layout {
+        self.pages.remove(page).unwrap_or_else(Layout::project)
+    }
+}
+
+/// `client`'s layouts of the project whose layout file is `path`.
 ///
-/// No file, or no section for this client, is a project that was never
-/// split: its main pane alone. A bad file or section opens the same way,
-/// and is kept as `panes.json.bad`: a whole bad file is moved there (the
-/// next save starts a fresh one), a bad section is copied there (the other
-/// client's section stays in place).
+/// No file, or nothing in it for this client, is a project that was never
+/// split. A bad file opens the same way and a bad page opens unsplit, and
+/// the file is kept as `panes.json.bad`: a whole bad file is moved there (the
+/// next save starts a fresh one), one with a bad page is copied there (every
+/// other layout in it stays in place).
+///
+/// A pane is on one page: should a hand edit have it on two, it stays on the
+/// first and the other page counts as bad.
 pub fn load(path: &Path, client: Client) -> Loaded {
-    let fresh = |problem: Option<String>| Loaded {
-        layout: Layout::project(),
+    let nothing = |problem: Option<String>| Loaded {
         problem,
+        ..Loaded::default()
     };
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return fresh(None),
-        Err(e) => return fresh(Some(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return nothing(None),
+        Err(e) => return nothing(Some(format!("{}: {e}", path.display()))),
     };
     let file = match PanesFile::parse(&bytes) {
         Ok(file) => file,
         Err(problem) => {
             let _ = fs::rename(path, bad_path(path));
-            return fresh(Some(format!("{}: {problem}", path.display())));
+            return nothing(Some(format!("{}: {problem}", path.display())));
         }
     };
-    let restored = match file.section(client) {
-        None => return fresh(None),
-        Some(section) => section.and_then(|saved| {
-            saved
-                .restore(TabKind::Project)
-                .map_err(|e| e.to_string())
-        }),
-    };
-    match restored {
-        Ok(layout) => Loaded {
-            layout,
-            problem: None,
-        },
-        Err(why) => {
-            let _ = fs::copy(path, bad_path(path));
-            fresh(Some(format!(
-                "{}: the {} layout: {why}",
-                path.display(),
-                client.key()
-            )))
+    let mut pages: BTreeMap<Page, Layout> = BTreeMap::new();
+    let mut bad = Vec::new();
+    for (page, saved) in file.pages(client) {
+        let restored = saved.and_then(|saved| saved.restore(TabKind::Project).map_err(|e| e.to_string()));
+        let twice = |layout: &Layout| {
+            let on_another = |id: &PaneId| pages.values().any(|other| other.pane(id).is_some());
+            layout.panes().map(|(id, _)| id).find(|id| on_another(id)).cloned()
+        };
+        match restored {
+            Ok(layout) => match twice(&layout) {
+                Some(id) => bad.push(format!("the {} layout of {page}: {id} is on another page", client.key())),
+                None => {
+                    pages.insert(page, layout);
+                }
+            },
+            Err(why) => bad.push(format!("the {} layout of {page}: {why}", client.key())),
         }
+    }
+    if !bad.is_empty() {
+        let _ = fs::copy(path, bad_path(path));
+    }
+    Loaded {
+        pages,
+        problem: (!bad.is_empty()).then(|| format!("{}: {}", path.display(), bad.join("; "))),
     }
 }
 
-/// Save `client`'s `layout` of the project whose layout file is `path`,
-/// atomically, keeping the other client's section as it is. A file this
-/// build can't read is started over, except one from a newer Shelbi, which
-/// is left alone (an error).
-pub fn save(path: &Path, client: Client, layout: &Layout) -> shelbi_core::Result<()> {
+/// Save `client`'s layouts of `pages` of the project whose layout file is
+/// `path`, in one atomic write (a pane moving between two pages is never on
+/// neither), keeping every other layout in it as it is. An unsplit page is
+/// taken out. A file this build can't read is started over, except one from
+/// a newer Shelbi, which is left alone (an error).
+pub fn save(path: &Path, client: Client, pages: &[(&Page, &Layout)]) -> shelbi_core::Result<()> {
     let mut file = match fs::read(path) {
         Ok(bytes) => match PanesFile::parse(&bytes) {
             Ok(file) => file,
@@ -311,7 +379,10 @@ pub fn save(path: &Path, client: Client, layout: &Layout) -> shelbi_core::Result
         },
         Err(_) => PanesFile::default(),
     };
-    file.set_section(client, &layout.save());
+    for (page, layout) in pages {
+        let split = layout.len() > 1;
+        file.set_page(client, page, split.then(|| layout.save()).as_ref());
+    }
     shelbi_state::atomic_write(path, &file.to_bytes())
 }
 
@@ -432,15 +503,14 @@ mod tests {
         // Through the file, per client.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        save(&path, Client::Desktop, &layout).unwrap();
+        save(&path, Client::Desktop, &[(&Page::Orchestrator, &layout)]).unwrap();
         let loaded = load(&path, Client::Desktop);
         assert_eq!(loaded.problem, None);
-        assert_eq!(loaded.layout.save(), layout.save());
-        // The TUI has no section yet: one pane.
-        let tui = load(&path, Client::Tui);
-        assert_eq!(tui.problem, None);
-        assert_eq!(tui.layout.len(), 1);
-        assert!(tui.layout.focused_content().is_main());
+        assert_eq!(loaded.pages[&Page::Orchestrator].save(), layout.save());
+        // The TUI has none yet: one pane.
+        let mut tui = load(&path, Client::Tui);
+        assert_eq!(tui, Loaded::default());
+        assert!(tui.take(&Page::Orchestrator).focused_content().is_main());
 
         // A shell tab's layout restores only as a shell tab.
         assert!(saved.restore(TabKind::Shell).is_err());
@@ -457,12 +527,98 @@ mod tests {
             r#"{"version":1,"tui":{"future":true,"root":"aaaaaaaa"},"extra":[1,2]}"#,
         )
         .unwrap();
-        save(&path, Client::Desktop, &loaded_four_panes()).unwrap();
+        save(&path, Client::Desktop, &[(&Page::Orchestrator, &loaded_four_panes())]).unwrap();
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["tui"], serde_json::json!({ "future": true, "root": "aaaaaaaa" }));
         assert_eq!(value["extra"], serde_json::json!([1, 2]));
         assert_eq!(value["version"], 1);
         assert!(value["desktop"]["panes"].is_object());
+    }
+
+    /// Every pane id of `layout`, to tell two apart.
+    fn ids(layout: &Layout) -> Vec<PaneId> {
+        layout.leaves()
+    }
+
+    fn alpha() -> Page {
+        Page::Workspace("alpha".into())
+    }
+
+    fn review() -> Page {
+        Page::Review("fix-login".into())
+    }
+
+    #[test]
+    fn each_page_keeps_its_own_layout_and_a_save_leaves_the_others_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let (chat, issues, ws) = (loaded_four_panes(), loaded_four_panes(), loaded_four_panes());
+        save(&path, Client::Desktop, &[(&Page::Orchestrator, &chat), (&Page::Issues, &issues)]).unwrap();
+        save(&path, Client::Desktop, &[(&alpha(), &ws)]).unwrap();
+        save(&path, Client::Tui, &[(&Page::Issues, &loaded_four_panes())]).unwrap();
+        let loaded = load(&path, Client::Desktop);
+        assert_eq!(loaded.problem, None);
+        assert_eq!(loaded.pages.keys().cloned().collect::<Vec<_>>(), [Page::Orchestrator, Page::Issues, alpha()]);
+        assert_eq!(ids(&loaded.pages[&Page::Orchestrator]), ids(&chat));
+        assert_eq!(ids(&loaded.pages[&Page::Issues]), ids(&issues));
+        assert_eq!(ids(&loaded.pages[&alpha()]), ids(&ws));
+
+        // A page with no splits left goes from the file, and only it.
+        save(&path, Client::Desktop, &[(&Page::Issues, &Layout::project())]).unwrap();
+        let loaded = load(&path, Client::Desktop);
+        assert_eq!(loaded.pages.keys().cloned().collect::<Vec<_>>(), [Page::Orchestrator, alpha()]);
+        assert_eq!(load(&path, Client::Tui).pages.len(), 1, "the TUI's pages are its own");
+    }
+
+    #[test]
+    fn a_file_from_before_pages_opens_on_the_orchestrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        // As a Shelbi from before pages wrote it.
+        let old = loaded_four_panes();
+        let json = serde_json::json!({ "version": 1, "desktop": old.save(), "tui": null });
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let loaded = load(&path, Client::Desktop);
+        assert_eq!((loaded.problem, loaded.pages.len()), (None, 1));
+        assert_eq!(loaded.pages[&Page::Orchestrator].save(), old.save());
+        assert_eq!(load(&path, Client::Tui), Loaded::default());
+    }
+
+    /// What a Shelbi from before pages does with this one's file: it reads
+    /// version 1 and its own section as the project's one layout, and saves
+    /// by replacing that section in the map it parsed.
+    #[test]
+    fn a_shelbi_from_before_pages_keeps_every_page_it_cant_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let (chat, issues, ws) = (loaded_four_panes(), loaded_four_panes(), loaded_four_panes());
+        save(&path, Client::Desktop, &[(&Page::Orchestrator, &chat), (&Page::Issues, &issues), (&review(), &ws)]).unwrap();
+
+        let mut fields: Map<String, Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(fields["version"], 1);
+        let read = SavedLayout::deserialize(&fields["desktop"]).unwrap().restore(TabKind::Project).unwrap();
+        assert_eq!(read.save(), chat.save(), "the Orchestrator's layout, whole");
+        let changed = loaded_four_panes();
+        fields.insert("desktop".into(), serde_json::to_value(changed.save()).unwrap());
+        fs::write(&path, serde_json::to_vec_pretty(&fields).unwrap()).unwrap();
+
+        let back = load(&path, Client::Desktop);
+        assert_eq!(back.problem, None);
+        assert_eq!(back.pages[&Page::Orchestrator].save(), changed.save());
+        assert_eq!(ids(&back.pages[&Page::Issues]), ids(&issues));
+        assert_eq!(ids(&back.pages[&review()]), ids(&ws));
+    }
+
+    #[test]
+    fn a_page_from_a_later_shelbi_is_carried_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, r#"{"version":1,"desktop_pages":{"timeline":{"future":true}}}"#).unwrap();
+        assert_eq!(load(&path, Client::Desktop), Loaded::default());
+        save(&path, Client::Desktop, &[(&Page::Issues, &loaded_four_panes())]).unwrap();
+        save(&path, Client::Desktop, &[(&Page::Issues, &Layout::project())]).unwrap();
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["desktop_pages"], serde_json::json!({ "timeline": { "future": true } }));
     }
 
     #[test]
@@ -471,43 +627,54 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         let neighbour = dir.path().join("desktop-view.json");
         fs::write(&neighbour, b"{\"keep\":1}").unwrap();
+        let chat = Page::Orchestrator;
 
         // Not JSON at all.
         fs::write(&path, b"{\"version\":1, \"desktop\": {").unwrap();
         let loaded = load(&path, Client::Desktop);
-        assert_eq!(loaded.layout.len(), 1);
-        assert!(loaded.layout.focused_content().is_main());
+        assert!(loaded.pages.is_empty());
         assert!(loaded.problem.is_some());
         assert!(!path.exists(), "the bad file is moved aside");
         assert_eq!(fs::read(bad_path(&path)).unwrap(), b"{\"version\":1, \"desktop\": {");
         assert_eq!(fs::read(&neighbour).unwrap(), b"{\"keep\":1}", "nothing else resets");
         // The next save starts a fresh file.
-        save(&path, Client::Desktop, &Layout::project()).unwrap();
+        save(&path, Client::Desktop, &[(&chat, &loaded_four_panes())]).unwrap();
         assert_eq!(load(&path, Client::Desktop).problem, None);
 
         // A future version: set aside on load, and never overwritten.
         fs::write(&path, br#"{"version":9,"desktop":{}}"#).unwrap();
-        assert!(save(&path, Client::Desktop, &Layout::project()).is_err());
+        assert!(save(&path, Client::Desktop, &[(&chat, &Layout::project())]).is_err());
         assert_eq!(fs::read(&path).unwrap(), br#"{"version":9,"desktop":{}}"#);
         let loaded = load(&path, Client::Desktop);
-        assert_eq!(loaded.layout.len(), 1);
+        assert!(loaded.pages.is_empty());
         assert!(loaded.problem.unwrap().contains("version 9"));
         assert_eq!(fs::read(bad_path(&path)).unwrap(), br#"{"version":9,"desktop":{}}"#);
 
-        // One bad section: that client falls back, the file is copied
-        // aside, and the other client's layout still restores.
+        // One bad page: that page falls back, the file is copied aside, and
+        // every other layout in it still restores.
         let good = loaded_four_panes();
-        save(&path, Client::Tui, &good).unwrap();
+        save(&path, Client::Tui, &[(&chat, &good)]).unwrap();
+        save(&path, Client::Desktop, &[(&Page::Issues, &good)]).unwrap();
         let mut file = PanesFile::parse(&fs::read(&path).unwrap()).unwrap();
-        let mut broken = good.save();
+        let mut broken = loaded_four_panes().save();
         broken.focused = PaneId::parse("zzzzzzzz").unwrap();
-        file.set_section(Client::Desktop, &broken);
+        file.set_page(Client::Desktop, &chat, Some(&broken));
+        file.set_page(Client::Desktop, &alpha(), Some(&broken));
         fs::write(&path, file.to_bytes()).unwrap();
         let desktop = load(&path, Client::Desktop);
-        assert_eq!(desktop.layout.len(), 1);
-        assert!(desktop.problem.unwrap().contains("desktop"));
+        assert_eq!(desktop.pages.keys().collect::<Vec<_>>(), [&Page::Issues]);
+        let problem = desktop.problem.unwrap();
+        assert!(problem.contains("the Orchestrator") && problem.contains("workspace alpha"), "{problem}");
         assert_eq!(fs::read(bad_path(&path)).unwrap(), file.to_bytes());
-        assert_eq!(load(&path, Client::Tui).layout.save(), good.save());
+        assert_eq!(load(&path, Client::Tui).pages[&chat].save(), good.save());
+
+        // One pane on two pages: it shows on the first only.
+        file.set_page(Client::Desktop, &chat, Some(&good.save()));
+        file.set_page(Client::Desktop, &alpha(), None);
+        fs::write(&path, file.to_bytes()).unwrap();
+        let desktop = load(&path, Client::Desktop);
+        assert_eq!(desktop.pages.keys().collect::<Vec<_>>(), [&chat]);
+        assert!(desktop.problem.unwrap().contains("Issues"));
     }
 
     #[test]

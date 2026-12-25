@@ -116,6 +116,7 @@ fn sidebar_model_round_trips() {
         }],
         config_error: Some("bad yaml".into()),
         board_loading: true,
+        board_failed: false,
         collapsed_machines: BTreeSet::from(["devbox".to_string()]),
         board_banner: Some("board 12s".into()),
         daemon_version_line: Some("daemon 0.13.1".into()),

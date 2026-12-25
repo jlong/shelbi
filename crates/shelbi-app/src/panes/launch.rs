@@ -512,15 +512,24 @@ pub fn existing_dir(dir: &Path, checkout: Option<&Path>, home: &Path) -> Existin
     ExistingDir { dir: fallback.to_path_buf(), missing: Some(dir.to_path_buf()) }
 }
 
+/// What a session pane runs, in a word: `Shell`, `Claude Code`,
+/// `developer agent`.
+pub fn program_label(kind: &LaunchKind) -> String {
+    match kind {
+        LaunchKind::Shell => "Shell".to_string(),
+        LaunchKind::Editor => "Editor".to_string(),
+        LaunchKind::Runner(key) => runner_name(key),
+        LaunchKind::Agent(agent) => format!("{agent} agent"),
+    }
+}
+
 /// What a session pane was, for its ended card: `Shell in ~/src/api`,
 /// `Claude Code in ~/src/api`, `developer agent`.
 pub fn describe(launch: &PaneLaunch, home: &Path) -> String {
     let dir = crate::add_project_wizard::tilde(&launch.dir, Some(home));
     match &launch.kind {
-        LaunchKind::Shell => format!("Shell in {dir}"),
-        LaunchKind::Editor => format!("Editor in {dir}"),
-        LaunchKind::Runner(key) => format!("{} in {dir}", runner_name(key)),
-        LaunchKind::Agent(agent) => format!("{agent} agent"),
+        LaunchKind::Agent(_) => program_label(&launch.kind),
+        kind => format!("{} in {dir}", program_label(kind)),
     }
 }
 
@@ -532,13 +541,7 @@ pub fn spoken(content: &PaneContent, home: &Path, state: SpokenState) -> String 
         PaneContent::Main => vec!["Project view".to_string()],
         PaneContent::Choosing { .. } => vec!["New pane, choose what to run".to_string()],
         PaneContent::Session(launch) => {
-            let what = match &launch.kind {
-                LaunchKind::Shell => "Shell".to_string(),
-                LaunchKind::Editor => "Editor".to_string(),
-                LaunchKind::Runner(key) => runner_name(key),
-                LaunchKind::Agent(agent) => format!("{agent} agent"),
-            };
-            vec![what, crate::add_project_wizard::tilde(&launch.dir, Some(home))]
+            vec![program_label(&launch.kind), crate::add_project_wizard::tilde(&launch.dir, Some(home))]
         }
     };
     if state.ended {

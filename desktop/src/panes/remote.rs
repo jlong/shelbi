@@ -16,7 +16,7 @@ use shelbi_app::launch::HostLink;
 use shelbi_app::panes::remote::{FarPlace, FarProbe, PlacedShell};
 use shelbi_app::panes::{PaneId, PaneLaunch};
 use shelbi_app::session::remote::{RemotePaneConnector, RemotePaneError, RemoteSessionConnector};
-use shelbi_app::session::{self as app_session, ConnectFailure, GridSize, RetryPolicy, SessionRef};
+use shelbi_app::session::{self as app_session, ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_app::source::ProjectLink;
 use shelbi_term::Size;
 
@@ -95,6 +95,11 @@ impl RemotePanes {
             Err(RemotePaneError::Unreachable(_)) => Ok(Found::Unreachable),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    /// What pane `id`'s far session is doing. Blocking.
+    pub fn activity(&self, id: &PaneId) -> PaneActivity {
+        self.sessions.pane_activity(&self.project, id)
     }
 
     /// Pane `id`, as the list of what is left to end names it.

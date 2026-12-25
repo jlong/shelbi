@@ -6,17 +6,19 @@
 //! review, docs, settings), and every other pane runs a session of its own,
 //! named `<project>/pane/<id>`, in a [`SessionView`].
 //!
-//! - [`set::PaneSet`] is one tab's panes: the layout, each session pane's
-//!   view and how it ended, the load menu's facts, and the mouse's drag. The
-//!   window keeps one per tab, by tab id, across tab switches: a hidden
-//!   tab's views detach (their sessions keep running) and reattach when it
-//!   shows again.
+//! - [`set::PaneSet`] is one page's panes (an item of a project tab's
+//!   sidebar, [`shelbi_app::panes::Page`]) or one shell tab's: the layout,
+//!   each session pane's view and how it ended, the load menu's facts, and
+//!   the mouse's drag. The window keeps one per [`PaneHome`], across page and
+//!   tab switches: a hidden page's views detach (their sessions keep running)
+//!   and reattach when it shows again.
 //! - [`render`] draws a split tab: the solved layout's panes at their rects
 //!   over the measured area, the dividers and their grab areas, the
 //!   unfocused panes' click layer, the zoom chip and the squeezed band. A tab of
 //!   one pane draws exactly as before panes existed.
 //! - The window's half (`app_panes.rs`) runs the chords, the split → load
-//!   menu flow, focus, close and the pane sessions' events.
+//!   menu flow, focus, close and the pane sessions' events; `app_pane_pages.rs`
+//!   shows each page's panes and sees to those of a page that is gone.
 //!
 //! The sessions come from a [`PaneEnv`]: [`LivePaneEnv`] resolves the load
 //! menu's pick on the connect worker (`shelbi_app::panes::launch::resolve`)
@@ -24,8 +26,8 @@
 //! ([`TestPanes`]). A remote tab's panes run on its machine instead
 //! ([`remote::RemotePanes`], over the tab's relay link).
 //!
-//! [`store`] keeps the layouts (`sp-desktop-restore`): a project tab's in
-//! the `desktop` section of its `panes.json`, a shell tab's in the window's
+//! [`store`] keeps the layouts (`sp-desktop-restore`): a project tab's, page
+//! by page, in its `panes.json`, a shell tab's in the window's
 //! saved state, and brings each pane back on its session, or with a card
 //! saying how it ended.
 //!
@@ -48,10 +50,10 @@ use std::time::Duration;
 
 use gpui::App;
 use shelbi_app::panes::facts::MenuFacts;
-use shelbi_app::panes::{PaneId, PaneLaunch};
+use shelbi_app::panes::{Page, PaneId, PaneLaunch};
 #[cfg(not(test))]
 use shelbi_app::session::{self as app_session, Connector, PaneConnector};
-use shelbi_app::session::{ConnectFailure, GridSize, RetryPolicy, SessionRef};
+use shelbi_app::session::{ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_app::source::ProjectKey;
 #[cfg(not(test))]
 use shelbi_term::Size;
@@ -76,6 +78,37 @@ pub const BELL_FLASH: Duration = Duration::from_millis(300);
 
 /// One resize chord moves a divider by this share of its split (plan 2.1).
 pub const RESIZE_SHARE: f32 = 0.05;
+
+/// How long a pane's new session may take to be found under its name.
+pub const QUICK_START: Duration = Duration::from_secs(10);
+
+/// Where a set of panes belongs: a page of a project tab, or a shell tab.
+/// What a frame's handlers hold on to, so one from a page that no longer
+/// shows acts on that page, or on nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PaneHome {
+    /// The tab's id.
+    pub tab: String,
+    /// The page of a project tab; `None` for a shell tab, which has one
+    /// layout.
+    pub page: Option<Page>,
+}
+
+impl PaneHome {
+    /// Page `page` of project tab `tab`.
+    pub fn page(tab: &str, page: Page) -> Self {
+        PaneHome { tab: tab.to_string(), page: Some(page) }
+    }
+
+    /// Shell tab `tab`.
+    pub fn shell(tab: &str) -> Self {
+        PaneHome { tab: tab.to_string(), page: None }
+    }
+
+    pub fn is_shell_tab(&self) -> bool {
+        self.page.is_none()
+    }
+}
 
 /// The placeholder a pane still choosing shows (plan 9.1).
 pub const CHOOSING_TEXT: &str = "Open a shell, editor, runner or agent";
@@ -129,6 +162,9 @@ pub trait PaneEnv: Send + Sync {
     /// The attach-only look at pane `id`'s session (a restore asks before
     /// it attaches). Blocking: a directory scan.
     fn probe(&self, project: &str, id: &PaneId) -> Result<store::Found, String>;
+    /// What pane `id`'s session is doing, when its page is gone. Blocking: a
+    /// directory scan and one question to the session.
+    fn activity(&self, project: &str, id: &PaneId) -> PaneActivity;
     /// Where project `key`'s layouts are kept (`panes.json`); `None` keeps
     /// none.
     fn layout_path(&self, key: &ProjectKey) -> Option<PathBuf>;
@@ -191,6 +227,10 @@ impl PaneEnv for NoPanes {
 
     fn probe(&self, _: &str, _: &PaneId) -> Result<store::Found, String> {
         Err("a test runs no panes".into())
+    }
+
+    fn activity(&self, _: &str, _: &PaneId) -> PaneActivity {
+        PaneActivity::Unknown
     }
 
     fn layout_path(&self, _: &ProjectKey) -> Option<PathBuf> {
@@ -260,6 +300,13 @@ impl PaneEnv for LivePaneEnv {
     fn probe(&self, project: &str, id: &PaneId) -> Result<store::Found, String> {
         let root = shelbi_state::sessions_dir().map_err(|e| e.to_string())?;
         Ok(shelbi_app::session::probe_pane(&root, &app_session::pane_session_name(project, id)).into())
+    }
+
+    fn activity(&self, project: &str, id: &PaneId) -> PaneActivity {
+        match shelbi_state::sessions_dir() {
+            Ok(root) => app_session::pane_activity(&root, &app_session::pane_session_name(project, id)),
+            Err(_) => PaneActivity::Unknown,
+        }
     }
 
     fn layout_path(&self, key: &ProjectKey) -> Option<PathBuf> {

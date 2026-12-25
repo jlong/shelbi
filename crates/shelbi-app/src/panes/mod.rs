@@ -1,10 +1,11 @@
-//! Split panes: a tab's layout tree, shared by the desktop app and the TUI.
+//! Split panes: a page's layout tree, shared by the desktop app and the TUI.
 //!
-//! A tab (a project tab, or a desktop shell tab) is a tree of panes, as in
-//! tmux, iTerm or Zellij. **Split Right** puts a new pane beside the focused
-//! one and **Split Down** puts it below. A project tab's own view (chat,
-//! board, workspace, review, docs, settings) is one special pane in the tree,
-//! the **main pane**; every other pane runs its own daemon session.
+//! A page is a tree of panes, as in tmux, iTerm or Zellij. **Split Right**
+//! puts a new pane beside the focused one and **Split Down** puts it below. A
+//! project tab has a layout for each item of its sidebar ([`Page`]): the
+//! chat, the board, each workspace, each review. The item's own view is one
+//! special pane in its tree, the **main pane**; every other pane runs its own
+//! daemon session. A desktop shell tab has one layout and no main pane.
 //!
 //! This module is the toolkit-free model the two clients render
 //! (`Plans/split-panes.md`, section 2):
@@ -15,8 +16,10 @@
 //! - [`solve`]: where each pane and divider goes in an area, in points (the
 //!   desktop) or in whole cells (the TUI), with minimum sizes and the
 //!   squeezed fallback for a window too small for its layout.
-//! - [`store`]: [`SavedLayout`] and the per-project `panes.json` that keeps a
-//!   section per client.
+//! - [`pages`]: the page a layout belongs to ([`Page`]), when a page is gone,
+//!   and what becomes of its panes then.
+//! - [`store`]: [`SavedLayout`] and the per-project `panes.json` that keeps
+//!   each client's layout of each page.
 //! - [`launch`]: what a session pane runs ([`launch::resolve`]): the load
 //!   menu's Shell, Editor, Runner or Agent turned into a command, directory
 //!   and environment, with the installed checks the menu dims rows by.
@@ -43,6 +46,7 @@ pub mod launch;
 pub mod layout;
 pub mod remote;
 pub mod menu;
+pub mod pages;
 pub mod solve;
 pub mod store;
 
@@ -58,10 +62,11 @@ pub use layout::{
     Arranged, Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, Node,
     SplitDir, SplitRefused, Step, TabKind,
 };
+pub use pages::Page;
 pub use solve::{Divider, DividerPath, Metrics, Rect, Size, Solved, Unit, GAP_PT};
 pub use store::{Client, Loaded, PanesFile, SaveDebounce, SavedLayout, SavedPane};
 
-/// The most panes one tab holds (open question 10). Before this, the minimum
+/// The most panes one page (or shell tab) holds (open question 10). Before this, the minimum
 /// sizes refuse splits on most screens anyway; the cap protects the TUI's
 /// pump loop and the number of session connections.
 pub const MAX_PANES: usize = 16;
@@ -159,9 +164,9 @@ fn random_bits() -> u64 {
 /// What a pane shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneContent {
-    /// The tab's own view: the orchestrator chat, the board, a workspace, a
-    /// review, docs or settings. A project tab has exactly one; a shell tab
-    /// has none. It can't be closed.
+    /// The page's own view: the orchestrator chat, the board, a workspace, a
+    /// review or the docs. A project's page has exactly one; a shell tab has
+    /// none. It can't be closed.
     Main,
     /// Just split: the load menu hasn't been answered yet. `dir` is where
     /// what gets picked will start.

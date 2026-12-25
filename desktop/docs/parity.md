@@ -136,6 +136,13 @@ paths on every `cargo test`.
   in `keys.yaml`, shown beside each palette row; the desktop's are fixed app
   chords (⌘\\, ⌥⌘ arrows ...) with a Linux column of their own, shown on the
   menu items (its palette draws no key column).
+- **Split panes belong to a page** (`splits-per-page`): both clients keep a
+  layout for each item of the sidebar (`shelbi_app::panes::Page`), hide it
+  when another page shows and bring it back as it was, and follow the same
+  rules for a page that goes away. Settings has no splits in either. They
+  differ on a result issue: the desktop's result card is a page, with a layout
+  of its own, while the TUI draws the card over the page it was opened from,
+  whose splits stay.
 - **The focused region** (`focus-background`): the desktop puts the region
   that has the keyboard (the nav, the main area, or one pane of a split) on
   the `canvas` color and every other on `sidebar`, terminals' default
@@ -800,6 +807,7 @@ GitHub, an error), with why.
 | `reviews` | Ready / Queued for Review sections (`shell/sidebar.rs` `render_row`); palette review + approve/reject entries | Ready / Queued for review sections with their count badges, collapsible, below Workspaces (`views/sidebar.rs` `layout`, `render_row`); palette; Go > Reviews menu (`menus/tree.rs`); "Ready for review" notifications (`notify.rs` `observe_sidebar`); review view live server state (`app.rs` `update_review_row`) | ✓ |
 | `config_error` | red wrapped `! message` row under Workspaces (`shell/sidebar.rs` `render_row`, `config_error_lines`) | red `! message` row under Workspaces (`views/sidebar.rs` `render_row`); also gates review-closed reconcile (`app.rs` `update_review_row`) | not exercised: no config error |
 | `board_loading` | italic "Loading…" placeholder row (`shell/sidebar.rs` `render_row`) | italic "Loading…" placeholder row (`views/sidebar.rs` `render_row`); also suppresses notifications on a cold skeleton (`notify.rs` `observe_sidebar`) and the review-closed reconcile (`app.rs` `update_review_row`) | not exercised: too brief to see |
+| `board_failed` | not shown: it keeps a failed read from passing for every review and workspace having gone, which would close or move their split panes (`shell/panes.rs` `sweep`, via `SidebarModel::knows_its_rows`) | the same, not shown (`app_pane_pages.rs` `sweep_gone_pages`) | not exercised: no failed read |
 | `collapsed_machines` | machine group `▸`/`▾` glyph, `(N, M active)` suffix, hidden rows (via `rows()`, `shell/sidebar.rs` `render_row`); toggled in `shell/mod.rs` | same glyph, suffix and hidden rows (via `rows()`, `views/sidebar.rs` `row_text`); toggled in `app.rs` | not exercised: one machine |
 | `board_banner` | not shown in the sidebar; the board's status is the Issues title row's (see the board model's `banner`) | footer notes above the buttons, only when stale or cached with no daemon, in yellow; a warm board's age (`board 12s`) is dropped as a refresh timer (`views/sidebar.rs` `board_warning`, `render_footer`) | not exercised: never stale |
 | `daemon_version_line` | the Settings button's hover name beside the toolbar; above the toolbar only on a mismatch (`shell/sidebar.rs` `FooterButton::tooltip`, `render_footer`) | the Settings button's tooltip; in the footer notes only on a mismatch (`views/sidebar.rs` `render_footer`) | not exercised: the tooltip wasn't hovered |

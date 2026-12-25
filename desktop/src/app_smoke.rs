@@ -220,7 +220,7 @@ impl Harness {
                 .split(SplitDir::Right, "/src/alpha".into(), area, &Metrics::points(Size::new(200.0, 100.0)))
                 .unwrap();
             layout.load(&id, PaneLaunch { kind: LaunchKind::Shell, dir: "/src/alpha".into() }).unwrap();
-            let tab = w.pane_tab().expect("a project tab");
+            let tab = w.pane_home().expect("a project tab");
             w.panes.insert(tab, crate::panes::PaneSet::with_layout("alpha", crate::panes::set::PaneMachine::Local, layout));
         });
         self.draw();

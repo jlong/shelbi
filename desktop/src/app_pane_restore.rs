@@ -3,18 +3,19 @@
 //! its panes back on their sessions, shell tabs as tabs of panes, and what
 //! quitting leaves running.
 //!
-//! - **Project tabs**: the layout is the `desktop` section of the project's
-//!   `panes.json`. It opens the first time the tab shows in this window (at
-//!   launch, a tab switch, a tear-off into this window); each session pane's
-//!   name is then looked up off the UI thread and the pane attaches, closes
-//!   (a shell that exited cleanly while nobody watched) or keeps a card.
+//! - **Project tabs**: each page's layout is in the project's `panes.json`.
+//!   They all open the first time the tab shows in this window (at launch, a
+//!   tab switch, a tear-off into this window); each session pane's name is
+//!   then looked up off the UI thread and the pane attaches (when its page
+//!   shows), closes (a shell that exited cleanly while nobody watched) or
+//!   keeps a card.
 //! - **Shell tabs**: a layout with no main pane, saved with the window
 //!   (`WindowState::shell_tabs`) and rebuilt when the window is, with where
 //!   each pane's shell last was (asked every [`CWD_EVERY`], and on quit) and
 //!   whether it was the selected tab. A pane whose session is gone (a
 //!   reboot, a full quit) starts a fresh shell there (`restore-session`).
-//! - **Saving**: 500ms after the last change, as a tab leaves the window or
-//!   is hidden, and on quit.
+//! - **Saving**: 500ms after the last change, as a page is hidden or a tab
+//!   leaves the window, and on quit.
 //! - **Quitting** (⌘Q, Detach) ends no pane: every session keeps running
 //!   and reattaches at the next launch. Closing a shell tab ends its panes,
 //!   and so does closing a window while others stay open (its slot isn't
@@ -31,8 +32,7 @@ use shelbi_app::panes::{LaunchKind, Layout, PaneContent, PaneId, PaneLaunch, Tab
 use super::*;
 use crate::panes::set::{PaneMachine, PaneSet};
 use crate::panes::store::{self as pane_store, Outcome, Restored};
-use crate::panes::{self, SPLIT_INSET_X, SPLIT_INSET_Y};
-use crate::project_tabs::is_shell_tab;
+use crate::panes::{self, PaneHome, SPLIT_INSET_X, SPLIT_INSET_Y};
 use crate::views::session_view::{TERMINAL_INSET_X, TERMINAL_INSET_Y};
 use crate::views::shell_tab::{ShellTab, Waiting};
 use crate::window_state::SavedShellTab;
@@ -44,12 +44,12 @@ pub(crate) const CWD_EVERY: Duration = Duration::from_secs(5);
 /// background, or the last one as the app quits.
 pub(crate) const CWD_WAIT: Duration = Duration::from_millis(300);
 
-/// One pane asked where it is: its tab, its id, and the answer to come.
-type CwdAsk = (String, PaneId, Receiver<Option<PathBuf>>);
+/// One pane asked where it is: its shell tab, its id, and the answer to come.
+type CwdAsk = (PaneHome, PaneId, Receiver<Option<PathBuf>>);
 
 /// The answers that came within `wait`, all asks together: each pane's
 /// tab, id and directory. Blocking.
-fn collect_cwds(asks: Vec<CwdAsk>, wait: Duration) -> Vec<(String, PaneId, PathBuf)> {
+fn collect_cwds(asks: Vec<CwdAsk>, wait: Duration) -> Vec<(PaneHome, PaneId, PathBuf)> {
     let deadline = Instant::now() + wait;
     asks.into_iter()
         .filter_map(|(tab, id, rx)| {
@@ -74,23 +74,24 @@ impl PaneSet {
 impl ShelbiWindow {
     // ----- restore ---------------------------------------------------------------
 
-    /// The shown project tab's saved layout, opened the first time it shows
-    /// in this window: a tab whose layout was split gets its set back, and
-    /// its session panes are looked for. A tab never split stays as it was
-    /// (no set until its first split).
+    /// The shown project tab's saved layouts, opened the first time it shows
+    /// in this window: every page whose layout was split gets its set back,
+    /// shown or not, and its session panes are looked for, so work on the
+    /// whole tab covers them all and a page that is gone is noticed. A page
+    /// never split stays as it was (no set until its first split).
     pub(crate) fn restore_shown_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.chooser {
             return;
         }
         let tab = self.shown_id();
-        if self.panes.contains_key(&tab) || !self.panes_checked.insert(tab.clone()) {
+        if !self.panes_checked.insert(tab.clone()) {
             return;
         }
         let Some(path) = panes::env(cx).layout_path(self.project_handle.key()) else {
             return;
         };
-        let layout = pane_store::load(&path);
-        if layout.len() <= 1 {
+        let pages = pane_store::load(&path);
+        if pages.is_empty() {
             return;
         }
         let Some(machine) = self.pane_machine() else {
@@ -99,14 +100,24 @@ impl ShelbiWindow {
             return;
         };
         let project = self.project_handle.name().to_string();
-        let mut set = PaneSet::with_layout(&project, machine, layout);
-        set.keep_in(Some(path));
-        self.adopt_panes(&tab, set, window, cx);
+        let shown = self.pane_home();
+        for (page, layout) in pages {
+            let at = PaneHome::page(&tab, page);
+            // Split since, before this read.
+            if layout.len() <= 1 || self.panes.contains_key(&at) {
+                continue;
+            }
+            let mut set = PaneSet::with_layout(&project, machine.clone(), layout);
+            set.page = at.page.clone();
+            set.keep_in(Some(path.clone()));
+            set.visible = shown.as_ref() == Some(&at);
+            self.adopt_panes(&at, set, window, cx);
+        }
     }
 
-    /// Make `set` tab `tab`'s, its choosing panes waiting for their menu and
+    /// Make `set` the panes `at`, its choosing panes waiting for their menu and
     /// its session panes looked for.
-    pub(crate) fn adopt_panes(&mut self, tab: &str, mut set: PaneSet, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn adopt_panes(&mut self, at: &PaneHome, mut set: PaneSet, window: &mut Window, cx: &mut Context<Self>) {
         let choosing: Vec<PaneId> = set
             .layout
             .panes()
@@ -116,16 +127,16 @@ impl ShelbiWindow {
         for id in choosing {
             set.choosing.insert(id, cx.focus_handle());
         }
-        self.panes.insert(tab.to_string(), set);
-        self.look_for_sessions(tab, window, cx);
+        self.panes.insert(at.clone(), set);
+        self.look_for_sessions(at, window, cx);
         cx.notify();
     }
 
-    /// Look for each of tab `tab`'s session panes' sessions, off the UI
+    /// Look for the session of each session pane `at`, off the UI
     /// thread; each pane attaches, closes or keeps a card as its answer
     /// comes back ([`Self::pane_restored`]).
-    fn look_for_sessions(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.panes.get(tab) else {
+    fn look_for_sessions(&mut self, at: &PaneHome, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.panes.get(at) else {
             return;
         };
         let ids: Vec<PaneId> = set
@@ -135,14 +146,14 @@ impl ShelbiWindow {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            self.look_for_pane(tab, &id, window, cx);
+            self.look_for_pane(at, &id, window, cx);
         }
     }
 
     /// Look for restored pane `id`'s session, off the UI thread.
-    pub(crate) fn look_for_pane(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn look_for_pane(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let env = panes::env(cx);
-        let Some(set) = self.panes.get_mut(tab) else {
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         set.restoring.insert(id.clone());
@@ -155,18 +166,18 @@ impl ShelbiWindow {
                 PaneMachine::Remote(far) => far.probe(&look),
             })
         });
-        let (tab, id) = (tab.to_string(), id.clone());
+        let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let restored = work.await;
-            this.update_in(cx, |this, window, cx| this.pane_restored(&tab, &id, restored, window, cx))
+            this.update_in(cx, |this, window, cx| this.pane_restored(&at, &id, restored, window, cx))
                 .ok();
         })
         .detach();
     }
 
     /// Restored pane `id` found `restored` under its name (plan 2.5).
-    fn pane_restored(&mut self, tab: &str, id: &PaneId, restored: Restored, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.panes.get_mut(tab) else {
+    fn pane_restored(&mut self, at: &PaneHome, id: &PaneId, restored: Restored, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         if !set.restoring.remove(id) || set.sessions.contains_key(id) {
@@ -179,39 +190,46 @@ impl ShelbiWindow {
         let cwd = set.cwds.get(id).cloned();
         let machine = set.machine.clone();
         if set.is_shell_tab() && matches!(restored, Restored::Unreachable) {
-            self.look_again(tab, id, window, cx);
+            self.look_again(at, id, window, cx);
             return;
         }
         match pane_store::outcome_in(set.layout.tab(), &launch, restored) {
-            Outcome::Attach => self.start_pane(tab, id, launch, false, None, window, cx),
-            Outcome::Close => self.pane_close(tab, id, window, cx),
-            Outcome::Card(ended) => self.start_pane(tab, id, launch, false, Some(ended), window, cx),
+            Outcome::Attach => self.start_pane(at, id, launch, false, None, window, cx),
+            Outcome::Close => self.pane_close(at, id, window, cx),
+            Outcome::Card(ended) => self.start_pane(at, id, launch, false, Some(ended), window, cx),
             // A shell tab's shell whose session is gone: a fresh one where
             // it last was (`restore-session`).
             Outcome::Recreate => match machine {
                 PaneMachine::Local => {
                     let home = shelbi_core::home_dir();
                     let fresh = pane_store::fresh_launch(&launch, cwd.as_deref(), home.as_deref());
-                    self.start_pane(tab, id, fresh, true, None, window, cx);
+                    self.start_pane(at, id, fresh, true, None, window, cx);
                 }
-                PaneMachine::Remote(far) => self.recreate_far_shell(tab, id, far, launch, window, cx),
+                PaneMachine::Remote(far) => self.recreate_far_shell(at, id, far, launch, window, cx),
             },
         }
+        // Its page may be one that is gone, waiting for the last answer.
+        if self.panes.get(at).is_some_and(|set| set.restoring.is_empty()) {
+            self.sweep_gone_pages(window, cx);
+        }
         // The pane that has focus takes the keyboard as it comes up.
-        let focused = self.panes.get(tab).is_some_and(|s| s.layout.focused() == id);
-        if focused && self.pane_tab_shown(tab) && self.client.focus() == Focus::Main && self.overlay.is_none() {
+        let focused = self.panes.get(at).is_some_and(|s| s.layout.focused() == id);
+        if focused && self.pane_home_shown(at) && self.client.focus() == Focus::Main && self.overlay.is_none() {
             self.focus_main_view(window, cx);
         }
         cx.notify();
     }
 
     /// Tab `tab` is moving to another window (a drag, a tear-off, Move to
-    /// Window): its layout is written for that window to read, and its
-    /// views here let go of their sessions, which keep running
-    /// (`a_torn_off_tab_keeps_its_panes`).
+    /// Window) or closing: the layouts of all its pages are written for that
+    /// window to read, and its views here let go of their sessions, which
+    /// keep running (`a_torn_off_tab_keeps_its_panes`).
     pub(crate) fn release_tab_panes(&mut self, tab: &str, cx: &mut Context<Self>) {
         self.panes_checked.remove(tab);
-        if let Some(mut set) = self.panes.remove(tab) {
+        if self.panes_at.as_ref().is_some_and(|at| at.tab == tab) {
+            self.panes_at = None;
+        }
+        for (_, mut set) in self.panes.extract_if(|at, _| at.tab == tab) {
             set.write();
             for s in set.sessions.values() {
                 s.view.update(cx, |v, cx| v.hide(cx));
@@ -227,12 +245,12 @@ impl ShelbiWindow {
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         let mut shells_due = false;
-        for (tab, set) in self.panes.iter_mut() {
+        for (at, set) in self.panes.iter_mut() {
             let Some(due) = set.note_changes(now) else {
                 continue;
             };
             if set.save_is_due(now) {
-                if is_shell_tab(tab) {
+                if at.is_shell_tab() {
                     shells_due = true;
                 } else {
                     set.write();
@@ -274,8 +292,8 @@ impl ShelbiWindow {
             self.flush_pane_saves(cx);
             return;
         }
-        for (tab, set) in self.panes.iter_mut() {
-            if !is_shell_tab(tab) {
+        for (at, set) in self.panes.iter_mut() {
+            if !at.is_shell_tab() {
                 set.write();
             }
         }
@@ -286,8 +304,8 @@ impl ShelbiWindow {
     /// Write every layout with a change now (quitting, a tab leaving), the
     /// shell tabs' into the window's state.
     pub(crate) fn flush_pane_saves(&mut self, cx: &mut Context<Self>) {
-        for (tab, set) in self.panes.iter_mut() {
-            if !is_shell_tab(tab) {
+        for (at, set) in self.panes.iter_mut() {
+            if !at.is_shell_tab() {
                 set.write();
             }
         }
@@ -308,7 +326,7 @@ impl ShelbiWindow {
                 let Some(tab) = self.shells.get(id) else {
                     continue;
                 };
-                let (layout, cwds) = match (self.panes.get(id), tab.waits_for()) {
+                let (layout, cwds) = match (self.panes.get(&PaneHome::shell(id)), tab.waits_for()) {
                     (Some(set), _) => {
                         let cwds = set
                             .cwds
@@ -347,8 +365,8 @@ impl ShelbiWindow {
 
     /// Save the shell tabs with the window's state, if they changed.
     pub(crate) fn save_shell_tabs(&mut self, cx: &mut Context<Self>) {
-        for (tab, set) in self.panes.iter_mut() {
-            if is_shell_tab(tab) {
+        for (at, set) in self.panes.iter_mut() {
+            if at.is_shell_tab() {
                 set.take_unsaved();
             }
         }
@@ -379,8 +397,9 @@ impl ShelbiWindow {
         let first = layout.focused().clone();
         let mut set = PaneSet::with_layout("", machine, layout);
         set.keep_in(None);
-        self.panes.insert(id.to_string(), set);
-        self.start_pane(id, &first, launch, true, None, window, cx);
+        let at = PaneHome::shell(id);
+        self.panes.insert(at.clone(), set);
+        self.start_pane(&at, &first, launch, true, None, window, cx);
         self.save_shell_tabs(cx);
         self.watch_pane_cwds(cx);
     }
@@ -432,7 +451,7 @@ impl ShelbiWindow {
             set.keep_in(None);
             set.cwds = tab.cwds.into_iter().collect();
             self.shells.insert(id.clone(), ShellTab::labelled(tab.label));
-            self.adopt_panes(&id, set, window, cx);
+            self.adopt_panes(&PaneHome::shell(&id), set, window, cx);
         }
         self.shells_restored = true;
         self.save_shell_tabs(cx);
@@ -487,13 +506,13 @@ impl ShelbiWindow {
     /// come on the receivers.
     fn ask_pane_cwds(&self, cx: &App) -> Vec<CwdAsk> {
         let mut asks = Vec::new();
-        for (tab, set) in self.panes.iter().filter(|(tab, _)| is_shell_tab(tab)) {
+        for (at, set) in self.panes.iter().filter(|(at, _)| at.is_shell_tab()) {
             for (id, s) in &set.sessions {
                 if s.ended.is_some() || s.launch.kind != LaunchKind::Shell {
                     continue;
                 }
                 if let Some(rx) = s.view.read(cx).ask_cwd(cx) {
-                    asks.push((tab.clone(), id.clone(), rx));
+                    asks.push((at.clone(), id.clone(), rx));
                 }
             }
         }
@@ -502,7 +521,7 @@ impl ShelbiWindow {
 
     /// Where the shell tabs' shells said they are: kept, and saved with the
     /// window when any moved.
-    pub(crate) fn note_pane_cwds(&mut self, answers: Vec<(String, PaneId, PathBuf)>, cx: &mut Context<Self>) {
+    pub(crate) fn note_pane_cwds(&mut self, answers: Vec<(PaneHome, PaneId, PathBuf)>, cx: &mut Context<Self>) {
         let mut moved = false;
         for (tab, id, dir) in answers {
             let Some(set) = self.panes.get_mut(&tab) else {
@@ -533,7 +552,7 @@ impl ShelbiWindow {
     /// End every pane of shell tab `id` (its tab is closing) and let its set
     /// go.
     pub(crate) fn end_shell_tab_panes(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (tab, set) = (self.shells.remove(id), self.panes.remove(id));
+        let (tab, set) = (self.shells.remove(id), self.panes.remove(&PaneHome::shell(id)));
         self.end_shell_tab(tab, set, cx);
         self.sync_shell_ends(window, cx);
         self.save_shell_tabs(cx);

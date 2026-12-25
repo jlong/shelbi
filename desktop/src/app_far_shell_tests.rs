@@ -25,6 +25,7 @@ use super::remote_tests::reach;
 use super::rename_tests::{double_click, editing, keys, label};
 use super::window_tests::{bounds_in, draw, frame, open_at, read, tabs_of, tearoff_fixture, update, vcx, windows, Fixture};
 use super::*;
+use crate::panes::PaneHome;
 use crate::machine_registry::REMOTE_WATCH;
 use crate::panes::far_ends::FarEnd;
 use crate::panes::TestPanes;
@@ -100,9 +101,18 @@ fn shell_tabs(cx: &mut TestAppContext, h: Win) -> Vec<String> {
     tabs_of(cx, h).into_iter().filter(|t| is_shell_tab(t)).collect()
 }
 
+/// Where tab `id`'s panes are: a shell tab's own, or the shown page's of a
+/// project tab.
+fn home(w: &ShelbiWindow, id: &str) -> PaneHome {
+    match is_shell_tab(id) {
+        true => PaneHome::shell(id),
+        false => w.pane_home().filter(|at| at.tab == id).expect("the project shows"),
+    }
+}
+
 /// The first card one of tab `id`'s panes shows, saying how it ended.
 fn card(cx: &mut TestAppContext, h: Win, id: &str) -> Option<String> {
-    read(cx, h, |w, _| w.panes.get(id)?.sessions.values().find_map(|s| s.ended.as_ref().map(|e| e.how.clone())))
+    read(cx, h, |w, _| w.panes.get(&home(w, id))?.sessions.values().find_map(|s| s.ended.as_ref().map(|e| e.how.clone())))
 }
 
 /// The phase of each of tab `id`'s panes, in pane order. A pane that shows a
@@ -115,7 +125,7 @@ fn phases(cx: &mut TestAppContext, h: Win, id: &str) -> Vec<SessionPhase> {
     }
     read(cx, h, |w, cx| {
         w.panes
-            .get(id)
+            .get(&home(w, id))
             .map(|set| {
                 let ids: Vec<PaneId> = set.layout().panes().map(|(id, _)| id.clone()).collect();
                 ids.iter().filter_map(|id| set.sessions.get(id)).map(|s| s.view.read(cx).phase()).collect()
@@ -247,7 +257,7 @@ fn open_shell_on_a_remotes_new_tab_opens_there(cx: &mut TestAppContext) {
     let focused = update(cx, h, |w, window, cx| w.focused_pane_target(cx).is_some_and(|f| f.is_focused(window)));
     assert!(focused, "with the keyboard");
     // Its files are the far machine's: a drop goes there, a path opens there.
-    let far_files = read(cx, h, |w, _| match &w.panes[&id].machine {
+    let far_files = read(cx, h, |w, _| match &w.panes[&PaneHome::shell(&id)].machine {
         crate::panes::set::PaneMachine::Remote(far) => far.files.key().host().map(str::to_string),
         crate::panes::set::PaneMachine::Local => None,
     });
@@ -366,7 +376,7 @@ fn a_far_shell_tab_renames_reorders_exits_and_closes_like_a_local_one(cx: &mut T
     // The other one's shell exits (here `cat`, at the end of its input),
     // well after it started: its tab goes by itself.
     update(cx, h, |w, _, cx| {
-        for s in w.panes.get_mut(&first).unwrap().sessions.values_mut() {
+        for s in w.panes.get_mut(&PaneHome::shell(&first)).unwrap().sessions.values_mut() {
             s.started = cx.background_executor().now() - Duration::from_secs(10);
         }
     });
@@ -422,15 +432,27 @@ fn a_remote_projects_split_starts_in_the_folder_the_main_pane_shows(cx: &mut Tes
     assert_eq!(rig.panes().dirs(), [PathBuf::from(FAR_CHECKOUT)]);
 
     // On workspace alpha.
-    update(cx, h, |w, _, cx| {
-        w.focus_main_pane();
+    let first = read(cx, h, |w, _| w.client.view().clone());
+    update(cx, h, |w, window, cx| {
         w.client.set_view(View::Session("alpha".into()));
+        w.focus_main_view(window, cx);
         cx.notify();
     });
     draw(cx, h);
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "a page of its own, there too");
     split(cx, h, PaneCommand::SplitDown);
-    live(cx, h, &tab, 2);
+    live(cx, h, &tab, 1);
     assert_eq!(rig.panes().dirs()[1], PathBuf::from(format!("{FAR_CHECKOUT}/.shelbi/wt/alpha")));
+
+    // Back on the first page: its pane, attached again to the same session.
+    let names = rig.panes().names();
+    update(cx, h, |w, _, cx| {
+        w.client.set_view(first);
+        cx.notify();
+    });
+    live(cx, h, &tab, 1);
+    assert_eq!(rig.panes().names(), names, "none started again");
+    assert_eq!(rig.panes().running(), names, "and both run on");
     rig.nothing_here();
 }
 
@@ -699,8 +721,8 @@ fn a_far_shell_whose_session_is_gone_starts_afresh_there(cx: &mut TestAppContext
     let name = rig.panes().names()[0].clone();
     let was = PathBuf::from("/srv/notes");
     update(cx, h, |w, _, cx| {
-        let pane = w.panes[&id].layout().focused().clone();
-        w.note_pane_cwds(vec![(id.clone(), pane, PathBuf::from("/srv/notes"))], cx)
+        let pane = w.panes[&PaneHome::shell(&id)].layout().focused().clone();
+        w.note_pane_cwds(vec![(PaneHome::shell(&id), pane, PathBuf::from("/srv/notes"))], cx)
     });
     let saved = {
         // As the last round of asking left it.
