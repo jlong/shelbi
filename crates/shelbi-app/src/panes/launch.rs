@@ -204,6 +204,9 @@ pub enum LaunchRefused {
     UnknownRunner(String),
     /// The agent's instructions or manifest couldn't be read.
     Agent { agent: String, error: String },
+    /// A shell that runs on another of the project's machines, asked of this
+    /// one.
+    Elsewhere(String),
 }
 
 impl fmt::Display for LaunchRefused {
@@ -214,6 +217,7 @@ impl fmt::Display for LaunchRefused {
             LaunchRefused::Orchestrator => f.write_str("The orchestrator can't run in a pane."),
             LaunchRefused::UnknownRunner(name) => write!(f, "This project has no runner named {name}."),
             LaunchRefused::Agent { agent, error } => write!(f, "Couldn't read the {agent} agent: {error}"),
+            LaunchRefused::Elsewhere(machine) => write!(f, "This shell runs on {machine}, not here."),
         }
     }
 }
@@ -232,7 +236,11 @@ pub fn resolve(env: &LaunchEnv, pane: &PaneId, launch: &PaneLaunch) -> Result<Re
     let mut files = Vec::new();
 
     let argv = match &launch.kind {
-        LaunchKind::Shell => env.shell_argv.clone(),
+        // Another machine's shell is never this machine's to start.
+        LaunchKind::WorkspaceShell(shell) if shell.machine.is_some() => {
+            return Err(LaunchRefused::Elsewhere(shell.machine.clone().unwrap_or_default()))
+        }
+        LaunchKind::Shell | LaunchKind::WorkspaceShell(_) => env.shell_argv.clone(),
         LaunchKind::Editor => {
             let plan = editor_plan(env.editor_setting.as_ref(), env.editor_env.as_deref());
             let program = program_of(&plan.command);
@@ -516,7 +524,7 @@ pub fn existing_dir(dir: &Path, checkout: Option<&Path>, home: &Path) -> Existin
 /// `developer agent`.
 pub fn program_label(kind: &LaunchKind) -> String {
     match kind {
-        LaunchKind::Shell => "Shell".to_string(),
+        LaunchKind::Shell | LaunchKind::WorkspaceShell(_) => "Shell".to_string(),
         LaunchKind::Editor => "Editor".to_string(),
         LaunchKind::Runner(key) => runner_name(key),
         LaunchKind::Agent(agent) => format!("{agent} agent"),
@@ -526,10 +534,19 @@ pub fn program_label(kind: &LaunchKind) -> String {
 /// What a session pane was, for its ended card: `Shell in ~/src/api`,
 /// `Claude Code in ~/src/api`, `developer agent`.
 pub fn describe(launch: &PaneLaunch, home: &Path) -> String {
-    let dir = crate::add_project_wizard::tilde(&launch.dir, Some(home));
     match &launch.kind {
         LaunchKind::Agent(_) => program_label(&launch.kind),
-        kind => format!("{} in {dir}", program_label(kind)),
+        kind => format!("{} in {}", program_label(kind), place_label(launch, home)),
+    }
+}
+
+/// Where a session pane runs: its folder (`~/src/api`), and its machine when
+/// that isn't the tab's (`/srv/api on mac2`). `home` is the tab's machine's,
+/// so it shortens no other machine's folder.
+fn place_label(launch: &PaneLaunch, home: &Path) -> String {
+    match launch.kind.machine() {
+        Some(machine) => format!("{} on {machine}", launch.dir.display()),
+        None => crate::add_project_wizard::tilde(&launch.dir, Some(home)),
     }
 }
 
@@ -541,7 +558,7 @@ pub fn spoken(content: &PaneContent, home: &Path, state: SpokenState) -> String 
         PaneContent::Main => vec!["Project view".to_string()],
         PaneContent::Choosing { .. } => vec!["New pane, choose what to run".to_string()],
         PaneContent::Session(launch) => {
-            vec![program_label(&launch.kind), crate::add_project_wizard::tilde(&launch.dir, Some(home))]
+            vec![program_label(&launch.kind), place_label(launch, home)]
         }
     };
     if state.ended {
@@ -618,7 +635,7 @@ impl LaunchKind {
     /// `shell`, `editor`, `runner:<runner>`, `agent:<agent>`.
     pub fn token(&self) -> String {
         match self {
-            LaunchKind::Shell => "shell".to_string(),
+            LaunchKind::Shell | LaunchKind::WorkspaceShell(_) => "shell".to_string(),
             LaunchKind::Editor => "editor".to_string(),
             LaunchKind::Runner(RunnerKey::Cli(kind)) => format!("runner:{}", kind.as_str()),
             LaunchKind::Runner(RunnerKey::Generic(name)) => format!("runner:{name}"),

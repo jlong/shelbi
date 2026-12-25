@@ -159,12 +159,10 @@ impl ShelbiWindow {
         set.restoring.insert(id.clone());
         let project = set.project.clone();
         let machine = set.machine.clone();
+        let on = set.layout.pane(id).and_then(PaneContent::machine).map(str::to_string);
         let look = id.clone();
         let work = cx.background_executor().spawn(async move {
-            pane_store::look_for_session(&|| match &machine {
-                PaneMachine::Local => env.probe(&project, &look),
-                PaneMachine::Remote(far) => far.probe(&look),
-            })
+            pane_store::look_for_session(&|| machine.probe(&*env, &project, &look, on.as_deref()))
         });
         let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {

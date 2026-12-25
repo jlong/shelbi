@@ -543,6 +543,25 @@ mod tests {
         );
     }
 
+    /// From the project's config to the line the far shell runs: a Windows hub
+    /// writes the folder as that machine does.
+    #[test]
+    fn a_remote_shell_is_given_its_worktree_with_slashes() {
+        let project = shelbi_core::Project::from_yaml_str(
+            "name: far\nrepo: ''\ndefault_branch: main\norchestrator:\n  runner: claude\n\
+             agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+             machines:\n  - { name: mac2, kind: ssh, host: mac2.local, work_dir: /srv/far }\n\
+             workspaces:\n  - { name: gamma, machine: mac2, runner: claude }\n",
+        )
+        .unwrap();
+        let machine = &project.machines[0];
+        let dir = shelbi_core::pool::workspace_dir(&project, machine, &project.workspaces[0]);
+        assert_eq!(
+            remote_user_shell_script(dir.cwd(), &machine.work_dir),
+            "cd /srv/far/.shelbi/wt/gamma 2>/dev/null || cd /srv/far; exec \"${SHELL:-/bin/sh}\" -l"
+        );
+    }
+
 
     fn fresh_shelbi_home(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(

@@ -890,6 +890,8 @@ struct ThirdMachine {
     /// How many opens to refuse as unreachable before opening again.
     down: AtomicUsize,
     opens: AtomicUsize,
+    /// The sockets of the sessions launched there.
+    launched: Mutex<Vec<PathBuf>>,
     /// What happens partway through an exchange with this machine.
     midway: Midway,
 }
@@ -903,8 +905,36 @@ impl ThirdMachine {
 }
 
 impl shelbi_orchestrator::remote_session::RemoteSsh for ThirdMachine {
-    fn launch(&self, _: &shelbi_core::Host, _: &str, _: &shelbi_session::SpawnSpec) -> shelbi_core::Result<()> {
-        Err(shelbi_core::Error::Other("nothing is launched in this test".into()))
+    /// Runs the session in this process, then moves it as [`start_on_third`]
+    /// does.
+    fn launch(&self, _: &shelbi_core::Host, _: &str, spec: &shelbi_session::SpawnSpec) -> shelbi_core::Result<()> {
+        let id = shelbi_session::layout::derive_id_now(&spec.name);
+        let sessions = shelbi_state::sessions_dir()?;
+        let paths = SessionPaths::new(&sessions, &id);
+        let args = RunArgs {
+            colors: None,
+            env: spec.env.clone(),
+            pane: None,
+            id,
+            name: spec.name.clone(),
+            cwd: std::env::temp_dir(),
+            cols: spec.cols,
+            rows: spec.rows,
+            task: None,
+            raw_output_log: false,
+            child_argv: spec.child_argv.clone(),
+            manage_daemon: false,
+        };
+        std::thread::spawn(move || {
+            let _ = shelbi_session::run(args);
+        });
+        until("the launched session's socket", || UnixStream::connect(paths.sock()).ok().map(drop));
+        let sock = paths.sock();
+        let dir = sock.parent().unwrap();
+        let moved = self.root.join(dir.file_name().unwrap());
+        std::fs::rename(dir, &moved).unwrap();
+        self.launched.lock().unwrap().push(moved.join("sock"));
+        Ok(())
     }
 
     fn open_relay(
@@ -933,6 +963,11 @@ struct Seam(Arc<ThirdMachine>);
 impl Drop for Seam {
     fn drop(&mut self) {
         self.0.cut();
+        for sock in self.0.launched.lock().unwrap().drain(..) {
+            if let Ok((conn, _events)) = Connection::open(&sock, None, capability::ALL) {
+                let _ = conn.kill(Some(9));
+            }
+        }
         shelbi_orchestrator::remote_session::set_test_seam(None);
     }
 }
@@ -961,6 +996,7 @@ fn two_hop_far() -> (Far, Seam) {
         channels: Mutex::default(),
         down: AtomicUsize::new(0),
         opens: AtomicUsize::new(0),
+        launched: Mutex::default(),
         midway: Midway::default(),
     });
     std::fs::create_dir_all(&third.root).unwrap();
@@ -1291,7 +1327,7 @@ fn a_link_cut_partway_through_a_shell_s_attach_reconnects_to_the_same_shell() {
     // Restored: the session's open, hello and info.
     survives_a_cut_anywhere(
         &far,
-        &|link| Box::new(RemotePaneConnector::attach_only(sessions(link), id())),
+        &|link| Box::new(RemotePaneConnector::attach_only(sessions(link), id(), None)),
         &target,
         "pane ready",
         (4, 3),
@@ -1391,4 +1427,90 @@ fn the_hub_s_own_remote_attach_survives_a_cut_link() {
         }
     }
     assert!(wrong.is_empty(), "a cut link should be reconnected, or reported as unreachable, but:\n{}", wrong.join("\n"));
+}
+
+/// Name [`THIRD`]'s `shelbi`, as `shelbi machine setup` records it.
+#[cfg(unix)]
+fn record_third_bin() {
+    use shelbi_state::machine_state::{save_machine_record, MachineRecord, SOURCE_PATH};
+    let record = MachineRecord {
+        path: "shelbi".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        compatible: true,
+        source: SOURCE_PATH.into(),
+        checked_at: chrono::Utc::now(),
+        host: None,
+    };
+    save_machine_record(THIRD, Some(record)).unwrap();
+}
+
+/// A window's shell for a workspace on another of its own project's machines
+/// (`workspace-shell-pane`): started there, attached, found again, ended.
+// Moves a live session's directory, which Windows refuses while its files are open.
+#[cfg(unix)]
+#[test]
+fn a_workspaces_shell_pane_runs_on_its_own_machine() {
+    use shelbi_app::panes::remote::FarProbe;
+    use shelbi_orchestrator::machine_panes::{self, MachinePane};
+    let (far, seam) = two_hop_far();
+    // Not whoever runs this test's shell, with its startup files.
+    std::env::set_var("SHELL", "/bin/sh");
+    let id = PaneId::parse("k3v7q2xa").unwrap();
+    let target = SessionRef::pane(&id, Some(THIRD));
+    let name = format!("{PROJECT}/pane/{id}");
+    // Its worktree there. The shell says where it is, as a prompt would.
+    let worktree = far.home.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let pane = MachinePane::attach_or_spawn(THIRD, id.clone(), worktree.clone(), GridSize::new(400, 30));
+
+    // No `shelbi` recorded there: refused, and nothing starts here instead.
+    let refused = pane.connect(PROJECT, &target).map(drop).unwrap_err();
+    assert!(matches!(&refused, ConnectFailure::Message(m) if m.contains("machine setup")), "{refused:?}");
+    record_third_bin();
+
+    // Away: unreachable, so the pane keeps trying, and nothing starts.
+    seam.0.cut();
+    shelbi_orchestrator::remote_session::reset_relays();
+    seam.0.down.store(usize::MAX, Ordering::SeqCst);
+    let away = pane.connect(PROJECT, &target).map(drop).unwrap_err();
+    assert!(matches!(&away, ConnectFailure::Unreachable(_)), "{away:?}");
+    assert!(matches!(machine_panes::probe(PROJECT, THIRD, &id), Err(ConnectFailure::Unreachable(_))));
+    assert!(machine_panes::end(PROJECT, THIRD, &id).is_err(), "it may still run");
+    assert!(seam.0.launched.lock().unwrap().is_empty());
+    seam.0.down.store(0, Ordering::SeqCst);
+
+    let attached = pane.connect(PROJECT, &target).expect("it starts there");
+    attached.conn.input(b"echo \"at:$(pwd -P) pane:$SHELBI_PANE project:$SHELBI_PROJECT\"\n").unwrap();
+    let events = attached.events.into_inner();
+    let at = format!("at:{} pane:{id} project:{PROJECT}", worktree.canonicalize().unwrap().display());
+    read_until(&events, &at);
+    assert!(
+        matches!(shelbi_app::session::probe_pane(&far.root, &name), shelbi_app::session::PaneProbe::Gone(_)),
+        "this machine runs nothing under its name"
+    );
+
+    // After a dropped connection or a restart: the same shell, once started.
+    drop(events);
+    seam.0.cut();
+    let again = MachinePane::attach_only(THIRD, id.clone()).connect(PROJECT, &target).expect("still there");
+    read_until(&again.events.into_inner(), &at);
+    pane.connect(PROJECT, &target).map(drop).expect("attached, not started again");
+    assert_eq!(seam.0.launched.lock().unwrap().len(), 1);
+    assert_eq!(machine_panes::probe(PROJECT, THIRD, &id).unwrap(), FarProbe::Live);
+
+    // Closed: it ends there, and a late connect starts no other.
+    pane.end(PROJECT).unwrap();
+    until("its end", || {
+        matches!(machine_panes::probe(PROJECT, THIRD, &id), Ok(FarProbe::Gone { .. })).then_some(())
+    });
+    assert!(pane.connect(PROJECT, &target).is_err());
+    assert!(MachinePane::attach_only(THIRD, id.clone()).connect(PROJECT, &target).is_err());
+    assert_eq!(seam.0.launched.lock().unwrap().len(), 1);
+
+    // A machine the project doesn't have, or this one, is never guessed at.
+    for wrong in ["nope", "hub"] {
+        let pane = MachinePane::attach_or_spawn(wrong, id.clone(), worktree.clone(), GridSize::new(80, 24));
+        let refused = pane.connect(PROJECT, &SessionRef::pane(&id, Some(wrong))).map(drop).unwrap_err();
+        assert!(matches!(&refused, ConnectFailure::Message(m) if m.contains(wrong)), "{refused:?}");
+    }
 }

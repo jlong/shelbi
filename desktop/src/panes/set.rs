@@ -14,21 +14,67 @@ use std::time::Instant;
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Subscription, Window};
 use shelbi_app::panes::store::{SaveDebounce, SavedLayout};
 use shelbi_app::panes::{
-    self, Axis, DividerPath, Layout, Metrics, Page, PaneContent, PaneId, PaneLaunch, Size, MAX_PANES,
+    self, Axis, DividerPath, Layout, LaunchKind, Metrics, Page, PaneContent, PaneId, PaneLaunch, Size, SplitDir,
+    MAX_PANES,
 };
-use shelbi_app::session::ShownSessions;
+use shelbi_app::session::{GridSize, PaneActivity, ShownSessions};
 
 use super::remote::RemotePanes;
-use super::{EndSession, PaneFacts};
+use super::store::Found;
+use super::{EndSession, PaneEnv, PaneFacts, PaneLink};
 use crate::views::session_view::SessionView;
 
-/// Where a tab's pane sessions run.
+/// Where a tab's pane sessions run. A workspace's shell may run on another of
+/// the project's machines, which its launch names (`on`): it is reached from
+/// here all the same.
 #[derive(Clone)]
 pub enum PaneMachine {
     /// This Mac: spawned and attached by the window ([`super::PaneEnv`]).
     Local,
     /// The remote tab's machine, through its relay ([`RemotePanes`]).
     Remote(RemotePanes),
+}
+
+impl PaneMachine {
+    /// The link for `project`'s pane `id` ([`PaneEnv::link`]).
+    pub(crate) fn link(
+        &self,
+        env: &dyn PaneEnv,
+        project: &str,
+        id: &PaneId,
+        launch: &PaneLaunch,
+        size: GridSize,
+        spawn: bool,
+    ) -> PaneLink {
+        match self {
+            PaneMachine::Local => env.link(project, id, launch, size, spawn),
+            PaneMachine::Remote(far) => far.link(id, launch, size, spawn),
+        }
+    }
+
+    /// The attach-only look at pane `id`'s session. Blocking.
+    pub(crate) fn probe(&self, env: &dyn PaneEnv, project: &str, id: &PaneId, on: Option<&str>) -> Result<Found, String> {
+        match self {
+            PaneMachine::Local => env.probe(project, id, on),
+            PaneMachine::Remote(far) => far.probe(id, on),
+        }
+    }
+
+    /// What pane `id`'s session is doing. Blocking.
+    pub(crate) fn activity(&self, env: &dyn PaneEnv, project: &str, id: &PaneId, on: Option<&str>) -> PaneActivity {
+        match self {
+            PaneMachine::Local => env.activity(project, id, on),
+            PaneMachine::Remote(far) => far.activity(id, on),
+        }
+    }
+}
+
+/// A split whose new pane has its place, waiting for the split area.
+pub(crate) struct WaitingSplit {
+    pub(crate) how: SplitDir,
+    pub(crate) dir: PathBuf,
+    /// What the new pane runs: `None` asks in the load menu.
+    pub(crate) run: Option<LaunchKind>,
 }
 
 /// One page's (or shell tab's) panes. See the module docs.
@@ -82,7 +128,7 @@ pub struct PaneSet {
     pub(crate) splitting: bool,
     /// A split whose directory is known, waiting for the split area to be
     /// measured.
-    pub(crate) split_waiting: Option<(shelbi_app::panes::SplitDir, PathBuf)>,
+    pub(crate) split_waiting: Option<WaitingSplit>,
     /// Whether the page shows: its session panes are attached.
     pub(crate) visible: bool,
     /// Its page is gone, and its panes are being asked what they do.
@@ -172,6 +218,16 @@ impl PaneSet {
             visible: true,
             asking: false,
         }
+    }
+
+    /// The pane with the shell workspace `ws`'s Shell button opened here.
+    pub(crate) fn workspace_shell(&self, ws: &str) -> Option<PaneId> {
+        self.layout.panes().find_map(|(id, content)| match content {
+            PaneContent::Session(PaneLaunch { kind: LaunchKind::WorkspaceShell(shell), .. }) if shell.workspace == ws => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
     }
 
     #[cfg(any(test, feature = "visual-check"))]

@@ -16,10 +16,10 @@
 //! - activity feed and machines: **`dt-activity-machines`** (landed:
 //!   `activity.rs` over the toolkit-free `activity_state.rs`, `machines.rs`
 //!   over `machines_state.rs`, both from `shelbi-app`'s shared models)
-//! - workspace (agent terminal + header, user shell, remote workspaces):
-//!   **`dt-workspace-view`** (landed: `workspace.rs`, its split math in
-//!   `workspace_layout.rs`; the attach/restart/reconnect machine both it and
-//!   the chat use is `session_view.rs`)
+//! - workspace (agent terminal + header, remote workspaces):
+//!   **`dt-workspace-view`** (landed: `workspace.rs`; the
+//!   attach/restart/reconnect machine both it and the chat use is
+//!   `session_view.rs`)
 //! - review panel with the editor and diff sessions: **`dt-review-view`**
 //!   (landed: `review.rs`, over `shelbi_app::review`'s panel model, its
 //!   navigation, and the load flow the window drives)
@@ -101,7 +101,6 @@ pub mod estimate_bar;
 pub mod session_view;
 pub mod toast;
 pub mod workspace;
-pub mod workspace_layout;
 pub mod external_edit;
 pub mod far_editor;
 pub mod feedback;

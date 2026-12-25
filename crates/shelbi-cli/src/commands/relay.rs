@@ -70,7 +70,10 @@ fn services() -> RelayServices {
         hub_socket: shelbi_state::hub_socket_path().ok(),
         put_dir: put_dir(),
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
-        pane: Some(shelbi_app::panes::remote::FarPanes::live().handler()),
+        pane: Some(
+            shelbi_app::panes::remote::FarPanes::live(std::sync::Arc::new(shelbi_orchestrator::machine_panes::answer))
+                .handler(),
+        ),
     }
 }
 

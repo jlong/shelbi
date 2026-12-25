@@ -107,8 +107,8 @@ fn a_far_shelbi_without_panes_refuses_the_split() {
     let size = GridSize::new(80, 24);
     assert_unsupported(ensure_pane_over(&link, "demo", &id(), &shell_in_tmp(), size).unwrap_err());
     assert_unsupported(pane_menu_over(&link, "demo").unwrap_err());
-    assert_unsupported(probe_pane_over(&link, "demo", &id()).unwrap_err());
-    match attach_pane_over(&link, "demo", &id(), false) {
+    assert_unsupported(probe_pane_over(&link, "demo", &id(), None).unwrap_err());
+    match attach_pane_over(&link, "demo", &id(), None, false) {
         Err(ConnectFailure::Message(m)) => assert_eq!(m, "Shelbi on devbox is older and can't open panes"),
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("attached through a relay that has no panes"),

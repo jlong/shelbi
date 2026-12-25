@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use super::{LaunchKind, PaneContent, MAX_PANES};
+use super::{PaneContent, MAX_PANES};
 use crate::nav::View;
 use crate::session::PaneActivity;
 use crate::view::SidebarModel;
@@ -152,7 +152,7 @@ pub fn leaving(content: &PaneContent, over: bool, activity: PaneActivity) -> Lea
     match content {
         PaneContent::Main | PaneContent::Choosing { .. } => Leaving::Drop,
         PaneContent::Session(_) if over || activity == PaneActivity::Ended => Leaving::Drop,
-        PaneContent::Session(launch) if launch.kind == LaunchKind::Shell && activity == PaneActivity::AtPrompt => {
+        PaneContent::Session(launch) if launch.kind.is_shell() && activity == PaneActivity::AtPrompt => {
             Leaving::Close
         }
         PaneContent::Session(_) => Leaving::Move,
@@ -200,7 +200,7 @@ pub fn moved_note(from: &Page, moved: &[(String, Page)]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panes::PaneLaunch;
+    use crate::panes::{LaunchKind, PaneLaunch};
 
     fn session(kind: LaunchKind) -> PaneContent {
         PaneContent::Session(PaneLaunch { kind, dir: "/src".into() })

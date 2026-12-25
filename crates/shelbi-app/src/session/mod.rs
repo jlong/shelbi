@@ -99,6 +99,11 @@ pub enum SessionRef {
     /// desktop shell tab, whose project is `""`). The client that split the
     /// tab spawns it ([`PaneConnector`]); nothing in the daemon owns it.
     Pane(PaneId),
+    /// A split pane's session on another of the project's machines, by its
+    /// name in the config: a workspace's shell, which runs where the
+    /// workspace is ([`crate::panes::WorkspaceShell`]). It has the same
+    /// session name there, and is never looked for on this machine.
+    MachinePane { machine: String, id: PaneId },
 }
 
 /// The role token of a workspace's user shell
@@ -114,6 +119,15 @@ impl SessionRef {
         SessionRef::WorkspaceContent {
             workspace: workspace.to_string(),
             role: SHELL_ROLE.to_string(),
+        }
+    }
+
+    /// Split pane `id`'s session: on the machine its tab is on, or `on`
+    /// another of the project's machines.
+    pub fn pane(id: &PaneId, on: Option<&str>) -> Self {
+        match on {
+            None => SessionRef::Pane(id.clone()),
+            Some(machine) => SessionRef::MachinePane { machine: machine.to_string(), id: id.clone() },
         }
     }
 
@@ -136,6 +150,10 @@ impl SessionRef {
             // Relay protocol v3: a client checks the relay's hello before
             // naming one, so an older relay is never asked.
             SessionRef::Pane(id) => SessionTarget::Pane { id: id.to_string() },
+            SessionRef::MachinePane { machine, id } => SessionTarget::MachinePane {
+                machine: machine.clone(),
+                id: id.to_string(),
+            },
         }
     }
 
@@ -157,6 +175,10 @@ impl SessionRef {
             // An id that doesn't parse names no pane: refused, never mapped
             // onto some other session.
             SessionTarget::Pane { id } => SessionRef::Pane(PaneId::parse(id)?),
+            SessionTarget::MachinePane { machine, id } => SessionRef::MachinePane {
+                machine: machine.clone(),
+                id: PaneId::parse(id)?,
+            },
             SessionTarget::Unknown => return None,
         })
     }
@@ -166,7 +188,10 @@ impl SessionRef {
     pub fn workspace(&self) -> Option<&str> {
         match self {
             SessionRef::Workspace(w) | SessionRef::WorkspaceContent { workspace: w, .. } => Some(w),
-            SessionRef::Orchestrator | SessionRef::Review { .. } | SessionRef::Pane(_) => None,
+            SessionRef::Orchestrator
+            | SessionRef::Review { .. }
+            | SessionRef::Pane(_)
+            | SessionRef::MachinePane { .. } => None,
         }
     }
 
@@ -178,6 +203,7 @@ impl SessionRef {
             SessionRef::Review { slot, role } => format!("{slot} {role}"),
             SessionRef::WorkspaceContent { workspace, role } => format!("{workspace} {role}"),
             SessionRef::Pane(id) => format!("pane {id}"),
+            SessionRef::MachinePane { machine, id } => format!("pane {id} on {machine}"),
         }
     }
 
@@ -201,7 +227,7 @@ pub fn discovery_name(project: &str, r: &SessionRef) -> String {
         SessionRef::WorkspaceContent { workspace, role } => {
             format!("{project}/ws/{workspace}/{role}")
         }
-        SessionRef::Pane(id) => pane_session_name(project, id),
+        SessionRef::Pane(id) | SessionRef::MachinePane { id, .. } => pane_session_name(project, id),
     }
 }
 

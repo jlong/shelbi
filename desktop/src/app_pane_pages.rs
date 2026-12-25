@@ -29,7 +29,7 @@ use shelbi_app::session::PaneActivity;
 use shelbi_app::toast::Toast;
 
 use super::*;
-use crate::panes::set::{PaneMachine, PaneSession};
+use crate::panes::set::PaneSession;
 use crate::panes::{self, PaneHome, PaneSet, QUICK_START};
 
 impl ShelbiWindow {
@@ -157,19 +157,20 @@ impl ShelbiWindow {
                 continue;
             };
             set.asking = true;
-            let ask: Vec<PaneId> = set
+            let ask: Vec<(PaneId, Option<String>)> = set
                 .layout
                 .panes()
                 .filter(|(id, content)| pages::needs_asking(content, set.sessions.get(*id).is_some_and(PaneSession::is_over)))
-                .map(|(id, _)| id.clone())
+                .map(|(id, content)| (id.clone(), content.machine().map(str::to_string)))
                 .collect();
             let (env, project, machine) = (panes::env(cx), set.project.clone(), set.machine.clone());
             let work = cx.background_executor().spawn(async move {
-                let doing = |id: &PaneId| match &machine {
-                    PaneMachine::Local => env.activity(&project, id),
-                    PaneMachine::Remote(far) => far.activity(id),
-                };
-                ask.into_iter().map(|id| (id.clone(), doing(&id))).collect::<HashMap<_, _>>()
+                ask.into_iter()
+                    .map(|(id, on)| {
+                        let doing = machine.activity(&*env, &project, &id, on.as_deref());
+                        (id, doing)
+                    })
+                    .collect::<HashMap<_, _>>()
             });
             cx.spawn_in(window, async move |this, cx| {
                 let doing = work.await;

@@ -29,6 +29,14 @@ When a review is approved or rejected, or a workspace is removed, its page
 goes away. A shell sitting at its prompt closes with it. A pane that is still
 running something moves to the Orchestrator, and Shelbi says so.
 
+## A workspace's shell
+
+In the desktop app, **Shell** on a workspace's page opens a login shell in that
+workspace's worktree, in a pane on the right, while its agent runs or while it
+is idle. It is a pane like any other. Shell again goes to the one that's open,
+or starts a new one in its place once it has ended. A workspace on another
+machine has its shell there.
+
 ## Splitting and the load menu
 
 After a split, the command palette opens on the new pane's **load menu**,
@@ -216,8 +224,10 @@ reconnecting and reattach when it returns; nothing is relaunched. If the other
 machine runs an older Shelbi that can't open panes, the split is refused and
 says so.
 
-A pane is always on its tab's machine. To work on a third machine from a pane,
-run `ssh` in a shell pane.
+A pane is always on its tab's machine, except the one a workspace's **Shell**
+opens: it runs where the workspace is. If that machine can't be reached, the
+pane says so and opens the shell when it answers; no shell opens anywhere else.
+To work on another machine from any other pane, run `ssh` in a shell pane.
 
 ## The TUI inside tmux
 

@@ -2811,7 +2811,7 @@ impl ShellState {
                     }
                     // A split pane's session lives in its pane, never the
                     // main area.
-                    SessionRef::Pane(id) => View::Session(format!("pane/{id}")),
+                    SessionRef::Pane(id) | SessionRef::MachinePane { id, .. } => View::Session(format!("pane/{id}")),
                 };
                 self.client.set_view(view);
                 self.sessions.show(r);
@@ -8988,7 +8988,7 @@ fn row_target_to_view(target: &RowTarget) -> Option<View> {
         | RowTarget::Session(SessionRef::WorkspaceContent { .. })
         | RowTarget::Review(_) => None,
         // A split pane's session is laid out by its pane, not a saved view.
-        RowTarget::Session(SessionRef::Pane(_)) => None,
+        RowTarget::Session(SessionRef::Pane(_) | SessionRef::MachinePane { .. }) => None,
         // A machine group header toggles collapse; it is not a view.
         RowTarget::Machine(_) => None,
     }

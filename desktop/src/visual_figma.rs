@@ -1655,20 +1655,27 @@ impl crate::panes::PaneEnv for VisualPanes {
         })
     }
 
-    fn workspace_dir(&self, _project: &str, ws: &str) -> Option<PathBuf> {
-        Some(worktree(ws).into())
+    fn workspace_place(&self, _project: &str, ws: &str) -> Result<shelbi_app::panes::WorkspacePlace, String> {
+        Ok(shelbi_app::panes::WorkspacePlace { dir: worktree(ws).into(), machine: None })
+    }
+
+    fn machine_host(&self, _project: &str, _machine: &str) -> Option<String> {
+        None
     }
 
     fn link(
         &self,
         project: &str,
         id: &shelbi_app::panes::PaneId,
-        _launch: &shelbi_app::panes::PaneLaunch,
+        launch: &shelbi_app::panes::PaneLaunch,
         _size: shelbi_app::session::GridSize,
         _spawn: bool,
     ) -> crate::panes::PaneLink {
         crate::panes::PaneLink {
-            connector: Arc::new(ShellPane(app_session::pane_session_name(project, id))),
+            connector: Arc::new(ShellPane {
+                name: app_session::pane_session_name(project, id),
+                dir: launch.dir.to_string_lossy().into_owned(),
+            }),
             end: Arc::new(|| Ok(())),
             end_in_background: false,
         }
@@ -1678,11 +1685,17 @@ impl crate::panes::PaneEnv for VisualPanes {
         &self,
         _project: &str,
         _id: &shelbi_app::panes::PaneId,
+        _on: Option<&str>,
     ) -> Result<crate::panes::store::Found, String> {
         Err("the visual check restores no panes".into())
     }
 
-    fn activity(&self, _project: &str, _id: &shelbi_app::panes::PaneId) -> shelbi_app::session::PaneActivity {
+    fn activity(
+        &self,
+        _project: &str,
+        _id: &shelbi_app::panes::PaneId,
+        _on: Option<&str>,
+    ) -> shelbi_app::session::PaneActivity {
         shelbi_app::session::PaneActivity::Unknown
     }
 
@@ -1691,23 +1704,32 @@ impl crate::panes::PaneEnv for VisualPanes {
     }
 }
 
-struct ShellPane(String);
+struct ShellPane {
+    name: String,
+    dir: String,
+}
 
 impl SessionConnector for ShellPane {
     fn connect(&self, _project: &str, _target: &SessionRef, _retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
-        Ok(attach(self.0.clone(), Arc::new(shell_pane_screen)))
+        // As a prompt says it (`~` for the home folder).
+        let at = match self.dir.find("/Workspaces/") {
+            Some(home) => format!("~{}", &self.dir[home..]),
+            None => self.dir.clone(),
+        };
+        Ok(attach(self.name.clone(), Arc::new(move |_, _| shell_pane_screen(&at))))
     }
 }
 
 /// A shell pane: a test run finished, back at the prompt.
-fn shell_pane_screen(_cols: u16, _rows: u16) -> String {
+fn shell_pane_screen(at: &str) -> String {
+    let prompt = paint(GREEN, &format!("{at} ❯"));
     lines(&[
-        format!("{} cargo test -p shelbi-app panes", paint(GREEN, "~/Workspaces/shelbi ❯")),
+        format!("{prompt} cargo test -p shelbi-app panes"),
         paint(DIM, "    Finished `test` profile in 4.21s"),
         "running 48 tests".into(),
         format!("test result: {}. 48 passed; 0 failed", paint(GREEN, "ok")),
         String::new(),
-        paint(GREEN, "~/Workspaces/shelbi ❯"),
+        prompt,
     ])
 }
 
@@ -2368,7 +2390,9 @@ impl Run {
     /// - `panes-zoomed`: that shell zoomed, its chip at its top right;
     /// - `panes-page-orchestrator`, `panes-page-issues`, `panes-page-back`:
     ///   the chat with a shell beside it, Issues without it, and the chat
-    ///   again (`splits-per-page`).
+    ///   again (`splits-per-page`);
+    /// - `panes-workspace-idle`, `panes-workspace-shell`: an idle workspace's
+    ///   page, and the shell its Shell button opens beside it.
     ///
     /// `SHELBI_VISUAL_ONLY=panes` renders just these.
     fn split_panes(&mut self, orch: &View) {
@@ -2467,6 +2491,19 @@ impl Run {
         self.capture(handle, "panes-page-back");
         let back = shown(self);
         self.expect("panes: a split shows on its own page only", (there, back) == (None, Some(2)));
+
+        let handle = self.open();
+        self.click(handle, View::Session("bravo".into()));
+        self.settle(handle);
+        self.capture(handle, "panes-workspace-idle");
+        handle.update(&mut self.cx, |w, window, cx| w.open_workspace_shell(window, cx)).unwrap();
+        settle(self, handle);
+        settle(self, handle);
+        self.capture(handle, "panes-workspace-shell");
+        let on_shell = handle
+            .update(&mut self.cx, |w, _, _| w.shown_panes().is_some_and(|s| s.layout().focused_content().is_session()))
+            .unwrap();
+        self.expect("panes: an idle workspace's shell opens beside it, focused", on_shell);
         self.restored_panes(orch);
     }
 

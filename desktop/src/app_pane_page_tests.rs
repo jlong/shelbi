@@ -10,6 +10,10 @@ use super::*;
 use crate::panes::PaneHome;
 use crate::views::review::tests::{fake_deps, info, row};
 
+/// A workspace's Shell opens in one (`workspace-shell-pane`).
+#[path = "app_workspace_shell_tests.rs"]
+mod workspace_shell;
+
 type Win = WindowHandle<ShelbiWindow>;
 
 /// A window on alpha whose commands run (the window tests' tap only records

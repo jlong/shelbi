@@ -50,6 +50,10 @@
 //! [`RelayFrame::OpenError`] (it decodes them as `Unknown`), but a client
 //! checks the hello first and refuses with a typed reason without asking
 //! ([`RELAY_PANES_VERSION`]).
+//!
+//! [`SessionTarget::MachinePane`] came later without a new version: a pane is
+//! started on another machine through the `pane` service first, which an older
+//! relay refuses, so it is never asked to attach to one.
 
 use serde::{Deserialize, Serialize};
 
@@ -285,6 +289,15 @@ pub enum SessionTarget {
         /// The pane's id.
         id: String,
     },
+    /// A split pane's session on another of the project's machines (a
+    /// workspace's shell, where the workspace is): the far side reaches it
+    /// through its own relay there, never on its own machine.
+    MachinePane {
+        /// The machine's name in the far project's config.
+        machine: String,
+        /// The pane's id.
+        id: String,
+    },
     /// A kind this build does not know (a newer client's).
     #[serde(other)]
     Unknown,
@@ -298,7 +311,7 @@ impl RelayService {
         match self {
             RelayService::Pane { .. }
             | RelayService::Session {
-                target: SessionTarget::Pane { .. },
+                target: SessionTarget::Pane { .. } | SessionTarget::MachinePane { .. },
                 ..
             } => RELAY_PANES_VERSION,
             _ => RELAY_SERVICES_VERSION,
@@ -721,6 +734,10 @@ mod tests {
             serde_json::to_string(&SessionTarget::Pane { id: "k3v7q2xa".into() }).unwrap(),
             r#"{"kind":"pane","id":"k3v7q2xa"}"#
         );
+        assert_eq!(
+            serde_json::to_string(&SessionTarget::MachinePane { machine: "mac2".into(), id: "k3v7q2xa".into() }).unwrap(),
+            r#"{"kind":"machine_pane","machine":"mac2","id":"k3v7q2xa"}"#
+        );
         for s in [
             RelayService::Query,
             RelayService::Control { project: "p".into() },
@@ -765,6 +782,11 @@ mod tests {
         assert_eq!(RelayService::Pane { project: "p".into() }.min_version(), RELAY_PANES_VERSION);
         assert_eq!(
             RelayService::Session { project: "p".into(), target: pane }.min_version(),
+            RELAY_PANES_VERSION
+        );
+        let elsewhere = SessionTarget::MachinePane { machine: "mac2".into(), id: "k3v7q2xa".into() };
+        assert_eq!(
+            RelayService::Session { project: "p".into(), target: elsewhere }.min_version(),
             RELAY_PANES_VERSION
         );
         assert_eq!(

@@ -50,7 +50,8 @@ their main-content nodes 2164:173, 2172:991, 2168:679, 2174:855).
   workspace a task, the panel pushes in and the toolbar goes; when the task
   ends, the panel leaves. Keyboard focus goes to the agent pane's view (as
   the chat's) and the sidebar chord moves it to the sidebar.
-- **The Shell button** opens and closes the workspace's user shell beside
+- **The Shell button** *(since `workspace-shell-pane` it opens a split pane of
+  the page: see `split-panes.md`)* opens and closes the workspace's user shell beside
   the placeholder (the same `toggle_shell` as the panel's Shell row; the
   button holds the `background` fill while the shell is open). The TUI's
   idle workspace has no shell affordance; the shell itself is the shared

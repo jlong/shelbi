@@ -8,16 +8,20 @@
 //! A far Shelbi too old for panes refuses the split with its reason
 //! (catalog row 31): the load menu's facts are the first thing a split
 //! asks of it.
+//!
+//! A workspace of the project may be on another of its machines than the
+//! tab's. Its shell runs there, reached through the tab's machine (`on`): this
+//! Mac may have no way to it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shelbi_app::launch::HostLink;
-use shelbi_app::panes::remote::{FarPlace, FarProbe, PlacedShell};
-use shelbi_app::panes::{PaneId, PaneLaunch};
+use shelbi_app::panes::remote::{FarPlace, PlacedShell};
+use shelbi_app::panes::{PaneId, PaneLaunch, WorkspacePlace};
 use shelbi_app::session::remote::{RemotePaneConnector, RemotePaneError, RemoteSessionConnector};
 use shelbi_app::session::{self as app_session, ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
-use shelbi_app::source::ProjectLink;
+use shelbi_app::source::{ProjectLink, ProjectSource};
 use shelbi_term::Size;
 
 use super::far_ends::{FarEnd, FarEnds};
@@ -54,7 +58,7 @@ pub struct RemotePanes {
 impl RemotePanes {
     /// The far load menu's facts. Blocking: a request over the link.
     pub fn facts(&self) -> Result<PaneFacts, String> {
-        let probe = RemotePaneConnector::attach_only(self.sessions.clone(), PaneId::fresh(&|_| false));
+        let probe = RemotePaneConnector::attach_only(self.sessions.clone(), PaneId::fresh(&|_| false), None);
         let far = probe.menu(&self.project).map_err(|e| e.to_string())?;
         Ok(PaneFacts {
             menu: far.menu,
@@ -63,18 +67,17 @@ impl RemotePanes {
         })
     }
 
-    /// Workspace `ws`'s worktree there, where a split from the main pane
-    /// starts while it shows that workspace. `None` when it isn't on that
-    /// machine (or its Shelbi can't say): the split starts in the project's
-    /// folder. Blocking.
-    pub fn workspace_dir(&self, ws: &str) -> Option<PathBuf> {
+    /// Where workspace `ws` of the far project is: its worktree, and its
+    /// machine when that isn't the tab's. Blocking.
+    pub fn workspace_place(&self, project: &dyn ProjectSource, ws: &str) -> Result<WorkspacePlace, String> {
         match self.sessions.place_shell(&self.project, FarPlace::Workspace { name: ws.to_string() }) {
-            Ok(shell) => Some(shell.dir),
-            Err(error) => {
-                tracing::info!(host = self.host, ws, %error, "no far worktree to split in");
-                None
-            }
+            Ok(shell) => return Ok(WorkspacePlace { dir: shell.dir, machine: None }),
+            Err(error @ RemotePaneError::Unreachable(_)) => return Err(error.to_string()),
+            // It isn't on the tab's machine, or that Shelbi is too old to say.
+            Err(_) => {}
         }
+        let there = project.workspace_details(ws)?;
+        Ok(WorkspacePlace { dir: there.worktree.into(), machine: there.is_remote.then_some(there.machine) })
     }
 
     /// Where a shell whose session is gone starts again there: `cwd`, the
@@ -86,28 +89,27 @@ impl RemotePanes {
     }
 
     /// The attach-only look at pane `id`'s far session. Blocking.
-    pub fn probe(&self, id: &PaneId) -> Result<Found, String> {
-        let conn = RemotePaneConnector::attach_only(self.sessions.clone(), id.clone());
+    pub fn probe(&self, id: &PaneId, on: Option<&str>) -> Result<Found, String> {
+        let conn = RemotePaneConnector::attach_only(self.sessions.clone(), id.clone(), on);
         match conn.probe(&self.project) {
-            Ok(FarProbe::Live) => Ok(Found::Live),
-            Ok(FarProbe::Exiting) => Ok(Found::Exiting),
-            Ok(FarProbe::Gone { ended }) => Ok(Found::Gone(ended)),
+            Ok(probe) => Ok(probe.into()),
             Err(RemotePaneError::Unreachable(_)) => Ok(Found::Unreachable),
             Err(error) => Err(error.to_string()),
         }
     }
 
     /// What pane `id`'s far session is doing. Blocking.
-    pub fn activity(&self, id: &PaneId) -> PaneActivity {
-        self.sessions.pane_activity(&self.project, id)
+    pub fn activity(&self, id: &PaneId, on: Option<&str>) -> PaneActivity {
+        self.sessions.pane_activity(&self.project, id, on)
     }
 
     /// Pane `id`, as the list of what is left to end names it.
-    pub fn far_end(&self, id: &PaneId) -> FarEnd {
+    pub fn far_end(&self, id: &PaneId, on: Option<&str>) -> FarEnd {
         FarEnd {
             host: self.host.clone(),
             project: self.project.clone(),
             id: id.clone(),
+            on: on.map(str::to_string),
         }
     }
 
@@ -115,22 +117,36 @@ impl RemotePanes {
     /// under its name when nothing runs there (once); without, it only
     /// attaches.
     pub fn link(&self, id: &PaneId, launch: &PaneLaunch, size: GridSize, spawn: bool) -> PaneLink {
+        let on = launch.kind.machine();
         let conn = Arc::new(if spawn {
             RemotePaneConnector::attach_or_spawn(self.sessions.clone(), id.clone(), launch.clone(), size)
         } else {
-            RemotePaneConnector::attach_only(self.sessions.clone(), id.clone())
+            RemotePaneConnector::attach_only(self.sessions.clone(), id.clone(), on)
         });
-        let (ender, ends, end) = (conn.clone(), self.ends.clone(), self.far_end(id));
+        let (ender, ends, end) = (conn.clone(), self.ends.clone(), self.far_end(id, on));
         PaneLink {
             connector: Arc::new(FarPane {
                 conn,
                 host: self.host.clone(),
                 name: app_session::pane_session_name(&self.project, id),
-                files: self.files.clone(),
+                // Those files are the tab's machine's.
+                files: on.is_none().then(|| self.files.clone()),
             }),
             end: Arc::new(move || ends.end(&end, || ender.end(&end.project))),
             end_in_background: true,
         }
+    }
+}
+
+/// Why a look at a pane failed, in words.
+#[cfg(not(test))]
+pub(super) fn said(failure: ConnectFailure) -> String {
+    match failure {
+        ConnectFailure::Idle(info) => format!("no session `{}`", info.name),
+        ConnectFailure::Awaiting(m)
+        | ConnectFailure::Starting(m)
+        | ConnectFailure::Unreachable(m)
+        | ConnectFailure::Message(m) => m,
     }
 }
 
@@ -142,7 +158,8 @@ struct FarPane {
     conn: Arc<RemotePaneConnector>,
     host: String,
     name: String,
-    files: ProjectLink,
+    /// Its machine's files (`None`: a machine this Mac has no link to).
+    files: Option<ProjectLink>,
 }
 
 impl SessionConnector for FarPane {
@@ -151,7 +168,7 @@ impl SessionConnector for FarPane {
     }
 
     fn far_files(&self) -> Option<ProjectLink> {
-        Some(self.files.clone())
+        self.files.clone()
     }
 
     fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {

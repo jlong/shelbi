@@ -7,6 +7,10 @@
 //! ([`FarEnds::settle`]), in this run of the app or a later one: the list is
 //! kept in [`FILE_NAME`] under the Shelbi home on this Mac.
 //!
+//! A workspace's shell on another of this Mac's own projects' machines is
+//! listed too ([`FarEnd::from_here`]): no connected machine leads to it, so it
+//! is tried again every [`RETRY`].
+//!
 //! A pane's id is never used again once its pane is closed, so ending one
 //! late can't end another pane.
 
@@ -18,13 +22,16 @@ use std::time::{Duration, Instant};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 use shelbi_app::panes::PaneId;
-use shelbi_app::session::remote::{RemotePaneError, RemoteSessionConnector};
+use shelbi_app::session::remote::RemotePaneError;
 
 /// The list, under the Shelbi home.
 pub const FILE_NAME: &str = "desktop-far-ends.json";
 
+/// The host of what is ended from this Mac itself.
+pub const HERE: &str = "";
+
 /// How long after a round that left something a machine is asked again.
-const RETRY: Duration = Duration::from_secs(30);
+pub const RETRY: Duration = Duration::from_secs(30);
 
 /// One closed pane whose session may still run on its machine.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -34,6 +41,29 @@ pub struct FarEnd {
     #[serde(default)]
     pub project: String,
     pub id: PaneId,
+    /// The project's machine it runs on, reached from `host`, when that isn't
+    /// `host` itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+}
+
+impl FarEnd {
+    /// Pane `id` of `project`, one of this Mac's, on its machine `machine`.
+    #[cfg(not(test))]
+    pub fn from_here(project: &str, machine: &str, id: &PaneId) -> FarEnd {
+        FarEnd {
+            host: HERE.to_string(),
+            project: project.to_string(),
+            id: id.clone(),
+            on: Some(machine.to_string()),
+        }
+    }
+
+    /// End it, from this Mac. Blocking.
+    pub fn end_from_here(&self) -> Result<(), RemotePaneError> {
+        let machine = self.on.as_deref().unwrap_or_default();
+        shelbi_orchestrator::machine_panes::end(&self.project, machine, &self.id).map_err(RemotePaneError::Failed)
+    }
 }
 
 #[derive(Default)]
@@ -124,7 +154,7 @@ impl FarEnds {
             }
             Err(error) => {
                 tracing::warn!(host = end.host, %error, "couldn't end a far pane's session: tried again on reconnect");
-                Err(still_running(&end.host))
+                Err(still_running(end.on.as_deref().unwrap_or(&end.host)))
             }
         }
     }
@@ -145,16 +175,17 @@ impl FarEnds {
         self.lock().asking.insert(host.to_string(), None);
     }
 
-    /// End what is left on `host` over `sessions`, its connection, after
-    /// [`Self::begin`]. Blocking.
-    pub fn settle(&self, host: &str, sessions: &RemoteSessionConnector, now: Instant) {
+    /// End what is left on `host` with `end_one`, after [`Self::begin`].
+    /// Blocking.
+    pub fn settle(&self, host: &str, end_one: &dyn Fn(&FarEnd) -> Result<(), RemotePaneError>, now: Instant) {
         let ends: Vec<FarEnd> = self.lock().owed.iter().filter(|e| e.host == host).cloned().collect();
         for end in &ends {
-            match sessions.end_pane(&end.project, &end.id) {
+            match end_one(end) {
                 Ok(()) => self.paid(end),
                 Err(error) => {
                     tracing::warn!(host, %error, "a closed far pane still couldn't be ended");
-                    if matches!(error, RemotePaneError::Unreachable(_)) {
+                    // Another of its machines being away says nothing about it.
+                    if end.on.is_none() && matches!(error, RemotePaneError::Unreachable(_)) {
                         break;
                     }
                 }
@@ -195,6 +226,7 @@ mod tests {
             host: host.into(),
             project: String::new(),
             id: serde_json::from_value(serde_json::json!(id)).unwrap(),
+            on: None,
         }
     }
 
@@ -225,5 +257,36 @@ mod tests {
         later.begin("mac2");
         assert_eq!(later.due(now), BTreeSet::from(["jlong@devbox".to_string()]));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Each names the machine it runs on: one away keeps its own, not the
+    /// others'.
+    #[test]
+    fn a_shell_on_another_machine_is_owed_by_that_machine() {
+        let on = |machine: &str, id: &str| FarEnd { on: Some(machine.into()), ..end(HERE, id) };
+        let (away, up) = (on("gpu-box", "aaaaaaaa"), on("mac2", "bbbbbbbb"));
+        let ends = FarEnds::kept_in(None);
+        let said = ends.end(&away, || Err(RemotePaneError::Unreachable("down".into())));
+        assert_eq!(
+            said,
+            Err("Can't reach gpu-box. What you closed keeps running there until Shelbi reconnects.".into())
+        );
+        ends.owe([up]);
+        let now = Instant::now();
+        assert_eq!(ends.due(now), BTreeSet::from([HERE.to_string()]));
+        ends.begin(HERE);
+        let one = |end: &FarEnd| match end.on.as_deref() {
+            Some("mac2") => Ok(()),
+            _ => Err(RemotePaneError::Unreachable("down".into())),
+        };
+        ends.settle(HERE, &one, now);
+        assert_eq!(ends.owed(), std::slice::from_ref(&away));
+        assert!(ends.due(now).is_empty(), "not at once");
+        assert_eq!(ends.due(now + RETRY).len(), 1);
+
+        // One written before a machine could be named reads as it did.
+        let old: FarEnd = serde_json::from_str(r#"{"host":"mac2","project":"demo","id":"aaaaaaaa"}"#).unwrap();
+        assert_eq!(old.on, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("on\":"), "and is written as it was");
     }
 }

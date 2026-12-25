@@ -256,19 +256,19 @@ fn a_far_pane_spawns_on_the_far_machine_with_far_config() {
     assert!(shelbi_client::list(&near.sessions()).unwrap_or_default().is_empty(), "nothing spawned here");
 
     // Attach: through the `session` service's pane target, with a replay.
-    let connected = attach_pane_over(&link, "demo", &id, true).expect("attach");
+    let connected = attach_pane_over(&link, "demo", &id, None, true).expect("attach");
     assert_eq!((connected.size.cols, connected.size.rows), (100, 30));
     // `$PWD` may spell `/tmp` as its real path, `/private/tmp`, on macOS.
     let want = format!("FAR-EDITOR in {}", work.canonicalize().unwrap().display());
     if let Err(seen) = read_until(&connected, &format!("{want} for demo"), Duration::from_secs(15)) {
         panic!("never saw {want:?}; saw {seen:?}");
     }
-    assert_eq!(probe_pane_over(&link, "demo", &id).expect("probe"), FarProbe::Live);
+    assert_eq!(probe_pane_over(&link, "demo", &id, None).expect("probe"), FarProbe::Live);
 
     // End: a hangup over the session stream; the probe then reads it gone.
     drop(connected);
-    end_pane_over(&link, "demo", &id).expect("end");
-    let ended = wait_for(Duration::from_secs(10), || match probe_pane_over(&link, "demo", &id) {
+    end_pane_over(&link, "demo", &id, None).expect("end");
+    let ended = wait_for(Duration::from_secs(10), || match probe_pane_over(&link, "demo", &id, None) {
         Ok(FarProbe::Gone { ended }) => Some(ended),
         _ => None,
     })
@@ -277,7 +277,7 @@ fn a_far_pane_spawns_on_the_far_machine_with_far_config() {
     let signal = std::fs::read_to_string(far.path.join("signal.txt")).unwrap_or_default();
     assert_eq!(signal.trim(), "HUP", "a pane is ended with a hangup, as locally");
     // Attach-only now finds nothing, and says so rather than spawning.
-    assert!(attach_pane_over(&link, "demo", &id, false).is_err());
+    assert!(attach_pane_over(&link, "demo", &id, None, false).is_err());
 
     // A far refusal comes back typed: an agent the far project lacks.
     let missing = PaneLaunch { kind: LaunchKind::Agent("orchestrator".into()), dir: work };
@@ -355,7 +355,7 @@ fn a_real_far_pane_reconnects_without_a_respawn() {
     let (a, b) = (PaneId::parse("k3v7q2xa").unwrap(), PaneId::parse("b4v7q2xa").unwrap());
     let shell = PaneLaunch { kind: LaunchKind::Shell, dir: work.clone() };
     assert!(ensure_pane_over(&link, &project, &a, &shell, GridSize::new(100, 30)).expect("ensure a"));
-    let first = attach_pane_over(&link, &project, &a, true).expect("attach a");
+    let first = attach_pane_over(&link, &project, &a, None, true).expect("attach a");
     first.conn.input(b"mkdir -p sub && cd sub && echo FAR-$(uname -s)-A\r").unwrap();
     if let Err(seen) = read_until(&first, "FAR-Linux-A", Duration::from_secs(15)) {
         panic!("never saw FAR-Linux-A; saw {seen:?}");
@@ -379,10 +379,10 @@ fn a_real_far_pane_reconnects_without_a_respawn() {
     drop(relay);
     let (link, _relay) = connect();
     for id in [&a, &b] {
-        assert_eq!(probe_pane_over(&link, &project, id).expect("probe"), FarProbe::Live, "{id} survived the drop");
+        assert_eq!(probe_pane_over(&link, &project, id, None).expect("probe"), FarProbe::Live, "{id} survived the drop");
         assert!(!ensure_pane_over(&link, &project, id, &shell, GridSize::new(100, 30)).expect("ensure"), "{id}: no respawn");
     }
-    let again = attach_pane_over(&link, &project, &a, false).expect("reattach a");
+    let again = attach_pane_over(&link, &project, &a, None, false).expect("reattach a");
     if let Err(seen) = read_until(&again, "FAR-Linux-A", Duration::from_secs(15)) {
         panic!("the replay lacks FAR-Linux-A; saw {seen:?}");
     }
@@ -391,8 +391,8 @@ fn a_real_far_pane_reconnects_without_a_respawn() {
     // Quit Project's hangup ends both; the far probe then says so.
     drop(again);
     for id in [&a, &b] {
-        end_pane_over(&link, &project, id).expect("end");
-        let ended = wait_for(Duration::from_secs(10), || match probe_pane_over(&link, &project, id) {
+        end_pane_over(&link, &project, id, None).expect("end");
+        let ended = wait_for(Duration::from_secs(10), || match probe_pane_over(&link, &project, id, None) {
             Ok(FarProbe::Gone { ended }) => Some(ended),
             _ => None,
         })
@@ -429,7 +429,7 @@ fn a_far_pane_opens_in_a_folder_written_from_the_far_home() {
         let id = PaneId::parse(id).unwrap();
         let launch = PaneLaunch { kind: LaunchKind::Shell, dir: dir.into() };
         assert!(ensure_pane_over(&link, "", &id, &launch, GridSize::new(100, 30)).expect("ensure"));
-        let connected = attach_pane_over(&link, "", &id, true).expect("attach");
+        let connected = attach_pane_over(&link, "", &id, None, true).expect("attach");
         connected.conn.input(b"echo IN:$(pwd -P):\r").unwrap();
         let want = format!("IN:{}:", want.canonicalize().unwrap().display());
         let seen = read_until(&connected, &want, TEST_WAIT).unwrap_or_else(|seen| panic!("never saw {want:?}; saw {seen:?}"));
@@ -569,10 +569,10 @@ fn a_far_shell_tab_opens_splits_survives_a_drop_and_closes() {
     // Closing the tab ends both there, by name as well as by connector.
     drop(again);
     first.end("").expect("the first ends");
-    sessions.end_pane("", second.id()).expect("the split ends");
+    sessions.end_pane("", second.id(), None).expect("the split ends");
     assert!(wait_for(TEST_WAIT, || live().is_empty().then_some(())).is_some(), "left running: {:?}", live());
     // Ended already is no error, and a closed pane never starts again.
-    sessions.end_pane("", second.id()).expect("nothing left to end");
+    sessions.end_pane("", second.id(), None).expect("nothing left to end");
     assert!(connect(&first).is_err());
     assert!(live().is_empty());
     std::env::remove_var("SHELBI_HOME");

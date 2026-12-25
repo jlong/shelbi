@@ -151,7 +151,7 @@ fn real_host_shells_open_split_outlive_a_drop_and_close(cx: &mut TestAppContext)
     update(cx, h, |w, window, cx| w.close_shell_tab(&id, window, cx));
     assert!(!tabs_of(cx, h).iter().any(|t| is_shell_tab(t)));
     wait(cx, h, "the end", |_| {
-        ids.iter().all(|id| matches!(sessions.probe(id), Ok(crate::panes::store::Found::Gone(_))))
+        ids.iter().all(|id| matches!(sessions.probe(id, None), Ok(crate::panes::store::Found::Gone(_))))
     });
     assert!(read(cx, h, |w, _| w.far_ends.owed().is_empty()));
     assert_eq!(settle(cx, &host, Duration::from_secs(1)), MachineStatus::Connected);

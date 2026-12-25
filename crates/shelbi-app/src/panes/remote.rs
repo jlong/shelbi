@@ -26,10 +26,17 @@
 //!   answers it, so a project's folder or a workspace's worktree is the far
 //!   one.
 //!
-//! `Place` came after the relay's v3 without a new protocol version (the
-//! rule in [`crate::source::wire`]): a far Shelbi from before it answers
-//! [`PaneReply::Failed`] with [`UNKNOWN_REQUEST`], which the near side reads
-//! as "too old to open shells".
+//! - [`PaneRequest::On`]: an `Ensure` or a `Probe` for a pane on another of
+//!   the far project's machines, a third one: a workspace's shell, which runs
+//!   where the workspace is. This machine may have no way there, so the far
+//!   side asks it as its hub would ([`MachinePanes`]).
+//!
+//! `Place` and `On` came after the relay's v3 without a new protocol version
+//! (the rule in [`crate::source::wire`]): a far Shelbi from before them
+//! answers [`PaneReply::Failed`] with [`UNKNOWN_REQUEST`], which the near side
+//! reads as "too old to open shells". The machine is in the request, not in
+//! the launch, for that answer: an older far Shelbi would pass over a field it
+//! doesn't know and open the shell on its own machine.
 //!
 //! [`FarPanes`] is the far side; `shelbi relay` injects
 //! [`FarPanes::live`]'s [`handler`](FarPanes::handler). The near side's
@@ -111,6 +118,9 @@ pub enum PaneRequest {
     Menu,
     /// Where a shell opens there.
     Place { place: FarPlace },
+    /// `request` (an `Ensure` or a `Probe`), of the far project's machine
+    /// `machine` instead of the far machine itself.
+    On { machine: String, request: Box<PaneRequest> },
     /// A request this build doesn't know (a newer client's).
     #[serde(other)]
     Unknown,
@@ -141,6 +151,9 @@ pub enum PaneReply {
     },
     /// Where a shell opens.
     Placed { shell: PlacedShell },
+    /// The machine a [`PaneRequest::On`] names couldn't be reached from
+    /// there: the near side keeps trying. No other request is answered so.
+    Unreachable { message: String },
     /// Anything else.
     Failed { message: String },
 }
@@ -175,6 +188,12 @@ pub type EnvSource = Arc<dyn Fn(Option<&str>) -> Result<LaunchEnv, String> + Sen
 /// ([`ShellSpec::at`]).
 pub type ShellSource = Arc<dyn Fn(Option<&str>, &ShellPlace) -> Result<ShellSpec, String> + Send + Sync>;
 
+/// Answers a request for a pane on another of a project's machines
+/// ([`PaneRequest::On`]): the project, the machine's name, the request.
+/// Reaching it is the orchestrator's, so its caller injects this
+/// (`shelbi_orchestrator::machine_panes::answer`).
+pub type MachinePanes = Arc<dyn Fn(&str, &str, PaneRequest) -> PaneReply + Send + Sync>;
+
 /// The far side of the `pane` service: this machine's panes. See the module
 /// docs.
 #[derive(Clone)]
@@ -187,18 +206,22 @@ pub struct FarPanes {
     pub env: EnvSource,
     /// Where this machine's shells open.
     pub shells: ShellSource,
+    /// The panes on the project's other machines.
+    pub machines: MachinePanes,
 }
 
 impl FarPanes {
     /// This machine's panes, as `shelbi relay` serves them: spawned by this
     /// very binary into the Shelbi home's sessions, launched from the live
-    /// config ([`LaunchEnv::live`]).
-    pub fn live() -> FarPanes {
+    /// config ([`LaunchEnv::live`]). `machines` reaches the projects' other
+    /// machines.
+    pub fn live(machines: MachinePanes) -> FarPanes {
         FarPanes {
             exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("shelbi")),
             root: None,
             env: Arc::new(LaunchEnv::live),
             shells: Arc::new(ShellSpec::at),
+            machines,
         }
     }
 
@@ -288,6 +311,7 @@ impl FarPanes {
                 Ok(shell) => PaneReply::Placed { shell },
                 Err(e) => failed(e),
             },
+            PaneRequest::On { machine, request } => (self.machines)(project, &machine, *request),
             PaneRequest::Unknown => failed(UNKNOWN_REQUEST.into()),
         }
     }
@@ -337,6 +361,10 @@ mod tests {
             r#"{"op":"ensure","id":"k3v7q2xa","launch":{"kind":"shell","dir":"/srv/api"},"cols":80,"rows":24}"#
         );
         assert_eq!(serde_json::to_string(&PaneRequest::Menu).unwrap(), r#"{"op":"menu"}"#);
+        let on = PaneRequest::On { machine: "mac2".into(), request: Box::new(PaneRequest::Probe { id: id() }) };
+        let json = r#"{"op":"on","machine":"mac2","request":{"op":"probe","id":"k3v7q2xa"}}"#;
+        assert_eq!(serde_json::to_string(&on).unwrap(), json);
+        assert_eq!(serde_json::from_str::<PaneRequest>(json).unwrap(), on);
         for (place, json) in [
             (FarPlace::Home, r#"{"op":"place","place":{"at":"home"}}"#),
             (FarPlace::Project, r#"{"op":"place","place":{"at":"project"}}"#),
@@ -364,6 +392,7 @@ mod tests {
             PaneReply::Probed { probe: FarProbe::Exiting },
             PaneReply::Probed { probe: FarProbe::Gone { ended: PaneEnded::default() } },
             PaneReply::Failed { message: "boom".into() },
+            PaneReply::Unreachable { message: "mac2 is offline".into() },
             PaneReply::Placed { shell: PlacedShell { label: "zsh · api".into(), dir: "/srv/api".into() } },
         ] {
             let json = serde_json::to_vec(&reply).unwrap();
@@ -379,6 +408,9 @@ mod tests {
             root: Some(sessions.path().to_path_buf()),
             env: Arc::new(|_| Err("no config here".into())),
             shells: Arc::new(|_, _| Err("no shells here".into())),
+            machines: Arc::new(|project, machine, request| PaneReply::Failed {
+                message: format!("{project}, {machine}: {request:?}"),
+            }),
         };
         assert!(matches!(far.answer("demo", PaneRequest::Unknown), PaneReply::Failed { .. }));
         let handler = far.clone().handler();
@@ -394,6 +426,12 @@ mod tests {
             rows: 24,
         };
         assert_eq!(far.answer("demo", ensure), PaneReply::Failed { message: "no config here".into() });
+        // One for another machine goes there, never to this one's sessions.
+        let on = PaneRequest::On { machine: "mac2".into(), request: Box::new(PaneRequest::Probe { id: id() }) };
+        match far.answer("demo", on) {
+            PaneReply::Failed { message } => assert!(message.starts_with("demo, mac2: Probe"), "{message}"),
+            other => panic!("{other:?}"),
+        }
         // Nothing ran under the name: a probe says gone, never found.
         match far.answer("demo", PaneRequest::Probe { id: id() }) {
             PaneReply::Probed { probe: FarProbe::Gone { ended } } => assert!(!ended.found),
@@ -439,6 +477,7 @@ mod tests {
                     }
                 }
             }),
+            machines: Arc::new(|_, _, _| panic!("not asked")),
         };
         let place = |project: &str, place: FarPlace| far.answer(project, PaneRequest::Place { place });
         let at = |label: &str, dir: PathBuf| PaneReply::Placed { shell: PlacedShell { label: label.into(), dir } };

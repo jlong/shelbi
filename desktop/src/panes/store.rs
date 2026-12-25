@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use shelbi_app::panes::remote::FarProbe;
 use shelbi_app::panes::store::{self as layouts, Client, SavedLayout};
 use shelbi_app::panes::{self, LaunchKind, Layout, Page, PaneLaunch, TabKind};
 use shelbi_app::session::pane::EXIT_WAIT;
@@ -50,6 +51,16 @@ impl From<PaneProbe> for Found {
             PaneProbe::Live(_) => Found::Live,
             PaneProbe::Exiting => Found::Exiting,
             PaneProbe::Gone(ended) => Found::Gone(ended),
+        }
+    }
+}
+
+impl From<FarProbe> for Found {
+    fn from(probe: FarProbe) -> Found {
+        match probe {
+            FarProbe::Live => Found::Live,
+            FarProbe::Exiting => Found::Exiting,
+            FarProbe::Gone { ended } => Found::Gone(ended),
         }
     }
 }

@@ -42,7 +42,7 @@ impl ExitRule {
     /// for `ran_for`. `false` means it keeps its ended card.
     pub fn closes(&self, kind: &LaunchKind, exited: Option<&Exited>, ran_for: Duration) -> bool {
         let clean = exited.is_some_and(|e| e.code == Some(0) && e.signal.is_none());
-        clean && matches!(kind, LaunchKind::Shell | LaunchKind::Editor) && ran_for >= self.quick
+        clean && (kind.is_shell() || *kind == LaunchKind::Editor) && ran_for >= self.quick
     }
 }
 
@@ -50,7 +50,7 @@ impl ExitRule {
 /// closes quietly instead of showing its card: only a Shell that exited by
 /// itself with status 0 (row 8).
 pub fn closes_when_found_ended(kind: &LaunchKind, ended: &PaneEnded) -> bool {
-    *kind == LaunchKind::Shell && ended.exited_cleanly()
+    kind.is_shell() && ended.exited_cleanly()
 }
 
 #[cfg(test)]

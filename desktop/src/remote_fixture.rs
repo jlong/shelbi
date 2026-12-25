@@ -26,6 +26,9 @@
 //! Shelbi from before panes (no `pane` service). The sessions it started
 //! end with the fixture.
 //!
+//! A machine of the far project that only the far host reaches is
+//! [`FarHost::other_machine`]: a stand-in for the far side's SSH to it.
+//!
 //! More than one far host (the machine registry's tests): [`FarHost::another`]
 //! is a second host with its own relay, far daemon and hub, sharing the first
 //! one's temp home and connector. Each host's link opens a fresh in-process
@@ -140,6 +143,12 @@ pub const FAR_HOME: &str = "/home/jlong";
 /// The far project's folder.
 pub const FAR_CHECKOUT: &str = "/home/jlong/Workspaces/far";
 
+/// Whether the project says its workspace `name` is on another machine.
+fn elsewhere(project: &str, name: &str) -> bool {
+    let project = shelbi_state::load_project(project).expect("the fixture's project");
+    shelbi_app::panes::WorkspacePlace::of(&project, name).is_ok_and(|place| place.machine.is_some())
+}
+
 impl FarPanes {
     /// The relay's handler over these panes.
     fn handler(self: &Arc<Self>) -> shelbi_client::PaneHandler {
@@ -168,6 +177,9 @@ impl FarPanes {
                         FarPlace::Workspace { name } if name == "gone" => {
                             PaneReply::Failed { message: "There's no workspace named gone.".into() }
                         }
+                        FarPlace::Workspace { name } if elsewhere(project, &name) => PaneReply::Failed {
+                            message: format!("{name}'s worktree is on another machine."),
+                        },
                         FarPlace::Workspace { name } => {
                             at(&format!("bash · {name}"), format!("{FAR_CHECKOUT}/.shelbi/wt/{name}"))
                         }
@@ -199,6 +211,11 @@ impl FarPanes {
                             }
                         }
                     }
+                }
+                // Another of the project's machines: the far side's real way
+                // there, over the seam [`FarHost::other_machine`] sets.
+                Ok(PaneRequest::On { machine, request }) => {
+                    shelbi_orchestrator::machine_panes::answer(project, &machine, *request)
                 }
                 Ok(PaneRequest::Unknown) | Err(_) => PaneReply::Failed { message: "unknown".into() },
             };
@@ -238,6 +255,94 @@ impl FarPanes {
                 let _ = conn.kill(None);
             }
         }
+    }
+}
+
+/// The far project's machine only its host reaches: what `ssh` from there
+/// would do, in this process. It is gone when this is dropped.
+pub struct OtherMachine(Arc<Other>);
+
+struct Other {
+    host: String,
+    up: AtomicBool,
+    /// Each session started there: its name, its command, its socket.
+    started: Mutex<Vec<(String, String, PathBuf)>>,
+}
+
+struct OtherSsh(Arc<Other>);
+
+impl Other {
+    fn reach(&self, host: &shelbi_core::Host) -> Result<(), shelbi_core::Error> {
+        assert_eq!(host, &shelbi_core::Host::Ssh { host: self.host.clone() }, "only its own machine");
+        match self.up.load(Ordering::SeqCst) {
+            true => Ok(()),
+            false => Err(shelbi_core::Error::Other(format!("ssh: connect to host {}: Network is unreachable", self.host))),
+        }
+    }
+}
+
+impl shelbi_orchestrator::remote_session::RemoteSsh for OtherSsh {
+    fn launch(&self, host: &shelbi_core::Host, _: &str, spec: &shelbi_session::SpawnSpec) -> shelbi_core::Result<()> {
+        self.0.reach(host)?;
+        let root = shelbi_state::sessions_dir().expect("the fixture's home");
+        let sock = run_session(&root, &spec.name, spec.cols, spec.rows).map_err(shelbi_core::Error::Other)?;
+        self.0.started.lock().unwrap().push((spec.name.clone(), spec.child_argv.join(" "), sock));
+        Ok(())
+    }
+
+    fn open_relay(
+        &self,
+        host: &shelbi_core::Host,
+        _: &str,
+    ) -> Result<shelbi_orchestrator::remote_session::RelayHandle, shelbi_ssh::failure::ConnectionFailure> {
+        self.0.reach(host)?;
+        let (near, far) = UnixStream::pair().unwrap();
+        let (near_read, far_read) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+        let root = shelbi_state::sessions_dir().expect("the fixture's home");
+        std::thread::spawn(move || {
+            let _ = shelbi_client::serve_relay_with(Box::new(far_read), Box::new(far), &root, RelayServices::default());
+        });
+        let channel = RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap();
+        Ok(shelbi_orchestrator::remote_session::RelayHandle::new(channel, Box::new(())))
+    }
+}
+
+impl OtherMachine {
+    /// It answers, or it's away: every channel to it is cut too.
+    pub fn up(&self, up: bool) {
+        self.0.up.store(up, Ordering::SeqCst);
+        shelbi_orchestrator::remote_session::reset_relays();
+    }
+
+    /// The names of the sessions started there, in order.
+    pub fn launched(&self) -> Vec<String> {
+        self.0.started.lock().unwrap().iter().map(|(name, ..)| name.clone()).collect()
+    }
+
+    /// The command each was started with.
+    pub fn scripts(&self) -> Vec<String> {
+        self.0.started.lock().unwrap().iter().map(|(_, script, _)| script.clone()).collect()
+    }
+
+    /// How many of them still run.
+    pub fn running(&self) -> usize {
+        self.0.started.lock().unwrap().iter().filter(|(.., sock)| takes_connections(sock)).count()
+    }
+}
+
+impl Drop for Other {
+    fn drop(&mut self) {
+        for (.., sock) in self.started.get_mut().unwrap().drain(..) {
+            if let Ok((conn, _)) = shelbi_client::Connection::open(&sock, None, shelbi_proto::capability::ALL) {
+                let _ = conn.kill(None);
+            }
+        }
+    }
+}
+
+impl Drop for OtherMachine {
+    fn drop(&mut self) {
+        shelbi_orchestrator::remote_session::set_test_seam(None);
     }
 }
 
@@ -475,6 +580,28 @@ impl FarHost {
             socket,
             panes,
         }
+    }
+
+    /// Give the project another machine, `name`, with `workspace` on it.
+    pub fn other_machine(&self, name: &str, workspace: &str) -> OtherMachine {
+        use shelbi_state::machine_state::{save_machine_record, MachineRecord, SOURCE_PATH};
+        let config = shelbi_state::projects_dir().unwrap().join(format!("{}.yaml", self.project));
+        let text = std::fs::read_to_string(&config).unwrap();
+        let machine = format!("  - name: {name}\n    kind: ssh\n    host: {name}\n    work_dir: /srv/far\nworkspaces:\n");
+        let text = text.replace("workspaces:\n", &machine) + &format!("  - name: {workspace}\n    machine: {name}\n");
+        std::fs::write(config, text).unwrap();
+        let record = MachineRecord {
+            path: "shelbi".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            compatible: true,
+            source: SOURCE_PATH.into(),
+            checked_at: chrono::Utc::now(),
+            host: None,
+        };
+        save_machine_record(name, Some(record)).unwrap();
+        let other = Arc::new(Other { host: name.into(), up: AtomicBool::new(true), started: Mutex::default() });
+        shelbi_orchestrator::remote_session::set_test_seam(Some(Arc::new(OtherSsh(other.clone()))));
+        OtherMachine(other)
     }
 
     /// The host drops off the network: its relay goes quiet (the link reads

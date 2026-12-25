@@ -78,7 +78,10 @@ fn write_persistent_reopen_markers(
         SessionRef::Workspace(w) => RelaunchPane::Workspace { workspace: w.clone() },
         // Content targets are never persistent, and a split pane's session
         // is its pane's to relaunch, never the daemon's.
-        SessionRef::Review { .. } | SessionRef::WorkspaceContent { .. } | SessionRef::Pane(_) => return Ok(()),
+        SessionRef::Review { .. }
+        | SessionRef::WorkspaceContent { .. }
+        | SessionRef::Pane(_)
+        | SessionRef::MachinePane { .. } => return Ok(()),
     };
     state_write::write(project, link, StateWrite::RequestRelaunch { pane })
 }
@@ -135,7 +138,7 @@ impl Relauncher for ReviewRelauncher {
                     Ok(())
                 }
             }
-            SessionRef::WorkspaceContent { .. } | SessionRef::Pane(_) => Ok(()),
+            SessionRef::WorkspaceContent { .. } | SessionRef::Pane(_) | SessionRef::MachinePane { .. } => Ok(()),
         }
     }
 }
@@ -176,7 +179,7 @@ impl Relauncher for WorkspaceContentRelauncher {
                     Ok(())
                 }
             }
-            SessionRef::Review { .. } | SessionRef::Pane(_) => Ok(()),
+            SessionRef::Review { .. } | SessionRef::Pane(_) | SessionRef::MachinePane { .. } => Ok(()),
         }
     }
 }

@@ -29,7 +29,9 @@
 - **Idle workspaces** show the TUI's idle placeholder (its wording, from
   `shelbi_app::session::idle_placeholder_lines`, naming the user's palette
   chord) and re-attach as soon as the workspace's sidebar row changes.
-- **The user shell.** The toggle asks the daemon for the workspace's shell
+- **The user shell.** *(Since `workspace-shell-pane` it is a split pane of the
+  workspace's page: see `split-panes.md`. The daemon ops stay for the review
+  page and older clients.)* The toggle asks the daemon for the workspace's shell
   (new `WorkspaceSessionOp::EnsureShell`), a login shell in the worktree named
   `<project>/ws/<name>/shell`, and attaches it in a second terminal beside the
   agent. A draggable divider splits them (`src/views/workspace_layout.rs`,

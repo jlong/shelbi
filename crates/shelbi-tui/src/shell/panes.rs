@@ -937,7 +937,7 @@ impl PaneHost {
         }
         let home = self.home();
         match s.launch.kind {
-            LaunchKind::Shell if !pane.on_alt_screen() => None,
+            LaunchKind::Shell | LaunchKind::WorkspaceShell(_) if !pane.on_alt_screen() => None,
             _ => Some(describe(&s.launch, &home)),
         }
     }

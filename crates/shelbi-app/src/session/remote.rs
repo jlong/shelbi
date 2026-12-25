@@ -65,6 +65,13 @@
 //! ([`pane_menu_over`]). A far Shelbi older than relay protocol v3 can't do
 //! any of it, and is refused with [`RemotePaneError::Unsupported`] before
 //! anything is sent.
+//!
+//! A pane may run on another of the far project's machines instead (`on`, a
+//! workspace's shell: [`crate::panes::WorkspaceShell`]). The far side then
+//! starts and probes it there ([`PaneRequest::On`]) and bridges its session
+//! ([`SessionRef::MachinePane`]), the two hops of a workspace's agent. A far
+//! Shelbi too old for that is [`RemotePaneError::MachinesUnsupported`], and
+//! nothing is started anywhere.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,7 +87,7 @@ use super::{
 use crate::launch::link::{sign_in_refused, HostLink};
 use crate::panes::launch::LaunchRefused;
 use crate::panes::remote::{FarMenu, FarPlace, FarProbe, PaneReply, PaneRequest, PlacedShell, UNKNOWN_REQUEST};
-use crate::panes::{PaneId, PaneLaunch};
+use crate::panes::{LaunchKind, PaneId, PaneLaunch};
 use crate::launch::remote::{RemoteConnector, RemoteError, RemoteSession};
 use crate::source::remote::RelayLink;
 use crate::source::wire::AskError;
@@ -279,7 +286,9 @@ pub fn attach_over(link: &dyn RelayLink, project: &str, target: &SessionRef) -> 
             }
             // Nothing brings a pane's session back by itself: only its
             // pane's Relaunch does.
-            SessionRef::Pane(_) => ConnectFailure::Message(no_live_session_error(&want, None)),
+            SessionRef::Pane(_) | SessionRef::MachinePane { .. } => {
+                ConnectFailure::Message(no_live_session_error(&want, None))
+            }
         });
     };
     attach_stream(link, &session.short_id, &want)
@@ -407,6 +416,9 @@ pub enum RemotePaneError {
     /// The far Shelbi is too old to say where a shell opens there (it is
     /// from before remote shells): no shell opens, here or there.
     ShellsUnsupported { host: String },
+    /// The far Shelbi is too old to open a shell on another of its project's
+    /// machines, `machine`: no shell opens, on any machine.
+    MachinesUnsupported { host: String, machine: String },
     /// The far side won't launch it: [`LaunchRefused`] there (not
     /// installed on that machine, ...).
     Refused(LaunchRefused),
@@ -425,6 +437,10 @@ impl std::fmt::Display for RemotePaneError {
             RemotePaneError::ShellsUnsupported { host } => {
                 let host = crate::remote_window::bare_host(host);
                 write!(f, "Shelbi on {host} is too old to open shells: update it there.")
+            }
+            RemotePaneError::MachinesUnsupported { host, machine } => {
+                let host = crate::remote_window::bare_host(host);
+                write!(f, "Shelbi on {host} is too old to open a shell on {machine}: update it on {host}.")
             }
             RemotePaneError::Refused(refused) => write!(f, "{refused}"),
             RemotePaneError::Starting(m) | RemotePaneError::Unreachable(m) | RemotePaneError::Failed(m) => {
@@ -487,14 +503,48 @@ fn pane_reply_error(host: &str, reply: PaneReply) -> RemotePaneError {
     match reply {
         PaneReply::Refused { refused } => RemotePaneError::Refused(refused),
         PaneReply::Starting { message } => RemotePaneError::Starting(message),
+        PaneReply::Unreachable { message } => RemotePaneError::Unreachable(message),
         PaneReply::Failed { message } => RemotePaneError::Failed(message),
         other => RemotePaneError::Failed(format!("{host} answered a pane request oddly: {other:?}")),
     }
 }
 
-/// Make sure pane `id` of `project` runs on `link`'s machine, spawning
-/// `launch` there at `size` (resolved with the far config) when it doesn't.
-/// `Ok(true)` when this call spawned it. Blocking.
+/// [`pane_call`] about a pane `on` another of the project's machines, or
+/// (`None`) on `link`'s own.
+fn pane_call_on(
+    link: &dyn RelayLink,
+    project: &str,
+    on: Option<&str>,
+    request: PaneRequest,
+) -> Result<PaneReply, RemotePaneError> {
+    let Some(machine) = on else {
+        return pane_call(link, project, &request);
+    };
+    let request = PaneRequest::On { machine: machine.to_string(), request: Box::new(request) };
+    match pane_call(link, project, &request)? {
+        PaneReply::Failed { message } if message == UNKNOWN_REQUEST => Err(RemotePaneError::MachinesUnsupported {
+            host: link.host().to_string(),
+            machine: machine.to_string(),
+        }),
+        reply => Ok(reply),
+    }
+}
+
+/// `launch` as the machine that runs it is asked for it: a workspace's shell
+/// is a shell like any other there, so a far Shelbi from before the Shell
+/// button's panes starts it too.
+fn plain(launch: &PaneLaunch) -> PaneLaunch {
+    let kind = match &launch.kind {
+        LaunchKind::WorkspaceShell(_) => LaunchKind::Shell,
+        kind => kind.clone(),
+    };
+    PaneLaunch { kind, dir: launch.dir.clone() }
+}
+
+/// Make sure pane `id` of `project` runs on `link`'s machine (or on the
+/// machine `launch` names, through it), spawning `launch` there at `size`
+/// (resolved with the far config) when it doesn't. `Ok(true)` when this call
+/// spawned it. Blocking.
 pub fn ensure_pane_over(
     link: &dyn RelayLink,
     project: &str,
@@ -504,20 +554,26 @@ pub fn ensure_pane_over(
 ) -> Result<bool, RemotePaneError> {
     let request = PaneRequest::Ensure {
         id: id.clone(),
-        launch: launch.clone(),
+        launch: plain(launch),
         cols: size.cols,
         rows: size.rows,
     };
-    match pane_call(link, project, &request)? {
+    match pane_call_on(link, project, launch.kind.machine(), request)? {
         PaneReply::Ensured { spawned, .. } => Ok(spawned),
         other => Err(pane_reply_error(link.host(), other)),
     }
 }
 
-/// The attach-only look at pane `id` of `project` on `link`'s machine:
-/// live, on its way out, or gone and how ([`FarProbe`]). Blocking.
-pub fn probe_pane_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> Result<FarProbe, RemotePaneError> {
-    match pane_call(link, project, &PaneRequest::Probe { id: id.clone() })? {
+/// The attach-only look at pane `id` of `project` on `link`'s machine (`on`
+/// another of the project's, through it): live, on its way out, or gone and
+/// how ([`FarProbe`]). Blocking.
+pub fn probe_pane_over(
+    link: &dyn RelayLink,
+    project: &str,
+    id: &PaneId,
+    on: Option<&str>,
+) -> Result<FarProbe, RemotePaneError> {
+    match pane_call_on(link, project, on, PaneRequest::Probe { id: id.clone() })? {
         PaneReply::Probed { probe } => Ok(probe),
         other => Err(pane_reply_error(link.host(), other)),
     }
@@ -532,14 +588,14 @@ pub fn pane_menu_over(link: &dyn RelayLink, project: &str) -> Result<FarMenu, Re
     }
 }
 
-/// What pane `id`'s session of `project` on `link`'s machine is doing, asked
-/// over a session stream that never attaches, so any far Shelbi that has
+/// What pane `id`'s session of `project` on `link`'s machine (`on` another of
+/// the project's, through it) is doing, asked over a session stream that never attaches, so any far Shelbi that has
 /// panes takes the question (one that can't answer it is
 /// [`PaneActivity::Unknown`]). Blocking.
-pub fn pane_activity_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> PaneActivity {
+pub fn pane_activity_over(link: &dyn RelayLink, project: &str, id: &PaneId, on: Option<&str>) -> PaneActivity {
     use shelbi_proto::SessionOpenError;
-    match pane_stream(link, project, &SessionRef::Pane(id.clone())) {
-        Ok(stream) => super::pane::ask_activity(move || Connection::connect(Box::new(stream), None, &[capability::INFO])),
+    match pane_stream(link, project, &SessionRef::pane(id, on)) {
+        Ok(stream) => super::pane::transport_activity(Box::new(stream)),
         // Exiting counts as over: its exit is written.
         Err(PaneStreamError::Far(SessionOpenError::NoSession { .. })) => PaneActivity::Ended,
         Err(_) => PaneActivity::Unknown,
@@ -560,8 +616,9 @@ pub fn place_shell_over(link: &dyn RelayLink, project: &str, place: FarPlace) ->
     }
 }
 
-/// Attach to pane `id` of `project` on `link`'s machine with a full replay,
-/// through the relay's `session` service. A pane's session never comes back
+/// Attach to pane `id` of `project` on `link`'s machine (`on` another of the
+/// project's, through it) with a full replay, through the relay's `session`
+/// service. A pane's session never comes back
 /// by itself, so one that isn't there is a message (its pane offers
 /// Relaunch), unless `fresh` (just spawned, not registered yet): then it is
 /// starting. Blocking.
@@ -569,9 +626,10 @@ pub fn attach_pane_over(
     link: &dyn RelayLink,
     project: &str,
     id: &PaneId,
+    on: Option<&str>,
     fresh: bool,
 ) -> Result<Connected, ConnectFailure> {
-    let target = SessionRef::Pane(id.clone());
+    let target = SessionRef::pane(id, on);
     let want = discovery_name(project, &target);
     let stream = open_pane_session(link, project, &target, &want, fresh)?;
     connect_stream(stream, link, &want)
@@ -626,15 +684,20 @@ fn open_pane_session(
     })
 }
 
-/// End pane `id` of `project` on `link`'s machine (its pane closed): its
-/// session gets a hangup, sent over the session stream as a local pane's
+/// End pane `id` of `project` on `link`'s machine, or `on` another of the
+/// project's (its pane closed): its session gets a hangup, sent over the session stream as a local pane's
 /// is. `Ok` only when nothing runs under its name any more, or the hangup
 /// was sent: a machine that can't be reached, or a session that couldn't be
 /// opened, is an error, since it may still be running there. Blocking.
-pub fn end_pane_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> Result<(), RemotePaneError> {
+pub fn end_pane_over(
+    link: &dyn RelayLink,
+    project: &str,
+    id: &PaneId,
+    on: Option<&str>,
+) -> Result<(), RemotePaneError> {
     use shelbi_proto::SessionOpenError;
     let host = link.host();
-    let target = SessionRef::Pane(id.clone());
+    let target = SessionRef::pane(id, on);
     let want = discovery_name(project, &target);
     let stream = match pane_stream(link, project, &target) {
         Ok(stream) => stream,
@@ -654,7 +717,8 @@ pub fn end_pane_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> Result
         .map_err(|e| RemotePaneError::Failed(format!("ending `{want}` on `{host}`: {e}")))
 }
 
-/// A split pane in a remote tab: its session runs on the tab's machine.
+/// A split pane in a remote tab: its session runs on the tab's machine, or
+/// on another of its project's that the tab's machine reaches.
 /// Attach-or-spawn by name, as [`super::PaneConnector`] is locally, with
 /// the spawn done by the far relay ([`ensure_pane_over`]) and the attach
 /// through it ([`attach_pane_over`]). It rides the window's
@@ -663,6 +727,8 @@ pub fn end_pane_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> Result
 pub struct RemotePaneConnector {
     sessions: Arc<RemoteSessionConnector>,
     id: PaneId,
+    /// The project's machine it runs on, when that isn't the tab's.
+    on: Option<String>,
     /// What to spawn when the far name has no live session; `None` only
     /// attaches (a restore).
     launch: Option<PaneLaunch>,
@@ -686,6 +752,7 @@ impl RemotePaneConnector {
         RemotePaneConnector {
             sessions,
             id,
+            on: launch.kind.machine().map(str::to_string),
             launch: Some(launch),
             size,
             spawned: Mutex::new(false),
@@ -693,12 +760,14 @@ impl RemotePaneConnector {
         }
     }
 
-    /// Only attach to pane `id`'s far session (a restore: a gone session
-    /// shows its ended card).
-    pub fn attach_only(sessions: Arc<RemoteSessionConnector>, id: PaneId) -> Self {
+    /// Only attach to pane `id`'s far session, `on` another of the project's
+    /// machines when it runs there (a restore: a gone session shows its ended
+    /// card).
+    pub fn attach_only(sessions: Arc<RemoteSessionConnector>, id: PaneId, on: Option<&str>) -> Self {
         RemotePaneConnector {
             sessions,
             id,
+            on: on.map(str::to_string),
             launch: None,
             size: GridSize::new(80, 24),
             spawned: Mutex::new(false),
@@ -721,7 +790,7 @@ impl RemotePaneConnector {
     /// Blocking.
     pub fn probe(&self, project: &str) -> Result<FarProbe, RemotePaneError> {
         let link = self.channel()?;
-        probe_pane_over(&*link, project, &self.id)
+        probe_pane_over(&*link, project, &self.id, self.on.as_deref())
     }
 
     /// End the far session (its pane closed): a hangup, and no later
@@ -731,7 +800,7 @@ impl RemotePaneConnector {
         self.ended.store(true, Ordering::SeqCst);
         let _spawning = self.spawned.lock().unwrap_or_else(|p| p.into_inner());
         let link = self.channel()?;
-        end_pane_over(&*link, project, &self.id)
+        end_pane_over(&*link, project, &self.id, self.on.as_deref())
     }
 
     fn channel(&self) -> Result<Arc<dyn RelayLink>, RemotePaneError> {
@@ -756,15 +825,15 @@ impl RemoteSessionConnector {
 
     /// What pane `id`'s session of `project` there is doing
     /// ([`pane_activity_over`]). Blocking.
-    pub fn pane_activity(&self, project: &str, id: &PaneId) -> PaneActivity {
-        self.pane_channel().map_or(PaneActivity::Unknown, |link| pane_activity_over(&*link, project, id))
+    pub fn pane_activity(&self, project: &str, id: &PaneId, on: Option<&str>) -> PaneActivity {
+        self.pane_channel().map_or(PaneActivity::Unknown, |link| pane_activity_over(&*link, project, id, on))
     }
 
     /// End pane `id` of `project` there, whichever connector started it
     /// ([`end_pane_over`]). Blocking.
-    pub fn end_pane(&self, project: &str, id: &PaneId) -> Result<(), RemotePaneError> {
+    pub fn end_pane(&self, project: &str, id: &PaneId, on: Option<&str>) -> Result<(), RemotePaneError> {
         let link = self.pane_channel()?;
-        end_pane_over(&*link, project, id)
+        end_pane_over(&*link, project, id, on)
     }
 
     /// The host's channel, for a pane request.
@@ -794,6 +863,6 @@ impl Connector for RemotePaneConnector {
                 *spawned = true;
             }
         }
-        attach_pane_over(&*link, project, &self.id, fresh)
+        attach_pane_over(&*link, project, &self.id, self.on.as_deref(), fresh)
     }
 }
