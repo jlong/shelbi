@@ -20,6 +20,7 @@ use shelbi_app::launch::RemoteListing;
 use shelbi_app::source::ProjectKey;
 
 use crate::project_tabs::{is_project_tab, tab_id, tab_key, ProjectTabs, NEW_TAB};
+use crate::tab_order;
 use crate::window_state::SavedMachineTabs;
 
 /// How many listed projects a first visit to a machine opens tabs for when
@@ -76,27 +77,29 @@ pub fn park(away: &mut Away, set: MachineTabs) {
 /// tabbed in another window's set for the machine (`elsewhere`, tab ids:
 /// two windows don't share a tab). A listing that marks none open (an older
 /// host, or nothing open) gives the listed projects, in its order, up to
-/// [`FIRST_VISIT_MAX`]. Nothing left: the New tab. The first tab is
-/// selected.
-pub fn first_visit(machine: &MachineId, listing: &RemoteListing, elsewhere: &[String]) -> MachineTabs {
+/// [`FIRST_VISIT_MAX`]. They are in the user's own order for the machine
+/// (`mine`), else its app's ([`tab_order`]). Nothing left: the New tab. The
+/// first tab is selected.
+pub fn first_visit(machine: &MachineId, listing: &RemoteListing, mine: &[String], elsewhere: &[String]) -> MachineTabs {
     let host = machine.host();
     let id = |name: &str| match host {
         Some(host) => tab_id(&ProjectKey::remote(host, name)),
         None => tab_id(&ProjectKey::local(name)),
     };
     let free = |name: &&str| !elsewhere.iter().any(|e| *e == id(name));
-    let open: Vec<&str> = listing.projects.iter().filter(|p| p.open).map(|p| p.name.as_str()).collect();
-    let names: Vec<&str> = if open.is_empty() {
-        listing
-            .projects
-            .iter()
-            .map(|p| p.name.as_str())
-            .filter(free)
-            .take(FIRST_VISIT_MAX)
-            .collect()
-    } else {
-        open.into_iter().filter(free).collect()
-    };
+    let any_open = listing.projects.iter().any(|p| p.open);
+    let mut names: Vec<&str> = listing
+        .projects
+        .iter()
+        .filter(|p| p.open || !any_open)
+        .map(|p| p.name.as_str())
+        .filter(free)
+        .collect();
+    let theirs = listing.tab_order.as_deref().unwrap_or_default();
+    names.sort_by_key(|name| tab_order::place(name, mine, theirs));
+    if !any_open {
+        names.truncate(FIRST_VISIT_MAX);
+    }
     let mut tabs = ProjectTabs::on(machine.clone(), names.into_iter().map(id));
     if tabs.is_empty() {
         tabs.insert(NEW_TAB);
@@ -166,6 +169,7 @@ mod tests {
                     open: *open,
                 })
                 .collect(),
+            tab_order: None,
             native: None,
             binary: None,
         }
@@ -174,30 +178,43 @@ mod tests {
     #[test]
     fn first_visit_takes_the_far_open_projects() {
         let l = listing(&[("api", true), ("web", false), ("docs", true)]);
-        let set = first_visit(&devbox(), &l, &[]);
+        let set = first_visit(&devbox(), &l, &[], &[]);
         assert_eq!(set.tabs.order(), ["devbox:api", "devbox:docs"]);
         assert_eq!(set.selection(), Some("devbox:api"));
         // One tabbed in another window on devbox stays there.
-        let set = first_visit(&devbox(), &l, &["devbox:api".into(), "api".into()]);
+        let set = first_visit(&devbox(), &l, &[], &["devbox:api".into(), "api".into()]);
         assert_eq!(set.tabs.order(), ["devbox:docs"]);
+    }
+
+    #[test]
+    fn first_visit_takes_the_users_order_then_the_machines() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut l = listing(&[("api", true), ("web", true), ("shut", false), ("docs", true), ("new", true)]);
+        l.tab_order = Some(names(&["docs", "shut", "web"]));
+        let set = first_visit(&devbox(), &l, &[], &[]);
+        // Open with no tab there: last, as listed.
+        assert_eq!(set.tabs.order(), ["devbox:docs", "devbox:web", "devbox:api", "devbox:new"]);
+        assert_eq!(set.selection(), Some("devbox:docs"));
+        let set = first_visit(&devbox(), &l, &names(&["web", "shut", "api"]), &[]);
+        assert_eq!(set.tabs.order(), ["devbox:web", "devbox:api", "devbox:docs", "devbox:new"]);
     }
 
     #[test]
     fn first_visit_with_nothing_marked_open_takes_the_listed_projects_up_to_eight() {
         let names: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
         let projects: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), false)).collect();
-        let set = first_visit(&devbox(), &listing(&projects), &["devbox:p0".into()]);
+        let set = first_visit(&devbox(), &listing(&projects), &[], &["devbox:p0".into()]);
         assert_eq!(set.tabs.order().len(), FIRST_VISIT_MAX);
         assert_eq!(set.tabs.order()[0], "devbox:p1", "the listing's order, minus the one elsewhere");
     }
 
     #[test]
     fn first_visit_with_nothing_to_show_is_the_new_tab() {
-        let set = first_visit(&devbox(), &listing(&[]), &[]);
+        let set = first_visit(&devbox(), &listing(&[]), &[], &[]);
         assert_eq!(set.tabs.order(), [NEW_TAB]);
         assert_eq!(set.selection(), Some(NEW_TAB));
         // Everything open is tabbed elsewhere.
-        let set = first_visit(&devbox(), &listing(&[("api", true)]), &["devbox:api".into()]);
+        let set = first_visit(&devbox(), &listing(&[("api", true)]), &[], &["devbox:api".into()]);
         assert_eq!(set.tabs.order(), [NEW_TAB]);
     }
 

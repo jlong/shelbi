@@ -308,6 +308,23 @@ impl ProjectTabs {
         true
     }
 
+    /// Put the project tabs in the order of their projects' `place`s (by
+    /// name), those with the same one staying in theirs. The New tab and the
+    /// shells' stay where they are among them. Whether the tabs changed.
+    pub fn arrange<K: Ord>(&mut self, place: impl Fn(&str) -> K) -> bool {
+        let before = self.projects();
+        let mut projects = before.clone();
+        projects.sort_by_key(|id| place(&tab_key(id).name));
+        if projects == before {
+            return false;
+        }
+        let slots = self.order.iter_mut().filter(|id| is_project_tab(id));
+        for (slot, project) in slots.zip(projects) {
+            *slot = project;
+        }
+        true
+    }
+
     /// Where `project`'s tab lands when dropped in gap `slot` (0 before the
     /// first tab, `strip().len()` after the last), as a [`Self::move_to`]
     /// index. `None` when the drop would leave it where it is (the gaps on
@@ -473,6 +490,21 @@ mod tests {
         assert!(!t.move_to("gone", 0), "an unknown project");
         assert_eq!(t.order(), ["api", "web", "site", "docs"]);
         assert!(!ProjectTabs::default().move_to("web", 0), "no tabs");
+    }
+
+    #[test]
+    fn arranging_moves_only_the_project_tabs() {
+        let shell = shell_tab_id(1);
+        let mut t = tabs(&["web", "api"]);
+        t.insert(&shell);
+        for id in ["docs", "site", NEW_TAB] {
+            t.insert(id);
+        }
+        // docs, then web; the rest after them as they were.
+        let place = |name: &str| ["docs", "web"].iter().position(|n| *n == name).unwrap_or(9);
+        assert!(t.arrange(place));
+        assert_eq!(t.order(), ["docs", "web", shell.as_str(), "api", "site", NEW_TAB]);
+        assert!(!t.arrange(place), "in order already");
     }
 
     #[test]

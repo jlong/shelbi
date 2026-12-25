@@ -216,8 +216,13 @@ impl ShelbiWindow {
         let over = state.as_ref().map_or(Some(me), |s| s.over);
         match (over, &state) {
             (Some(o), _) if o == me => {
+                let before = self.tabs.projects();
                 if self.tab_reorder.drop(&mut self.tabs, pointer_x) {
                     self.tabs_changed(cx);
+                    // A shell's tab dragged among them arranges none.
+                    if let Some(state) = state.as_ref().filter(|_| self.tabs.projects() != before) {
+                        self.arranged_by_hand(&state.project, cx);
+                    }
                 }
             }
             (Some(to), Some(state)) => {
@@ -316,6 +321,7 @@ impl ShelbiWindow {
         self.place_tab_pill = true;
         if self.tab_reorder.accept(&mut self.tabs, landing.x) {
             self.tabs_changed(cx);
+            self.arranged_by_hand(&landing.project, cx);
         }
         window.activate_window();
         self.switch_to(&landing.project, window, cx);

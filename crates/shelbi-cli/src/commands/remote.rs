@@ -199,6 +199,7 @@ mod tests {
                     open: false,
                 },
             ],
+            tab_order: None,
             native: None,
             binary: None,
         };
@@ -254,6 +255,20 @@ mod tests {
         assert_eq!(listing.protocol, REMOTE_PROTOCOL);
         assert!(listing.projects.iter().any(|p| p.name == "api" && p.open));
         assert!(listing.projects.iter().any(|p| p.name == "web" && !p.open));
+
+        // No desktop app here: the listing says nothing of its tabs' order.
+        assert_eq!(listing.tab_order, None);
+        assert!(json.get("tab_order").is_none(), "{text}");
+
+        // With one, its tabs' order, the listed projects only.
+        let windows = home.path().join(shelbi_app::launch::desktop_windows::SESSION_FILE_NAME);
+        std::fs::write(&windows, r#"{"slots": [{"open": true, "tabs": ["web", "ghost", "api"]}]}"#).unwrap();
+        let listing: RemoteListing = serde_json::from_str(&list(true).unwrap()).unwrap();
+        assert_eq!(listing.tab_order, Some(vec!["web".to_string(), "api".to_string()]));
+        // One that can't be read costs the order, not the listing.
+        std::fs::write(&windows, "{ torn").unwrap();
+        let listing: RemoteListing = serde_json::from_str(&list(true).unwrap()).unwrap();
+        assert_eq!((listing.projects.len(), listing.tab_order), (2, None));
 
         // Closing it shows on the next listing.
         shelbi_state::set_project_open("api", false).unwrap();

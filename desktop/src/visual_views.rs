@@ -525,6 +525,7 @@ pub fn run(out: PathBuf) -> ! {
                     open: false,
                 },
             ],
+            tab_order: None,
             native: Some(shelbi_app::launch::NativeCapability::current()),
             binary: None,
         };

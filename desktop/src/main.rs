@@ -54,6 +54,7 @@ mod refresh;
 #[cfg(test)]
 mod source_gate;
 mod spike;
+mod tab_order;
 #[cfg(test)]
 mod test_env;
 #[cfg(test)]
@@ -85,6 +86,7 @@ use crate::app::Shell;
 use crate::feeds::FeedHub;
 use crate::projects::Catalog;
 use crate::refresh::ControlWatcher;
+use crate::tab_order::Arrangements;
 use crate::window_state::{launch_plan, WindowSession, WindowState};
 
 /// What the command line asked for.
@@ -465,7 +467,7 @@ fn main() {
             // this id.
             let control = ControlWatcher::spawn();
             cx.set_global(FeedHub::live(Some(control.clone())));
-            cx.set_global(Shell::new(shelbi_client::fresh_client_id(), Some(control), session).restoring(restore));
+            cx.set_global(Shell::new(shelbi_client::fresh_client_id(), Some(control), session).restoring(restore).arranged(Arrangements::load()));
             // The app's one registry of remote machines: their links, their
             // one watch each, and a probe of every held link on wake.
             machine_registry::install(cx);

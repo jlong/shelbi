@@ -310,7 +310,8 @@ paths on every `cargo test`.
 - **Project tabs** (`project-tabs`, desktop only): a desktop window draws
   a tab per open project across its top (`views/tab_bar.rs`, over
   `crate::project_tabs`), in the order they were opened, saved with the
-  window slot; a click or ⌘1 to ⌘9 switches (the same `SwitchProject` path),
+  window slot (another machine's in the order you dragged them into, else
+  its own app's: `crate::tab_order`); a click or ⌘1 to ⌘9 switches (the same `SwitchProject` path),
   a tab's `×` (and File ▸ Close Project…) is Quit Project for that project,
   the window moving to the neighbor tab, and the `+` opens a New tab
   showing the launch screen (`new-tab-launch`), where a pick becomes that tab. Right-clicking a tab opens its context
