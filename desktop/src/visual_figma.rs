@@ -3144,7 +3144,8 @@ impl Run {
 
     /// The Documentation (no Figma frame; checked by eye), over a fake hub
     /// ([`crate::views::docs::fake::FakeHub`]): `docs` with the tree pushed
-    /// into the column and a plan open beside it; `docs-menu` with a row's
+    /// into the column and a plan open beside it, and `docs-focused` with the
+    /// document focused; `docs-menu` with a row's
     /// context menu; `docs-rename` renaming a document in place;
     /// `docs-undo` after a delete; `docs-history` with the open document's
     /// ⋯ ▸ Show History; `docs-changed` with the changed-elsewhere bar over
@@ -3154,7 +3155,8 @@ impl Run {
     /// documents; `docs-setup` for a project with no docs (its first run's
     /// intro) and `docs-setup-choose` its question; `docs-headings` with a
     /// document holding every heading level, and `docs-heading-menu` its
-    /// format toolbar's Heading menu open on a heading; `docs-images` with a
+    /// format toolbar's Heading menu open on a heading; `docs-blocks` with
+    /// code, a table, a quote and a rule; `docs-images` with a
     /// document's images drawn in place (and a missing one's placeholder),
     /// and `docs-images-source` with the caret in a row of them.
     /// `SHELBI_VISUAL_ONLY=docs` renders just these.
@@ -3216,7 +3218,15 @@ impl Run {
             })
             .unwrap();
         self.settle(handle);
-        self.save(handle, "docs");
+        self.capture(handle, "docs");
+        // The document focused: on the canvas, as Issues is (`focus-board`).
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                let editor = docs.read(cx).doc_editor().expect("the document is open");
+                editor.update(cx, |e, cx| e.focus_at(false, window, cx))
+            })
+            .unwrap();
+        self.save(handle, "docs-focused");
 
         let (handle, docs, _) = open_docs(self, &h);
         handle
@@ -3415,6 +3425,16 @@ impl Run {
             .unwrap();
         self.settle(handle);
         self.save(handle, "docs-heading-menu");
+
+        // What has a fill or an edge of its own on the page.
+        let h = hub(true);
+        h.lock().unwrap().entries.insert("Plans/blocks.md".into(), (false, "Blocks".into(), BLOCKS_DOC.into()));
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| docs.update(cx, |v, cx| v.reveal("Plans/blocks.md", window, cx)))
+            .unwrap();
+        self.settle(handle);
+        self.save(handle, "docs-blocks");
 
         // A document's images: a screenshot beside it wider than the column,
         // two small ones side by side, and a missing one as its alt text.
@@ -8565,6 +8585,9 @@ working-directory: \"plugins/opencode\"\n```\n\nThen require the job on main.";
 /// `docs-images`' document: images beside it, at the space's root, and
 /// missing.
 const IMAGES_DOC: &str = "# Images\n\nThe review screen, as it shipped:\n\n![The review screen](assets/screenshot.png)\n\n![Passing](ok.png) ![Pending](warn.png)\n\n![Architecture diagram](diagram.png) is still to come.\n";
+
+/// The document `docs-blocks` opens: code, a table, a quote and a rule.
+const BLOCKS_DOC: &str = "# Blocks\n\nA line with `inline code` and [a link](https://example.com).\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n| Setting | Default |\n|---|---|\n| Contrast | 0 |\n| Opacity | 100 |\n\n> Quoted from the plan.\n\n---\n\n- [x] Done\n- [ ] To do\n";
 
 /// `docs-headings`' document: every heading level, each over body text.
 const HEADING_LEVELS_DOC: &str = "# Heading levels\n\nEach level has its own size and weight, as ContextStore's editor sets them.\n\n## Section\n\nA section heading over a paragraph of body text.\n\n### Subsection\n\nBody text reads at the document's size, which the terminal font size sets.\n\n#### Detail\n\nA detail heading, a step above the body.\n\n##### Minor\n\nA minor heading, close to the body's size.\n\n###### Note\n\nThe smallest level, in the secondary text color.\n";

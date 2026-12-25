@@ -552,9 +552,9 @@ fn with_session(
                 .overflow_hidden()
                 // The pane's bottom corners, which this fills.
                 .rounded_b(px(RADIUS))
-                // The terminal's own surface, the pane's canvas at the
-                // default contrast, so the grid's insets match the grid.
-                .bg(theme.terminal_canvas())
+                // The pane's canvas, which the terminal sits on too
+                // ([`super::pane_session`]).
+                .bg(theme.canvas)
                 .child(session_header(session, theme, cx))
                 .child(div().flex().flex_1().min_h_0().w_full().child(p.view().clone())),
         )

@@ -572,3 +572,33 @@ fn output_while_editing_the_description_keeps_the_editor_focused(cx: &mut TestAp
     p.draw();
     assert_eq!(p.fake.typed(), "", "typing went to the draft");
 }
+
+/// The session is part of its pane: the header and the terminal sit on the
+/// canvas the details above them do, at a contrast that moves it.
+#[gpui::test]
+fn the_session_sits_on_the_panes_canvas(cx: &mut TestAppContext) {
+    use crate::app::surface_host::painted;
+    let mut p = open(cx);
+    let theme = p.cx.update(|window, cx| {
+        let theme = cx.global::<Theme>().with_contrast(50);
+        cx.set_global(theme);
+        window.refresh();
+        theme
+    });
+    assert!(!painted::same(theme.canvas, theme.terminal_canvas()));
+    p.open_task("A");
+    assert_eq!(p.phase(), Some(SessionPhase::Live));
+    let (session, header, details) = (p.bounds("pane-session"), p.bounds("pane-session-header"), p.bounds("pane-scroll"));
+    let spots = [
+        ("the details", point(details.left() + px(4.0), details.center().y)),
+        ("the header", point(header.left() + px(4.0), header.center().y)),
+        ("the terminal's inset", point(session.left() + px(4.0), session.center().y)),
+        ("the terminal", point(session.center().x, session.center().y + px(40.0))),
+    ];
+    p.cx.update(|window, _| {
+        for (what, at) in spots {
+            let fill = painted::fill(window, at).expect("painted");
+            assert!(painted::same(fill, theme.canvas), "{what}: {fill:?}");
+        }
+    });
+}

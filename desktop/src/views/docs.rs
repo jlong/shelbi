@@ -56,8 +56,8 @@
 //! is resolved in the conflict inspector ([`conflict`]), from the notice over
 //! the footer or the bar over the document.
 //!
-//! The main area looks like the terminals beside it: it paints their
-//! surface ([`surface`]), and the document's body is the terminal font size
+//! The main area looks like the pages beside it: it sits on the canvas, as
+//! they do, and the document's body is the terminal font size
 //! ([`doc::body_size`], `TerminalSettings::font_size`) with headings and code
 //! scaled from it, following ⌘+ ⌘− ⌘0 and Settings live. It keeps the prose
 //! font; the tree column and the toolbar keep the UI's sizes.
@@ -97,13 +97,6 @@ pub mod doc;
 pub mod conflict;
 
 use doc::DocMenu;
-
-/// The main area's background: the surface a terminal pane paints
-/// (`TerminalPane`, `SessionView`), the terminals' own default background
-/// whatever the contrast, and the window's glass while it is translucent.
-pub fn surface(theme: &Theme) -> Hsla {
-    theme.nested(theme.terminal_canvas())
-}
 
 /// A tree row's height.
 pub const ROW_H: f32 = 26.0;
@@ -1711,7 +1704,9 @@ impl DocsView {
             .flex_col()
             .size_full()
             .min_w_0()
-            .bg(surface(&theme))
+            // Its region's canvas, as the Issues board and the
+            // Orchestrator's chat paint.
+            .bg(theme.nested(theme.canvas))
             .child(body)
             .into_any_element()
     }

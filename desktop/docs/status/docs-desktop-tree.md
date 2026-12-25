@@ -87,10 +87,9 @@ Part of the Documentation (`Plans/docs.md` in the Shelbi ContextStore space).
   "Use docs/", which write the `docs:` block and ask the hub to set it up
   (the shared Settings ▸ Documentation form's Set up).
 - **Looks like a terminal** (`docs-doc-terminal-look`): the whole main area
-  (breadcrumb, document, set-up screen, conflict inspector) paints the
-  surface a terminal pane does (`views::docs::surface`, the theme's
-  `terminal_canvas` through `nested`: the terminals' own background whatever
-  the contrast, the window's glass while translucent), in every theme. The
+  (breadcrumb, document, set-up screen, conflict inspector) sits on its
+  region's `canvas` (through `nested`: the window's glass while translucent),
+  as the Orchestrator and Issues do, at every contrast and in every theme. The
   document's body text is the terminal font size
   (`TerminalSettings::font_size`, `desktop.terminal_font_size`, default
   `DEFAULT_FONT_SIZE`): `DocEditor::set_body_size` scales headings, code,

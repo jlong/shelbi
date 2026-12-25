@@ -21,6 +21,7 @@ use crate::views::column_swap::SLIDE;
 use crate::views::sidebar_reveal::REVEAL;
 use crate::views::docs::tests::{ask_of, FakeHub};
 use crate::views::docs::DocsPorts;
+use crate::views::workspace::tests::fake_deps as fake_workspace_deps;
 
 struct W {
     h: Harness,
@@ -553,4 +554,91 @@ fn a_double_tap_of_command_works_from_a_document(cx: &mut TestAppContext) {
     double(&mut w);
     assert!(!w.read(|w, _| w.switcher.is_open()));
     assert!(w.update(|_, window, _| document.is_focused(window)), "the document has it back");
+}
+
+// --- The page's background (`docs-background`) ---
+
+/// The Documentation sits on the background Issues and the Orchestrator sit
+/// on: in light and dark, at every contrast, with the focus in the main area
+/// or beside it, and in a translucent window. Only the contrast tells the
+/// canvas from the terminals' own background, which the page once painted.
+#[gpui::test]
+fn the_docs_sit_on_the_other_pages_background(cx: &mut TestAppContext) {
+    use shelbi_app::theme::resolve::ClientTheme;
+    use shelbi_app::theme::{ThemeChoice, ThemePreference};
+    use surface_host::painted;
+
+    // Roadster Light's canvas is white at any contrast; Latte's moves.
+    let latte = ThemeChoice::parse("catppuccin-latte").expect("a palette");
+    let settings = [
+        (ClientTheme::roadster(ThemePreference::Dark), gpui::WindowAppearance::Dark),
+        (ClientTheme::roadster(ThemePreference::Light), gpui::WindowAppearance::Light),
+        (
+            ClientTheme::roadster(ThemePreference::Light).with_slot(shelbi_app::theme::Appearance::Light, latte),
+            gpui::WindowAppearance::Light,
+        ),
+    ];
+    let mut themes = Vec::new();
+    for (setting, system) in settings {
+        for contrast in [0, 50, 100] {
+            for opacity in [1.0, 0.8] {
+                themes.push(Theme::resolve_in(None, setting, contrast, system).with_opacity(opacity));
+            }
+        }
+    }
+    let told_apart = |t: &&Theme| !painted::same(t.canvas, t.terminal_canvas());
+    assert_eq!(themes.iter().filter(told_apart).count(), 8, "Dark's and Latte's, at 50 and 100%");
+
+    let mut w = W::open(cx);
+    // The Orchestrator's chat, its session faked.
+    let (sessions, _, _) = fake_workspace_deps();
+    w.update(|w, _, _| w.chat_deps = Some(sessions.sessions.clone()));
+    w.show_docs();
+    w.write_in_the_readme();
+    // What each page paints at one spot of the main area, clear of what it
+    // draws there, on each theme: every coat, lowest first.
+    let mut coats = |view: View, on_nav: bool| -> Vec<Vec<gpui::Hsla>> {
+        w.update(|w, window, cx| w.perform(HostCall::ShowView(view.clone()), window, cx));
+        w.settle();
+        w.update(|w, window, cx| match on_nav {
+            true => w.focus_sidebar(window, cx),
+            // The docs' tree is in the column: the document is what the main
+            // area has.
+            false if view == View::Docs => {
+                let editor = w.docs.as_ref().unwrap().read(cx).doc_editor().expect("the README is open");
+                editor.update(cx, |e, cx| e.focus_at(true, window, cx));
+            }
+            false => w.focus_main(window, cx),
+        });
+        w.settle();
+        assert_eq!(w.read(|w, _| w.nav_is_dark()), on_nav, "{view:?}");
+        let column = w.h.cx.debug_bounds("leading-column").expect("the column shows");
+        // Past the column and the gap beside it, over the card's corner.
+        let at = gpui::point(column.right() + px(16.0), column.bottom() - px(24.0));
+        themes
+            .iter()
+            .map(|theme| {
+                w.h.cx.update(|_, cx| crate::theme::install(*theme, cx));
+                w.h.draw();
+                w.h.cx.update(|window, _| painted::coats(window, at))
+            })
+            .collect()
+    };
+    for on_nav in [false, true] {
+        let docs = coats(View::Docs, on_nav);
+        for (theme, docs) in themes.iter().zip(&docs).filter(|(t, _)| !t.translucent()) {
+            let want = if on_nav { theme.sidebar } else { theme.canvas };
+            assert!(painted::same(*docs.last().expect("painted"), want), "{docs:?}, not {want:?}");
+        }
+        for page in [View::Issues, View::Session("orch".into())] {
+            for ((theme, docs), other) in themes.iter().zip(&docs).zip(coats(page.clone(), on_nav)) {
+                let at = format!("{page:?} at {}%, opacity {}, the nav focused: {on_nav}", theme.contrast(), theme.opacity());
+                // Glass shows every coat; an opaque window the last.
+                let shown = |coats: &[gpui::Hsla]| coats[if theme.translucent() { 0 } else { coats.len() - 1 }..].to_vec();
+                let (docs, other) = (shown(docs), shown(&other));
+                let same = docs.len() == other.len() && docs.iter().zip(&other).all(|(a, b)| painted::same(*a, *b));
+                assert!(same, "{at}: {docs:?}, not {other:?}");
+            }
+        }
+    }
 }

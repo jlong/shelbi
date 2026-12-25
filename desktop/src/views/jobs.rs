@@ -103,6 +103,7 @@ use super::floating_pane::{
     self, header_button, property_row, value_text, PaneFrame, PaneHost, PaneIds, PaneMotion, SlideOut, INSET,
 };
 use super::list_screen::{self, section_heading, tint, CARD_RADIUS};
+use super::session_view::MAIN_AREA_SURFACE;
 use crate::assets::{glyph, glyphs, heroicon, icons};
 use crate::elements::spinner::spinner_sized;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
@@ -418,6 +419,9 @@ impl JobsView {
             SheetLoad::Saved(bytes) => SheetBody::Terminal(cx.new(|cx| TerminalPane::replay(name, bytes, window, cx))),
             SheetLoad::Message(m) => SheetBody::Message(m),
         };
+        if let SheetBody::Terminal(pane) = &sheet.body {
+            pane.update(cx, |p, _| p.set_surface(MAIN_AREA_SURFACE));
+        }
         sheet._load = None;
         cx.notify();
     }
@@ -503,7 +507,7 @@ impl JobsView {
                 .child(pane.clone())
                 .into_any_element(),
         };
-        // The terminal in its well: the terminal's own surface, framed.
+        // The terminal in its well: the sheet's own canvas, framed.
         let well = div()
             .debug_selector(|| "job-sheet-well".into())
             .flex()
@@ -515,7 +519,7 @@ impl JobsView {
             .rounded(px(WELL_RADIUS))
             .border_1()
             .border_color(theme.divider)
-            .bg(theme.terminal_canvas())
+            .bg(theme.canvas)
             // The grid clear of the frame.
             .p(px(WELL_PAD))
             .child(terminal);
@@ -1497,6 +1501,39 @@ mod tests {
         click(&mut vcx, "job-sheet-close");
         assert!(!view.read_with(&vcx, |v, _| v.sheet_closing()));
         assert!(vcx.debug_bounds("job-sheet").is_none() && vcx.debug_bounds("job-sheet-closing").is_none());
+        view.update(&mut vcx, |v, _| v.stop_workers());
+    }
+
+    /// The terminal's well is the sheet's own canvas inside its frame, at a
+    /// contrast that moves it.
+    #[gpui::test]
+    fn the_sheets_terminal_sits_on_the_sheets_canvas(cx: &mut TestAppContext) {
+        use crate::app::surface_host::painted;
+        let _home = shelbi_app::settings::agents::fixture::Home::new("dt-jobs-canvas", PROJECT, crate::test_env::lock());
+        two_finished_jobs();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (view, mut vcx) = open(cx, shelbi_orchestrator::source::local_handle(PROJECT));
+        let theme = vcx.update(|_, cx| {
+            let theme = cx.global::<Theme>().with_contrast(50);
+            cx.set_global(theme);
+            theme
+        });
+        assert!(!painted::same(theme.canvas, theme.terminal_canvas()));
+        assert!(read_until(&view, &mut vcx, |m| m.rows().len() == 2));
+        click(&mut vcx, "job-row-j2");
+        assert!(sheet_shows(&view, &mut vcx, "running 12 tests"));
+        let (sheet, well) = (vcx.debug_bounds("job-sheet").unwrap(), vcx.debug_bounds("job-sheet-well").unwrap());
+        let spots = [
+            ("the sheet", gpui::point(sheet.left() + px(6.0), well.center().y)),
+            ("the well's inset", gpui::point(well.left() + px(3.0), well.center().y)),
+            ("the terminal", gpui::point(well.center().x, well.center().y + px(30.0))),
+        ];
+        vcx.update(|window, _| {
+            for (what, at) in spots {
+                let fill = painted::fill(window, at).expect("painted");
+                assert!(painted::same(fill, theme.canvas), "{what}: {fill:?}");
+            }
+        });
         view.update(&mut vcx, |v, _| v.stop_workers());
     }
 
