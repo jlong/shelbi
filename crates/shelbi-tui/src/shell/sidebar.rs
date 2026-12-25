@@ -1521,6 +1521,7 @@ mod tests {
             reviews: Vec::new(),
             config_error: None,
             board_loading: false,
+            board_failed: false,
             collapsed_machines: Default::default(),
             board_banner: None,
             daemon_version_line: None,

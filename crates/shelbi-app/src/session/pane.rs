@@ -415,6 +415,61 @@ pub fn probe_pane(root: &Path, name: &str) -> PaneProbe {
     })
 }
 
+/// What a pane's session is doing, for a pane whose page is gone
+/// ([`crate::panes::pages::leaving`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneActivity {
+    /// Its program itself holds the terminal, and draws no full-screen
+    /// interface: a shell sitting at its prompt.
+    AtPrompt,
+    /// Something runs in it.
+    Running,
+    /// No session runs under its name.
+    Ended,
+    /// Nobody can say: its session is from an older Shelbi, didn't answer,
+    /// or its machine can't be reached.
+    Unknown,
+}
+
+/// How long a session may take to say what it is doing.
+const ACTIVITY_DEADLINE: Duration = Duration::from_secs(3);
+
+/// What `name`'s session under `root` is doing. Blocking: a directory scan
+/// and a short-lived connection that never attaches.
+pub fn pane_activity(root: &Path, name: &str) -> PaneActivity {
+    match probe_pane(root, name) {
+        PaneProbe::Live(session) => ask_activity(move || Connection::open(&session.sock, None, &[capability::INFO])),
+        PaneProbe::Exiting => PaneActivity::Unknown,
+        PaneProbe::Gone(_) => PaneActivity::Ended,
+    }
+}
+
+/// The activity the session `open` connects to reports, within
+/// [`ACTIVITY_DEADLINE`]. `info` has no timeout of its own, so it is asked on
+/// a thread: one that never answers is given up on.
+pub(super) fn ask_activity(
+    open: impl FnOnce() -> Result<(Connection, shelbi_client::SessionEvents), ClientError> + Send + 'static,
+) -> PaneActivity {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asked = std::thread::Builder::new().name("shelbi-pane-activity".into()).spawn(move || {
+        let info = open().and_then(|(conn, _events)| conn.info());
+        let _ = tx.send(info.map_or(PaneActivity::Unknown, |info| activity_of(&info)));
+    });
+    match asked {
+        Ok(_) => rx.recv_timeout(ACTIVITY_DEADLINE).unwrap_or(PaneActivity::Unknown),
+        Err(_) => PaneActivity::Unknown,
+    }
+}
+
+fn activity_of(info: &shelbi_proto::InfoData) -> PaneActivity {
+    match info.child_in_front {
+        _ if info.alt_screen => PaneActivity::Running,
+        Some(true) => PaneActivity::AtPrompt,
+        Some(false) => PaneActivity::Running,
+        None => PaneActivity::Unknown,
+    }
+}
+
 /// The last `n` non-empty lines of a gone session's `final.txt`, oldest
 /// first, trimmed at the end.
 fn final_lines(dir: &Path, n: usize) -> Vec<String> {

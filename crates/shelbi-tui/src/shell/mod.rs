@@ -74,6 +74,7 @@ use shelbi_app::command::CommandRegistry;
 use shelbi_app::exec::{Effect, Mutation};
 use shelbi_app::review::{Decision, ReviewDecisions};
 use shelbi_app::nav::{ClientState, Focus, View};
+use shelbi_app::panes::Page;
 use shelbi_app::view::SidebarModel;
 use shelbi_app::CommandKind;
 use shelbi_app::launch::remote::RemoteSession;
@@ -1887,6 +1888,9 @@ struct ShellState {
     /// The floating toast over the main area (`Launching Zed…`): painted
     /// only, never focused; it expires on its own ([`Self::poll_toast`]).
     toast: shelbi_app::toast::ToastSlot,
+    /// The page being opened was picked in the sidebar: its main pane takes
+    /// the focus when it shows ([`Self::pick_row`]).
+    arrive_on_main: bool,
     /// Editor app launches report a failure here (the error toast that
     /// replaces `Launching …`). Several may be in flight at once.
     toast_tx: std::sync::mpsc::Sender<shelbi_app::toast::Toast>,
@@ -2267,6 +2271,7 @@ impl ShellState {
             retry_notices: None,
             retry_notice: None,
             toast: shelbi_app::toast::ToastSlot::default(),
+            arrive_on_main: false,
             toast_tx,
             toast_rx,
             full_redraw: false,
@@ -2488,6 +2493,24 @@ impl ShellState {
             .is_some_and(|chord| self.keymaps.global.dispatch(chord) == Some(GlobalAction::FocusMain))
     }
 
+    /// Leave the shown page when `sidebar` no longer has it and it has split
+    /// panes, which are then seen to like any other gone page's
+    /// ([`panes::PaneHost::sweep`]). A review otherwise closes by its own
+    /// reconcile, and a removed workspace's empty view stays.
+    fn leave_gone_page(&mut self, sidebar: &SidebarModel) {
+        self.sync_page();
+        if !self.panes.shown_page_is_gone(sidebar) {
+            return;
+        }
+        if matches!(self.main_view, MainView::Review(_)) {
+            self.leave_ended_review();
+        } else {
+            self.workspace = None;
+            self.show(RowTarget::Session(SessionRef::Orchestrator));
+        }
+        self.sync_page();
+    }
+
     fn apply_snapshot(&mut self, snap: ShellSnapshot) {
         if let Some(mut sidebar) = snap.sidebar {
             // The launch status line is startup state (claimed once), not a
@@ -2516,6 +2539,8 @@ impl ShellState {
                 let row = sidebar.reviews.iter().find(|r| r.task_id == review.task_id());
                 review.set_server(row);
             }
+            self.leave_gone_page(&sidebar);
+            self.panes.sweep(&sidebar);
             self.sidebar_model = Some(sidebar);
             // Keep an open palette's command list warm as the board refreshes.
             // Compute the entries first so the `&mut self.overlay` borrow doesn't
@@ -2714,6 +2739,7 @@ impl ShellState {
     /// [`switch_project`](Self::switch_project) back to this project restores it
     /// — the per-client last-view-per-project memory the plan wants.
     fn show(&mut self, target: RowTarget) {
+        self.arrive_on_main = false;
         // Opening any row — a session, a native view, a review, or a workspace
         // interface — moves keyboard focus to the main area immediately, up
         // front, before any off-thread open work. Owning the focus move here —
@@ -3312,7 +3338,7 @@ impl ShellState {
     fn activate_selection(&mut self) {
         if let Some(view) = self.sidebar_view() {
             if let Some(target) = view.target_at(self.selection()) {
-                self.show(target);
+                self.pick_row(target);
             }
         }
     }
@@ -3339,6 +3365,68 @@ impl ShellState {
     // --- event handling ----------------------------------------------------
 
     fn handle_event(&mut self, ev: Event) {
+        // What the event did to the page shows in the panes at once, so the
+        // next event of the same batch lands on the right ones.
+        self.sync_page();
+        self.route_event(ev);
+        self.sync_page();
+    }
+
+    /// The page the main area shows, whose split panes stand beside it.
+    /// `None` over Settings, which has none.
+    fn shown_page(&self) -> Option<Page> {
+        if self.settings_open() {
+            return None;
+        }
+        Some(match &self.main_view {
+            MainView::Review(task) => Page::Review(task.clone()),
+            MainView::Workspace(name) => Page::Workspace(name.clone()),
+            MainView::Native(view) => Page::of(view),
+            // The chat, or an idle workspace's session.
+            MainView::Session => match self.client.view() {
+                view @ View::Session(_) => Page::of(view),
+                _ => Page::Orchestrator,
+            },
+        })
+    }
+
+    /// Bring the split panes in line with the page the main area shows.
+    /// Every way of navigating ends in a new [`MainView`], so this follows
+    /// them all: it runs around each event, on each tick and before a frame.
+    fn sync_page(&mut self) {
+        let page = self.shown_page();
+        let menu_open = self.panes.menu_is_open();
+        if !self.panes.show_page(page) {
+            return;
+        }
+        // The load menu was for a pane of the page that was left: it closes
+        // as if dismissed, its pane still choosing.
+        if menu_open && matches!(self.overlay, Some(ActiveOverlay::Palette(_))) {
+            self.overlay = None;
+        }
+        if std::mem::take(&mut self.arrive_on_main) {
+            self.panes.focus_main();
+        }
+        self.dirty = true;
+    }
+
+    /// Open `target` as a pick in the sidebar does: its page's main pane
+    /// takes the keyboard, whichever pane last had it there. (Any other way
+    /// to a page comes back to the pane that last had it.)
+    fn pick_row(&mut self, target: RowTarget) {
+        self.show(target);
+        self.arrive_on_main = true;
+        self.sync_page();
+        // The page was up already, unless it is still being opened.
+        if self.arrive_on_main && self.review_opening.is_none() && self.workspace_opening.is_none() {
+            self.arrive_on_main = false;
+            if let Some((from, to)) = self.panes.focus_main() {
+                self.pane_focus_moved(&from, &to);
+            }
+        }
+    }
+
+    fn route_event(&mut self, ev: Event) {
         // A full repaint on resize, focus regained, and Ctrl+L (wherever focus
         // is, overlay or not; the key still does its usual job below), so
         // anything written over the screen outside ratatui is wiped.
@@ -3837,11 +3925,15 @@ impl ShellState {
     /// load menu once its facts land.
     fn poll_panes(&mut self, ring: &mut bool) -> bool {
         let now = Instant::now();
+        self.sync_page();
         let mut dirty = self.panes.pump(ring, now);
         let polled = self.panes.poll(now);
         dirty |= polled.dirty;
         if let Some(focus) = polled.closed {
             self.pane_focus_landed(&focus);
+        }
+        if let Some(note) = polled.moved {
+            self.toast.show(shelbi_app::toast::Toast::info(note), now);
         }
         if let Some((id, menu)) = polled.menu {
             if self.overlay.is_none() {
@@ -8001,7 +8093,7 @@ impl ShellState {
                                 target,
                                 RowTarget::Review(_) | RowTarget::Session(SessionRef::Workspace(_))
                             );
-                            self.show(target);
+                            self.pick_row(target);
                             // A click lands the keys on what it opened: a
                             // review or workspace's content, past its panel.
                             if task_panel {
@@ -8275,6 +8367,8 @@ where
     // crossterm, Infallible for `TestBackend`); anyhow needs it thread-safe.
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    // The panes of the page this frame shows.
+    state.sync_page();
     // Ctrl+L / resize / focus regained: clear the screen and forget the last
     // frame, so every cell is painted again (stray text over the frame is
     // wiped, not just the cells ratatui thinks changed).
@@ -9478,6 +9572,7 @@ mod tests {
                 reviews: vec![],
                 config_error: None,
                 board_loading: false,
+                board_failed: false,
                 collapsed_machines: Default::default(),
                 board_banner: None,
                 daemon_version_line: None,
@@ -9541,6 +9636,7 @@ mod tests {
                 reviews: vec![],
                 config_error: None,
                 board_loading: false,
+                board_failed: false,
                 collapsed_machines: Default::default(),
                 board_banner: None,
                 daemon_version_line: None,
@@ -13385,6 +13481,7 @@ mod tests {
         SidebarModel {
             workspaces: vec![row("alpha", alpha), row("bravo", WorkspaceBadge::Idle)],
             board_loading: false,
+            board_failed: false,
             ..SidebarModel::skeleton("proj")
         }
     }
@@ -13519,6 +13616,8 @@ mod tests {
         // is listed (its session never starts: the pane says "Starting").
         {
             use shelbi_app::panes::{LaunchKind, Metrics, PaneLaunch, Rect, SplitDir};
+            // On the shown page: every page has a layout of its own.
+            st.sync_page();
             let layout = st.panes.layout_mut();
             let id = layout
                 .split(SplitDir::Right, PathBuf::from("/src/proj"), Rect::new(0u16, 0, 160, 48), &Metrics::cells())

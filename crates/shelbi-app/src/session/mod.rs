@@ -54,7 +54,7 @@ pub use relaunch::{
 };
 pub use reconnect::{ReconnectController, ReconnectPolicy};
 pub use restart::{DeathAction, RestartController};
-pub use pane::{probe_pane, PaneConnector, PaneEnded, PaneProbe, PaneSpawn, Shown, ShownSessions};
+pub use pane::{pane_activity, probe_pane, PaneActivity, PaneConnector, PaneEnded, PaneProbe, PaneSpawn, Shown, ShownSessions};
 
 use crate::panes::PaneId;
 

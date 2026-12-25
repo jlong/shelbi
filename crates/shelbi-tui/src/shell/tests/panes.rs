@@ -18,7 +18,8 @@ use shelbi_app::panes::facts::{EditorFact, MenuFacts};
 use shelbi_app::panes::launch::Availability;
 use shelbi_app::panes::store;
 use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, SplitDir};
-use shelbi_app::session::{probe_pane, GridSize, PaneProbe};
+use shelbi_app::panes::Page;
+use shelbi_app::session::{pane_activity, probe_pane, GridSize, PaneActivity, PaneProbe};
 use shelbi_app::source::ProjectKey;
 use shelbi_client::Connection;
 use shelbi_proto::capability;
@@ -124,6 +125,11 @@ impl PaneEnv for FakeEnv {
         Ok(probe_pane(&self.0.home.join("sessions"), &name))
     }
 
+    fn activity(&self, project: &str, id: &PaneId) -> PaneActivity {
+        let name = shelbi_app::session::pane_session_name(project, id);
+        pane_activity(&self.0.home.join("sessions"), &name)
+    }
+
     fn layout_path(&self, project: &str) -> Option<PathBuf> {
         // The pane store's own path, under the rig's `SHELBI_HOME`.
         Some(store::path_for(&ProjectKey::local(project)).expect("the rig's home resolves"))
@@ -192,8 +198,14 @@ impl PaneLink for FakeLink {
     fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
         self.shared.ends.fetch_add(1, Ordering::SeqCst);
-        if let Some(sock) = self.sock.lock().unwrap().as_ref() {
-            if let Ok((conn, _)) = Connection::open(sock, None, capability::ALL) {
+        // By its name, as `PaneConnector::end` does, when it never attached.
+        let found = || match probe_pane(&self.shared.home.join("sessions"), &self.name) {
+            PaneProbe::Live(live) => Some(live.sock),
+            _ => None,
+        };
+        let sock = self.sock.lock().unwrap().clone().or_else(found);
+        if let Some(sock) = sock {
+            if let Ok((conn, _)) = Connection::open(&sock, None, capability::ALL) {
                 let _ = conn.kill(Some(shelbi_core::platform::signal::SIGHUP));
             }
         }
@@ -1250,11 +1262,17 @@ fn col_of(r: &Rig, y: u16, needle: &str) -> Option<u16> {
     .map(|x| x as u16)
 }
 
-/// The `tui` section of the project's `panes.json`, when it reads.
+/// The Orchestrator's layout as the TUI saved it in the project's
+/// `panes.json`, when it reads.
 fn saved_layout(r: &Rig) -> Option<shelbi_app::panes::SavedLayout> {
+    saved_on(r, &Page::Orchestrator)
+}
+
+/// `page`'s layout as the TUI saved it.
+fn saved_on(r: &Rig, page: &Page) -> Option<shelbi_app::panes::SavedLayout> {
     let bytes = std::fs::read(r.layout_file()).ok()?;
     let file = shelbi_app::panes::PanesFile::parse(&bytes).ok()?;
-    file.section(shelbi_app::panes::Client::Tui)?.ok()
+    file.pages(shelbi_app::panes::Client::Tui).remove(page)?.ok()
 }
 
 /// End pane `id`'s session as Quit Project does: the reason first, then a
@@ -1482,6 +1500,346 @@ fn a_choosing_pane_comes_back_choosing() {
     r.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     r.until("its menu", |r| r.palette_open());
     assert_eq!(r.st.panes.menu_for(), Some(&id));
+}
+
+// ----- a layout per page ---------------------------------------------------------
+
+/// A shell with a prompt and job control, so a command run in it is in front
+/// of it (the fakes above are one program each: always at their prompt).
+#[cfg(unix)] // Used only by the gone-page tests, as are the helpers gated below.
+fn prompt_shell() -> Vec<String> {
+    let sh = shelbi_core::platform::posix_shell().to_string_lossy().into_owned();
+    vec![sh, "-i".into()]
+}
+
+/// A sidebar read in full, with these workspaces and issues in review.
+#[cfg(unix)]
+fn sidebar(workspaces: &[&str], reviews: &[&str]) -> SidebarModel {
+    let mut model = tagged_snapshot("proj").sidebar.unwrap();
+    model.workspaces = workspaces.iter().map(|name| workspace_row(name)).collect();
+    model.reviews = reviews.iter().map(|id| review_row(id)).collect();
+    model
+}
+
+#[cfg(unix)]
+fn workspace_row(name: &str) -> shelbi_app::view::WorkspaceRow {
+    shelbi_app::view::WorkspaceRow {
+        name: name.into(),
+        machine: "hub".into(),
+        is_remote: false,
+        current_task: None,
+        agent: None,
+        badge: shelbi_app::view::WorkspaceBadge::Idle,
+        pause_reason: None,
+        pause_detail: None,
+        waiting_on: None,
+    }
+}
+
+#[cfg(unix)]
+fn review_row(id: &str) -> shelbi_app::view::ReviewRow {
+    shelbi_app::view::ReviewRow {
+        task_id: id.into(),
+        title: id.into(),
+        branch: format!("me/{id}"),
+        location: None,
+        workspace: None,
+        state: shelbi_app::view::ReviewState::Serving,
+        number: None,
+        pr: None,
+        review_path: None,
+        result: None,
+    }
+}
+
+impl Rig {
+    /// Open `target` as anything but the sidebar does (a shortcut, a notice).
+    fn go(&mut self, target: RowTarget) {
+        self.st.show(target);
+        self.draw();
+    }
+
+    fn go_to(&mut self, view: View) {
+        self.go(RowTarget::Native(view));
+    }
+
+    fn go_home(&mut self) {
+        self.go(RowTarget::Session(SessionRef::Orchestrator));
+    }
+
+    /// Show a review or a workspace interface, whose own build needs a hub.
+    fn stand_on(&mut self, view: MainView) {
+        self.st.main_view = view;
+        self.draw();
+    }
+
+    fn page(&self) -> Option<Page> {
+        self.st.panes.page().cloned()
+    }
+
+    #[cfg(unix)]
+    fn read_sidebar(&mut self, model: SidebarModel) {
+        let mut snap = tagged_snapshot("proj");
+        snap.sidebar = Some(model);
+        self.st.apply_snapshot(snap);
+        self.draw();
+    }
+
+    #[cfg(unix)]
+    fn toast(&self) -> Option<String> {
+        self.st.toast.current(Instant::now()).map(|t| t.text.clone())
+    }
+}
+
+/// The task's first criterion: a split open beside the Orchestrator shows
+/// there and nowhere else, runs on meanwhile, and is there on coming back,
+/// its last screen up at once.
+#[test]
+fn a_split_shows_on_its_own_page_only() {
+    let mut r = Rig::new(160, 40);
+    r.env.runs("shell", cat_with("orch-shell"));
+    let shell = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.until("its text", |r| r.pane_text(&shell).contains("orch-shell"));
+    let was = r.st.panes.layout().save();
+    for view in [View::Issues, View::Changelog, View::Activity, View::Machines, View::Jobs, View::Reminders, View::Docs] {
+        r.go_to(view.clone());
+        assert_eq!(r.page(), Some(Page::of(&view)));
+        assert_eq!(r.st.panes.layout().len(), 1, "{view:?} was never split");
+        assert!(!r.screen().contains("orch-shell"), "{view:?}\n{}", r.screen());
+        assert!(r.session_of(&shell).is_some(), "it runs on");
+    }
+    assert_eq!(r.view(&shell), None, "nothing here is attached to it");
+    let live = r.session_of(&shell).unwrap();
+    let (conn, _events) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+    // Typed output while away is there on the way back.
+    conn.input(b"-while-away").unwrap();
+    drop(conn);
+
+    r.go_home();
+    assert_eq!(r.st.panes.layout().save(), was, "same panes, sizes, focus and zoom");
+    assert!(r.pane_text(&shell).contains("orch-shell"), "no blank frame\n{}", r.screen());
+    r.until("what it printed meanwhile", |r| {
+        r.view(&shell) == Some(PaneView::Live) && r.pane_text(&shell).contains("-while-away")
+    });
+    assert_eq!(r.env.0.sockets.lock().unwrap().len(), 1, "nothing was spawned again");
+    assert_eq!(r.env.ends(), 0, "nothing was ended");
+}
+
+/// Two pages, two workspaces and two reviews each keep their own panes,
+/// sizes, focus and zoom, also over a quit and a reopen.
+#[test]
+fn every_page_keeps_its_own_layout() {
+    let mut r = Rig::new(200, 50);
+    let places = [
+        MainView::Session,
+        MainView::Native(View::Issues),
+        MainView::Workspace("alpha".into()),
+        MainView::Workspace("beta".into()),
+        MainView::Review("t-1".into()),
+        MainView::Review("t-2".into()),
+    ];
+    let mut want = Vec::new();
+    for (i, place) in places.iter().enumerate() {
+        r.stand_on(place.clone());
+        assert_eq!(r.st.panes.layout().len(), 1, "{:?} starts whole", r.page());
+        r.env.runs("shell", cat_with(&format!("on-page-{i}")));
+        let id = r.split_and_load(if i % 2 == 0 { SplitDir::Right } else { SplitDir::Down }, LaunchKind::Shell);
+        // A size of its own, and every other one zoomed.
+        for _ in 0..=i {
+            r.key(KeyEvent::new(if i % 2 == 0 { KeyCode::Left } else { KeyCode::Up }, KeyModifiers::ALT | KeyModifiers::SHIFT));
+        }
+        if i % 2 == 1 {
+            r.alt('m');
+        }
+        want.push((id, r.st.panes.layout().save()));
+    }
+    for round in ["navigating", "reopening"] {
+        for (i, place) in places.iter().enumerate() {
+            r.stand_on(place.clone());
+            let (id, layout) = &want[i];
+            assert_eq!(&r.st.panes.layout().save(), layout, "{round}: {:?}", r.page());
+            r.until("its own shell", |r| {
+                r.view(id) == Some(PaneView::Live) && r.pane_text(id).contains(&format!("on-page-{i}"))
+            });
+        }
+        if round == "navigating" {
+            r.quit();
+            assert_eq!(saved_on(&r, &Page::Workspace("beta".into())).as_ref(), Some(&want[3].1));
+            r.open();
+        }
+    }
+    assert_eq!(r.env.0.sockets.lock().unwrap().len(), places.len(), "nothing was spawned again");
+    assert_eq!(r.env.ends(), 0);
+}
+
+/// A `panes.json` written before a page had a layout of its own: its one
+/// layout is the Orchestrator's, its session still running, and no other
+/// page's.
+#[test]
+fn a_layout_saved_before_pages_opens_on_the_orchestrator() {
+    let mut r = Rig::new(160, 40);
+    let shell = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.quit();
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(r.layout_file()).unwrap()).unwrap();
+    file.as_object_mut().unwrap().remove("tui_pages");
+    assert!(file["tui"].is_object(), "where the one layout always was: {file}");
+    std::fs::write(r.layout_file(), serde_json::to_vec(&file).unwrap()).unwrap();
+    r.open();
+    r.stand_on(MainView::Session);
+    r.until("the shell attached again", |r| r.view(&shell) == Some(PaneView::Live));
+    assert_eq!(r.st.panes.layout().len(), 2);
+    r.go_to(View::Issues);
+    assert_eq!(r.st.panes.layout().len(), 1);
+    assert_eq!(r.env.ends(), 0);
+}
+
+/// Arriving at a page focuses the pane that last had it there; picking the
+/// page in the sidebar focuses its main pane.
+#[test]
+fn a_page_comes_back_with_its_focus_and_a_sidebar_pick_takes_the_main_pane() {
+    let mut r = Rig::new(160, 40);
+    let shell = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.go_to(View::Issues);
+    assert!(r.st.panes.main_focused());
+    r.go_home();
+    assert_eq!(r.focused(), shell, "it had the focus there");
+    r.go_to(View::Issues);
+    r.st.pick_row(RowTarget::Session(SessionRef::Orchestrator));
+    r.draw();
+    assert!(r.st.panes.main_focused(), "the row that was picked is the main pane's");
+    // Picked again while it shows: the same.
+    r.st.panes.focus_pane(&shell);
+    r.st.pick_row(RowTarget::Session(SessionRef::Orchestrator));
+    r.draw();
+    assert!(r.st.panes.main_focused());
+}
+
+/// Settings shows no splits and can't be split; Back shows them again.
+#[test]
+fn settings_has_no_splits() {
+    let mut r = Rig::new(160, 40);
+    let shell = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.st.open_settings();
+    r.draw();
+    assert_eq!(r.page(), None);
+    assert_eq!(r.st.panes.layout().len(), 1);
+    r.alt('\\');
+    assert_eq!(r.st.panes.layout().len(), 1, "Settings can't be split");
+    r.st.settings_return = None;
+    r.draw();
+    assert_eq!(r.focused(), shell);
+    r.until("the shell again", |r| r.view(&shell) == Some(PaneView::Live));
+}
+
+/// Going to another page with the load menu open leaves the menu, and the
+/// split still choosing on the page it was made on. A late pick of that
+/// menu loads nothing on the page now shown.
+#[test]
+fn a_split_still_choosing_stays_on_its_page() {
+    let mut r = Rig::new(160, 40);
+    let id = r.split(SplitDir::Right);
+    // A notice opens a page under the menu.
+    r.go_to(View::Issues);
+    assert!(r.st.overlay.is_none(), "the menu went with its page");
+    assert_eq!(r.st.panes.layout().len(), 1);
+    r.st.apply_overlay_event(OverlayEvent::LoadPane(LaunchKind::Shell));
+    r.draw();
+    assert_eq!(r.st.panes.layout().len(), 1);
+    assert!(r.env.0.sockets.lock().unwrap().is_empty(), "nothing started");
+    r.go_home();
+    assert_eq!(r.view(&id), Some(PaneView::Choosing));
+    assert!(!r.palette_open());
+}
+
+/// A shell that exits while its page isn't shown closes when the page is
+/// shown again, and the page now shown is never touched.
+#[test]
+fn a_shell_that_exits_on_a_hidden_page_closes_there() {
+    let mut r = Rig::new(160, 40);
+    r.env.runs("shell", sh("stty raw -echo 2>/dev/null; printf ready; head -c1 >/dev/null; exit 0"));
+    let gone = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.until("ready", |r| r.pane_text(&gone).contains("ready"));
+    r.go_to(View::Issues);
+    r.env.runs("shell", cat_with("stays"));
+    let stays = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    let live = r.session_of(&gone).unwrap();
+    let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+    conn.input(b"x").unwrap();
+    r.until_gone(&gone);
+    r.tick();
+    assert_eq!(r.st.panes.layout().len(), 2, "Issues keeps its own");
+    assert!(r.st.panes.layout().pane(&stays).is_some());
+    r.go_home();
+    r.until("it closed", |r| r.st.panes.layout().len() == 1);
+}
+
+/// A review that leaves the board takes the shell at its prompt with it. A
+/// shell that runs something moves to the Orchestrator, still running, and a
+/// toast says so.
+#[test]
+#[cfg(unix)] // Whether a shell is at its prompt is only known where it has a process group.
+fn a_gone_page_ends_its_idle_shell_and_moves_the_busy_one() {
+    let mut r = Rig::new(200, 50);
+    r.read_sidebar(sidebar(&["alpha"], &["t-1", "t-2"]));
+    r.stand_on(MainView::Review("t-1".into()));
+    r.env.runs("shell", prompt_shell());
+    let idle = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    let busy = r.split_and_load(SplitDir::Down, LaunchKind::Shell);
+    let live = r.session_of(&busy).unwrap();
+    let (conn, _events) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+    conn.input(b"sleep 300\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while conn.info().unwrap().child_in_front != Some(false) {
+        assert!(Instant::now() < deadline, "sleep never came to the front");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.go_home();
+    // A failed board read is no news of any page.
+    let mut failed = sidebar(&[], &[]);
+    failed.board_failed = true;
+    r.read_sidebar(failed);
+    std::thread::sleep(Duration::from_millis(100));
+    r.tick();
+    assert_eq!(r.st.panes.layout_of(&Page::Review("t-1".into())).map(|l| l.len()), Some(3));
+
+    r.read_sidebar(sidebar(&["alpha"], &["t-2"]));
+    r.until("the busy shell on the Orchestrator", |r| r.st.panes.layout().pane(&busy).is_some());
+    assert_eq!(r.st.panes.layout().len(), 2, "only that one");
+    assert!(r.st.panes.main_focused(), "the focus stays where it was");
+    assert_eq!(r.st.panes.layout_of(&Page::Review("t-1".into())), None);
+    assert_eq!(
+        r.toast().as_deref(),
+        Some("Shell moved to the Orchestrator: review t-1 closed while something ran in it.")
+    );
+    r.until("it is live there", |r| r.view(&busy) == Some(PaneView::Live));
+    assert_eq!(conn.info().unwrap().child_in_front, Some(false), "still running");
+    r.until_gone(&idle);
+    assert_eq!(r.env.ends(), 1, "only the idle one was ended");
+    // Both changes were written, together.
+    assert_eq!(saved_on(&r, &Page::Review("t-1".into())), None);
+    assert!(saved_layout(&r).is_some_and(|s| s.panes.contains_key(&busy)));
+}
+
+/// The page shown when it goes away: the shell leaves it, and its panes are
+/// seen to all the same.
+#[test]
+#[cfg(unix)]
+fn a_shown_workspace_that_is_removed_is_left() {
+    let mut r = Rig::new(200, 50);
+    r.read_sidebar(sidebar(&["alpha", "beta"], &[]));
+    r.stand_on(MainView::Workspace("alpha".into()));
+    r.env.runs("editor", cat_with("notes.md"));
+    let editor = r.split_and_load(SplitDir::Right, LaunchKind::Editor);
+    r.read_sidebar(sidebar(&["beta"], &[]));
+    assert_eq!(r.page(), Some(Page::Orchestrator));
+    r.until("the editor on the Orchestrator", |r| {
+        r.st.panes.layout().pane(&editor).is_some() && r.view(&editor) == Some(PaneView::Live)
+    });
+    assert_eq!(
+        r.toast().as_deref(),
+        Some("Editor moved to the Orchestrator: workspace alpha was removed while something ran in it.")
+    );
+    assert_eq!(r.env.ends(), 0);
 }
 
 /// Inside tmux, a root table that takes pane chords gets one notice naming

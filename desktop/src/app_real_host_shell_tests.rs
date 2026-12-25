@@ -135,7 +135,7 @@ fn real_host_shells_open_split_outlive_a_drop_and_close(cx: &mut TestAppContext)
         live(cx, h, 3);
         // The same shells: the first still has what it was told.
         update(cx, h, |w, window, cx| {
-            let at = w.pane_tab().unwrap();
+            let at = w.pane_home().unwrap();
             w.panes.get_mut(&at).unwrap().layout.focus_pane(&first);
             w.focus_main_view(window, cx);
         });
@@ -143,7 +143,7 @@ fn real_host_shells_open_split_outlive_a_drop_and_close(cx: &mut TestAppContext)
     }
 
     // Its tab closes, and nothing is left running there.
-    let sessions = read(cx, h, |w, _| match &w.panes[&id].machine {
+    let sessions = read(cx, h, |w, _| match &w.panes[&crate::panes::PaneHome::shell(&id)].machine {
         crate::panes::set::PaneMachine::Remote(far) => far.clone(),
         crate::panes::set::PaneMachine::Local => panic!("a shell on this Mac"),
     });

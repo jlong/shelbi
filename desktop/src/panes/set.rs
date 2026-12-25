@@ -1,8 +1,9 @@
-//! One tab's panes ([`PaneSet`]): its layout, its session panes' views and
-//! how each ended, and what the mouse is doing to its dividers.
+//! One page's panes, or one shell tab's ([`PaneSet`]): the layout, its
+//! session panes' views and how each ended, and what the mouse is doing to
+//! its dividers.
 //!
-//! The window owns one per tab (by tab id) for as long as the tab is open,
-//! shown or not. The gpui half (creating views, subscribing to them, moving
+//! The window owns one per [`super::PaneHome`] for as long as the tab is
+//! open, shown or not. The gpui half (creating views, subscribing to them, moving
 //! keyboard focus) is the window's (`app_panes.rs`); this is the state it
 //! keeps and the questions it answers without a context.
 
@@ -12,7 +13,9 @@ use std::time::Instant;
 
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Subscription, Window};
 use shelbi_app::panes::store::{SaveDebounce, SavedLayout};
-use shelbi_app::panes::{self, Axis, DividerPath, Layout, Metrics, PaneContent, PaneId, PaneLaunch, Size, MAX_PANES};
+use shelbi_app::panes::{
+    self, Axis, DividerPath, Layout, Metrics, Page, PaneContent, PaneId, PaneLaunch, Size, MAX_PANES,
+};
 use shelbi_app::session::ShownSessions;
 
 use super::remote::RemotePanes;
@@ -28,8 +31,11 @@ pub enum PaneMachine {
     Remote(RemotePanes),
 }
 
-/// One tab's panes. See the module docs.
+/// One page's (or shell tab's) panes. See the module docs.
 pub struct PaneSet {
+    /// The page they are on, which its layout is saved under. `None` for a
+    /// shell tab.
+    pub(crate) page: Option<Page>,
     /// The project the panes' sessions are named after (empty for a shell
     /// tab's: `/pane/<id>`).
     pub(crate) project: String,
@@ -77,8 +83,10 @@ pub struct PaneSet {
     /// A split whose directory is known, waiting for the split area to be
     /// measured.
     pub(crate) split_waiting: Option<(shelbi_app::panes::SplitDir, PathBuf)>,
-    /// Whether the tab shows: its session panes are attached.
+    /// Whether the page shows: its session panes are attached.
     pub(crate) visible: bool,
+    /// Its page is gone, and its panes are being asked what they do.
+    pub(crate) asking: bool,
 }
 
 /// A session pane's runtime. Its times are the executor's
@@ -138,6 +146,7 @@ impl PaneSet {
     /// their sessions on `machine`. Nothing is attached yet.
     pub fn with_layout(project: &str, machine: PaneMachine, layout: Layout) -> Self {
         PaneSet {
+            page: None,
             project: project.to_string(),
             machine,
             path: None,
@@ -161,6 +170,7 @@ impl PaneSet {
             splitting: false,
             split_waiting: None,
             visible: true,
+            asking: false,
         }
     }
 

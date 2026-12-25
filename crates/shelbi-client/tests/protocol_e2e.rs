@@ -894,6 +894,33 @@ fn cwd_follows_cd_in_a_shell_without_osc7() {
     sess.kill_and_join();
 }
 
+/// `info` tells a shell at its prompt from one with a command in front: the
+/// clients end a shell with its page only when it is known to be idle.
+#[test]
+#[cfg(unix)] // A ConPTY has no foreground process group.
+fn info_says_whether_the_shell_itself_is_in_front() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sess = Session::start_in("demo/pane/front", dir.path(), 100, 30, plain_shell());
+    let (conn, _events) = sess.client();
+    let becomes = |want: Option<bool>| {
+        let deadline = Instant::now() + TEST_WAIT;
+        loop {
+            let got = conn.info().unwrap().child_in_front;
+            if got == want || Instant::now() >= deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(becomes(Some(true)), Some(true), "a fresh shell waits at its prompt");
+    conn.input(b"sleep 30\n").unwrap();
+    assert_eq!(becomes(Some(false)), Some(false), "a plain command, no full screen");
+    conn.input(b"\x03").unwrap();
+    assert_eq!(becomes(Some(true)), Some(true), "back at the prompt");
+    sess.kill_and_join();
+}
+
 #[test]
 #[cfg(unix)]
 fn cwd_prefers_a_local_osc7() {
@@ -1008,6 +1035,7 @@ fn an_old_session_without_cwd_falls_back_to_its_spawn_dir() {
             argv: vec!["/bin/sh".into()],
             cwd: "/spawned/here".into(),
             child_running: true,
+            child_in_front: None,
         };
         stream.write_all(&ExtFrame::InfoData(info).encode().unwrap()).unwrap();
         // Hold the connection until the client is done with it.

@@ -1682,6 +1682,10 @@ impl crate::panes::PaneEnv for VisualPanes {
         Err("the visual check restores no panes".into())
     }
 
+    fn activity(&self, _project: &str, _id: &shelbi_app::panes::PaneId) -> shelbi_app::session::PaneActivity {
+        shelbi_app::session::PaneActivity::Unknown
+    }
+
     fn layout_path(&self, _key: &shelbi_app::source::ProjectKey) -> Option<PathBuf> {
         None
     }
@@ -2361,7 +2365,10 @@ impl Run {
     ///   canvas;
     /// - `panes-three`: a second shell below it, focused, the first on the
     ///   sidebar's color with the chat;
-    /// - `panes-zoomed`: that shell zoomed, its chip at its top right.
+    /// - `panes-zoomed`: that shell zoomed, its chip at its top right;
+    /// - `panes-page-orchestrator`, `panes-page-issues`, `panes-page-back`:
+    ///   the chat with a shell beside it, Issues without it, and the chat
+    ///   again (`splits-per-page`).
     ///
     /// `SHELBI_VISUAL_ONLY=panes` renders just these.
     fn split_panes(&mut self, orch: &View) {
@@ -2422,9 +2429,9 @@ impl Run {
         self.capture(handle, "panes-choosing");
         handle
             .update(&mut self.cx, |w, window, cx| {
-                let tab = w.offscreen_shown_id();
+                let at = w.pane_home().unwrap();
                 let id = w.shown_panes().map(|s| s.layout().focused().clone()).unwrap();
-                w.pane_open_menu(&tab, &id, window, cx);
+                w.pane_open_menu(&at, &id, window, cx);
             })
             .unwrap();
         load(self, handle);
@@ -2441,6 +2448,25 @@ impl Run {
         self.expect("panes: three panes, a shell focused", count == 3 && on_shell);
         chord(self, handle, PaneCommand::Zoom);
         self.save(handle, "panes-zoomed");
+
+        // Each page has its own layout: the Orchestrator's split isn't on
+        // Issues, and is there on the way back.
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        chord(self, handle, PaneCommand::SplitRight);
+        load(self, handle);
+        self.capture(handle, "panes-page-orchestrator");
+        self.click(handle, View::Issues);
+        settle(self, handle);
+        self.capture(handle, "panes-page-issues");
+        let shown = |run: &mut Self| handle.update(&mut run.cx, |w, _, _| w.shown_panes().map(|s| s.layout().len())).unwrap();
+        let there = shown(self);
+        self.click(handle, orch.clone());
+        settle(self, handle);
+        self.capture(handle, "panes-page-back");
+        let back = shown(self);
+        self.expect("panes: a split shows on its own page only", (there, back) == (None, Some(2)));
         self.restored_panes(orch);
     }
 

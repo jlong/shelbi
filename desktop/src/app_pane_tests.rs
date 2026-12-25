@@ -16,7 +16,7 @@ use gpui::{point, size, Modifiers, MouseButton, Pixels, TestAppContext};
 use shelbi_app::panes::facts::{EditorFact, MenuFacts};
 use shelbi_app::panes::launch::Availability;
 use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, MAX_PANES};
-use shelbi_app::session::{ConnectFailure, GridSize, RetryPolicy, SessionRef};
+use shelbi_app::session::{ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_client::SessionEvent;
 use shelbi_term::Size;
 
@@ -30,6 +30,10 @@ use crate::panes::store::Found;
 use crate::panes::{PaneEnv, PaneFacts, PaneLink, TestPanes, BELL_FLASH, CLOSE_CONFIRM};
 use crate::views::overlay::{ActiveOverlay, OverlayEvent};
 use crate::views::session_view::SessionConnector;
+
+/// A layout per page (`splits-per-page`).
+#[path = "app_pane_page_tests.rs"]
+mod pages;
 
 /// What the fake panes saw.
 #[derive(Default)]
@@ -55,6 +59,8 @@ pub(super) struct State {
     found: Mutex<std::collections::HashMap<PaneId, Result<Found, String>>>,
     /// Where the layouts are saved (`None`: nowhere).
     layouts: Mutex<Option<PathBuf>>,
+    /// What each pane's session is doing (none listed: nobody can tell).
+    doing: Mutex<std::collections::HashMap<PaneId, PaneActivity>>,
     /// The panes whose sessions can't be attached to.
     refuse: Mutex<std::collections::HashSet<PaneId>>,
 }
@@ -155,6 +161,10 @@ impl PaneEnv for FakePanes {
         self.0.found.lock().unwrap().get(id).cloned().unwrap_or(Ok(Found::Live))
     }
 
+    fn activity(&self, _: &str, id: &PaneId) -> PaneActivity {
+        self.0.doing.lock().unwrap().get(id).copied().unwrap_or(PaneActivity::Unknown)
+    }
+
     fn layout_path(&self, key: &ProjectKey) -> Option<PathBuf> {
         let dir = self.0.layouts.lock().unwrap().clone()?;
         let host = key.host().unwrap_or("local");
@@ -209,7 +219,7 @@ impl SessionIo for FakeIo {
     }
 }
 
-/// A window on alpha (its chat shown) with the fake panes, at 1600 × 1000.
+/// A window on alpha (Machines shown) with the fake panes, at 1600 × 1000.
 fn setup(cx: &mut TestAppContext) -> (Fixture, WindowHandle<ShelbiWindow>, Arc<State>) {
     let f = fixture(cx);
     let state = Arc::new(State::default());
@@ -253,6 +263,11 @@ fn main_id(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
     layout(cx, h).main_pane().cloned().expect("a main pane")
 }
 
+/// Whether the window keeps panes for any page of tab `tab`.
+fn has_panes(w: &ShelbiWindow, tab: &str) -> bool {
+    w.panes.keys().any(|at| at.tab == tab)
+}
+
 /// Whether the load menu is open.
 fn menu_open(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> bool {
     read(cx, h, |w, _| matches!(&w.overlay, Some(ActiveOverlay::Palette { palette, .. }) if palette.menu_open()))
@@ -282,8 +297,8 @@ fn pane_has_keys(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &Pa
 /// Let pane `id`'s program have run past the quick-exit window.
 fn age(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) {
     update(cx, h, |w, _, cx| {
-        let tab = w.shown_id();
-        let s = w.panes.get_mut(&tab).unwrap().sessions.get_mut(id).unwrap();
+        let at = w.pane_home().unwrap();
+        let s = w.panes.get_mut(&at).unwrap().sessions.get_mut(id).unwrap();
         s.started = cx.background_executor().now() - Duration::from_secs(10);
     });
 }
@@ -474,8 +489,8 @@ fn the_seventeenth_pane_is_refused(cx: &mut TestAppContext) {
         // Focus the main pane, so the splits spread out.
         let main = main_id(cx, h);
         update(cx, h, |w, _, _| {
-            let tab = w.shown_id();
-            if let Some(set) = w.panes.get_mut(&tab) {
+            let at = w.pane_home().unwrap();
+            if let Some(set) = w.panes.get_mut(&at) {
                 set.layout.focus_pane(&main);
             }
         });
@@ -1082,7 +1097,11 @@ fn focus_returns_to_the_last_focused_pane_after_the_palette(cx: &mut TestAppCont
     assert!(pane_has_keys(cx, h, &shell), "back to the shell, not the main pane");
     assert_eq!(focused(cx, h), shell);
     // A pick in the sidebar shows in the main pane, which takes focus.
-    update(cx, h, |w, window, cx| w.perform(HostCall::ShowView(View::Issues), window, cx));
+    let shown = SidebarTarget::View(View::Machines);
+    update(cx, h, |w, window, cx| {
+        w.tap = None;
+        w.activate_target(shown, window, cx)
+    });
     assert_eq!(focused(cx, h), main_id(cx, h));
 }
 
@@ -1094,7 +1113,7 @@ fn a_tab_switch_detaches_the_panes_and_coming_back_reattaches_them(cx: &mut Test
     update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
     draw(cx, h);
     assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "beta has none");
-    assert!(read(cx, h, |w, _| w.panes.contains_key("alpha")), "alpha keeps its set");
+    assert!(read(cx, h, |w, _| has_panes(w, "alpha")), "alpha keeps its set");
     assert!(state.ended().is_empty(), "its session keeps running");
     update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
     draw(cx, h);
@@ -1297,8 +1316,8 @@ fn the_main_pane_is_never_closed(cx: &mut TestAppContext) {
     let _shell = shell_pane(cx, h);
     let main = main_id(cx, h);
     update(cx, h, |w, window, cx| {
-        let tab = w.shown_id();
-        w.pane_close(&tab, &main, window, cx)
+        let at = w.pane_home().unwrap();
+        w.pane_close(&at, &main, window, cx)
     });
     assert_eq!(layout(cx, h).len(), 2, "refused");
     let toast = read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text));
@@ -1318,8 +1337,8 @@ fn a_session_is_shown_in_one_pane_at_most(cx: &mut TestAppContext) {
     let other = focused(cx, h);
     // Something claims `other`'s session for the shell's pane already.
     update(cx, h, |w, _, _| {
-        let tab = w.shown_id();
-        let set = w.panes.get_mut(&tab).unwrap();
+        let at = w.pane_home().unwrap();
+        let set = w.panes.get_mut(&at).unwrap();
         let name = set.session_name(&other);
         set.shown.show(&name, &shell);
     });
@@ -1606,7 +1625,7 @@ fn a_corrupt_layout_file_falls_back_to_one_pane(cx: &mut TestAppContext) {
     update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
     let saved = shelbi_app::panes::store::load(&path, shelbi_app::panes::store::Client::Desktop);
     assert!(saved.problem.is_none());
-    assert_eq!(saved.layout.len(), 2);
+    assert_eq!(saved.pages[&Page::Machines].len(), 2);
 }
 
 #[gpui::test]
@@ -1628,7 +1647,7 @@ fn a_torn_off_tab_keeps_its_panes(cx: &mut TestAppContext) {
     assert_ne!(torn.window_id(), from);
     draw(cx, torn);
     draw(cx, torn);
-    assert!(read(cx, h, |w, _| !w.panes.contains_key("alpha")), "the source let its set go");
+    assert!(read(cx, h, |w, _| !has_panes(w, "alpha")), "the source let its set go");
     assert_eq!(read(cx, torn, |w, _| w.shown_id()), "alpha");
     assert_eq!(layout(cx, torn).save(), before, "its layout came along");
     assert_eq!(state.spawned(&shell), [true, false], "reattached, never started again");
@@ -1751,7 +1770,7 @@ fn a_disconnected_machines_panes_come_back_over_the_next_connection(cx: &mut Tes
     cx.run_until_parked();
     assert!(read(cx, h, |w, _| w.machine.is_local()));
     assert!(
-        read(cx, h, |w, _| !w.panes.contains_key(super::machine_tests::FAR)),
+        read(cx, h, |w, _| !has_panes(w, super::machine_tests::FAR)),
         "nothing here holds on to the old link"
     );
     let devbox = shelbi_app::launch::machines::MachineId::Host(crate::remote_fixture::HOST.into());
@@ -1786,7 +1805,7 @@ fn a_machine_switch_parks_the_panes_and_brings_them_back(cx: &mut TestAppContext
     super::remote_tests::reach(cx, &far);
     super::machine_tests::open_far_in(cx, &far, h);
     assert!(read(cx, h, |w, _| w.is_remote()), "the window is on devbox");
-    assert!(read(cx, h, |w, _| w.panes.contains_key("alpha")), "alpha's panes wait with this Mac's tabs");
+    assert!(read(cx, h, |w, _| has_panes(w, "alpha")), "alpha's panes wait with this Mac's tabs");
     assert!(state.ended().is_empty());
     update(cx, h, |w, window, cx| w.switch_machine(shelbi_app::launch::machines::MachineId::Local, window, cx));
     draw(cx, h);

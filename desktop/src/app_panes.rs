@@ -1,7 +1,10 @@
 //! The window's half of split panes (`sp-desktop-panes`): the chords, the
 //! split → load menu flow, focus, close, the panes' sessions and the mouse on
-//! the dividers. The state is [`PaneSet`]'s (one per tab, kept by tab id in
-//! [`ShelbiWindow::panes`]); the drawing is [`crate::panes::render`]'s.
+//! the dividers. The state is [`PaneSet`]'s (one per page of a project tab,
+//! one per shell tab, kept by [`PaneHome`] in [`ShelbiWindow::panes`]); which
+//! page shows is `app_pane_pages.rs`'s; the drawing is
+//! [`crate::panes::render`]'s. Everything here acts on the shown page's
+//! panes, or on those of the page a handler came from.
 //!
 //! - **Split** (⌘\, ⇧⌘\) reads where the new pane starts off the UI thread
 //!   (the focused session pane's live directory, else where it started; the
@@ -13,7 +16,7 @@
 //!   ⌘W within [`CLOSE_CONFIRM`] closes it. The main pane never closes, and
 //!   ⌘W on it keeps the window's meaning.
 //! - **Focus** stays on the focused pane across the palette, the sidebar
-//!   and a tab switch ([`ShelbiWindow::focus_main_view`] asks the set);
+//!   and a page or tab switch ([`ShelbiWindow::focus_main_view`] asks the set);
 //!   picking something in the sidebar focuses the main pane.
 
 use std::time::Instant;
@@ -26,7 +29,7 @@ use shelbi_app::toast::Toast;
 use super::*;
 use shelbi_app::panes::PaneCommand;
 use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession};
-use crate::panes::{self, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
+use crate::panes::{self, PaneHome, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
 use crate::views::session_view::{OnDeath, PaneExit, SessionDeps, MAIN_AREA_SURFACE};
 
 /// Two presses on a divider this close together are a double-click
@@ -44,35 +47,22 @@ enum StartFrom {
 }
 
 impl ShelbiWindow {
-    // ----- the shown tab's set ---------------------------------------------------
+    // ----- the shown page's set ---------------------------------------------------
 
-    /// The tab whose panes show: the shown project tab, or the shown shell
-    /// tab. `None` on the New tab and the chooser, and while Settings shows in
-    /// a shell's place.
-    pub(crate) fn pane_tab(&self) -> Option<String> {
-        if self.settings_alone() {
-            return None;
-        }
-        if self.chooser {
-            return self.shell.clone();
-        }
-        Some(self.shown_id())
-    }
-
-    /// The shown tab's panes: a project tab's once it has split (or had a
-    /// split layout saved), a shell tab's always.
+    /// The shown page's panes, once it has split (or had a split layout
+    /// saved); a shell tab's always.
     pub(crate) fn shown_panes(&self) -> Option<&PaneSet> {
-        self.panes.get(&self.pane_tab()?)
+        self.panes.get(&self.pane_home()?)
     }
 
     /// What the registry lists the pane commands by
-    /// (`CommandModel::panes`): the shown tab's layout, a project tab that
-    /// never split being one main pane. `None` for what can't split: the New
+    /// (`CommandModel::panes`): the shown page's layout, one that never split
+    /// being one main pane. `None` for what can't split: Settings, the New
     /// tab, the chooser, and a remote tab whose machine isn't up (its
     /// machine screen).
     pub(crate) fn pane_model(&self) -> Option<shelbi_app::panes::PaneModel> {
-        let tab = self.pane_tab()?;
-        if let Some(set) = self.panes.get(&tab) {
+        let at = self.pane_home()?;
+        if let Some(set) = self.panes.get(&at) {
             return Some(set.layout.pane_model());
         }
         if self.chooser {
@@ -83,29 +73,29 @@ impl ShelbiWindow {
     }
 
     pub(crate) fn shown_panes_mut(&mut self) -> Option<&mut PaneSet> {
-        let id = self.pane_tab()?;
+        let id = self.pane_home()?;
         self.panes.get_mut(&id)
     }
 
-    /// Tab `tab`'s panes while it shows: a handler from a frame drawn before
-    /// a switch finds nothing.
-    pub(crate) fn panes_of(&mut self, tab: &str) -> Option<&mut PaneSet> {
-        if self.pane_tab().as_deref() != Some(tab) {
+    /// The panes `at` while they show: a handler from a frame drawn before a
+    /// page or tab switch finds nothing.
+    pub(crate) fn panes_of(&mut self, at: &PaneHome) -> Option<&mut PaneSet> {
+        if self.pane_home().as_ref() != Some(at) {
             return None;
         }
-        self.panes.get_mut(tab)
+        self.panes.get_mut(at)
     }
 
-    /// Whether tab `tab` is the one whose panes show.
-    pub(crate) fn pane_tab_shown(&self, tab: &str) -> bool {
-        self.pane_tab().as_deref() == Some(tab)
+    /// Whether the panes `at` are the ones that show.
+    pub(crate) fn pane_home_shown(&self, at: &PaneHome) -> bool {
+        self.pane_home().as_ref() == Some(at)
     }
 
-    /// The shown tab's panes, a project tab's made on its first split (kept
-    /// in its `panes.json` from then on). `None` when the tab's machine
+    /// The shown page's panes, made on its first split (kept in the project's
+    /// `panes.json` from then on). `None` when the tab's machine
     /// can't take panes yet (a remote tab still connecting).
     fn ensure_shown_panes(&mut self, cx: &App) -> Option<&mut PaneSet> {
-        let id = self.pane_tab()?;
+        let id = self.pane_home()?;
         if !self.panes.contains_key(&id) {
             if self.chooser {
                 // A shell tab always has its set.
@@ -114,6 +104,9 @@ impl ShelbiWindow {
             let machine = self.pane_machine()?;
             let project = self.project_handle.name().to_string();
             let mut set = PaneSet::with_layout(&project, machine, shelbi_app::panes::Layout::project());
+            set.page = id.page.clone();
+            // Read once per tab, not per page.
+            set.facts = self.panes.iter().find(|(at, set)| at.tab == id.tab && set.facts.is_some()).and_then(|(_, set)| set.facts.clone());
             set.keep_in(panes::env(cx).layout_path(self.project_handle.key()));
             self.panes.insert(id.clone(), set);
         }
@@ -141,7 +134,7 @@ impl ShelbiWindow {
         }))
     }
 
-    /// Whether a divider is being dragged in the shown tab (the window
+    /// Whether a divider is being dragged in the shown page (the window
     /// holds its terminals' resizes until it's let go).
     pub(crate) fn panes_dragging(&self) -> bool {
         self.shown_panes().is_some_and(PaneSet::dragging)
@@ -149,7 +142,7 @@ impl ShelbiWindow {
 
     // ----- keys ------------------------------------------------------------------
 
-    /// Run a pane command in the shown tab: a pane chord, the palette's pane
+    /// Run a pane command in the shown page: a pane chord, the palette's pane
     /// rows or a Window ▸ Panes item (the registry's `Effect::Pane`). The
     /// shared arrange moves focus, resizes (5% a step), swaps, zooms and
     /// equalizes; a split and Close Pane are this window's own. ⌘W reaches
@@ -191,10 +184,10 @@ impl ShelbiWindow {
 
     // ----- split and load --------------------------------------------------------
 
-    /// Split the shown tab's focused pane `how`, once where the new pane
+    /// Split the shown page's focused pane `how`, once where the new pane
     /// starts is known, and open the load menu for it.
     fn split_pane(&mut self, how: SplitDir, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.pane_tab() else {
+        let Some(at) = self.pane_home() else {
             return;
         };
         let workspace = if self.chooser { None } else { self.main_pane_workspace(cx) };
@@ -255,7 +248,7 @@ impl ShelbiWindow {
         });
         cx.spawn_in(window, async move |this, cx| {
             let (facts, dir) = work.await;
-            this.update_in(cx, |this, window, cx| this.finish_split(&tab, how, facts, dir, window, cx))
+            this.update_in(cx, |this, window, cx| this.finish_split(&at, how, facts, dir, window, cx))
                 .ok();
         })
         .detach();
@@ -273,14 +266,14 @@ impl ShelbiWindow {
 
     fn finish_split(
         &mut self,
-        tab: &str,
+        at: &PaneHome,
         how: SplitDir,
         facts: Result<panes::PaneFacts, String>,
         dir: Option<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(set) = self.panes_of(tab) else {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         set.splitting = false;
@@ -291,7 +284,7 @@ impl ShelbiWindow {
                 // the tab stays as it was.
                 if !set.is_split() && !set.is_shell_tab() {
                     set.write();
-                    self.panes.remove(tab);
+                    self.panes.remove(at);
                 }
                 self.show_toast(Some(Toast::error(format!("Couldn't split: {why}"))), cx);
                 return;
@@ -308,13 +301,14 @@ impl ShelbiWindow {
         self.run_waiting_split(window, cx);
     }
 
-    /// Carry out the shown tab's split that waits for the split area's
+    /// Carry out the shown page's split that waits for the split area's
     /// bounds, once a frame has measured them (each frame asks).
     pub(crate) fn run_waiting_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.pane_tab() else {
+        let Some(at) = self.pane_home() else {
             return;
         };
-        let Some(set) = self.panes_of(&tab) else {
+        let beside = self.pane_ids_beside(&at);
+        let Some(set) = self.panes_of(&at) else {
             return;
         };
         let Some(area) = set.area_rect() else {
@@ -323,17 +317,17 @@ impl ShelbiWindow {
         let Some((how, dir)) = set.split_waiting.take() else {
             return;
         };
-        let tab = tab.as_str();
+        let at = &at;
         let metrics = set.metrics;
         let sessions: Vec<PaneId> = set.sessions.keys().cloned().collect();
-        let split = set.layout.split_avoiding(how, dir, area, &metrics, &|id| sessions.contains(id));
+        let split = set.layout.split_avoiding(how, dir, area, &metrics, &|id| sessions.contains(id) || beside.contains(id));
         match split {
             Ok(id) => {
                 set.close_confirm = None;
                 set.choosing.insert(id.clone(), cx.focus_handle());
                 self.client.focus_main();
                 self.focus_main_view(window, cx);
-                self.pane_open_menu(tab, &id, window, cx);
+                self.pane_open_menu(at, &id, window, cx);
             }
             Err(why) => self.show_toast(Some(Toast::info(why.to_string())), cx),
         }
@@ -342,8 +336,8 @@ impl ShelbiWindow {
 
     /// Open the palette's load menu for pane `id` (a pane still choosing:
     /// just split, or left choosing when its menu went away).
-    pub(crate) fn pane_open_menu(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.panes_of(tab) else {
+    pub(crate) fn pane_open_menu(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         let Some(PaneContent::Choosing { dir }) = set.layout.pane(id).cloned() else {
@@ -369,10 +363,10 @@ impl ShelbiWindow {
     /// The load menu's pick: the pane it was opened for loads it.
     pub(crate) fn load_pane(&mut self, kind: LaunchKind, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        let Some(tab) = self.pane_tab() else {
+        let Some(at) = self.pane_home() else {
             return;
         };
-        let Some(set) = self.panes_of(&tab) else {
+        let Some(set) = self.panes_of(&at) else {
             return;
         };
         let Some(id) = set.menu_for.take() else {
@@ -395,7 +389,7 @@ impl ShelbiWindow {
             return;
         }
         set.choosing.remove(&id);
-        self.start_pane(&tab, &id, launch, true, None, window, cx);
+        self.start_pane(&at, &id, launch, true, None, window, cx);
         self.client.focus_main();
         self.focus_main_view(window, cx);
         cx.notify();
@@ -405,12 +399,12 @@ impl ShelbiWindow {
     /// `spawn`, a connect starts it when nothing runs under its name (a new
     /// or relaunched pane); without, it only attaches (a restored one). With
     /// `ended`, the pane shows that card instead, and its view stays idle
-    /// until a Relaunch or Try Again. The tab needn't show: a hidden tab's
-    /// view attaches when the tab next shows.
+    /// until a Relaunch or Try Again. The page needn't show: a hidden page's
+    /// view attaches when it next shows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_pane(
         &mut self,
-        tab: &str,
+        at: &PaneHome,
         id: &PaneId,
         launch: PaneLaunch,
         spawn: bool,
@@ -419,7 +413,7 @@ impl ShelbiWindow {
         cx: &mut Context<Self>,
     ) {
         let env = panes::env(cx);
-        let Some(set) = self.panes.get_mut(tab) else {
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         let name = set.session_name(id);
@@ -458,11 +452,8 @@ impl ShelbiWindow {
             }
             view
         });
-        let events = cx.subscribe_in(&view, window, {
-            let (tab, id) = (tab.to_string(), id.clone());
-            move |this, _, event: &SessionViewEvent, window, cx| this.pane_session_event(&tab, &id, event, window, cx)
-        });
-        let Some(set) = self.panes.get_mut(tab) else {
+        let events = self.watch_pane(at, id, &view, window, cx);
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         let shell_tab = set.is_shell_tab();
@@ -488,10 +479,25 @@ impl ShelbiWindow {
         }
     }
 
+    /// Hear what the view of pane `id`, one of the panes `at`, says.
+    pub(crate) fn watch_pane(
+        &mut self,
+        at: &PaneHome,
+        id: &PaneId,
+        view: &Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        let (at, id) = (at.clone(), id.clone());
+        cx.subscribe_in(view, window, move |this, _, event: &SessionViewEvent, window, cx| {
+            this.pane_session_event(&at, &id, event, window, cx)
+        })
+    }
+
     /// What pane `id`'s view said.
     fn pane_session_event(
         &mut self,
-        tab: &str,
+        at: &PaneHome,
         id: &PaneId,
         event: &SessionViewEvent,
         window: &mut Window,
@@ -501,16 +507,16 @@ impl ShelbiWindow {
             // Its terminal took focus (a click on the focused pane): the
             // pane is the focused one.
             SessionViewEvent::Focused => {
-                if let Some(set) = self.panes_of(tab) {
+                if let Some(set) = self.panes_of(at) {
                     set.layout.focus_pane(id);
+                    self.client.focus_main();
+                    cx.notify();
                 }
-                self.client.focus_main();
-                cx.notify();
             }
-            SessionViewEvent::PaneEnded(exit) => self.pane_ended(tab, id, exit.clone(), window, cx),
-            SessionViewEvent::PaneFailed(why) => self.pane_failed(tab, id, why.clone(), window, cx),
+            SessionViewEvent::PaneEnded(exit) => self.pane_ended(at, id, exit.clone(), window, cx),
+            SessionViewEvent::PaneFailed(why) => self.pane_failed(at, id, why.clone(), window, cx),
             SessionViewEvent::Bell => {
-                let Some(set) = self.panes.get_mut(tab) else {
+                let Some(set) = self.panes.get_mut(at) else {
                     return;
                 };
                 if set.layout.focused() == id {
@@ -535,9 +541,9 @@ impl ShelbiWindow {
     /// after its first [`shelbi_app::panes::QUICK_EXIT`], closes its pane
     /// (catalog row 1); anything else keeps it, with an ended card (rows 2
     /// and 3). The rule is [`shelbi_app::panes::ExitRule`]'s.
-    fn pane_ended(&mut self, tab: &str, id: &PaneId, exit: PaneExit, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.pane_tab_shown(tab);
-        let Some(set) = self.panes.get_mut(tab) else {
+    fn pane_ended(&mut self, at: &PaneHome, id: &PaneId, exit: PaneExit, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.pane_home_shown(at);
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         let Some(session) = set.sessions.get_mut(id) else {
@@ -549,7 +555,7 @@ impl ShelbiWindow {
             cx.background_executor().now().saturating_duration_since(session.started),
         );
         if closes {
-            self.pane_close(tab, id, window, cx);
+            self.pane_close(at, id, window, cx);
             return;
         }
         session.ended = Some(Ended {
@@ -572,8 +578,8 @@ impl ShelbiWindow {
     /// ended, as a restore does (row 8); otherwise its card says it can't
     /// attach, with Try Again, Relaunch and Close Pane (plan 2.5). Never a
     /// second session under its name.
-    fn pane_failed(&mut self, tab: &str, id: &PaneId, why: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.panes.get_mut(tab) else {
+    fn pane_failed(&mut self, at: &PaneHome, id: &PaneId, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         let Some(session) = set.sessions.get_mut(id) else {
@@ -591,10 +597,10 @@ impl ShelbiWindow {
                 PaneMachine::Remote(far) => far.probe(&look),
             })
         });
-        let (tab, id) = (tab.to_string(), id.clone());
+        let (at, id) = (at.clone(), id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let restored = work.await;
-            this.update_in(cx, |this, window, cx| this.pane_failed_found(&tab, &id, launch, restored, why, window, cx))
+            this.update_in(cx, |this, window, cx| this.pane_failed_found(&at, &id, launch, restored, why, window, cx))
                 .ok();
         })
         .detach();
@@ -604,7 +610,7 @@ impl ShelbiWindow {
     #[allow(clippy::too_many_arguments)]
     fn pane_failed_found(
         &mut self,
-        tab: &str,
+        at: &PaneHome,
         id: &PaneId,
         launch: PaneLaunch,
         restored: crate::panes::store::Restored,
@@ -617,7 +623,7 @@ impl ShelbiWindow {
             // Gone: closes, or its card says how it ended.
             Restored::Gone(_) => match outcome(&launch, restored) {
                 Outcome::Close => {
-                    self.pane_close(tab, id, window, cx);
+                    self.pane_close(at, id, window, cx);
                     return;
                 }
                 Outcome::Card(ended) => ended,
@@ -626,8 +632,8 @@ impl ShelbiWindow {
             // Running, but it wouldn't take the attach; or the look failed.
             Restored::Live | Restored::Unreachable | Restored::Failed(_) => Ended::cant_attach(why),
         };
-        let shown = self.pane_tab_shown(tab);
-        let Some(set) = self.panes.get_mut(tab) else {
+        let shown = self.pane_home_shown(at);
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         let Some(session) = set.sessions.get_mut(id) else {
@@ -644,21 +650,21 @@ impl ShelbiWindow {
     /// The ended card's Relaunch: a fresh session under the same name, the
     /// launch resolved again now (the current editor setting, the agent's
     /// current runner) in the pane's saved directory.
-    pub(crate) fn pane_relaunch(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        self.restart_pane(tab, id, Some(true), window, cx);
+    pub(crate) fn pane_relaunch(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart_pane(at, id, Some(true), window, cx);
     }
 
     /// The can't-attach card's Try Again: the same link again (a restored
     /// pane only attaches; a new one may still start its session).
-    pub(crate) fn pane_try_again(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        self.restart_pane(tab, id, None, window, cx);
+    pub(crate) fn pane_try_again(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart_pane(at, id, None, window, cx);
     }
 
     /// Start pane `id` over: with `spawn` (a relaunch) or as it was linked
     /// (`None`: Try Again).
-    fn restart_pane(&mut self, tab: &str, id: &PaneId, spawn: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.pane_tab_shown(tab);
-        let Some(set) = self.panes.get_mut(tab) else {
+    fn restart_pane(&mut self, at: &PaneHome, id: &PaneId, spawn: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.pane_home_shown(at);
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         let Some(old) = set.sessions.remove(id) else {
@@ -672,7 +678,7 @@ impl ShelbiWindow {
         let spawn = spawn.unwrap_or(old.spawn);
         old.view.update(cx, |v, cx| v.hide(cx));
         drop(old);
-        self.start_pane(tab, id, launch, spawn, None, window, cx);
+        self.start_pane(at, id, launch, spawn, None, window, cx);
         if shown {
             self.client.focus_main();
             self.focus_main_view(window, cx);
@@ -682,23 +688,23 @@ impl ShelbiWindow {
 
     /// The band's Relaunch All: every pane a quit ended, each under its own
     /// name (plan 2.5).
-    pub(crate) fn pane_relaunch_all(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let ids = self.panes.get(tab).map(PaneSet::quit_ended).unwrap_or_default();
+    pub(crate) fn pane_relaunch_all(&mut self, at: &PaneHome, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.panes.get(at).map(PaneSet::quit_ended).unwrap_or_default();
         for id in &ids {
-            self.restart_pane(tab, id, Some(true), window, cx);
+            self.restart_pane(at, id, Some(true), window, cx);
         }
     }
 
     // ----- close -----------------------------------------------------------------
 
-    /// ⌘W, pane first: close the shown tab's focused pane when the tab is
+    /// ⌘W, pane first: close the shown page's focused pane when the tab is
     /// split and it isn't the main pane (asking first when it's busy).
     /// False when ⌘W is the window's.
     pub(crate) fn close_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(tab) = self.pane_tab() else {
+        let Some(at) = self.pane_home() else {
             return false;
         };
-        let Some(set) = self.panes_of(&tab) else {
+        let Some(set) = self.panes_of(&at) else {
             return false;
         };
         if !(set.is_split() || set.is_shell_tab()) || set.main_focused() {
@@ -708,8 +714,8 @@ impl ShelbiWindow {
         let now = cx.background_executor().now();
         let confirmed = matches!(&set.close_confirm, Some((p, at)) if *p == id && now.duration_since(*at) < CLOSE_CONFIRM);
         if !confirmed {
-            if let Some(what) = self.pane_busy(&tab, &id, cx) {
-                if let Some(set) = self.panes_of(&tab) {
+            if let Some(what) = self.pane_busy(&at, &id, cx) {
+                if let Some(set) = self.panes_of(&at) {
                     set.close_confirm = Some((id, now));
                 }
                 let again = crate::keys::app_label("super-w");
@@ -717,7 +723,7 @@ impl ShelbiWindow {
                 return true;
             }
         }
-        self.pane_close(&tab, &id, window, cx);
+        self.pane_close(&at, &id, window, cx);
         true
     }
 
@@ -725,8 +731,8 @@ impl ShelbiWindow {
     /// or agent still running, or a shell with a full-screen program in
     /// front (catalog row 26). A shell at its prompt, an ended card and a
     /// pane still choosing close at once.
-    fn pane_busy(&self, tab: &str, id: &PaneId, cx: &App) -> Option<String> {
-        let set = self.panes.get(tab)?;
+    fn pane_busy(&self, at: &PaneHome, id: &PaneId, cx: &App) -> Option<String> {
+        let set = self.panes.get(at)?;
         let s = set.sessions.get(id)?;
         if s.ended.is_some() {
             return None;
@@ -741,13 +747,13 @@ impl ShelbiWindow {
     /// Close pane `id`, ending its session; focus goes to the pane focused
     /// before it. The main pane never closes (catalog row 27). A shell
     /// tab's last pane closes its tab.
-    pub(crate) fn pane_close(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.pane_tab_shown(tab);
-        let Some(set) = self.panes.get_mut(tab) else {
+    pub(crate) fn pane_close(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.pane_home_shown(at);
+        let Some(set) = self.panes.get_mut(at) else {
             return;
         };
         if set.is_shell_tab() && set.layout.len() == 1 {
-            let tab = tab.to_string();
+            let tab = at.tab.clone();
             self.close_shell_tab(&tab, window, cx);
             return;
         }
@@ -785,7 +791,7 @@ impl ShelbiWindow {
 
     // ----- focus -----------------------------------------------------------------
 
-    /// The keyboard target of the shown tab's focused pane, when that isn't
+    /// The keyboard target of the shown page's focused pane, when that isn't
     /// the main pane (whose view [`Self::focus_main_view`] picks as before).
     pub(crate) fn focused_pane_target(&self, cx: &App) -> Option<gpui::FocusHandle> {
         let set = self.shown_panes().filter(|s| s.is_split() || s.is_shell_tab())?;
@@ -807,9 +813,9 @@ impl ShelbiWindow {
 
     /// A press on an unfocused session pane: it takes focus, and the press
     /// stops there (the program never sees it).
-    pub(crate) fn pane_clicked(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pane_clicked(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(window, cx);
-        let Some(set) = self.panes_of(tab) else {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         set.layout.focus_pane(id);
@@ -821,14 +827,14 @@ impl ShelbiWindow {
 
     /// A press in the main pane: it takes focus, and the press goes on to
     /// its view as it always did.
-    pub(crate) fn pane_main_pressed(&mut self, tab: &str, cx: &mut Context<Self>) {
-        let Some(set) = self.panes_of(tab) else {
+    pub(crate) fn pane_main_pressed(&mut self, at: &PaneHome, cx: &mut Context<Self>) {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         if set.main_focused() && self.client.focus() == Focus::Main {
             return;
         }
-        let Some(set) = self.panes_of(tab) else {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         if let Some(main) = set.layout.main_pane().cloned() {
@@ -839,8 +845,8 @@ impl ShelbiWindow {
     }
 
     /// The zoom chip: un-zoom.
-    pub(crate) fn pane_unzoom(&mut self, tab: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(set) = self.panes_of(tab) {
+    pub(crate) fn pane_unzoom(&mut self, at: &PaneHome, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(set) = self.panes_of(at) {
             if set.layout.zoomed().is_some() {
                 set.layout.zoom();
             }
@@ -868,71 +874,24 @@ impl ShelbiWindow {
         }
     }
 
-    // ----- showing and hiding ----------------------------------------------------
-
-    /// The shown tab is leaving: its session panes detach (their sessions
-    /// keep running), and attach again when it shows ([`Self::show_panes`]).
-    pub(crate) fn hide_panes(&mut self, cx: &mut Context<Self>) {
-        let Some(set) = self.shown_panes_mut() else {
-            return;
-        };
-        // A shell tab's panes stay attached (their exit closes the tab
-        // wherever the window is).
-        if set.is_shell_tab() {
-            return;
-        }
-        // Its layout is written as it leaves (a move to another window reads
-        // it there).
-        set.write();
-        set.visible = false;
-        set.drag = None;
-        set.splitting = false;
-        set.split_waiting = None;
-        let views: Vec<_> = set.sessions.values().map(|s| s.view.clone()).collect();
-        for view in views {
-            view.update(cx, |v, cx| v.hide(cx));
-        }
-    }
-
-    /// The shown tab came back: its session panes attach again (an ended
-    /// card stays a card).
-    pub(crate) fn show_panes(&mut self, cx: &mut Context<Self>) {
-        let Some(set) = self.shown_panes_mut() else {
-            return;
-        };
-        if set.visible {
-            return;
-        }
-        set.visible = true;
-        let views: Vec<_> = set.sessions.values().filter(|s| s.ended.is_none()).map(|s| s.view.clone()).collect();
-        for view in views {
-            view.update(cx, |v, cx| v.show(cx));
-        }
-    }
-
     /// Let go of the panes of tabs no longer open in this window, in any of
     /// its machines' sets (their sessions keep running: the tab's layout is
     /// written first, so it comes back wherever the tab opens next).
     pub(crate) fn prune_panes(&mut self, cx: &mut Context<Self>) {
-        let gone: Vec<String> = self
+        let shown = self.pane_home().map(|at| at.tab).or_else(|| (!self.chooser).then(|| self.shown_id()));
+        let gone: HashSet<String> = self
             .panes
             .keys()
-            .filter(|id| {
-                !self.tabs.contains(id)
-                    && !self.away.values().any(|set| set.tabs.contains(id))
-                    && self.pane_tab().as_deref() != Some(id.as_str())
-                    && !crate::project_tabs::is_shell_tab(id)
+            .filter(|at| {
+                !at.is_shell_tab()
+                    && !self.tabs.contains(&at.tab)
+                    && !self.away.values().any(|set| set.tabs.contains(&at.tab))
+                    && shown.as_ref() != Some(&at.tab)
             })
-            .cloned()
+            .map(|at| at.tab.clone())
             .collect();
-        for id in gone {
-            self.panes_checked.remove(&id);
-            if let Some(mut set) = self.panes.remove(&id) {
-                set.write();
-                for s in set.sessions.values() {
-                    s.view.update(cx, |v, cx| v.hide(cx));
-                }
-            }
+        for tab in gone {
+            self.release_tab_panes(&tab, cx);
         }
     }
 
@@ -940,10 +899,10 @@ impl ShelbiWindow {
 
     /// The split area's bounds this frame, and the cell size the panes'
     /// minimum follows.
-    pub(crate) fn pane_area_laid_out(&mut self, tab: &str, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn pane_area_laid_out(&mut self, at: &PaneHome, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let settings = cx.try_global::<TerminalSettings>().cloned().unwrap_or_default();
         let cell = crate::elements::terminal::metrics::CellMetrics::cached(window, &settings.font_family, settings.font_size);
-        let Some(set) = self.panes_of(tab) else {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         let min = shelbi_app::panes::Size::new(
@@ -962,8 +921,8 @@ impl ShelbiWindow {
 
     /// A press on a divider's grab area: start dragging it, or equalize its
     /// split on a double-click.
-    pub(crate) fn pane_divider_pressed(&mut self, tab: &str, path: DividerPath, axis: Axis, clicks: usize, cx: &mut Context<Self>) {
-        let Some(set) = self.panes_of(tab) else {
+    pub(crate) fn pane_divider_pressed(&mut self, at: &PaneHome, path: DividerPath, axis: Axis, clicks: usize, cx: &mut Context<Self>) {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         let now = Instant::now();
@@ -981,8 +940,8 @@ impl ShelbiWindow {
     }
 
     /// The mouse moved while a divider is held: it follows.
-    pub(crate) fn pane_divider_moved(&mut self, tab: &str, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(set) = self.panes_of(tab) else {
+    pub(crate) fn pane_divider_moved(&mut self, at: &PaneHome, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(set) = self.panes_of(at) else {
             return;
         };
         let (Some(drag), Some(bounds), Some(area)) = (set.drag.clone(), set.area, set.area_rect()) else {
@@ -999,8 +958,8 @@ impl ShelbiWindow {
     }
 
     /// The divider was let go: the terminals take their new sizes.
-    pub(crate) fn pane_divider_released(&mut self, tab: &str, cx: &mut Context<Self>) {
-        if let Some(set) = self.panes_of(tab) {
+    pub(crate) fn pane_divider_released(&mut self, at: &PaneHome, cx: &mut Context<Self>) {
+        if let Some(set) = self.panes_of(at) {
             if set.drag.take().is_some() {
                 cx.notify();
             }

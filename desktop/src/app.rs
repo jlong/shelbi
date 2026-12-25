@@ -96,6 +96,7 @@ use shelbi_app::overlay::error_log::Viewer;
 use shelbi_app::changelog::ChangelogEntryView;
 use shelbi_app::overlay::palette::ProjectEntry as PaletteProject;
 use shelbi_app::overlay::palette_search::{issue_docs, IssueDoc, PaletteSearch, SearchCorpus};
+use shelbi_app::panes::Page;
 use shelbi_app::review::{Decision, LoadStep, ReviewDecisions, ReviewInfo, ReviewLoader};
 use shelbi_app::state_write::StateWrite;
 use shelbi_app::view::{SidebarModel, SidebarTarget};
@@ -1873,10 +1874,23 @@ pub struct ShelbiWindow {
     /// The panes this Mac closed on machines it couldn't reach, still to be
     /// ended there (the app's one list).
     far_ends: crate::panes::far_ends::FarEnds,
-    /// Each tab's split panes, by tab id: a project tab's from its first
-    /// split (or its saved layout) for as long as it is open, shown or not
-    /// (`sp-desktop-panes`); a shell tab's always (`sp-desktop-restore`).
-    panes: HashMap<String, crate::panes::PaneSet>,
+    /// The split panes: each page's of a project tab, from its first split
+    /// (or its saved layout) for as long as the tab is open, shown or not
+    /// (`splits-per-page`); a shell tab's always (`sp-desktop-restore`).
+    panes: HashMap<crate::panes::PaneHome, crate::panes::PaneSet>,
+    /// The panes that are attached: those of the page last synced
+    /// (`app_pane_pages.rs`).
+    panes_at: Option<crate::panes::PaneHome>,
+    /// The issue whose review or result card the main area shows, while its
+    /// route is one.
+    issue_shown: Option<String>,
+    /// The page last picked in the sidebar, until it shows (a review may
+    /// have to load): its main pane then takes the keyboard.
+    picked: Option<shelbi_app::panes::Page>,
+    /// The sidebar was read since the shown project's feed started. Until
+    /// then the model is what the app remembered of it, which is no reason
+    /// to call a page gone.
+    sidebar_read: bool,
     /// Which region has the dark background (`app_surface.rs`).
     surface: surface_host::SurfaceState,
     /// The project tabs whose saved layout this window has read.
@@ -3738,6 +3752,10 @@ impl ShelbiWindow {
             shells: HashMap::new(),
             far_ends: crate::panes::far_ends::of(cx),
             panes: HashMap::new(),
+            panes_at: None,
+            issue_shown: None,
+            picked: None,
+            sidebar_read: false,
             surface: Default::default(),
             panes_checked: HashSet::new(),
             pane_save_wake: None,
@@ -4142,6 +4160,7 @@ impl ShelbiWindow {
     /// Subscribe to the project's feed (shared with any other window on the
     /// project) and pump its events into this view.
     fn start_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_read = false;
         let hub = FeedHub::global(cx);
         let (feed, mut events) = hub.subscribe(&self.project_handle, cx);
         self._feed = Some(feed);
@@ -4170,6 +4189,8 @@ impl ShelbiWindow {
                 model.project_label = name.to_string();
             }
         }
+        let read = matches!(&event, FeedEvent::Snapshot(snapshot) if snapshot.sidebar.is_some());
+        let first_read = read && !std::mem::replace(&mut self.sidebar_read, true);
         let changed = match event {
             FeedEvent::Snapshot(snapshot) => match snapshot.sidebar {
                 Some(model) if model != self.model => {
@@ -4218,6 +4239,9 @@ impl ShelbiWindow {
         if changed {
             self.sync_menus(cx);
             cx.notify();
+        }
+        if read && (changed || first_read) {
+            self.sweep_gone_pages(window, cx);
         }
     }
 
@@ -4940,9 +4964,9 @@ impl ShelbiWindow {
     /// its views and their sessions and subscriptions, the review flow, the
     /// panel in the column, the feed subscription, its notes.
     fn teardown_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The tab's split panes detach (their sessions keep running); the
-        // set stays the tab's, for when it shows again.
-        self.hide_panes(cx);
+        // The shown page's split panes detach (their sessions keep running);
+        // every page's stay the tab's, for when it shows again.
+        self.hide_page(cx);
         // Whatever the review flow still has running opens nothing.
         if let Some(task) = self.review_loader.pending().map(str::to_string) {
             self.review_loader.cancel(&task);
@@ -5166,8 +5190,8 @@ impl ShelbiWindow {
         // Settings, reopened by a switch from its project section, stays in
         // front: the view is built behind it, for Back.
         let settings = matches!(self.route, Route::Settings(_)).then(|| std::mem::replace(&mut self.route, Route::View));
-        // The tab's panes attach again, the one it left focused focused.
-        self.show_panes(cx);
+        // Its page's panes attach again, the one it left focused focused.
+        self.sync_page(window, cx);
         self.switch_showing = true;
         self.perform(HostCall::ShowView(view), window, cx);
         self.switch_showing = false;
@@ -5513,6 +5537,12 @@ impl ShelbiWindow {
             }
         }
         self.select_row(target.clone(), cx);
+        self.picked = match &target {
+            SidebarTarget::View(view) => Some(Page::of(view)),
+            SidebarTarget::Workspace(name) => Some(Page::Workspace(name.clone())),
+            SidebarTarget::Review(id) => Some(Page::Review(id.clone())),
+            SidebarTarget::Machine(_) => None,
+        };
         match target {
             SidebarTarget::View(view) => self.run(CommandKind::ShowView(view), window, cx),
             SidebarTarget::Workspace(workspace) => {
@@ -5716,15 +5746,18 @@ impl ShelbiWindow {
                     });
                 }
                 self.sync_chat(window, cx);
-                // What the sidebar (or a chord) picked shows in the main
-                // pane, which takes focus; a tab switch keeps its pane's.
-                if !self.switch_showing {
-                    self.focus_main_pane();
+                // A page keeps the pane that had the keyboard there; what
+                // the sidebar picked shows in the main pane, which takes it.
+                if self.switch_showing {
+                    self.sync_page(window, cx);
+                } else {
+                    self.arrive(window, cx);
                 }
                 self.focus_main_view(window, cx);
                 // Opening the Documentation (or ⌘D on it) starts in its
                 // Search; going back to it leaves the keyboard where it was.
-                let picked = !self.switch_showing && !self.showing_again && !self.renaming();
+                let picked =
+                    !self.switch_showing && !self.showing_again && !self.renaming() && self.main_has_pane_focus();
                 if picked && matches!(self.client.view(), View::Docs) {
                     if let Some(docs) = self.docs.clone() {
                         docs.update(cx, |w, cx| w.focus_search(window, cx));
@@ -6634,9 +6667,11 @@ impl ShelbiWindow {
         let running = self.decisions.running(&task).is_some();
         let failure = self.decisions.take_failure(&task);
         card.update(cx, |c, cx| c.set_decision(running, failure, cx));
+        self.issue_shown = Some(task);
         self.set_route(Route::Result);
         self.client.focus_main();
         self.sync_chat(window, cx);
+        self.arrive(window, cx);
         self.focus_main_view(window, cx);
         cx.notify();
     }
@@ -6728,8 +6763,9 @@ impl ShelbiWindow {
         self.banner = None;
         let review = self.ensure_review(window, cx);
         let hold = self.push_ahead(Occupant::Review);
-        self.set_route(Route::Review);
         let task = info.task_id.clone();
+        self.issue_shown = Some(task.clone());
+        self.set_route(Route::Review);
         review.update(cx, |r, cx| {
             r.hold_content(hold, cx);
             r.show(info, row, cx)
@@ -6737,7 +6773,7 @@ impl ShelbiWindow {
         self.sync_review_decision(&task, cx);
         self.client.focus_main();
         self.sync_chat(window, cx);
-        self.focus_main_pane();
+        self.arrive(window, cx);
         self.focus_main_view(window, cx);
         cx.notify();
     }
@@ -6754,6 +6790,7 @@ impl ShelbiWindow {
         let row = self.review_row(task);
         let review = self.ensure_review(window, cx);
         let hold = self.push_ahead(Occupant::Review);
+        self.issue_shown = Some(task.to_string());
         self.set_route(Route::Review);
         review.update(cx, |r, cx| {
             r.hold_content(hold, cx);
@@ -6761,7 +6798,7 @@ impl ShelbiWindow {
         });
         self.client.focus_main();
         self.sync_chat(window, cx);
-        self.focus_main_pane();
+        self.arrive(window, cx);
         self.focus_main_view(window, cx);
         cx.notify();
     }
@@ -8380,7 +8417,7 @@ impl ShelbiWindow {
             // Not to the shell or the launch screen it was opened over.
             self.focus_handle.focus(window, cx);
         } else {
-            self.focus_main_pane();
+            self.sync_page(window, cx);
             self.focus_main_view(window, cx);
         }
         cx.notify();
@@ -9219,6 +9256,7 @@ impl ShelbiWindow {
     /// thread and opens it, or asks which free slot to load it onto.
     fn load_review(&mut self, task_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown_review(cx).as_deref() == Some(task_id.as_str()) {
+            self.arrive(window, cx);
             self.focus_main_view(window, cx);
             return;
         }
@@ -9230,6 +9268,7 @@ impl ShelbiWindow {
             return;
         }
         if self.shown_result(cx).as_deref() == Some(task_id.as_str()) {
+            self.arrive(window, cx);
             self.focus_main_view(window, cx);
             return;
         }
@@ -10178,7 +10217,10 @@ impl ShelbiWindow {
         // A split tab lays the main pane's view out among its others; a tab
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
-            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, surfaces, cx.background_executor().now(), cx),
+            Some(set) => match self.pane_home() {
+                Some(at) => crate::panes::render::render(set, &at, body, surfaces, cx.background_executor().now(), cx),
+                None => body,
+            },
             None => body,
         };
         // The notices along the foot, under the screen: the session lost,
@@ -11041,7 +11083,8 @@ impl ShelbiWindow {
         } else if let Some(tab) = self
             .shell
             .clone()
-            .filter(|id| self.chooser && self.panes.contains_key(id) && self.machine_screen(cx).is_none())
+            .map(|id| crate::panes::PaneHome::shell(&id))
+            .filter(|at| self.chooser && self.panes.contains_key(at) && self.machine_screen(cx).is_none())
         {
             // A shell's tab: its panes fill the window under the bar.
             self.run_waiting_split(window, cx);
@@ -11105,6 +11148,7 @@ impl ShelbiWindow {
         } else {
             self.sync_worker_switch(window, cx);
             self.prune_panes(cx);
+            self.sync_page(window, cx);
             if !self.panes_checked.contains(&self.shown_id()) {
                 cx.defer_in(window, |this, window, cx| this.restore_shown_panes(window, cx));
             }
@@ -11550,8 +11594,7 @@ impl ShelbiWindow {
         restoring: usize,
         cx: &mut Context<Self>,
     ) {
-        let tab = self.shown_id();
-        let Some(set) = self.panes.get_mut(&tab) else {
+        let Some(set) = self.shown_panes_mut() else {
             return;
         };
         let ids: Vec<_> = set
@@ -11695,6 +11738,9 @@ mod surface_host;
 
 #[path = "app_pane_restore.rs"]
 mod panes_restore;
+
+#[path = "app_pane_pages.rs"]
+mod panes_pages;
 
 #[cfg(test)]
 #[path = "app_pane_tests.rs"]

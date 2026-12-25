@@ -16,19 +16,29 @@
 //! the load menu ([`shelbi_app::panes::menu::load_menu`]) for it, and the
 //! pick starts its session ([`PaneHost::pick`]).
 //!
-//! The layout is the project's, kept in the `tui` section of its
-//! `panes.json` (`sp-tui-restore`, plan 2.4 and 2.5): written 500ms after
-//! a change and once more on exit or a project switch, and read back when
-//! the TUI opens the project ([`PaneHost::open`]). A restored session pane
-//! first looks for its session off the UI thread: a live one reattaches, a
-//! shell that exited cleanly while nobody watched closes, and anything else
-//! keeps an ended card with Relaunch (Relaunch All when a quit ended
-//! several).
+//! Each page has a layout of its own ([`Page`]: the Orchestrator, Issues,
+//! each workspace, each review), and the host shows one page's at a time
+//! ([`PaneHost::show_page`]). The panes of a page that isn't shown detach,
+//! their sessions running on, and reattach when it is shown again; until then
+//! they keep the screen they had, so coming back shows it at once. Settings
+//! is no page: the area then holds its one main pane.
+//!
+//! When a page goes away (its review ended, its workspace was removed), a
+//! shell at its prompt ends with it and a pane that runs something moves to
+//! the Orchestrator ([`PaneHost::sweep`]).
+//!
+//! The layouts are the project's, kept in its `panes.json`
+//! (`sp-tui-restore`, plan 2.4 and 2.5): written 500ms after a change and
+//! once more on exit or a project switch, and read back when the TUI opens
+//! the project ([`PaneHost::open`]). A session pane that comes back first
+//! looks for its session off the UI thread: a live one reattaches, a shell
+//! that exited cleanly while nobody watched closes, and anything else keeps
+//! an ended card with Relaunch (Relaunch All when a quit ended several).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +48,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use shelbi_app::overlay::palette_menu::Menu;
 use shelbi_app::panes::facts::MenuFacts;
-use shelbi_app::panes::launch::{describe, LaunchEnv};
+use shelbi_app::panes::launch::{describe, program_label, LaunchEnv};
+use shelbi_app::panes::pages::{self, Leaving, Page};
 use shelbi_app::panes::store::{self, Client, SaveDebounce, SavedLayout};
 use shelbi_app::panes::{
     self, Arranged, Axis, DividerPath, Layout, LaunchKind, Metrics, PaneCommand,
@@ -46,14 +57,15 @@ use shelbi_app::panes::{
 };
 use shelbi_app::session::pane::EXIT_WAIT;
 use shelbi_app::session::{
-    exit_line, pane_session_name, probe_pane, ConnectFailure, Connected, Connector, GridSize,
-    PaneConnector, PaneEnded, PaneProbe, SessionRef, Shown, ShownSessions,
+    exit_line, pane_activity, pane_session_name, probe_pane, ConnectFailure, Connected, Connector, GridSize,
+    PaneActivity, PaneConnector, PaneEnded, PaneProbe, SessionRef, Shown, ShownSessions,
 };
 use shelbi_app::source::ProjectKey;
+use shelbi_app::view::SidebarModel;
 use shelbi_term::Size;
 
 use super::session::{MainState, SessionManager};
-use super::terminal_view::{self, MouseOutcome};
+use super::terminal_view::{self, MouseOutcome, TerminalPane};
 use crate::theme::palette;
 
 /// How many session events one pane applies per tick: a pane streaming
@@ -112,6 +124,9 @@ pub(crate) trait PaneEnv: Send + Sync {
     /// The attach-only look at pane `id`'s session: live, on its way out,
     /// or gone and how. Blocking: a scan of the sessions directory.
     fn probe(&self, project: &str, id: &PaneId) -> Result<PaneProbe, String>;
+    /// What pane `id`'s session is doing, when its page is gone. Blocking: a
+    /// scan of the sessions directory and one question to the session.
+    fn activity(&self, project: &str, id: &PaneId) -> PaneActivity;
     /// `project`'s layout file, `panes.json`. `None` when the Shelbi home
     /// can't be found: the layout then lives only as long as this run.
     fn layout_path(&self, project: &str) -> Option<PathBuf>;
@@ -146,6 +161,11 @@ impl PaneEnv for LivePaneEnv {
     fn probe(&self, project: &str, id: &PaneId) -> Result<PaneProbe, String> {
         let root = shelbi_state::sessions_dir().map_err(|e| e.to_string())?;
         Ok(probe_pane(&root, &pane_session_name(project, id)))
+    }
+
+    fn activity(&self, project: &str, id: &PaneId) -> PaneActivity {
+        shelbi_state::sessions_dir()
+            .map_or(PaneActivity::Unknown, |root| pane_activity(&root, &pane_session_name(project, id)))
     }
 
     fn layout_path(&self, project: &str) -> Option<PathBuf> {
@@ -294,6 +314,46 @@ pub(crate) struct Ended {
     pub lines: Vec<String>,
     /// A Quit Project or Quit Shelbi ended it: Relaunch All counts it.
     pub by_quit: bool,
+    /// Its session couldn't be attached to, so it may still run.
+    pub cant_attach: bool,
+}
+
+/// A session pane whose page isn't shown: its connection let go.
+struct Asleep {
+    /// Its screen as it was, shown again while it reattaches.
+    screen: TerminalPane,
+    /// When its program started ([`panes::ExitRule`]).
+    started: Instant,
+}
+
+/// One page's panes. The shown page's are in the [`PaneHost`]'s own fields.
+struct PagePanes {
+    layout: Layout,
+    /// The panes with something to keep: an ended card, a failed start, one
+    /// still starting. A live one is let go ([`Asleep`]).
+    sessions: HashMap<PaneId, PaneSession>,
+    asleep: HashMap<PaneId, Asleep>,
+    /// Its layout as last written or read (`None`: the file has none).
+    saved: Option<SavedLayout>,
+}
+
+impl PagePanes {
+    /// Whether its layout is yet to be written.
+    fn unsaved(&self) -> bool {
+        saved_form(&self.layout) != self.saved
+    }
+}
+
+/// `layout` as `panes.json` has it: an unsplit page isn't there.
+fn saved_form(layout: &Layout) -> Option<SavedLayout> {
+    (layout.len() > 1).then(|| layout.save())
+}
+
+/// What the panes of a page that is gone are doing, as far as they had to be
+/// asked.
+struct Swept {
+    page: Page,
+    activity: HashMap<PaneId, PaneActivity>,
 }
 
 /// What a restored session pane found under its name
@@ -376,13 +436,21 @@ pub(crate) struct Polled {
     /// A pane closed by itself (its program exited cleanly): focus is now
     /// here.
     pub closed: Option<PaneId>,
+    /// Panes moved here from a page that is gone: what to tell the user.
+    pub moved: Option<String>,
 }
 
 /// The TUI's panes: see the module docs.
 pub(crate) struct PaneHost {
     project: String,
+    /// The page whose panes show ([`Self::layout`] and the rest below).
+    /// `None` over Settings, or before the shell has said which.
+    page: Option<Page>,
+    /// The other pages' panes, for those that have any.
+    away: BTreeMap<Page, PagePanes>,
     layout: Layout,
     sessions: HashMap<PaneId, PaneSession>,
+    asleep: HashMap<PaneId, Asleep>,
     /// The size last reported to each session pane's manager.
     reported: HashMap<PaneId, Size>,
     /// The last frame's layout, for hit-testing and the keyboard resize.
@@ -400,17 +468,22 @@ pub(crate) struct PaneHost {
     confirm_close: Option<(PaneId, Instant)>,
     /// The project's `panes.json`, once [`Self::open`] found it.
     path: Option<PathBuf>,
-    /// The layout as last written or read, so an unchanged one isn't
-    /// written again.
+    /// The shown page's layout as last written or read, so an unchanged one
+    /// isn't written again.
     saved: Option<SavedLayout>,
-    /// The layout as the last poll saw it: a difference starts the save's
-    /// delay again.
+    /// The shown page's layout as the last poll saw it: a difference starts
+    /// the save's delay again.
     seen: Option<SavedLayout>,
     save_due: SaveDebounce,
-    /// Restored session panes still looking for their sessions, and where
-    /// the looks report.
+    /// The shown page's session panes still looking for their sessions, and
+    /// where the looks report (one for a pane not in here is out of date).
     restoring: HashSet<PaneId>,
-    restore_rx: Option<Receiver<(PaneId, Restored)>>,
+    looks: Looks,
+    /// The pages the last sidebar no longer had, and those among them whose
+    /// panes are being asked what they do.
+    gone: HashSet<Page>,
+    sweeping: HashSet<Page>,
+    sweeps: (Sender<Swept>, Receiver<Swept>),
     /// When an exit closes its pane: [`panes::ExitRule`], whose quick-exit
     /// window a test shortens.
     exit_rule: panes::ExitRule,
@@ -424,6 +497,9 @@ pub(crate) struct PaneHost {
     pumped: usize,
 }
 
+/// Where the restore looks report, and the poll reads them.
+type Looks = (Sender<(PaneId, Restored)>, Receiver<(PaneId, Restored)>);
+
 /// Reads the time for [`PaneHost::pump`].
 type PumpClock = Box<dyn FnMut() -> Instant + Send>;
 
@@ -431,8 +507,11 @@ impl PaneHost {
     pub fn new(project: &str, env: Arc<dyn PaneEnv>) -> Self {
         Self {
             project: project.to_string(),
+            page: None,
+            away: BTreeMap::new(),
             layout: Layout::project(),
             sessions: HashMap::new(),
+            asleep: HashMap::new(),
             reported: HashMap::new(),
             laid: PaneLayout::of(&Layout::project(), Rect::default(), false),
             shown: ShownSessions::default(),
@@ -449,7 +528,10 @@ impl PaneHost {
             seen: None,
             save_due: SaveDebounce::default(),
             restoring: HashSet::new(),
-            restore_rx: None,
+            looks: mpsc::channel(),
+            gone: HashSet::new(),
+            sweeping: HashSet::new(),
+            sweeps: mpsc::channel(),
             exit_rule: panes::ExitRule::default(),
             pump_turn: 0,
             pump_clock: Box::new(Instant::now),
@@ -460,8 +542,29 @@ impl PaneHost {
 
     // ----- reading ------------------------------------------------------------
 
+    /// The shown page's layout.
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// The page whose panes show.
+    #[cfg(test)]
+    pub fn page(&self) -> Option<&Page> {
+        self.page.as_ref()
+    }
+
+    /// The layout of `page`, shown or not, when it has panes.
+    #[cfg(all(test, unix))] // Only the gone-page tests ask, and they need a process group.
+    pub fn layout_of(&self, page: &Page) -> Option<&Layout> {
+        if self.page.as_ref() == Some(page) {
+            return Some(&self.layout);
+        }
+        self.away.get(page).map(|p| &p.layout)
+    }
+
+    /// Whether the load menu open in the palette is for one of the panes.
+    pub fn menu_is_open(&self) -> bool {
+        self.menu_for.is_some()
     }
 
     /// Whether the area is split (more than the main pane).
@@ -596,12 +699,14 @@ impl PaneHost {
 
     /// Split the focused pane (`how`), the new pane starting in `dir`. It
     /// takes focus as a pane still choosing. Refused with the reason when the
-    /// area has no room or the tab is full.
+    /// area has no room or the page is full.
     pub fn split(&mut self, how: SplitDir, dir: PathBuf) -> Result<PaneId, String> {
         let area = cells(self.laid.area);
+        let away = &self.away;
+        let taken = |id: &PaneId| away.values().any(|p| p.layout.pane(id).is_some());
         let id = self
             .layout
-            .split(how, dir, area, &Metrics::cells())
+            .split_avoiding(how, dir, area, &Metrics::cells(), &taken)
             .map_err(|refused| refused.to_string())?;
         self.confirm_close = None;
         Ok(id)
@@ -731,6 +836,7 @@ impl PaneHost {
         };
         self.shown.release(id);
         self.reported.remove(id);
+        self.asleep.remove(id);
         let launch = old.launch.clone();
         retire(old);
         self.start(id, launch, true);
@@ -840,19 +946,20 @@ impl PaneHost {
     /// focused pane still open, which this returns.
     pub fn close(&mut self, id: &PaneId) -> Result<PaneId, String> {
         let closed = self.layout.close(id).map_err(|e| e.to_string())?;
-        if let Some(mut s) = self.sessions.remove(id) {
-            s.manager.note_deliberate_close();
-            // Ending scans the sessions directory and opens a socket, and
-            // dropping a connection joins its reader: off the UI thread.
-            let _ = std::thread::Builder::new()
-                .name("shelbi-pane-end".into())
-                .spawn(move || {
-                    s.link.end();
-                    drop(s);
-                });
+        match (self.sessions.remove(id), &closed.content) {
+            (Some(s), _) => end(s),
+            // Not attached yet (it just came back with its page): its session
+            // runs all the same.
+            (None, PaneContent::Session(launch)) => {
+                let link = self.env.link(&self.project, id, launch, GridSize::new(80, 24), false);
+                end_link(link);
+            }
+            _ => {}
         }
         self.shown.release(id);
         self.reported.remove(id);
+        self.asleep.remove(id);
+        self.restoring.remove(id);
         if self.menu_for.as_ref() == Some(id) {
             self.menu_for = None;
         }
@@ -964,7 +1071,7 @@ impl PaneHost {
             if rule.closes(&s.launch.kind, Some(exited), now.duration_since(s.started)) {
                 close.push(id.clone());
             } else {
-                s.ended = Some(Ended { how: exit_line(Some(exited)), lines: pane.last_lines(CARD_LINES), by_quit: false });
+                s.ended = Some(Ended { how: exit_line(Some(exited)), lines: pane.last_lines(CARD_LINES), by_quit: false, cant_attach: false });
             }
             out.dirty = true;
         }
@@ -973,8 +1080,25 @@ impl PaneHost {
                 out.closed = Some(focus);
             }
         }
+        // A pane that is live again draws its own screen.
+        let sessions = &self.sessions;
+        self.asleep.retain(|id, _| !sessions.get(id).is_some_and(|s| s.manager.live_pane().is_some() || s.ended.is_some()));
+        // One that was still starting when its page was left.
+        for page in self.away.values_mut() {
+            for s in page.sessions.values_mut() {
+                s.manager.poll();
+            }
+            rest(&mut page.sessions, &mut page.asleep);
+        }
         // Restored panes whose looks came back.
         self.poll_restore(&mut out);
+        // Gone pages whose panes said what they do.
+        while let Ok(swept) = self.sweeps.1.try_recv() {
+            if let Some(note) = self.settle(swept) {
+                out.moved = Some(note);
+            }
+            out.dirty = true;
+        }
         // The layout's save, once it has been still for a moment.
         self.poll_save(now);
         // The facts.
@@ -1347,10 +1471,17 @@ impl PaneHost {
                         Some(PaneView::Failed(error)) => {
                             render_card(buf, r, &format!("Can't start {what}"), &error, &[], close_chord, false);
                         }
-                        _ => {
-                            clear(buf, r);
-                            render_centered(buf, r, &[(format!("Starting {what}…"), dim())]);
-                        }
+                        _ => match self.asleep.get(id) {
+                            // Reattaching after its page was away: the screen
+                            // it had, for the moment until its own.
+                            Some(asleep) => {
+                                asleep.screen.render(buf, r, truecolor);
+                            }
+                            None => {
+                                clear(buf, r);
+                                render_centered(buf, r, &[(format!("Starting {what}…"), dim())]);
+                            }
+                        },
                     }
                 }
             }
@@ -1436,94 +1567,241 @@ impl PaneHost {
         }
     }
 
-    // ----- projects ---------------------------------------------------------------
+    // ----- pages ----------------------------------------------------------------
 
-    /// Open the project's saved layout (at startup; a project switch does
-    /// it too): read the `tui` section of its `panes.json`, then look for
-    /// each session pane's session off the UI thread ([`Self::poll`] takes
-    /// the answers). A missing or bad file is the main pane alone; a bad one
-    /// is kept as `panes.json.bad` and logged.
-    pub fn open(&mut self) {
-        self.path = self.env.layout_path(&self.project);
-        let layout = match &self.path {
-            Some(path) => {
-                let loaded = store::load(path, Client::Tui);
-                if let Some(problem) = &loaded.problem {
-                    tracing::warn!(%problem, "the panes' saved layout was set aside");
-                }
-                loaded.layout
-            }
-            None => Layout::project(),
+    /// Show `page`'s panes (`None`: no page's, over Settings): the page they
+    /// replace lets its sessions go, which run on, and `page`'s reattach.
+    /// Its layout, focus and zoom are as it was left. Whether the page
+    /// changed.
+    pub fn show_page(&mut self, page: Option<Page>) -> bool {
+        if page == self.page {
+            return false;
+        }
+        rest(&mut self.sessions, &mut self.asleep);
+        let left = PagePanes {
+            layout: std::mem::replace(&mut self.layout, Layout::project()),
+            sessions: std::mem::take(&mut self.sessions),
+            asleep: std::mem::take(&mut self.asleep),
+            saved: self.saved.take(),
         };
-        self.layout = layout;
-        self.saved = Some(self.layout.save());
-        self.seen = self.saved.clone();
-        self.save_due = SaveDebounce::default();
-        self.restore_sessions();
+        if let Some(old) = self.page.take() {
+            if left.unsaved() && self.save_due.deadline().is_none() {
+                self.save_due.changed(Instant::now());
+            }
+            if left.layout.len() > 1 || left.unsaved() {
+                self.away.insert(old, left);
+            }
+        }
+        // What the mouse and the menus were doing, they were doing there.
+        self.reported.clear();
+        self.restoring.clear();
+        self.menu_wanted = None;
+        self.menu_for = None;
+        self.capture = None;
+        self.last_divider_press = None;
+        self.confirm_close = None;
+        if let Some(panes) = page.as_ref().and_then(|page| self.away.remove(page)) {
+            self.layout = panes.layout;
+            self.sessions = panes.sessions;
+            self.asleep = panes.asleep;
+            self.saved = panes.saved;
+        }
+        self.page = page;
+        self.seen = Some(self.layout.save());
+        // The new layout in the same area, so a pane that reattaches before
+        // the next frame does so at its own size.
+        self.laid = PaneLayout::of(&self.layout, self.laid.area, self.wants_band());
+        self.reattach();
+        true
     }
 
-    /// Look for every session pane's session, off the UI thread.
-    fn restore_sessions(&mut self) {
+    /// `model` is the project's sidebar as just read: the panes of a page it
+    /// no longer has go too, once those that must be asked have said what
+    /// they are doing ([`Self::poll`]). The shown page is left alone: the
+    /// shell leaves it first ([`Self::shown_page_is_gone`]).
+    pub fn sweep(&mut self, model: &SidebarModel) {
+        self.gone = self.away.keys().filter(|page| page.is_gone(model)).cloned().collect();
+        for page in self.gone.clone() {
+            if !self.sweeping.insert(page.clone()) {
+                continue;
+            }
+            let panes = &self.away[&page];
+            let ask: Vec<PaneId> = panes
+                .layout
+                .panes()
+                .filter(|(id, content)| pages::needs_asking(content, panes.is_over(id)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let (env, project, tx) = (self.env.clone(), self.project.clone(), self.sweeps.0.clone());
+            let asked = page.clone();
+            let answer = move || {
+                let activity = ask.into_iter().map(|id| { let a = env.activity(&project, &id); (id, a) }).collect();
+                let _ = tx.send(Swept { page: asked, activity });
+            };
+            if std::thread::Builder::new().name("shelbi-pane-sweep".into()).spawn(answer).is_err() {
+                // Asked again at the next sidebar.
+                self.sweeping.remove(&page);
+            }
+        }
+    }
+
+    /// Whether the shown page has split panes and `model` no longer has it.
+    pub fn shown_page_is_gone(&self, model: &SidebarModel) -> bool {
+        self.is_split() && self.page.as_ref().is_some_and(|page| page.is_gone(model))
+    }
+
+    /// Settle a gone page's panes, now that they said what they are doing:
+    /// what is over goes, a shell at its prompt ends, and the rest move to
+    /// the Orchestrator (or the next page with room), their sessions
+    /// untouched. The layouts are written at once, together. What to tell
+    /// the user, when any moved.
+    fn settle(&mut self, swept: Swept) -> Option<String> {
+        let Swept { page, activity } = swept;
+        // Back meanwhile (its issue is in review again, or the user is on
+        // it): it keeps its panes.
+        if !self.sweeping.remove(&page) || !self.gone.contains(&page) {
+            return None;
+        }
+        let mut panes = self.away.remove(&page)?;
+        let mut moved: Vec<(String, Page)> = Vec::new();
+        for (id, content) in panes.layout.clone().panes() {
+            let session = panes.sessions.remove(id);
+            // One still starting can't be found by name yet: that isn't over.
+            let starting = session.as_ref().is_some_and(|s| s.ended.is_none());
+            let doing = activity.get(id).copied().filter(|_| !starting).unwrap_or(PaneActivity::Unknown);
+            let over = session.as_ref().is_some_and(PaneSession::is_over);
+            match pages::leaving(content, over, doing) {
+                Leaving::Drop => {
+                    self.shown.release(id);
+                    retire(session);
+                }
+                Leaving::Close => {
+                    self.shown.release(id);
+                    match (session, content) {
+                        (Some(s), _) => end(s),
+                        (None, PaneContent::Session(launch)) => {
+                            end_link(self.env.link(&self.project, id, launch, GridSize::new(80, 24), false));
+                        }
+                        _ => {}
+                    }
+                }
+                Leaving::Move => {
+                    let count = |page: &Page| match self.page.as_ref() == Some(page) {
+                        true => self.layout.len(),
+                        false => self.away.get(page).map_or(1, |p| p.layout.len()),
+                    };
+                    let (Some(to), PaneContent::Session(launch)) = (pages::new_home(&count), content) else {
+                        // No room anywhere: it stays on its page, which the
+                        // next sidebar sweeps again.
+                        if let Some(s) = session {
+                            panes.sessions.insert(id.clone(), s);
+                        }
+                        continue;
+                    };
+                    let asleep = panes.asleep.remove(id);
+                    let what = program_label(&launch.kind);
+                    self.take_in(&to, id, content.clone(), session, asleep);
+                    moved.push((what, to));
+                }
+            }
+            if panes.layout.len() > 1 {
+                let _ = panes.layout.close(id);
+            }
+        }
+        if panes.layout.len() > 1 || panes.unsaved() {
+            self.away.insert(page.clone(), panes);
+        }
+        self.write();
+        self.seen = Some(self.layout.save());
+        self.reattach();
+        pages::moved_note(&page, &moved)
+    }
+
+    /// Put pane `id`, from a gone page, on page `to`.
+    fn take_in(&mut self, to: &Page, id: &PaneId, content: PaneContent, session: Option<PaneSession>, asleep: Option<Asleep>) {
+        let (layout, sessions, sleepers) = if self.page.as_ref() == Some(to) {
+            (&mut self.layout, &mut self.sessions, &mut self.asleep)
+        } else {
+            let panes = self.away.entry(to.clone()).or_insert_with(|| PagePanes {
+                layout: Layout::project(),
+                sessions: HashMap::new(),
+                asleep: HashMap::new(),
+                saved: None,
+            });
+            (&mut panes.layout, &mut panes.sessions, &mut panes.asleep)
+        };
+        let taken = layout.adopt(id, content);
+        debug_assert!(taken, "the page has room, and pane ids are never reused");
+        if let Some(s) = session {
+            sessions.insert(id.clone(), s);
+        }
+        if let Some(a) = asleep {
+            sleepers.insert(id.clone(), a);
+        }
+    }
+
+    // ----- projects ---------------------------------------------------------------
+
+    /// Open the project's saved layouts (at startup; a project switch does
+    /// it too), from its `panes.json`. No page shows until the shell says
+    /// which ([`Self::show_page`]). A missing or bad file is every page's
+    /// main pane alone; a bad one is kept as `panes.json.bad` and logged.
+    pub fn open(&mut self) {
+        self.path = self.env.layout_path(&self.project);
+        let mut loaded = self.path.as_ref().map(|path| store::load(path, Client::Tui)).unwrap_or_default();
+        if let Some(problem) = loaded.problem.take() {
+            tracing::warn!(%problem, "some of the panes' saved layouts were set aside");
+        }
+        self.page = None;
+        self.away = loaded
+            .pages
+            .into_iter()
+            .map(|(page, layout)| {
+                let saved = saved_form(&layout);
+                (page, PagePanes { layout, sessions: HashMap::new(), asleep: HashMap::new(), saved })
+            })
+            .collect();
+        self.layout = Layout::project();
+        self.saved = None;
+        self.seen = Some(self.layout.save());
+        self.save_due = SaveDebounce::default();
+    }
+
+    /// Look for the session of every pane of the shown page that isn't
+    /// attached, off the UI thread ([`Self::poll`] takes the answers).
+    fn reattach(&mut self) {
         let ids: Vec<PaneId> = self
             .layout
             .panes()
-            .filter(|(_, c)| matches!(c, PaneContent::Session(_)))
+            .filter(|(id, c)| c.is_session() && !self.sessions.contains_key(id) && !self.restoring.contains(id))
             .map(|(id, _)| id.clone())
             .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let env = self.env.clone();
-        let project = self.project.clone();
-        let looking = ids.clone();
-        let spawned = std::thread::Builder::new()
-            .name("shelbi-pane-restore".into())
-            .spawn(move || {
-                for id in looking {
-                    let found = look_for_session(env.as_ref(), &project, &id);
-                    if tx.send((id, found)).is_err() {
-                        return;
-                    }
-                }
-            });
-        match spawned {
-            Ok(_) => {
-                self.restoring = ids.into_iter().collect();
-                self.restore_rx = Some(rx);
-            }
-            // No thread: attach straight away, and let a gone session's
-            // pane say it couldn't attach.
-            Err(_) => {
-                for id in ids {
-                    self.restored(id, Restored::Live, &mut Polled::default());
-                }
+        for id in ids {
+            // Each on a thread of its own: one that is on its way out is
+            // waited for, and holds up no other.
+            let (env, project, tx) = (self.env.clone(), self.project.clone(), self.looks.0.clone());
+            let looking = id.clone();
+            let look = move || {
+                let found = look_for_session(env.as_ref(), &project, &looking);
+                let _ = tx.send((looking, found));
+            };
+            self.restoring.insert(id.clone());
+            if std::thread::Builder::new().name("shelbi-pane-restore".into()).spawn(look).is_err() {
+                // No thread: attach straight away, and let a gone session's
+                // pane say it couldn't attach.
+                self.restored(id, Restored::Live, &mut Polled::default());
             }
         }
     }
 
     /// Fold in the restore looks that came back.
     fn poll_restore(&mut self, out: &mut Polled) {
-        let Some(rx) = &self.restore_rx else { return };
-        let mut found = Vec::new();
-        let mut done = false;
-        loop {
-            match rx.try_recv() {
-                Ok(one) => found.push(one),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    done = true;
-                    break;
-                }
+        while let Ok((id, restored)) = self.looks.1.try_recv() {
+            // Its page was left, or it closed, while it looked.
+            if self.restoring.contains(&id) {
+                self.restored(id, restored, out);
+                out.dirty = true;
             }
-        }
-        if done {
-            self.restore_rx = None;
-            self.restoring.clear();
-        }
-        for (id, restored) in found {
-            self.restored(id, restored, out);
-            out.dirty = true;
         }
     }
 
@@ -1540,6 +1818,9 @@ impl PaneHost {
         let ended = match restored {
             Restored::Live => {
                 self.start(&id, launch, false);
+                if let (Some(s), Some(asleep)) = (self.sessions.get_mut(&id), self.asleep.get(&id)) {
+                    s.started = asleep.started;
+                }
                 return;
             }
             Restored::Gone(ended) if panes::closes_when_found_ended(&launch.kind, &ended) => {
@@ -1555,11 +1836,13 @@ impl PaneHost {
                 how: ended.how(),
                 lines: ended.last_lines.clone(),
                 by_quit: ended.ended_by_quit(),
+                cant_attach: false,
             },
             Restored::Failed(why) => Ended {
                 how: format!("can't attach: {why}"),
                 lines: Vec::new(),
                 by_quit: false,
+                cant_attach: true,
             },
         };
         let size = self.grid_of(&id);
@@ -1585,32 +1868,39 @@ impl PaneHost {
         self.write();
     }
 
-    /// Write the layout to `panes.json`, unless it is what's there.
+    /// Write every page's layout that changed to `panes.json`, together: a
+    /// pane that moved between two pages is never on neither.
     fn write(&mut self) {
         let Some(path) = &self.path else { return };
-        let current = self.layout.save();
-        if self.saved.as_ref() == Some(&current) {
+        let shown = self.page.as_ref().filter(|_| saved_form(&self.layout) != self.saved).map(|page| (page, &self.layout));
+        let away = self.away.iter().filter(|(_, p)| p.unsaved()).map(|(page, p)| (page, &p.layout));
+        let changed: Vec<(&Page, &Layout)> = shown.into_iter().chain(away).collect();
+        if changed.is_empty() {
             return;
         }
-        match store::save(path, Client::Tui, &self.layout) {
-            Ok(()) => {}
-            Err(error) => tracing::warn!(%error, "couldn't save the panes' layout"),
+        if let Err(error) = store::save(path, Client::Tui, &changed) {
+            tracing::warn!(%error, "couldn't save the panes' layout");
         }
         // Tried once per change: a file this build may not overwrite (a
         // newer Shelbi's) stays as it is.
-        self.saved = Some(current.clone());
-        self.seen = Some(current);
+        self.saved = saved_form(&self.layout);
+        for panes in self.away.values_mut() {
+            panes.saved = saved_form(&panes.layout);
+        }
+        self.away.retain(|_, p| p.layout.len() > 1);
+        self.seen = Some(self.layout.save());
     }
 
-    /// The TUI switched to `project`: this project's layout is saved and its
-    /// panes detach (their sessions keep running), and `project`'s saved
-    /// layout opens, each session pane reattaching by name.
+    /// The TUI switched to `project`: this project's layouts are saved and
+    /// its panes detach, on every page (their sessions keep running), and
+    /// `project`'s saved layouts open. The shell shows its page next.
     pub fn switch_project(&mut self, project: &str) {
         if project == self.project {
             return;
         }
         self.flush();
-        retire(std::mem::take(&mut self.sessions));
+        retire((std::mem::take(&mut self.sessions), std::mem::take(&mut self.away)));
+        self.asleep.clear();
         self.reported.clear();
         self.shown = ShownSessions::default();
         self.facts = None;
@@ -1620,10 +1910,59 @@ impl PaneHost {
         self.capture = None;
         self.confirm_close = None;
         self.restoring.clear();
-        self.restore_rx = None;
+        self.gone.clear();
+        // An answer still on its way is about the project just left.
+        self.sweeping.clear();
+        self.sweeps = mpsc::channel();
         self.project = project.to_string();
         self.open();
     }
+}
+
+impl PaneSession {
+    /// Whether its program is known to have ended.
+    fn is_over(&self) -> bool {
+        self.ended.as_ref().is_some_and(|e| !e.cant_attach)
+    }
+}
+
+impl PagePanes {
+    fn is_over(&self, id: &PaneId) -> bool {
+        self.sessions.get(id).is_some_and(PaneSession::is_over)
+    }
+}
+
+/// Let go of the live sessions among `sessions`, keeping each one's screen.
+/// One still starting is left to come up (a session let go before it can be
+/// found by name would read as gone), and one that is over keeps its card.
+fn rest(sessions: &mut HashMap<PaneId, PaneSession>, asleep: &mut HashMap<PaneId, Asleep>) {
+    let live: Vec<PaneId> = sessions
+        .iter()
+        .filter(|(_, s)| s.ended.is_none() && s.manager.live_pane().is_some())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in live {
+        let Some(mut s) = sessions.remove(&id) else { continue };
+        if let Some((screen, connection)) = s.manager.let_go() {
+            asleep.insert(id, Asleep { screen, started: s.started });
+            retire((connection, s));
+        }
+    }
+}
+
+/// End pane session `s`, off the UI thread: ending scans the sessions
+/// directory and opens a socket, and dropping a connection joins its reader.
+fn end(mut s: PaneSession) {
+    s.manager.note_deliberate_close();
+    let _ = std::thread::Builder::new().name("shelbi-pane-end".into()).spawn(move || {
+        s.link.end();
+        drop(s);
+    });
+}
+
+/// End the session behind `link`, one this client isn't attached to.
+fn end_link(link: Arc<dyn PaneLink>) {
+    let _ = std::thread::Builder::new().name("shelbi-pane-end".into()).spawn(move || link.end());
 }
 
 /// Pane `id`'s session as a restore finds it: waiting out one that is on its

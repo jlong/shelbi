@@ -39,6 +39,7 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
         reviews: Vec::new(),
         config_error: None,
         board_loading: false,
+        board_failed: false,
         collapsed_machines: sidebar_collapsed_machines().unwrap_or_default(),
         board_banner: None,
         daemon_version_line: None,
@@ -123,11 +124,12 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
             }
             // The board read itself failed: keep the (empty) sections rather
             // than flagging the config as broken.
-            Err(_) => {}
+            Err(_) => model.board_failed = true,
         },
         Err(_) => {
             // The store couldn't be built — broken/absent config. Let
             // `apply_workspaces` decide broken (inline error) vs absent (quiet).
+            model.board_failed = true;
             apply_workspaces(project, &[], &mut model);
         }
     }
@@ -181,6 +183,7 @@ pub fn read_config_skeleton(project: &str) -> Option<SidebarModel> {
         reviews: Vec::new(),
         config_error: None,
         board_loading: false,
+        board_failed: false,
         collapsed_machines: sidebar_collapsed_machines().unwrap_or_default(),
         board_banner: None,
         daemon_version_line: None,

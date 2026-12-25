@@ -553,6 +553,20 @@ impl SessionManager {
         }
     }
 
+    /// Let go of the live session: its screen as it is now, and its
+    /// connection, which joins its reader when it drops (so not on the UI
+    /// thread). The manager then shows nothing. `None` when none is live.
+    pub fn let_go(&mut self) -> Option<(TerminalPane, impl Send + 'static)> {
+        if !matches!(self.slot, Slot::Live(_)) {
+            return None;
+        }
+        let Slot::Live(live) = std::mem::replace(&mut self.slot, Slot::Empty) else {
+            return None;
+        };
+        let LiveSlot { conn, events, pane, .. } = *live;
+        Some((pane, (conn, events)))
+    }
+
     /// The live pane, read-only.
     pub fn live_pane(&self) -> Option<&TerminalPane> {
         match &self.slot {
