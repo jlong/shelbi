@@ -1775,6 +1775,19 @@ fn remote_panes_reconnect_with_their_machine(cx: &mut TestAppContext) {
     assert_eq!(far_panes.names(), std::slice::from_ref(&name), "the same session: never started again");
     assert!(card(cx, h, &shell).is_none());
 
+    // Dragged to the main pane's left by its header: the same session goes on.
+    let bar = bounds_in(cx, h, leak(format!("pane-header-pane-{shell}"))).unwrap().center();
+    let main = bounds_in(cx, h, "pane-main").unwrap();
+    let left = point(main.left() + px(20.0), main.center().y);
+    vcx(cx, h).simulate_mouse_down(bar, MouseButton::Left, Modifiers::none());
+    vcx(cx, h).simulate_mouse_move(left, MouseButton::Left, Modifiers::none());
+    draw(cx, h);
+    release_at(cx, h, left);
+    draw(cx, h);
+    let moved = layout(cx, h);
+    assert_eq!(moved.leaves(), [shell.clone(), main_id(cx, h)]);
+    assert_eq!(pane_phase(cx, h, &shell), Some(SessionPhase::Live));
+
     // Quit and launch: the tab's layout comes back, the pane attached.
     update(cx, h, |w, window, cx| {
         w.flush_pane_saves(cx);
@@ -1786,7 +1799,7 @@ fn remote_panes_reconnect_with_their_machine(cx: &mut TestAppContext) {
         draw(cx, h);
         pane_phase(cx, h, &shell) == Some(SessionPhase::Live)
     });
-    assert_eq!(layout(cx, h).len(), 2);
+    assert_eq!(layout(cx, h).save(), moved.save(), "where it was put");
     assert!(scratch.0.join("devbox").join("far").join("panes.json").exists(), "kept for the host's project");
     assert_eq!(far_panes.names(), [name], "reattached, never started again");
 }

@@ -632,7 +632,7 @@ impl Render for ActivityView {
         // The reader builds the next reads' feeds under the filter shown.
         self.reader.set_filter(&self.state.filter);
         let header = PaneHeader::page(&View::Activity)
-            .left(header::note("activity-project", self.state.title().to_string(), &theme))
+            .left_note(header::note("activity-project", self.state.title().to_string(), &theme))
             .render(&theme, cx);
         let filters = self.render_filters(chip, &theme, cx);
         let feed = self.render_feed(&theme, cx);

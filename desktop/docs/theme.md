@@ -143,6 +143,10 @@ the sidebar, the Documentation tree and the side panels are not panes.
   provider (a plain name where the provider can't be switched). A page adds
   its own controls after the name, in the middle (Jobs & Reminders) or before
   the ⋮.
+- **Dragged**, from anywhere on it but a control, it takes the pane to another
+  place: the pane at 40%, a 32px popover chip with its icon and name 12px from
+  the pointer, and `accent` at 20% over the place it would take, with the
+  card's 12px corners (`src/panes/drag.rs`).
 - **In a narrow pane** the name and notes are cut short first, then a search
   field, then the filters. The ⋮ is never cut.
 - **The ⋮ menu** has the page's own items, a rule, then the pane's commands by

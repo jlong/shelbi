@@ -1461,3 +1461,49 @@ for the last two rows, over real relays), `a_workspaces_shell_pane_runs_on_its_o
 (`crates/shelbi-orchestrator/tests/remote_sessions.rs`), and the model's in
 `shelbi_app::panes`. Pictures: `panes-workspace-idle` and
 `panes-workspace-shell` (`SHELBI_VISUAL_ONLY=panes`).
+
+## pane-header-drag
+
+A pane is rearranged by dragging its header over another pane, in a page or a
+shell tab, on this machine or another.
+
+| Over another pane's | Dropping |
+|---|---|
+| Left, right, top or bottom quarter | puts the pane on that side, taking half |
+| Middle | swaps the two |
+| Its own place, or outside the panes | changes nothing |
+
+- **The layout decides.** `Layout::land(id, onto, Place, area, metrics)` does
+  the move and `Layout::landing(id, x, y, area, metrics)`
+  (`shelbi_app::panes::landing`) says where a pointer asks for, by trying it.
+  What is lit is what a drop does: a side without room, or where the pane
+  already is, is neither. Beside a pane, the moved one leaves its place as a
+  closed one does (its split collapses) and takes half of the target's; a swap
+  leaves the shares with the places. It takes the focus. The main pane moves
+  too, and still isn't closed.
+- **Between two panes** the nearer one is offered, so the light doesn't go out
+  over a gap. In a corner the nearer edge wins.
+- **What starts one** (`desktop/src/panes/drag.rs`, `app_pane_drag.rs`): a
+  press on the header's empty area, icon, name or a note, then 5pt of travel.
+  A control never does. `PaneHeader::left`, `right` and `middle` are for
+  controls and `left_note` and `right_note` for text, so a view says which it
+  adds. An agent's name is a button and starts one too; letting go of it after
+  a drag is no click. gpui's own drags start after 2pt, so this isn't one.
+- **While it lasts** the layout stays as it was. The pane is at 40%, a chip
+  with its icon and name follows the pointer, and the place it would take is
+  the accent at 20%, going from place to place on the app's slide (at once
+  under Reduce Motion). A layer over the window keeps the mouse and the wheel
+  from every program, and `ResizeHold` keeps the terminals' sizes; each is told
+  its new one once, after the drop.
+- **What cancels it**: Esc (ahead of key bindings, so in a text field too), the
+  window losing focus, another tab or page, a dialog or the palette, the split
+  area changing size, a zoom, the pane closing or its program ending, and a
+  release the window never heard.
+- One pane showing (alone, zoomed, or squeezed) doesn't drag. Panes stay in
+  their page. The keyboard has Swap Pane, and the TUI is as it was.
+
+Tests: `app_pane_drag_tests.rs`, `a_shell_tabs_panes_are_dragged_by_their_headers`,
+`remote_panes_reconnect_with_their_machine`,
+`dragging_the_name_moves_the_pane_and_opens_nothing`, and the model's in
+`shelbi_app::panes::{layout, landing}`. Pictures: `drag-*`
+(`SHELBI_VISUAL_ONLY=pane-drag`).

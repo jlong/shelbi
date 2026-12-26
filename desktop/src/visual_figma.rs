@@ -2630,6 +2630,56 @@ impl Run {
         let _ = std::fs::remove_dir_all(&changelog);
     }
 
+    /// A pane dragged by its header (`pane-header-drag`; no Figma frame draws
+    /// it, so checked by eye): `drag-below`, a shell on its way under the
+    /// chat; `drag-swap`, the chat over a shell's middle; `drag-nowhere`, the
+    /// shell over its own place; `drag-dropped`, the first one let go of.
+    ///
+    /// `SHELBI_VISUAL_ONLY=pane-drag` renders just these.
+    fn pane_drag(&mut self, orch: &View) {
+        use gpui::{point, px, Modifiers, MouseButton};
+        use shelbi_app::panes::{LaunchKind, PaneCommand};
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
+        for cmd in [PaneCommand::SplitRight, PaneCommand::SplitDown] {
+            self.settle(handle);
+            handle.update(&mut self.cx, |w, window, cx| w.run_pane_command(cmd, window, cx)).unwrap();
+            self.settle(handle);
+            handle.update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
+        }
+        self.settle(handle);
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+        self.slide_frames(handle, "", &[1000]);
+        // The chat at the left, a shell over another at the right.
+        let area = handle.update(&mut self.cx, |w, _, _| w.shown_panes().unwrap().area.unwrap()).unwrap();
+        let at = |x: f32, y: f32| point(area.left() + area.size.width * x, area.top() + area.size.height * y);
+        let header = |x: f32, y: f32| at(x, y) + point(px(0.0), px(26.0));
+        let (chat, lower) = (header(0.3, 0.0), header(0.8, 0.51));
+        let carry = |run: &mut Self, from, to| {
+            run.cx.simulate_mouse_down(handle.into(), from, MouseButton::Left, Modifiers::none());
+            run.slide_frames(handle, "", &[16]);
+            run.cx.simulate_mouse_move(handle.into(), to, Some(MouseButton::Left), Modifiers::none());
+            run.slide_frames(handle, "", &[1000]);
+        };
+        for (screen, from, to) in [
+            ("drag-swap", chat, at(0.75, 0.25)),
+            ("drag-nowhere", lower, at(0.75, 0.8)),
+            ("drag-below", lower, at(0.2, 0.9)),
+        ] {
+            carry(self, from, to);
+            self.capture_frame(handle, screen);
+            if screen != "drag-below" {
+                handle.update(&mut self.cx, |w, _, cx| w.offscreen_let_go_of_pane(cx)).unwrap();
+            }
+        }
+        self.cx.simulate_mouse_up(handle.into(), at(0.2, 0.9), MouseButton::Left, Modifiers::none());
+        self.settle(handle);
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+        self.slide_frames(handle, "", &[1000]);
+        self.save(handle, "drag-dropped");
+    }
+
     /// Renaming in place (`rename-shell-tabs`; no Figma frame draws it, so
     /// checked by eye):
     ///
@@ -7384,6 +7434,11 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "pane-headers") {
             self.pane_headers(&orch);
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "pane-drag") {
+            self.pane_drag(&orch);
             return;
         }
 

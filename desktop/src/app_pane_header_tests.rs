@@ -8,6 +8,10 @@ use super::super::super::window_tests::click_in;
 use super::*;
 use crate::panes::header::{PaneSpot, HEADER_H};
 
+/// A pane dragged by its header (`pane-header-drag`).
+#[path = "app_pane_drag_tests.rs"]
+mod drag;
+
 /// [`pages`], the highlight where the focus is at once.
 fn steady(cx: &mut TestAppContext) -> (Fixture, Win, Arc<State>, Scratch) {
     let (f, h, state, scratch) = pages(cx);

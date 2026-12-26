@@ -19,7 +19,11 @@
 //! - It has no fill of its own: the pane's background shows, so the highlight
 //!   slides under it. The bottom line goes with the highlight, fading in and
 //!   out by how much of it is there.
-//! - Its empty area does nothing but focus the pane.
+//! - A press on it focuses the pane, and one on its empty area, its name or a
+//!   note in it may go on to drag the pane elsewhere ([`super::drag`]). A
+//!   control's never does: a view adds what can be pressed with
+//!   [`PaneHeader::left`] and [`PaneHeader::right`], and what only says
+//!   something with [`PaneHeader::left_note`] and [`PaneHeader::right_note`].
 //! - A narrow pane shortens the name and the notes ([`gives_way_first`]),
 //!   then the controls ([`gives_way`]). The ⋮ is never cut off.
 //!
@@ -33,13 +37,14 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    deferred, div, prelude::*, px, AnyElement, App, Context, Div, MouseButton, MouseDownEvent, Role, SharedString,
-    Stateful, WeakEntity, Window,
+    deferred, div, prelude::*, px, AnyElement, App, Bounds, Context, Div, Element, ElementId, GlobalElementId,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Role, SharedString, Stateful, WeakEntity, Window,
 };
 use shelbi_app::nav::View;
 use shelbi_app::panes::{PaneCommand, PaneId, PaneModel};
 use shelbi_state::keymap::KeyChord;
 
+use super::drag::Grip;
 use super::PaneHome;
 use crate::app::ShelbiWindow;
 use crate::assets::{heroicon, icons, Icon};
@@ -360,19 +365,89 @@ pub fn note(selector: &'static str, text: impl Into<SharedString>, theme: &Theme
         .child(text.into())
 }
 
+/// Where a header's controls are, as last laid out.
+type Controls = Rc<RefCell<Vec<Bounds<Pixels>>>>;
+
+/// A control in a header, which says where it is: a press on it is its own.
+/// It takes no room of its own: the child lays out as if it stood here.
+struct Control {
+    child: AnyElement,
+    all: Controls,
+}
+
+impl IntoElement for Control {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Control {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // What of it shows: a narrow pane cuts it off.
+        self.all.borrow_mut().push(bounds.intersect(&window.content_mask().bounds));
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 /// A pane's header. See the module docs.
 pub struct PaneHeader {
-    icon: Option<Icon>,
+    /// What a drag of the pane carries.
+    grip: Grip,
     title: Title,
     left: Vec<AnyElement>,
     middle: Option<AnyElement>,
     right: Vec<AnyElement>,
+    controls: Controls,
     items: Vec<MenuEntry>,
     anchors: Vec<Anchor>,
 }
 
 enum Title {
-    Name(SharedString),
+    Name,
     /// Drawn by the page (a breadcrumb), in the name's place.
     Drawn(AnyElement),
     /// A button in the icon's and the name's place.
@@ -380,13 +455,22 @@ enum Title {
 }
 
 impl PaneHeader {
-    fn titled(icon: Option<Icon>, title: Title) -> Self {
-        PaneHeader { icon, title, left: Vec::new(), middle: None, right: Vec::new(), items: Vec::new(), anchors: Vec::new() }
+    fn titled(icon: Option<Icon>, name: impl Into<SharedString>, title: Title) -> Self {
+        PaneHeader {
+            grip: Grip { icon, name: name.into() },
+            title,
+            left: Vec::new(),
+            middle: None,
+            right: Vec::new(),
+            controls: Controls::default(),
+            items: Vec::new(),
+            anchors: Vec::new(),
+        }
     }
 
     /// `icon`, then `name`.
     pub fn new(icon: Icon, name: impl Into<SharedString>) -> Self {
-        Self::titled(Some(icon), Title::Name(name.into()))
+        Self::titled(Some(icon), name, Title::Name)
     }
 
     /// `view`'s icon and name, as the sidebar has them.
@@ -396,34 +480,51 @@ impl PaneHeader {
 
     /// `name` alone (an agent whose provider can't be switched).
     pub fn plain(name: impl Into<SharedString>) -> Self {
-        Self::titled(None, Title::Name(name.into()))
+        Self::titled(None, name, Title::Name)
     }
 
-    /// `icon`, then `title` as the page draws it. It should
+    /// `icon`, then `title` as the page draws it, `name` in short. It should
     /// [`gives_way_first`].
-    pub fn drawn(icon: Icon, title: impl IntoElement) -> Self {
-        Self::titled(Some(icon), Title::Drawn(title.into_any_element()))
+    pub fn drawn(icon: Icon, name: impl Into<SharedString>, title: impl IntoElement) -> Self {
+        Self::titled(Some(icon), name, Title::Drawn(title.into_any_element()))
     }
 
-    /// `button` where the icon and the name go.
-    pub fn button(button: impl IntoElement) -> Self {
-        Self::titled(None, Title::Button(button.into_any_element()))
+    /// `button` where the icon and the name go, saying `name`.
+    pub fn button(name: impl Into<SharedString>, button: impl IntoElement) -> Self {
+        Self::titled(None, name, Title::Button(button.into_any_element()))
     }
 
-    /// Add `el` after the name.
+    fn control(&self, el: impl IntoElement) -> AnyElement {
+        Control { child: el.into_any_element(), all: self.controls.clone() }.into_any_element()
+    }
+
+    /// Add `el`, a control, after the name.
     pub fn left(mut self, el: impl IntoElement) -> Self {
+        self.left.push(self.control(el));
+        self
+    }
+
+    /// Add `el`, which takes no press, after the name.
+    pub fn left_note(mut self, el: impl IntoElement) -> Self {
         self.left.push(el.into_any_element());
         self
     }
 
-    /// Put `el` on the pane's center line, whatever stands beside it.
+    /// Put `el`, a control, on the pane's center line, whatever stands beside
+    /// it.
     pub fn middle(mut self, el: impl IntoElement) -> Self {
-        self.middle = Some(el.into_any_element());
+        self.middle = Some(self.control(el));
         self
     }
 
-    /// Add `el` at the right, before the ⋮.
+    /// Add `el`, a control, at the right, before the ⋮.
     pub fn right(mut self, el: impl IntoElement) -> Self {
+        self.right.push(self.control(el));
+        self
+    }
+
+    /// Add `el`, which takes no press, at the right, before the ⋮.
+    pub fn right_note(mut self, el: impl IntoElement) -> Self {
         self.right.push(el.into_any_element());
         self
     }
@@ -467,10 +568,11 @@ impl PaneHeader {
         let frame = PaneFrame::of(cx);
         let region = frame.as_ref().map_or_else(|| card::MAIN.into(), |f| f.0.spot.region());
         let more = render_more(frame.as_ref(), &region, self.items, self.anchors, theme);
+        let more = Control { child: more.into_any_element(), all: self.controls.clone() };
         let pad = if matches!(self.title, Title::Button(_)) { PAD_LEFT_BUTTON } else { PAD_LEFT };
-        let icon = self.icon.map(|icon| heroicon(icon).flex_none().text_color(theme.icon));
+        let icon = self.grip.icon.map(|icon| heroicon(icon).flex_none().text_color(theme.icon));
         let title = match self.title {
-            Title::Name(name) => gives_way_first(div())
+            Title::Name => gives_way_first(div())
                 .debug_selector({
                     let region = region.clone();
                     move || format!("pane-name-{region}")
@@ -478,7 +580,7 @@ impl PaneHeader {
                 .truncate()
                 .type_style(Type::BaseSemibold)
                 .text_color(theme.text_loud)
-                .child(name)
+                .child(self.grip.name.clone())
                 .into_any_element(),
             Title::Drawn(el) | Title::Button(el) => el,
         };
@@ -533,6 +635,7 @@ impl PaneHeader {
         let Some(frame) = frame else {
             return header.into_any_element();
         };
+        let (grip, controls) = (self.grip, self.controls);
         let line = (frame.0.lit > 0.0).then(|| {
             div()
                 .debug_selector(move || format!("pane-line-{region}"))
@@ -545,9 +648,14 @@ impl PaneHeader {
         });
         header
             .children(line)
-            .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
-                let spot = frame.0.spot.clone();
-                frame.window(cx, |w, cx| w.pane_header_pressed(&spot, window, cx));
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                let on_control = controls.borrow().iter().any(|b| b.contains(&ev.position));
+                frame.window(cx, |w, cx| {
+                    w.pane_header_pressed(&frame.0.spot, window, cx);
+                    if !on_control {
+                        w.hold_pane(&frame.0.spot, &grip, ev.position);
+                    }
+                });
             })
             .into_any_element()
     }

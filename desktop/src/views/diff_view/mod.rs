@@ -726,13 +726,13 @@ impl DiffView {
         let text = if base.reading { "Reading…".to_string() } else { base.note.clone() };
         let color = if base.is_default || base.reading { theme.muted } else { theme.warning };
         let mut head = PaneHeader::new(icons::ARROWS_RIGHT_LEFT, TITLE)
-            .left(header::note("diff-compared", "Compared with", theme))
+            .left_note(header::note("diff-compared", "Compared with", theme))
             .left(header::gives_way(button, BASE_MIN_W).overflow_hidden().whitespace_nowrap());
         if !text.is_empty() {
-            head = head.left(header::note("diff-base-note", text, theme).text_color(color));
+            head = head.left_note(header::note("diff-base-note", text, theme).text_color(color));
         }
         if let Some(error) = base.error {
-            head = head.left(header::note("diff-base-error", error, theme).text_color(theme.error));
+            head = head.left_note(header::note("diff-base-error", error, theme).text_color(theme.error));
         }
         head.render(theme, cx)
     }

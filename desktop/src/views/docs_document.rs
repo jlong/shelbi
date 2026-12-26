@@ -589,7 +589,9 @@ impl DocsView {
 
     /// The breadcrumb, who last changed it, and ⋯.
     fn render_doc_header(&self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let crumbs = breadcrumb(edit::breadcrumb(self.tree.nodes(), path), theme);
+        let crumbs = edit::breadcrumb(self.tree.nodes(), path);
+        let name = crumbs.last().cloned().unwrap_or_default();
+        let crumbs = breadcrumb(crumbs, theme);
         let error = self.pane.as_ref().and_then(|p| p.sync.error()).map(str::to_string);
         let saving = self.pane.as_ref().is_some_and(|p| p.sync.is_saving());
         let line = match (error, self.updated_line(chrono::Utc::now())) {
@@ -598,9 +600,9 @@ impl DocsView {
             (None, Some(u)) => Some((u, theme.muted)),
             (None, None) => None,
         };
-        let mut head = PaneHeader::drawn(icons::BOOK_OPEN, crumbs).items(self.doc_items(cx)).anchor(&self.history_anchor);
+        let mut head = PaneHeader::drawn(icons::BOOK_OPEN, name, crumbs).items(self.doc_items(cx)).anchor(&self.history_anchor);
         if let Some((text, color)) = line {
-            head = head.right(
+            head = head.right_note(
                 header::note("docs-doc-updated", text, theme).max_w(px(320.0)).type_style(Type::Small).text_color(color),
             );
         }

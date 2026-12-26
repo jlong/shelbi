@@ -23,6 +23,7 @@
 //!   has a "Zoomed · 3 panes" chip; a click on it un-zooms.
 //! - An unfocused pane whose program rang the bell flashes its edge in
 //!   `pane_bell`.
+//! - A pane dragged by its header is dimmed where it is ([`super::drag`]).
 //! - A tab of one pane is its main view, untouched. A shell tab's lone
 //!   pane is drawn as a pane, at the main area's insets.
 //! - A restored pane says "Reattaching…" while its session is looked for;
@@ -40,6 +41,7 @@ use shelbi_app::orchestrator_switch::agent_title;
 use shelbi_app::panes::launch::{describe, program_label, spoken, SpokenState};
 use shelbi_app::panes::{Axis, LaunchKind, PaneContent, PaneId, PaneModel, Rect};
 
+use super::drag::DIMMED;
 use super::header::{PaneFrame, PaneHeader, PaneMenu, PaneSpot};
 use super::set::PaneSet;
 use super::{PaneHome, CANT_ATTACH_TEXT, CHOOSING_TEXT, NEW_PANE, REATTACHING_TEXT};
@@ -53,7 +55,8 @@ use crate::theme::surface::{self, Surfaces};
 use crate::theme::{Hue, Theme};
 
 /// `main` and the tab's other panes, laid out, each on its own of
-/// `surfaces` and telling `track` where it is. `main` is the main pane's view
+/// `surfaces` and telling `track` where it is, the one being dragged
+/// (`lifted`) dimmed. `main` is the main pane's view
 /// (the body the main area always drew); a tab of one pane returns it as it
 /// is.
 #[allow(clippy::too_many_arguments)]
@@ -64,6 +67,7 @@ pub fn render(
     surfaces: &Surfaces,
     menu: &PaneMenu,
     track: &SharedTrack,
+    lifted: Option<&PaneId>,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
@@ -71,7 +75,7 @@ pub fn render(
         return main;
     }
     let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, at, surfaces.app(), cx));
-    let panes = render_panes(set, at, main, surfaces, menu, track, now, cx);
+    let panes = render_panes(set, at, main, surfaces, menu, track, lifted, now, cx);
     match band {
         // The band sits over the split area, which is measured under it.
         Some(band) => div()
@@ -127,6 +131,7 @@ fn render_panes(
     surfaces: &Surfaces,
     menu: &PaneMenu,
     track: &SharedTrack,
+    lifted: Option<&PaneId>,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
@@ -166,7 +171,7 @@ fn render_panes(
     if solved.squeezed {
         // Too small for the layout: the focused pane alone, and the band.
         let focused = set.layout.focused().clone();
-        let pane = pane_element(set, &at, &focused, &mut main, true, surfaces, menu, track, now, cx);
+        let pane = pane_element(set, &at, &focused, &mut main, true, surfaces, menu, track, lifted, now, cx);
         let theme = surfaces.app();
         let band = lone_band(theme)
             .debug_selector(|| "pane-squeezed".into())
@@ -182,7 +187,7 @@ fn render_panes(
     let focused = set.layout.focused().clone();
     let mut children: Vec<AnyElement> = Vec::new();
     for (id, rect) in &solved.panes {
-        let pane = pane_element(set, &at, id, &mut main, *id == focused, surfaces, menu, track, now, cx);
+        let pane = pane_element(set, &at, id, &mut main, *id == focused, surfaces, menu, track, lifted, now, cx);
         children.push(place(*rect).child(pane).into_any_element());
     }
     let dragging = set.drag.as_ref().map(|d| d.path.clone());
@@ -268,6 +273,7 @@ fn pane_element(
     surfaces: &Surfaces,
     menu: &PaneMenu,
     track: &SharedTrack,
+    lifted: Option<&PaneId>,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
@@ -287,7 +293,7 @@ fn pane_element(
         .min_h_0()
         .child(motion::probe(track, key))
         .when(surfaces.pane_is_card(focused), |d| d.child(card::here()))
-        .child(content)
+        .child(div().flex().size_full().min_w_0().min_h_0().when(lifted == Some(id), |d| d.opacity(DIMMED)).child(content))
         .into_any_element()
 }
 

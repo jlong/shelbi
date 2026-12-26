@@ -588,12 +588,13 @@ pub fn agent_header(panel: Option<&Entity<SwitchPanel>>, name: impl Into<SharedS
     let Some((panel, chip)) = panel.and_then(|p| Some((p.clone(), p.read(cx).state.model().chip?))) else {
         return PaneHeader::plain(name);
     };
+    let chip = SharedString::from(chip);
     let label = SharedString::from(format!("{}: {chip}", model::OPEN_LABEL));
     let opens = panel.clone();
-    let button = name_button(chip, theme)
+    let button = name_button(chip.clone(), theme)
         .aria_label(label)
         .on_click(move |_: &ClickEvent, window, cx| opens.update(cx, |p, cx| p.open(window, cx)));
-    PaneHeader::button(button).switches_provider(move |window, cx| panel.update(cx, |p, cx| p.open(window, cx)), cx)
+    PaneHeader::button(chip, button).switches_provider(move |window, cx| panel.update(cx, |p, cx| p.open(window, cx)), cx)
 }
 
 /// The header's button: the Ghost Button at Small, `name` in Base medium, then

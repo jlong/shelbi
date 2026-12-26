@@ -273,7 +273,7 @@ impl JobsRemindersView {
             .child(item(Segment::Reminders, cx));
         let mut head = PaneHeader::page(&View::Jobs).middle(segments);
         if let Some(summary) = self.summary(cx) {
-            head = head.left(header::note(segment.summary_selector(), summary, theme));
+            head = head.left_note(header::note(segment.summary_selector(), summary, theme));
         }
         head.render(theme, cx)
     }

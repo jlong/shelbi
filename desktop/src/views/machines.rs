@@ -303,7 +303,7 @@ impl Render for MachinesView {
         let theme = Theme::of(cx);
         let count = self.state.model().workspace_count();
         let header = PaneHeader::page(&View::Machines)
-            .left(header::note("machines-project", self.state.title().to_string(), &theme))
+            .left_note(header::note("machines-project", self.state.title().to_string(), &theme))
             .render(&theme, cx);
         let divider = || div().h(px(1.0)).flex_none().bg(theme.divider);
         div()

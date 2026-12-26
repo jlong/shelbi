@@ -40,6 +40,7 @@
 //! [`far_ends`] keeps the panes closed while their machine couldn't be
 //! reached, until their sessions there have ended.
 
+pub mod drag;
 pub mod far_ends;
 pub mod header;
 pub mod remote;

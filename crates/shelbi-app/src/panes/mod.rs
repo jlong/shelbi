@@ -11,11 +11,13 @@
 //! (`Plans/split-panes.md`, section 2):
 //!
 //! - [`layout`]: the tree ([`Node`], [`Layout`]), its operations (split,
-//!   close, focus, resize, swap, zoom, equalize, drag, load) and the
+//!   close, focus, resize, swap, zoom, equalize, drag, land, load) and the
 //!   invariants [`Layout::check`] asserts after each one.
 //! - [`solve`]: where each pane and divider goes in an area, in points (the
 //!   desktop) or in whole cells (the TUI), with minimum sizes and the
 //!   squeezed fallback for a window too small for its layout.
+//! - [`landing`]: where a pane dragged by its header would go
+//!   ([`Layout::landing`]), which [`Layout::land`] does.
 //! - [`pages`]: the page a layout belongs to ([`Page`]), when a page is gone,
 //!   and what becomes of its panes then.
 //! - [`store`]: [`SavedLayout`] and the per-project `panes.json` that keeps
@@ -42,6 +44,7 @@ pub mod command;
 pub mod exit;
 pub mod facts;
 pub mod focus_keys;
+pub mod landing;
 pub mod launch;
 pub mod layout;
 pub mod remote;
@@ -58,9 +61,10 @@ use shelbi_core::RunnerKind;
 
 pub use command::PaneCommand;
 pub use exit::{closes_when_found_ended, ExitRule, QUICK_EXIT};
+pub use landing::Landing;
 pub use layout::{
-    Arranged, Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, Node,
-    SplitDir, SplitRefused, Step, TabKind,
+    Arranged, Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, MoveRefused, Node,
+    Place, SplitDir, SplitRefused, Step, TabKind,
 };
 pub use pages::Page;
 pub use solve::{Divider, DividerPath, Metrics, Rect, Size, Solved, Unit, GAP_PT};

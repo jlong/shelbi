@@ -128,6 +128,58 @@ fn the_panes_menu_opens_the_panel_too(cx: &mut TestAppContext) {
     assert!(h.cx.debug_bounds("orch-switch-panel").is_some());
 }
 
+/// The name takes the chat along when it is dragged (`pane-header-drag`), and
+/// is still a button when it is only clicked.
+#[gpui::test]
+fn dragging_the_name_moves_the_pane_and_opens_nothing(cx: &mut TestAppContext) {
+    use gpui::{point, Modifiers, MouseButton};
+    use shelbi_app::panes::{Direction, PaneCommand};
+    let _home = Home::new("dt-osw-drag", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open(cx, Ok(()));
+    let panes = Arc::new(super::pane_tests::FakePanes(Default::default()));
+    h.cx.update(|_, cx| cx.set_global(crate::panes::TestPanes(panes)));
+    h.cx.simulate_resize(gpui::size(px(1600.0), px(1000.0)));
+    h.draw();
+    let run = |h: &mut Harness, cmd: PaneCommand| {
+        let window = h.window.clone();
+        h.cx.update(|win, cx| window.update(cx, |w, cx| w.run_pane_command(cmd, win, cx)));
+        h.cx.run_until_parked();
+        h.draw();
+        h.draw();
+    };
+    run(&mut h, PaneCommand::SplitRight);
+    h.cx.simulate_keystrokes("escape");
+    run(&mut h, PaneCommand::Focus(Direction::Left));
+    let leaves = |h: &Harness| h.window.read_with(&h.cx, |w, _| w.shown_panes().expect("a split").layout().leaves());
+    let before = leaves(&h);
+    assert_eq!(before.len(), 2);
+
+    let name = h.cx.debug_bounds("agent-provider").expect("the name").center();
+    let to = point(px(1580.0), px(500.0));
+    h.cx.simulate_mouse_down(name, MouseButton::Left, Modifiers::none());
+    h.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    h.draw();
+    assert!(h.cx.debug_bounds("pane-drag-chip").is_some());
+    // Back over the button it was pressed on: still a drag, not a click.
+    h.cx.simulate_mouse_move(name, MouseButton::Left, Modifiers::none());
+    h.draw();
+    h.cx.simulate_mouse_up(name, MouseButton::Left, Modifiers::none());
+    h.draw();
+    assert!(!panel(&h).read_with(&h.cx, |p, _| p.state().is_open()), "no click");
+    assert_eq!(leaves(&h), before);
+
+    h.cx.simulate_mouse_down(name, MouseButton::Left, Modifiers::none());
+    h.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    h.draw();
+    h.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    h.draw();
+    h.draw();
+    assert_eq!(leaves(&h), [before[1].clone(), before[0].clone()], "the chat went to the right");
+    h.click_selector("agent-provider");
+    h.draw();
+    assert!(panel(&h).read_with(&h.cx, |p, _| p.state().is_open()), "a click still opens it");
+}
+
 #[gpui::test]
 fn switch_and_reload_runs_one_switch_and_the_window_flashes_it(cx: &mut TestAppContext) {
     let _home = Home::new("dt-osw-run", "alpha", crate::test_env::lock());

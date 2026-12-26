@@ -52,6 +52,14 @@ impl SplitDir {
             SplitDir::Down => Axis::Column,
         }
     }
+
+    /// The side of the split pane its new pane goes on.
+    fn side(self) -> Direction {
+        match self {
+            SplitDir::Right => Direction::Right,
+            SplitDir::Down => Direction::Down,
+        }
+    }
 }
 
 /// What [`Layout::arrange`] did with a [`PaneCommand`].
@@ -70,7 +78,7 @@ pub enum Arranged {
 }
 
 /// A direction to move focus, resize or swap in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Left,
     Right,
@@ -153,6 +161,26 @@ impl fmt::Display for SplitRefused {
     }
 }
 
+/// Where a pane goes on another ([`Layout::land`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// Beside it, on this side.
+    Beside(Direction),
+    /// In its place, the other one going where this one was.
+    Swap,
+}
+
+/// Why a pane wasn't moved. The layout is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveRefused {
+    /// No such pane.
+    Unknown,
+    /// It is there already: on itself, or beside the pane it is beside.
+    InPlace,
+    /// Some pane would fall under its minimum size.
+    TooSmall,
+}
+
 /// A pane that was closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Closed {
@@ -226,6 +254,22 @@ type UnitRect = [f64; 4];
 
 /// How close two unit-square edges must be to touch.
 const EPS: f64 = 1e-9;
+
+/// The least of a split's length a pane put beside another may start with.
+/// Far under any minimum size, which is what the solver goes by.
+const LEAST_SHARE: f32 = 1e-4;
+
+/// Whether two trees have the same panes in the same places, whatever share
+/// each has.
+fn same_places(a: &Node, b: &Node) -> bool {
+    match (a, b) {
+        (Node::Leaf(a), Node::Leaf(b)) => a == b,
+        (Node::Split { axis: a, children: x }, Node::Split { axis: b, children: y }) => {
+            a == b && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_places(&x.node, &y.node))
+        }
+        _ => false,
+    }
+}
 
 impl Layout {
     /// A page that isn't split: its main pane alone, which is what a page
@@ -391,7 +435,7 @@ impl Layout {
         let id = PaneId::fresh(&|id| self.panes.contains_key(id) || taken(id));
         let mut next = self.clone();
         next.zoomed = None;
-        next.insert_after(&self.focused, how.axis(), id.clone());
+        next.insert_beside(&self.focused, how.side(), id.clone());
         next.panes
             .insert(id.clone(), PaneContent::Choosing { dir: start_in });
         next.set_focus(id.clone());
@@ -403,24 +447,46 @@ impl Layout {
         Ok(id)
     }
 
-    fn insert_after(&mut self, pane: &PaneId, axis: Axis, id: PaneId) {
+    /// Put the new leaf `id` on `side` of `pane`, taking half its share.
+    fn insert_beside(&mut self, pane: &PaneId, side: Direction, id: PaneId) {
+        let axis = side.axis();
         let path = self.path_of(pane).expect("every pane is a leaf");
         if let Some((idx, parent)) = path.split_last() {
             if let Node::Split { axis: a, children } = self.node_at_mut(parent) {
                 if *a == axis {
-                    let half = children[*idx].weight / 2.0;
+                    // Halved again and again (a pane moved here and away, over
+                    // and over) it must never reach 0.
+                    let sum: f32 = children.iter().map(|c| c.weight).sum();
+                    let half = (children[*idx].weight / 2.0).max(sum * LEAST_SHARE);
                     children[*idx].weight = half;
-                    children.insert(idx + 1, Child::new(Node::Leaf(id), half));
+                    children.insert(idx + usize::from(side.forward()), Child::new(Node::Leaf(id), half));
                     return;
                 }
             }
         }
         let leaf = self.node_at_mut(&path);
-        let old = mem::replace(leaf, Node::Leaf(id.clone()));
+        let old = Child::new(mem::replace(leaf, Node::Leaf(id.clone())), 1.0);
+        let new = Child::new(Node::Leaf(id), 1.0);
         *leaf = Node::Split {
             axis,
-            children: vec![Child::new(old, 1.0), Child::new(Node::Leaf(id), 1.0)],
+            children: if side.forward() { vec![old, new] } else { vec![new, old] },
         };
+    }
+
+    /// Take pane `id`'s leaf out of the tree, its siblings sharing its space
+    /// by their weights. The layout has another pane.
+    fn take_out(&mut self, id: &PaneId) {
+        let path = self.path_of(id).expect("every pane is a leaf");
+        let (idx, parent) = path.split_last().expect("a layout of 2+ panes has splits");
+        let Node::Split { children, .. } = self.node_at_mut(parent) else {
+            unreachable!("a leaf's parent is a split");
+        };
+        children.remove(*idx);
+        if children.len() == 1 {
+            let only = children.remove(0).node;
+            *self.node_at_mut(parent) = only;
+            self.flatten_into_parent(parent);
+        }
     }
 
     /// Take in pane `id`, showing `content`, from another layout (its page is
@@ -452,8 +518,8 @@ impl Layout {
         let (beside, rect) = best.expect("a layout has a pane");
         // Windows are wider than they are tall, so a square share of one is
         // split side by side.
-        let axis = if rect[2] - rect[0] + EPS >= rect[3] - rect[1] { Axis::Row } else { Axis::Column };
-        self.insert_after(&beside.clone(), axis, id.clone());
+        let how = if rect[2] - rect[0] + EPS >= rect[3] - rect[1] { SplitDir::Right } else { SplitDir::Down };
+        self.insert_beside(&beside.clone(), how.side(), id.clone());
         self.panes.insert(id.clone(), content);
         self.recent.push(id.clone());
         self.debug_check();
@@ -471,17 +537,7 @@ impl Layout {
         if self.len() == 1 {
             return Err(CloseRefused::LastPane);
         }
-        let path = self.path_of(id).expect("every pane is a leaf");
-        let (idx, parent) = path.split_last().expect("a layout of 2+ panes has splits");
-        let Node::Split { children, .. } = self.node_at_mut(parent) else {
-            unreachable!("a leaf's parent is a split");
-        };
-        children.remove(*idx);
-        if children.len() == 1 {
-            let only = children.remove(0).node;
-            *self.node_at_mut(parent) = only;
-            self.flatten_into_parent(parent);
-        }
+        self.take_out(id);
         self.panes.remove(id);
         self.recent.retain(|p| p != id);
         self.zoomed = None;
@@ -701,13 +757,58 @@ impl Layout {
     /// with the positions. Returns the pane it swapped with.
     pub fn swap(&mut self, dir: Direction) -> Option<PaneId> {
         let other = self.neighbour(dir)?;
-        let here = self.path_of(&self.focused)?;
-        let there = self.path_of(&other)?;
-        let focused = self.focused.clone();
-        *self.node_at_mut(&here) = Node::Leaf(other.clone());
-        *self.node_at_mut(&there) = Node::Leaf(focused);
+        self.trade(&self.focused.clone(), &other)?;
         self.debug_check();
         Some(other)
+    }
+
+    /// Put panes `a` and `b` in each other's place.
+    fn trade(&mut self, a: &PaneId, b: &PaneId) -> Option<()> {
+        let (here, there) = (self.path_of(a)?, self.path_of(b)?);
+        *self.node_at_mut(&here) = Node::Leaf(b.clone());
+        *self.node_at_mut(&there) = Node::Leaf(a.clone());
+        Some(())
+    }
+
+    /// Put pane `id` at `place` on pane `onto`, wherever the two are: a drag
+    /// of its header. Beside it, `id` leaves its place to its siblings, as
+    /// [`Self::close`] does, and takes half of `onto`'s. Every pane keeps its
+    /// id and what it shows, and `id` takes the focus. A move un-zooms.
+    ///
+    /// Refused, with the layout unchanged, when every pane would be where it
+    /// is, or one wouldn't have its minimum size in `area`.
+    pub fn land<U: Unit>(
+        &mut self,
+        id: &PaneId,
+        onto: &PaneId,
+        place: Place,
+        area: Rect<U>,
+        metrics: &Metrics<U>,
+    ) -> Result<(), MoveRefused> {
+        if !self.panes.contains_key(id) || !self.panes.contains_key(onto) {
+            return Err(MoveRefused::Unknown);
+        }
+        if id == onto {
+            return Err(MoveRefused::InPlace);
+        }
+        let mut next = self.clone();
+        match place {
+            Place::Beside(side) => {
+                next.take_out(id);
+                next.insert_beside(onto, side, id.clone());
+            }
+            Place::Swap => next.trade(id, onto).ok_or(MoveRefused::Unknown)?,
+        }
+        if same_places(&self.root, &next.root) {
+            return Err(MoveRefused::InPlace);
+        }
+        if next.place(area, metrics).is_none() {
+            return Err(MoveRefused::TooSmall);
+        }
+        next.zoomed = None;
+        next.set_focus(id.clone());
+        *self = next;
+        Ok(())
     }
 
     /// Zoom the focused pane to the whole tab, or un-zoom. False (and
@@ -1369,6 +1470,135 @@ pub(crate) mod tests {
         assert_eq!(layout.focused(), &a);
         assert_eq!(weights(layout.root()), before);
         assert_eq!(layout.swap(Direction::Left), None);
+    }
+
+    /// The tree in short: `main | [a / b]` is a row of main and a column.
+    fn drawn(layout: &Layout, names: &[(&PaneId, &str)]) -> String {
+        fn walk(node: &Node, names: &[(&PaneId, &str)], top: bool) -> String {
+            match node {
+                Node::Leaf(id) => names.iter().find(|(p, _)| *p == id).expect("a named pane").1.to_string(),
+                Node::Split { axis, children } => {
+                    let sep = if *axis == Axis::Row { " | " } else { " / " };
+                    let inner = children.iter().map(|c| walk(&c.node, names, false)).collect::<Vec<_>>().join(sep);
+                    if top { inner } else { format!("[{inner}]") }
+                }
+            }
+        }
+        walk(layout.root(), names, true)
+    }
+
+    #[test]
+    fn a_pane_lands_on_each_side_of_another_or_trades_places_with_it() {
+        use Direction::*;
+        let layout = four_panes();
+        let [main, b, c, d] = <[PaneId; 4]>::try_from(layout.leaves()).unwrap();
+        let names = [(&main, "main"), (&b, "b"), (&c, "c"), (&d, "d")];
+        assert_eq!(drawn(&layout, &names), "[main / b] | [c / d]");
+        let metrics = Metrics::cells();
+        for (id, onto, place, after) in [
+            (&d, &main, Place::Beside(Left), "[[d | main] / b] | c"),
+            (&d, &main, Place::Beside(Right), "[[main | d] / b] | c"),
+            (&d, &main, Place::Beside(Up), "[d / main / b] | c"),
+            (&d, &main, Place::Beside(Down), "[main / d / b] | c"),
+            (&d, &main, Place::Swap, "[d / b] | [c / main]"),
+            // The column it leaves collapses, and joins the row it is in.
+            (&d, &c, Place::Beside(Right), "[main / b] | c | d"),
+            (&d, &c, Place::Beside(Up), "[main / b] | [d / c]"),
+            (&d, &c, Place::Swap, "[main / b] | [d / c]"),
+            // The main pane moves as any other.
+            (&main, &d, Place::Beside(Left), "b | [c / [main | d]]"),
+            (&main, &d, Place::Beside(Down), "b | [c / d / main]"),
+            (&main, &b, Place::Swap, "[b / main] | [c / d]"),
+        ] {
+            let mut moved = layout.clone();
+            moved.land(id, onto, place, roomy(), &metrics).unwrap();
+            assert_eq!(drawn(&moved, &names), after, "{place:?}");
+            assert_eq!(moved.focused(), id, "{after}: the moved pane has the focus");
+            assert!(moved.panes().eq(layout.panes()), "{after}: each shows what it did");
+            moved.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_moved_pane_takes_half_and_leaves_its_share_to_its_siblings() {
+        let mut layout = project();
+        let main = layout.focused().clone();
+        let a = split(&mut layout, SplitDir::Right);
+        let b = split(&mut layout, SplitDir::Right);
+        // main 1, a 0.5, b 0.5: b goes to main's left.
+        layout.land(&b, &main, Place::Beside(Direction::Left), roomy(), &Metrics::cells()).unwrap();
+        assert_eq!(layout.leaves(), [b.clone(), main.clone(), a.clone()]);
+        assert_eq!(weights(layout.root()), [0.5, 0.5, 0.5]);
+        // A swap leaves the shares with the places.
+        layout.resize(Direction::Right, Step::By(30), roomy(), &Metrics::cells());
+        let before = weights(layout.root());
+        layout.land(&b, &a, Place::Swap, roomy(), &Metrics::cells()).unwrap();
+        assert_eq!(layout.leaves(), [a.clone(), main.clone(), b.clone()]);
+        assert_eq!(weights(layout.root()), before);
+
+        // Back and forth for as long as anyone likes.
+        for _ in 0..200 {
+            for (onto, side) in [(&main, Direction::Up), (&a, Direction::Right)] {
+                layout.land(&b, onto, Place::Beside(side), roomy(), &Metrics::cells()).unwrap();
+                layout.check().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_to_where_the_pane_is_changes_nothing() {
+        let mut layout = project();
+        let main = layout.focused().clone();
+        let a = split(&mut layout, SplitDir::Right);
+        layout.resize(Direction::Left, Step::By(10), roomy(), &Metrics::cells());
+        let before = layout.clone();
+        let mut refused = |id: &PaneId, onto: &PaneId, place| {
+            let why = layout.land(id, onto, place, roomy(), &Metrics::cells()).unwrap_err();
+            assert_eq!(layout, before, "{place:?}");
+            why
+        };
+        assert_eq!(refused(&a, &a, Place::Swap), MoveRefused::InPlace);
+        assert_eq!(refused(&a, &main, Place::Beside(Direction::Right)), MoveRefused::InPlace);
+        assert_eq!(refused(&main, &a, Place::Beside(Direction::Left)), MoveRefused::InPlace);
+        let gone = PaneId::parse("zzzzzzzz").unwrap();
+        assert_eq!(refused(&gone, &a, Place::Swap), MoveRefused::Unknown);
+        assert_eq!(refused(&a, &gone, Place::Swap), MoveRefused::Unknown);
+    }
+
+    #[test]
+    fn a_move_without_room_is_refused() {
+        // main 40 wide at least, a and b 20; main 8 high, the others 4.
+        let mut layout = project();
+        let main = layout.focused().clone();
+        let a = split(&mut layout, SplitDir::Right);
+        let b = split(&mut layout, SplitDir::Down);
+        let metrics = Metrics::cells();
+        let before = layout.clone();
+        let narrow = Rect::new(0, 0, 61, 40);
+        assert_eq!(
+            layout.land(&b, &a, Place::Beside(Direction::Right), narrow, &metrics),
+            Err(MoveRefused::TooSmall),
+            "three side by side need 82"
+        );
+        assert_eq!(layout, before);
+        assert!(layout.clone().land(&b, &a, Place::Beside(Direction::Right), Rect::new(0, 0, 82, 40), &metrics).is_ok());
+        // Trading places can take more room too: main over a, 13 high.
+        let low = Rect::new(0, 0, 100, 12);
+        assert!(layout.solve(low, &metrics).panes.len() == 3);
+        assert_eq!(layout.land(&main, &a, Place::Swap, low, &metrics), Err(MoveRefused::TooSmall));
+        assert!(layout.land(&main, &a, Place::Swap, Rect::new(0, 0, 100, 13), &metrics).is_ok());
+    }
+
+    #[test]
+    fn a_move_unzooms_and_leaves_the_rules_for_closing() {
+        let mut layout = four_panes();
+        let main = layout.main_pane().unwrap().clone();
+        let last = layout.leaves()[3].clone();
+        layout.zoom();
+        layout.land(&main, &last, Place::Beside(Direction::Down), roomy(), &Metrics::cells()).unwrap();
+        assert_eq!(layout.zoomed(), None);
+        assert_eq!(layout.close(&main), Err(CloseRefused::Main));
+        assert!(layout.close(&last).is_ok());
     }
 
     #[test]
