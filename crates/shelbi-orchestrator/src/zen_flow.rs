@@ -8,6 +8,9 @@
 //! advance it, and [`landing_pin`] is what `merge` asks before it touches the
 //! PR. The orchestrator passes nothing extra to any of this.
 //!
+//! A project that isn't on GitHub has no PR and no CI: `merge` lands the branch
+//! with git, and [`git_landing_pin`] holds that merge to the probe itself.
+//!
 //! A flow step that can't update the record only warns, because the record
 //! failing to advance leaves the task short of green, and that refuses.
 
@@ -29,7 +32,13 @@ pub(crate) struct LandingPin {
 
 /// Start the task's flow from a fresh probe. A new probe replaces whatever came
 /// before it, including a green verdict for a commit it no longer pins.
-pub(crate) fn record_probe(project: &Project, task_id: &str, report: &ProbeReport) -> Result<()> {
+/// `integration_tree` is the tree of the report's integration commit.
+pub(crate) fn record_probe(
+    project: &Project,
+    task_id: &str,
+    report: &ProbeReport,
+    integration_tree: Option<String>,
+) -> Result<()> {
     zen_flow::save(
         &project.name,
         &ZenFlowRecord {
@@ -39,6 +48,7 @@ pub(crate) fn record_probe(project: &Project, task_id: &str, report: &ProbeRepor
             base_branch: report.base_branch.clone(),
             base_sha: report.base_sha.clone(),
             integration_sha: report.integration_sha.clone(),
+            integration_tree,
             head_sha: report.head_sha.clone(),
             published_head_sha: report.published_head_sha.clone(),
             phase: ZenFlowPhase::Probed,
@@ -221,12 +231,9 @@ pub(crate) fn landing_pin(
     wt: &str,
     open_pr: Option<u64>,
 ) -> Result<Option<LandingPin>> {
-    let Some(record) = zen_flow::load(&project.name, &task.id)? else {
+    let Some(record) = governing_record(project, &task.id)? else {
         return Ok(None);
     };
-    if shelbi_state::read_state(&project.name)?.zen_mode == ZenModeState::Off {
-        return Ok(None);
-    }
     let refuse = |detail: String| refusal(&task.id, detail);
 
     let graded_pr = match record.phase {
@@ -297,6 +304,104 @@ pub(crate) fn landing_pin(
     }))
 }
 
+/// The record `task_id`'s landing has to match. `None` when no Zen flow governs
+/// it: Zen never probed the task, or Zen is off and a human owns the merge.
+fn governing_record(project: &Project, task_id: &str) -> Result<Option<ZenFlowRecord>> {
+    let Some(record) = zen_flow::load(&project.name, task_id)? else {
+        return Ok(None);
+    };
+    let off = shelbi_state::read_state(&project.name)?.zen_mode == ZenModeState::Off;
+    Ok((!off).then_some(record))
+}
+
+/// What a landing without GitHub is held to: the commits and the files the
+/// latest probe graded.
+///
+/// `merge` reads each branch's tip once, asks this about those commits, and
+/// merges the same commits, so nothing can move in between. The checks come in
+/// the order the merge learns what they need, all before any branch moves.
+#[derive(Debug)]
+pub(crate) struct GitLandingPin {
+    record: ZenFlowRecord,
+}
+
+/// The pin on a landing of `task` without GitHub, or `None` to merge as usual
+/// (the same cases as [`landing_pin`]).
+pub(crate) fn git_landing_pin(project: &Project, task: &Issue) -> Result<Option<GitLandingPin>> {
+    Ok(governing_record(project, &task.id)?.map(|record| GitLandingPin { record }))
+}
+
+impl GitLandingPin {
+    /// Refuse unless `tip`, the commit about to be merged from `branch`, is one
+    /// the probe pinned: the head it graded, or the tip that was published at
+    /// the time. The probe rebases the local branch and doesn't push it, so the
+    /// two can differ; [`Self::check_result`] settles that they carry the same.
+    pub(crate) fn check_branch(&self, branch: &str, tip: &str) -> Result<()> {
+        let record = &self.record;
+        if tip == record.head_sha || tip == record.published_head_sha {
+            return Ok(());
+        }
+        Err(self.refuse(format!(
+            "branch `{branch}` moved after the check: the check graded {}, and the branch is now \
+             {tip}",
+            record.published_head_sha
+        )))
+    }
+
+    /// Whether a merge that would change nothing is one whose work already
+    /// landed, given the branch's `tip` (which passed [`Self::check_branch`])
+    /// and the target's tree. Someone merged it by hand, which is the way
+    /// around a refusal. Otherwise the tip is missing what the probe graded.
+    pub(crate) fn landed_already(&self, tip: &str, target_tree: &str) -> bool {
+        tip == self.record.head_sha
+            || self.record.integration_tree.as_deref() == Some(target_tree)
+    }
+
+    /// Refuse unless `target` is the branch the probe graded against, still at
+    /// that commit.
+    pub(crate) fn check_target(&self, target: &str, tip: &str) -> Result<()> {
+        let record = &self.record;
+        if record.integration_sha.is_none() {
+            return Err(self.refuse("the latest probe found no clean integration commit".into()));
+        }
+        if target != record.base_branch {
+            return Err(self.refuse(format!(
+                "the merge goes into `{target}`, but the check graded it against `{}`",
+                record.base_branch
+            )));
+        }
+        if tip != record.base_sha {
+            return Err(self.refuse(format!(
+                "base `{target}` moved after the check: the check graded against {}, and the base \
+                 is now {tip}",
+                record.base_sha
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse unless `tree`, what merging `branch` would leave on the target,
+    /// is the tree the probe graded. It differs when the published branch
+    /// lacks commits the probe read from the workspace, or has others.
+    pub(crate) fn check_result(&self, branch: &str, tree: &str) -> Result<()> {
+        if self.record.integration_tree.as_deref() == Some(tree) {
+            return Ok(());
+        }
+        Err(self.refuse(format!(
+            "branch `{branch}` as published doesn't hold the work the check graded at {}",
+            self.record.head_sha
+        )))
+    }
+
+    fn refuse(&self, detail: String) -> Error {
+        let task_id = &self.record.task_id;
+        Error::Other(format!(
+            "refusing to land `{task_id}`: {detail}. Nothing was merged. Re-run `shelbi zen probe \
+             {task_id}` and move the issue again, or merge the branch by hand to override"
+        ))
+    }
+}
+
 fn refusal(task_id: &str, detail: String) -> Error {
     Error::Other(format!(
         "refusing to land `{task_id}`: {detail}. Nothing was merged. Re-run `shelbi zen probe \
@@ -332,5 +437,54 @@ statuses:
         // A new version arrives for review.
         assert!(move_ends_flow(&workflow, "in-progress", "review"));
         assert!(move_ends_flow(&workflow, "todo", "qa"));
+    }
+
+    /// What a merge without GitHub asks of the record, commit by commit. The
+    /// merges themselves are in `actions::tests::zen_pin`.
+    #[test]
+    fn a_landing_without_github_is_held_to_the_recorded_commits_and_files() {
+        let pin = GitLandingPin {
+            record: ZenFlowRecord {
+                task_id: "t".into(),
+                repository: "repository".into(),
+                repository_id: "id".into(),
+                base_branch: "main".into(),
+                base_sha: "base".into(),
+                integration_sha: Some("integration".into()),
+                integration_tree: Some("tree".into()),
+                head_sha: "rebased".into(),
+                published_head_sha: "published".into(),
+                phase: ZenFlowPhase::Probed,
+            },
+        };
+        let refused = |result: Result<()>, expected: &str| {
+            let error = result.expect_err(expected).to_string();
+            assert!(error.starts_with("refusing to land `t`: "), "{error}");
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("Nothing was merged. Re-run `shelbi zen probe t`"), "{error}");
+        };
+
+        pin.check_branch("feature", "rebased").unwrap();
+        pin.check_branch("feature", "published").unwrap();
+        refused(pin.check_branch("feature", "other"), "branch `feature` moved after the check");
+
+        pin.check_target("main", "base").unwrap();
+        refused(pin.check_target("main", "other"), "base `main` moved after the check");
+        refused(pin.check_target("release", "base"), "graded it against `main`");
+
+        pin.check_result("feature", "tree").unwrap();
+        refused(pin.check_result("feature", "other"), "doesn't hold the work the check graded");
+
+        // Nothing left to merge: the work landed, or it never reached origin.
+        assert!(pin.landed_already("rebased", "other"));
+        assert!(pin.landed_already("published", "tree"));
+        assert!(!pin.landed_already("published", "other"));
+
+        // A check that found a conflict, and a record from before trees were kept.
+        let record = ZenFlowRecord { integration_sha: None, integration_tree: None, ..pin.record };
+        let pin = GitLandingPin { record };
+        refused(pin.check_target("main", "base"), "no clean integration commit");
+        refused(pin.check_result("feature", "tree"), "doesn't hold the work the check graded");
+        assert!(!pin.landed_already("published", "tree"));
     }
 }

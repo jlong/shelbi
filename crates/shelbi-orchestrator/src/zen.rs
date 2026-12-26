@@ -4752,6 +4752,7 @@ esac
                     base_branch: identity.base_branch.clone(),
                     base_sha: identity.base_sha.clone(),
                     integration_sha: Some(identity.integration_sha.clone()),
+                    integration_tree: None,
                     head_sha: identity.head_sha.clone(),
                     published_head_sha: identity.head_sha.clone(),
                     phase,
@@ -8545,7 +8546,12 @@ pub fn probe_in_workflow(
             // Failing the probe on a failed write keeps a flow from running
             // without the record that pins its landing.
             if policy == RebasePolicy::RebaseOntoDefault {
-                crate::zen_flow::record_probe(project, &task.id, &report)?;
+                let integration_tree = report
+                    .integration_sha
+                    .as_ref()
+                    .map(|sha| probe_head_sha(&host, &repository_anchor, &format!("{sha}^{{tree}}")))
+                    .transpose()?;
+                crate::zen_flow::record_probe(project, &task.id, &report, integration_tree)?;
             }
             Ok(report)
         }

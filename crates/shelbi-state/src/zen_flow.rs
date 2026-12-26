@@ -43,6 +43,11 @@ pub struct ZenFlowRecord {
     /// The commit CI grades and the PR head a landing requires. `None` when the
     /// probe found conflicts, so nothing under this record can land.
     pub integration_sha: Option<String>,
+    /// The tree of `integration_sha`: the files the probe graded. A merge
+    /// without GitHub makes its own commit, so this is what it compares. `None`
+    /// with no integration commit, and in a record from before the field.
+    #[serde(default)]
+    pub integration_tree: Option<String>,
     pub head_sha: String,
     pub published_head_sha: String,
     pub phase: ZenFlowPhase,
@@ -144,6 +149,7 @@ mod tests {
             base_branch: "main".into(),
             base_sha: "base".into(),
             integration_sha: Some(integration.into()),
+            integration_tree: Some("tree".into()),
             head_sha: "head".into(),
             published_head_sha: "head".into(),
             phase: ZenFlowPhase::CiGreen { pr: 7 },

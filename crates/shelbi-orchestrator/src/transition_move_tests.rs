@@ -425,6 +425,7 @@ fn leaving_or_reentering_handoff_ends_the_tasks_zen_flow() {
         base_branch: "main".into(),
         base_sha: "base".into(),
         integration_sha: Some("integration".into()),
+        integration_tree: None,
         head_sha: "head".into(),
         published_head_sha: "head".into(),
         phase: ZenFlowPhase::CiGreen { pr: 7 },
