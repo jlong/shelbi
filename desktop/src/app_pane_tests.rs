@@ -1658,6 +1658,32 @@ fn a_corrupt_layout_file_falls_back_to_one_pane(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_newer_shelbis_layout_file_is_left_alone_and_the_user_is_told(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let path = alpha_layout(&scratch);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let newer = r#"{"version":9,"desktop":{}}"#;
+    std::fs::write(&path, newer).unwrap();
+    let f = fixture(cx);
+    let state = Arc::new(State::default());
+    *state.layouts.lock().unwrap() = Some(scratch.0.clone());
+    cx.update(|cx| cx.set_global(TestPanes(Arc::new(FakePanes(state.clone())))));
+    let h = open(cx, &f, "alpha", 0);
+    draw(cx, h);
+    draw(cx, h);
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "one pane: the main view");
+    let toast = read(cx, h, |w, cx| w.toast_showing(cx).map(|t| t.text.to_string()));
+    assert_eq!(toast.as_deref(), Some(shelbi_app::panes::store::NEWER_NOTICE));
+    // A split works, and isn't written over it.
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    shell_pane(cx, h);
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    assert!(!path.with_file_name("panes.json.bad").exists());
+}
+
+#[gpui::test]
 fn a_torn_off_tab_keeps_its_panes(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
     let f = super::window_tests::tearoff_fixture(cx, &["alpha", "beta"]);

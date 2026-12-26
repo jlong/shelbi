@@ -80,6 +80,7 @@ mod visual_theme;
 #[cfg(all(feature = "visual-check", target_os = "macos"))]
 mod visual_workspace;
 mod window_state;
+mod window_state_read;
 
 use gpui::App;
 use shelbi_app::launch::route::{self as launch_route, Client, LaunchRoute};

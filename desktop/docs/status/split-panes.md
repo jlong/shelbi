@@ -125,7 +125,8 @@ session has to say where its program is now, not only where it was spawned.
   kind it was.
 - **A bad file is moved to `panes.json.bad`; a bad section is copied there**,
   so the other client's section stays in use. A file from a newer version is
-  set aside on load and is never overwritten by a save (the save errors).
+  left where it is by a load, which gives the clients a notice to show, and by
+  a save, which errors.
   Saves keep the other client's section as raw JSON, byte for byte.
 - **The property test uses a seeded SplitMix64 generator** rather than a new
   crate, so neither lockfile changes.

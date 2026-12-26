@@ -438,6 +438,8 @@ pub(crate) struct Polled {
     pub closed: Option<PaneId>,
     /// Panes moved here from a page that is gone: what to tell the user.
     pub moved: Option<String>,
+    /// The project's saved layouts weren't used: what to tell the user.
+    pub notice: Option<&'static str>,
 }
 
 /// The TUI's panes: see the module docs.
@@ -483,6 +485,9 @@ pub(crate) struct PaneHost {
     /// panes are being asked what they do.
     gone: HashSet<Page>,
     sweeping: HashSet<Page>,
+    /// What opening the project's saved layouts has to tell the user, until
+    /// the next poll takes it.
+    notice: Option<&'static str>,
     sweeps: (Sender<Swept>, Receiver<Swept>),
     /// When an exit closes its pane: [`panes::ExitRule`], whose quick-exit
     /// window a test shortens.
@@ -531,6 +536,7 @@ impl PaneHost {
             looks: mpsc::channel(),
             gone: HashSet::new(),
             sweeping: HashSet::new(),
+            notice: None,
             sweeps: mpsc::channel(),
             exit_rule: panes::ExitRule::default(),
             pump_turn: 0,
@@ -1051,7 +1057,8 @@ impl PaneHost {
     /// (catalog row 1); any other exit keeps the pane with its ended card
     /// (rows 2, 3). The rule is [`panes::ExitRule`]'s.
     pub fn poll(&mut self, now: Instant) -> Polled {
-        let mut out = Polled::default();
+        let mut out = Polled { notice: self.notice.take(), ..Polled::default() };
+        out.dirty |= out.notice.is_some();
         for s in self.sessions.values_mut() {
             out.dirty |= s.manager.poll();
             if s.bell_until.is_some_and(|t| now >= t) {
@@ -1745,13 +1752,16 @@ impl PaneHost {
     /// Open the project's saved layouts (at startup; a project switch does
     /// it too), from its `panes.json`. No page shows until the shell says
     /// which ([`Self::show_page`]). A missing or bad file is every page's
-    /// main pane alone; a bad one is kept as `panes.json.bad` and logged.
+    /// main pane alone; a bad one is kept as `panes.json.bad` and logged. A
+    /// newer Shelbi's file opens the same way but stays as it is, and the user
+    /// is told ([`Polled::notice`]).
     pub fn open(&mut self) {
         self.path = self.env.layout_path(&self.project);
         let mut loaded = self.path.as_ref().map(|path| store::load(path, Client::Tui)).unwrap_or_default();
         if let Some(problem) = loaded.problem.take() {
-            tracing::warn!(%problem, "some of the panes' saved layouts were set aside");
+            tracing::warn!(%problem, "some of the panes' saved layouts weren't used");
         }
+        self.notice = loaded.notice;
         self.page = None;
         self.away = loaded
             .pages

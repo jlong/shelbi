@@ -1483,6 +1483,27 @@ fn a_corrupt_layout_file_falls_back_to_one_pane() {
     assert!(r.st.panes.layout().pane(&id).is_some());
 }
 
+/// A `panes.json` from a newer Shelbi: one pane, the user told, and the file
+/// as it was, whatever is split meanwhile.
+#[test]
+fn a_newer_shelbis_layout_file_is_left_alone_and_the_user_is_told() {
+    let mut r = Rig::new(160, 40);
+    let path = r.layout_file();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let newer = br#"{"version":9,"tui":{}}"#;
+    std::fs::write(&path, newer).unwrap();
+    r.open();
+    assert_eq!(r.st.panes.layout().len(), 1);
+    r.until("the notice", |r| {
+        let toast = r.st.toast.current(Instant::now());
+        toast.is_some_and(|t| t.text == shelbi_app::panes::store::NEWER_NOTICE)
+    });
+    r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.quit();
+    assert_eq!(std::fs::read(&path).unwrap(), newer);
+    assert!(!shelbi_app::panes::store::bad_path(&path).exists());
+}
+
 /// A pane still choosing when the TUI quit comes back choosing, its menu a
 /// Return away.
 #[test]

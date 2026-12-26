@@ -211,8 +211,12 @@ fn quit(cx: &mut TestAppContext, h: Win) {
 
 /// The next launch, from `slot` as the app reads it.
 fn relaunch(cx: &mut TestAppContext, rig: &Rig, slot: window_state::Slot) -> Win {
-    let saved = serde_json::to_vec(&WindowSession { slots: vec![slot] }).unwrap();
-    let session: WindowSession = serde_json::from_slice(&saved).unwrap();
+    relaunch_from(cx, rig, serde_json::to_value(WindowSession { slots: vec![slot] }).unwrap())
+}
+
+/// The next launch, from the window file as `saved`.
+fn relaunch_from(cx: &mut TestAppContext, rig: &Rig, saved: serde_json::Value) -> Win {
+    let (session, _) = crate::window_state_read::read(&serde_json::to_vec(&saved).unwrap());
     let mut plan = launch_plan(Some(&session), None, None, &|_| true, &|_| WindowState::default());
     assert_eq!(plan.len(), 1);
     let w = plan.remove(0);
@@ -781,6 +785,29 @@ fn far_shell_tabs_come_back_on_their_machine_and_attach(cx: &mut TestAppContext)
     assert_eq!(tabs_of(cx, h), [FAR, back.as_str()]);
     assert!(read(cx, h, |w, _| w.machine == devbox() && w.shows(&back)));
     assert_eq!(label(cx, h, &back), "bash");
+    assert_eq!(rig.panes().names(), names, "attached, none started again");
+    rig.nothing_here();
+}
+
+/// A tab that doesn't read there: its shell is found where it runs.
+#[gpui::test]
+fn the_far_shells_of_a_tab_that_doesnt_read_are_attached_to_again(cx: &mut TestAppContext) {
+    let (rig, h) = setup(cx, "fz");
+    open_one(cx, h);
+    let names = rig.panes().names();
+    let mut saved = serde_json::to_value(WindowSession { slots: vec![slot(cx, h)] }).unwrap();
+    quit(cx, h);
+    let layout = &mut saved["slots"][0]["far_shell_tabs"][0]["layout"];
+    let pane = layout["focused"].as_str().unwrap().to_string();
+    layout["panes"][pane] = serde_json::json!({ "kind": "hologram" });
+
+    let h = relaunch_from(cx, &rig, saved);
+    settle(cx, "the shell", |cx| {
+        draw(cx, h);
+        let tabs = shell_tabs(cx, h);
+        tabs.len() == 1 && phases(cx, h, &tabs[0]) == [SessionPhase::Live]
+    });
+    assert!(read(cx, h, |w, _| w.machine == devbox()));
     assert_eq!(rig.panes().names(), names, "attached, none started again");
     rig.nothing_here();
 }

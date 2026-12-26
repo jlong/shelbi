@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 use shelbi_app::launch::shell::ShellSpec;
 use shelbi_app::panes::{LaunchKind, Layout, PaneContent, PaneId, PaneLaunch, TabKind};
+use shelbi_app::toast::Toast;
 
 use super::*;
 use crate::panes::set::{PaneMachine, PaneSet};
@@ -90,7 +91,11 @@ impl ShelbiWindow {
         let Some(path) = panes::env(cx).layout_path(self.project_handle.key()) else {
             return;
         };
-        let pages = pane_store::load(&path);
+        let loaded = pane_store::load(&path);
+        if let Some(notice) = loaded.notice {
+            self.show_toast(Some(Toast::info(notice)), cx);
+        }
+        let pages = loaded.pages;
         if pages.is_empty() {
             return;
         }

@@ -17,13 +17,12 @@
 //!   last was ([`outcome_in`], [`fresh_launch`]), so the tab comes back as
 //!   it was left.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use shelbi_app::panes::remote::FarProbe;
-use shelbi_app::panes::store::{self as layouts, Client, SavedLayout};
-use shelbi_app::panes::{self, LaunchKind, Layout, Page, PaneLaunch, TabKind};
+use shelbi_app::panes::store::{self as layouts, Client, Loaded, SavedLayout};
+use shelbi_app::panes::{self, LaunchKind, PaneLaunch, TabKind};
 use shelbi_app::session::pane::EXIT_WAIT;
 use shelbi_app::session::{PaneEnded, PaneProbe};
 
@@ -176,13 +175,14 @@ impl Ended {
 }
 
 /// The desktop's saved layouts of the project whose file is `path`, by page:
-/// none for a missing file or a bad one (kept as `panes.json.bad`, logged).
-pub fn load(path: &std::path::Path) -> BTreeMap<Page, Layout> {
+/// none for a missing file, a bad one (kept as `panes.json.bad`, logged) or a
+/// newer Shelbi's (left alone, with a notice for the user).
+pub fn load(path: &std::path::Path) -> Loaded {
     let loaded = layouts::load(path, Client::Desktop);
     if let Some(problem) = &loaded.problem {
-        tracing::warn!(%problem, "some of the panes' saved layouts were set aside");
+        tracing::warn!(%problem, "some of the panes' saved layouts weren't used");
     }
-    loaded.pages
+    loaded
 }
 
 impl PaneSet {
