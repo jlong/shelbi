@@ -201,6 +201,118 @@ fn exiting_the_shell_closes_its_tab(cx: &mut TestAppContext) {
     assert_eq!(windows(cx).len(), 1);
 }
 
+/// A shell that exits while the user is in something over its tab (the
+/// palette, Contact Us, a tab's name, Settings or a dialog there) leaves the
+/// keyboard to it: the tab closes once they are done (`pane-close-focus`).
+#[gpui::test]
+fn a_shell_exiting_under_something_in_use_closes_its_tab_after_it(cx: &mut TestAppContext) {
+    use crate::views::overlay::ActiveOverlay;
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    update(cx, h, |_, window, _| window.activate_window());
+    let palette = |cx: &mut TestAppContext| {
+        read(cx, h, |w, _| match &w.overlay {
+            Some(ActiveOverlay::Palette { palette, .. }) => Some(palette.query().to_string()),
+            _ => None,
+        })
+    };
+    let message = |cx: &mut TestAppContext| {
+        read(cx, h, |w, cx| {
+            let (name, email, text) = w.feedback()?.read(cx).inputs();
+            Some(format!("{}{}{}", name.read(cx).value(), email.read(cx).value(), text.read(cx).value()))
+        })
+    };
+    let settings = |cx: &mut TestAppContext| read(cx, h, |w, _| w.settings_alone().then(String::new));
+    let mut id = id;
+    for what in ["the palette", "Contact Us", "a name", "Settings"] {
+        age(cx, h, &id);
+        update(cx, h, |w, window, cx| match what {
+            "the palette" => w.open_palette(window, cx),
+            "Contact Us" => w.open_feedback(window, cx),
+            "a name" => w.begin_rename("beta", NamePlace::Tab, window, cx),
+            _ => w.open_settings(None, window, cx),
+        });
+        draw(cx, h);
+        let text = |cx: &mut TestAppContext| match what {
+            "the palette" => palette(cx),
+            "Contact Us" => message(cx),
+            "a name" => editing(cx, h),
+            _ => settings(cx),
+        };
+        keys(cx, h, "x");
+        let before = text(cx).unwrap_or_else(|| panic!("{what} is open"));
+        shells.panes.take_typed();
+        shells.exit();
+        cx.run_until_parked();
+        draw(cx, h);
+        draw(cx, h);
+        keys(cx, h, "x");
+        let typed = if what == "Settings" { String::new() } else { format!("{before}x") };
+        assert_eq!(text(cx), Some(typed), "{what} keeps the keyboard");
+        assert_eq!(shells.panes.take_typed(), []);
+        assert_eq!(tabs_of(cx, h), ["alpha", "beta", id.as_str()], "{what}: the tab waits");
+        assert!(read(cx, h, |w, _| w.saved_shell_tabs().is_empty()), "{what}: nothing to bring back");
+        update(cx, h, |w, window, cx| match what {
+            "the palette" => w.close_overlay(window, cx),
+            "Contact Us" => w.dismiss_dialog(cx),
+            "a name" => w.cancel_rename(window, cx),
+            _ => w.leave_settings(window, cx),
+        });
+        draw(cx, h);
+        draw(cx, h);
+        assert_eq!(tabs_of(cx, h), ["alpha", "beta"], "{what} closed: so does the tab");
+        assert_eq!(shown(cx, h), "beta", "{what}: its neighbor shows");
+        // The next round's shell.
+        click(cx, h, "tab-plus");
+        click(cx, h, "launch-open-shell");
+        id = tabs_of(cx, h).into_iter().find(|t| is_shell_tab(t)).expect("a shell's tab");
+    }
+}
+
+/// The Tailscale SSH dialog, over Settings over a shell's tab, whose shell
+/// exits: the dialog stays, with the keyboard.
+#[gpui::test]
+fn a_shell_exiting_under_the_ssh_dialog_leaves_it_the_keyboard(cx: &mut TestAppContext) {
+    use shelbi_app::settings::tailscale::{Reading, Tailscale};
+    use shelbi_app::settings::tailscale_ssh::test_support::{machine, FakeSsh};
+    use shelbi_app::settings::tailscale_ssh::{Offers, Turn};
+    let (f, shells) = setup(cx);
+    cx.update(|cx| {
+        cx.set_global(TerminalSettings::default());
+        cx.set_global(crate::platform::launch::StagedSsh(Arc::new(FakeSsh::default())));
+    });
+    let (h, id) = with_shell(cx, &f);
+    age(cx, h, &id);
+    update(cx, h, |w, window, cx| w.open_settings(Some(SettingsPage::General), window, cx));
+    draw(cx, h);
+    update(cx, h, |w, window, cx| {
+        let Route::Settings(view) = &w.route else { panic!("Settings is open") };
+        view.clone().update(cx, |v, cx| {
+            let machines = vec![machine("ohmacky", Offers::No)];
+            let again = std::time::Duration::from_secs(20);
+            v.tailscale_read(Some(Reading { found: Tailscale::Running, machines, again }), cx);
+            v.ask_ssh("n-ohmacky", Turn::On, window, cx);
+        });
+    });
+    draw(cx, h);
+    let focus = update(cx, h, |w, window, cx| {
+        assert!(w.ssh_dialog(cx).is_some(), "the dialog is open");
+        window.focused(cx)
+    });
+    shells.exit();
+    cx.run_until_parked();
+    draw(cx, h);
+    draw(cx, h);
+    assert!(read(cx, h, |w, cx| w.ssh_dialog(cx).is_some()), "it stays");
+    assert_eq!(update(cx, h, |_, window, cx| window.focused(cx)), focus, "with the keyboard");
+    keys(cx, h, "escape");
+    assert!(read(cx, h, |w, cx| w.ssh_dialog(cx).is_none()), "its Esc reaches it");
+    update(cx, h, |w, window, cx| w.leave_settings(window, cx));
+    draw(cx, h);
+    draw(cx, h);
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta"]);
+}
+
 #[gpui::test]
 fn a_shell_exiting_behind_another_tab_closes_it_too(cx: &mut TestAppContext) {
     let (f, shells) = setup(cx);

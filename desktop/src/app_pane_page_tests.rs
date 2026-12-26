@@ -23,6 +23,11 @@ mod changelog_video;
 #[path = "app_pane_header_tests.rs"]
 mod headers;
 
+/// The keyboard as a pane ends, fails or comes up by itself
+/// (`pane-close-focus`).
+#[path = "app_pane_close_tests.rs"]
+mod close_focus;
+
 type Win = WindowHandle<ShelbiWindow>;
 
 /// A window on alpha whose commands run (the window tests' tap only records

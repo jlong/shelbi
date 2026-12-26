@@ -254,6 +254,7 @@ impl ShelbiWindow {
             return;
         };
         let workspace = if self.chooser { None } else { self.main_pane_workspace(cx) };
+        let asked_in = self.client.focus();
         let Some(set) = self.ensure_shown_panes(cx) else {
             if !self.chooser {
                 self.show_toast(Some(Toast::info("This tab's machine isn't connected yet.")), cx);
@@ -328,7 +329,7 @@ impl ShelbiWindow {
         });
         cx.spawn_in(window, async move |this, cx| {
             let start = work.await;
-            this.update_in(cx, |this, window, cx| this.finish_split(&at, how, start, window, cx)).ok();
+            this.update_in(cx, |this, window, cx| this.finish_split(&at, how, asked_in, start, window, cx)).ok();
         })
         .detach();
     }
@@ -349,6 +350,7 @@ impl ShelbiWindow {
         &mut self,
         at: &PaneHome,
         how: SplitDir,
+        asked_in: Focus,
         start: Result<SplitStart, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -375,27 +377,35 @@ impl ShelbiWindow {
         set.facts = Some(facts);
         // The split area is measured on the frame after the split was asked
         // for (a tab of one pane draws its view bare): until then it waits.
-        set.split_waiting = Some(WaitingSplit { how, dir, run });
+        set.split_waiting = Some(WaitingSplit { how, dir, run, asked_in });
         cx.notify();
         self.run_waiting_split(window, cx);
     }
 
     /// Carry out the shown page's split that waits for the split area's
-    /// bounds, once a frame has measured them (each frame asks).
+    /// bounds, once a frame has measured them (each frame asks). The new pane
+    /// takes the keyboard, and its load menu opens, unless the user has been
+    /// to something else since they asked: then it waits there, its menu a
+    /// press or Return away.
     pub(crate) fn run_waiting_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.pane_home() else {
             return;
         };
         let beside = self.pane_ids_beside(&at);
+        let free = self.main_may_take_keys(window, cx);
+        // Still in the sidebar it was asked from is nowhere else.
+        let in_sidebar = self.client.focus() == Focus::Sidebar && !self.keys_in_use(window, cx);
+        let menu_up = self.pane_menu.is_open() || self.image_menu.is_some();
         let Some(set) = self.panes_of(&at) else {
             return;
         };
         let Some(area) = set.area_rect() else {
             return;
         };
-        let Some(WaitingSplit { how, dir, run }) = set.split_waiting.take() else {
+        let Some(WaitingSplit { how, dir, run, asked_in }) = set.split_waiting.take() else {
             return;
         };
+        let take_keys = !menu_up && (free || (in_sidebar && asked_in == Focus::Sidebar));
         let at = &at;
         let metrics = set.metrics;
         let sessions: Vec<PaneId> = set.sessions.keys().cloned().collect();
@@ -410,7 +420,8 @@ impl ShelbiWindow {
                 set.close_confirm = None;
                 set.choosing.insert(id.clone(), cx.focus_handle());
                 match run {
-                    Some(kind) => self.load_into(at, &id, kind, window, cx),
+                    Some(kind) => self.load_into(at, &id, kind, take_keys, window, cx),
+                    None if !take_keys => {}
                     None => {
                         self.client.focus_main();
                         self.focus_main_view(window, cx);
@@ -464,11 +475,20 @@ impl ShelbiWindow {
         let Some(id) = set.menu_for.take() else {
             return;
         };
-        self.load_into(&at, &id, kind, window, cx);
+        self.load_into(&at, &id, kind, true, window, cx);
     }
 
-    /// Pane `id`, still choosing, runs `kind`, and takes the keyboard.
-    fn load_into(&mut self, at: &PaneHome, id: &PaneId, kind: LaunchKind, window: &mut Window, cx: &mut Context<Self>) {
+    /// Pane `id`, still choosing, runs `kind`, and with `take_keys` takes the
+    /// keyboard.
+    fn load_into(
+        &mut self,
+        at: &PaneHome,
+        id: &PaneId,
+        kind: LaunchKind,
+        take_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(set) = self.panes_of(at) else {
             return;
         };
@@ -479,8 +499,10 @@ impl ShelbiWindow {
         // pane takes focus, and this one stays choosing (catalog row 25).
         if let Some(other) = set.shown.pane_of(&set.session_name(id)).filter(|o| *o != id).cloned() {
             set.layout.focus_pane(&other);
-            self.client.focus_main();
-            self.focus_main_view(window, cx);
+            if take_keys {
+                self.client.focus_main();
+                self.focus_main_view(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -490,8 +512,10 @@ impl ShelbiWindow {
         }
         set.choosing.remove(id);
         self.start_pane(at, id, launch, true, None, window, cx);
-        self.client.focus_main();
-        self.focus_main_view(window, cx);
+        if take_keys {
+            self.client.focus_main();
+            self.focus_main_view(window, cx);
+        }
         cx.notify();
     }
 
@@ -639,7 +663,6 @@ impl ShelbiWindow {
     /// (catalog row 1); anything else keeps it, with an ended card (rows 2
     /// and 3). The rule is [`shelbi_app::panes::ExitRule`]'s.
     fn pane_ended(&mut self, at: &PaneHome, id: &PaneId, exit: PaneExit, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.pane_home_shown(at);
         let Some(set) = self.panes.get_mut(at) else {
             return;
         };
@@ -652,7 +675,7 @@ impl ShelbiWindow {
             cx.background_executor().now().saturating_duration_since(session.started),
         );
         if closes {
-            self.pane_close(at, id, window, cx);
+            self.pane_closes(at, id, window, cx);
             return;
         }
         session.ended = Some(Ended {
@@ -663,7 +686,7 @@ impl ShelbiWindow {
         });
         set.shown.release(id);
         // The card takes the keyboard where the terminal had it.
-        if shown && set.layout.focused() == id && self.client.focus() == Focus::Main && self.overlay.is_none() {
+        if self.pane_may_take_keys(at, id, window, cx) {
             self.focus_main_view(window, cx);
         }
         cx.notify();
@@ -717,7 +740,7 @@ impl ShelbiWindow {
             // Gone: closes, or its card says how it ended.
             Restored::Gone(_) => match outcome(&launch, restored) {
                 Outcome::Close => {
-                    self.pane_close(at, id, window, cx);
+                    self.pane_closes(at, id, window, cx);
                     return;
                 }
                 Outcome::Card(ended) => ended,
@@ -726,15 +749,11 @@ impl ShelbiWindow {
             // Running, but it wouldn't take the attach; or the look failed.
             Restored::Live | Restored::Unreachable | Restored::Failed(_) => Ended::cant_attach(why),
         };
-        let shown = self.pane_home_shown(at);
-        let Some(set) = self.panes.get_mut(at) else {
-            return;
-        };
-        let Some(session) = set.sessions.get_mut(id) else {
+        let Some(session) = self.panes.get_mut(at).and_then(|set| set.sessions.get_mut(id)) else {
             return;
         };
         session.ended = Some(ended);
-        if shown && set.layout.focused() == id && self.client.focus() == Focus::Main && self.overlay.is_none() {
+        if self.pane_may_take_keys(at, id, window, cx) {
             self.focus_main_view(window, cx);
         }
         self.sync_shell_ends(window, cx);
@@ -838,11 +857,54 @@ impl ShelbiWindow {
         Some(shelbi_app::panes::launch::describe(&s.launch, &home))
     }
 
-    /// Close pane `id`, ending its session; focus goes to the pane focused
-    /// before it. The main pane never closes (catalog row 27). A shell
-    /// tab's last pane closes its tab.
+    /// The user closes pane `id`: the keyboard goes to the pane focused
+    /// before it.
     pub(crate) fn pane_close(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.pane_home_shown(at);
+        let take_keys = self.pane_home_shown(at);
+        self.remove_pane(at, id, take_keys, window, cx);
+    }
+
+    /// Pane `id` closes by itself (its shell exited): the keyboard goes to
+    /// the pane focused before it only if this one had it. The last pane of
+    /// the shell tab that shows takes the tab and all over it along, so it
+    /// waits until nothing there is in use
+    /// ([`Self::close_waiting_shell_tabs`]). The tab's own name being edited
+    /// is no reason to wait: it goes with the tab.
+    pub(crate) fn pane_closes(&mut self, at: &PaneHome, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.panes.get(at).is_some_and(|set| set.is_shell_tab() && set.layout.len() == 1);
+        if last && self.shows(&at.tab) && !self.renames(&at.tab) && !self.main_may_take_keys(window, cx) {
+            if let Some(set) = self.panes.get_mut(at) {
+                set.closes = Some(id.clone());
+            }
+            cx.notify();
+            return;
+        }
+        let take_keys = self.pane_may_take_keys(at, id, window, cx);
+        self.remove_pane(at, id, take_keys, window, cx);
+    }
+
+    /// The shell tabs whose last pane waited to close ([`Self::pane_closes`])
+    /// and needn't any more: nothing over them is in use, or another tab
+    /// shows.
+    pub(crate) fn waiting_shell_tabs(&self, window: &Window, cx: &App) -> Vec<(PaneHome, PaneId)> {
+        let waiting = self.panes.iter().filter_map(|(at, set)| Some((at.clone(), set.closes.clone()?)));
+        waiting.filter(|(at, _)| !self.shows(&at.tab) || self.main_may_take_keys(window, cx)).collect()
+    }
+
+    /// Close [`Self::waiting_shell_tabs`].
+    pub(crate) fn close_waiting_shell_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (at, id) in self.waiting_shell_tabs(window, cx) {
+            if let Some(set) = self.panes.get_mut(&at) {
+                set.closes = None;
+            }
+            self.pane_closes(&at, &id, window, cx);
+        }
+    }
+
+    /// Close pane `id`, ending its session; focus goes to the pane focused
+    /// before it, and with `take_keys` so does the keyboard. The main pane
+    /// never closes (catalog row 27). A shell tab's last pane closes its tab.
+    fn remove_pane(&mut self, at: &PaneHome, id: &PaneId, take_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(set) = self.panes.get_mut(at) else {
             return;
         };
@@ -876,7 +938,7 @@ impl ShelbiWindow {
         if shell_tab {
             self.sync_shell_ends(window, cx);
         }
-        if shown {
+        if take_keys {
             self.client.focus_main();
             self.focus_main_view(window, cx);
         }
@@ -884,6 +946,55 @@ impl ShelbiWindow {
     }
 
     // ----- focus -----------------------------------------------------------------
+
+    /// Whether something other than the main area has the keyboard, whichever
+    /// region is focused under it: an overlay, a dialog, Settings, a menu, a
+    /// name being edited, a page's provider panel.
+    pub(crate) fn keys_in_use(&self, window: &Window, cx: &App) -> bool {
+        self.overlay.is_some()
+            || self.modal_open()
+            || matches!(self.route, Route::Settings(_))
+            || self.tab_menu.is_open()
+            || self.switcher.is_open()
+            || self.renaming()
+            || [&self.orch_switch, &self.worker_switch].into_iter().flatten().any(|p| p.read(cx).has_keys(window, cx))
+    }
+
+    /// Whether the main area may take the keyboard now. Whatever finishes on
+    /// its own (a pane ending, failing to attach or coming back, a split's
+    /// load menu) asks this before it moves the keyboard; what the user does
+    /// to a pane moves it regardless.
+    pub(crate) fn main_may_take_keys(&self, window: &Window, cx: &App) -> bool {
+        self.client.focus() == Focus::Main && !self.keys_in_use(window, cx)
+    }
+
+    /// Whether pane `id`, which changed by itself, may take or hand on the
+    /// keyboard: it is the shown page's focused pane, and
+    /// [`Self::main_may_take_keys`].
+    pub(crate) fn pane_may_take_keys(&self, at: &PaneHome, id: &PaneId, window: &Window, cx: &App) -> bool {
+        self.pane_home_shown(at)
+            && self.panes.get(at).is_some_and(|set| set.layout.focused() == id)
+            && self.main_may_take_keys(window, cx)
+    }
+
+    /// What had the keyboard for a while closed: it goes back to `before`.
+    /// When that is gone, or the focus has moved to another pane meanwhile
+    /// (its own closed, a split was made), it goes to its region.
+    pub(crate) fn give_keys_back(&mut self, before: Option<gpui::FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        let in_main = self.client.focus() == Focus::Main;
+        let pane = self.focused_pane_target(cx).filter(|_| in_main);
+        let stands = |f: &gpui::FocusHandle| {
+            // The switcher's button is in the tab bar, beside the element the
+            // window's own focus is on.
+            *f == self.switcher_focus
+                || pane.as_ref().map_or(self.focus_handle.contains(f, window), |pane| pane.contains(f, window))
+        };
+        match before.filter(stands) {
+            Some(before) => before.focus(window, cx),
+            None if in_main => self.focus_main_view(window, cx),
+            None => self.focus_handle.focus(window, cx),
+        }
+    }
 
     /// The keyboard target of the shown page's focused pane, when that isn't
     /// the main pane (whose view [`Self::focus_main_view`] picks as before).
@@ -952,12 +1063,7 @@ impl ShelbiWindow {
     /// (a pane that closed took focus with it, say), as
     /// [`Self::keep_shell_keys`] does for a shell's tab.
     pub(crate) fn keep_pane_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some()
-            || self.tab_menu.is_open()
-            || self.switcher.is_open()
-            || self.modal_open()
-            || self.client.focus() != Focus::Main
-        {
+        if !self.main_may_take_keys(window, cx) {
             return;
         }
         if !window.focused(cx).is_none_or(|f| f == self.focus_handle) {

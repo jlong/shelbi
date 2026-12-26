@@ -229,6 +229,11 @@ impl SwitchPanel {
         &mut self.state
     }
 
+    /// Whether the open panel, or a field in it, has the keyboard.
+    pub fn has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.state.is_open() && self.focus.contains_focused(window, cx)
+    }
+
     /// Open the panel (the header's button, the palette), the keyboard on it.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.is_open() {

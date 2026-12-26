@@ -2872,9 +2872,7 @@ impl ShelbiWindow {
         self.switcher.close((self.clock)());
         let before = self.switcher.focus_before.take();
         if give_back {
-            if let Some(before) = before {
-                before.focus(window, cx);
-            }
+            self.give_keys_back(before, window, cx);
         }
         cx.notify();
     }
@@ -6044,8 +6042,8 @@ impl ShelbiWindow {
             dialog
         });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &NewTaskEvent, window, cx| {
-            if let Some((_, _, Some(restore))) = this.new_task.take() {
-                window.focus(&restore, cx);
+            if let Some((_, _, restore)) = this.new_task.take() {
+                this.give_keys_back(restore, window, cx);
             }
             if let NewTaskEvent::Created(message) = event {
                 // The board reads again now (the daemon's change note would
@@ -6101,8 +6099,8 @@ impl ShelbiWindow {
         });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &ConnectEvent, window, cx| match event {
             ConnectEvent::Closed(session) => {
-                if let Some((_, _, Some(restore))) = this.connect.take() {
-                    window.focus(&restore, cx);
+                if let Some((_, _, restore)) = this.connect.take() {
+                    this.give_keys_back(restore, window, cx);
                 }
                 if let Some(s) = session {
                     this.flash(format!("Connected to {} on {}.", s.display_label(), s.host), cx);
@@ -6161,8 +6159,8 @@ impl ShelbiWindow {
 
     /// Contact Us closed: drop it and give the keyboard back to where it was.
     fn close_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, _, Some(restore))) = self.feedback.take() {
-            window.focus(&restore, cx);
+        if let Some((_, _, restore)) = self.feedback.take() {
+            self.give_keys_back(restore, window, cx);
         }
         cx.notify();
     }
@@ -10711,6 +10709,11 @@ impl ShelbiWindow {
             window.defer(cx, move |window, cx| {
                 this.update(cx, |this, cx| this.drop_orphan_rename(window, cx)).ok();
             });
+        }
+        // A shell tab whose shell exited under something in use closes once
+        // that is done with.
+        if !self.waiting_shell_tabs(window, cx).is_empty() {
+            cx.defer_in(window, |this, window, cx| this.close_waiting_shell_tabs(window, cx));
         }
         // A switch (or a new window): this frame paints the project's
         // sidebar; the next builds its main view and attaches its sessions.
