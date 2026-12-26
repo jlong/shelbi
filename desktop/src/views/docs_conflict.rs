@@ -31,6 +31,7 @@ use shelbi_app::docs_tree_edit as edit;
 
 use super::DocsView;
 use crate::assets::{heroicon, icons};
+use crate::panes::header::{self, PaneHeader};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -78,7 +79,7 @@ impl DocsView {
     /// document is saved first, so it's ours.
     pub fn inspect(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_save(window, cx);
-        self.doc_menu = None;
+        self.history = None;
         self.conflict = Some(ConflictPane {
             path: path.to_string(),
             inspector: None,
@@ -306,7 +307,7 @@ impl DocsView {
             .flex_col()
             .size_full()
             .min_h_0()
-            .child(self.render_conflict_toolbar(pane, ins, theme, cx))
+            .child(self.render_conflict_header(pane, ins, theme, cx))
             .child(
                 div()
                     .flex()
@@ -330,7 +331,7 @@ impl DocsView {
             .into_any_element()
     }
 
-    fn render_conflict_toolbar(
+    fn render_conflict_header(
         &self,
         pane: &ConflictPane,
         ins: Option<&Inspector>,
@@ -339,26 +340,6 @@ impl DocsView {
     ) -> AnyElement {
         let mut crumbs = vec!["Resolve".to_string()];
         crumbs.extend(edit::breadcrumb(self.tree.nodes(), &pane.path));
-        let last = crumbs.len() - 1;
-        let crumb_row = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(6.0))
-            .overflow_hidden()
-            .children(crumbs.into_iter().enumerate().flat_map(|(i, c)| {
-                let sep = (i > 0).then(|| div().flex_none().text_color(theme.muted).child("›").into_any_element());
-                let label = div()
-                    .min_w_0()
-                    .truncate()
-                    .when(i < last, |d| d.flex_none())
-                    .text_color(if i == last { theme.text_loud } else { theme.muted })
-                    .child(c)
-                    .into_any_element();
-                sep.into_iter().chain([label])
-            }));
         let progress = match (ins, pane.applying) {
             (_, true) => "Applying…".to_string(),
             (Some(ins), false) => ins.progress(),
@@ -382,35 +363,16 @@ impl DocsView {
             style::disabled_button("docs-conflict-apply", "Apply", ButtonKind::Primary, ButtonSize::XSmall, theme)
                 .tooltip(style::tooltip("Choose a side for every change first"))
         };
-        div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .h(px(44.0))
-            .pl(px(24.0))
-            .pr(px(12.0))
-            .border_b_1()
-            .border_color(theme.divider)
-            .type_style(Type::Base)
-            .child(crumb_row)
-            .child(
-                div()
-                    .debug_selector(|| "docs-conflict-progress".into())
-                    .flex_none()
-                    .type_style(Type::Small)
-                    .text_color(theme.muted)
-                    .child(progress),
-            )
-            .child(all("docs-conflict-all-ours", "Use all ours", Side::Ours))
-            .child(all("docs-conflict-all-theirs", "Use all theirs", Side::Theirs))
-            .child(
+        PaneHeader::drawn(icons::BOOK_OPEN, super::doc::breadcrumb(crumbs, theme))
+            .right(header::note("docs-conflict-progress", progress, theme).type_style(Type::Small))
+            .right(all("docs-conflict-all-ours", "Use all ours", Side::Ours))
+            .right(all("docs-conflict-all-theirs", "Use all theirs", Side::Theirs))
+            .right(
                 style::button("docs-conflict-cancel", "Cancel", ButtonKind::Secondary, ButtonSize::XSmall, false, theme)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_conflict(cx))),
             )
-            .child(apply)
-            .into_any_element()
+            .right(apply)
+            .render(theme, cx)
     }
 
     fn render_hunks(&self, ins: &Inspector, scroll: &ScrollHandle, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {

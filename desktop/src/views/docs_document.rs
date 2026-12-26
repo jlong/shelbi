@@ -1,4 +1,4 @@
-//! The Documentation's open document (`docs-desktop-document`): the main area's toolbar,
+//! The Documentation's open document (`docs-desktop-document`): the main area's header,
 //! the in-place editor, and its saves through the hub.
 //!
 //! ```text
@@ -27,7 +27,7 @@
 //! changed-elsewhere bar (Reload / Keep mine), saving nothing until it's
 //! answered.
 //!
-//! The toolbar: the breadcrumb (folders › the document's title), "Updated
+//! The header: the breadcrumb (folders › the document's title), "Updated
 //! by you / an agent / <git author> · 2m ago" (the document's last commit,
 //! whose `Shelbi-By` trailer says who, or a change seen since), and ⋯ with
 //! Open in Editor (this machine's file, in the user's editor), Copy Path
@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, MouseButton, MouseDownEvent,
-    ScrollHandle, SharedString, Subscription, Window,
+    ScrollHandle, Subscription, Window,
 };
 use shelbi_app::docs::{Author, DocsCommit, DocsReply, DocsRequest, SaveKind};
 use shelbi_app::docs_sub::DocsMove;
@@ -48,10 +48,11 @@ use shelbi_app::docs_tree_edit as edit;
 use super::DocsView;
 use crate::views::doc_editor::layout::Field as DocField;
 use crate::views::doc_editor::{DocEditor, DocEvent};
-use crate::views::{external_edit, sidebar, tab_bar};
+use crate::views::{external_edit, tab_bar};
 use crate::assets::{heroicon, icons};
 use crate::elements::placed::placed;
 use crate::elements::terminal::settings::TerminalSettings;
+use crate::panes::header::{self, MenuEntry, PaneHeader};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Headings, Type, Typography};
 use crate::theme::Theme;
 use crate::window_state::DocsKeys;
@@ -60,7 +61,7 @@ use crate::window_state::DocsKeys;
 /// ([`TerminalSettings::font_size`]), so the Documentation reads at the size of the
 /// panes beside it. Code and the room between blocks scale from it
 /// ([`DocEditor::set_body_size`]); headings keep the document scale's sizes
-/// ([`Headings::Document`]), and the toolbar and bars the UI's.
+/// ([`Headings::Document`]), and the header and bars the UI's.
 pub fn body_size(cx: &App) -> f32 {
     TerminalSettings::current(cx).font_size
 }
@@ -71,8 +72,6 @@ pub const BODY_LINE_HEIGHT: f32 = 1.4;
 
 /// How many commits Show History lists.
 pub const HISTORY_LIMIT: usize = 30;
-/// The document menu's width.
-const MENU_W: f32 = 220.0;
 /// The history list's width.
 const HISTORY_W: f32 = 360.0;
 /// The document column's widest at the UI's base size ([`Type::Base`]).
@@ -101,15 +100,10 @@ pub(super) struct DocPane {
     _sub: Subscription,
 }
 
-/// The toolbar's ⋯: its actions, or the history they opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DocMenu {
-    Actions,
-    /// Show History: the document's commits, newest first, once read.
-    History(Option<Result<Vec<DocsCommit>, String>>),
-}
+/// Show History's list: the document's commits, newest first, once read.
+pub type History = Option<Result<Vec<DocsCommit>, String>>;
 
-/// What the document menu offers.
+/// The document's own rows of its header's ⋮ menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocAction {
     OpenInEditor,
@@ -146,7 +140,7 @@ impl DocsView {
         self.doc = None;
         self.pane = None;
         self.updated = None;
-        self.doc_menu = None;
+        self.history = None;
         self.save_timer = None;
     }
 
@@ -430,20 +424,14 @@ impl DocsView {
 
     // --- the document menu ---------------------------------------------------
 
-    pub fn open_doc_menu(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        self.doc_menu_anchor.set(Some(gpui::Bounds::new(at, gpui::Size::default())));
-        self.doc_menu = Some(DocMenu::Actions);
-        cx.notify();
-    }
-
-    pub fn close_doc_menu(&mut self, cx: &mut Context<Self>) {
-        self.doc_menu = None;
+    pub fn close_history(&mut self, cx: &mut Context<Self>) {
+        self.history = None;
         cx.notify();
     }
 
     #[cfg(test)]
-    pub fn doc_menu(&self) -> Option<&DocMenu> {
-        self.doc_menu.as_ref()
+    pub fn history(&self) -> Option<&History> {
+        self.history.as_ref()
     }
 
     /// Why `action` can't run, or `None` when it can.
@@ -456,12 +444,10 @@ impl DocsView {
 
     pub fn doc_action(&mut self, action: DocAction, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.open.clone() else {
-            self.doc_menu = None;
             return;
         };
         match action {
             DocAction::OpenInEditor => {
-                self.doc_menu = None;
                 // What's typed goes to the file first, which a new title
                 // renames; the editor's saves come back through the hub's
                 // watcher.
@@ -472,24 +458,23 @@ impl DocsView {
                 }
             }
             DocAction::CopyPath => {
-                self.doc_menu = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(path));
             }
             DocAction::ShowHistory => {
-                self.doc_menu = Some(DocMenu::History(None));
+                self.history = Some(None);
                 let req = DocsRequest::Log {
                     path: Some(path.clone()),
                     limit: HISTORY_LIMIT,
                 };
                 self.request(req, window, cx, move |this, reply, _, _| {
-                    if this.open.as_deref() != Some(path.as_str()) || !matches!(this.doc_menu, Some(DocMenu::History(_))) {
+                    if this.open.as_deref() != Some(path.as_str()) || this.history.is_none() {
                         return;
                     }
-                    this.doc_menu = Some(DocMenu::History(Some(match reply {
+                    this.history = Some(Some(match reply {
                         DocsReply::Log(commits) => Ok(commits),
                         DocsReply::Failed(f) => Err(f.message),
                         other => Err(format!("the hub answered {other:?}")),
-                    })));
+                    }));
                 });
             }
         }
@@ -531,14 +516,14 @@ impl DocsView {
         self.pane.as_ref().is_some_and(|p| p.sync.changed_elsewhere())
     }
 
-    /// The toolbar's "Updated by …" line at `now`.
+    /// The header's "Updated by …" line at `now`.
     pub fn updated_line(&self, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
         self.updated.as_ref().map(|u| u.line(now))
     }
 
     // --- rendering -------------------------------------------------------------
 
-    /// The open document: its toolbar, the changed-elsewhere bar, the
+    /// The open document: its header, the changed-elsewhere bar, the
     /// editor.
     pub(super) fn render_doc(&self, path: String, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let body = match (&self.doc, &self.pane) {
@@ -594,38 +579,17 @@ impl DocsView {
             .flex_col()
             .size_full()
             .min_h_0()
-            .child(self.render_toolbar(&path, theme, cx))
+            .child(self.render_doc_header(&path, theme, cx))
             .children(self.render_held_bar(&path, theme, cx))
             .children(self.render_elsewhere(theme, cx))
             .child(body)
-            .children(self.render_doc_menu(cx))
+            .children(self.render_history(cx))
             .into_any_element()
     }
 
     /// The breadcrumb, who last changed it, and ⋯.
-    fn render_toolbar(&self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let crumbs = edit::breadcrumb(self.tree.nodes(), path);
-        let last = crumbs.len().saturating_sub(1);
-        let crumb_row = div()
-            .debug_selector(|| "docs-breadcrumb".into())
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(6.0))
-            .overflow_hidden()
-            .children(crumbs.into_iter().enumerate().flat_map(|(i, c)| {
-                let sep = (i > 0).then(|| div().flex_none().text_color(theme.muted).child("›").into_any_element());
-                let label = div()
-                    .min_w_0()
-                    .truncate()
-                    .when(i < last, |d| d.flex_none())
-                    .text_color(if i == last { theme.text_loud } else { theme.muted })
-                    .child(c)
-                    .into_any_element();
-                sep.into_iter().chain([label])
-            }));
+    fn render_doc_header(&self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let crumbs = breadcrumb(edit::breadcrumb(self.tree.nodes(), path), theme);
         let error = self.pane.as_ref().and_then(|p| p.sync.error()).map(str::to_string);
         let saving = self.pane.as_ref().is_some_and(|p| p.sync.is_saving());
         let line = match (error, self.updated_line(chrono::Utc::now())) {
@@ -634,36 +598,30 @@ impl DocsView {
             (None, Some(u)) => Some((u, theme.muted)),
             (None, None) => None,
         };
-        let updated = line.map(|(text, color)| {
-            div()
-                .debug_selector(|| "docs-doc-updated".into())
-                .flex_none()
-                .max_w(px(320.0))
-                .truncate()
-                .type_style(Type::Small)
-                .text_color(color)
-                .child(text)
-        });
-        let more = sidebar::toolbar_button("docs-doc-more", heroicon(icons::ELLIPSIS_VERTICAL), theme)
-            .tooltip(style::tooltip("More"))
-            .on_click(cx.listener(|this, e: &ClickEvent, _, cx| this.open_doc_menu(e.position(), cx)));
-        div()
-            .debug_selector(|| "docs-doc-toolbar".into())
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(12.0))
-            .h(px(44.0))
-            .pl(px(24.0))
-            .pr(px(12.0))
-            .border_b_1()
-            .border_color(theme.divider)
-            .type_style(Type::Base)
-            .child(crumb_row)
-            .children(updated)
-            .child(more)
-            .into_any_element()
+        let mut head = PaneHeader::drawn(icons::BOOK_OPEN, crumbs).items(self.doc_items(cx)).anchor(&self.history_anchor);
+        if let Some((text, color)) = line {
+            head = head.right(
+                header::note("docs-doc-updated", text, theme).max_w(px(320.0)).type_style(Type::Small).text_color(color),
+            );
+        }
+        head.render(theme, cx)
+    }
+
+    /// The document's own rows of its ⋮ menu.
+    pub(super) fn doc_items(&self, cx: &Context<Self>) -> Vec<MenuEntry> {
+        DocAction::ALL
+            .into_iter()
+            .filter(|&action| action != DocAction::ShowHistory || self.in_git())
+            .map(|action| {
+                MenuEntry::on_view(
+                    format!("docs-doc-menu-{}", action.slug()),
+                    action.label(),
+                    cx,
+                    move |this: &mut Self, window, cx| this.doc_action(action, window, cx),
+                )
+                .refused(self.doc_action_refusal(action))
+            })
+            .collect()
     }
 
     /// "Changed elsewhere": the hub's text changed under unsaved edits.
@@ -709,91 +667,94 @@ impl DocsView {
         )
     }
 
-    /// ⋯'s menu, or the history it opened.
-    fn render_doc_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.doc_menu.as_ref()?;
+    /// Show History's list, under the ⋮ it was chosen from.
+    fn render_history(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let commits = self.history.as_ref()?;
         let theme = Theme::of(cx).opaque();
-        let panel = match menu {
-            DocMenu::Actions => {
-                let items: Vec<AnyElement> = DocAction::ALL
-                    .into_iter()
-                    .filter(|&action| action != DocAction::ShowHistory || self.in_git())
-                    .map(|action| {
-                        let id = SharedString::from(format!("docs-doc-menu-{}", action.slug()));
-                        let base = match self.doc_action_refusal(action) {
-                            Some(why) => style::disabled_menu_item(id, &theme).tooltip(style::tooltip(why)),
-                            None => style::menu_item(id, false, &theme).on_click(cx.listener(
-                                move |this, _: &ClickEvent, window, cx| this.doc_action(action, window, cx),
-                            )),
-                        };
-                        base.child(div().flex_1().min_w_0().truncate().child(action.label())).into_any_element()
-                    })
-                    .collect();
-                style::menu_panel("docs-doc-menu", MENU_W, &theme).children(items)
-            }
-            DocMenu::History(commits) => {
-                let now = chrono::Utc::now();
-                let rows: Vec<AnyElement> = match commits {
-                    None => vec![history_note("Reading the history…", &theme)],
-                    Some(Err(e)) => vec![history_note(&format!("Couldn't read the history: {e}"), &theme)],
-                    Some(Ok(c)) if c.is_empty() => vec![history_note("Not committed yet.", &theme)],
-                    Some(Ok(c)) => c
-                        .iter()
-                        .map(|commit| {
-                            let who = Updated::of_commit(commit)
-                                .map(|u| u.line(now).trim_start_matches("Updated by ").to_string())
-                                .unwrap_or_else(|| commit.author.clone());
-                            let short: String = commit.sha.chars().take(7).collect();
-                            div()
-                                .debug_selector(|| "docs-history-row".into())
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .child(
-                                    div()
-                                        .type_style(Type::Small)
-                                        .text_color(theme.foreground)
-                                        .truncate()
-                                        .child(commit.subject.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .type_style(Type::XSmall)
-                                        .text_color(theme.muted)
-                                        .truncate()
-                                        .child(format!("{who} · {short}")),
-                                )
-                                .into_any_element()
-                        })
-                        .collect(),
-                };
-                style::menu_panel("docs-history", HISTORY_W, &theme).child(
+        let now = chrono::Utc::now();
+        let rows: Vec<AnyElement> = match commits {
+            None => vec![history_note("Reading the history…", &theme)],
+            Some(Err(e)) => vec![history_note(&format!("Couldn't read the history: {e}"), &theme)],
+            Some(Ok(c)) if c.is_empty() => vec![history_note("Not committed yet.", &theme)],
+            Some(Ok(c)) => c
+                .iter()
+                .map(|commit| {
+                    let who = Updated::of_commit(commit)
+                        .map(|u| u.line(now).trim_start_matches("Updated by ").to_string())
+                        .unwrap_or_else(|| commit.author.clone());
+                    let short: String = commit.sha.chars().take(7).collect();
                     div()
-                        .id("docs-history-scroll")
-                        .debug_selector(|| "docs-history".into())
+                        .debug_selector(|| "docs-history-row".into())
                         .flex()
                         .flex_col()
-                        .max_h(px(420.0))
-                        .overflow_y_scroll()
+                        .gap(px(2.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
                         .child(
                             div()
-                                .px(px(10.0))
-                                .py(px(4.0))
+                                .type_style(Type::Small)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(commit.subject.clone()),
+                        )
+                        .child(
+                            div()
                                 .type_style(Type::XSmall)
                                 .text_color(theme.muted)
-                                .child("History"),
+                                .truncate()
+                                .child(format!("{who} · {short}")),
                         )
-                        .children(rows),
-                )
-            }
+                        .into_any_element()
+                })
+                .collect(),
         };
-        let menu = placed(&self.doc_menu_anchor, panel)
+        let panel = style::menu_panel("docs-history", HISTORY_W, &theme).child(
+            div()
+                .id("docs-history-scroll")
+                .debug_selector(|| "docs-history".into())
+                .flex()
+                .flex_col()
+                .max_h(px(420.0))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .type_style(Type::XSmall)
+                        .text_color(theme.muted)
+                        .child("History"),
+                )
+                .children(rows),
+        );
+        let menu = placed(&self.history_anchor, panel)
             .gap(tab_bar::CONTEXT_GAP)
-            .on_dismiss(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_doc_menu(cx)));
+            .align_right()
+            .on_dismiss(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_history(cx)));
         Some(gpui::deferred(menu).with_priority(1).into_any_element())
     }
+}
+
+/// A document's place in its header: its folders, muted, then its title in
+/// the header's own type. A narrow pane shortens the folders before it.
+pub(super) fn breadcrumb(crumbs: Vec<String>, theme: &Theme) -> gpui::Div {
+    let last = crumbs.len().saturating_sub(1);
+    header::gives_way_first(div())
+        .debug_selector(|| "docs-breadcrumb".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .type_style(Type::Base)
+        .children(crumbs.into_iter().enumerate().flat_map(|(i, c)| {
+            let sep = (i > 0).then(|| div().flex_none().text_color(theme.muted).child("›").into_any_element());
+            let label = div().min_w_0().truncate().child(c);
+            let label = if i == last {
+                label.flex_shrink(1.0).type_style(Type::BaseSemibold).text_color(theme.text_loud)
+            } else {
+                label.flex_shrink(8.0).text_color(theme.muted)
+            };
+            sep.into_iter().chain([label.into_any_element()])
+        }))
 }
 
 /// A muted line in the history list.

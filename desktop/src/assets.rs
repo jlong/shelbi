@@ -435,9 +435,7 @@ heroicons! {
     /// The drawing `TRASH_BUTTON` widens; no view draws it at 20pt.
     #[allow(dead_code)]
     TRASH = "trash";
-    /// The drawing `ELLIPSIS_VERTICAL_BUTTON` widens; no view draws it at
-    /// 20pt.
-    #[allow(dead_code)]
+    /// A pane header's menu.
     ELLIPSIS_VERTICAL = "ellipsis-vertical";
     /// Settings ▸ Agents' Edit instructions (`PENCIL_BUTTON` is its
     /// widened drawing for the 24pt row buttons).
@@ -462,7 +460,6 @@ heroicons! {
     @small {
         FUNNEL_SMALL = "funnel";
         USER_SMALL = "user";
-        COMMAND_LINE_SMALL = "command-line";
     }
     @button {
         /// The X-Small Button's left icon on the component sheets (no view

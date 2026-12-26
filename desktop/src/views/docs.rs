@@ -60,7 +60,7 @@
 //! they do, and the document's body is the terminal font size
 //! ([`doc::body_size`], `TerminalSettings::font_size`) with headings and code
 //! scaled from it, following ⌘+ ⌘− ⌘0 and Settings live. It keeps the prose
-//! font; the tree column and the toolbar keep the UI's sizes.
+//! font; the tree column and the header keep the UI's sizes.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -73,6 +73,7 @@ use gpui::{
     FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight, MoveUp};
+use shelbi_app::nav::View;
 use shelbi_app::settings::store::Store;
 use shelbi_app::settings::docs::{self as wk, Ask, Tone};
 use shelbi_app::source::ProjectHandle;
@@ -85,6 +86,7 @@ use super::{sidebar, task_panel};
 use crate::assets::{heroicon, icons, Icon};
 use crate::elements::placed::placed;
 use crate::elements::terminal::settings::TerminalSettings;
+use crate::panes::header::PaneHeader;
 use crate::theme::fold::{self, Folds};
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, ROW_RADIUS};
@@ -96,7 +98,7 @@ pub mod doc;
 #[path = "docs_conflict.rs"]
 pub mod conflict;
 
-use doc::DocMenu;
+use doc::History;
 
 /// A tree row's height.
 pub const ROW_H: f32 = 26.0;
@@ -246,9 +248,10 @@ pub struct DocsView {
     pane: Option<doc::DocPane>,
     /// Who last changed the open document, and when.
     updated: Option<shelbi_app::docs_document::Updated>,
-    /// The toolbar's ⋯ menu, or its history.
-    doc_menu: Option<DocMenu>,
-    doc_menu_anchor: style::Anchor,
+    /// The document's history, while its list is open.
+    history: Option<History>,
+    /// Where the header's ⋮ is.
+    history_anchor: style::Anchor,
     /// The save debounce's wake.
     save_timer: Option<Task<()>>,
     /// The conflict inspector, over the main area in place of the document.
@@ -384,8 +387,8 @@ impl DocsView {
             doc: None,
             pane: None,
             updated: None,
-            doc_menu: None,
-            doc_menu_anchor: Default::default(),
+            history: None,
+            history_anchor: Default::default(),
             save_timer: None,
             conflict: None,
             onboarding: None,
@@ -576,6 +579,16 @@ impl DocsView {
         self.keys_wait = part.is_none();
         window.focus(&part.unwrap_or_else(|| self.focus.clone()), cx);
         self.settle_keys(window, cx);
+    }
+
+    /// Give the open document the keyboard, unless something in it has it.
+    pub fn focus_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.document_focus(cx).filter(|f| !f.contains_focused(window, cx)) else {
+            return;
+        };
+        self.took_keys(DocsKeys::Document);
+        window.focus(&document, cx);
+        cx.notify();
     }
 
     /// The open document's editor, while it shows.
@@ -1676,6 +1689,9 @@ impl DocsView {
     /// pick one.
     pub fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx);
+        // A document and a conflict have their own, with where it is.
+        let own = matches!(&self.status, Some(Ok(s)) if s.set_up) && (self.conflict.is_some() || self.open.is_some());
+        let header = (!own).then(|| PaneHeader::page(&View::Docs).render(&theme, cx));
         let body = match &self.status {
             None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
             Some(Err(e)) => note("docs-main-error", "Couldn't reach the docs", Some(e.clone()), &theme).into_any_element(),
@@ -1707,7 +1723,8 @@ impl DocsView {
             // Its region's canvas, as the Issues board and the
             // Orchestrator's chat paint.
             .bg(theme.nested(theme.canvas))
-            .child(body)
+            .children(header)
+            .child(div().flex().flex_col().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 

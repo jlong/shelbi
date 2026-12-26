@@ -468,7 +468,7 @@ fn a_workspace_takes_the_sidebars_column_with_a_push(cx: &mut TestAppContext) {
     assert!(panel_x > column_x && panel_x < column_x + column_w);
     assert_eq!(c.left("workspace-view"), session_x, "the terminal never moves");
 
-    // Done: the panel in the column, the terminal beside it from the top.
+    // Done: the panel in the column, the terminal beside it under its header.
     c.advance(SLIDE);
     assert!(!c.drawn("column-sidebar") && !c.drawn("sidebar"));
     assert!(c.drawn("workspace-panel"));
@@ -478,8 +478,8 @@ fn a_workspace_takes_the_sidebars_column_with_a_push(cx: &mut TestAppContext) {
     let panes = c.bounds("ws-panes").unwrap();
     assert_eq!(
         panes.origin.y,
-        main.origin.y,
-        "the agent terminal starts at the top"
+        main.origin.y + px(crate::panes::header::HEADER_H),
+        "the agent terminal starts under its header"
     );
     assert_eq!(main.origin.y, gpui::px(crate::views::tab_bar::TAB_BAR_H + crate::theme::card::TOP), "right under the tab bar");
     assert!(!c.drawn("workspace-header"));
@@ -496,7 +496,7 @@ fn an_idle_workspace_keeps_the_sidebar_and_a_task_pushes_the_panel(cx: &mut Test
     c.open_workspace();
     c.advance(SLIDE);
     assert!(c.drawn("sidebar") && !c.drawn("column-workspace"), "no push");
-    assert!(c.drawn("workspace-toolbar"), "the idle page's toolbar");
+    assert!(c.drawn("workspace-place"), "the idle page's header");
     let ws = c.workspace();
     assert!(!c.read(|_, cx| ws.read(cx).is_holding()), "nothing waits for a push");
 
@@ -507,7 +507,7 @@ fn an_idle_workspace_keeps_the_sidebar_and_a_task_pushes_the_panel(cx: &mut Test
     assert!(c.drawn("column-workspace"), "the push starts");
     c.advance(SLIDE);
     assert!(c.drawn("workspace-panel") && !c.drawn("sidebar"));
-    assert!(!c.drawn("workspace-toolbar"));
+    assert!(!c.drawn("workspace-place"));
 }
 
 #[gpui::test]

@@ -26,6 +26,7 @@
 //! window to open the task's detail ([`ActivityEvent::OpenTask`]); a workspace
 //! row runs `CommandKind::FocusWorkspace` through the window's dispatch.
 
+use shelbi_app::nav::View;
 use shelbi_app::source::ProjectHandle;
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,7 @@ use super::activity_state::{ActivityState, Intent, ItemKey, Picker, Read};
 use super::{board_list, board_scroll};
 use crate::assets::{heroicon, icons, ICON_SIZE};
 use crate::keys::chord_from_keystroke;
+use crate::panes::header::{self, PaneHeader};
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::Theme;
@@ -281,7 +283,7 @@ impl ActivityView {
 
     // ---- rendering --------------------------------------------------------
 
-    fn render_header(
+    fn render_filters(
         &self,
         chip: Option<Bounds<Pixels>>,
         theme: &Theme,
@@ -322,34 +324,13 @@ impl ActivityView {
             .workspace
             .clone()
             .unwrap_or_else(|| "All workspaces".to_string());
+        // Under the header, the filters.
         div()
-            .flex()
-            .flex_col()
             .flex_none()
-            .gap_2()
             .px_4()
             .py_2()
             .border_b_1()
             .border_color(theme.divider)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .type_style(Type::BaseMedium)
-                            .text_color(theme.text_loud)
-                            .child("Activity"),
-                    )
-                    .child(
-                        div()
-                            .type_style(Type::XSmall)
-                            .text_color(theme.muted)
-                            .child(self.state.title().to_string()),
-                    ),
-            )
             .child(
                 div()
                     .flex()
@@ -650,7 +631,10 @@ impl Render for ActivityView {
         };
         // The reader builds the next reads' feeds under the filter shown.
         self.reader.set_filter(&self.state.filter);
-        let header = self.render_header(chip, &theme, cx);
+        let header = PaneHeader::page(&View::Activity)
+            .left(header::note("activity-project", self.state.title().to_string(), &theme))
+            .render(&theme, cx);
+        let filters = self.render_filters(chip, &theme, cx);
         let feed = self.render_feed(&theme, cx);
         div()
             .id("activity")
@@ -667,6 +651,7 @@ impl Render for ActivityView {
             .type_style(Type::Base)
             .text_color(theme.foreground)
             .child(header)
+            .child(filters)
             .child(feed)
             .child(self.render_footer(&theme))
             .children(self.render_picker(&theme, cx))

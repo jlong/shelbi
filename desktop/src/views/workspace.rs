@@ -69,6 +69,7 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, Pixels, SharedString, Subscription, Window,
 };
 use shelbi_app::diff::{DiffTarget, TargetKind};
+use shelbi_app::orchestrator_switch::agent_title;
 use shelbi_app::session::{SessionRef, WorkspaceContentRelauncher};
 use shelbi_app::toast::Toast;
 use shelbi_app::view::{WorkspaceBadge, WorkspaceDetailsInfo, WorkspaceHeader, WorkspaceRow};
@@ -76,12 +77,14 @@ use shelbi_app::workspace_panel::{WorkspacePanelState, WsEffect, WsPanelShape, W
 use shelbi_app::{ReviewRole, WorkspaceSessionOp};
 use shelbi_core::{Column, StatusCategory};
 
-use super::diff_view::{DiffDeps, DiffView, DiffViewEvent, FilePlace};
+use super::diff_view::{self, DiffDeps, DiffView, DiffViewEvent, FilePlace};
+use super::orchestrator_switch::{agent_header, SwitchPanel};
 use super::session_view::{SessionDeps, SessionView, SessionViewEvent, MAIN_AREA_SURFACE};
 use super::sidebar;
 use super::task_panel;
-use crate::assets::{heroicon, icons, Icon};
+use crate::assets::{icons, Icon};
 use crate::keys::chord_from_keystroke;
+use crate::panes::header::{self, PaneHeader};
 use crate::refresh::SessionSink;
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style::{self, IconButtonSize, Type, Typography, ROW_RADIUS};
@@ -1342,10 +1345,9 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
-    /// An idle workspace's toolbar (Figma 2174:996): the state and the name,
-    /// the Shell button at the trailing edge, then where it lives (`machine
-    /// · worktree`) in X-Small muted.
-    fn render_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// An idle workspace's header: its name, its state and where it lives
+    /// (`machine · worktree`), and the Shell button.
+    fn idle_header(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<PaneHeader> {
         let header = self.header()?;
         let dec = header.state_decoration();
         let mut machine = header.machine.clone();
@@ -1358,81 +1360,52 @@ impl WorkspaceView {
             Some(path) => format!("{machine} · {path}"),
             None => header.location_line(),
         };
-        // The frame's Shell: 8 across, 4 down, 8 between a 14pt icon and the
-        // X-Small label (24pt tall).
-        let shell = style::button_base("ws-shell-button", style::ButtonKind::Ghost, style::ButtonSize::XSmall, false, theme)
-            .gap_2()
-            .type_style(Type::XSmall)
-            .text_color(theme.muted)
+        let shell = style::toolbar_button("ws-shell-button", icons::COMMAND_LINE, "Shell", theme)
             .tooltip(style::tooltip("Open a shell in the worktree"))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenShell)))
-            .child(heroicon(icons::COMMAND_LINE_SMALL).text_color(theme.muted))
-            .child("Shell");
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenShell)));
+        let state = format!("{} {}", dec.glyph, header.state.label().to_lowercase());
         Some(
-            div()
-                .debug_selector(|| "workspace-toolbar".into())
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap_1()
-                .px_4()
-                .py_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .h(px(28.0))
-                        .min_w_0()
-                        .type_style(Type::Base)
-                        .child(
-                            div()
-                                .debug_selector(|| "workspace-state".into())
-                                .flex_none()
-                                .text_color(theme.muted)
-                                .child(format!("{} {}", dec.glyph, header.state.label().to_lowercase())),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "workspace-name".into())
-                                .min_w_0()
-                                .truncate()
-                                .type_style(Type::BaseMedium)
-                                .text_color(theme.text_loud)
-                                .child(header.name.clone()),
-                        )
-                        .child(div().flex_1())
-                        .child(shell),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "workspace-place".into())
-                        .min_w_0()
-                        .truncate()
-                        .type_style(Type::XSmall)
-                        .text_color(theme.muted)
-                        .child(place),
-                )
-                .when_some(self.status_line.clone(), |d, line| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "workspace-status".into())
-                            .type_style(Type::XSmall)
-                            .text_color(theme.warning)
-                            .child(line),
-                    )
-                }),
+            PaneHeader::plain(header.name.clone())
+                .left(header::note("workspace-state", state, theme))
+                .left(header::note("workspace-place", place, theme))
+                .right(shell),
         )
     }
 
-    /// The main area: the agent (or its diff or editor) and the user shell
-    /// when open, under a divider (the
-    /// Workspace frames' 1px rule at the top, 2167:653). Without the panel,
-    /// the idle page's toolbar heads it.
-    pub fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The header of what the main area shows, or `None` for the diff, which
+    /// draws its own. `switch` is what its agent runs on and switches with.
+    fn pane_header(&self, switch: Option<&Entity<SwitchPanel>>, theme: &Theme, cx: &mut Context<Self>) -> Option<PaneHeader> {
+        if !self.has_panel() {
+            return Some(self.idle_header(theme, cx).unwrap_or_else(|| PaneHeader::plain("")));
+        }
+        let view = self.panel.active();
+        let (_, icon) = switch_id_icon(view);
+        match view {
+            ContentView::Agent => {
+                let agent = self.row.as_ref().and_then(|r| r.agent.as_deref()).map(agent_title);
+                Some(agent_header(switch, agent.unwrap_or_else(|| "Agent".to_string()), theme, cx))
+            }
+            ContentView::Diff if self.diff_on_show().is_some() => None,
+            ContentView::Diff => Some(PaneHeader::new(icon, diff_view::TITLE)),
+            ContentView::Editor => Some(PaneHeader::new(icon, "Editor")),
+        }
+    }
+
+    /// The main area: the agent, or its diff or editor, under its header.
+    /// `switch` is the window's panel for switching the agent's provider.
+    pub fn render_main(&mut self, switch: Option<&Entity<SwitchPanel>>, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx);
-        let toolbar = if self.has_panel() { None } else { self.render_toolbar(&theme, cx) };
+        let header = self.pane_header(switch, &theme, cx).map(|h| h.render(&theme, cx));
+        let status = self.status_line.clone().filter(|_| !self.has_panel()).map(|line| {
+            div()
+                .debug_selector(|| "workspace-status".into())
+                .flex_none()
+                .px_4()
+                .pt_2()
+                .type_style(Type::XSmall)
+                .text_color(theme.warning)
+                .child(line)
+        });
         div()
             .id("workspace-view")
             .debug_selector(|| "workspace-view".into())
@@ -1444,9 +1417,8 @@ impl WorkspaceView {
             .min_w_0()
             .size_full()
             .bg(theme.nested(theme.canvas))
-            // The rule is the toolbar's: with none, the panes start at the
-            // card's top edge.
-            .children(toolbar.map(|bar| div().flex_none().border_b_1().border_color(theme.divider).child(bar)))
+            .children(header)
+            .children(status)
             // Waiting for the push to settle: an empty canvas, not the
             // pane's "no session" notice.
             .children((self.held.is_none()).then(|| self.render_panes()))
@@ -1647,7 +1619,7 @@ pub(crate) mod tests {
 
     impl Render for Host {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let main = self.view.update(cx, |v, cx| v.render_main(cx));
+            let main = self.view.update(cx, |v, cx| v.render_main(None, cx));
             div()
                 .flex()
                 .flex_row()
@@ -1871,7 +1843,6 @@ pub(crate) mod tests {
         // The component draws no workspace name, role, issue id or machine,
         // and no PR row for a task without one.
         for selector in [
-            "workspace-name",
             "workspace-role",
             "workspace-task-id",
             "workspace-machine",
@@ -1896,10 +1867,11 @@ pub(crate) mod tests {
         assert_eq!((icon.left() - diff.left(), diff.right() - hotkey.right()), (px(8.0), px(12.0)));
         assert!(h.cx.debug_bounds("workspace-header").is_none(), "no header row");
 
-        // The terminal fills the main area: with no toolbar there is no rule.
+        // The terminal fills the main area under the agent's header.
         let main = h.cx.debug_bounds("workspace-view").unwrap();
         let panes = h.cx.debug_bounds("ws-panes").unwrap();
-        assert_eq!((panes.origin.y, panes.size.height), (main.origin.y, main.size.height));
+        let header = px(header::HEADER_H);
+        assert_eq!((panes.origin.y, panes.size.height), (main.origin.y + header, main.size.height - header));
 
         // The panel sits in its column, the panes beside it.
         let panel = h.cx.debug_bounds("workspace-panel").unwrap();
@@ -2134,13 +2106,13 @@ pub(crate) mod tests {
         h.update(|v, cx| v.show("alpha", Some(row("alpha", None, WorkspaceBadge::Idle, false)), cx));
         assert!(!h.view.read_with(&h.cx, |v, _| v.has_panel()), "no task, no panel");
         h.draw();
-        // The page (Figma 2174:851): the toolbar, a rule, the placeholder.
+        // The page: the header every pane has, then the placeholder.
         let main = h.cx.debug_bounds("workspace-view").unwrap();
-        let toolbar = h.cx.debug_bounds("workspace-toolbar").expect("the toolbar is drawn");
+        let header = h.cx.debug_bounds("pane-header-main").expect("the header is drawn");
         let panes = h.cx.debug_bounds("ws-panes").unwrap();
-        assert_eq!(toolbar.origin.y, main.origin.y);
-        assert_eq!(toolbar.size.height, px(64.0), "8 + 28 + 4 + 16 + 8, as drawn");
-        assert_eq!(panes.origin.y, toolbar.bottom() + px(1.0), "under the 1px rule");
+        assert_eq!(header.origin.y, main.origin.y);
+        assert_eq!(header.size.height, px(header::HEADER_H));
+        assert_eq!(panes.origin.y, header.bottom());
         assert!(h.cx.debug_bounds("workspace-place").is_some());
         // Focus goes to the agent pane's view, as the chat's does.
         let target = h.view.read_with(&h.cx, |v, cx| v.focus_target(cx));
@@ -2153,12 +2125,13 @@ pub(crate) mod tests {
         assert_eq!(h.events().last(), Some(&WorkspaceEvent::OpenShell));
         assert!(h.ops().is_empty(), "nothing asked of the daemon");
 
-        // A dispatch gives it a task: the panel, and no toolbar.
+        // A dispatch gives it a task: the panel, and the agent's header.
         h.sessions.idle.lock().unwrap().clear();
         h.update(|v, cx| v.update_row(Some(working()), cx));
         assert!(h.view.read_with(&h.cx, |v, _| v.has_panel()));
         h.draw();
-        assert!(h.cx.debug_bounds("workspace-toolbar").is_none());
+        assert!(h.cx.debug_bounds("ws-shell-button").is_none() && h.cx.debug_bounds("workspace-place").is_none());
+        assert!(h.cx.debug_bounds("pane-header-main").is_some());
     }
 
     #[test]

@@ -71,6 +71,7 @@
 //! [`ChangelogEvent::OpenIssue`]); a PR or URL chip opens the browser. A PR
 //! number with no known GitHub repository draws disabled.
 
+use shelbi_app::nav::View;
 use shelbi_app::source::{ProjectHandle, ProjectKey};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -98,7 +99,7 @@ use super::changelog_video::Videos;
 use super::overlay::lightbox::{Lightbox, LightboxImage};
 use super::{board_scroll, markdown, version_tag};
 use crate::assets::{icons, Icon};
-use crate::theme::card::Rounded;
+use crate::panes::header::{self, PaneHeader};
 use crate::theme::spring;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
@@ -106,8 +107,9 @@ use crate::theme::Theme;
 /// How often the view asks whether the changelog changed (the TUI's
 /// cadence). The check is one directory listing, off the UI thread.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(750);
-/// The band's height and its search field's width (the Issues Header's).
-const HEADER_H: f32 = 52.0;
+/// The least of the search field a narrow pane leaves: its magnifying glass.
+const SEARCH_MIN_W: f32 = 32.0;
+/// The search field's width.
 const SEARCH_W: f32 = 220.0;
 /// The column's widest: about 75 characters of `Desktop/Base`, a
 /// comfortable measure for reading.
@@ -1030,38 +1032,18 @@ impl ChangelogView {
 
     // ---- rendering --------------------------------------------------------
 
-    /// The band: the page's name and the month in view on the left, the
+    /// The header: the page's name and the month in view on the left, the
     /// search field on the right.
-    fn render_header(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let subtitle = self.subtitle();
-        let search = self.render_search(theme, window, cx);
-        div()
-            .debug_selector(|| "changelog-header".into())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .pl_4()
-            .pr_4()
-            .h(px(HEADER_H))
-            .flex_none()
-            .bg(theme.toolbar)
-            .card_top()
-            .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child("Changelog"))
-            .when_some(subtitle, |d, s| {
-                d.child(
-                    div()
-                        .debug_selector(|| "changelog-subtitle".into())
-                        .type_style(Type::XSmall)
-                        .text_color(theme.muted)
-                        .child(s),
-                )
-            })
-            .child(div().flex_1())
-            .child(search)
+    fn render_header(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let search = self.render_search(theme, window, cx).into_any_element();
+        let mut head = PaneHeader::page(&View::Changelog);
+        if let Some(subtitle) = self.subtitle() {
+            head = head.left(header::note("changelog-subtitle", subtitle, theme));
+        }
+        head.right(search).render(theme, cx)
     }
 
-    /// Under the name: how many entries match a search, else the month of
+    /// After the name: how many entries match a search, else the month of
     /// the entry at the top of the view.
     fn subtitle(&self) -> Option<String> {
         if !self.model.query().trim().is_empty() {
@@ -1072,7 +1054,7 @@ impl ChangelogView {
         Some(entry.date.format("%B %Y").to_string())
     }
 
-    /// The band's search field (the Issues Header's): the input inside
+    /// The header's search field (the Issues Header's): the input inside
     /// [`style::search_box`], `Search` while it is empty, the clear button
     /// while it isn't. Esc clears it and Enter keeps it, both handing the
     /// keyboard back to the entries.
@@ -1113,7 +1095,7 @@ impl ChangelogView {
             });
         let focus = input.read(cx).focus_handle(cx);
         let refocus = focus.clone();
-        style::search_box("changelog-search", field, focused, theme)
+        header::gives_way(style::search_box("changelog-search", field, focused, theme), SEARCH_MIN_W)
             .w(px(SEARCH_W))
             .on_click(move |_, window, cx| window.focus(&focus, cx))
             .when(!empty, |d| {

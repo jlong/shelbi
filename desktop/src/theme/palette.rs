@@ -317,8 +317,8 @@ palette! {
     /// A command box's well (the bootstrap screen: `surface/background`,
     /// inside a divider).
     well,
-    /// The board's toolbar band over the canvas (the Issues Header's
-    /// `surface/depth-10`).
+    /// A faint band or fill over the canvas (`surface/depth-10`): a field at
+    /// rest, the task pane's header.
     toolbar,
     /// The Textbox component's well, and an unchecked box's fill
     /// (`surface/depth-0`, `checkbox/default/background`).
@@ -768,7 +768,6 @@ pub const CONTRAST_EXCEPTIONS: &[(&str, &str)] = &[
     ("dark", "check_border on"),
     ("dark", "table_text on"),
     ("dark", "form_hint on search box"),
-    ("dark", "select_label on"),
     ("dark", "primary_label on"),
     ("light", "muted on"),
     ("light", "gray on"),
@@ -988,24 +987,17 @@ pub(in crate::theme) fn pairing_list(p: &Palette) -> Vec<Pairing> {
         check(format!("danger_focus_ring on {sname}"), p.danger_focus_ring, s, NON_TEXT);
         check(format!("input_border on {sname}"), p.input_border, s, NON_TEXT);
     }
-    // The board toolbar: `Filter:` and the search's placeholder on its
-    // band, a chip's label and icon on each fill over it.
-    let band = flatten(p.toolbar, p.canvas);
-    check("form_hint on toolbar".into(), p.form_hint, band, AA);
-    check("form_hint on search box over toolbar".into(), p.form_hint, flatten(p.background, band), AA);
-    check("icon on search box over toolbar".into(), p.icon, flatten(p.background, band), NON_TEXT);
-    check("button_icon on rest button over toolbar".into(), p.button_icon, flatten(p.background, band), NON_TEXT);
-    for (state, fill) in ["rest", "hover", "pressed"]
-        .into_iter()
-        .zip([p.background, p.background_hover, p.background_active])
-    {
-        check(format!("text_loud on {state} button over toolbar"), p.text_loud, flatten(fill, band), AA);
-    }
+    // A pane's header (`panes::header`), which has no fill of its own: a
+    // note and the board's search placeholder, a chip's label and icon on
+    // each fill, on the focused pane's canvas. The buttons, icons and names
+    // are checked above on every surface.
+    check("form_hint on search box".into(), p.form_hint, flatten(p.background, p.canvas), AA);
+    check("icon on search box".into(), p.icon, flatten(p.background, p.canvas), NON_TEXT);
     for (state, fill) in ["rest", "hover", "pressed"]
         .into_iter()
         .zip([p.select_fill, p.select_fill_hover, p.select_fill_active])
     {
-        check(format!("select_label on {state} select over toolbar"), p.select_label, flatten(fill, band), AA);
+        check(format!("select_label on {state} select"), p.select_label, flatten(fill, p.canvas), AA);
     }
     // The form components, on the canvas they sit on: a textbox's value
     // in its well, an unselected segment on the track, a checkbox's

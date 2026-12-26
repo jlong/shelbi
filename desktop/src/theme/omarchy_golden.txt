@@ -15,7 +15,7 @@ surface_depth_20 #8088b02e
 select_fill #7aa2f724
 select_fill_hover #7aa2f733
 select_fill_active #7aa2f742
-select_label #94b5f9
+select_label #83a9f8
 selection #8eaeff21
 search #8088b040
 keycap #1a1b26
@@ -24,7 +24,7 @@ text_loud #c0caf5
 foreground #a9b1d6
 gray #9ca3c1
 form_text #a9b1d6
-form_hint #9ca2ba
+form_hint #9096b2
 muted #9da3ba
 text_on_color #1a1b26
 log_text #999fbf
@@ -120,7 +120,7 @@ surface_depth_20 #9da3bd2e
 select_fill #89b4fa24
 select_fill_hover #89b4fa33
 select_fill_active #89b4fa42
-select_label #a0c3fb
+select_label #89b4fa
 selection #d7e1ff36
 search #9da3bd40
 keycap #1e1e2e
@@ -129,7 +129,7 @@ text_loud #d3dbf5
 foreground #cdd6f4
 gray #b0b5ca
 form_text #cdd6f4
-form_hint #acaeba
+form_hint #9da0af
 muted #b5b6c1
 text_on_color #1e1e2e
 log_text #a5abc3
@@ -225,7 +225,7 @@ surface_depth_20 #74788d1f
 select_fill #1e66f51a
 select_fill_hover #1e66f529
 select_fill_active #1e66f538
-select_label #184dbb
+select_label #1852c4
 selection #00103d25
 search #74788d29
 keycap #eff1f5
@@ -234,7 +234,7 @@ text_loud #4b4e68
 foreground #4c4f69
 gray #4f515f
 form_text #4c4f69
-form_hint #5c5f68
+form_hint #62646e
 muted #51515b
 text_on_color #eff1f5
 log_text #555868
@@ -330,7 +330,7 @@ surface_depth_20 #918f842e
 select_fill #7fbbb324
 select_fill_hover #7fbbb333
 select_fill_active #7fbbb342
-select_label #b6d9d4
+select_label #a7d1cb
 selection #d7fffa18
 search #918f8440
 keycap #2d353b
@@ -339,14 +339,14 @@ text_loud #e0d7c2
 foreground #d3c6aa
 gray #bdbcb5
 form_text #d3c6aa
-form_hint #b9bdbf
+form_hint #aeb2b5
 muted #b9bcbf
 text_on_color #2d353b
 log_text #bcbbb4
 table_text #b6b4ad
 code_bg #181d20
 code_fg #d3c6aa
-icon #9b9a90
+icon #929085
 button_icon #b2ab97
 accent #7fbbb3
 icon_cyan #83c092
@@ -435,7 +435,7 @@ surface_depth_20 #a8977e2e
 select_fill #7daea324
 select_fill_hover #7daea333
 select_fill_active #7daea342
-select_label #a9cac2
+select_label #97bfb6
 selection #ffd9c42f
 search #a8977e40
 keycap #282828
@@ -444,7 +444,7 @@ text_loud #e5d9c1
 foreground #d4be98
 gray #c3b8a7
 form_text #d4be98
-form_hint #b9b2ac
+form_hint #aea69f
 muted #c0b9b5
 text_on_color #282828
 log_text #bcb09c
@@ -549,7 +549,7 @@ text_loud #dedabe
 foreground #dcd7ba
 gray #b6b4a5
 form_text #dcd7ba
-form_hint #afafaa
+form_hint #a1a19b
 muted #b5b4af
 text_on_color #1f1f28
 log_text #afad9c
@@ -645,7 +645,7 @@ surface_depth_20 #9fa7b52e
 select_fill #81a1c124
 select_fill_hover #81a1c133
 select_fill_active #81a1c142
-select_label #c0d0df
+select_label #aec3d7
 selection #b4cdff28
 search #9fa7b540
 keycap #2e3440
@@ -654,7 +654,7 @@ text_loud #e7ebf1
 foreground #d8dee9
 gray #c4c8d1
 form_text #d8dee9
-form_hint #c2c7cd
+form_hint #b3b8c0
 muted #c4c9cf
 text_on_color #2e3440
 log_text #bec4cd
@@ -750,7 +750,7 @@ surface_depth_20 #78738f1f
 select_fill #56949f1a
 select_fill_hover #56949f29
 select_fill_active #56949f38
-select_label #39626a
+select_label #3d6871
 selection #0003341c
 search #78738f29
 keycap #faf4ed
@@ -759,7 +759,7 @@ text_loud #514c71
 foreground #575279
 gray #5a566c
 form_text #575279
-form_hint #63606c
+form_hint #686571
 muted #5a5662
 text_on_color #faf4ed
 log_text #615d73
@@ -855,7 +855,7 @@ surface_depth_20 #4c4a481f
 select_fill #205ea61a
 select_fill_hover #205ea629
 select_fill_active #205ea638
-select_label #1e579a
+select_label #205ea6
 selection #00070631
 search #4c4a4829
 keycap #fffcf0
@@ -864,7 +864,7 @@ text_loud #100f0f
 foreground #100f0f
 gray #4c4a48
 form_text #100f0f
-form_hint #605f5c
+form_hint #686663
 muted #514f4d
 text_on_color #fffcf0
 log_text #4c4a48
@@ -960,7 +960,7 @@ surface_depth_20 #8a8a8a2e
 select_fill #e68e0d24
 select_fill_hover #e68e0d33
 select_fill_active #e68e0d42
-select_label #e99925
+select_label #e68e0d
 selection #ffffff1a
 search #8a8a8a40
 keycap #121212
@@ -969,7 +969,7 @@ text_loud #bebebe
 foreground #bebebe
 gray #999999
 form_text #bebebe
-form_hint #999999
+form_hint #8f8f8f
 muted #999999
 text_on_color #121212
 log_text #989898
@@ -1065,7 +1065,7 @@ surface_depth_20 #b6a6b22e
 select_fill #7d82d924
 select_fill_hover #7d82d933
 select_fill_active #7d82d942
-select_label #989de1
+select_label #888ddc
 selection #8398ff3f
 search #b6a6b240
 keycap #060b1e
@@ -1074,7 +1074,7 @@ text_loud #ffcead
 foreground #ffcead
 gray #b6a6b2
 form_text #ffcead
-form_hint #909dc8
+form_hint #808ebf
 muted #909cc8
 text_on_color #060b1e
 log_text #b6a6b2
@@ -1179,7 +1179,7 @@ text_loud #ddf7ff
 foreground #ddf7ff
 gray #a4b3ca
 form_text #ddf7ff
-form_hint #9da0b9
+form_hint #8d90ae
 muted #989bb4
 text_on_color #0b0c16
 log_text #a4b3ca
@@ -1275,7 +1275,7 @@ surface_depth_20 #6060601f
 select_fill #6e6e6e1a
 select_fill_hover #6e6e6e29
 select_fill_active #6e6e6e38
-select_label #5d5d5d
+select_label #626262
 selection #0000003f
 search #60606029
 keycap #ffffff
@@ -1284,7 +1284,7 @@ text_loud #000000
 foreground #000000
 gray #494949
 form_text #000000
-form_hint #646464
+form_hint #6a6a6a
 muted #494949
 text_on_color #ffffff
 log_text #4e4e4e
@@ -1380,7 +1380,7 @@ surface_depth_20 #4b4b4b1f
 select_fill #3264eb1a
 select_fill_hover #3264eb29
 select_fill_active #3264eb38
-select_label #2850bb
+select_label #2c56ca
 selection #0000002b
 search #4b4b4b29
 keycap #fafafa
@@ -1389,7 +1389,7 @@ text_loud #000000
 foreground #212121
 gray #4b4b4b
 form_text #212121
-form_hint #5e5e5e
+form_hint #666666
 muted #515151
 text_on_color #fafafa
 log_text #4b4b4b
@@ -1485,16 +1485,16 @@ surface_depth_20 #8c8c832e
 select_fill #78824b24
 select_fill_hover #78824b33
 select_fill_active #78824b42
-select_label #aab18e
+select_label #9fa77f
 selection #ffffff19
 search #8c8c8340
 keycap #222222
 button_keycap_edge #1212128c
-text_loud #c8c8b7
+text_loud #c6c6b5
 foreground #c2c2b0
 gray #a8a8a1
 form_text #c2c2b0
-form_hint #a9a9a9
+form_hint #9d9d9d
 muted #a8a8a8
 text_on_color #222222
 log_text #a8a8a1
@@ -1599,7 +1599,7 @@ text_loud #f6dcac
 foreground #f6dcac
 gray #9bb69b
 form_text #f6dcac
-form_hint #7db4b0
+form_hint #66a6a2
 muted #8fbebb
 text_on_color #05182e
 log_text #9bb69b
@@ -1695,7 +1695,7 @@ surface_depth_20 #a9a5a62e
 select_fill #b5979024
 select_fill_hover #b5979033
 select_fill_active #b5979042
-select_label #bda29c
+select_label #b59790
 selection #ffe1e950
 search #a9a5a640
 keycap #0c0b0c
@@ -1704,7 +1704,7 @@ text_loud #e2dddc
 foreground #fafcfb
 gray #a9a5a6
 form_text #fafcfb
-form_hint #a19b9d
+form_hint #938d8f
 muted #c5c2c2
 text_on_color #0c0b0c
 log_text #a9a5a6
@@ -1800,16 +1800,16 @@ surface_depth_20 #8b8d912e
 select_fill #79818624
 select_fill_hover #79818633
 select_fill_active #79818642
-select_label #9ba2a5
+select_label #90979b
 selection #cff2ff30
 search #8b8d9140
 keycap #101315
 button_keycap_edge #080a0b8c
-text_loud #b4bcc0
+text_loud #a9b2b7
 foreground #cacccc
 gray #8e9094
 form_text #cacccc
-form_hint #999b9f
+form_hint #8e8f94
 muted #a5a5a9
 text_on_color #101315
 log_text #97999d
@@ -1905,7 +1905,7 @@ surface_depth_20 #b8cdc22e
 select_fill #8bcbb124
 select_fill_hover #8bcbb133
 select_fill_active #8bcbb142
-select_label #a5d7c3
+select_label #8bcbb1
 selection #88ffe533
 search #b8cdc240
 keycap #142620
@@ -1914,7 +1914,7 @@ text_loud #f0faf4
 foreground #dfede5
 gray #b8cdc2
 form_text #dfede5
-form_hint #b0c4ba
+form_hint #97b2a4
 muted #b2c6bc
 text_on_color #142620
 log_text #b8cdc2
@@ -2010,7 +2010,7 @@ surface_depth_20 #c7c7ca2e
 select_fill #ff9f0a24
 select_fill_hover #ff9f0a33
 select_fill_active #ff9f0a42
-select_label #ffb137
+select_label #ff9f0a
 selection #fdfdff22
 search #c7c7ca40
 keycap #1c1c1e
@@ -2019,7 +2019,7 @@ text_loud #ffffff
 foreground #f5f5f7
 gray #c7c7ca
 form_text #f5f5f7
-form_hint #b8b8bb
+form_hint #a5a5a9
 muted #b7b7ba
 text_on_color #1c1c1e
 log_text #c7c7ca
@@ -2115,7 +2115,7 @@ surface_depth_20 #a8a8a82e
 select_fill #8d8d8d24
 select_fill_hover #8d8d8d33
 select_fill_active #8d8d8d42
-select_label #999999
+select_label #8d8d8d
 selection #ffffff1a
 search #a8a8a840
 keycap #000000
@@ -2124,7 +2124,7 @@ text_loud #ffffff
 foreground #ffffff
 gray #a8a8a8
 form_text #ffffff
-form_hint #939393
+form_hint #868686
 muted #9c9c9c
 text_on_color #000000
 log_text #a8a8a8
@@ -2220,7 +2220,7 @@ surface_depth_20 #92b4cf2e
 select_fill #8bc9eb24
 select_fill_hover #8bc9eb33
 select_fill_active #8bc9eb42
-select_label #a0d3ef
+select_label #8bc9eb
 selection #5ea4ff32
 search #92b4cf40
 keycap #16242d
@@ -2229,7 +2229,7 @@ text_loud #f2fcff
 foreground #d6e2ee
 gray #92b4cf
 form_text #d6e2ee
-form_hint #9abbd2
+form_hint #83abc8
 muted #90b4cf
 text_on_color #16242d
 log_text #97b7d1

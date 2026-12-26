@@ -822,8 +822,8 @@ the pane's session in the split's directory.
   unfocused session pane focuses it and stops there, so the program never
   sees it; the wheel still scrolls it. A press in the main pane goes on to
   its view.
-- **Zoom chip** "Zoomed · N panes" at the zoomed pane's top right, styled
-  as the tab bar's selected chip (`nav_chip`); a click un-zooms. **Squeezed
+- **Zoom chip** "Zoomed · N panes" in the zoomed pane's header, left of its
+  ⋮ (`pane-headers`; it was at the pane's top right); a click un-zooms. **Squeezed
   band** "Window too small for N panes" under the focused pane, a Yellow
   `notice_band` like the main area's. **Bell**: an unfocused pane's edge
   flashes in `pane_bell` (new token: the theme's yellow, checked at the
@@ -873,8 +873,7 @@ the pane's session in the split's directory.
   9.1 wireframes and existing tokens, and every new value is a token
   (`pane_bell`) or an existing style, so the Figma
   pass only changes numbers. **Awaiting Figma**: the
-  divider (1pt `divider` in a 5pt grab), the zoom chip (`nav_chip`, 8pt from
-  the pane's corner), the squeezed band (Yellow `notice_band`), the bell
+  divider (1pt `divider` in a 5pt grab), the squeezed band (Yellow `notice_band`), the bell
   edge (1pt `pane_bell`), the choosing placeholder and the ended card.
 - **Shell tabs aren't splittable here**: the plan has them move to
   `/pane/<id>` sessions in `sp-desktop-restore`, which splits them.

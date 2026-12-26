@@ -169,7 +169,7 @@ struct Host {
 impl Render for Host {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let main = self.view.update(cx, |v, cx| v.render_main(cx));
+        let main = self.view.update(cx, |v, cx| v.render_main(None, cx));
         div()
             .flex()
             .flex_row()

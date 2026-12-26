@@ -1,12 +1,12 @@
 //! Switch provider (`orchestrator-provider-switch`, every agent session
-//! since `agent-provider-switcher`): the chip at the top right of a
-//! session's view (the Orchestrator view, a working workspace, a review)
-//! names what that session runs on (`Claude Code · Opus ▾`); a click on it,
-//! or for the orchestrator the palette's Switch Orchestrator Provider, opens
-//! the panel over the view:
+//! since `agent-provider-switcher`): the button at the left of a session's
+//! header (the Orchestrator view, a working workspace, a review:
+//! [`agent_header`]) names what that session runs on (`Claude Code · Opus`);
+//! a click on it, or for the orchestrator the palette's Switch Orchestrator
+//! Provider, opens the panel under it, over the view:
 //!
 //! ```text
-//!                                          [ Claude Code · Opus ▾ ]
+//!  Claude Code · Opus ⌃⌄                                       ⋮
 //!   ┌ Switch provider for alpha (Developer) ───────────────────┐
 //!   │ Harness   [ Codex  OpenAI                            ▾ ] │
 //!   │ Model     [ GPT-5                                    ▾ ] │
@@ -45,7 +45,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
+    div, prelude::*, px, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
     SharedString, Toggled, Window,
 };
 use shelbi_app::orchestrator_switch::{
@@ -61,7 +61,9 @@ pub use super::harness_picker::Menu;
 use super::harness_picker::{self as pickers, watch_runner_models, CustomModel, Fields, Handlers, Host};
 use super::settings_ui::{callout, CalloutTone};
 use super::workflow_editor::error_line;
+use crate::assets::icons;
 use crate::elements::{option_list, spinner};
+use crate::panes::header::{self, PaneHeader};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -69,8 +71,9 @@ use crate::theme::Theme;
 pub const PANEL_W: f32 = 520.0;
 const PADDING: f32 = 32.0;
 const RADIUS: f32 = 12.0;
-/// The chip's inset from the view's top right.
-const CHIP_INSET: f32 = 12.0;
+/// Where the panel opens: in line with the header's button, 4px under it.
+const PANEL_LEFT: f32 = 8.0;
+const PANEL_TOP: f32 = 44.0;
 
 /// Runs a switch through the window's link, handing each phase line the
 /// daemon reports to its progress, blocking: [`model::run`], or a test's.
@@ -102,7 +105,7 @@ pub enum SwitchEvent {
     Switched(String),
 }
 
-/// The chip and, while open, the panel.
+/// What a session runs on, for its header, and while open the panel.
 pub struct SwitchPanel {
     handle: ProjectHandle,
     state: SwitchState,
@@ -124,13 +127,13 @@ impl Focusable for SwitchPanel {
 }
 
 impl SwitchPanel {
-    /// The chip for the project `handle` reaches; what it names is read off
+    /// The panel for the project `handle` reaches; what it names is read off
     /// the UI thread.
     pub fn new(handle: ProjectHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::for_target(handle, Target::Orchestrator, window, cx)
     }
 
-    /// The chip for `target`'s session in the project `handle` reaches.
+    /// The panel for `target`'s session in the project `handle` reaches.
     pub fn for_target(handle: ProjectHandle, target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runner = cx.try_global::<SwitchRunnerGlobal>().map(|g| g.0.clone()).unwrap_or_else(live_runner);
         let asker = cx.try_global::<SwitchAskerGlobal>().map(|g| g.0.clone()).unwrap_or_else(live_asker);
@@ -226,7 +229,7 @@ impl SwitchPanel {
         &mut self.state
     }
 
-    /// Open the panel (the chip, the palette), the keyboard on it.
+    /// Open the panel (the header's button, the palette), the keyboard on it.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.is_open() {
             self.menu = None;
@@ -380,19 +383,6 @@ impl SwitchPanel {
     // -----------------------------------------------------------------------
     // Drawing
 
-    /// The chip: what runs now, the dropdown chevron.
-    fn render_chip(&self, m: &OrchestratorSwitchModel, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let chip = m.chip.clone()?;
-        let label = SharedString::from(format!("{}: {chip}", model::OPEN_LABEL));
-        Some(
-            div().absolute().top(px(CHIP_INSET)).right(px(CHIP_INSET)).child(
-                chip_button(chip, theme)
-                    .aria_label(label.clone())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open(window, cx))),
-            ),
-        )
-    }
-
     fn render_panel(
         &self,
         m: &OrchestratorSwitchModel,
@@ -458,6 +448,8 @@ impl SwitchPanel {
             .flex_col()
             .gap(px(20.0))
             .w(px(PANEL_W))
+            // A short pane scrolls it.
+            .flex_none()
             .p(px(PADDING))
             .rounded(px(RADIUS))
             .border_1()
@@ -560,7 +552,6 @@ impl Render for SwitchPanel {
         // (OpenCode, Grok, Antigravity, Pi) and redraws when it settles.
         let runner = m.open.then(|| self.state.runner());
         watch_runner_models(runner, |this: &mut Self| &mut this.watching_models, self, cx);
-        let chip = self.render_chip(&m, &theme, cx);
         let panel = m.open.then(|| self.render_panel(&m, &theme, window, cx));
         div()
             .id("orch-switch")
@@ -572,7 +563,6 @@ impl Render for SwitchPanel {
             .font_family("Geist")
             .type_style(Type::Base)
             .on_key_down(cx.listener(Self::on_key))
-            .children(chip)
             .children(panel.map(|panel| {
                 div()
                     .id("orch-switch-scrim")
@@ -581,9 +571,9 @@ impl Render for SwitchPanel {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .pt(px(PANEL_TOP))
+                    .pl(px(PANEL_LEFT))
+                    .overflow_y_scroll()
                     .bg(theme.scrim)
                     .occlude()
                     .child(panel)
@@ -591,17 +581,32 @@ impl Render for SwitchPanel {
     }
 }
 
-/// The chip's button, naming `chip` (what the session runs on) with the
-/// dropdown chevron. Free of the view so the visual check can draw it over
-/// session text (`--visual-views`' `provider-chip*.png`).
-pub(crate) fn chip_button(chip: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<Div> {
-    style::floating_button_base("orch-switch-chip", ButtonSize::Small, theme)
-        .debug_selector(|| "orch-switch-chip".into())
+/// The header of a pane running an agent: a button naming what it runs on,
+/// which opens `panel`, and Switch Provider… in its ⋮ menu. Where nothing can
+/// switch it, or what it runs on isn't read yet, `name` as a plain heading.
+pub fn agent_header(panel: Option<&Entity<SwitchPanel>>, name: impl Into<SharedString>, theme: &Theme, cx: &App) -> PaneHeader {
+    let Some((panel, chip)) = panel.and_then(|p| Some((p.clone(), p.read(cx).state.model().chip?))) else {
+        return PaneHeader::plain(name);
+    };
+    let label = SharedString::from(format!("{}: {chip}", model::OPEN_LABEL));
+    let opens = panel.clone();
+    let button = name_button(chip, theme)
+        .aria_label(label)
+        .on_click(move |_: &ClickEvent, window, cx| opens.update(cx, |p, cx| p.open(window, cx)));
+    PaneHeader::button(button).switches_provider(move |window, cx| panel.update(cx, |p, cx| p.open(window, cx)), cx)
+}
+
+/// The header's button: the Ghost Button at Small, `name` in Base medium, then
+/// the up-down chevron. A narrow pane shortens the name.
+fn name_button(name: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<Div> {
+    let button = style::button_base("agent-provider", ButtonKind::Ghost, ButtonSize::Small, false, theme);
+    header::gives_way_first(button)
         .role(Role::Button)
         .tooltip(style::tooltip(model::OPEN_LABEL))
-        .gap(px(4.0))
-        .child(div().debug_selector(|| "orch-switch-chip-label".into()).child(chip.into()))
-        .child(style::dropdown_slot(ButtonSize::Small, theme.button_icon))
+        .gap(px(6.0))
+        .type_style(Type::BaseMedium)
+        .child(div().debug_selector(|| "agent-provider-name".into()).min_w_0().truncate().child(name.into()))
+        .child(style::right_icon_slot(icons::CHEVRON_UP_DOWN, ButtonSize::Base, theme.icon))
 }
 
 /// The live runner, or in a test that set none, one that never reaches a

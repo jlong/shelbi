@@ -24,7 +24,9 @@ use shelbi_app::review::result::{
     ChangedFiles, LinkTarget, OutcomeTone, ResultControl, ResultEffect, ResultInfo, ResultReview, ACCEPT_FAILED_QUESTION,
 };
 
+use crate::assets::icons;
 use crate::keys::chord_from_keystroke;
+use crate::panes::header::PaneHeader;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -439,6 +441,7 @@ impl Render for ResultReviewView {
             .bg(theme.nested(theme.canvas))
             .font_family("Geist")
             .type_style(Type::Base)
+            .child(PaneHeader::new(icons::DOCUMENT_TEXT, "Result").render(&theme, cx))
             .child(
                 div()
                     .id("result-review-scroll")

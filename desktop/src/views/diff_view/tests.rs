@@ -358,7 +358,7 @@ fn the_commit_picker_reads_one_commit(cx: &mut TestAppContext) {
 fn the_header_names_the_base_and_its_picker_switches_it(cx: &mut TestAppContext) {
     use super::canned::DEFAULT_BASE;
     let mut h = open(cx);
-    assert!(h.drawn("diff-header"));
+    assert!(h.drawn("pane-header-main"));
     let header = h.read(|v| v.state().base_header());
     assert_eq!((header.branch.as_str(), header.is_default), (DEFAULT_BASE, true));
     assert_eq!(header.note, "merge target · default");

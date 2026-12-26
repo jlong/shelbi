@@ -1,22 +1,18 @@
 //! The Jobs and Reminders screen: one palette-only screen with two
 //! segments, `View::Jobs` and `View::Reminders` (the palette's Jobs and
-//! Reminders entries each open it on theirs), under the Issues screen's
-//! toolbar band:
+//! Reminders entries each open it on theirs), under its header:
 //!
 //! ```text
 //! ┌──────────────────────────────────────────────────────────────────┐
-//! │ 2 running · 14 finished    ┌────────┬─────────────┐              │ 52px band
-//! │                            │ ▤ Jobs │ ◷ Reminders │              │
-//! │                            └────────┴─────────────┘              │
+//! │ ◷ Jobs & Reminders  2 run…  [ ▤ Jobs │ ◷ Reminders ]           ⋮ │
 //! ├──────────────────────────────────────────────────────────────────┤
 //! │   Running …   (the selected segment's screen, its sheet over it) │
 //! └──────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! The `[Jobs | Reminders]` control sits on the toolbar's center line,
-//! whatever stands beside it; at its left the selected segment's counts
-//! (`2 running · 14 finished`, `4 pending · 1 fired`) in the toolbar's label
-//! style; its right is empty for now, laid out to take actions.
+//! The `[Jobs | Reminders]` control sits on the header's center line,
+//! whatever stands beside it; after the page's name, the selected segment's
+//! counts (`2 running · 14 finished`, `4 pending · 1 fired`).
 //!
 //! Each segment is its own view ([`JobsView`], [`RemindersView`]), built the
 //! first time it shows and kept, with its scroll, while the other does. Only
@@ -27,7 +23,7 @@
 //! the control switches here and tells the window
 //! ([`JobsRemindersEvent::Selected`]), which shows that view.
 
-use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, EventEmitter, Subscription, Window};
+use gpui::{div, prelude::*, AnyElement, ClickEvent, Context, Entity, EventEmitter, Subscription, Window};
 use shelbi_app::nav::View;
 use shelbi_app::source::ProjectHandle;
 
@@ -35,7 +31,7 @@ use super::jobs::{JobsEvent, JobsView};
 use super::reminders::{RemindersEvent, RemindersView};
 use crate::assets::icons;
 use crate::elements::controls;
-use crate::theme::style::{self, Type, Typography, TOOLBAR_PAD_L, TOOLBAR_PAD_R};
+use crate::panes::header::{self, PaneHeader};
 use crate::theme::Theme;
 
 /// The screen's two segments.
@@ -59,6 +55,14 @@ impl Segment {
         match self {
             Segment::Jobs => "jobs",
             Segment::Reminders => "reminders",
+        }
+    }
+
+    /// Its counts' debug selector.
+    fn summary_selector(self) -> &'static str {
+        match self {
+            Segment::Jobs => "jobs-summary",
+            Segment::Reminders => "reminders-summary",
         }
     }
 }
@@ -251,9 +255,9 @@ impl JobsRemindersView {
         }
     }
 
-    /// The toolbar: the counts, the control on the center line, and the
-    /// (empty) actions side.
-    fn render_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The header: the name and the counts, and the control on the center
+    /// line.
+    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let segment = self.segment;
         let item = |s: Segment, cx: &mut Context<Self>| {
             let (icon, label) = match s {
@@ -263,61 +267,22 @@ impl JobsRemindersView {
             controls::icon_segment(format!("{}-segment", s.key()), icon, label, s == segment, true, theme)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(s, cx)))
         };
-        let summary = self.summary(cx).map(|text| {
-            let key = segment.key();
-            div()
-                .debug_selector(move || format!("{key}-summary"))
-                .min_w_0()
-                .truncate()
-                .type_style(Type::SmallMedium)
-                .text_color(theme.form_hint)
-                .child(text)
-        });
-        style::toolbar_band(theme)
-            .debug_selector(|| "jobs-reminders-toolbar".into())
-            // Three columns: the two sides share what the control leaves,
-            // equally, so the control sits on the band's center line. The
-            // band's room (its padding, and the edge on its left) is 3px
-            // wider at the right, so the control steps 3px right to land
-            // on it.
-            .child(
-                div()
-                    .debug_selector(|| "jobs-reminders-toolbar-left".into())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_1()
-                    .min_w_0()
-                    .children(summary),
-            )
-            .child(
-                div().flex_none().ml(px(TOOLBAR_PAD_R - TOOLBAR_PAD_L)).child(
-                    controls::segmented_track(theme)
-                        .debug_selector(|| "jobs-reminders-segments".into())
-                        .child(item(Segment::Jobs, cx))
-                        .child(item(Segment::Reminders, cx)),
-                ),
-            )
-            .child(
-                // Room for the screen's actions.
-                div()
-                    .debug_selector(|| "jobs-reminders-toolbar-right".into())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .flex_1()
-                    .min_w_0(),
-            )
-            .into_any_element()
+        let segments = controls::segmented_track(theme)
+            .debug_selector(|| "jobs-reminders-segments".into())
+            .child(item(Segment::Jobs, cx))
+            .child(item(Segment::Reminders, cx));
+        let mut head = PaneHeader::page(&View::Jobs).middle(segments);
+        if let Some(summary) = self.summary(cx) {
+            head = head.left(header::note(segment.summary_selector(), summary, theme));
+        }
+        head.render(theme, cx)
     }
 }
 
 impl Render for JobsRemindersView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
-        let toolbar = self.render_toolbar(&theme, cx);
+        let header = self.render_header(&theme, cx);
         let content = match self.segment {
             Segment::Jobs => self.jobs.clone().map(|v| v.into_any_element()),
             Segment::Reminders => self.reminders.clone().map(|v| v.into_any_element()),
@@ -329,7 +294,7 @@ impl Render for JobsRemindersView {
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .child(toolbar)
+            .child(header)
             .child(div().flex().flex_col().flex_1().min_h_0().min_w_0().children(content))
     }
 }
@@ -341,7 +306,7 @@ mod tests {
     use super::*;
     use crate::views::column_swap::SLIDE;
     use chrono::Utc;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{px, TestAppContext, VisualTestContext};
     use shelbi_state::awareness::{update_awareness, Reminder};
 
     const PROJECT: &str = "jobs-reminders";
@@ -431,18 +396,18 @@ mod tests {
         assert!(reminders_until(&view, &mut vcx, |v| v.model().rows().len() == 1), "the reminder loads");
         assert!(view.read_with(&vcx, |v, _| v.jobs()).is_none(), "Jobs is built when it first shows");
 
-        // The toolbar: the Issues band's height, the counts at its left, the
-        // control on its center line.
-        let toolbar = vcx.debug_bounds("jobs-reminders-toolbar").expect("the toolbar");
-        assert_eq!(toolbar.size.height, px(style::TOOLBAR_H));
-        assert_eq!(toolbar.size.width, px(1000.0));
+        // The header: the name and the counts at its left, the control on
+        // its center line.
+        let bar = vcx.debug_bounds("pane-header-main").expect("the header");
+        assert_eq!(bar.size.height, px(header::HEADER_H));
+        assert_eq!(bar.size.width, px(1000.0));
         let control = vcx.debug_bounds("jobs-reminders-segments").expect("the control");
         assert!((center_x(control) - 500.0).abs() < 0.5, "centered: {control:?}");
         assert!(vcx.debug_bounds("jobs-segment-icon").is_some() && vcx.debug_bounds("reminders-segment-icon").is_some());
         let summary = vcx.debug_bounds("reminders-summary").expect("the counts");
         assert!(summary.left() < control.left(), "the counts sit left of the control");
         let list = vcx.debug_bounds("reminders-list").expect("the agenda");
-        assert!(list.top() >= toolbar.bottom(), "the agenda sits under the toolbar");
+        assert!(list.top() >= bar.bottom(), "the agenda sits under the header");
 
         // A row's sheet, then a switch: the sheet goes at once, and the
         // hidden segment stops reading.

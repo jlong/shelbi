@@ -211,7 +211,7 @@ fn rules_review_import_and_board(
         issues.read_with(&h.cx, |v, _| v.import_toast().map(|(t, d)| (t.to_string(), d.to_string()))),
         Some(("61 issues imported".to_string(), format!("{source} · Synced just now")))
     );
-    h.click_selector("board-more");
+    h.click_selector("pane-more-main");
     assert!(h.cx.debug_bounds("board-menu-settings").is_some());
     assert!(h.cx.debug_bounds("board-menu-connect-tracker").is_none(), "no Connect once connected");
     h.key("escape");

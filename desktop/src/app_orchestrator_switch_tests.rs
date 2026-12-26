@@ -1,7 +1,7 @@
 //! Switch orchestrator provider in the window (`orchestrator-provider-switch`):
-//! the Orchestrator view's chip names what runs, the palette's Switch
-//! Orchestrator Provider (View ▸ Switch Orchestrator Provider…) and the chip
-//! open the panel over the view, and Switch & reload runs one switch through
+//! the Orchestrator's header names what runs, the palette's Switch
+//! Orchestrator Provider (View ▸ Switch Orchestrator Provider…), that name
+//! and the header's ⋮ menu open the panel under it, and Switch & reload runs one switch through
 //! the runner (a recorder here: nothing reaches the daemon or a session),
 //! showing the daemon's phases as they come. A landed switch closes the
 //! panel and the window flashes it; a failure stays up with its message,
@@ -73,13 +73,13 @@ fn open_from_menu(h: &mut Harness) {
 }
 
 #[gpui::test]
-fn the_chip_names_the_runner_and_the_palette_opens_the_panel(cx: &mut TestAppContext) {
+fn the_header_names_the_runner_and_the_palette_opens_the_panel(cx: &mut TestAppContext) {
     let _home = Home::new("dt-osw-open", "alpha", crate::test_env::lock());
     let (mut h, sent) = open(cx, Ok(()));
-    let chip = h.cx.debug_bounds("orch-switch-chip").expect("the chip over the Orchestrator view");
-    let main = h.cx.debug_bounds("orch-switch-scrim");
-    assert!(main.is_none(), "closed until asked");
-    assert!(f32::from(chip.size.height) > 0.0);
+    let name = h.cx.debug_bounds("agent-provider").expect("its name in the Orchestrator's header");
+    let header = h.cx.debug_bounds("pane-header-main").unwrap();
+    assert_eq!((name.left() - header.left(), name.size.height), (px(8.0), px(28.0)));
+    assert!(h.cx.debug_bounds("orch-switch-scrim").is_none(), "closed until asked");
     let p = panel(&h);
     let chip_text = p.read_with(&h.cx, |p, _| p.state().model().chip);
     assert_eq!(chip_text.as_deref().map(|c| c.starts_with("Claude Code")), Some(true), "{chip_text:?}");
@@ -91,6 +91,8 @@ fn the_chip_names_the_runner_and_the_palette_opens_the_panel(cx: &mut TestAppCon
     }
     let panel_bounds = h.cx.debug_bounds("orch-switch-panel").unwrap();
     assert_eq!(f32::from(panel_bounds.size.width), 520.0);
+    assert_eq!(panel_bounds.left(), name.left(), "it opens under the name");
+    assert!(panel_bounds.top() > name.bottom() && panel_bounds.top() < header.bottom());
 
     // Nothing to switch to yet: Switch & reload runs nothing.
     h.click_selector("orch-switch-go");
@@ -101,10 +103,29 @@ fn the_chip_names_the_runner_and_the_palette_opens_the_panel(cx: &mut TestAppCon
     h.draw();
     assert!(!p.read_with(&h.cx, |p, _| p.state().is_open()));
     assert!(h.cx.debug_bounds("orch-switch-panel").is_none());
-    // The chip opens it again.
-    h.click_selector("orch-switch-chip");
+    // The header's button opens it again.
+    h.click_selector("agent-provider");
     h.draw();
     assert!(p.read_with(&h.cx, |p, _| p.state().is_open()));
+}
+
+/// Switch Provider… is the first of the Orchestrator's ⋮ menu, off by a rule
+/// from the pane's own commands, and opens the panel.
+#[gpui::test]
+fn the_panes_menu_opens_the_panel_too(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-menu", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open(cx, Ok(()));
+    h.click_selector("pane-more-main");
+    h.draw();
+    let rows = h.window.read_with(&h.cx, |w, _| w.pane_menu().labels());
+    let rows: Vec<Option<&str>> = rows.iter().map(|r| r.as_deref()).collect();
+    assert_eq!(rows[..4], [Some("Switch Provider…"), None, Some("Split Right"), Some("Split Down")], "{rows:?}");
+    h.click_selector("pane-menu-switch-provider");
+    h.draw();
+    h.draw();
+    assert!(h.cx.debug_bounds("pane-menu").is_none(), "the menu closed");
+    assert!(panel(&h).read_with(&h.cx, |p, _| p.state().is_open()));
+    assert!(h.cx.debug_bounds("orch-switch-panel").is_some());
 }
 
 #[gpui::test]
@@ -310,8 +331,8 @@ fn a_working_workspace_switches_its_own_session(cx: &mut TestAppContext) {
             task: "t-1".into(),
         }
     );
-    assert!(h.cx.debug_bounds("orch-switch-chip").is_some(), "the chip over the workspace's panes");
-    h.click_selector("orch-switch-chip");
+    assert!(h.cx.debug_bounds("agent-provider").is_some(), "its name in the workspace's header");
+    h.click_selector("agent-provider");
     h.draw();
     let m = p.read_with(&h.cx, |p, _| p.state().model());
     assert!(m.open);
@@ -341,7 +362,7 @@ fn a_working_workspace_switches_its_own_session(cx: &mut TestAppContext) {
     assert!(h.window.read_with(&h.cx, |w, _| w.orchestrator_switch()).is_none(), "the orchestrator's isn't built");
 }
 
-/// A review's view carries the chip of the Review agent on its slot
+/// A review's header names the runner of the Review agent on its slot
 /// (`review-1`, the row's).
 #[gpui::test]
 fn a_review_switches_its_review_agent(cx: &mut TestAppContext) {
@@ -357,7 +378,7 @@ fn a_review_switches_its_review_agent(cx: &mut TestAppContext) {
             task: "t-1".into(),
         }
     );
-    assert!(h.cx.debug_bounds("orch-switch-chip").is_some(), "the chip over the review");
+    assert!(h.cx.debug_bounds("agent-provider").is_some(), "its name in the review's header");
     let title = p.read_with(&h.cx, |p, _| p.state().model().title);
     assert_eq!(title, "Switch provider for review-1 (Review)");
 }
@@ -515,7 +536,7 @@ fn a_waiting_switch_goes_on_without_the_handoff_when_told(cx: &mut TestAppContex
     let asked = answer_checks(&mut h, SessionCheck::default());
     let p = worker_panel(&h);
     p.update(&mut h.cx, |p, cx| p.use_asker_of(cx));
-    h.click_selector("orch-switch-chip");
+    h.click_selector("agent-provider");
     h.draw();
     h.click_selector("orch-switch-harness");
     h.click_selector("orch-switch-harness-codex");

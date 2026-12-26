@@ -48,6 +48,7 @@ use gpui::{
     FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, SharedString,
     Stateful, Subscription, Task, Window,
 };
+use shelbi_app::nav::View;
 use shelbi_app::board::DropTarget;
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use shelbi_app::board::{BoardRead, ClosedPage, MoreRequest};
@@ -78,6 +79,7 @@ use crate::assets::{heroicon, icons};
 use crate::elements::placed::MenuScroll;
 use crate::elements::rotated_text::rotated_text;
 use crate::keys::chord_from_keystroke;
+use crate::panes::header::{self, MenuEntry, PaneHeader};
 use crate::refresh::SessionSink;
 use crate::theme::style;
 use crate::theme::Theme;
@@ -106,6 +108,10 @@ const CARD_RADIUS: f32 = 12.0;
 const COLLAPSED_WIDTH: f32 = 24.0;
 /// The toolbar's search field's width (Figma's Searchbox in the Header).
 const SEARCH_W: f32 = 180.0;
+/// The least of the search field a narrow pane leaves: its magnifying glass.
+const SEARCH_MIN_W: f32 = 32.0;
+/// The least of a filter chip: the start of its label and its chevron.
+const CHIP_MIN_W: f32 = 44.0;
 /// The key-hint footer's height, its rule included (Figma: a 1px divider
 /// over a 28px row).
 const FOOTER_H: f32 = 29.0;
@@ -220,7 +226,6 @@ pub struct IssuesView {
     /// and the menu's scroll, following its cursor.
     pub(super) pane_menu_anchor: style::Anchor,
     /// The header's ⋮ button, while its menu is open.
-    header_menu_anchor: style::Anchor,
     pub(super) pane_menu_scroll: MenuScroll,
     /// Where the pointer was when a card's context menu opened (a
     /// zero-size box the menu opens under), and the menu's scroll.
@@ -365,8 +370,7 @@ impl IssuesView {
             dropdown_scroll: Default::default(),
             workspace_anchor: Default::default(),
             pane_menu_anchor: Default::default(),
-            header_menu_anchor: Default::default(),
-            pane_menu_scroll: Default::default(),
+                    pane_menu_scroll: Default::default(),
             card_menu_anchor: Default::default(),
             card_menu_scroll: Default::default(),
             property_anchor: Default::default(),
@@ -1571,10 +1575,9 @@ impl IssuesView {
 
     // ---- rendering --------------------------------------------------------
 
-    /// The toolbar, the Figma Issues Header: `Filter:` and the workflow and
-    /// workspace chips, then at the right the search field and New issue, on
-    /// the Header's band (the Issues frame has no board title).
-    fn render_header(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The header: the page's name, `Filter:` and the workflow and workspace
+    /// chips, then at the right the notes, the search field and New issue.
+    fn render_header(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let model = self.state.model();
         let filters = self.state.filters();
         // Unfiltered, a chip reads as the Header draws it (`Workspaces`, in
@@ -1594,15 +1597,20 @@ impl IssuesView {
         // board shows local results because GitHub's search is unavailable.
         let search_note = model.search.as_ref().and_then(|s| s.label());
         let search = self.render_search(theme, window, cx);
-        style::toolbar_band(theme)
-            .child(
-                div()
-                    .flex_none()
+        let chip = |el: gpui::Stateful<gpui::Div>| header::gives_way(el, CHIP_MIN_W);
+        let mut head = PaneHeader::page(&View::Issues)
+            .left(
+                // The gap after it goes with it in a narrow pane.
+                header::gives_way_first(div())
+                    .flex()
+                    .mr(px(-8.0))
+                    .whitespace_nowrap()
                     .type_style(Type::SmallMedium)
                     .text_color(theme.form_hint)
-                    .child("Filter:"),
+                    .child(div().flex_none().child("Filter:"))
+                    .child(div().flex_none().w(px(8.0))),
             )
-            .child(
+            .left(chip(
                 style::filter_chip(
                     "workflow-chip",
                     workflow_label,
@@ -1615,8 +1623,8 @@ impl IssuesView {
                     this.state.open_workflow_dropdown();
                     cx.notify();
                 })),
-            )
-            .child(
+            ))
+            .left(chip(
                 style::filter_chip(
                     "workspace-chip",
                     workspace_label,
@@ -1629,113 +1637,57 @@ impl IssuesView {
                     this.state.open_workspace_dropdown();
                     cx.notify();
                 })),
-            )
-            .when_some(banner, |row, banner| {
-                row.child(div().type_style(Type::XSmall).text_color(theme.muted).child(banner))
-            })
-            .child(div().flex_1())
-            .when(self.state.has_pending(), |row| {
-                row.child(
-                    heroicon(icons::ARROW_PATH).text_color(theme.icon),
-                )
-            })
-            .when_some(search_note, |row, note| {
-                row.child(
-                    div()
-                        .debug_selector(|| "board-search-note".into())
-                        .flex_none()
-                        .type_style(Type::XSmall)
-                        .text_color(theme.muted)
-                        .child(note),
-                )
-            })
-            .when_some(connection, |row, connection| {
-                row.child(
-                    div()
-                        .debug_selector(|| "board-connection".into())
-                        .flex_none()
-                        .type_style(Type::Small)
-                        .text_color(theme.foreground)
-                        .child(connection),
-                )
-            })
-            .child(search)
-            .child(
+            ));
+        if let Some(banner) = banner {
+            head = head.left(header::note("board-banner", banner, theme));
+        }
+        if self.state.has_pending() {
+            head = head.right(heroicon(icons::ARROW_PATH).flex_none().text_color(theme.icon));
+        }
+        if let Some(note) = search_note {
+            head = head.right(header::note("board-search-note", note, theme));
+        }
+        if let Some(connection) = connection {
+            head = head.right(
+                header::note("board-connection", connection, theme).type_style(Type::Small).text_color(theme.foreground),
+            );
+        }
+        head.right(search)
+            .right(
                 style::toolbar_button("new-issue", icons::PLUS, "New issue", theme)
+                    .flex_none()
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let intents = this.state.begin_add();
                         this.apply_intents(intents, window, cx);
                         cx.notify();
                     })),
             )
-            .child(self.render_header_menu(cx))
+            .items(self.menu_items(cx))
+            .render(theme, cx)
     }
 
-    /// The header's ⋮ button and its menu (Figma 2753:11687): "Connect to
-    /// issue tracker…" over a rule while the project is on the local board,
-    /// then Settings (only Settings once a tracker is connected,
-    /// 2753:12123).
-    fn render_header_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+    /// The page's own rows of its ⋮ menu (Figma 2753:11687): "Connect to
+    /// issue tracker…" while the project is on the local board, then Settings
+    /// (only Settings once a tracker is connected, 2753:12123).
+    fn menu_items(&self, cx: &Context<Self>) -> Vec<MenuEntry> {
         use super::board_state::HeaderItem;
-        let theme = Theme::of(cx);
-        let (open, cursor) = match self.state.mode {
-            Mode::HeaderMenu { cursor } => (true, cursor),
-            _ => (false, None),
-        };
-        let items = self.state.header_items();
-        // The Toolbar Button (2196:9319), in its Select style while its menu
-        // is up.
-        let button = style::toolbar_icon_button("board-more", heroicon(icons::ELLIPSIS_VERTICAL), open, &theme)
-            .role(gpui::Role::Button)
-            .aria_label("More")
-            .tooltip(style::tooltip("More"));
-        super::workflow_editor::menu_dropdown(
-            open,
-            &self.header_menu_anchor,
-            "board-menu",
-            button,
-            move |cx| {
-                let theme = Theme::of(cx);
-                let mut rows: Vec<AnyElement> = Vec::new();
-                for (ix, item) in items.iter().copied().enumerate() {
-                    if ix > 0 {
-                        rows.push(style::menu_divider(&theme).into_any_element());
-                    }
-                    let icon = match item {
-                        HeaderItem::ConnectTracker => icons::SQUARES_PLUS,
-                        HeaderItem::Settings => icons::COG_6_TOOTH,
-                    };
-                    rows.push(
-                        style::menu_item(format!("board-menu-{}", item.slug()), cursor == Some(ix), &theme)
-                            .child(heroicon(icon).text_color(theme.icon))
-                            .child(div().flex_1().min_w_0().truncate().child(item.label()))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                let intents = this.state.choose_header_item(ix);
-                                this.apply_intents(intents, window, cx);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    );
-                }
-                rows
-            },
-            style::MENU_WIDTH,
-            true,
-            |this: &mut IssuesView, cx| {
-                this.state.toggle_header_menu();
+        let items = self.state.header_items().into_iter().map(|item| {
+            let icon = match item {
+                HeaderItem::ConnectTracker => icons::SQUARES_PLUS,
+                HeaderItem::Settings => icons::COG_6_TOOTH,
+            };
+            let id = format!("board-menu-{}", item.slug());
+            MenuEntry::on_view(id, item.label(), cx, move |this: &mut Self, window, cx| {
+                let intents = this.state.choose_header_item(item);
+                this.apply_intents(intents, window, cx);
                 cx.notify();
-            },
-            |this: &mut IssuesView, _| {
-                if matches!(this.state.mode, Mode::HeaderMenu { .. }) {
-                    this.state.close_overlay();
-                    this.needs_focus = true;
-                }
-            },
-            cx,
-        )
+            })
+            .icon(icon)
+        });
+        items.enumerate().map(|(ix, item)| if ix > 0 { item.ruled() } else { item }).collect()
     }
 
-    /// The toolbar's search field (Figma's Searchbox): the input with its
+    /// The header's search field (Figma's Searchbox): the input with its
     /// own look off inside [`style::search_box`], and `Search` in
     /// `form_hint` while it is empty. Esc clears it and Enter keeps it, both
     /// handing the keyboard back to the board.
@@ -1777,7 +1729,7 @@ impl IssuesView {
             });
         let focus = input.read(cx).focus_handle(cx);
         let refocus = focus.clone();
-        style::search_box("board-search", field, focused, theme)
+        header::gives_way_next(style::search_box("board-search", field, focused, theme), SEARCH_MIN_W)
             .w(px(SEARCH_W))
             .on_click(move |_, window, cx| window.focus(&focus, cx))
             // A GitHub search on its way: a quiet spinner glyph at the end
@@ -3161,6 +3113,7 @@ mod tests {
 
     // ---- the header's ⋮ menu (`tracker-connect`) ----------------------------
 
+    /// Its own rows; the menu itself is the window's (`app_pane_menu_tests`).
     #[gpui::test]
     fn the_header_menu_connects_a_tracker_or_opens_settings(cx: &mut gpui::TestAppContext) {
         use crate::views::board_state::tests::issue;
@@ -3176,17 +3129,13 @@ mod tests {
             })
             .detach()
         });
-        assert!(!drawn(&mut cx, "board-menu-connect-tracker"));
-        click(&mut cx, "board-more");
-        assert!(drawn(&mut cx, "board-menu-connect-tracker") && drawn(&mut cx, "board-menu-settings"));
-        let (connect, settings_row) = (bounds(&mut cx, "board-menu-connect-tracker"), bounds(&mut cx, "board-menu-settings"));
-        assert!(connect.bottom() <= settings_row.top(), "Connect comes first, over Settings");
-        click(&mut cx, "board-menu-connect-tracker");
+        let items = |cx: &mut gpui::VisualTestContext| view.update(cx, |v, cx| v.menu_items(cx));
+        let ids = |rows: &[MenuEntry]| rows.iter().map(|r| r.id().to_string()).collect::<Vec<_>>();
+        let rows = items(&mut cx);
+        assert_eq!(ids(&rows), ["board-menu-connect-tracker", "board-menu-settings"], "Connect comes first");
+        cx.update(|window, cx| rows[0].choose(window, cx));
         assert_eq!(events.borrow().as_slice(), [CommandKind::ConnectTracker]);
-        assert!(!drawn(&mut cx, "board-menu-settings"), "a choice closes the menu");
-
-        click(&mut cx, "board-more");
-        click(&mut cx, "board-menu-settings");
+        cx.update(|window, cx| rows[1].choose(window, cx));
         assert_eq!(settings.borrow().as_slice(), [shelbi_app::settings::SettingsPage::Issues]);
 
         // A connected board's menu has only Settings.
@@ -3196,38 +3145,7 @@ mod tests {
             v.state.apply_reads(Some(r), None);
             cx.notify();
         });
-        click(&mut cx, "board-more");
-        assert!(drawn(&mut cx, "board-menu-settings"));
-        assert!(!drawn(&mut cx, "board-menu-connect-tracker"));
-    }
-
-    /// The ⋮ is the Toolbar Button (2196:9319) and its menu the Menu
-    /// (2879:26546): a click opens it with no row highlighted, and the
-    /// arrows then pick one for Enter.
-    #[gpui::test]
-    fn the_header_menu_is_the_figma_menu_and_opens_unhighlighted(cx: &mut gpui::TestAppContext) {
-        use crate::views::board_state::tests::issue;
-        let (view, mut cx) = open_board(cx, vec![issue("T1", "todo")]);
-        let events = record(&view, &mut cx);
-        let button = bounds(&mut cx, "board-more");
-        assert_eq!((button.size.width, button.size.height), (px(32.0), px(32.0)));
-
-        click(&mut cx, "board-more");
-        let mode = |cx: &gpui::VisualTestContext| view.read_with(cx, |v, _| v.state.mode.clone());
-        assert_eq!(mode(&cx), Mode::HeaderMenu { cursor: None }, "a click highlights no row");
-        let menu = bounds(&mut cx, "board-menu");
-        assert_eq!(menu.size.width, px(style::MENU_WIDTH));
-        let connect = bounds(&mut cx, "board-menu-connect-tracker");
-        assert_eq!(connect.size.height, px(style::MENU_ITEM_H));
-        assert_eq!(connect.left() - menu.left(), px(1.0), "the full inner width, inside the 1px edge");
-        assert_eq!(connect.size.width, menu.size.width - px(2.0));
-        assert_eq!(connect.top() - menu.top(), px(1.0 + style::MENU_PAD_Y), "8pt under the 1px edge");
-
-        cx.simulate_keystrokes("down");
-        assert_eq!(mode(&cx), Mode::HeaderMenu { cursor: Some(0) });
-        cx.simulate_keystrokes("enter");
-        assert_eq!(events.borrow().as_slice(), [CommandKind::ConnectTracker]);
-        assert!(!drawn(&mut cx, "board-menu"));
+        assert_eq!(ids(&items(&mut cx)), ["board-menu-settings"]);
     }
 
     // ---- the task pane (`dt-floating-task-pane`) ---------------------------

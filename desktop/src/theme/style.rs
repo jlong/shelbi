@@ -43,7 +43,6 @@ use gpui::{
 };
 use shelbi_core::StatusCategory;
 
-use super::card::Rounded;
 use super::motion::fill_layer;
 use super::Theme;
 use crate::assets::{heroicon, icons, status_glyph, Icon, StatusGlyph, ICON_SIZE, ICON_SIZE_BUTTON};
@@ -610,8 +609,8 @@ pub fn menu_divider(theme: &Theme) -> Div {
         .child(div().h(px(1.0)).w_full().bg(theme.opaque().divider_strong))
 }
 
-/// The Toolbar Button (Figma 2196:9319): a 32pt circle around a 20pt
-/// icon. At rest just the icon (`theme.icon`); the `theme.background` fill
+/// The Toolbar Button (Figma 2196:9319): a 32pt square with 8pt corners
+/// around a 20pt icon. At rest just the icon (`theme.icon`); the `theme.background` fill
 /// fades in on hover and deepens to `background_hover` while pressed. While
 /// `selected` (its menu is open) it takes the Select style: the cyan
 /// `select_fill` and a `select_label` icon.
@@ -628,7 +627,7 @@ pub fn toolbar_icon_button(
         [theme.background.opacity(0.0), theme.background, theme.background_hover]
     };
     let color = if selected { theme.select_label } else { theme.icon };
-    let radius = px(TOOLBAR_ICON_BUTTON / 2.0);
+    let radius = px(8.0);
     let selector = id.clone();
     let d = div()
         .id(id.clone())
@@ -646,7 +645,7 @@ pub fn toolbar_icon_button(
 /// The Toolbar Button's square.
 pub const TOOLBAR_ICON_BUTTON: f32 = 32.0;
 
-/// A [`toolbar_icon_button`]-sized circle with an opaque fill, for a button
+/// A circle the size of a [`toolbar_icon_button`] with an opaque fill, for a button
 /// that floats over content it can't count on (a photo, the scrim): the
 /// raised surface laid over the canvas, the theme's 1px ring and a soft
 /// drop ([`popover_shadow`]), and the hover and pressed fills laid over
@@ -690,20 +689,6 @@ pub fn floating_fills(theme: &Theme) -> [Hsla; 3] {
         super::glass::over(theme.background_hover, rest),
         super::glass::over(theme.background_active, rest),
     ]
-}
-
-/// [`button_base`]'s Secondary style for a button that floats over live
-/// content (a session's text): the same shape, label and states, on
-/// [`floating_fills`] with the 1px ring and soft drop
-/// ([`popover_shadow`]), so nothing behind it shows through its fill. The
-/// Secondary style's own fill is a tint, fine on a still surface but not
-/// over text. Paint it from [`Theme::opaque`] over a translucent window.
-pub fn floating_button_base(id: impl Into<SharedString>, size: ButtonSize, theme: &Theme) -> Stateful<Div> {
-    let id: SharedString = id.into();
-    let d = button_shell(id.clone(), ButtonKind::Secondary, size, theme)
-        .cursor_pointer()
-        .shadow(popover_shadow(theme));
-    fill_layer(d, id, px(6.0), floating_fills(theme))
 }
 
 /// A section heading: Base medium, loud.
@@ -1288,32 +1273,6 @@ pub fn tinted_icon_button(
     )
 }
 
-/// A screen's toolbar band's height (the Figma Issues Header).
-pub const TOOLBAR_H: f32 = 52.0;
-/// The toolbar band's room at its leading edge.
-pub const TOOLBAR_PAD_L: f32 = 12.0;
-/// The toolbar band's room at its trailing edge.
-pub const TOOLBAR_PAD_R: f32 = 16.0;
-
-/// A screen's toolbar band (the Figma Issues Header, which the Jobs and
-/// Reminders screen shares): a [`TOOLBAR_H`] row on the `toolbar` fill,
-/// 12px in at the left and 16px at the right, its items centered and 8px
-/// apart. It runs along the top of its region, whose corners it takes. The
-/// caller adds the items.
-pub fn toolbar_band(theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .pl(px(TOOLBAR_PAD_L))
-        .pr(px(TOOLBAR_PAD_R))
-        .h(px(TOOLBAR_H))
-        .flex_none()
-        .bg(theme.toolbar)
-        .card_top()
-}
-
 /// A toolbar action (the board's New issue): the Button at Small, Default
 /// style, with a left icon.
 pub fn toolbar_button(
@@ -1348,8 +1307,8 @@ pub fn xsmall_button(id: impl Into<SharedString>, label: impl Into<SharedString>
 /// 28px tall, its label then a down chevron in the Right Icon slot, in the
 /// Select style (the cyan tint, label and chevron) while its filter is set
 /// (`selected`) or its menu is up (`open`), and the Default style
-/// otherwise ([`filter_chip_kind`]). Each piece is `<id>-label` or
-/// `-right` to a test.
+/// otherwise ([`filter_chip_kind`]). Narrower, its label is cut short. Each
+/// piece is `<id>-label` or `-right` to a test.
 pub fn filter_chip(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -1366,7 +1325,7 @@ pub fn filter_chip(
     };
     let d = button_shell(id.clone(), kind, ButtonSize::Small, theme).cursor_pointer();
     fill_layer(d, id.clone(), px(6.0), [c.fill, c.hover, c.pressed])
-        .child(div().debug_selector(part("label")).whitespace_nowrap().child(label.into()))
+        .child(div().debug_selector(part("label")).min_w_0().truncate().child(label.into()))
         .child(dropdown_slot(ButtonSize::Small, c.icon).debug_selector(part("right")))
 }
 
@@ -1420,7 +1379,7 @@ fn search_box_sized(
         .cursor_text();
     fill_layer(d, id, px(radius), [theme.background, theme.background_hover, theme.background_hover])
         .child(heroicon(icons::MAGNIFYING_GLASS).text_color(theme.icon))
-        .child(div().relative().flex().flex_1().min_w_0().h_full().items_center().child(content))
+        .child(div().relative().flex().flex_1().min_w_0().h_full().items_center().overflow_hidden().child(content))
         .when(focused, |d| d.children(focus_bands(radius, theme)))
 }
 
@@ -1827,7 +1786,7 @@ mod tests {
         assert_eq!((ty.size(), ty.line_height(), ty.weight()), (16.0, 24.0, FontWeight::SEMIBOLD));
     }
 
-    /// A floating button (the provider chip over session text) hides what's
+    /// A floating button (the lightbox's, over a photo) hides what's
     /// behind it in every state, in both themes and at the window's most
     /// transparent setting, where the Secondary style's tint lets it through;
     /// hover and pressed still change its fill.
