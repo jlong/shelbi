@@ -106,15 +106,20 @@ fn the_nav_chip_takes_longer_to_a_farther_row(cx: &mut TestAppContext) {
     let mut slide = |view: View, row: &'static str| {
         select(&mut d, View::Session("orch".into()));
         d.advance(Duration::from_secs(1));
-        let to = d.bounds(row).expect("its row is drawn").top();
+        let end = d.bounds(row).expect("its row is drawn");
+        let to = end.top();
         select(&mut d, view);
-        let from = d.bounds("sliding-chip").expect("slides").top();
-        let mut arrives = 0;
+        let start = d.bounds("sliding-chip").expect("slides");
+        let from = start.top();
+        let mut arrives = 0u64;
         while d.bounds("sliding-chip").expect("arrives before it settles").top() < to {
             d.advance(Duration::from_millis(4));
             arrives += 4;
         }
         println!("{row}: {:.0}pt in {arrives}ms", (to - from).as_f32());
+        // The usual pace, not the card's.
+        let usual = crate::theme::motion::arrival(start, end).as_millis() as u64;
+        assert!(arrives.abs_diff(usual) <= 6, "{row}: {arrives}ms, not {usual}ms");
         arrives
     };
     let next = slide(View::Issues, "sidebar-nav-Issues");

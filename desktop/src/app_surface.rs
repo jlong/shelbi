@@ -28,7 +28,6 @@ use crate::panes::PaneHome;
 use crate::theme::motion::SharedTrack;
 
 /// What [`ShelbiWindow`] remembers between frames to place its regions.
-#[derive(Default)]
 pub(crate) struct SurfaceState {
     /// Whether the nav had the focus at the last frame that could tell.
     on_nav: bool,
@@ -48,13 +47,32 @@ pub(crate) struct SurfaceState {
     /// Whether the open workflow or agent editor was opened with the keyboard
     /// on Settings' page, which has it again when the editor closes.
     editor_from_page: bool,
-    /// The regions as last drawn, and the card's way between them.
+    /// The regions as last drawn, and the card's way between them
+    /// ([`card::track`]).
     pub(crate) track: SharedTrack,
     /// What the last frame showed.
     scene: Option<Scene>,
     /// The last frame's was still being put up: whose the keyboard is may
     /// not have been known.
     arriving: bool,
+}
+
+impl Default for SurfaceState {
+    fn default() -> Self {
+        Self {
+            on_nav: false,
+            dialog: false,
+            unsure: false,
+            elsewhere: false,
+            surfaces: None,
+            waited: None,
+            seen: None,
+            editor_from_page: false,
+            track: card::track(),
+            scene: None,
+            arriving: false,
+        }
+    }
 }
 
 /// What a window shows, as far as the card goes: when any of it changes the
@@ -132,10 +150,26 @@ impl ShelbiWindow {
             track.land();
         }
         track.pace(now);
+        drop(track);
+        self.with_card_on_its_way(surfaces, now)
+    }
+
+    /// `surfaces` as the card's place at `now` has them, and that place while
+    /// it slides. The regions' colors go by where it is and have no time of
+    /// their own.
+    fn with_card_on_its_way(&self, surfaces: Surfaces, now: Instant) -> (Surfaces, Option<Bounds<Pixels>>) {
+        let mut track = self.surface.track.borrow_mut();
         match track.frame(now) {
             Some(at) => (surfaces.sliding(card::covered(&track, at)), Some(at)),
             None => (surfaces, None),
         }
+    }
+
+    /// The themes the frame at `now` was drawn with.
+    #[cfg(test)]
+    pub(crate) fn drawn_surfaces(&self, now: Instant) -> Surfaces {
+        let rest = self.surface.surfaces.clone().expect("a frame was drawn");
+        self.with_card_on_its_way(rest, now).0
     }
 
     /// Whether the card is on its way.

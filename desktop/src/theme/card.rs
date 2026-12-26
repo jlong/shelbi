@@ -21,8 +21,9 @@
 //! ([`Rounded`]).
 //!
 //! In the main window the card slides to the region the keyboard went to
-//! (`app_surface.rs` decides when), on the [`SlideTrack`] the tabs' pill and
-//! the sidebar's chip slide on. Each region says where it is under its name
+//! (`app_surface.rs` decides when), on a [`SlideTrack`] of its own
+//! ([`track`]): it moves as the tabs' pill and the sidebar's chip do, in half
+//! their time. Each region says where it is under its name
 //! ([`NAV`], [`MAIN`], a pane's), the same every frame, card or not. On the
 //! way:
 //!
@@ -61,6 +62,16 @@ pub const TOP: f32 = 4.0;
 pub const GAP: f32 = shelbi_app::panes::GAP_PT;
 /// The line lit in a gap while it is dragged.
 pub const DRAG_LINE: f32 = 2.0;
+
+/// How much of the time other slides of its length take ([`SlideTrack`]) the
+/// card's takes. Regions are big and far apart: at the others' pace nearly
+/// every slide of it is a long one.
+pub const SLIDE_SHARE: f32 = 0.5;
+
+/// The track a window's card slides on.
+pub fn track() -> SharedTrack {
+    SlideTrack::shared_taking(SLIDE_SHARE)
+}
 
 /// Where each window's card is in the frame being drawn.
 #[derive(Default)]
