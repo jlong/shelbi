@@ -3938,6 +3938,9 @@ impl ShellState {
         if let Some(focus) = polled.closed {
             self.pane_focus_landed(&focus);
         }
+        if let Some(notice) = polled.notice {
+            self.toast.show(shelbi_app::toast::Toast::info(notice), now);
+        }
         if let Some(note) = polled.moved {
             self.toast.show(shelbi_app::toast::Toast::info(note), now);
         }

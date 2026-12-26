@@ -30,7 +30,8 @@
 //! kept as `panes.json.bad`, and nothing else resets. A bad page costs only
 //! that page. Writes are atomic (a temp file, then a rename), and a client's
 //! write leaves the other client's layouts, and its own other pages',
-//! exactly as it found them.
+//! exactly as it found them. A file from a newer Shelbi is left alone by both:
+//! nothing of it shows, nothing is saved, and the user is told.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -190,8 +191,8 @@ impl SavedLayout {
 pub enum FileProblem {
     /// Not JSON, not an object, or no version: set aside and started over.
     Corrupt(String),
-    /// Written by a newer Shelbi. Set aside on load (this build can't read
-    /// it), and never overwritten by a save.
+    /// Written by a newer Shelbi, which will read it again: neither a load
+    /// nor a save touches it.
     Newer(u64),
 }
 
@@ -309,7 +310,14 @@ pub struct Loaded {
     /// Why a saved layout wasn't used, when there was one and it was bad:
     /// for the client's log. `None` for a good file or no file.
     pub problem: Option<String>,
+    /// What to tell the user: the layouts are a newer Shelbi's, so none show
+    /// and none are saved.
+    pub notice: Option<&'static str>,
 }
+
+/// [`Loaded::notice`] for a file from a newer Shelbi.
+pub const NEWER_NOTICE: &str =
+    "A newer Shelbi saved this project's split panes. Until you update, they don't show here and new splits aren't saved.";
 
 impl Loaded {
     /// The layout `page` opens with.
@@ -324,7 +332,8 @@ impl Loaded {
 /// split. A bad file opens the same way and a bad page opens unsplit, and
 /// the file is kept as `panes.json.bad`: a whole bad file is moved there (the
 /// next save starts a fresh one), one with a bad page is copied there (every
-/// other layout in it stays in place).
+/// other layout in it stays in place). A file from a newer Shelbi isn't bad:
+/// it stays as it is, and the user is told ([`Loaded::notice`]).
 ///
 /// A pane is on one page: should a hand edit have it on two, it stays on the
 /// first and the other page counts as bad.
@@ -341,8 +350,14 @@ pub fn load(path: &Path, client: Client) -> Loaded {
     let file = match PanesFile::parse(&bytes) {
         Ok(file) => file,
         Err(problem) => {
-            let _ = fs::rename(path, bad_path(path));
-            return nothing(Some(format!("{}: {problem}", path.display())));
+            let newer = matches!(problem, FileProblem::Newer(_));
+            if !newer {
+                let _ = fs::rename(path, bad_path(path));
+            }
+            return Loaded {
+                notice: newer.then_some(NEWER_NOTICE),
+                ..nothing(Some(format!("{}: {problem}", path.display())))
+            };
         }
     };
     let mut pages: BTreeMap<Page, Layout> = BTreeMap::new();
@@ -369,6 +384,7 @@ pub fn load(path: &Path, client: Client) -> Loaded {
     Loaded {
         pages,
         problem: (!bad.is_empty()).then(|| format!("{}: {}", path.display(), bad.join("; "))),
+        notice: None,
     }
 }
 
@@ -667,21 +683,13 @@ mod tests {
         let loaded = load(&path, Client::Desktop);
         assert!(loaded.pages.is_empty());
         assert!(loaded.problem.is_some());
+        assert_eq!(loaded.notice, None);
         assert!(!path.exists(), "the bad file is moved aside");
         assert_eq!(fs::read(bad_path(&path)).unwrap(), b"{\"version\":1, \"desktop\": {");
         assert_eq!(fs::read(&neighbour).unwrap(), b"{\"keep\":1}", "nothing else resets");
         // The next save starts a fresh file.
         save(&path, Client::Desktop, &[(&chat, &loaded_four_panes())]).unwrap();
         assert_eq!(load(&path, Client::Desktop).problem, None);
-
-        // A future version: set aside on load, and never overwritten.
-        fs::write(&path, br#"{"version":9,"desktop":{}}"#).unwrap();
-        assert!(save(&path, Client::Desktop, &[(&chat, &Layout::project())]).is_err());
-        assert_eq!(fs::read(&path).unwrap(), br#"{"version":9,"desktop":{}}"#);
-        let loaded = load(&path, Client::Desktop);
-        assert!(loaded.pages.is_empty());
-        assert!(loaded.problem.unwrap().contains("version 9"));
-        assert_eq!(fs::read(bad_path(&path)).unwrap(), br#"{"version":9,"desktop":{}}"#);
 
         // One bad page: that page falls back, the file is copied aside, and
         // every other layout in it still restores.
@@ -708,6 +716,26 @@ mod tests {
         let desktop = load(&path, Client::Desktop);
         assert_eq!(desktop.pages.keys().collect::<Vec<_>>(), [&chat]);
         assert!(desktop.problem.unwrap().contains("Issues"));
+    }
+
+    /// Opening a project reads its layouts before anything is saved, so a
+    /// newer Shelbi's file has to survive both, in that order.
+    #[test]
+    fn a_file_from_a_newer_shelbi_is_left_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let newer = br#"{"version":9,"desktop":{}}"#;
+        fs::write(&path, newer).unwrap();
+        for client in [Client::Desktop, Client::Tui] {
+            let loaded = load(&path, client);
+            assert!(loaded.pages.is_empty());
+            assert!(loaded.problem.unwrap().contains("version 9"));
+            assert_eq!(loaded.notice, Some(NEWER_NOTICE));
+            assert!(save(&path, client, &[(&Page::Orchestrator, &loaded_four_panes())]).is_err());
+        }
+        assert_eq!(fs::read(&path).unwrap(), newer);
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(files, [FILE_NAME], "and nothing is put beside it");
     }
 
     #[test]

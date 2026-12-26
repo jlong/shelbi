@@ -702,6 +702,49 @@ fn a_shell_tab_comes_back_after_a_reboot(cx: &mut TestAppContext) {
     assert_eq!(kept.get(&second), Some(&went.0));
 }
 
+/// A shell tab whose layout doesn't read when the app opens again: its shells
+/// still run, so they come back in it, side by side, none started twice.
+#[gpui::test]
+fn the_shells_of_a_tab_that_doesnt_read_are_attached_to_again(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, _) = with_shell(cx, &f);
+    let first = shells.last_pane();
+    let second = split_shell_with(cx, h, PaneCommand::SplitDown);
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    update(cx, h, |w, _, cx| w.record_slot(cx));
+    let slot = cx.update(|cx| cx.global::<Shell>().session.slots[0].clone());
+    update(cx, h, |_, window, _| window.remove_window());
+
+    // One pane is of a kind this build doesn't have.
+    let mut file = serde_json::to_value(window_state::WindowSession { slots: vec![slot] }).unwrap();
+    file["slots"][0]["shell_tabs"][0]["layout"]["panes"][second.as_str()] = serde_json::json!({ "kind": "hologram" });
+    let dir = TempDir::new("unread");
+    let path = dir.0.join("desktop-windows.json");
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let session = window_state::WindowSession::load_from(&path).unwrap();
+    let mut plan = window_state::launch_plan(Some(&session), None, None, &|_| true, &|_| WindowState::default());
+    let mut state = plan.remove(0).state;
+    state.tabs = vec![ProjectKey::local("alpha"), ProjectKey::local("beta")];
+    let h = cx.update(|cx| {
+        open_window_as(Opening::Blank, 0, state, None, cx);
+        cx.global::<Shell>().windows.last().unwrap().handle
+    });
+    draw(cx, h);
+    draw(cx, h);
+    let back = shell_tab(cx, h);
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", back.as_str()], "at its place");
+    assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&back)), "the tab it was left on");
+    assert_eq!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&back)].layout().leaves()), [first.clone(), second.clone()]);
+    for pane in [&first, &second] {
+        assert_eq!(shells.panes.spawned(pane), [true, false], "reattached, never started again");
+    }
+    assert_eq!(shells.ended(), 0);
+    // Closing it ends them, as it does any tab's.
+    update(cx, h, |w, window, cx| w.end_shell_tab_panes(&back, window, cx));
+    cx.run_until_parked();
+    assert_eq!(shells.ended(), 2);
+}
+
 /// A window left on a shell tab (`restore-session`) comes back at launch
 /// on no project, showing that tab, its project tabs beside it.
 #[gpui::test]

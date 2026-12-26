@@ -26,7 +26,9 @@
 //! The files are the desktop app's to write. Only the slots' tabs are read by
 //! another program: `shelbi remote list`, for this machine's tab order
 //! ([`shelbi_app::launch::desktop_windows`]). A missing or unreadable file is the
-//! default state, never an error: a window must always open.
+//! default state, never an error: a window must always open. The session file
+//! is read a piece at a time (`crate::window_state_read`), so a tab that
+//! doesn't read costs no other tab or window.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 pub use shelbi_app::launch::desktop_windows::{SavedMachineTabs, SESSION_FILE_NAME};
 use shelbi_app::nav::{DEFAULT_SIDEBAR_WIDTH, LEGACY_DOCS_VIEW};
+use shelbi_app::panes::store::bad_path;
 use shelbi_app::panes::PaneId;
 use shelbi_app::View;
 use shelbi_app::source::ProjectKey;
@@ -364,9 +367,24 @@ impl WindowSession {
     /// The saved session; `None` when there is no file yet (the first launch
     /// after the upgrade, which migrates).
     pub fn load() -> Option<WindowSession> {
-        let path = Self::path()?;
+        Self::load_from(&Self::path()?)
+    }
+
+    /// [`Self::load`] from the file at `path`. What doesn't read is left out
+    /// alone (`crate::window_state_read`), and the file as it was is kept
+    /// beside it as `desktop-windows.json.bad`.
+    pub(crate) fn load_from(path: &Path) -> Option<WindowSession> {
         let bytes = std::fs::read(path).ok()?;
-        Some(serde_json::from_slice(&bytes).unwrap_or_default())
+        let (session, problems) = crate::window_state_read::read(&bytes);
+        if !problems.is_empty() {
+            // Before the next save writes what is left of it.
+            let kept = bad_path(path);
+            if let Err(error) = std::fs::write(&kept, &bytes) {
+                tracing::warn!(%error, "couldn't keep a copy of the window slots at {}", kept.display());
+            }
+            tracing::warn!("{} didn't all read (kept as {}): {}", path.display(), kept.display(), problems.join("; "));
+        }
+        Some(session)
     }
 
     /// Save it. Blocking disk IO: call it off the UI thread.

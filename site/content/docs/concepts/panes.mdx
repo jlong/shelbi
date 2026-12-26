@@ -215,6 +215,12 @@ when Shelbi quits.
   the page shows again, by the same rules.
 - If `panes.json` can't be read, the project opens with one pane, and the bad
   file is kept beside it as `panes.json.bad`.
+- If a newer Shelbi saved `panes.json`, the project opens with one pane and
+  Shelbi says so. The file stays as it is for the newer version, and splits you
+  make meanwhile aren't saved.
+- If a shell tab's layout can't be read, the desktop app puts its shells side by
+  side in one tab, and the other tabs and windows come back as they were. The
+  file is kept as `desktop-windows.json.bad`.
 
 Restarting the daemon doesn't disturb the panes: they stay attached.
 
