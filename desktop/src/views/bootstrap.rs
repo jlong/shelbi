@@ -25,6 +25,7 @@ use shelbi_app::launch::machines::{MachineError, MachineStatus};
 use shelbi_app::launch::remote::{RemoteError, RemoteSession, REOPEN_LABEL};
 use shelbi_app::launch::setup::{SetupFlow, SetupKind, SetupPress};
 use shelbi_app::launch::RemoteListing;
+use shelbi_state::tailnet::ssh::ApprovalLink;
 use shelbi_state::tailnet::{FailedPart, Unreachable};
 
 /// The CLI's install and upgrade commands and the app's own upgrade
@@ -590,7 +591,7 @@ pub enum MachineClick {
     /// The install instructions ([`INSTALL_URL`]).
     Install,
     /// The page where the user approves the sign-in.
-    OpenLink(String),
+    OpenLink(ApprovalLink),
     /// A button of the setup's checklist.
     Setup(SetupPress),
 }
@@ -607,8 +608,10 @@ pub struct MachineScreen {
     /// What happened and what to do, a paragraph each.
     pub body: Vec<String>,
     /// A command to run in a terminal, with a copy button (the host key's
-    /// `ssh devbox`), or a link to open.
+    /// `ssh devbox`), or the link in [`approval`](Self::approval).
     pub command: Option<String>,
+    /// Where the user approves the sign-in, when it waits for that.
+    pub approval: Option<ApprovalLink>,
     /// The main button, if there is one to press.
     pub action: Option<MachineAction>,
     /// Its connect (or start) is running: the button waits.
@@ -670,6 +673,7 @@ impl MachineScreen {
             title,
             body: Vec::new(),
             command: None,
+            approval: None,
             action: None,
             busy: false,
             change_host: false,
@@ -677,11 +681,6 @@ impl MachineScreen {
             projects: Vec::new(),
             setup: None,
         }
-    }
-
-    /// Where the user approves the sign-in, when it waits for that.
-    pub fn approval(&self) -> Option<&str> {
-        self.command.as_deref().filter(|_| self.kind == MachineScreenKind::NeedsApproval)
     }
 
     fn say(mut self, line: impl Into<String>) -> Self {
@@ -813,7 +812,8 @@ impl MachineScreen {
                                  browser, approve it, then try again:"
                             )),
                     );
-                    s.command = Some(link.clone());
+                    s.command = Some(link.to_string());
+                    s.approval = Some(link.clone());
                     s
                 }
                 MachineError::HostKey => {
@@ -1073,7 +1073,7 @@ pub fn render_machine_screen(
         buttons = buttons.children(press.into_iter().rev());
     }
     // Approving it is what helps, and trying again comes after that.
-    if let Some(link) = screen.approval() {
+    if let Some(link) = &screen.approval {
         buttons = buttons.child(
             style::icon_label_button(
                 "machine-screen-open-link",
@@ -1083,11 +1083,11 @@ pub fn render_machine_screen(
                 ButtonSize::Base,
                 theme,
             )
-            .on_click(click(MachineClick::OpenLink(link.to_string()))),
+            .on_click(click(MachineClick::OpenLink(link.clone()))),
         );
     }
     if let Some(action) = screen.action {
-        let kind = if screen.approval().is_some() { ButtonKind::Secondary } else { action.kind() };
+        let kind = if screen.approval.is_some() { ButtonKind::Secondary } else { action.kind() };
         buttons = buttons.child(if screen.busy {
             style::pending_button(
                 "machine-screen-action",
@@ -1541,14 +1541,14 @@ mod tests {
 
         fn every_error() -> Vec<(MachineError, Option<RemoteError>)> {
             let host = "jlong@devbox".to_string();
-            let link = "https://login.tailscale.com/a/123";
+            let link = crate::links::staged_approval("https://login.tailscale.com/a/123");
             vec![
                 (MachineError::Unreachable { retrying: false }, Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::Unreachable { retrying: true }, None),
                 (MachineError::Offline(gone()), Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::SignIn { asked: true }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: true })),
                 (MachineError::SignIn { asked: false }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: false })),
-                (MachineError::NeedsApproval { link: link.into() }, Some(RemoteError::NeedsApproval { host: host.clone(), link: link.into() })),
+                (MachineError::NeedsApproval { link: link.clone() }, Some(RemoteError::NeedsApproval { host: host.clone(), link })),
                 (MachineError::HostKey, Some(RemoteError::HostKey { host: host.clone() })),
                 (MachineError::NoShelbi, Some(RemoteError::NoShelbi { host: host.clone() })),
                 (MachineError::NotNative { notice: "Shelbi on devbox can't open a full window here.".into() }, None),
@@ -1588,7 +1588,7 @@ mod tests {
         #[test]
         fn an_approval_shows_its_link_to_copy() {
             let link = "https://login.tailscale.com/a/123";
-            let s = of(MachineStatus::Error(MachineError::NeedsApproval { link: link.into() }), None);
+            let s = of(MachineStatus::Error(MachineError::NeedsApproval { link: crate::links::staged_approval(link) }), None);
             assert_eq!(s.title, "devbox needs your approval");
             assert_eq!(s.command.as_deref(), Some(link));
         }
@@ -1648,7 +1648,7 @@ mod tests {
                     ..MachineFacts::default()
                 })
             };
-            let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()) };
+            let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()), approval: None };
             let online = Unreachable { failure, online: true, renamed_to: None };
             let line = "It’s online on your tailnet, but SSH didn’t connect: Connection refused.";
             let first = screen(false, Some(online.clone()));
@@ -1674,7 +1674,7 @@ mod tests {
             let body = |retrying, part: Option<FailedPart>, diagnosis| {
                 let status = MachineStatus::Error(MachineError::Unreachable { retrying });
                 let online = |part| Unreachable {
-                    failure: Failure { part, line: Some("Connection refused".into()) },
+                    failure: Failure { part, line: Some("Connection refused".into()), approval: None },
                     online: true,
                     renamed_to: None,
                 };

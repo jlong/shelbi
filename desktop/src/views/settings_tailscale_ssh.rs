@@ -243,7 +243,7 @@ impl SettingsView {
                 )
                 .role(Role::Button)
                 .aria_label(ssh::OPEN_LINK_LABEL)
-                .on_click(move |_, _, cx| cx.open_url(&link));
+                .on_click(move |_, _, cx| crate::links::open_approval(&link, cx));
                 let says = shelbi_state::tailnet::ssh::needs_approval(&m.name) + ".";
                 let id = format!("{TABLE}-approve-{}", m.id);
                 out.push(ui::callout(id, CalloutTone::Warning, says, theme).action(open).into_any_element());

@@ -497,10 +497,104 @@ pub fn wrong_tailnet_key(name: &str) -> String {
 /// as long as Tailscale keeps one open.
 pub const APPROVAL_WAIT: TimeDelta = TimeDelta::minutes(30);
 
+/// Where Tailscale has people sign in, and approve one.
+const LOGIN_HOST: &str = "login.tailscale.com";
+
+/// The control server of every tailnet that didn't choose its own. Its links
+/// are on [`LOGIN_HOST`].
+const DEFAULT_CONTROL_HOST: &str = "controlplane.tailscale.com";
+
+/// A link to approve a sign-in at: `https`, on Tailscale's login site or on the
+/// tailnet's own control server.
+///
+/// [`read`](Self::read) is the only way to make one from text. One that comes
+/// from a file wasn't checked yet, and the answer can change, so whoever opens
+/// it asks [`to_open`](Self::to_open).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApprovalLink(String);
+
+impl ApprovalLink {
+    /// `text` as a link, if it is one. For one that isn't on Tailscale's login
+    /// site it asks Tailscale which control server the tailnet has, so never
+    /// call it from a UI thread.
+    pub fn read(text: &str) -> Option<ApprovalLink> {
+        let server = Server::of(text)?;
+        let link = ApprovalLink(text.to_string());
+        if link.to_open().is_none() {
+            let own = super::control_server_now()?;
+            if Server::of(&own)? != server || server.host == DEFAULT_CONTROL_HOST {
+                return None;
+            }
+            // `to_open` goes by the file, in every process.
+            let saved = super::rewrite(|file| Some(TailnetFile { control_server: Some(own), ..file?.clone() }));
+            if let Err(e) = saved {
+                tracing::debug!("the tailnet's control server couldn't be saved: {e}");
+            }
+            link.to_open()?;
+        }
+        Some(link)
+    }
+
+    /// The link for the browser, if it still is one to open. It only looks at a
+    /// file.
+    pub fn to_open(&self) -> Option<&str> {
+        let server = Server::of(&self.0)?;
+        let is_own = || {
+            let own = last_reading().and_then(|file| Server::of(file.control_server.as_deref()?));
+            own.is_some_and(|own| own == server)
+        };
+        (server.is_login() || is_own()).then_some(self.as_str())
+    }
+
+    /// The link to show.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ApprovalLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Where an `https` URL leads.
+#[derive(Debug, PartialEq, Eq)]
+struct Server {
+    host: String,
+    port: u16,
+}
+
+impl Server {
+    /// `None` for anything but a plain `https` URL. It is stricter than a
+    /// browser, so that there is only one way to read what it takes.
+    fn of(url: &str) -> Option<Server> {
+        let rest = url.strip_prefix("https://")?;
+        if !rest.chars().all(|c| c.is_ascii_graphic() && !"\\\"<>^`{|}".contains(c)) {
+            return None;
+        }
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => (host, port.parse().ok()?),
+            Some(_) => return None,
+            None => (authority, 443),
+        };
+        // No user name, escape or IPv6 address.
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.';
+        let is_host = !host.is_empty() && host.chars().all(is_name);
+        is_host.then(|| Server { host: host.to_ascii_lowercase(), port })
+    }
+
+    fn is_login(&self) -> bool {
+        self.host == LOGIN_HOST && self.port == 443
+    }
+}
+
 /// A sign-in Tailscale holds until someone approves it in a browser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
-    pub link: String,
+    pub link: ApprovalLink,
     pub asked: DateTime<Utc>,
     /// The `ssh` that waits for it. Once approved, it's the shared connection.
     pub pid: u32,
@@ -508,8 +602,8 @@ pub struct Approval {
 
 impl Approval {
     /// Asked for just now, by the `ssh` with this process id.
-    pub fn now(link: &str, pid: u32) -> Approval {
-        Approval { link: link.to_string(), asked: Utc::now(), pid }
+    pub fn now(link: &ApprovalLink, pid: u32) -> Approval {
+        Approval { link: link.clone(), asked: Utc::now(), pid }
     }
 
     /// Whether the sign-in is still waiting, so that asking again would only
@@ -517,7 +611,7 @@ impl Approval {
     pub fn is_waiting(&self) -> bool {
         let age = Utc::now() - self.asked;
         let is_running = || shelbi_core::platform::pid_alive(self.pid);
-        self.pid > 1 && age < APPROVAL_WAIT && age > -APPROVAL_WAIT && is_running()
+        self.pid > 1 && age < APPROVAL_WAIT && age > -APPROVAL_WAIT && is_running() && self.link.to_open().is_some()
     }
 }
 
@@ -530,10 +624,11 @@ pub fn waiting_approval(host: &str) -> Option<Approval> {
 /// Every machine whose last sign-in had to be approved, with the link it asked
 /// with. One stays here until a sign-in works, also when nobody approved it in
 /// time.
-pub fn needing_approval() -> BTreeMap<String, String> {
+pub fn needing_approval() -> BTreeMap<String, ApprovalLink> {
     let file = last_reading();
     let hosts = file.iter().flat_map(|file| &file.hosts);
-    hosts.filter_map(|(host, is)| Some((host.clone(), is.approval.as_ref()?.link.clone()))).collect()
+    let links = hosts.filter_map(|(host, is)| Some((host.clone(), is.approval.as_ref()?.link.clone())));
+    links.filter(|(_, link)| link.to_open().is_some()).collect()
 }
 
 /// Record that a sign-in to `host` waits for `approval`, or (`None`) that one
@@ -551,19 +646,6 @@ pub fn set_approval(host: &str, approval: Option<Approval>) {
     if let Err(e) = saved {
         tracing::debug!("{host}'s approval couldn't be saved: {e}");
     }
-}
-
-const APPROVE: &str = "approve the sign-in on Tailscale: ";
-
-/// What a connection that waits for an approval says went wrong. Every surface
-/// that shows a failure's line then shows the link.
-pub fn approval_line(link: &str) -> String {
-    format!("{APPROVE}{link}")
-}
-
-/// The link in an [`approval_line`].
-pub fn approval_in(line: &str) -> Option<&str> {
-    line.split_once(APPROVE).map(|(_, link)| link.trim())
 }
 
 /// "devbox needs you to approve the sign-in on Tailscale".

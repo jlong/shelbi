@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::MutexGuard;
 
 use shelbi_orchestrator::tailscale_ssh::Busy;
-use shelbi_state::tailnet::ssh::{Approval, Connection};
+use shelbi_state::tailnet::ssh::{Approval, ApprovalLink, Connection};
 use shelbi_state::test_support::write_tailscale_ssh;
 
 use super::*;
@@ -129,7 +129,7 @@ fn workers_that_were_cut_off_are_told_once() {
 fn an_approval_is_told_once_however_often_its_link_changes() {
     let home = Home::new();
     ssh::set_connection("devbox", &Connection::Tailscale { host_name: "100.64.0.3".into() }, false).unwrap();
-    let link = |n: u32| format!("https://login.tailscale.com/a/{n}");
+    let link = |n: u32| ApprovalLink::read(&format!("https://login.tailscale.com/a/{n}")).unwrap();
     let asks = |n| ssh::set_approval("devbox", Some(Approval::now(&link(n), std::process::id())));
     let (mut connections, _) = answering(Vec::new());
     connections.tick_and_wait(Instant::now());

@@ -40,7 +40,9 @@ use shelbi_ssh::askpass::{wait_for_output, Askpass, PromptWatch};
 use shelbi_ssh::failure::StderrTail;
 
 use super::remote::{validate_host, RemoteError};
-use super::ssh::{classify_relay_failure, not_ready, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
+use super::ssh::{
+    classify_relay_failure, not_ready, relay_command, remote_control_path, transport_error, SshAuth, SshOutput, STEP_DEADLINE,
+};
 use crate::source::remote::RelayLink;
 use crate::source::wire::Querier;
 
@@ -69,8 +71,7 @@ impl RemoteLink {
         // unreachable host a link would keep retrying.
         shelbi_ssh::ssh_supported().map_err(|e| RemoteError::Failed(e.to_string()))?;
         let auth = SshAuth::detect().for_host(&host);
-        let unreachable = |e: std::io::Error| RemoteError::Unreachable { host: host.clone(), reason: e.to_string() };
-        if let Some(refused) = not_ready(&host, &auth, STEP_DEADLINE).map_err(unreachable)? {
+        if let Some(refused) = not_ready(&host, &auth, STEP_DEADLINE).map_err(|e| transport_error(&host, &e))? {
             let failed = || RemoteError::Unreachable { host: host.clone(), reason: refused.stderr.trim().to_string() };
             return Err(classify_relay_failure(&host, &refused).unwrap_or_else(failed));
         }

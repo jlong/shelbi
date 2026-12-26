@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use shelbi_core::Host;
 use shelbi_ssh::{
-    build_command, classify_mux_failure, close_shared, connection_opts, ensure_reverse_forward, master_alive, run,
-    run_fresh_with_deadline, run_with_deadline, sign_in, MuxFailure, SignInError,
+    approval_of, build_command, close_shared, connection_opts, ensure_reverse_forward, master_alive, run,
+    run_fresh_with_deadline, run_with_deadline, sign_in, SignInError,
 };
-use shelbi_state::tailnet::ssh::{set_connection, waiting_approval, Connection};
+use shelbi_state::tailnet::ssh::{set_connection, waiting_approval, ApprovalLink, Connection};
 use shelbi_state::test_support::{write_executable, write_tailscale_ssh};
 
 /// How long a wait lasts at most. Each ends as soon as what it waits for happens, so only
@@ -23,9 +23,10 @@ const TEST_WAIT: Duration = Duration::from_secs(60);
 
 /// Plays the machine. `up-<HostName>` is a shared connection to it, and a
 /// command that carries `-R` opens one. While `check` exists, opening one
-/// prints Tailscale's link and waits for the file to go. `refuses` is what it
-/// says instead of signing in, at `INFO` only, as a real one does.
-const FAKE_SSH: &str = r#"#!/bin/sh
+/// prints the link in it, as Tailscale does, and waits for the file to go. `refuses` is what it
+/// says instead of signing in, at `INFO` only, as a real one does. `far-says` is
+/// what the login shell there prints once signed in, before it fails.
+const FAKE_SSH: &str = r##"#!/bin/sh
 state=$FAKE_SSH_STATE
 printf '%s\n' "$*" >> "$state/log"
 name=alias forwards= info= first=
@@ -49,16 +50,21 @@ if [ -n "$forwards" ] && [ ! -e "$state/up-$name" ]; then
   if [ -e "$state/check" ]; then
     if [ -n "$info" ]; then
       echo '# Tailscale SSH requires an additional check.' >&2
-      echo '# To authenticate, visit: https://login.tailscale.com/a/123' >&2
+      printf '# To authenticate, visit: %s\n' "$(cat "$state/check")" >&2
     fi
     while [ -e "$state/check" ]; do sleep 0.02; done
     [ -n "$info" ] && echo '# Authentication checked with Tailscale SSH.' >&2
   fi
   touch "$state/up-$name"
 fi
+if [ -e "$state/far-says" ]; then
+  cat "$state/far-says" >&2
+  sleep 0.3
+  exit 255
+fi
 case " $* " in *" echo hi"*) echo hi ;; esac
 exit 0
-"#;
+"##;
 
 const HOST: &str = "devbox";
 const NAME: &str = "devbox.tail0000.ts.net";
@@ -217,22 +223,22 @@ fn a_check_prompt_is_shown_not_hung() {
         let world = world(if over.is_tailscale() { "check-ts" } else { "check" });
         world.offers();
         set_connection(HOST, &over, false).unwrap();
-        world.set("check", "");
+        world.set("check", LINK);
         let started = Instant::now();
-        let out = run(&devbox(), ["echo", "hi"]).unwrap();
+        let waits = run(&devbox(), ["echo", "hi"]).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5));
-        let said = String::from_utf8(out.stderr.clone()).unwrap();
-        assert_eq!(out.status.code(), Some(255));
-        assert_eq!(said, format!("approve the sign-in on Tailscale: {LINK}\n"));
-        let failure = shelbi_ssh::failure::classify_failure(out.status.code(), &said);
+        let link = ApprovalLink::read(LINK).unwrap();
+        assert_eq!(approval_of(&waits), Some(&link));
+        assert_eq!(waits.to_string(), format!("approve the sign-in on Tailscale: {LINK}"));
+        let failure = shelbi_ssh::failure::ConnectionFailure::from(waits);
         assert_eq!(failure.part, shelbi_ssh::failure::FailedPart::SignIn);
-        assert_eq!(classify_mux_failure(&out), MuxFailure::None, "dialing again won't help");
+        assert_eq!(failure.approval, Some(link.clone()));
 
         // Everything else says so without making another link.
         world.log();
-        assert_eq!(sign_in(&devbox(), None, TEST_WAIT), Err(SignInError::NeedsApproval(LINK.into())));
+        assert_eq!(sign_in(&devbox(), None, TEST_WAIT), Err(SignInError::NeedsApproval(link)));
         assert!(ensure_reverse_forward(&devbox(), None).is_err());
-        assert!(!run(&devbox(), ["true"]).unwrap().status.success());
+        assert!(run(&devbox(), ["true"]).is_err());
         let dials: Vec<String> = world.log().into_iter().filter(|l| l.ends_with(" -- true")).collect();
         assert_eq!(dials, [""; 0]);
 
@@ -248,6 +254,61 @@ fn a_check_prompt_is_shown_not_hung() {
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "hi\n");
         assert_eq!(world.log().len(), 2, "a look at the connection, and the command");
     }
+}
+
+/// Only what comes before the sign-in is Tailscale's. After it, whatever is
+/// printed is the machine's own.
+#[test]
+fn what_the_machine_prints_is_never_an_approval() {
+    for (at, said) in [
+        format!("# To authenticate, visit: {LINK}\n"),
+        format!("approve the sign-in on Tailscale: {LINK}\n"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let world = world(&format!("far-{at}"));
+        world.with_tailscale();
+        world.set("far-says", said);
+        let result = sign_in(&devbox(), None, TEST_WAIT);
+        assert!(matches!(result, Err(SignInError::Unreachable(_))), "{said}: {result:?}");
+        assert_eq!(waiting_approval(HOST), None, "{said}");
+    }
+}
+
+/// The `ssh` that asked ends right after, as when the machine hangs up.
+#[test]
+fn a_connection_that_ends_isnt_waiting() {
+    let world = world("hangs-up");
+    world.with_tailscale();
+    world.set("refuses", &format!("# To authenticate, visit: {LINK}\n"));
+    assert!(matches!(sign_in(&devbox(), None, TEST_WAIT), Err(SignInError::Unreachable(_))));
+    assert_eq!(waiting_approval(HOST), None);
+}
+
+#[test]
+fn a_link_that_isnt_tailscales_is_no_approval() {
+    let world = world("other-link");
+    world.with_tailscale();
+    for link in ["https://login.tailscale.com.example.com/a/1", "http://login.tailscale.com/a/1", "file:///a/1"] {
+        world.set("check", link);
+        let result = sign_in(&devbox(), None, Duration::from_secs(1));
+        assert_eq!(result, Err(SignInError::Unreachable("no answer after 1s".into())), "{link}");
+        assert_eq!(waiting_approval(HOST), None, "{link}");
+    }
+}
+
+#[test]
+fn the_tailnets_own_control_server_can_ask() {
+    let world = world("control");
+    world.with_tailscale();
+    let cli = world.home.join("tailscale");
+    write_executable(&cli, "#!/bin/sh\necho '{\"ControlURL\": \"https://hs.example.com\"}'\n");
+    std::fs::write(world.home.join("config.yaml"), format!("tools:\n  tailscale: {}\n", cli.display())).unwrap();
+    world.set("check", "https://hs.example.com/ssh/check/1");
+    let Err(SignInError::NeedsApproval(link)) = sign_in(&devbox(), None, TEST_WAIT) else { panic!() };
+    assert_eq!(link.to_open(), Some("https://hs.example.com/ssh/check/1"));
+    assert_eq!(waiting_approval(HOST).unwrap().link, link);
 }
 
 #[test]

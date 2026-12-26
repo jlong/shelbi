@@ -350,7 +350,7 @@ impl Dialog {
                 out.text(&view.message().unwrap_or_default(), plain);
                 if let Some(link) = view.link() {
                     out.blank();
-                    out.text(link, Style::default().fg(p.cyan));
+                    out.text(link.as_str(), Style::default().fg(p.cyan));
                 }
             }
             Phase::Failed(failed) => {

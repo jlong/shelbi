@@ -255,10 +255,10 @@ fn a_name_or_a_key_cant_add_a_line_of_its_own() {
 fn an_approval_waits_as_long_as_its_ssh_does() {
     let home = Home::with("offers_ssh");
     home.store(&now_with("offers_ssh"));
-    let link = "https://login.tailscale.com/a/123";
+    let link = &ApprovalLink::read("https://login.tailscale.com/a/123").unwrap();
     let mut ssh = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     set_approval("devbox", Some(Approval::now(link, ssh.id())));
-    assert_eq!(waiting_approval("devbox").unwrap().link, link);
+    assert_eq!(waiting_approval("devbox").unwrap().link, *link);
     // A refresh keeps it.
     let before = read().unwrap();
     let after = TailnetFile::after(Some(&before), &status("offers_ssh"), before.routes.clone(), Utc::now(), Duration::ZERO);
@@ -276,14 +276,114 @@ fn an_approval_waits_as_long_as_its_ssh_does() {
 
 #[test]
 fn a_failure_that_waits_for_approval_says_so_with_the_link() {
-    let failure = Failure {
-        part: FailedPart::SignIn,
-        line: Some(format!("relay channel is unreachable: {}", approval_line("https://login.tailscale.com/a/123"))),
-    };
+    let link = ApprovalLink::read("https://login.tailscale.com/a/123");
+    let line = Some("approve the sign-in on Tailscale: https://login.tailscale.com/a/123".to_string());
+    let failure = Failure { part: FailedPart::SignIn, line, approval: link };
     let unreachable = Unreachable { failure, online: true, renamed_to: None };
     assert_eq!(
         unreachable.sentence("devbox").unwrap(),
         "devbox needs you to approve the sign-in on Tailscale: https://login.tailscale.com/a/123"
     );
-    assert_eq!(approval_in("Connection refused"), None);
+    // The same words without a link that was checked are only words.
+    let failure = Failure { approval: None, ..unreachable.failure };
+    let unreachable = Unreachable { failure, ..unreachable };
+    assert!(unreachable.sentence("devbox").unwrap().starts_with("devbox is online, but SSH didn't connect: "));
+}
+
+#[test]
+fn only_https_on_tailscales_login_site_is_a_link_to_approve_at() {
+    let _home = Home::with("offers_ssh");
+    for link in ["https://login.tailscale.com/a/123", "https://Login.Tailscale.com:443/a/1?b=c#d"] {
+        assert_eq!(ApprovalLink::read(link).unwrap().to_open(), Some(link));
+    }
+    for other in [
+        "",
+        "login.tailscale.com/a/1",
+        "http://login.tailscale.com/a/1",
+        "HTTPS://login.tailscale.com/a/1",
+        "file:///etc/hosts",
+        "javascript://login.tailscale.com/a/1",
+        "https:login.tailscale.com/a/1",
+        "https:///login.tailscale.com/a/1",
+        "https://login.tailscale.com:8443/a/1",
+        "https://login.tailscale.com:+443/a/1",
+        "https://login.tailscale.com:/a/1",
+        "https://login.tailscale.com./a/1",
+        "https://login.tailscale.com.example.com/a/1",
+        "https://login-tailscale.com/a/1",
+        "https://tailscale.com/a/1",
+        "https://x.login.tailscale.com/a/1",
+        "https://example.com/login.tailscale.com/a/1",
+        "https://example.com/?https://login.tailscale.com/a/1",
+        "https://login.tailscale.com@example.com/a/1",
+        "https://me@login.tailscale.com/a/1",
+        "https://example.com\\@login.tailscale.com/a/1",
+        "https://login.tailscale.com\\.example.com/a/1",
+        "https://login.tailscale%2ecom/a/1",
+        "https://login.tail\u{455}cale.com/a/1",
+        "https://login.tailscale.com/a/1 https://example.com",
+        "https://login.tailscale.com/a/1\n",
+        "https://login.tailscale.com/\u{202e}1",
+    ] {
+        assert_eq!(ApprovalLink::read(other), None, "{other:?}");
+        // As one from a file is.
+        let kept: ApprovalLink = serde_json::from_value(serde_json::json!(other)).unwrap();
+        assert_eq!(kept.to_open(), None, "{other:?}");
+    }
+}
+
+/// A `tailscale` whose preferences name `server`.
+#[cfg(unix)]
+fn signed_in_to(home: &Home, server: &str) {
+    let prefs = serde_json::json!({ "ControlURL": server });
+    home.script(&format!("[ \"$*\" = 'debug prefs' ] && echo '{prefs}'"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tailnets_own_control_server_is_where_it_approves() {
+    let home = Home::with("offers_ssh");
+    home.store(&now_with("offers_ssh"));
+    let link = "https://hs.example.com:8443/ssh/check/1";
+    let kept: ApprovalLink = serde_json::from_value(serde_json::json!(link)).unwrap();
+    for other in [
+        "https://controlplane.tailscale.com",
+        "https://hs.example.com",
+        "http://hs.example.com:8443",
+        "https://example.com:8443",
+        "",
+    ] {
+        signed_in_to(&home, other);
+        assert_eq!((ApprovalLink::read(link), kept.to_open()), (None, None), "{other}");
+    }
+    signed_in_to(&home, "https://controlplane.tailscale.com");
+    assert_eq!(ApprovalLink::read("https://controlplane.tailscale.com/a/1"), None);
+
+    signed_in_to(&home, "https://HS.example.com:8443/");
+    assert_eq!(ApprovalLink::read(link), Some(kept.clone()));
+    assert_eq!(kept.to_open(), Some(link), "in every process from now on");
+    assert_eq!(ApprovalLink::read("https://hs.example.com.example.net:8443/1"), None);
+    assert!(ApprovalLink::read("https://login.tailscale.com/a/1").is_some());
+
+    // A refresh keeps it, on the same tailnet.
+    let before = read().unwrap();
+    let status = status("offers_ssh");
+    let after = |before: &TailnetFile| {
+        TailnetFile::after(Some(before), &status, before.routes.clone(), Utc::now(), Duration::ZERO)
+    };
+    let same = after(&TailnetFile { tailnet: status.tailnet.clone(), ..TailnetFile::clone(&before) });
+    assert_eq!(same.control_server, before.control_server);
+    let other = after(&TailnetFile { tailnet: Some("another".into()), ..TailnetFile::clone(&before) });
+    assert_eq!(other.control_server, None);
+}
+
+#[test]
+fn a_waiting_approval_with_another_link_isnt_one() {
+    let home = Home::with("offers_ssh");
+    let mut file = now_with("offers_ssh");
+    let link: ApprovalLink = serde_json::from_value(serde_json::json!("https://example.com/a/1")).unwrap();
+    file.hosts.get_mut("devbox").unwrap().approval = Some(Approval::now(&link, std::process::id()));
+    home.store(&file);
+    assert_eq!(waiting_approval("devbox"), None);
+    assert_eq!(needing_approval(), BTreeMap::new());
 }

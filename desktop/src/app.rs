@@ -3414,7 +3414,7 @@ impl ShelbiWindow {
                 cx.defer(move |cx| crate::views::remote_session::open_terminal_view(session, connector, cx));
             }
             MachineClick::Install => cx.open_url(boot_view::INSTALL_URL),
-            MachineClick::OpenLink(link) => cx.open_url(&link),
+            MachineClick::OpenLink(link) => crate::links::open_approval(&link, cx),
             MachineClick::Setup(press) => {
                 if let Some(text) = self.registry.update(cx, |r, _| r.press_setup(&host, press)) {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));

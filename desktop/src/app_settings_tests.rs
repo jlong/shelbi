@@ -5793,7 +5793,7 @@ fn a_failed_check_shows_before_what_was_found_out(cx: &mut TestAppContext) {
     const FOUND: &str = "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there.";
     let _home = Home::with_project("mf-explain", "alpha");
     write_pool("alpha", SMALL_POOL);
-    let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()) };
+    let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()), approval: None };
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (log, failed) = (seen.clone(), failure.clone());
     cx.update(|cx| {

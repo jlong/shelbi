@@ -6,6 +6,7 @@
 //! [`super::ssh::SshRemote`]; [`FakeRemote`] stands in for it in tests.
 
 use serde::{Deserialize, Serialize};
+use shelbi_state::tailnet::ssh::ApprovalLink;
 
 /// The dialog's name: the command and the menu item (the TUI's heading).
 pub const DIALOG_TITLE: &str = "Connect to Remote Session";
@@ -105,7 +106,7 @@ pub enum RemoteError {
     /// Tailscale holds the sign-in until someone opens `link` and approves it.
     /// The `ssh` that asked waits, so trying again after that just works.
     #[error("{}: {link}", shelbi_state::tailnet::ssh::needs_approval(crate::remote_window::bare_host(.host)))]
-    NeedsApproval { host: String, link: String },
+    NeedsApproval { host: String, link: ApprovalLink },
     /// SSH doesn't trust the host's key: it changed, or it is new and the
     /// user said No (or couldn't be asked). Shelbi never accepts a key on the
     /// user's behalf.

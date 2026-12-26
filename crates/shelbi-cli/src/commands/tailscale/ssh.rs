@@ -220,6 +220,7 @@ mod tests {
     use shelbi_app::settings::tailscale_ssh::test_support::{by_hand, machine, refused, FakeSsh};
 
     use super::*;
+    use shelbi_state::tailnet::ssh::ApprovalLink;
 
     struct Ran {
         said: Result<String, String>,
@@ -258,7 +259,7 @@ mod tests {
 
         for (yes, answer) in [(false, Some(true)), (true, None)] {
             let fake = FakeSsh::default();
-            let link = "https://login.tailscale.com/a/1".to_string();
+            let link = ApprovalLink::read("https://login.tailscale.com/a/1").unwrap();
             fake.answer(&[Progress::Checking, Progress::NeedsApproval { link }], Ok(()));
             let ran = run(fake, &ohmacky, on, yes, answer);
             assert_eq!(ran.said.unwrap(), "Shelbi signs in to ohmacky with Tailscale SSH now.");

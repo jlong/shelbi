@@ -29,7 +29,7 @@ pub fn every_row() -> Vec<Machine> {
         Machine { choice: Some(Use::On), is_ours: true, ..machine("ours", Offers::Yes) },
         Machine { is_pending: true, busy: busy("switching"), ..machine("switching", Offers::Yes) },
         Machine { busy: busy("busy"), ..machine("busy", Offers::Yes) },
-        Machine { approval: Some("https://login.tailscale.com/a/123".into()), ..machine("waits", Offers::Yes) },
+        Machine { approval: ApprovalLink::read("https://login.tailscale.com/a/123"), ..machine("waits", Offers::Yes) },
         machine("ohmacky", Offers::No),
         Machine { busy: busy("busy-off"), ..machine("busy-off", Offers::No) },
         Machine { choice: Some(Use::On), ..machine("stopped", Offers::No) },

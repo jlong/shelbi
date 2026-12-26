@@ -32,6 +32,8 @@
 //!   machine: Open Link ([`ConnectFlow::approval`]). The client looks now and
 //!   then whether it was, and hands back what it found.
 
+use shelbi_state::tailnet::ssh::ApprovalLink;
+
 use super::remote::{validate_host, RemoteError, RemoteSession};
 use super::setup::SetupKind;
 use super::{LaunchError, RemoteListing};
@@ -139,7 +141,7 @@ pub struct ConnectFlow {
     setup: Option<(String, SetupKind)>,
     /// The host whose sign-in Tailscale wants approved, and the link to do it
     /// at.
-    approval: Option<(String, String)>,
+    approval: Option<(String, ApprovalLink)>,
     /// Why the host's projects open one at a time.
     one_at_a_time: Option<String>,
     /// Shelbi was set up there since the host was typed.
@@ -388,8 +390,8 @@ impl ConnectFlow {
 
     /// The host whose sign-in waits for an approval on Tailscale, and the link
     /// to give it at.
-    pub fn approval(&self) -> Option<(&str, &str)> {
-        self.approval.as_ref().map(|(host, link)| (host.as_str(), link.as_str()))
+    pub fn approval(&self) -> Option<(&str, &ApprovalLink)> {
+        self.approval.as_ref().map(|(host, link)| (host.as_str(), link))
     }
 
     /// What the primary button does instead of finding or connecting: the
@@ -526,6 +528,7 @@ impl ConnectFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::test_support::approve_at;
     use crate::launch::remote::{choose_intro, FakeRemote, RemoteConnector, HOST_INTRO, START_DAEMON_LABEL};
 
     #[test]
@@ -816,15 +819,16 @@ mod tests {
 
     #[test]
     fn a_sign_in_to_approve_offers_its_link_and_goes_on_once_approved() {
-        let waits = |link: &str| RemoteError::NeedsApproval { host: "devbox".into(), link: link.into() };
+        let [first, second] = [1, 2].map(|n| approve_at(&format!("https://login.tailscale.com/a/{n}")));
+        let waits = |link: &ApprovalLink| RemoteError::NeedsApproval { host: "devbox".into(), link: link.clone() };
         let listing = || devbox(&["api"]).listing("devbox");
         let mut flow = pressed();
-        assert_eq!(flow.listed("devbox", Err(waits("https://a/1")), None), None);
+        assert_eq!(flow.listed("devbox", Err(waits(&first)), None), None);
         assert_eq!((flow.primary_label(), flow.busy()), ("Open Link", None));
-        assert_eq!(flow.approval(), Some(("devbox", "https://a/1")));
+        assert_eq!(flow.approval(), Some(("devbox", &first)));
         // Not yet, with a new link.
-        assert_eq!(flow.listed("devbox", Err(waits("https://a/2")), None), None);
-        assert_eq!(flow.approval(), Some(("devbox", "https://a/2")));
+        assert_eq!(flow.listed("devbox", Err(waits(&second)), None), None);
+        assert_eq!(flow.approval(), Some(("devbox", &second)));
 
         // Another host is typed: a late look at the first says nothing.
         let mut other = flow.clone();
@@ -839,7 +843,7 @@ mod tests {
         // The terminal client doesn't look again: it says what it always did.
         let mut one = ConnectFlow::new(Opens::Project).with_host("devbox");
         one.find().unwrap();
-        one.found("devbox", Err(waits("https://a/1")));
+        one.found("devbox", Err(waits(&first)));
         assert_eq!((one.approval(), one.primary_label()), (None, "Find Sessions"));
     }
 

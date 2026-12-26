@@ -4053,7 +4053,7 @@ impl Run {
         use shelbi_app::settings::tailscale::{Reading, Tailscale};
         use shelbi_app::settings::tailscale_ssh::test_support::{by_hand, every_row, refused};
         use shelbi_app::settings::tailscale_ssh::{Phase, Progress, Turn};
-        let link = "https://login.tailscale.com/a/1a2b3c4d5e6f".to_string();
+        let link = crate::links::staged_approval("https://login.tailscale.com/a/1a2b3c4d5e6f");
         let waits = Phase::Running { progress: Progress::NeedsApproval { link }, cancelled: false };
         for (screen, menu, phase) in [
             ("state-settings-tailscale-ssh", false, None),

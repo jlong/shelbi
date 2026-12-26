@@ -632,13 +632,13 @@ impl<'a> Change<'a> {
             }
             let Err(failure) = self.sign_in() else { break };
             let line = failure.line.clone().unwrap_or_else(|| "no answer".into());
-            if let Some(link) = ssh::approval_in(&line) {
+            if let Some(link) = &failure.approval {
                 if changed_at.elapsed() >= self.timing.most {
                     return Err(Why::NotApproved);
                 }
-                if link_told.as_deref() != Some(link) {
-                    (self.tell)(Progress::NeedsApproval { link: link.to_string() });
-                    link_told = Some(link.to_string());
+                if link_told.as_ref() != Some(link) {
+                    (self.tell)(Progress::NeedsApproval { link: link.clone() });
+                    link_told = Some(link.clone());
                 }
                 if kept.elapsed() >= self.timing.keep {
                     self.keep(holder)?;
@@ -690,7 +690,7 @@ impl<'a> Change<'a> {
     /// One try to sign in the way that is in force now.
     fn sign_in(&self) -> Result<(), ConnectionFailure> {
         let out = shelbi_ssh::run_with_deadline(&self.ssh, ["true"], self.timing.one_try)
-            .map_err(|e| classify_failure(None, &e.to_string()))?;
+            .map_err(ConnectionFailure::from)?;
         match out.status.code() {
             Some(code) if code != 255 => Ok(()),
             code => Err(classify_failure(code, &String::from_utf8_lossy(&out.stderr))),

@@ -91,7 +91,11 @@ fn check(name: &str, host: &str) -> Checked {
     let ssh = m::try_ssh(&plain);
     let failure = ssh.as_ref().err().map(m::tailnet_failure);
     // Asked as a failure either way, since only that says what Tailscale adds.
-    let asked = failure.clone().unwrap_or(tailnet::Failure { part: tailnet::FailedPart::Shelbi, line: None });
+    let asked = failure.clone().unwrap_or(tailnet::Failure {
+        part: tailnet::FailedPart::Shelbi,
+        line: None,
+        approval: None,
+    });
     match tailnet::host_state(&target, Some(asked)) {
         Some(MachineState::Offline(offline)) if ssh.is_err() => {
             found.offline = Some(offline);

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 use shelbi_state::tailnet::policy::{Suggestion, PORT_22};
-use shelbi_state::tailnet::ssh::{self, Next, Use, WhyNot};
+use shelbi_state::tailnet::ssh::{self, ApprovalLink, Next, Use, WhyNot};
 use shelbi_state::tailnet::{self, machine_state, MachineState, Offline, PeerState, TailnetFile};
 
 pub use shelbi_state::tailnet::lease::Turn;
@@ -90,7 +90,7 @@ pub struct Machine {
     /// What is running there: "fix-login is running on devbox (delta)".
     pub busy: Option<String>,
     /// Where the user approves the sign-in that waits for it now.
-    pub approval: Option<String>,
+    pub approval: Option<ApprovalLink>,
 }
 
 /// What can be done about a machine, in the table's last column.
@@ -340,7 +340,7 @@ pub enum Progress {
     SigningIn,
     /// Tailscale wants someone to open this link and approve the sign-in. Open
     /// it only when the user says so.
-    NeedsApproval { link: String },
+    NeedsApproval { link: ApprovalLink },
     ChangingBack,
 }
 
@@ -547,7 +547,7 @@ impl View {
     }
 
     /// The link to approve the sign-in at, while it waits for that.
-    pub fn link(&self) -> Option<&str> {
+    pub fn link(&self) -> Option<&ApprovalLink> {
         match &self.phase {
             Phase::Running { progress: Progress::NeedsApproval { link }, cancelled: false } => Some(link),
             _ => None,
@@ -875,7 +875,10 @@ impl SshDialog {
                     }
                 });
             }
-            Press::OpenLink => return view.link().map_or(Pressed::Stay, |link| Pressed::Open(link.into())),
+            Press::OpenLink => {
+                let link = view.link().and_then(ApprovalLink::to_open);
+                return link.map_or(Pressed::Stay, |link| Pressed::Open(link.into()));
+            }
             Press::Confirm | Press::TryAgain | Press::CheckAgain => {
                 self.setup = None;
                 self.shared.run(press == Press::CheckAgain);
