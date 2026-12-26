@@ -29,7 +29,8 @@
 //! placeholder, or, where the terminal speaks the kitty graphics protocol,
 //! the picture itself under its caption: [`crate::kitty`]), the entry's files and
 //! the videos its description shows under an "Attachments" label (`⎘` a file,
-//! its name and size, opened with the system opener), and the entry's links
+//! its name and size, opened with the system opener, or shown in its folder
+//! when it's a program: [`shelbi_app::changelog_files`]), and the entry's links
 //! as a row of chips (`⧉` an issue, opened in Shelbi; `↗` a PR or URL, opened
 //! in the browser). Over them, the title row: "Changelog", the match count, and
 //! the sidebar's half-block search box.
@@ -54,7 +55,6 @@
 //! or the folds change); drawing and the mouse both read it.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -67,10 +67,11 @@ use shelbi_app::changelog::{
     entry_slot, entry_starts, is_video, release_date, strip_target, ChangelogAttachment, ChangelogData,
     ChangelogEntryView, ChangelogLink, ChangelogModel, LinkKind, LinkTarget, StripSlot,
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::kitty::{Figure, Figures, Graphics, Placement};
 use crate::shell::changelog_storage::{EditorLine, StorageEditor};
+use shelbi_app::changelog_files::{short_name, Opening};
 use shelbi_app::changelog_storage::{StorageDone, StorageWork, SETUP_BODY, SETUP_TITLE};
 use crate::panel::{padded_label, truncate_right};
 use crate::sidebar::{BLEED_ABOVE, BLEED_BELOW};
@@ -172,8 +173,10 @@ pub enum Step {
     OpenIssue(String),
     /// Open this URL in the browser.
     OpenUrl(String),
-    /// Open this file with the system opener (an attachment).
-    OpenFile(PathBuf),
+    /// Open this file, or show where it is (an attachment).
+    OpenFile(Opening),
+    /// Say this on the status line: why an attachment didn't open.
+    Say(String),
     /// The set-up screen has work for the hub
     /// ([`ChangelogPage::take_storage_work`]).
     StorageWork,
@@ -451,12 +454,12 @@ fn description_lines(entry: &ChangelogEntryView, width: usize, graphics: Option<
     (lines, figures)
 }
 
-/// An attachment's chip, on a row of its own: its name and size, the name
-/// cut to fit.
+/// An attachment's chip, on a row of its own: its name and size, the name's
+/// middle cut to fit.
 fn file_chip(ix: usize, file: &ChangelogAttachment, width: u16) -> Chip {
     let room = (width as usize + 2).saturating_sub(4).max(1);
     let size = format!("  {}", file.size_label());
-    let name = truncate_right(&file.name, room.saturating_sub(size.width()).max(1));
+    let name = short_name(&file.name, room.saturating_sub(size.width()).max(1), |c| c.width().unwrap_or(0));
     let label = truncate_right(&format!("{name}{size}"), room);
     Chip {
         link: ix,
@@ -1224,7 +1227,11 @@ impl ChangelogPage {
         let link = match item(entry, l) {
             Some(Item::Link(link)) => link,
             Some(Item::File(file)) => {
-                return entry.attachment_file(file).map_or(Step::Stay, Step::OpenFile);
+                return match entry.open_attachment(file) {
+                    Some(Ok(opening)) => Step::OpenFile(opening),
+                    Some(Err(why)) => Step::Say(why),
+                    None => Step::Stay,
+                };
             }
             None => return Step::Stay,
         };

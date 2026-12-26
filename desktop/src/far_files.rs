@@ -101,6 +101,7 @@ pub fn here(source: &ImageSource, window: &Window, cx: &mut App) -> Result<Optio
     let file = match source {
         ImageSource::File(_) | ImageSource::Web(_) => return Ok(Some(source.clone())),
         ImageSource::Missing(_) => return Err("Image missing".into()),
+        ImageSource::Outside => return Err("Image is outside the changelog\u{2019}s folder".into()),
         ImageSource::Unavailable => return Err("Image not available here".into()),
         ImageSource::Far(file) => file,
     };

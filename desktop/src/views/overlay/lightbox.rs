@@ -260,7 +260,7 @@ pub fn render<H: OverlayHost>(
     let picture = match &source {
         ImageSource::File(path) => Some(img(path.clone())),
         ImageSource::Web(url) => Some(img(SharedUri::from(url.clone()))),
-        ImageSource::Missing(_) | ImageSource::Far(_) | ImageSource::Unavailable => None,
+        ImageSource::Missing(_) | ImageSource::Far(_) | ImageSource::Outside | ImageSource::Unavailable => None,
     };
     let frame = div()
         .id("lightbox-image")

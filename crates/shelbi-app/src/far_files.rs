@@ -31,9 +31,10 @@ use serde::{Deserialize, Serialize};
 use shelbi_client::ClientError;
 use shelbi_state::changelog::attachments::MAX_ATTACHMENT_BYTES;
 
-use crate::changelog::{is_video, resolve_image, ImageSource};
+use crate::changelog::{file_name, is_video, resolve_image, ImageSource};
+use crate::changelog_files::{shown_name, unreadable, within};
 use crate::diff::image::{file_size, ImageBytes, MAX_IMAGE_BYTES};
-use crate::docs_document::{normalized, ImageBase};
+use crate::docs_document::ImageBase;
 use crate::far::{Reply, Request};
 use crate::source::{ProjectKey, ProjectLink};
 
@@ -64,6 +65,24 @@ impl FileRef {
         match self {
             FileRef::ChangelogImage { .. } | FileRef::DocsImage { .. } => MAX_IMAGE_BYTES as u64,
             FileRef::ChangelogAttachment { .. } => MAX_ATTACHMENT_BYTES,
+        }
+    }
+
+    /// The name its copy has here: the one it's asked for by, which is the
+    /// one its button shows ([`local_name`]).
+    pub fn name(&self) -> String {
+        match self {
+            FileRef::ChangelogImage { url, .. } | FileRef::DocsImage { url, .. } => local_name(&file_name(url)),
+            FileRef::ChangelogAttachment { path, .. } => local_name(path),
+        }
+    }
+
+    /// Whether a file named `sent` on its machine is the one asked for. An
+    /// image is only ever drawn, so a link to one of another name will do.
+    fn is_named(&self, sent: &str) -> bool {
+        match self {
+            FileRef::ChangelogImage { .. } | FileRef::DocsImage { .. } => true,
+            FileRef::ChangelogAttachment { .. } => self.name().eq_ignore_ascii_case(&local_name(sent)),
         }
     }
 }
@@ -194,29 +213,10 @@ fn shows_image(markdown: &str, url: &str) -> bool {
 /// The file `source` names, when it's in `root` once every link in its path
 /// is followed.
 fn inside(root: &Path, source: ImageSource) -> Result<PathBuf, FileRefusal> {
-    let names_inside = |path: &Path| normalized(path).starts_with(normalized(root));
-    let path = match source {
-        ImageSource::File(path) => path,
-        ImageSource::Missing(path) if names_inside(&path) => return Err(FileRefusal::Missing),
-        ImageSource::Missing(_) => return Err(FileRefusal::Outside),
-        ImageSource::Web(_) | ImageSource::Far(_) | ImageSource::Unavailable => return Err(FileRefusal::NotReferred),
-    };
-    let real = match path.canonicalize() {
-        Ok(real) => real,
-        Err(_) if !names_inside(&path) => return Err(FileRefusal::Outside),
-        Err(e) => return Err(unreadable(e)),
-    };
-    if real.starts_with(root.canonicalize().map_err(unreadable)?) {
-        Ok(real)
-    } else {
-        Err(FileRefusal::Outside)
-    }
-}
-
-fn unreadable(e: std::io::Error) -> FileRefusal {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => FileRefusal::Missing,
-        _ => FileRefusal::Failed(e.to_string()),
+    match source {
+        ImageSource::File(path) | ImageSource::Missing(path) => within(root, &path),
+        ImageSource::Outside => Err(FileRefusal::Outside),
+        ImageSource::Web(_) | ImageSource::Far(_) | ImageSource::Unavailable => Err(FileRefusal::NotReferred),
     }
 }
 
@@ -256,6 +256,8 @@ pub enum FetchError {
     Dropped,
     /// The Shelbi there is from before it could send files.
     TooOld,
+    /// What came isn't named as the file asked for: its name there.
+    Misnamed(String),
     Failed(String),
 }
 
@@ -275,6 +277,7 @@ impl FetchError {
             FetchError::Refused(FileRefusal::NotReferred) => format!("Not saved on {host} yet"),
             FetchError::Dropped => format!("The connection to {host} dropped"),
             FetchError::TooOld => format!("Update Shelbi on {host} to see this here"),
+            FetchError::Misnamed(name) => format!("The file on {host} has another name: {}", shown_name(name)),
             FetchError::Refused(FileRefusal::Failed(why)) | FetchError::Failed(why) => {
                 format!("Couldn\u{2019}t copy it from {host}: {why}")
             }
@@ -296,6 +299,7 @@ impl FetchError {
 
 /// A file copied whole.
 struct Copied {
+    /// [`FileRef::name`].
     name: String,
     stamp: FileStamp,
     bytes: Vec<u8>,
@@ -346,7 +350,10 @@ fn copy_with(file: &FileRef, have: Option<FileStamp>, ask: &mut AskFile<'_>) -> 
                         let why = FileRefusal::TooLarge { size: stamp.size, max: file.max() };
                         return Err(CopyError::Fetch(FetchError::Refused(why)));
                     }
-                    let file = got.get_or_insert_with(|| Copied { name, stamp, bytes: Vec::new() });
+                    if !file.is_named(&name) {
+                        return Err(CopyError::Fetch(FetchError::Misnamed(name)));
+                    }
+                    let file = got.get_or_insert_with(|| Copied { name: file.name(), stamp, bytes: Vec::new() });
                     if file.stamp != stamp || (bytes.0.is_empty() && (file.bytes.len() as u64) < stamp.size) {
                         continue 'start;
                     }
@@ -364,9 +371,9 @@ fn copy_with(file: &FileRef, have: Option<FileStamp>, ask: &mut AskFile<'_>) -> 
 }
 
 /// A name a file from another machine may have here: its last component, with
-/// nothing Windows won't have in one.
-fn local_name(name: &str) -> String {
-    let name = shelbi_client::relay::services::put_file_name(name);
+/// nothing Windows won't have in one, and nothing that doesn't show.
+pub(crate) fn local_name(name: &str) -> String {
+    let name = shown_name(&shelbi_client::relay::services::put_file_name(name));
     let name: String = name.chars().map(|c| if "<>:\"|?*".contains(c) { '-' } else { c }).collect();
     match name.trim_end_matches(['.', ' ']) {
         "" => "file".to_string(),
@@ -384,7 +391,8 @@ struct Store {
 
 impl Store {
     /// Save `copied`, in a folder of its own: a new version is a new path, so
-    /// nothing that keeps images by path shows the old one.
+    /// nothing that keeps images by path shows the old one. It's marked as
+    /// downloaded, or it isn't kept.
     fn save(&self, file: &FileRef, copied: &Copied) -> std::io::Result<PathBuf> {
         use shelbi_client::relay::services::fresh_private_dir;
         let root = {
@@ -400,6 +408,10 @@ impl Store {
         };
         let path = fresh_private_dir(&root, "")?.join(local_name(&copied.name));
         std::fs::write(&path, &copied.bytes)?;
+        if let Err(e) = shelbi_core::platform::mark_downloaded(&path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
         Ok(path)
     }
 
@@ -557,7 +569,7 @@ impl FarFiles {
             Err(e) => {
                 // The copy here may still be right: only the machine's own
                 // word drops it.
-                if matches!(e, FetchError::Refused(_)) {
+                if matches!(e, FetchError::Refused(_) | FetchError::Misnamed(_)) {
                     held.copy = None;
                 }
                 held.error = Some(e);

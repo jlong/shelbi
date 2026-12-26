@@ -158,7 +158,10 @@ fn parse_figures(node: &Node, images: Option<&EntryImages>) -> Option<MarkdownNo
         .map(|(alt, url)| Figure {
             source: images.map_or_else(|| resolve_image(None, &url), |images| images.source(&url)),
             video: is_video(&url)
-                .then(|| VideoFile { name: file_name(&url), size: images.and_then(|images| images.size(&url)) }),
+                .then(|| VideoFile {
+                    name: images.map_or_else(|| file_name(&url), |images| images.name(&url)),
+                    size: images.and_then(|images| images.size(&url)),
+                }),
             alt,
         })
         .collect();
@@ -270,7 +273,7 @@ fn image_resource(source: &ImageSource) -> Option<Resource> {
     match source {
         ImageSource::File(path) => Some(Resource::Path(Arc::from(path.as_path()))),
         ImageSource::Web(url) => Some(Resource::Uri(SharedUri::from(url.clone()))),
-        ImageSource::Missing(_) | ImageSource::Far(_) | ImageSource::Unavailable => None,
+        ImageSource::Missing(_) | ImageSource::Far(_) | ImageSource::Outside | ImageSource::Unavailable => None,
     }
 }
 

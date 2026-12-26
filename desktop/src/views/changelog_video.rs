@@ -39,9 +39,11 @@ use gpui::{
     MouseUpEvent, Pixels, SharedString, WeakEntity, Window,
 };
 use shelbi_app::changelog::ImageSource;
+use shelbi_app::changelog_files::short_name;
 use shelbi_app::far_files::FarFile;
 use shelbi_state::changelog::format_size;
 
+use super::changelog::FILE_NAME_MAX;
 use super::markdown::{fit, placeholder};
 use crate::assets::{glyph, glyphs, Glyph};
 use crate::platform::video::{self, Clip, Frame, Player, Problem};
@@ -628,6 +630,7 @@ pub fn picture(
     };
     let (path, copied) = match crate::far_files::as_copied(source.clone(), cx) {
         ImageSource::Missing(_) => return says("Video missing"),
+        ImageSource::Outside => return says("Video is outside the changelog\u{2019}s folder"),
         ImageSource::Unavailable => return says("Video not available here"),
         ImageSource::Web(url) => return card(Some("Opens in your browser".into()), Rc::new(move |_, cx| cx.open_url(&url))),
         ImageSource::Far(far) => {
@@ -1023,7 +1026,7 @@ fn card(id: &str, name: &str, note: Option<String>, act: Act, theme: &Theme) -> 
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .child(div().type_style(Type::Base).text_color(theme.foreground).truncate().child(name.to_string()))
+                .child(div().type_style(Type::Base).text_color(theme.foreground).truncate().child(short_name(name, FILE_NAME_MAX, |_| 1)))
                 .children(note.map(|note| {
                     let says = format!("video-note: {note}");
                     div()

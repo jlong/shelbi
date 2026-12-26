@@ -70,6 +70,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::Terminal;
 
+use shelbi_app::changelog_files::Opening;
 use shelbi_app::command::CommandRegistry;
 use shelbi_app::exec::{Effect, Mutation};
 use shelbi_app::review::{Decision, ReviewDecisions};
@@ -1939,6 +1940,9 @@ struct ShellState {
     /// order, instead of launching the browser.
     #[cfg(test)]
     opened_urls: Vec<String>,
+    /// The changelog files opened or shown.
+    #[cfg(test)]
+    opened_files: Vec<Opening>,
     /// Test seam: what the branch rows copied, in order, instead of writing
     /// the clipboard.
     #[cfg(test)]
@@ -2290,6 +2294,8 @@ impl ShellState {
             effect_tap: None,
             #[cfg(test)]
             opened_urls: Vec::new(),
+            #[cfg(test)]
+            opened_files: Vec::new(),
             #[cfg(test)]
             copied: Vec::new(),
             #[cfg(test)]
@@ -3585,13 +3591,13 @@ impl ShellState {
 
     /// Carry out what the Changelog page asked: an issue link opens the
     /// issue's detail (the board's task popover), a PR or URL the browser,
-    /// an attachment the system opener.
+    /// an attachment the system opener (a program, the file manager).
     fn apply_changelog_step(&mut self, step: changelog::Step) {
         match step {
             changelog::Step::Stay => {}
             changelog::Step::OpenUrl(url) => self.open_url(url),
-            // The platform opener (`open`, `xdg-open`) takes a path too.
-            changelog::Step::OpenFile(path) => self.open_url(path.display().to_string()),
+            changelog::Step::OpenFile(opening) => self.open_attachment(opening),
+            changelog::Step::Say(why) => self.status = Some(why),
             changelog::Step::OpenIssue(id) => self.open_issue(id),
             changelog::Step::StorageWork => self.start_changelog_setup_work(),
         }
@@ -5546,6 +5552,34 @@ impl ShellState {
             match crate::panel::spawn_opener(&prog, &args) {
                 Ok(()) => format!("opened {url}"),
                 Err(e) => format!("open browser failed: {e}"),
+            }
+        });
+    }
+
+    /// Open a changelog's file with the system opener, or show it in the file
+    /// manager, off the UI thread.
+    fn open_attachment(&mut self, opening: Opening) {
+        #[cfg(test)]
+        {
+            self.opened_files.push(opening);
+        }
+        #[cfg(not(test))]
+        self.spawn_job(move || {
+            use shelbi_app::changelog_files::{file_manager, shown_name};
+            let name = shown_name(&opening.path().file_name().unwrap_or_default().to_string_lossy());
+            let os = crate::panel::current_os();
+            let ((prog, args), done) = match &opening {
+                // The browser's opener takes a path too.
+                Opening::Open(path) => {
+                    (crate::panel::open_url_command(os, &path.display().to_string()), format!("opened {name}"))
+                }
+                Opening::Reveal(path) => {
+                    (crate::panel::show_file_command(os, path), format!("showing {name} in {}", file_manager()))
+                }
+            };
+            match crate::panel::spawn_opener(&prog, &args) {
+                Ok(()) => done,
+                Err(e) => format!("couldn't open {name}: {e}"),
             }
         });
     }
@@ -17524,6 +17558,18 @@ workspaces:
         type_key(&mut st, '/');
         st.handle_event(Event::Paste(" board".into()));
         assert_eq!(st.changelog.model().query(), "faster board");
+    }
+
+    #[test]
+    fn a_changelog_file_opens_or_says_why_it_doesnt() {
+        let mut st = changelog_state();
+        let opening = Opening::Reveal("/h/changelog/assets/e/setup.sh".into());
+        st.apply_changelog_step(changelog::Step::OpenFile(opening.clone()));
+        assert_eq!(st.opened_files, [opening]);
+        assert_eq!(st.opened_urls, [""; 0]);
+        st.apply_changelog_step(changelog::Step::Say("The file is missing".into()));
+        assert_eq!(st.status.as_deref(), Some("The file is missing"));
+        assert_eq!(st.opened_files.len(), 1);
     }
 
     #[test]

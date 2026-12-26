@@ -231,6 +231,7 @@ fn a_copy_keeps_its_name_and_nothing_else_of_its_path() {
         ("..", "file"),
         ("", "file"),
         ("trailing. ", "trailing"),
+        ("a\u{202e}fdp.sh", "a\u{fffd}fdp.sh"),
     ] {
         let got = local_name(name);
         assert!(got == local || (local == "file" && !got.is_empty() && !got.contains("..")), "{name:?}: {got:?}");
@@ -356,4 +357,45 @@ fn a_new_version_is_a_new_path_and_only_the_images_go_on_quit() {
     files.clean_up();
     assert!(!one.exists() && !two.exists() && kept.exists());
     fs::remove_dir_all(kept.parent().unwrap().parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_copy_named_other_than_the_file_asked_for_is_refused() {
+    let answered = |name: &str| {
+        copy_with(&attachment("assets/e/report.pdf"), None, &mut |_| {
+            Ok(FileReply::Piece { name: name.into(), stamp: stamp(1, 1), bytes: ImageBytes(vec![1]) })
+        })
+    };
+    assert_eq!(answered("report.pdf").ok().flatten().unwrap().name, "report.pdf");
+    for name in ["report.terminal", "report.pdf.command", "report", ""] {
+        let Err(CopyError::Fetch(e)) = answered(name) else { panic!("{name:?} came") };
+        assert_eq!(e, FetchError::Misnamed(name.into()));
+    }
+    assert_eq!(
+        FetchError::Misnamed("report.terminal".into()).message("devbox"),
+        "The file on devbox has another name: report.terminal"
+    );
+    // The copy from before goes too: it isn't the file there now.
+    let mut files = FarFiles::default();
+    let file = FarFile { file: attachment("assets/e/report.pdf"), ..wanted(0) };
+    let job = files.open(&file).unwrap();
+    files.landed(lands(job, Ok(Some(("/tmp/report.pdf".into(), stamp(1, 1))))));
+    let job = files.open(&file).unwrap();
+    files.landed(lands(job, Err(FetchError::Misnamed("x".into()))));
+    assert_eq!(files.copy_of(&file), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copy_is_marked_as_downloaded() {
+    let files = FarFiles::default();
+    for file in [attachment("assets/e/report.pdf"), image("a.png")] {
+        let copied = Copied { name: file.name(), stamp: stamp(1, 1), bytes: vec![1] };
+        let path = files.store.save(&file, &copied).unwrap();
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), file.name());
+        let mark = std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(&path).output();
+        let mark = String::from_utf8(mark.unwrap().stdout).unwrap();
+        assert!(mark.starts_with("0081;") && mark.contains(";Shelbi;"), "{mark:?}");
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
 }

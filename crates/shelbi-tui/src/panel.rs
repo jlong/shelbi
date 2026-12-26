@@ -781,6 +781,20 @@ pub fn reveal_command(os: OsKind, path: &str) -> (String, Vec<String>) {
     (program.to_string(), vec![path.to_string()])
 }
 
+/// Argv (`program`, `args`) that shows the file at `path` in the OS file
+/// manager without opening it: selected in its folder, or on Linux the folder.
+pub fn show_file_command(os: OsKind, path: &std::path::Path) -> (String, Vec<String>) {
+    let file = path.display().to_string();
+    match os {
+        OsKind::Macos => ("open".to_string(), vec!["-R".to_string(), file]),
+        OsKind::Windows => ("explorer".to_string(), vec!["/select,".to_string(), file]),
+        OsKind::Linux => {
+            let folder = path.parent().unwrap_or(std::path::Path::new("/"));
+            ("xdg-open".to_string(), vec![folder.display().to_string()])
+        }
+    }
+}
+
 /// Argv (`program`, `args`) that opens `url` in the system browser — same
 /// per-platform opener as [`reveal_command`].
 pub fn open_url_command(os: OsKind, url: &str) -> (String, Vec<String>) {
@@ -876,6 +890,10 @@ mod tests {
 
     #[test]
     fn reveal_and_open_commands_are_per_platform() {
+        let show = |os| show_file_command(os, std::path::Path::new("/d/setup.sh"));
+        assert_eq!(show(OsKind::Macos), ("open".into(), vec!["-R".into(), "/d/setup.sh".into()]));
+        assert_eq!(show(OsKind::Windows), ("explorer".into(), vec!["/select,".into(), "/d/setup.sh".into()]));
+        assert_eq!(show(OsKind::Linux), ("xdg-open".into(), vec!["/d".into()]));
         assert_eq!(reveal_command(OsKind::Macos, "/p"), ("open".into(), vec!["/p".into()]));
         assert_eq!(reveal_command(OsKind::Linux, "/p"), ("xdg-open".into(), vec!["/p".into()]));
         assert_eq!(
