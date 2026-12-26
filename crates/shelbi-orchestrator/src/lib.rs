@@ -39,6 +39,7 @@ mod git;
 pub mod githook;
 pub mod handoff;
 pub mod host_setup;
+pub mod hub_caller;
 mod idle_messages;
 pub mod lifecycle;
 pub mod load;

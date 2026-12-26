@@ -729,7 +729,7 @@ fn a_remote_job_ends_by_its_report_or_once_its_runner_is_known_to_be_gone() {
     let probe = FakeProbe::default();
     let mut state = AwarenessTickState::default();
     let add = |kind| {
-        let remote = JobRemote { host: "far".into(), key: "k".into() };
+        let remote = JobRemote { host: "far".into(), key: "k".into(), identified: true };
         awareness::add_job_at(P, NewJob { kind, target: "77".into(), ..NewJob::default() }, Some(remote)).unwrap().id
     };
     let (command, watch, lost) = (add(JobKind::Command), add(JobKind::Pid), add(JobKind::Command));
@@ -748,4 +748,19 @@ fn a_remote_job_ends_by_its_report_or_once_its_runner_is_known_to_be_gone() {
     let status = |id: &str| awareness::find_job_record(P, id).unwrap().unwrap().status;
     assert_eq!((status(&command), status(&watch), status(&lost)), (JobStatus::Failed, JobStatus::Exited, JobStatus::Failed));
     assert!(events()[2].contains("the job runner exited without recording a result"), "{:?}", events());
+}
+
+/// One registered before job runners had identities, still in the store when the
+/// updated hub first looks.
+#[test]
+fn a_remote_job_from_before_an_update_says_where_its_output_is() {
+    let _home = home();
+    let old: JobRemote = serde_json::from_str(r#"{"host": "far", "key": "k9"}"#).unwrap();
+    let new = NewJob { kind: JobKind::Command, target: "make".into(), ..NewJob::default() };
+    let id = awareness::add_job_at(P, new, Some(old)).unwrap().id;
+    run(&mut AwarenessTickState::default(), Utc::now(), &FakeProbe::default());
+    let record = awareness::find_job_record(P, &id).unwrap().unwrap();
+    let detail = record.detail.unwrap();
+    assert_eq!(record.status, JobStatus::Failed);
+    assert!(detail.contains("Shelbi was updated") && detail.contains(&format!("on far, in hub-jobs/{id}-k9")), "{detail}");
 }

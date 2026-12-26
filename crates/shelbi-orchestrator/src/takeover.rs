@@ -396,9 +396,9 @@ fn document(parts: &[(PastSession, Part)], task: Option<&str>) -> String {
 
 /// Write `text` to `path` on `host`, readable by the user only, replacing what
 /// was there in one step.
-fn write_private(host: &Host, path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(host: &Host, path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().ok_or_else(|| Error::Other(format!("invalid path `{}`", path.display())))?;
-    let staged = path.with_extension("md.tmp");
+    let staged = path.with_extension("tmp");
     if !host.is_local() {
         let quoted = |p: &Path| shelbi_agent::shell_escape(&p.to_string_lossy());
         let (dir, staged, path) = (quoted(dir), quoted(&staged), quoted(path));

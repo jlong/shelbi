@@ -45,11 +45,19 @@ This holds whether or not a project of the same name is registered on the
 worker's machine, and nothing is kept there.
 
 - `edit` opens the document in the editor on the worker's machine.
-- `open` shows the docs in the desktop app on the hub's machine.
+- A session works on its own project's docs. Naming another project with
+  `--project` is refused.
+- `open --no-launch` shows the docs in a desktop app window that is already open
+  on the hub's machine. Without the flag, `open` is refused, since a session
+  can't start the app there.
+- `init` is refused. Set the docs up on the hub's machine.
 - If the hub can't be reached, the command fails, says so with the hub's
   address, and changes nothing.
 - Both machines need a `shelbi` that supports this. An older one on the hub
-  doesn't answer, and the command says so.
+  doesn't answer, and the command says so. An older one on the worker's machine,
+  or a session started before the hub was updated, is refused with what to do:
+  update the machine with `shelbi machine setup <machine>`, then restart the
+  session with `shelbi issue resume <issue>`.
 
 ## Common flags
 

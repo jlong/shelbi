@@ -6,6 +6,11 @@
 //! worker's machine, under a runner that reports to the hub
 //! ([`shelbi_orchestrator::job_remote`]).
 //!
+//! The hub answers a session it gave an identity to
+//! ([`shelbi_state::session_identity`]), over that session's own project, and a
+//! job reports to the session that asked for it. A runner reports with the
+//! identity of its job.
+//!
 //! Which machine's records a worker means is decided by its session's
 //! environment ([`HubSession`]), never by whether a project of that name is
 //! registered here.
@@ -17,12 +22,14 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use shelbi_core::Host;
+use shelbi_orchestrator::hub_caller::{self, SessionCaller};
 use shelbi_orchestrator::job_remote::{self, AskFailure, Caller, JobRequest, RunSpec, Work};
 use shelbi_orchestrator::job_route;
 use shelbi_state::awareness::{self, Job, JobKind, JobRemote, JobRecord, JobResult, NewJob};
-use shelbi_state::hub_link::HubAddr;
+use shelbi_state::hub_link::{AskError, HubAddr};
+use shelbi_state::session_identity::{self, Identity};
 
-use super::super::hub_session::HubSession;
+use super::super::hub_session::{HubSession, SINCE_RESTARTED};
 use super::{Found, JobCmd};
 
 /// How often `job log --follow` asks the hub for more.
@@ -38,26 +45,28 @@ pub(super) struct Session {
     /// Whether the environment settles that ([`HubAddr::elsewhere`]).
     sure: bool,
     caller: Caller,
+    identity: Option<Identity>,
 }
 
 impl Session {
     /// The session this process runs in, when it is such a worker's.
     pub(super) fn of_worker() -> Option<Self> {
         let HubSession { addr, sure, caller } = HubSession::current()?;
-        Some(Self { addr, sure, caller: caller? })
+        Some(Self { addr, sure, caller: caller?, identity: Identity::from_env() })
     }
 
     /// The hub's answer, or `None` when this machine's records are the ones
     /// meant after all: the hub says the worker is on its own machine, or
     /// nothing answers at an address that was only a guess.
     fn ask(&self, project: &str, request: &JobRequest) -> Result<Option<Value>> {
-        match job_remote::ask(&self.addr, project, Some(&self.caller), request) {
+        match job_remote::ask(&self.addr, project, Some(&self.caller), self.identity.as_ref(), request) {
             Ok(answer) if answer["local"].as_bool() == Some(true) => Ok(None),
             Ok(answer) => Ok(Some(answer)),
             Err(AskFailure::Hub(_)) if !self.sure => Ok(None),
             Err(AskFailure::Hub(e)) => Err(anyhow!(
-                "this worker's jobs are kept on its hub ({}), and {e}. To go ahead without a job, run the command directly.",
-                self.addr.as_str()
+                "this worker's jobs are kept on its hub ({}), and {e}. To go ahead without a job, run the command directly.{}",
+                self.addr.as_str(),
+                if matches!(e, AskError::Unreachable(_)) { format!(" {SINCE_RESTARTED}") } else { String::new() },
             )),
             Err(AskFailure::Refused(why)) => Err(anyhow!(why)),
         }
@@ -159,12 +168,15 @@ fn start(
         hub: session.addr.as_str().to_string(),
         project: project.to_string(),
         id: job.id.clone(),
-        key: key.clone(),
+        // The hub's own, or from an older hub the one it was sent.
+        key: job.remote.as_ref().map_or(key, |r| r.key.clone()),
+        identity: field(&answer, "identity")?,
         work,
     };
     if let Err(e) = job_remote::spawn(&spec) {
         // Best-effort: left alone, the hub finds the runner gone and says so.
-        let _ = session.ask(project, &JobRequest::Abandon { id: job.id, key });
+        let request = JobRequest::Abandon { id: job.id, key: spec.key };
+        let _ = job_remote::ask(&session.addr, project, Some(&session.caller), spec.identity.as_ref(), &request);
         bail!("the job couldn't be started here: {e}");
     }
     Ok(Some((job, Some(spec))))
@@ -218,26 +230,8 @@ fn field<T: serde::de::DeserializeOwned>(answer: &Value, name: &str) -> Result<T
 
 /// The `job` verb, on the hub. Always a line of JSON, so the worker hears why
 /// it was refused.
-pub fn answer_hub(project: Option<&str>, from: Option<&Value>, job: Option<&Value>) -> String {
-    let result = (|| -> Result<Value> {
-        let project = project.filter(|p| !p.is_empty()).ok_or_else(|| anyhow!("job needs a project"))?;
-        let request = job.ok_or_else(|| anyhow!("job needs a request"))?;
-        let request: JobRequest = serde_json::from_value(request.clone())
-            .map_err(|e| anyhow!("the hub doesn't know this job request ({e}); its shelbi may be older"))?;
-        let from: Option<Caller> = from
-            .filter(|f| !f.is_null())
-            .map(|f| serde_json::from_value(f.clone()))
-            .transpose()
-            .map_err(|e| anyhow!("job: bad `from`: {e}"))?;
-        // A worker on this machine has these records at hand.
-        let host = match from.as_ref().map(caller_host).transpose()? {
-            Some(Host::Local) => return Ok(json!({"local": true})),
-            Some(Host::Ssh { host }) => Some(host),
-            None => None,
-        };
-        answer(project, host, request)
-    })();
-    match result {
+pub fn answer_hub(project: Option<&str>, identity: Option<&str>, job: Option<&Value>) -> String {
+    match answer(project, identity, job) {
         Ok(mut answer) => {
             answer["ok"] = true.into();
             answer.to_string()
@@ -246,41 +240,54 @@ pub fn answer_hub(project: Option<&str>, from: Option<&Value>, job: Option<&Valu
     }
 }
 
-/// The machine `caller`'s workspace is on.
-fn caller_host(caller: &Caller) -> Result<Host> {
-    let Caller { project, workspace } = caller;
-    let config = shelbi_state::load_project(project)
-        .map_err(|e| anyhow!("the hub has no project `{project}`: {e}"))?;
-    config
-        .workspace(workspace)
-        .and_then(|ws| config.machine(&ws.machine))
-        .map(|machine| machine.host())
-        .ok_or_else(|| anyhow!("the hub's project `{project}` has no workspace `{workspace}`"))
-}
-
-/// Answer one request over `project`'s records. `host` is the machine asking.
-fn answer(project: &str, host: Option<String>, request: JobRequest) -> Result<Value> {
-    if let JobRequest::Report { id, key, offset, data, ended } = &request {
-        // A runner outlives a project's registration: it is told, not refused.
-        let receipt = job_remote::accept_report(project, id, key, *offset, data, ended.as_ref())
-            .map_err(|e| anyhow!(e))?;
-        return Ok(serde_json::to_value(receipt)?);
-    }
-    super::super::ensure_registered(project)?;
-    Ok(match request {
-        JobRequest::Add { kind, target, label, estimate_secs, starter, key } => {
-            let remote = match (kind, host, key) {
-                (JobKind::Command | JobKind::Pid, Some(host), Some(key)) => Some(JobRemote { host, key }),
-                (JobKind::Command | JobKind::Pid, ..) => bail!("a {kind} job needs the machine it runs on"),
-                (JobKind::Ci | JobKind::Pr, ..) => None,
-            };
-            let estimate = estimate_secs.map(Duration::from_secs);
-            let new = NewJob { kind, target, label, estimate, started_by: starter };
-            json!({"job": awareness::add_job_at(project, new, remote).map_err(|e| anyhow!(e))?})
+/// Answer one request. `named` is the project it names, which must be the
+/// session's own.
+fn answer(named: Option<&str>, identity: Option<&str>, request: Option<&Value>) -> Result<Value> {
+    let request = request.ok_or_else(|| anyhow!("job needs a request"))?;
+    let request: JobRequest = serde_json::from_value(request.clone())
+        .map_err(|e| anyhow!("the hub doesn't know this job request ({e}); its shelbi may be older"))?;
+    // A runner's: it outlives its session, and a project's registration, so it
+    // is told that its job is gone rather than refused.
+    match &request {
+        JobRequest::Report { offset, data, ended, .. } => {
+            let (project, key) = hub_caller::job(identity).map_err(|e| anyhow!(e))?;
+            let receipt = job_remote::accept_report(&project, &key, *offset, data, ended.as_ref())
+                .map_err(|e| anyhow!(e))?;
+            return Ok(serde_json::to_value(receipt)?);
         }
-        JobRequest::Abandon { id, key } => {
-            job_remote::abandon(project, &id, &key).map_err(|e| anyhow!(e))?;
-            json!({})
+        JobRequest::Abandon { .. } => {
+            let (project, key) = hub_caller::job(identity).map_err(|e| anyhow!(e))?;
+            job_remote::abandon(&project, &key).map_err(|e| anyhow!(e))?;
+            return Ok(json!({}));
+        }
+        _ => {}
+    }
+    let caller = SessionCaller::of(identity)
+        .map_err(|e| anyhow!("{e}. To go ahead without a job, run the command directly"))?;
+    caller.check_project(named, "jobs").map_err(|e| anyhow!(e))?;
+    // A worker on this machine has these records at hand.
+    let Host::Ssh { host } = caller.host else {
+        return Ok(json!({"local": true}));
+    };
+    let project = caller.project.name.as_str();
+    Ok(match request {
+        JobRequest::Add { kind, target, label, estimate_secs, key, .. } => {
+            let estimate = estimate_secs.map(Duration::from_secs);
+            let new = NewJob { kind, target, label, estimate, started_by: Some(caller.starter) };
+            match (kind, key) {
+                (JobKind::Ci | JobKind::Pr, _) => {
+                    json!({"job": awareness::add_job_at(project, new, None).map_err(|e| anyhow!(e))?})
+                }
+                (JobKind::Command | JobKind::Pid, None) => bail!("a {kind} job needs a runner on its machine"),
+                (JobKind::Command | JobKind::Pid, Some(_)) => {
+                    let key = job_remote::new_key().map_err(|e| anyhow!(e))?;
+                    // Before the job, whose runner is then never without one.
+                    let identity = session_identity::issue_job(project, &key).map_err(|e| anyhow!(e))?;
+                    let remote = JobRemote { host, key, identified: true };
+                    let job = awareness::add_job_at(project, new, Some(remote)).map_err(|e| anyhow!(e))?;
+                    json!({"job": job, "identity": identity})
+                }
+            }
         }
         JobRequest::List { all } => {
             let (jobs, history) = super::read_list(project, all)?;
@@ -292,7 +299,7 @@ fn answer(project: &str, host: Option<String>, request: JobRequest) -> Result<Va
             json!({"job": job, "had": had})
         }
         JobRequest::Cancel { id } => json!({"job": super::cancel(project, &id)?}),
-        JobRequest::Report { .. } => unreachable!("answered above"),
+        JobRequest::Report { .. } | JobRequest::Abandon { .. } => unreachable!("answered above"),
     })
 }
 
