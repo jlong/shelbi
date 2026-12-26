@@ -644,7 +644,7 @@ impl PaneHeader {
                 .right_0()
                 .bottom_0()
                 .h(px(1.0))
-                .bg(theme.divider_strong.opacity(frame.0.lit))
+                .bg(theme.header_line().opacity(frame.0.lit))
         });
         header
             .children(line)

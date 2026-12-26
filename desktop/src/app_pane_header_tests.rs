@@ -134,6 +134,45 @@ fn the_line_goes_in_step_with_the_highlight(cx: &mut TestAppContext) {
     assert_eq!(lined(cx, h, &both), ["main"]);
 }
 
+/// The line's color, as the screen gets it: in a light theme the color of a
+/// pane without the focus, in a dark one `divider_strong` over the canvas.
+#[gpui::test]
+fn the_line_is_an_unselected_panes_color_in_light(cx: &mut TestAppContext) {
+    use shelbi_app::theme::{Appearance, ClientTheme, ThemeChoice, ThemePreference};
+    let (_f, h, _, _s) = steady(cx);
+    go(cx, h, &Page::Changelog);
+    let shell = shell_pane(cx, h);
+    let both = regions(&shell);
+    let light = ClientTheme::roadster(ThemePreference::Light);
+    let dark = ClientTheme::roadster(ThemePreference::Dark);
+    let palette = |id| ThemeChoice::parse(id).expect("a palette");
+    let settings = [
+        light,
+        light.with_slot(Appearance::Light, palette("catppuccin-latte")),
+        dark,
+        dark.with_slot(Appearance::Dark, palette("tokyo-night")),
+    ];
+    for (setting, contrast) in settings.into_iter().flat_map(|s| [(s, 0), (s, 50)]) {
+        let theme = Theme::resolve_in(None, setting, contrast, gpui::WindowAppearance::Light);
+        cx.update(|cx| crate::theme::install(theme, cx));
+        for (to, on, off) in [(Direction::Left, &both[0], &both[1]), (Direction::Right, &both[1], &both[0])] {
+            chord(cx, h, PaneCommand::Focus(to));
+            let what = format!("{setting:?} at {contrast}%, {on} focused");
+            assert_eq!(lined(cx, h, &both), [on.as_str()], "{what}");
+            let (bar, line) = (header(cx, h, on), part(cx, h, "line", on).unwrap());
+            assert_eq!((line.size.height, line.bottom()), (px(1.0), bar.bottom()), "{what}");
+            let coats = update(cx, h, |_, window, _| painted::coats(window, line.center()));
+            let top = *coats.last().expect("painted");
+            if theme.is_dark() {
+                assert_eq!(top, theme.divider_strong, "{what}");
+            } else {
+                let unselected = painted_in(cx, h, if off == "main" { "pane-main".into() } else { off.clone() });
+                assert!(top.a >= 1.0 && painted::same(top, unselected), "{what}: {top:?}, not {unselected:?}");
+            }
+        }
+    }
+}
+
 /// The shell's header: 16 in, the icon, 8, the name; and a page's name at
 /// the same height beside it.
 #[gpui::test]
