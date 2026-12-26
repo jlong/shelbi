@@ -24,14 +24,15 @@
 # end of the log.
 #
 # Environment:
-#   TEST_LIMIT_SECONDS  seconds each attempt may take. Keep it at least half
-#                       again as long as a healthy run takes.
+#   TEST_LIMIT_SECONDS  seconds each attempt may take (default 1800). Keep it at
+#                       least half again as long as a healthy run takes: on
+#                       2026-12-26 that was 900 to 1170 s for the root suite.
 set -uo pipefail
 # Job control gives each background job a process group of its own, so a test
 # binary can be killed along with the cargo that started it.
 set -m
 
-limit="${TEST_LIMIT_SECONDS:-1200}"
+limit="${TEST_LIMIT_SECONDS:-1800}"
 attempts=2
 
 if [ "$#" = 0 ]; then

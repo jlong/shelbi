@@ -185,12 +185,17 @@ mod tests {
         assert_eq!(stale_processes(&running.path().join("absent"), |_| words("codex app-server")), []);
     }
 
-    /// Not a test: the process [`a_live_processs_identity_is_read`] starts,
-    /// up until its stdin closes.
+    /// What the stand-in prints once it is up.
+    #[cfg(unix)]
+    const STAND_IN_IS_UP: &str = "the stand-in is up";
+
+    /// Not a test: the process [`a_live_processs_identity_is_read`] starts. It
+    /// says when it is up, and stays up until its stdin closes.
     #[cfg(unix)]
     #[test]
     fn stands_in_for_a_codex_server() {
         if std::env::var_os("SHELBI_TEST_STAND_IN").is_some() {
+            println!("\n{STAND_IN_IS_UP}");
             let _ = std::io::stdin().read_line(&mut String::new());
         }
     }
@@ -198,22 +203,33 @@ mod tests {
     /// The real reading, of a process this test starts. It is this test binary
     /// because macOS's `ps` keeps the environment of Apple's own (`/bin/sh`)
     /// to itself.
+    ///
+    /// It reads the process only once that says it is up: on Linux, `spawn` can
+    /// return a moment before `/proc` has the new program's words, and its
+    /// files are mostly empty until then.
     #[cfg(unix)]
     #[test]
     fn a_live_processs_identity_is_read() {
+        use std::io::BufRead;
+
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "commands::codex_server::tests::stands_in_for_a_codex_server", "app-server"])
+            .args(["--exact", "commands::codex_server::tests::stands_in_for_a_codex_server", "app-server", "--nocapture"])
             .env("SHELBI_TEST_STAND_IN", "1")
             .env("SHELBI_PROJECT", "a")
             .env("SHELBI_WORKSPACE", "alpha")
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // The lines end if the child dies first, so this can't hang on it. The
+        // pipe stays open past the wait, for what libtest prints at the end.
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let up = lines.by_ref().map_while(Result::ok).any(|line| line == STAND_IN_IS_UP);
         let home = home(&[("daemon.pid", child.id())]);
         let stale = stale_processes(home.path(), process_text);
         drop(child.stdin.take());
-        child.wait().unwrap();
+        let status = child.wait().unwrap();
+        assert!(up, "the stand-in ended before it was up: {status}");
         assert_eq!(
             stale,
             [StaleProcess { pid: child.id(), updater: false, project: "a".into(), workspace: Some("alpha".into()) }]

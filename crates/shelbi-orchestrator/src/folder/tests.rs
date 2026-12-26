@@ -153,10 +153,15 @@ impl Fixture {
     }
 
     /// Make the folder a repository with one commit, which holds the user's
-    /// notes and none of their `.claude/`, `.agents/` or `.opencode/`.
+    /// notes and none of their `.claude/`, `.agents/` or `.opencode/`. Git's
+    /// automatic maintenance is off in it: that runs on in the background after
+    /// a git command returns, and its files would show up in a [`snapshot`].
     fn make_repository(&self) {
         for args in [
             &["init", "-q", "-b", "main", "."][..],
+            &["config", "maintenance.auto", "false"],
+            // The same for a git older than `maintenance.auto`.
+            &["config", "gc.auto", "0"],
             &["add", "onboarding"],
             &["-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "notes"],
         ] {
