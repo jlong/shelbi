@@ -411,6 +411,20 @@ fn command_outcome(
             return None;
         }
     }
+    if let Some(remote) = job.remote.as_ref().filter(|r| !r.identified) {
+        return Some(JobOutcome {
+            status: JobStatus::Failed,
+            exit: None,
+            detail: Some(format!(
+                "Shelbi was updated on the hub while this ran, so its result can't come back. It wasn't stopped: its \
+                 output is on {}, in hub-jobs/{} of the Shelbi home there",
+                remote.host,
+                remote.local_id(&job.id)
+            )),
+            log,
+            finished_at: None,
+        });
+    }
     let started = || (now - job.started_at).to_std().unwrap_or_default() > RUNNER_START_GRACE;
     let lost = match (&job.remote, job.runner_pid) {
         // Asked from the start: that is also how a quiet runner is found.

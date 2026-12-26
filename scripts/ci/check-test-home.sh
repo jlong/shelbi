@@ -47,7 +47,7 @@ trap 'rm -rf "$sandbox"' EXIT
 # login keychain through $HOME, and a few tests ask gh for it.
 gh_token="${GH_TOKEN:-$(gh auth token 2>/dev/null || true)}"
 GH_TOKEN="$gh_token" env -u SHELBI_ROOT -u SHELBI_HOME \
-  -u SHELBI_HUB_SOCK -u SHELBI_HUB_ADDR -u SHELBI_CONTROL_SOCK \
+  -u SHELBI_HUB_SOCK -u SHELBI_HUB_ADDR -u SHELBI_HUB_IDENTITY -u SHELBI_CONTROL_SOCK \
   -u SHELBI_BIN -u SHELBI_MANAGED_CONTEXT -u SHELBI_AGENT \
   -u SHELBI_PROJECT -u SHELBI_SESSION -u SHELBI_WORKSPACE -u SHELBI_WORKSPACE_DIR \
   -u TASK_ID -u PROJECT \

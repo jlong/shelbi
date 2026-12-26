@@ -172,6 +172,15 @@ const TAKEOVER_WAIT: Duration = Duration::from_secs(
         + TAKEOVER_SLACK_SECS,
 );
 const TAKEOVER_SLACK_SECS: u64 = 12;
+/// How long a client has to send one line, and how long the document after a
+/// `docs` line may take. A client that says nothing, or trickles, would
+/// otherwise keep its connection and thread for good. The second allows for a
+/// long document over a slow link.
+const LINE_WITHIN: Duration = Duration::from_secs(60);
+const BODY_WITHIN: Duration = Duration::from_secs(180);
+/// Shortens both, in tests.
+const READ_WITHIN_ENV: &str = "SHELBI_HUB_READ_WITHIN_MS";
+
 const TAKEOVER_WAIT_ENV: &str = "SHELBI_DAEMON_TAKEOVER_WAIT_MS";
 
 /// Upper bound on the number of outstanding (unacked) messages the daemon
@@ -1066,13 +1075,14 @@ fn install_shutdown_listener(stop: Arc<AtomicBool>, sock: PathBuf) -> Result<()>
 /// bytes from a hostile or confused client can't reach the operator's
 /// terminal through `tail -f` on the daemon log.
 fn handle_client(stream: UnixStream, daemon: &Daemon) {
-    // `PeerReader`: a sender half-closes and then waits for this side to close,
-    // so on Windows a missed half-close would leave both waiting for good.
-    let mut reader = BufReader::new(PeerReader(&stream));
+    let line_within = duration_from_env_ms(READ_WITHIN_ENV, LINE_WITHIN);
+    let body_within = duration_from_env_ms(READ_WITHIN_ENV, BODY_WITHIN);
+    let mut reader = BufReader::new(TimedReader { stream: &stream, until: Instant::now() });
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let mut saw_frame = false;
     loop {
         buf.clear();
+        reader.get_mut().until = Instant::now() + line_within;
         // `take` bounds this read: read_until returns at the newline,
         // at EOF, or after MAX_FRAME_BYTES + 1 bytes — whichever comes
         // first. The +1 lets us tell "exactly at the cap with a
@@ -1083,7 +1093,10 @@ fn handle_client(stream: UnixStream, daemon: &Daemon) {
         {
             Ok(n) => n,
             Err(e) => {
-                eprintln!("shelbi daemon: client read error: {e}");
+                // A client that only connected and went quiet isn't worth a line.
+                if !(timed_out(&e) && buf.is_empty()) {
+                    eprintln!("shelbi daemon: client read error: {e}");
+                }
                 return;
             }
         };
@@ -1131,13 +1144,26 @@ fn handle_client(stream: UnixStream, daemon: &Daemon) {
                 eprintln!("shelbi daemon: docs request of {} bytes; closing connection", head.bytes);
                 return;
             }
-            let mut body = Vec::new();
-            match (&mut reader).take(head.bytes as u64).read_to_end(&mut body) {
-                Ok(n) if n == head.bytes => {}
-                // Cut off: half a request is none.
-                _ => return,
-            }
-            let _ = (&stream).write_all(docs_hub::answer_hub(&head, &body).as_bytes());
+            let admitted = docs_hub::admit(&head);
+            reader.get_mut().until = Instant::now() + body_within;
+            let mut call = (&mut reader).take(head.bytes as u64);
+            let answer = match admitted {
+                Ok(project) => {
+                    let mut body = Vec::new();
+                    match call.read_to_end(&mut body) {
+                        Ok(n) if n == head.bytes => docs_hub::answer_hub(&project, &body),
+                        // Cut off: half a request is none.
+                        _ => return,
+                    }
+                }
+                // Read all the same, and kept nowhere: the sender hears the
+                // answer once it has sent everything.
+                Err(refusal) => match std::io::copy(&mut call, &mut std::io::sink()) {
+                    Ok(_) => refusal,
+                    Err(_) => return,
+                },
+            };
+            let _ = (&stream).write_all(answer.as_bytes());
             let _ = (&stream).write_all(b"\n");
             continue;
         }
@@ -1157,10 +1183,36 @@ fn handle_client(stream: UnixStream, daemon: &Daemon) {
                 // Log + continue; one bad message must not take down a
                 // multi-message client connection. No ack — the sender
                 // must not mistake a rejection for delivery.
-                eprintln!("shelbi daemon: rejected message: {e}: {line:?}");
+                let said = shelbi_state::session_identity::redact(&format!("{e}: {line:?}"));
+                eprintln!("shelbi daemon: rejected message: {said}");
             }
         }
     }
+}
+
+/// The client's side of a connection, until a moment: reads past it fail with
+/// [`std::io::ErrorKind::TimedOut`], however little at a time came before.
+struct TimedReader<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl Read for TimedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        // Refused on macOS once the client is gone, when a read doesn't wait.
+        let _ = self.stream.set_read_timeout(Some(left));
+        // `PeerReader`: a sender half-closes and then waits for this side to
+        // close, so on Windows a missed half-close would leave both waiting.
+        PeerReader(self.stream).read(buf)
+    }
+}
+
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
 }
 
 /// How long [`stream_changes`] blocks for the next notification before looping
@@ -1280,9 +1332,10 @@ struct Message {
     /// parsed by its handler so the asker hears what is wrong with it.
     #[serde(default)]
     job: Option<serde_json::Value>,
-    /// The session a `job` request comes from.
+    /// What a `job` request shows for whose it is
+    /// ([`shelbi_state::session_identity`]).
     #[serde(default)]
-    from: Option<serde_json::Value>,
+    identity: Option<String>,
     /// `runner-state`'s state: `working`, `idle`, `background`, `blocked`
     /// or `paused`.
     #[serde(default)]
@@ -1320,7 +1373,7 @@ fn dispatch(raw: &str, daemon: &Daemon) -> Result<Option<String>> {
         ))),
         "job" => Ok(Some(super::super::job::hub::answer_hub(
             msg.project.as_deref(),
-            msg.from.as_ref(),
+            msg.identity.as_deref(),
             msg.job.as_ref(),
         ))),
         // Debug-escaped so a control-byte-laden verb can't smuggle ANSI

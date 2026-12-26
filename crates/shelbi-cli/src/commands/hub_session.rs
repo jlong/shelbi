@@ -9,6 +9,11 @@
 use shelbi_orchestrator::job_remote::Caller;
 use shelbi_state::hub_link::HubAddr;
 
+/// Added when the hub can't be reached. A session keeps the address it was
+/// started with, which a restarted hub may have left.
+pub(super) const SINCE_RESTARTED: &str = "If Shelbi was updated or restarted on the hub since this session started, \
+     restart the session from there: `shelbi issue resume <issue>` keeps its work.";
+
 pub(super) struct HubSession {
     pub(super) addr: HubAddr,
     /// Whether the environment settles that the hub is elsewhere

@@ -80,6 +80,8 @@ not a project of the same name is registered on the worker's machine.
   after the job ends. The path is printed when the job starts.
 - The Jobs screen shows a running remote job's output so far, not its live
   terminal.
+- A session starts, lists and cancels jobs in its own project only, and a job
+  reports to the session that started it.
 - `--pid` watches a process on the worker's machine.
 - A canceled command is stopped within a few seconds, when its machine next
   reports to the hub.
@@ -88,7 +90,10 @@ not a project of the same name is registered on the worker's machine.
 - A job can't be started while the hub can't be reached. `shelbi job run` says
   so and doesn't run the command, and the worker can run it directly instead.
 - Both machines need a `shelbi` that supports this. An older one on the hub
-  doesn't answer, and `job run` says so.
+  doesn't answer, and `job run` says so. An older one on the worker's machine, or
+  a session started before the hub was updated, is refused with what to do:
+  update the machine with `shelbi machine setup <machine>`, then restart the
+  session with `shelbi issue resume <issue>`.
 
 The shipped agent preamble tells agents to run the command directly where
 `shelbi` isn't on the PATH.

@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use two_machines::{ok, text, Machines};
+use two_machines::{ok, text, Forward, Machines};
 
 /// The hub's docs: the default orphan branch, with nothing syncing behind the
 /// test's back.
@@ -106,8 +106,8 @@ fn assert_far_untouched(m: &Machines, projects: &BTreeMap<PathBuf, Vec<u8>>) {
 }
 
 /// Every kind of command, on the hub's docs.
-fn works_on_the_hubs_docs(tag: &str, registered: bool) {
-    let m = machines(tag, registered, BLOCK).with_daemon();
+fn works_on_the_hubs_docs(tag: &str, registered: bool, forward: Forward) {
+    let m = machines(tag, registered, BLOCK).over(forward).with_daemon();
     let far = files(&m.root.join("far/projects"));
     on_hub(&m, &["new", "Plans/", "--title", "The Plan", "--content", "## Goals\n\n- [ ] Ship it"]);
 
@@ -155,32 +155,48 @@ fn works_on_the_hubs_docs(tag: &str, registered: bool) {
 /// The devbox case: the worker's machine has no project of that name.
 #[test]
 fn a_remote_worker_reads_and_writes_the_hubs_docs() {
-    works_on_the_hubs_docs("dnone", false);
+    works_on_the_hubs_docs("dnone", false, Forward::Unix);
 }
 
 /// The mac2 case: the worker's machine has a project of that name, with no docs.
 #[test]
 fn a_project_registered_on_the_workers_machine_never_answers_for_the_hubs_docs() {
-    works_on_the_hubs_docs("dsame", true);
+    works_on_the_hubs_docs("dsame", true, Forward::Unix);
 }
 
-/// `init` reads and writes the hub's settings, not the worker's machine's.
+/// Over a loopback port, as on a machine reached over Tailscale SSH.
 #[test]
-fn a_remote_worker_sets_up_the_hubs_docs() {
+fn a_remote_worker_over_a_tcp_forward_reads_and_writes_the_hubs_docs() {
+    works_on_the_hubs_docs("dtcp", false, Forward::Tcp);
+}
+
+/// Where the docs live is settled on the hub, and a session has no say in
+/// another project's.
+#[test]
+fn setting_up_the_docs_is_not_a_remote_workers() {
     let m = machines("dinit", true, "").with_daemon();
     let far = files(&m.root.join("far/projects"));
-    let none = docs(&m, &["ls"]);
-    assert_eq!(none.status.code(), Some(1));
-    ok(&docs(&m, &["init", "--branch", "docs/elsewhere"]));
-    let yaml = std::fs::read_to_string(hub_yaml(&m)).unwrap();
-    assert!(yaml.contains("docs/elsewhere"), "{yaml}");
+    let before = std::fs::read_to_string(hub_yaml(&m)).unwrap();
+    for args in [&["init", "--branch", "docs/elsewhere"][..], &["init"]] {
+        let out = docs(&m, args);
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("Run `shelbi docs init` on the hub's machine"), "{}", text(&out.stderr));
+    }
+    assert_eq!(std::fs::read_to_string(hub_yaml(&m)).unwrap(), before);
+
+    on_hub(&m, &["init"]);
     ok(&docs(&m, &["new", "a.md"]));
     assert_eq!(on_hub(&m, &["read", "a.md"]), "# A\n");
+    ok(&docs(&m, &["open", "a.md", "--no-launch"]));
+    let launched = docs(&m, &["open", "a.md"]);
+    assert_eq!(launched.status.code(), Some(3));
+    assert!(text(&launched.stderr).contains("can't start the desktop app"), "{}", text(&launched.stderr));
     assert_far_untouched(&m, &far);
 
-    // A project the hub doesn't have is the hub's to refuse.
     let other = m.worker(&["-p", "other", "docs", "ls"]).output().unwrap();
-    assert!(text(&other.stderr).contains("the hub has no project `other`"), "{}", text(&other.stderr));
+    assert_eq!(other.status.code(), Some(1));
+    let said = "this session belongs to project `demo`, so it can't use the docs of `other`";
+    assert!(text(&other.stderr).contains(said), "{}", text(&other.stderr));
 }
 
 #[test]

@@ -2585,6 +2585,7 @@ pub fn kill_workspace_pane(
     let session = crate::session_process_backend::session_name(target);
     backend().record_kill_reason(host, &session, reason);
     if !alive {
+        end_hub_identity(project, workspace_name);
         return Ok(());
     }
     if let Err(e) = backend().kill(host, target) {
@@ -2599,7 +2600,16 @@ pub fn kill_workspace_pane(
         // death on Ok, and must not log one for a session that is still live.
         confirm_remote_slot_dead(host, target, REMOTE_KILL_CONFIRM_DEADLINE)?;
     }
+    end_hub_identity(project, workspace_name);
     Ok(())
+}
+
+/// The workspace's session is over, so the identity it showed the hub is too.
+/// Best-effort: the hub also checks that a session is up before it acts for it.
+fn end_hub_identity(project: &str, workspace: &str) {
+    if let Err(e) = shelbi_state::session_identity::end_session(project, workspace) {
+        tracing::warn!(project, workspace, error = %e, "ending the session's hub identity failed");
+    }
 }
 
 /// How long [`kill_workspace_pane`] waits for a killed remote session to exit.
@@ -3812,58 +3822,83 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<Launched> {
         opencode.then_some(OPENCODE_CONFIG_REL),
     );
     let spawned_at = chrono::Utc::now();
-    match a.host {
-        Host::Local => {
-            let hub_sock = shelbi_state::hub_socket_path()
-                .map_err(|e| Error::Other(format!("resolving hub socket path: {e}")))?;
-            let spec = LocalDispatchArgs {
-                target: a.addr,
-                workspace: &a.workspace.name,
-                task_id: a.task_id,
-                agent: a.agent,
-                project: &a.project.name,
-                hub_sock: &hub_sock.to_string_lossy(),
-                worktree,
-                scratch,
-                launch: &launch,
-                port: a.port,
-                review_pgid_file: a.review_pgid_file,
-            };
-            backend().spawn_local_pane(a.host, spec).map_err(|e| {
-                Error::Other(format!(
-                    "session startup failure for workspace `{}` using {} runner `{}`: {e}",
-                    a.workspace.name,
-                    runner_label(&a.runner.command),
-                    a.runner.command,
-                ))
-            })?;
+    let identity = shelbi_state::session_identity::issue_session(
+        &a.project.name,
+        &a.workspace.name,
+        Some(a.task_id),
+        a.agent,
+    )?;
+    let identity_file = a.dir.own().path().join(HUB_IDENTITY_REL);
+    let spawn = || -> Result<()> {
+        crate::takeover::write_private(a.host, &identity_file, identity.reveal())
+            .map_err(|e| Error::Other(format!("giving workspace `{}` its hub identity: {e}", a.workspace.name)))?;
+        match a.host {
+            Host::Local => {
+                let hub_sock = shelbi_state::hub_socket_path()
+                    .map_err(|e| Error::Other(format!("resolving hub socket path: {e}")))?;
+                let spec = LocalDispatchArgs {
+                    target: a.addr,
+                    workspace: &a.workspace.name,
+                    task_id: a.task_id,
+                    agent: a.agent,
+                    project: &a.project.name,
+                    hub_sock: &hub_sock.to_string_lossy(),
+                    worktree,
+                    scratch,
+                    launch: &launch,
+                    port: a.port,
+                    review_pgid_file: a.review_pgid_file,
+                    hub_identity: Some(&identity_file),
+                };
+                backend().spawn_local_pane(a.host, spec).map_err(|e| {
+                    Error::Other(format!(
+                        "session startup failure for workspace `{}` using {} runner `{}`: {e}",
+                        a.workspace.name,
+                        runner_label(&a.runner.command),
+                        a.runner.command,
+                    ))
+                })?;
+            }
+            Host::Ssh { .. } => {
+                let pin = a.project.machine(&a.workspace.machine).and_then(|m| m.forward);
+                let identity = LaunchIdentity {
+                    project: &a.project.name,
+                    workspace: &a.workspace.name,
+                    task_id: a.task_id,
+                    agent: a.agent,
+                    hub_identity: Some(&identity_file),
+                };
+                let cd_launch = remote_cd_launch(a.host, pin, &identity, worktree, &launch, a.port);
+                let bin = crate::remote_session::resolve_remote_bin(&a.workspace.machine).map_err(
+                    |e| Error::Other(format!("remote dispatch for workspace `{}`: {e}", a.workspace.name)),
+                )?;
+                let spec = crate::remote_session::remote_launch_spec(
+                    crate::session_process_backend::session_name(a.addr),
+                    worktree.to_path_buf(),
+                    Some(a.task_id.to_string()),
+                    cd_launch,
+                );
+                crate::remote_session::spawn_remote_session(a.host, &bin, &spec).map_err(|e| {
+                    Error::Other(format!(
+                        "remote session startup failure for workspace `{}` using {} runner `{}`: {e}",
+                        a.workspace.name,
+                        runner_label(&a.runner.command),
+                        a.runner.command,
+                    ))
+                })?;
+            }
         }
-        Host::Ssh { .. } => {
-            let pin = a.project.machine(&a.workspace.machine).and_then(|m| m.forward);
-            let identity = LaunchIdentity {
-                project: &a.project.name,
-                workspace: &a.workspace.name,
-                task_id: a.task_id,
-                agent: a.agent,
-            };
-            let cd_launch = remote_cd_launch(a.host, pin, &identity, worktree, &launch, a.port);
-            let bin = crate::remote_session::resolve_remote_bin(&a.workspace.machine).map_err(
-                |e| Error::Other(format!("remote dispatch for workspace `{}`: {e}", a.workspace.name)),
-            )?;
-            let spec = crate::remote_session::remote_launch_spec(
-                crate::session_process_backend::session_name(a.addr),
-                worktree.to_path_buf(),
-                Some(a.task_id.to_string()),
-                cd_launch,
-            );
-            crate::remote_session::spawn_remote_session(a.host, &bin, &spec).map_err(|e| {
-                Error::Other(format!(
-                    "remote session startup failure for workspace `{}` using {} runner `{}`: {e}",
-                    a.workspace.name,
-                    runner_label(&a.runner.command),
-                    a.runner.command,
-                ))
-            })?;
+        Ok(())
+    };
+    if let Err(e) = spawn() {
+        end_hub_identity(&a.project.name, &a.workspace.name);
+        return Err(e);
+    }
+    // Best-effort: one that can't be seen yet is tied to its session by the
+    // first request it makes (`crate::hub_caller`).
+    if let crate::session_backend::SlotSession::Live(id) = backend().slot_session(a.host, a.addr) {
+        if let Err(e) = shelbi_state::session_identity::bind_session(identity.reveal(), &id) {
+            tracing::warn!(workspace = %a.workspace.name, error = %e, "tying the session's hub identity to it failed");
         }
     }
 
@@ -6706,6 +6741,8 @@ pub struct LocalDispatchArgs<'a> {
     /// server's pgid to, injected as `SHELBI_REVIEW_PGID_FILE`. `Some` only on a
     /// local review slot; `None` otherwise (the var is then omitted).
     review_pgid_file: Option<&'a str>,
+    /// See [`LaunchIdentity::hub_identity`].
+    hub_identity: Option<&'a Path>,
 }
 
 impl LocalDispatchArgs<'_> {
@@ -6725,6 +6762,7 @@ impl LocalDispatchArgs<'_> {
             workspace: self.workspace,
             task_id: self.task_id,
             agent: self.agent,
+            hub_identity: self.hub_identity,
         };
         let mut env_prefix = format!(
             "{identity}SHELBI_HUB_SOCK={} SHELBI_MANAGED_CONTEXT=1 LANG=C.UTF-8",
@@ -6788,7 +6826,16 @@ pub(crate) struct LaunchIdentity<'a> {
     pub task_id: &'a str,
     /// The dispatched agent (role), `None` on a bare (agentless) launch.
     pub agent: Option<&'a str>,
+    /// The file on the worker's machine its identity for the hub was left in
+    /// ([`HUB_IDENTITY_REL`]). Any account can read a command line, so the line
+    /// names the file, and removes it once it has been read.
+    pub hub_identity: Option<&'a Path>,
 }
+
+/// Where a launch leaves the session's [`shelbi_state::session_identity`] for
+/// its launch line to pick up, in the workspace's own directory. Readable by the
+/// user only, and gone once the session has started.
+const HUB_IDENTITY_REL: &str = ".shelbi/hub-identity";
 
 impl LaunchIdentity<'_> {
     /// `TASK_ID=… PROJECT=… SHELBI_PROJECT=… SHELBI_SESSION=shelbi-<p>
@@ -6809,6 +6856,13 @@ impl LaunchIdentity<'_> {
         );
         if let Some(agent) = self.agent {
             out.push_str(&format!("SHELBI_AGENT={} ", esc(agent)));
+        }
+        if let Some(file) = self.hub_identity {
+            let file = esc(&file.to_string_lossy());
+            out.push_str(&format!(
+                "{var}=\"$(cat {file} && rm -f {file})\" ",
+                var = shelbi_state::session_identity::HUB_IDENTITY_ENV,
+            ));
         }
         out
     }
@@ -13263,6 +13317,7 @@ statuses:
         workspace: "alpha",
         task_id: "t-7",
         agent: Some("developer"),
+        hub_identity: None,
     };
 
     /// A session's environment as a launcher started inside project
@@ -13336,6 +13391,7 @@ statuses:
             hub_sock: "/tmp/hub.sock",
             port: None,
             review_pgid_file: None,
+            hub_identity: None,
         };
         let spec = args.to_session_spawn_spec();
         let line = spec.child_argv.last().unwrap();
@@ -13352,6 +13408,28 @@ statuses:
             assert_eq!(env_var(&got, "TASK_ID"), Some("t-7"), "{got}");
             assert_eq!(env_var(&got, "SHELBI_AGENT"), Some("developer"), "{got}");
         }
+    }
+
+    /// The launch line names the file the session's identity is in, never the
+    /// identity, and leaves no file behind.
+    #[test]
+    fn a_launch_line_reads_the_hub_identity_from_its_file_once() {
+        let _g = crate::test_lock::isolated_home();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a workspace/.shelbi/hub-identity");
+        crate::takeover::write_private(&Host::Local, &file, "shelbi-id-0123").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let identity = LaunchIdentity { hub_identity: Some(&file), ..TEST_IDENTITY };
+        let line = remote_cd_launch(&Host::Ssh { host: "testhost".into() }, None, &identity, dir.path(), "env", None);
+        assert!(!line.contains("0123"), "{line}");
+        let got = run_launch_line(&line, &leaked_env("/bin/sh"));
+        assert_eq!(env_var(&got, "SHELBI_HUB_IDENTITY"), Some("shelbi-id-0123"), "{got}");
+        assert_eq!(env_var(&got, "SHELBI_WORKSPACE"), Some("alpha"), "{got}");
+        assert!(!file.exists());
     }
 
     /// `$SHELL` set to `shell` until dropped. The caller holds the test lock.
@@ -13433,6 +13511,7 @@ statuses:
             hub_sock: "/tmp/hub.sock",
             port: None,
             review_pgid_file: None,
+            hub_identity: None,
         }
         .to_session_spawn_spec();
         assert_eq!(spec.child_argv[..2], ["/opt/homebrew/bin/fish", "-lc"]);

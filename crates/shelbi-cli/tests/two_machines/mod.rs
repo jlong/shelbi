@@ -12,9 +12,14 @@
 
 pub mod worker;
 
+use std::net::{Shutdown, TcpListener};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use shelbi_state::hub_link::HubAddr;
 
 const BIN: &str = env!("CARGO_BIN_EXE_shelbi");
 
@@ -72,11 +77,27 @@ const WORKFLOW: &str = "name: task\nstatuses:\n\
 /// `scp <options> <file> box:<path>`, which is this machine too.
 const STUB_SCP: &str = "#!/bin/sh\nfor a; do from=$to; to=$a; done\neval \"exec cp '$from' ${to#*:}\"\n";
 
+/// How the hub's socket reaches the worker's machine: as a socket of its own
+/// there, or as a loopback port (a machine reached over Tailscale SSH).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forward {
+    Unix,
+    Tcp,
+}
+
 pub struct Machines {
     pub root: PathBuf,
     daemon: Option<Child>,
     /// Where the daemon's socket is forwarded to on the worker's machine.
     pub landing: PathBuf,
+    /// How the worker reaches the hub.
+    pub forward: Forward,
+    /// The loopback port of [`Forward::Tcp`], once something asked for it.
+    port: OnceLock<u16>,
+    /// What the worker's session, launched on `charlie` for `t1`, shows the hub.
+    pub identity: String,
+    /// More of the daemon's environment.
+    pub daemon_env: Vec<(&'static str, String)>,
 }
 
 impl Machines {
@@ -117,11 +138,32 @@ impl Machines {
             std::fs::create_dir_all(root.join("far/projects/demo")).unwrap();
             std::fs::write(root.join("far/projects/demo.yaml"), config("name: box, kind: local")).unwrap();
         }
-        Self { landing: root.join("far/l0.sock"), root, daemon: None }
+        let identity = format!("shelbi-id-{}", "5e".repeat(32));
+        let issued = serde_json::json!({"sessions": [{
+            "identity": identity, "project": "demo", "workspace": "charlie", "task": "t1", "agent": "developer",
+            "issued_at": "2026-12-16T00:00:00Z",
+        }]});
+        std::fs::write(root.join("hub/session-identities.json"), issued.to_string()).unwrap();
+        Self {
+            landing: root.join("far/l0.sock"),
+            root,
+            daemon: None,
+            forward: Forward::Unix,
+            port: OnceLock::new(),
+            identity,
+            daemon_env: Vec::new(),
+        }
     }
 
+    pub fn over(mut self, forward: Forward) -> Self {
+        self.forward = forward;
+        self
+    }
+
+    /// The hub's daemon up, and the worker's session on its machine.
     pub fn with_daemon(mut self) -> Self {
         self.start_daemon("l1.sock");
+        self.start_agent();
         self
     }
 
@@ -134,6 +176,7 @@ impl Machines {
             .on_hub(&["daemon", "run"])
             .env("SHELL", self.root.join("bin/login-shell"))
             .env("SHELBI_REMOTE_HUB_SOCK", &self.landing)
+            .envs(self.daemon_env.iter().map(|(k, v)| (k, v)))
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
@@ -193,6 +236,17 @@ impl Machines {
         std::fs::write(self.root.join("hub/machines.json"), record.to_string()).unwrap();
     }
 
+    /// The hub's address on the worker's machine.
+    pub fn addr(&self) -> HubAddr {
+        HubAddr::new(match self.forward {
+            Forward::Unix => format!("unix:{}", self.landing.display()),
+            Forward::Tcp => {
+                let port = self.port.get_or_init(|| forward_port(self.root.join("hub/hub.sock")));
+                format!("tcp:127.0.0.1:{port}")
+            }
+        })
+    }
+
     pub fn stop_daemon(&mut self) {
         if let Some(mut daemon) = self.daemon.take() {
             let _ = daemon.kill();
@@ -230,8 +284,11 @@ impl Machines {
     /// `shelbi <args>` in the worker's session on its own machine.
     pub fn worker(&self, args: &[&str]) -> Command {
         let mut cmd = self.shelbi("far", args);
-        cmd.env("SHELBI_HUB_ADDR", format!("unix:{}", self.landing.display()))
-            .env("SHELBI_HUB_SOCK", &self.landing)
+        if self.forward == Forward::Unix {
+            cmd.env("SHELBI_HUB_SOCK", &self.landing);
+        }
+        cmd.env("SHELBI_HUB_ADDR", self.addr().as_str())
+            .env("SHELBI_HUB_IDENTITY", &self.identity)
             .env("SHELBI_MANAGED_CONTEXT", "1")
             .env("SHELBI_PROJECT", "demo")
             .env("PROJECT", "demo")
@@ -242,8 +299,8 @@ impl Machines {
     }
 
     /// The worker's agent session, writing down what is typed at it.
-    pub fn start_agent(&self) -> PathBuf {
-        let heard = self.root.join("heard");
+    fn start_agent(&self) {
+        let heard = self.heard();
         ok(&self
             .shelbi(
                 "far",
@@ -252,7 +309,24 @@ impl Machines {
             .arg(format!("exec cat > '{}'", heard.display()))
             .output()
             .unwrap());
-        heard
+        wait_for("the worker's session", || exists(&heard));
+    }
+
+    /// What was typed at the worker's session.
+    pub fn heard(&self) -> PathBuf {
+        self.root.join("heard")
+    }
+
+    /// End the worker's session.
+    pub fn end_agent(&self) {
+        let sessions = self.root.join("far/sessions");
+        let alive = || {
+            let all = shelbi_client::list(&sessions).unwrap_or_default();
+            all.into_iter().find(|s| s.alive && s.meta.pid > 1 && s.meta.name == "w-charlie/ws/agent")
+        };
+        let pid = alive().expect("the worker's session").meta.pid;
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        wait_for("the session to end", || alive().is_none().then_some(()));
     }
 
     pub fn events(&self) -> String {
@@ -276,6 +350,29 @@ impl Machines {
         let far = self.root.join("far/projects/demo");
         assert!(!far.join("awareness.json").exists() && !far.join("jobs").exists(), "the job was filed on the worker's machine");
     }
+}
+
+/// A loopback port whose connections end at the hub's socket `to`, as `ssh -R
+/// 127.0.0.1:<port>:<hub.sock>` makes one. It lasts as long as the test.
+fn forward_port(to: PathBuf) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for near in listener.incoming().map_while(Result::ok) {
+            let Ok(far) = UnixStream::connect(&to) else { continue };
+            let (mut near_in, mut far_in) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut near_in, &mut far_in);
+                let _ = far_in.shutdown(Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let (mut near, mut far) = (near, far);
+                let _ = std::io::copy(&mut far, &mut near);
+                let _ = near.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    port
 }
 
 impl Drop for Machines {

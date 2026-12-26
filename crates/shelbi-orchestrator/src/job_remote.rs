@@ -12,7 +12,9 @@
 //!   child is `shelbi __job-remote <dir>` ([`run`]), in a directory of this
 //!   machine's Shelbi home that belongs to no project
 //!   (`hub-jobs/<id>-<key>/`), so a project registered here under the same name
-//!   is neither read nor written;
+//!   is neither read nor written. The hub gives it an identity for this job
+//!   ([`shelbi_state::session_identity`]), since it outlives the session that
+//!   started it;
 //! - the runner reports ([`JobRequest::Report`]) the command's output as it is
 //!   written and, once the command ends, how it ended. The hub files both where
 //!   a job of its own has them ([`accept_report`]: `output.log`,
@@ -44,6 +46,7 @@ use serde_json::{json, Value};
 use shelbi_core::{Error, Host, Project, Result};
 use shelbi_state::awareness::{self, JobKind, JobRemote, JobResult, JobStarter};
 use shelbi_state::hub_link::{AskError, HubAddr};
+use shelbi_state::session_identity::Identity;
 
 use crate::job_exec;
 use crate::session_backend::Liveness;
@@ -88,7 +91,9 @@ const READDRESS_DEADLINE: Duration = Duration::from_secs(20);
 // ---------------------------------------------------------------------------
 // The wire
 
-/// The session a request comes from, for the hub to find the machine it is on.
+/// The session a request comes from, as a hub older than
+/// [`shelbi_state::session_identity`] takes it. A newer one goes by the
+/// identity alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caller {
     /// The project the session belongs to (which may not be the job's).
@@ -100,8 +105,10 @@ pub struct Caller {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum JobRequest {
-    /// Register a job. `key` names the runner the caller will start here (a
-    /// command, or a watched pid).
+    /// Register a job. A `key` says that the caller will start a runner here (a
+    /// command, or a watched pid). The hub answers with the job, whose own key
+    /// is the hub's, and the runner's `identity`. `starter` is for an older hub:
+    /// a newer one knows who asks.
     Add {
         kind: JobKind,
         target: String,
@@ -114,7 +121,8 @@ pub enum JobRequest {
         #[serde(default)]
         key: Option<String>,
     },
-    /// Drop a job whose runner couldn't be started.
+    /// Drop a job whose runner couldn't be started. Like a report, it is told
+    /// from others by the job's identity; `id` and `key` are for an older hub.
     Abandon { id: String, key: String },
     /// A runner's report: the output from byte `offset` on, and with the last
     /// of it how the job ended.
@@ -172,9 +180,10 @@ pub struct Receipt {
     pub done: bool,
 }
 
-/// The `job` verb's frame for `request`.
-pub fn frame(project: &str, from: Option<&Caller>, request: &JobRequest) -> Value {
-    json!({"verb": "job", "project": project, "from": from, "job": request})
+/// The `job` verb's frame for `request`. `identity` is the session's, or for a
+/// report the job's.
+pub fn frame(project: &str, from: Option<&Caller>, identity: Option<&Identity>, request: &JobRequest) -> Value {
+    json!({"verb": "job", "project": project, "from": from, "identity": identity, "job": request})
 }
 
 /// Ask the hub at `addr` and return its answer, or why it refused.
@@ -182,9 +191,10 @@ pub fn ask(
     addr: &HubAddr,
     project: &str,
     from: Option<&Caller>,
+    identity: Option<&Identity>,
     request: &JobRequest,
 ) -> std::result::Result<Value, AskFailure> {
-    let answer = addr.ask(&frame(project, from, request), HUB_WAIT).map_err(AskFailure::Hub)?;
+    let answer = addr.ask(&frame(project, from, identity, request), HUB_WAIT).map_err(AskFailure::Hub)?;
     if answer["ok"].as_bool() == Some(true) {
         return Ok(answer);
     }
@@ -233,10 +243,9 @@ pub fn decode(text: &str) -> Result<Vec<u8>> {
 /// step: a runner that gave up on a slow answer sends the same bytes again.
 static REPORTS: Mutex<()> = Mutex::new(());
 
-/// File a runner's report on job `id` of `project`.
+/// File a runner's report on the job of `project` with this `key`.
 pub fn accept_report(
     project: &str,
-    id: &str,
     key: &str,
     offset: u64,
     data: &str,
@@ -248,11 +257,12 @@ pub fn accept_report(
         return Ok(GONE);
     }
     let store = awareness::read_awareness(project)?;
-    let ours = |j: &awareness::Job| j.id == id && j.remote.as_ref().is_some_and(|r| r.key == key);
-    let Some(job) = store.jobs.iter().find(|j| ours(j)) else {
+    let ours = |j: &awareness::Job| j.remote.as_ref().filter(|r| r.key == key).map(|r| r.local_id(&j.id));
+    let Some((job, local_id)) = store.jobs.iter().find_map(|j| Some((j, ours(j)?))) else {
         return Ok(GONE);
     };
-    heard(&session_name(project, &JobRemote { host: String::new(), key: key.into() }.local_id(id)));
+    let id = job.id.as_str();
+    heard(&session_name(project, &local_id));
     if awareness::read_job_result(project, id)?.is_some() {
         return Ok(GONE);
     }
@@ -284,10 +294,10 @@ pub fn accept_report(
     Ok(Receipt { gone: false, size, done: true })
 }
 
-/// Drop job `id`, whose runner never started.
-pub fn abandon(project: &str, id: &str, key: &str) -> Result<()> {
+/// Drop the job of `project` with this `key`, whose runner never started.
+pub fn abandon(project: &str, key: &str) -> Result<()> {
     awareness::update_awareness(project, |store| {
-        store.jobs.retain(|j| !(j.id == id && j.remote.as_ref().is_some_and(|r| r.key == key)));
+        store.jobs.retain(|j| j.remote.as_ref().is_none_or(|r| r.key != key));
         Ok(())
     })
 }
@@ -400,6 +410,10 @@ pub struct RunSpec {
     pub project: String,
     pub id: String,
     pub key: String,
+    /// What its reports are signed with. `None` from a hub older than
+    /// [`shelbi_state::session_identity`], which goes by `id` and `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
     pub work: Work,
 }
 
@@ -411,7 +425,7 @@ const HUB_FILE: &str = "hub";
 
 impl RunSpec {
     fn local_id(&self) -> String {
-        JobRemote { host: String::new(), key: self.key.clone() }.local_id(&self.id)
+        JobRemote { host: String::new(), key: self.key.clone(), identified: false }.local_id(&self.id)
     }
 
     /// The job's directory on this machine, which belongs to no project.
@@ -455,7 +469,7 @@ pub fn spawn(spec: &RunSpec) -> Result<()> {
         shelbi_state::ensure_dir(&dir)?;
         job_exec::write_job_env(&dir)?;
         let body = serde_json::to_vec_pretty(spec).map_err(|e| Error::Other(format!("{RUN_FILE}: {e}")))?;
-        std::fs::write(dir.join(RUN_FILE), body).map_err(Error::Io)?;
+        shelbi_state::atomic_write_private(&dir.join(RUN_FILE), &body)?;
         let exe = shelbi_core::current_shelbi_exe()
             .ok_or_else(|| Error::Other("cannot locate the shelbi binary".into()))?;
         let argv = vec![
@@ -528,6 +542,7 @@ pub fn run(dir: &Path) -> Result<()> {
         project: spec.project.clone(),
         id: spec.id.clone(),
         key: spec.key.clone(),
+        identity: spec.identity.clone(),
         log: dir.join(LOG_FILE),
         sent: 0,
     };
@@ -595,6 +610,7 @@ struct Reporter {
     project: String,
     id: String,
     key: String,
+    identity: Option<Identity>,
     log: PathBuf,
     sent: u64,
 }
@@ -667,7 +683,7 @@ impl Reporter {
             let (offset, finishing) = (self.sent, ended.is_some());
             let request =
                 JobRequest::Report { id: self.id.clone(), key: self.key.clone(), offset, data, ended };
-            let answer = ask(&self.addr, &self.project, None, &request).map_err(|e| e.to_string())?;
+            let answer = ask(&self.addr, &self.project, None, self.identity.as_ref(), &request).map_err(|e| e.to_string())?;
             let receipt: Receipt = serde_json::from_value(answer).map_err(|e| e.to_string())?;
             if receipt.gone || receipt.done {
                 return Ok(receipt);

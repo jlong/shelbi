@@ -212,10 +212,14 @@ pub struct Job {
 pub struct JobRemote {
     /// The machine's SSH host.
     pub host: String,
-    /// Minted by the runner's side for this one job. It tells the job apart
-    /// from any other of the same id on that machine (its own hub's, another
-    /// hub's), and is what the runner's reports are matched on.
+    /// Minted by the hub for this one job. It tells the job apart from any
+    /// other of the same id on that machine (its own hub's, another hub's).
     pub key: String,
+    /// Whether its runner was given an identity to report with
+    /// ([`crate::session_identity::issue_job`]). Not so for a job registered
+    /// before there were any, whose reports the hub can't take.
+    #[serde(default)]
+    pub identified: bool,
 }
 
 impl JobRemote {

@@ -95,6 +95,7 @@ mod pr_template;
 mod project_paths;
 mod resolve;
 mod root;
+pub mod session_identity;
 pub mod session_lost;
 pub mod session_runner;
 mod ssh_control;
@@ -4509,6 +4510,15 @@ fn split_frontmatter(s: &str) -> Option<(&str, &str)> {
 /// scribble on each other's temp file. A failed write or rename removes
 /// its temp file instead of leaving litter.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_as(path, bytes, false)
+}
+
+/// [`atomic_write`], to a file only the user can read.
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_as(path, bytes, true)
+}
+
+fn atomic_write_as(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -4530,7 +4540,18 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     // state write is undiagnosable once it bubbles up through a
     // transition's error chain.
     let write_and_rename = || -> Result<()> {
-        let mut f = fs::File::create(&tmp).map_err(|e| annotate_io_error(&tmp, e))?;
+        let mut open = fs::OpenOptions::new();
+        open.write(true);
+        if private {
+            // One left behind keeps the mode it was made with.
+            let _ = fs::remove_file(&tmp);
+            open.create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        } else {
+            open.create(true).truncate(true);
+        }
+        let mut f = open.open(&tmp).map_err(|e| annotate_io_error(&tmp, e))?;
         f.write_all(bytes).map_err(|e| annotate_io_error(&tmp, e))?;
         f.sync_all().map_err(|e| annotate_io_error(&tmp, e))?;
         fs::rename(&tmp, path).map_err(|e| annotate_io_error(path, e))?;
