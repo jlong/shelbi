@@ -29,6 +29,7 @@ pub mod shell;
 pub mod statuses;
 pub mod system_appearance;
 pub mod system_memory;
+pub mod tracker_text;
 pub mod workflow;
 pub mod workspace_names;
 

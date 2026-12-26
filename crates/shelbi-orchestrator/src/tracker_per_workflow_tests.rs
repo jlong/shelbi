@@ -590,7 +590,7 @@ fn a_migrations_leftover_files_leave_the_board_and_zen() {
 /// posts it, once. An untracked workflow's result stays on the hub.
 #[test]
 fn a_result_is_posted_to_a_tracked_issue_and_kept_local_for_an_untracked_one() {
-    use crate::result_handoff::{post_result_comment, retry_pending_result_comments, save_handoff_result};
+    use crate::result_handoff::{post_result_comment, retry_pending_result_comments_at, save_handoff_result};
     use shelbi_state::results::pending_comments;
     use shelbi_state::tracker_sim::linear::Fault;
 
@@ -623,13 +623,95 @@ fn a_result_is_posted_to_a_tracked_issue_and_kept_local_for_an_untracked_one() {
     );
 
     // The retry posts it, and only once.
-    retry_pending_result_comments(&project);
+    let later = chrono::Utc::now() + chrono::Duration::minutes(6);
+    retry_pending_result_comments_at(&project, later);
     assert!(pending_comments(P).is_empty());
     let comments = store().list_comments(&tracked).unwrap();
     assert_eq!(comments.len(), 1, "{comments:?}");
     assert!(comments[0].body.starts_with("**Result** · partial · round 1\n\nDeployed to staging only."), "{}", comments[0].body);
-    retry_pending_result_comments(&project);
+    retry_pending_result_comments_at(&project, later);
     assert_eq!(store().list_comments(&tracked).unwrap().len(), 1);
+}
+
+/// A result too long for a comment is posted shortened, saying so; the saved
+/// one is whole.
+#[test]
+fn a_result_too_long_for_a_comment_is_posted_shortened_and_saved_whole() {
+    use crate::result_handoff::{post_result_comment, save_handoff_result};
+    let _home = crate::test_lock::isolated_home();
+    shelbi_state::linear_store::clear_linear_caches_for_test();
+    let sim = Sim::new();
+    let _guard = sim.install();
+    write_project("issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n");
+    let id = add("Audit", Column::todo(), None, None);
+    let text = format!("Audited.\n\n{}", "One more finding.\n".repeat(10_000));
+    let result = shelbi_core::IssueResult::parse(&text).unwrap();
+
+    let saved = save_handoff_result(&project(), &get(&id), "dev", &result).unwrap();
+    assert!(post_result_comment(&project(), &id, "dev", saved.round, true));
+    let comments = store().list_comments(&id).unwrap();
+    assert_eq!(comments.len(), 1);
+    let body = &comments[0].body;
+    assert!(body.starts_with("**Result** · succeeded · round 1\n\nAudited."));
+    assert!(body.chars().count() < 65_536, "{}", body.chars().count());
+    assert!(body.contains("Shortened"), "it says so");
+    assert_eq!(shelbi_state::latest_result(P, &id).unwrap().unwrap().result.body, text.trim());
+}
+
+/// A comment the tracker never takes is tried less and less often, a set number
+/// of times, and then given up on with an event.
+#[test]
+fn a_comment_that_keeps_failing_is_given_up_on_with_an_event() {
+    use crate::result_handoff::{post_result_comment, retry_pending_result_comments_at, save_handoff_result};
+    use shelbi_state::results::{pending_comments, MAX_COMMENT_TRIES};
+    use shelbi_state::tracker_sim::linear::Fault;
+
+    let _home = crate::test_lock::isolated_home();
+    shelbi_state::linear_store::clear_linear_caches_for_test();
+    let sim = Sim::new();
+    let _guard = sim.install();
+    write_project("issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n");
+    let id = add("Deploy", Column::todo(), None, None);
+    let project = project();
+    let result = shelbi_core::IssueResult::parse("Deployed.\n").unwrap();
+    for _ in 0..MAX_COMMENT_TRIES * 2 {
+        sim.fault("CommentCreate", Fault::Timeout);
+    }
+    let tries = || sim.calls("CommentCreate").len();
+    let events = |status: &str| {
+        std::fs::read_to_string(shelbi_state::events_log_path().unwrap())
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains(&format!(" task={id} ")) && l.contains(&format!(" status={status} ")))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let saved = save_handoff_result(&project, &get(&id), "dev", &result).unwrap();
+    assert!(!post_result_comment(&project, &id, "dev", saved.round, true));
+    assert_eq!(tries(), 1);
+
+    // The poller asks every five minutes, for a week.
+    let start = chrono::Utc::now();
+    let mut at = Vec::new();
+    for tick in 1..=7 * 24 * 12 {
+        let before = tries();
+        let now = start + chrono::Duration::minutes(5 * tick + 1);
+        retry_pending_result_comments_at(&project, now);
+        if tries() > before {
+            at.push(now);
+        }
+    }
+    assert_eq!(tries(), MAX_COMMENT_TRIES as usize);
+    let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.windows(2).all(|g| g[1] > g[0]), "each wait is longer than the last: {gaps:?}");
+    assert!(pending_comments(P).is_empty(), "nothing is left to try");
+    let gave_up = events("comment-abandoned");
+    assert_eq!(gave_up.len(), 1, "{gave_up:?}");
+    assert!(gave_up[0].contains("round=1") && gave_up[0].contains("gave-up-after-10-tries"), "{gave_up:?}");
+    assert_eq!(events("comment-failed").len(), 1, "one line when it starts failing");
+    // The result itself is still there.
+    assert_eq!(shelbi_state::latest_result(P, &id).unwrap().unwrap().result.body, "Deployed.");
 }
 
 /// An issue tracked on GitHub reaches Done with no commit behind it: its result

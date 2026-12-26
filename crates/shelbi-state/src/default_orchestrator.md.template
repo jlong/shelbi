@@ -903,6 +903,9 @@ One bullet per event prefix. React to every matching line.
     for them, under Zen or not.
   - `status=comment-posted` / `status=comment-failed` → posting the result to
     the tracker. A failure is retried on its own; ignore both.
+  - `status=comment-abandoned` → the hub gave up posting the result to the
+    tracker after several tries; `reason=` has the last error. Tell the user,
+    and that `shelbi issue result <id>` still prints it.
 
 - `project=<you> task=<id> ci pr=<pr> check=<check> conclusion=<c> head_sha=<sha>`
   → CI reached a terminal verdict for an in-review PR. While Zen is off, the

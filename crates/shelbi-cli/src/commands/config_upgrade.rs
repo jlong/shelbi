@@ -450,6 +450,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_local_issues(entry, &text, out);
         sniff_orchestrator_board_rules(entry, &text, out);
         sniff_orchestrator_result_issues(entry, &text, out);
+        sniff_orchestrator_result_comment_abandoned(entry, &text, out);
         sniff_orchestrator_project_kinds(entry, &text, out);
         sniff_orchestrator_zen_carveouts(entry, &text, out);
         review_gate::sniff_orchestrator(entry, &text, out);
@@ -1833,8 +1834,9 @@ fn sniff_orchestrator_result_issues(entry: &InventoryEntry, text: &str, out: &mu
          takes the result path in `zenmode.md`; then add a rule for `result project=<you> ... status=<s>` lines: \
          `saved` needs nothing, `refused` is the worker's to fix (ask the user before moving \
          the issue to a workflow that produces changes), `needs-attention` means read the \
-         result and ask the user whether to send it back, accept it or cancel it, and \
-         `comment-posted` / `comment-failed` are ignored. In `## Tool surface`, say `shelbi \
+         result and ask the user whether to send it back, accept it or cancel it, \
+         `comment-posted` / `comment-failed` are ignored, and `comment-abandoned` means tell the \
+         user the result never reached the tracker. In `## Tool surface`, say `shelbi \
          zen probe` reports `kind: result` (outcome, summary, `accept_to`, `accept_run`, \
          `zen_may_accept`, `refusal`) for a result issue, and list `shelbi issue result \
          <id>`. In the Zen ready-marker reaction, send a result issue through the result path \
@@ -1842,6 +1844,38 @@ fn sniff_orchestrator_result_issues(entry: &InventoryEntry, text: &str, out: &mu
          `run:` commands unless the workflow's `zen:` block says `accept_run: true`. Mirror \
          the shipped default template.",
         locate_line_containing(text, anchor),
+    ));
+}
+
+/// Code for orchestrator instructions whose result rules predate the hub giving
+/// up on a result's tracker comment.
+pub(crate) const ORCH_RESULT_COMMENT_ABANDONED_CODE: &str = "ORCH_RESULT_COMMENT_ABANDONED_MISSING";
+
+/// Flag orchestrator instructions that know the hub's `comment-failed` line and
+/// say a failure is always retried, but not `comment-abandoned`, the line it
+/// writes when it stops trying. The user is then never told that the issue in
+/// their tracker has no result on it.
+///
+/// The rule sits in prose a project may have forked, so
+/// [`Classification::NeedsJudgment`]. A copy with no result rules gets
+/// [`ORCH_RESULT_ISSUES_CODE`] instead, whose fix covers this line too.
+fn sniff_orchestrator_result_comment_abandoned(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains("comment-failed") || text.contains("comment-abandoned") {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_RESULT_COMMENT_ABANDONED_CODE,
+        "orchestrator instructions say a result's failed tracker comment is always retried, but the \
+         hub now stops after a set number of tries and writes `status=comment-abandoned`, which has \
+         no rule",
+        "In the rule for `result project=<you> ... status=<s>` lines, keep ignoring `comment-posted` \
+         and `comment-failed` (a failure is retried less and less often), and add one for \
+         `status=comment-abandoned`: the hub gave up posting the result to the tracker, and \
+         `reason=` has the last error. Tell the user, and that `shelbi issue result <id>` still \
+         prints it. Mirror the shipped default template.",
+        locate_line_containing(text, "comment-failed"),
     ));
 }
 
@@ -5590,6 +5624,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              rules can't be merged in mechanically without risking local edits; the \
              orchestrator refreshes its own copy instead."
         }
+        ORCH_RESULT_COMMENT_ABANDONED_CODE => {
+            "The rule sits among reaction rules a project may have forked and customized, so it \
+             can't be merged in mechanically without risking local edits; the orchestrator \
+             updates its own copy instead."
+        }
         ORCH_PROJECT_KINDS_EDITED_CODE => {
             "The project already has its own words on working without Git, which the shipped \
              section could contradict, so it isn't appended; the orchestrator reconciles the two \
@@ -8891,6 +8930,27 @@ My own rule: keep bodies short.
 
     /// Both awareness variants read the section, and it names what each kind of
     /// project needs, including how to tell finished work with no branch.
+    #[test]
+    fn result_rules_without_the_abandoned_comment_are_needs_judgment() {
+        let sniff = |text: &str| {
+            let mut out = Vec::new();
+            sniff_orchestrator_result_comment_abandoned(&orch_entry(), text, &mut out);
+            out
+        };
+        let out = sniff("# Orchestrator\n\n- `status=comment-posted` / `status=comment-failed` → ignore both.\n");
+        let f = find(&out, ORCH_RESULT_COMMENT_ABANDONED_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert_eq!(f.location.line, 3);
+        assert!(f.proposed_fix.contains("status=comment-abandoned"), "{}", f.proposed_fix);
+        assert_ne!(
+            needs_judgment_rationale(ORCH_RESULT_COMMENT_ABANDONED_CODE),
+            needs_judgment_rationale("NO_SUCH_CODE"),
+        );
+        // No result rules at all is the other finding's.
+        assert!(sniff("# Orchestrator\n").is_empty());
+        assert!(sniff(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS).is_empty());
+    }
+
     #[test]
     fn project_kinds_section_reaches_both_awareness_variants() {
         let section = shipped_project_kinds_section();

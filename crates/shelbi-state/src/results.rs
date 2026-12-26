@@ -12,7 +12,9 @@
 //! The hub's copy is the real one. An issue that lives in a tracker also gets
 //! it as a comment; until that post succeeds, a `<n>.comment-pending` file sits
 //! beside the round and the poller retries it, so a tracker outage never blocks
-//! a handoff (`Plans/standalone-project-workflows.md` §2).
+//! a handoff (`Plans/standalone-project-workflows.md` §2). The file counts the
+//! failed tries: each is waited out twice as long as the last, and after
+//! [`MAX_COMMENT_TRIES`] the comment is given up on.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +24,15 @@ use shelbi_core::{Error, IssueResult, Result, ResultOutcome};
 
 const DIR: &str = "results";
 const PENDING_SUFFIX: &str = ".comment-pending";
+
+/// How many times posting a round's comment is tried, the handoff's own try
+/// included.
+pub const MAX_COMMENT_TRIES: u32 = 10;
+
+/// The wait after the first failed try, doubled after each one since. All of
+/// them together come to about two days, so an expired login or a tracker
+/// outage over a night has time to be put right.
+const FIRST_COMMENT_WAIT_MINUTES: i64 = 5;
 
 /// One saved round of an issue's result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +200,58 @@ pub fn comment_pending(project: &str, issue: &str, round: u32) -> bool {
     results_dir(project, issue).is_ok_and(|dir| pending_path(&dir, round).exists())
 }
 
+/// What a pending file holds. An empty one hasn't been tried yet.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PendingComment {
+    /// The tries that have failed.
+    #[serde(default)]
+    tries: u32,
+    /// When the next one may be made.
+    #[serde(default)]
+    next_at: Option<DateTime<Utc>>,
+}
+
+fn read_pending(path: &Path) -> Option<PendingComment> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if text.trim().is_empty() {
+        return Some(PendingComment::default());
+    }
+    Some(yaml_serde::from_str(&text).unwrap_or_else(|e| {
+        tracing::warn!(path = %path.display(), error = %e, "couldn't read a pending comment's tries; counting from none");
+        PendingComment::default()
+    }))
+}
+
+/// Whether round `round` of `issue`'s result waits to be posted and has waited
+/// long enough since its last failed try.
+pub fn comment_due(project: &str, issue: &str, round: u32, now: DateTime<Utc>) -> bool {
+    results_dir(project, issue)
+        .ok()
+        .and_then(|dir| read_pending(&pending_path(&dir, round)))
+        .is_some_and(|pending| pending.next_at.is_none_or(|at| at <= now))
+}
+
+/// Count a failed try at posting round `round` of `issue`'s result. `Some` with
+/// the number of tries once that was the last one: nothing waits to be posted
+/// any more.
+pub fn comment_failed(project: &str, issue: &str, round: u32, now: DateTime<Utc>) -> Result<Option<u32>> {
+    let path = pending_path(&results_dir(project, issue)?, round);
+    let Some(mut pending) = read_pending(&path) else {
+        return Ok(None);
+    };
+    pending.tries = pending.tries.saturating_add(1);
+    if pending.tries >= MAX_COMMENT_TRIES {
+        clear_comment_pending(project, issue, round)?;
+        return Ok(Some(pending.tries));
+    }
+    let wait = FIRST_COMMENT_WAIT_MINUTES << (pending.tries - 1);
+    pending.next_at = Some(now + chrono::Duration::minutes(wait));
+    let yaml = yaml_serde::to_string(&pending)
+        .map_err(|e| Error::Other(format!("serialize a pending comment: {e}")))?;
+    crate::atomic_write(&path, yaml.as_bytes())?;
+    Ok(None)
+}
+
 /// Every `(issue, round)` in `project` still waiting to be posted, in no
 /// particular order.
 pub fn pending_comments(project: &str) -> Vec<(String, u32)> {
@@ -294,6 +357,42 @@ mod tests {
             clear_comment_pending("p", "x", 1).unwrap();
             clear_comment_pending("p", "x", 1).unwrap();
             assert!(pending_comments("p").is_empty());
+        });
+    }
+
+    #[test]
+    fn a_failing_comment_waits_longer_each_time_and_then_ends() {
+        with_home(|| {
+            save_result("p", "x", None, &result(ResultOutcome::Succeeded, "Done.")).unwrap();
+            let mut now = Utc::now();
+            assert!(!comment_due("p", "x", 1, now), "nothing is pending");
+            assert_eq!(comment_failed("p", "x", 1, now).unwrap(), None);
+            assert!(!comment_pending("p", "x", 1), "a comment that was posted since isn't brought back");
+
+            mark_comment_pending("p", "x", 1).unwrap();
+            assert!(comment_due("p", "x", 1, now));
+            for tried in 1..MAX_COMMENT_TRIES {
+                assert_eq!(comment_failed("p", "x", 1, now).unwrap(), None, "try {tried}");
+                let wait = chrono::Duration::minutes(5 * 2_i64.pow(tried - 1));
+                assert!(!comment_due("p", "x", 1, now + wait - chrono::Duration::seconds(1)), "try {tried}");
+                now += wait;
+                assert!(comment_due("p", "x", 1, now), "try {tried}");
+            }
+            assert_eq!(comment_failed("p", "x", 1, now).unwrap(), Some(MAX_COMMENT_TRIES));
+            assert!(pending_comments("p").is_empty());
+            assert_eq!(latest_result("p", "x").unwrap().unwrap().result.body, "Done.");
+        });
+    }
+
+    #[test]
+    fn an_unreadable_count_starts_over_rather_than_dropping_the_comment() {
+        with_home(|| {
+            mark_comment_pending("p", "x", 1).unwrap();
+            let path = pending_path(&results_dir("p", "x").unwrap(), 1);
+            std::fs::write(&path, "tries: [oops").unwrap();
+            assert!(comment_due("p", "x", 1, Utc::now()));
+            assert_eq!(comment_failed("p", "x", 1, Utc::now()).unwrap(), None);
+            assert!(std::fs::read_to_string(&path).unwrap().contains("tries: 1"));
         });
     }
 

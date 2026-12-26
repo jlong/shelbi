@@ -954,7 +954,10 @@ body to `.shelbi/pr-body.md` in its worktree, then emits its ready marker as
 usual. The orchestrator picks up `.shelbi/pr-body.md` when it opens the pull
 request. If the file is absent (a worker that genuinely could not produce a
 useful description just does not write it), Shelbi falls back to a
-task-body-based PR, so a missing description never blocks the handoff.
+task-body-based PR, so a missing description never blocks the handoff. The same
+goes for one that isn't an ordinary file of at most 256 KiB in the worktree, and
+the worker is told why. A description too long for a pull request is shortened,
+with a note.
 
 The body belongs to the task it was written for. Dispatching a different task
 onto the worktree removes the file, and a pull request only uses a body from

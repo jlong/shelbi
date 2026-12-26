@@ -11274,6 +11274,20 @@ transitions:
         assert!(!marker.exists(), "a refused marker is dropped, not retried");
         assert_eq!(stored().as_deref(), Some("/pricing"));
 
+        // Not a file of a line or two: refused, dropped, and its agent told.
+        std::fs::write(&marker, format!("/about\n{}", "x".repeat(5_000))).unwrap();
+        assert!(matches!(apply(MarkerSource::Reviewer), Some(MarkerDecision::Refuse(_))));
+        assert!(!marker.exists());
+        // A folder can't be dropped; its agent is told once.
+        std::fs::create_dir(&marker).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(apply(MarkerSource::Reviewer), Some(MarkerDecision::Refuse(_))));
+        }
+        assert_eq!(stored().as_deref(), Some("/pricing"));
+        let told = std::fs::read_to_string(marker.with_file_name("messages").join("about-page.log")).unwrap();
+        assert_eq!(told.matches("`.shelbi/review-path` is over 4 KiB").count(), 1, "{told}");
+        assert_eq!(told.matches("`.shelbi/review-path` is a folder").count(), 1, "{told}");
+
         match prior_home {
             Some(h) => std::env::set_var("SHELBI_HOME", h),
             None => std::env::remove_var("SHELBI_HOME"),
@@ -13874,6 +13888,118 @@ statuses:
         assert_eq!(result_lines("deploy", "status=saved round=1 outcome=succeeded"), 1);
         // A local issue keeps its result on the hub: no comment to post.
         assert!(shelbi_state::results::pending_comments("demo").is_empty());
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The hub takes a result only from an ordinary file in the worktree.
+    #[cfg(unix)]
+    #[test]
+    fn a_result_that_is_not_an_ordinary_file_is_refused_until_it_is_one() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let (project, wt, home) = result_fixture("not-ordinary", RESULT_WORKFLOW);
+        let marker = write_marker(&project, "deploy\n");
+        let elsewhere = home.join("elsewhere.md");
+        std::fs::write(&elsewhere, "Not the worker's result.\n").unwrap();
+        write_worktree_result(&wt, "deploy", "");
+        let file = wt.join(".shelbi/result.md");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        let messages = || std::fs::read_to_string(wt.join(".shelbi/messages/deploy.log")).unwrap_or_default();
+
+        handoff_tick(&project);
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::in_progress());
+        assert!(shelbi_state::latest_result("demo", "deploy").unwrap().is_none(), "nothing is saved");
+        assert!(marker.exists(), "the marker waits for the result");
+        assert_eq!(result_lines("deploy", "status=refused reason=invalid-result"), 1, "{:?}", task_events("deploy"));
+        assert_eq!(messages().matches("`.shelbi/result.md` is a link").count(), 1, "{}", messages());
+
+        // Another problem with the same file is news to the worker.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, vec![b'a'; 300 * 1024]).unwrap();
+        handoff_tick(&project);
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::in_progress());
+        assert_eq!(messages().matches("`.shelbi/result.md` is over 256 KiB").count(), 1, "{}", messages());
+
+        // An ordinary file goes through.
+        std::fs::write(&file, "Deployed v1.8.2.\n").unwrap();
+        handoff_tick(&project);
+        assert_eq!(column_of("deploy"), Column::review(), "{:?}", task_events("deploy"));
+        assert_eq!(shelbi_state::latest_result("demo", "deploy").unwrap().unwrap().result.body, "Deployed v1.8.2.");
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The same over SSH: an ordinary result and PR description are taken, a
+    /// link isn't, and a machine that doesn't answer is no reason to refuse.
+    #[cfg(unix)]
+    #[test]
+    fn a_result_on_another_machine_is_taken_only_from_an_ordinary_file() {
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let home = fresh_test_home("result-over-ssh");
+        std::env::set_var("SHELBI_HOME", &home);
+        let branch = "shelbi/deploy";
+        let (project, wt, _bare) = over_ssh(&home, branch);
+        assert!(git_in(&wt, &["reset", "-q", "--hard", "main"]).status.success());
+        shelbi_state::save_project(&project).unwrap();
+        write_project_workflow("plan", RESULT_WORKFLOW);
+        let mut task = in_progress_task("deploy", "alpha");
+        task.workflow = Some("plan".into());
+        task.branch = Some(branch.into());
+        shelbi_state::save_task("demo", &task, "body").unwrap();
+        let machine = &project.machines[0];
+        let host = machine.host();
+        assert!(!host.is_local());
+        let tick = || {
+            let addr = SessionTarget::slot("s", "w");
+            maybe_apply_ready_handoff(&project, &project.workspaces[0], machine, &host, &addr);
+        };
+        let read = || crate::result_handoff::read_worktree_result(&host, &wt, "deploy");
+        let describe = || crate::git::compose_pr_body(&host, &wt.to_string_lossy(), "deploy", "The issue.", "/t.md");
+
+        write_worktree_result(&wt, "deploy", "Deployed v1.8.2.\n");
+        std::fs::write(wt.join(".shelbi/pr-body.md"), "My \"own\" words, $HOME and all.\n").unwrap();
+        let elsewhere = home.join("elsewhere.md");
+        std::fs::write(&elsewhere, "Not the worker's.\n").unwrap();
+        write_marker(&project, "deploy\n");
+        with_bin_on_path(&home, || {
+            assert!(describe().starts_with("My \"own\" words, $HOME and all.\n\n---\n"));
+            std::fs::write(home.join("refused"), "").unwrap();
+            assert_eq!(read(), crate::result_handoff::WorktreeResult::Unreadable);
+            std::fs::remove_file(home.join("refused")).unwrap();
+
+            for file in ["result.md", "pr-body.md"] {
+                let file = wt.join(".shelbi").join(file);
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+            }
+            assert!(describe().starts_with("The issue.\n\n---\n"));
+            tick();
+            assert_eq!(column_of("deploy"), Column::in_progress());
+            assert!(shelbi_state::latest_result("demo", "deploy").unwrap().is_none());
+
+            std::fs::remove_file(wt.join(".shelbi/result.md")).unwrap();
+            std::fs::write(wt.join(".shelbi/result.md"), "Deployed v1.8.2.\n").unwrap();
+            tick();
+        });
+        assert_eq!(column_of("deploy"), Column::review(), "{:?}", task_events("deploy"));
+        assert_eq!(shelbi_state::latest_result("demo", "deploy").unwrap().unwrap().result.body, "Deployed v1.8.2.");
+        let messages = std::fs::read_to_string(wt.join(".shelbi/messages/deploy.log")).unwrap();
+        for file in ["result.md", "pr-body.md"] {
+            assert_eq!(messages.matches(&format!("`.shelbi/{file}` is a link")).count(), 1, "{messages}");
+        }
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);

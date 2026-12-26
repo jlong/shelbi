@@ -277,8 +277,8 @@ defaults to `succeeded`. Long writing belongs in the project's
 At handoff the hub:
 
 1. **Checks it.** A workflow that says `produces: result` refuses the handoff
-   when there is no result (`no-result`), when it can't be read
-   (`invalid-result`), or when the workspace has changed files or commits
+   when there is no result (`no-result`), when it can't be read or isn't an
+   ordinary file of at most 256 KiB in the workspace (`invalid-result`), or when the workspace has changed files or commits
    (`unexpected-changes`). The card stays in progress with the marker in place,
    and the worker gets one message per reason saying what to fix. Nothing is
    deleted. A workflow that is only *worked out* to be a result workflow is
@@ -287,9 +287,12 @@ At handoff the hub:
 2. **Saves it** at `~/.shelbi/projects/<name>/results/<issue>/<n>.md`, one file
    per round, so an issue sent back keeps every round. `shelbi issue result`
    prints it.
-3. **Posts it as a comment** when the issue lives in GitHub or Linear. If the
-   tracker can't be reached, the hub retries every few minutes and the handoff
-   goes ahead anyway. A comment is as public as the issue, and the prompt warns
+3. **Posts it as a comment** when the issue lives in GitHub or Linear. A result
+   too long for one comment is posted shortened, and the saved one stays whole.
+   If the tracker can't be reached, the handoff goes ahead anyway and the hub
+   tries again, waiting longer each time, for about two days. Then it gives up
+   with a `result ... status=comment-abandoned` line on
+   [`events.log`](/docs/concepts/events-log). A comment is as public as the issue, and the prompt warns
    the worker. An issue kept on Shelbi's own board (an untracked workflow's)
    keeps its result on the hub.
 4. **Moves the card** to the workflow's review status. A workflow with no
