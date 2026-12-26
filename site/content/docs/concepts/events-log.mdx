@@ -118,8 +118,10 @@ one line:
   status either (`reason=no-done-status`). The card stays in progress for the
   orchestrator to decide.
 - `status=comment-posted` / `status=comment-failed`: posting round `<n>` to the
-  issue in its tracker. A failure is retried every few minutes and never holds
-  the handoff.
+  issue in its tracker. A failure is retried, less often each time, and never
+  holds the handoff.
+- `status=comment-abandoned`: posting round `<n>` failed ten times, so the hub
+  stopped trying. `reason=` has the last error. The result itself is still saved.
 
 ### Agent sessions
 

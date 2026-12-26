@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use shelbi_core::{Host, Machine, Project, WorkspaceSpec, ISSUE_REVIEW_PATH_KEY};
 use shelbi_state::IssueFields;
 
+use crate::worktree_file::{self, NotTaken, WorktreeFile};
+
 /// The marker's file name under the worktree's `.shelbi/`.
 pub const REVIEW_PATH_MARKER: &str = "review-path";
 
@@ -74,7 +76,8 @@ pub fn decide(contents: &str, current: Option<&str>, source: MarkerSource) -> Ma
 /// Apply `workspace`'s review-path marker to `task_id`, if one is waiting.
 /// Best-effort: the marker is removed once handled (recorded, unchanged or
 /// refused), and left in place to retry next tick when the task can't be read
-/// or written. Returns what it decided (`None` with no marker, or on a
+/// or written. One that isn't an ordinary file ([`worktree_file`]) is refused
+/// and its agent told. Returns what it decided (`None` with no marker, or on a
 /// transient failure).
 pub(crate) fn apply_review_path_marker(
     project: &Project,
@@ -86,12 +89,28 @@ pub(crate) fn apply_review_path_marker(
 ) -> Option<MarkerDecision> {
     let marker = workspace_review_path_marker(machine, workspace);
     let path = marker.to_string_lossy().into_owned();
-    let out = shelbi_ssh::run(host, ["cat", path.as_str()]).ok()?;
-    if !out.status.success() {
+    let worktree = crate::workspace::workspace_worktree(machine, workspace);
+    let contents = match worktree_file::read(host, &worktree, &worktree_file::REVIEW_PATH) {
+        WorktreeFile::Found(contents) => contents,
         // No marker: the common case, every tick.
-        return None;
-    }
-    let contents = String::from_utf8_lossy(&out.stdout).into_owned();
+        WorktreeFile::Missing | WorktreeFile::Unreadable(_) => return None,
+        WorktreeFile::Refused(why) => {
+            worktree_file::tell_worker_once(
+                host,
+                &worktree,
+                &worktree_file::REVIEW_PATH,
+                task_id,
+                &why,
+                "It holds one line, the page the review opens on, such as `/about`.",
+            );
+            // Behind a linked `.shelbi` the file isn't the worktree's to
+            // remove, and a folder isn't a marker to drop.
+            if !matches!(why, NotTaken::LinkedFolder | NotTaken::Folder) {
+                clear(host, &path, workspace);
+            }
+            return Some(MarkerDecision::Refuse(why.describe(&worktree_file::REVIEW_PATH)));
+        }
+    };
     let store = match shelbi_state::issue_store_for_project(project) {
         Ok(store) => store,
         Err(e) => {

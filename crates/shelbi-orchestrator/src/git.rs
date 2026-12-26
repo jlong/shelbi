@@ -1417,10 +1417,11 @@ pub(crate) const PR_BODY_TASK_WORKTREE_PATH: &str = ".shelbi/pr-body-task";
 /// the auto-opened footer points the reviewer back at the task file on disk.
 ///
 /// `host`/`worktree` locate the worktree (which may be remote), so the read
-/// goes through the same login-shell transport every other primitive uses. A
-/// missing, empty, unreadable, or differently-stamped file quietly falls back
-/// to the task-body path: the author step is best-effort and must never break
-/// the handoff.
+/// goes to the machine that has it. A missing, empty, unreadable, or
+/// differently-stamped file quietly falls back to the task-body path: the
+/// author step is best-effort and must never break the handoff. So does one
+/// Shelbi won't take (`crate::worktree_file`), and the worker is told. A body
+/// too long for a pull request is shortened, with a note.
 pub(crate) fn compose_pr_body(
     host: &Host,
     worktree: &str,
@@ -1440,34 +1441,45 @@ pub(crate) fn compose_pr_body(
             }
         }
     };
-    format!("{lead}---\n\nAuto-opened by Shelbi — review at: {task_path}\n")
+    shelbi_core::tracker_text::fit(
+        &lead,
+        &format!("---\n\nAuto-opened by Shelbi — review at: {task_path}\n"),
+        "_Shortened: this description was too long for a pull request._",
+    )
 }
 
 /// Read the worker-authored `.shelbi/pr-body.md` for `task_id`, returning
-/// `None` when the file is absent, the read fails, or the worktree isn't
-/// stamped for this task. A missing stamp counts as a mismatch: nothing can
-/// vouch for whose body the file is, and a default body is the safe outcome.
+/// `None` when the file is absent, the read fails, the file isn't one Shelbi
+/// takes (the worker is told), or the worktree isn't stamped for this task. A
+/// missing stamp counts as a mismatch: nothing can vouch for whose body the
+/// file is, and a default body is the safe outcome.
 fn read_worktree_pr_body(host: &Host, worktree: &str, task_id: &str) -> Option<String> {
-    if read_pr_body_task(host, worktree).as_deref() != Some(task_id) {
-        return None;
+    use crate::worktree_file::{read_for_task, tell_worker_once, WorktreeFile, PR_BODY};
+    let worktree = Path::new(worktree);
+    match read_for_task(host, worktree, &PR_BODY, task_id) {
+        WorktreeFile::Found(body) => Some(body),
+        WorktreeFile::Refused(why) => {
+            let and_so = format!(
+                "The pull request is described by the issue's text instead. To use yours, fix the file, then \
+                 run `gh pr edit <number> --body-file {PR_BODY_WORKTREE_PATH}`."
+            );
+            tell_worker_once(host, worktree, &PR_BODY, task_id, &why, &and_so);
+            None
+        }
+        WorktreeFile::Missing | WorktreeFile::Unreadable(_) => None,
     }
-    let out = run_in_dir(host, worktree, &["cat", PR_BODY_WORKTREE_PATH]).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The task id in the worktree's [`PR_BODY_TASK_WORKTREE_PATH`] stamp, or
 /// `None` when it's absent, blank, or unreadable. The stamp also vouches for
 /// the worktree's `.shelbi/result.md` ([`shelbi_core::RESULT_WORKTREE_PATH`]).
-pub(crate) fn read_pr_body_task(host: &Host, worktree: &str) -> Option<String> {
-    let out = run_in_dir(host, worktree, &["cat", PR_BODY_TASK_WORKTREE_PATH]).ok()?;
-    if !out.status.success() {
+pub(crate) fn read_pr_body_task(host: &Host, worktree: &Path) -> Option<String> {
+    use crate::worktree_file::{read, WorktreeFile, TASK_STAMP};
+    let WorktreeFile::Found(stamp) = read(host, worktree, &TASK_STAMP) else {
         return None;
-    }
-    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!id.is_empty()).then_some(id)
+    };
+    let id = stamp.trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// Claim the worktree's PR body slot for the task being dispatched onto it.
@@ -1484,10 +1496,10 @@ pub(crate) fn read_pr_body_task(host: &Host, worktree: &str) -> Option<String> {
 /// old stamp stays, so [`compose_pr_body`] keeps refusing the file rather than
 /// trusting one this claim couldn't clear.
 pub(crate) fn claim_worktree_pr_body(host: &Host, worktree: &Path, task_id: &str) -> Result<()> {
-    let wt = worktree.to_string_lossy().into_owned();
-    if read_pr_body_task(host, &wt).as_deref() == Some(task_id) {
+    if read_pr_body_task(host, worktree).as_deref() == Some(task_id) {
         return Ok(());
     }
+    let wt = worktree.to_string_lossy().into_owned();
     let result = shelbi_core::RESULT_WORKTREE_PATH;
     let cleared = run_in_dir(host, &wt, &["rm", "-f", PR_BODY_WORKTREE_PATH, result])?;
     if !cleared.status.success() {
@@ -1663,6 +1675,43 @@ mod tests {
             "/tmp/t.md",
         );
         assert!(body.starts_with("Issue body fallback.\n\n---\n"));
+        std::fs::remove_dir_all(&wt).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_body_takes_only_an_ordinary_file_and_tells_the_worker_once() {
+        let _home = crate::test_lock::isolated_home();
+        let elsewhere = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(elsewhere.path(), "SOMETHING ELSE").unwrap();
+        let wt = worktree_with_pr_body("", Some("t"));
+        let file = wt.join(PR_BODY_WORKTREE_PATH);
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &file).unwrap();
+        let compose = || compose_pr_body(&Host::Local, &wt.to_string_lossy(), "t", "The issue.", "/tmp/t.md");
+
+        for _ in 0..2 {
+            let body = compose();
+            assert!(body.starts_with("The issue.\n\n---\n"), "{body}");
+        }
+        let messages = std::fs::read_to_string(wt.join(".shelbi/messages/t.log")).unwrap();
+        assert_eq!(messages.matches("`.shelbi/pr-body.md` is a link").count(), 1, "{messages}");
+        assert!(messages.contains("gh pr edit"), "{messages}");
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "My own words.").unwrap();
+        assert!(compose().starts_with("My own words.\n\n---\n"));
+        std::fs::remove_dir_all(&wt).ok();
+    }
+
+    #[test]
+    fn a_pr_body_too_long_for_github_is_shortened() {
+        let wt = worktree_with_pr_body(&"A long line of prose.\n".repeat(5_000), Some("t"));
+        let body = compose_pr_body(&Host::Local, &wt.to_string_lossy(), "t", "The issue.", "/tmp/t.md");
+        assert!(body.starts_with("A long line of prose.\n"));
+        assert!(body.chars().count() < 65_536, "{}", body.chars().count());
+        assert!(body.contains("Shortened"));
+        assert!(body.ends_with("Auto-opened by Shelbi — review at: /tmp/t.md\n"));
         std::fs::remove_dir_all(&wt).ok();
     }
 

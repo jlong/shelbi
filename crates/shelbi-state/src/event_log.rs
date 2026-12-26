@@ -4005,7 +4005,9 @@ pub fn append_transition_marker_event(
 /// - `needs-attention`: a result that didn't succeed on a workflow with no
 ///   review status, so the card stays in progress for the orchestrator;
 /// - `comment-posted` / `comment-failed`: posting round `round` to the
-///   issue's tracker (a failure is retried later and never blocks anything).
+///   issue's tracker (a failure is retried later and never blocks anything);
+/// - `comment-abandoned`: posting it failed too many times and won't be tried
+///   again. `reason` has the last error; the saved result is untouched.
 ///
 /// Carries `project=` so the orchestrator's follower sees it.
 #[allow(clippy::too_many_arguments)]

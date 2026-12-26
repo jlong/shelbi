@@ -7,14 +7,15 @@
 //!
 //! 1. reads the file ([`check_result_handoff`]). A workflow that *says*
 //!    `produces: result` refuses a handoff with no result (`no-result`), an
-//!    unreadable one (`invalid-result`), or a workspace with changed files or
-//!    commits (`unexpected-changes`): once per reason, with a message to the
-//!    worker, deleting nothing. A workflow that only reads as one is never
-//!    refused;
+//!    unreadable one or one that isn't an ordinary file of a sensible size
+//!    (`invalid-result`), or a workspace with changed files or commits
+//!    (`unexpected-changes`): once per reason, with a message to the worker,
+//!    deleting nothing. A workflow that only reads as one is never refused;
 //! 2. saves it in the hub's state ([`save_handoff_result`]), one file per round;
 //! 3. posts it as a comment when the issue lives in a tracker
-//!    ([`post_result_comment`]). A failed post is retried later
-//!    ([`retry_pending_result_comments`]) and never blocks the handoff;
+//!    ([`post_result_comment`]). A failed post is retried later, less and less
+//!    often ([`retry_pending_result_comments`]), given up on after
+//!    [`shelbi_state::results::MAX_COMMENT_TRIES`], and never blocks the handoff;
 //! 4. moves the card, then removes the worktree's copy
 //!    ([`clear_worktree_result`]) so a bounced round starts without one.
 //!
@@ -23,7 +24,10 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use shelbi_core::{Host, IssueResult, Machine, Produces, Project, Workflow, WorkspaceSpec};
+
+use crate::worktree_file::{self, NotTaken, WorktreeFile};
 
 /// What a workspace's `.shelbi/result.md` holds for a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +36,8 @@ pub(crate) enum WorktreeResult {
     Missing,
     /// A file that doesn't parse, and why.
     Invalid(String),
+    /// Something the hub doesn't take a result from, such as a link.
+    NotTaken(NotTaken),
     Found(IssueResult),
     /// The machine couldn't be asked.
     Unreadable,
@@ -42,24 +48,23 @@ pub(crate) enum WorktreeResult {
 /// `git::claim_worktree_pr_body`), so a result another task left behind is
 /// never handed off as this one's.
 pub(crate) fn read_worktree_result(host: &Host, worktree: &Path, task_id: &str) -> WorktreeResult {
-    let wt = worktree.to_string_lossy().into_owned();
-    let out = match crate::git::run_in_dir(host, &wt, &["cat", shelbi_core::RESULT_WORKTREE_PATH]) {
-        Ok(out) => out,
-        Err(e) => {
-            tracing::debug!(worktree = %wt, error = %e, "reading the worktree result failed");
-            return WorktreeResult::Unreadable;
-        }
-    };
-    if !out.status.success() {
-        return WorktreeResult::Missing;
+    match worktree_file::read_for_task(host, worktree, &worktree_file::RESULT, task_id) {
+        WorktreeFile::Missing => WorktreeResult::Missing,
+        WorktreeFile::Unreadable(_) => WorktreeResult::Unreadable,
+        WorktreeFile::Refused(why) => WorktreeResult::NotTaken(why),
+        WorktreeFile::Found(text) => match IssueResult::parse(&text) {
+            Ok(r) => WorktreeResult::Found(r),
+            Err(why) => WorktreeResult::Invalid(why),
+        },
     }
-    if crate::git::read_pr_body_task(host, &wt).as_deref() != Some(task_id) {
-        return WorktreeResult::Missing;
-    }
-    match IssueResult::parse(&String::from_utf8_lossy(&out.stdout)) {
-        Ok(r) => WorktreeResult::Found(r),
-        Err(why) => WorktreeResult::Invalid(why),
-    }
+}
+
+/// Tell the worker its result wasn't taken by a handoff that goes ahead without
+/// one. Where a result is required, the refusal says it instead.
+fn tell_result_not_taken(host: &Host, worktree: &Path, task_id: &str, why: &NotTaken) {
+    let and_so = "The handoff went ahead without a result. If it should have one, fix the file and tell the \
+                  orchestrator.";
+    worktree_file::tell_worker_once(host, worktree, &worktree_file::RESULT, task_id, why, and_so);
 }
 
 /// Remove the worktree's result once the hub has it. Best-effort.
@@ -86,6 +91,8 @@ pub(crate) enum ResultCheck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub reason: &'static str,
+    /// Which of the reason's kinds it is, where the worker is told about each.
+    pub kind: Option<&'static str>,
     pub message: String,
 }
 
@@ -106,20 +113,35 @@ pub(crate) fn decide_result_handoff(
         WorktreeResult::Found(r) => r,
         // A result workflow by inference is asked for a result, never refused
         // one: it hands off as it did before the result existed.
-        WorktreeResult::Missing | WorktreeResult::Invalid(_) if !declared => return Ok(None),
+        WorktreeResult::Missing | WorktreeResult::Invalid(_) | WorktreeResult::NotTaken(_) if !declared => {
+            return Ok(None)
+        }
         WorktreeResult::Missing => {
             return Err(Some(Refusal {
                 reason: "no-result",
+                kind: None,
                 message: no_result_message(),
             }))
         }
         WorktreeResult::Invalid(why) => {
             return Err(Some(Refusal {
                 reason: "invalid-result",
+                kind: None,
                 message: format!(
                     "Handoff refused: `{path}` can't be read: {why}. Fix the file. The ready marker \
                      is still in place, so the handoff goes ahead on the next poll once it reads.",
                     path = shelbi_core::RESULT_WORKTREE_PATH,
+                ),
+            }))
+        }
+        WorktreeResult::NotTaken(why) => {
+            return Err(Some(Refusal {
+                reason: "invalid-result",
+                kind: Some(why.token()),
+                message: format!(
+                    "Handoff refused: {} The ready marker is still in place, so the handoff goes ahead on \
+                     the next poll once that is fixed.",
+                    why.describe(&worktree_file::RESULT),
                 ),
             }))
         }
@@ -128,6 +150,7 @@ pub(crate) fn decide_result_handoff(
         if let Some(c) = changes() {
             return Err(Some(Refusal {
                 reason: "unexpected-changes",
+                kind: None,
                 message: unexpected_changes_message(c),
             }));
         }
@@ -183,8 +206,10 @@ pub(crate) fn check_result_handoff(
         // With No Git an issue that changes files is asked for a result too,
         // and one it wrote is kept and shown. It isn't required.
         if project.no_git() {
-            if let WorktreeResult::Found(r) = read_worktree_result(host, &worktree, task_id) {
-                return ResultCheck::Proceed(Some(r));
+            match read_worktree_result(host, &worktree, task_id) {
+                WorktreeResult::Found(r) => return ResultCheck::Proceed(Some(r)),
+                WorktreeResult::NotTaken(why) => tell_result_not_taken(host, &worktree, task_id, &why),
+                _ => {}
             }
         }
         return ResultCheck::Proceed(None);
@@ -192,6 +217,11 @@ pub(crate) fn check_result_handoff(
     let read = read_worktree_result(host, &worktree, task_id);
     if let WorktreeResult::Invalid(why) = &read {
         tracing::warn!(workspace = %workspace.name, task = %task_id, "worktree result doesn't parse: {why}");
+    }
+    if let WorktreeResult::NotTaken(why) = &read {
+        if workflow.produces != Some(Produces::Result) {
+            tell_result_not_taken(host, &worktree, task_id, why);
+        }
     }
     // With No Git there is no git to say what changed: the folder workspace's
     // listing is the review's to show, and a scratch directory is the
@@ -207,7 +237,10 @@ pub(crate) fn check_result_handoff(
         Ok(result) => ResultCheck::Proceed(result),
         Err(None) => ResultCheck::Hold,
         Err(Some(refusal)) => {
-            let token = format!("{task_id}:{}", refusal.reason);
+            let mut token = format!("{task_id}:{}", refusal.reason);
+            if let Some(kind) = refusal.kind {
+                token = format!("{token}:{kind}");
+            }
             let already = matches!(
                 crate::workspace::read_deferred_marker(host, &refused_marker),
                 Ok(Some(prev)) if prev == token
@@ -290,13 +323,25 @@ pub(crate) fn save_handoff_result(
 /// Post round `round` of `task_id`'s result to its tracker, if it's still
 /// waiting to be. `true` once nothing is left to post. A failure stays pending
 /// for [`retry_pending_result_comments`]; `announce` records it on
-/// `events.log` (the handoff's own attempt does, a retry only logs).
+/// `events.log` (the handoff's own attempt does, a retry only logs). The last
+/// try allowed gives the comment up, which is always recorded.
 pub(crate) fn post_result_comment(
     project: &Project,
     task_id: &str,
     workspace: &str,
     round: u32,
     announce: bool,
+) -> bool {
+    post_result_comment_at(project, task_id, workspace, round, announce, Utc::now())
+}
+
+fn post_result_comment_at(
+    project: &Project,
+    task_id: &str,
+    workspace: &str,
+    round: u32,
+    announce: bool,
+    now: DateTime<Utc>,
 ) -> bool {
     let name = &project.name;
     if !shelbi_state::results::comment_pending(name, task_id, round) {
@@ -309,12 +354,26 @@ pub(crate) fn post_result_comment(
             tracing::warn!(task = %task_id, error = %e, "append_result_event failed");
         }
     };
+    let failed = |e: shelbi_core::Error| {
+        tracing::warn!(task = %task_id, round, error = %e, "posting the result to the tracker failed");
+        if announce {
+            event("comment-failed", Some(&e.to_string()));
+        }
+        match shelbi_state::results::comment_failed(name, task_id, round, now) {
+            Ok(None) => false,
+            Ok(Some(tries)) => {
+                event("comment-abandoned", Some(&format!("gave-up-after-{tries}-tries: {e}")));
+                true
+            }
+            Err(e) => {
+                tracing::warn!(task = %task_id, round, error = %e, "counting a failed result comment failed");
+                false
+            }
+        }
+    };
     let saved = match shelbi_state::list_results(name, task_id) {
         Ok(all) => all.into_iter().find(|s| s.round == round),
-        Err(e) => {
-            tracing::warn!(task = %task_id, round, error = %e, "reading a saved result to post failed");
-            return false;
-        }
+        Err(e) => return failed(e),
     };
     let Some(saved) = saved else {
         // The round is gone: nothing to post.
@@ -335,28 +394,30 @@ pub(crate) fn post_result_comment(
             }
             true
         }
-        Err(e) => {
-            tracing::warn!(task = %task_id, round, error = %e, "posting the result to the tracker failed; retrying later");
-            if announce {
-                event("comment-failed", Some(&e.to_string()));
-            }
-            false
-        }
+        Err(e) => failed(e),
     }
 }
 
-/// How often the poller retries results whose tracker comment failed.
+/// How often the poller looks for results whose tracker comment is due a retry.
 pub(crate) const RESULT_COMMENT_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Retry every result in `project` still waiting for its tracker comment.
+/// Retry every result in `project` whose tracker comment is due one: the wait
+/// doubles with each failure ([`shelbi_state::results::comment_due`]).
 pub(crate) fn retry_pending_result_comments(project: &Project) {
+    retry_pending_result_comments_at(project, Utc::now());
+}
+
+pub(crate) fn retry_pending_result_comments_at(project: &Project, now: DateTime<Utc>) {
     for (task_id, round) in shelbi_state::results::pending_comments(&project.name) {
+        if !shelbi_state::results::comment_due(&project.name, &task_id, round, now) {
+            continue;
+        }
         let workspace = shelbi_state::list_results(&project.name, &task_id)
             .ok()
             .and_then(|all| all.into_iter().find(|s| s.round == round))
             .and_then(|s| s.workspace)
             .unwrap_or_default();
-        post_result_comment(project, &task_id, &workspace, round, false);
+        post_result_comment_at(project, &task_id, &workspace, round, false, now);
     }
 }
 
@@ -520,6 +581,15 @@ mod tests {
         assert_eq!(decide_result_handoff(&inferred(), WorktreeResult::Missing, dirty), Ok(None));
         assert_eq!(decide_result_handoff(&inferred(), WorktreeResult::Invalid("x".into()), dirty), Ok(None));
         assert!(matches!(decide_result_handoff(&inferred(), found(), dirty), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_result_that_isnt_taken_is_refused_where_one_is_required_and_never_saved() {
+        let linked = || WorktreeResult::NotTaken(NotTaken::Link);
+        let refusal = decide_result_handoff(&declared(), linked(), no_changes).unwrap_err().unwrap();
+        assert_eq!((refusal.reason, refusal.kind), ("invalid-result", Some("link")));
+        assert!(refusal.message.starts_with("Handoff refused: `.shelbi/result.md` is a link"), "{}", refusal.message);
+        assert_eq!(decide_result_handoff(&inferred(), linked(), no_changes), Ok(None));
     }
 
     #[test]

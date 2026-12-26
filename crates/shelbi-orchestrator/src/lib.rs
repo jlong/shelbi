@@ -96,6 +96,7 @@ pub mod docs;
 pub mod changelog_sync;
 pub mod workspace;
 pub mod workspace_session;
+mod worktree_file;
 pub mod zen;
 mod zen_flow;
 mod zoneinfo;

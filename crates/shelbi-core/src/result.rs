@@ -138,16 +138,22 @@ impl IssueResult {
     }
 
     /// The result as a tracker comment: a heading line with the outcome and
-    /// round, the body, then the links.
+    /// round, the body, then the links. A body too long for one comment is
+    /// shortened, and says where the whole of it is.
     pub fn comment_body(&self, round: u32) -> String {
-        let mut out = format!("**Result** · {} · round {round}\n\n{}\n", self.outcome, self.body);
+        let text = format!("**Result** · {} · round {round}\n\n{}\n", self.outcome, self.body);
+        let mut links = String::new();
         if !self.links.is_empty() {
-            out.push_str("\n**Links**\n\n");
+            links.push_str("\n**Links**\n\n");
             for link in &self.links {
-                out.push_str(&format!("- {link}\n"));
+                links.push_str(&format!("- {link}\n"));
             }
         }
-        out
+        let note = format!(
+            "_Shortened to fit in a comment. The full result is in Shelbi: \
+             `shelbi issue result <issue> --round {round}`._"
+        );
+        crate::tracker_text::fit(&text, &links, &note)
     }
 }
 
@@ -200,6 +206,20 @@ mod tests {
         let comment = r.comment_body(2);
         assert!(comment.starts_with("**Result** · failed · round 2\n\n# Deploy failed"), "{comment}");
         assert!(comment.contains("- docs:Plans/auth.md\n"), "{comment}");
+    }
+
+    #[test]
+    fn a_long_result_is_shortened_as_a_comment_and_keeps_its_links() {
+        let r = IssueResult::parse(&format!(
+            "---\nlinks: [docs:Plans/auth.md]\n---\nAudited.\n\n{}",
+            "One more finding.\n".repeat(10_000)
+        ))
+        .unwrap();
+        let comment = r.comment_body(3);
+        assert!(comment.starts_with("**Result** · succeeded · round 3\n\nAudited.\n"));
+        assert!(comment.contains("`shelbi issue result <issue> --round 3`._\n"), "it says where the rest is");
+        assert!(comment.ends_with("**Links**\n\n- docs:Plans/auth.md\n"));
+        assert!(comment.len() < 65_536, "{}", comment.len());
     }
 
     #[test]
