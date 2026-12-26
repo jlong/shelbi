@@ -22,7 +22,7 @@
 use std::sync::Mutex;
 
 use gpui::{Modifiers, TestAppContext};
-use shelbi_app::panes::PaneId;
+use shelbi_app::panes::{PaneCommand, PaneId};
 
 use super::new_tab_tests::{click, launch_deps, with_new_tab};
 use super::rename_tests::{double_click, editing, keys, label};
@@ -31,7 +31,7 @@ use super::window_tests::{
 };
 use super::*;
 use crate::panes::PaneHome;
-use super::pane_tests::{FakePanes, State as PaneState};
+use super::pane_tests::{painted_in, pane_has_keys, FakePanes, State as PaneState};
 use crate::panes::store::Found;
 use shelbi_app::panes::LaunchKind;
 use crate::panes::TestPanes;
@@ -425,12 +425,18 @@ fn a_shell_tab_keeps_running_while_the_window_is_on_a_remote(cx: &mut TestAppCon
 
 // ----- a tab of panes (sp-desktop-restore) ------------------------------------------------------
 
+/// Split the shown shell tab to the right, and load a Shell in it: the new
+/// pane.
+pub(super) fn split_shell(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
+    split_shell_with(cx, h, PaneCommand::SplitRight)
+}
+
 /// Split the shown shell tab with pane chord `cmd`, and load a Shell in it:
 /// the new pane.
-pub(super) fn split_shell(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
+fn split_shell_with(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, cmd: PaneCommand) -> PaneId {
     vcx(cx, h).simulate_resize(gpui::size(px(1600.0), px(1000.0)));
     draw(cx, h);
-    vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::pane_spec(shelbi_app::panes::PaneCommand::SplitRight));
+    vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::pane_spec(cmd));
     cx.run_until_parked();
     draw(cx, h);
     draw(cx, h);
@@ -707,4 +713,164 @@ fn settings_opens_in_the_place_of_a_shell(cx: &mut TestAppContext) {
     assert_eq!((shells.connects(), shells.ended()), (1, 0), "the same shell");
     let has_keys = update(cx, h, |w, window, cx| w.focused_pane_target(cx).is_some_and(|f| f.is_focused(window)));
     assert!(has_keys);
+}
+
+// ----- Ctrl+H, J, K and L (`shell-tab-focus-keys`) ----------------------------------------------
+
+/// What each of the four types in a shell, when it is the shell's.
+const HJKL: [(&str, &[u8]); 4] = [("ctrl-h", b"\x08"), ("ctrl-j", b"\n"), ("ctrl-k", b"\x0b"), ("ctrl-l", b"\x0c")];
+
+/// A shell tab whose highlight is where the focus is at once (no slide),
+/// and its pane.
+fn focus_rig(cx: &mut TestAppContext) -> (Fixture, Arc<FakeShells>, WindowHandle<ShelbiWindow>, PaneId) {
+    let (f, shells) = setup(cx);
+    let (h, _) = with_shell(cx, &f);
+    update(cx, h, |w, _, _| w.reduce_motion = Rc::new(|| true));
+    let pane = shells.last_pane();
+    (f, shells, h, pane)
+}
+
+/// Click shell pane `id`: it has the focus and the keyboard.
+fn focus(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) {
+    update(cx, h, |w, window, cx| {
+        let at = w.pane_home().unwrap();
+        w.pane_clicked(&at, id, window, cx);
+    });
+    draw(cx, h);
+    assert!(pane_has_keys(cx, h, id));
+}
+
+/// Press `key` in the shell tab: the pane that has the focus after it (in
+/// the layout, by the keyboard, and highlighted alone), and what the
+/// tab's programs were sent.
+fn press(
+    cx: &mut TestAppContext,
+    h: WindowHandle<ShelbiWindow>,
+    shells: &FakeShells,
+    key: &str,
+) -> (PaneId, Vec<(PaneId, Vec<u8>)>) {
+    shells.panes.take_typed();
+    keys(cx, h, key);
+    draw(cx, h);
+    let (at, all) = read(cx, h, |w, _| {
+        let layout = w.shown_panes().expect("the shell's panes").layout();
+        (layout.focused().clone(), layout.panes().map(|(id, _)| id.clone()).collect::<Vec<_>>())
+    });
+    assert!(pane_has_keys(cx, h, &at), "{key}: the focused pane has the keyboard");
+    let canvas = cx.update(|cx| cx.global::<Theme>().canvas);
+    let lit: Vec<&PaneId> = all.iter().filter(|id| painted_in(cx, h, format!("pane-{id}")) == canvas).collect();
+    if all.len() > 1 {
+        assert_eq!(lit, [&at], "{key}: the highlight is on the focused pane");
+    }
+    (at, shells.panes.take_typed())
+}
+
+/// Each key from pane `from`: `Some(to)` moves (or stays, `to` being
+/// `from`) and types nothing; `None` types itself in `from` once.
+fn check_keys(
+    cx: &mut TestAppContext,
+    h: WindowHandle<ShelbiWindow>,
+    shells: &FakeShells,
+    from: &PaneId,
+    want: [Option<&PaneId>; 4],
+) {
+    for ((key, bytes), to) in HJKL.into_iter().zip(want) {
+        focus(cx, h, from);
+        // On Linux a terminal keeps every plain Ctrl key.
+        let want = match to.filter(|_| crate::keys::MAC) {
+            Some(to) => (to.clone(), vec![]),
+            None => (from.clone(), vec![(from.clone(), bytes.to_vec())]),
+        };
+        assert_eq!(press(cx, h, shells, key), want, "{key} from {from}");
+    }
+}
+
+#[gpui::test]
+fn one_shell_gets_all_four_focus_keys_once_each(cx: &mut TestAppContext) {
+    let (_f, shells, h, a) = focus_rig(cx);
+    check_keys(cx, h, &shells, &a, [None, None, None, None]);
+}
+
+#[gpui::test]
+fn ctrl_h_and_l_move_between_a_shell_tabs_panes_side_by_side(cx: &mut TestAppContext) {
+    let (_f, shells, h, a) = focus_rig(cx);
+    let b = split_shell(cx, h);
+    // At each edge focus stays, and the shell gets nothing.
+    check_keys(cx, h, &shells, &a, [Some(&a), None, None, Some(&b)]);
+    check_keys(cx, h, &shells, &b, [Some(&a), None, None, Some(&b)]);
+}
+
+#[gpui::test]
+fn ctrl_j_and_k_move_between_a_shell_tabs_stacked_panes(cx: &mut TestAppContext) {
+    let (_f, shells, h, a) = focus_rig(cx);
+    let b = split_shell_with(cx, h, PaneCommand::SplitDown);
+    check_keys(cx, h, &shells, &a, [None, Some(&b), Some(&a), None]);
+    check_keys(cx, h, &shells, &b, [None, Some(&b), Some(&a), None]);
+}
+
+/// Split both ways, A on the left of B over C: each pane by what is beside,
+/// above and below it.
+#[gpui::test]
+fn the_focus_keys_go_by_what_is_around_the_focused_shell(cx: &mut TestAppContext) {
+    let (_f, shells, h, a) = focus_rig(cx);
+    let b = split_shell(cx, h);
+    let c = split_shell_with(cx, h, PaneCommand::SplitDown);
+    check_keys(cx, h, &shells, &c, [Some(&a), Some(&c), Some(&b), Some(&c)]);
+    check_keys(cx, h, &shells, &b, [Some(&a), Some(&c), Some(&b), Some(&b)]);
+    // B had the focus last, so Ctrl+L from A goes there.
+    check_keys(cx, h, &shells, &a, [Some(&a), None, None, Some(&b)]);
+}
+
+/// Linux's Ctrl+Shift+H, which a terminal never keeps, steps left.
+#[gpui::test]
+fn ctrl_shift_h_steps_left_through_a_shell_tab_on_linux(cx: &mut TestAppContext) {
+    if crate::keys::MAC {
+        return;
+    }
+    let (_f, shells, h, a) = focus_rig(cx);
+    let b = split_shell(cx, h);
+    focus(cx, h, &b);
+    assert_eq!(press(cx, h, &shells, "ctrl-shift-h"), (a.clone(), vec![]));
+    assert_eq!(press(cx, h, &shells, "ctrl-shift-h"), (a, vec![]), "the edge");
+}
+
+/// The user's own keys move the focus, the default then being the shell's;
+/// the project's global actions (Zen, Switch Provider) stay off.
+#[gpui::test]
+fn a_shell_tabs_focus_keys_are_the_keymaps(cx: &mut TestAppContext) {
+    let (_f, shells, h, a) = focus_rig(cx);
+    let b = split_shell(cx, h);
+    let yaml = "defaults:\n  global:\n    focus_sidebar: alt-y\n    zen_toggle: f5\n    switch_provider: f6\n";
+    let keymaps = shelbi_state::keymap::validate_keymaps_yaml(yaml, None).0;
+    update(cx, h, |w, _, _| w.keymaps = keymaps);
+    focus(cx, h, &b);
+    let ran = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let tap = ran.clone();
+    update(cx, h, |w, _, _| w.tap = Some(tap));
+    assert_eq!(press(cx, h, &shells, "alt-y"), (a, vec![]));
+    focus(cx, h, &b);
+    assert_eq!(press(cx, h, &shells, "ctrl-h"), (b.clone(), vec![(b.clone(), b"\x08".to_vec())]));
+    for key in ["f5", "f6"] {
+        let (at, typed) = press(cx, h, &shells, key);
+        assert_eq!((at, typed.len()), (b.clone(), 1), "{key} is the shell's");
+    }
+    assert_eq!(ran.borrow().len(), 0, "no command ran");
+    assert!(read(cx, h, |w, _| w.overlay.is_none()));
+}
+
+/// The New tab keeps its own keys: none of the four does anything there.
+#[gpui::test]
+fn the_focus_keys_do_nothing_on_the_new_tab(cx: &mut TestAppContext) {
+    let (_f, shells, h, _) = focus_rig(cx);
+    split_shell(cx, h);
+    let before = read(cx, h, |w, _| w.panes.values().next().unwrap().layout().save());
+    update(cx, h, |w, window, cx| w.open_new_tab(window, cx));
+    draw(cx, h);
+    shells.panes.take_typed();
+    for (key, _) in HJKL {
+        keys(cx, h, key);
+        assert!(read(cx, h, |w, _| w.on_new_tab()), "{key}");
+    }
+    assert!(shells.panes.take_typed().is_empty());
+    assert_eq!(read(cx, h, |w, _| w.panes.values().next().unwrap().layout().save()), before);
 }

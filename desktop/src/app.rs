@@ -9632,12 +9632,22 @@ impl ShelbiWindow {
             .is_some_and(|diff| diff.read(cx).wants_key(chord, cx))
     }
 
+    /// The direction `chord` moves the focus in: `keys.yaml`'s focus keys
+    /// (Ctrl+H, J, K and L by default) and Linux's Ctrl+Shift+H.
+    fn focus_direction(&self, chord: shelbi_state::keymap::KeyChord) -> Option<shelbi_app::panes::Direction> {
+        if crate::keys::focus_sidebar_chord() == Some(chord) {
+            return Some(shelbi_app::panes::Direction::Left);
+        }
+        self.keymaps.global.dispatch(chord).and_then(shelbi_app::panes::focus_keys::direction)
+    }
+
     /// Carry out a focus key, Ctrl+H, J, K or L (`focus_keys::step`): to the
     /// pane that way, else Ctrl+H to the sidebar's column and Ctrl+L from it
     /// back to the pane last focused. Moving into the main pane while a
     /// review or workspace is open lands on its content. False when the key
     /// isn't Shelbi's here (Ctrl+J or Ctrl+K without stacked panes, from the
-    /// sidebar, or in a text field), so it goes on as any other key.
+    /// sidebar, or in a text field; in a shell tab, which has no sidebar,
+    /// Ctrl+H or Ctrl+L with no pane beside), so it goes on as any other key.
     pub(crate) fn focus_key(
         &mut self,
         dir: shelbi_app::panes::Direction,
@@ -10016,11 +10026,7 @@ impl ShelbiWindow {
         }
         if settings_alone {
             // Ctrl+H and Ctrl+L (Linux's Ctrl+Shift+H too), as below.
-            let side = match crate::keys::focus_sidebar_chord() == Some(chord) {
-                true => Some(shelbi_app::panes::Direction::Left),
-                false => self.keymaps.global.dispatch(chord).and_then(shelbi_app::panes::focus_keys::direction),
-            };
-            if side.is_some_and(|dir| self.focus_key(dir, window, cx)) || self.settings_side_key(chord, window, cx) {
+            if self.focus_direction(chord).is_some_and(|dir| self.focus_key(dir, window, cx)) || self.settings_side_key(chord, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -10038,7 +10044,14 @@ impl ShelbiWindow {
             cx.stop_propagation();
             return;
         }
+        // Of the rest a shell tab has the focus keys, between its panes: the
+        // others are a project's. One that isn't Shelbi's there (nothing on
+        // that axis) goes on to the shell.
         if self.chooser {
+            if self.panes_show(cx) && self.focus_direction(chord).is_some_and(|dir| self.focus_key(dir, window, cx)) {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
         // Linux's Ctrl+Shift+H, which a terminal never keeps: Ctrl+H's

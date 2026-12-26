@@ -36,7 +36,9 @@ pub enum GlobalAction {
     ZenToggle,
     OpenPalette,
     /// Move keyboard focus left: to the split pane on the left, else to the
-    /// nav sidebar (or, while a review or workspace is open, its panel).
+    /// nav sidebar (or, while a review or workspace is open, its panel). A
+    /// desktop shell tab has no sidebar: taken there only between panes side
+    /// by side, as [`GlobalAction::FocusMain`] is.
     /// Vim-style `Ctrl+H`. The key name stays `focus_sidebar`.
     FocusSidebar,
     /// Move keyboard focus right: to the split pane on the right, or from

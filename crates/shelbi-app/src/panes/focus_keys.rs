@@ -21,10 +21,16 @@
 //! focused when several touch. A tab that never split is one main pane, so
 //! there Ctrl+H and Ctrl+L step between the sidebar and the main area as
 //! they always did, and Ctrl+J and Ctrl+K are never taken.
+//!
+//! A shell tab ([`TabKind::Shell`], the desktop app's) shows no project, so
+//! it has no sidebar: nothing is to the left of its leftmost pane. There
+//! Ctrl+H and Ctrl+L go by Ctrl+J and Ctrl+K's rule on their own axis
+//! ([`beside`]): Shelbi's only while the focused pane has a pane to its left
+//! or right, then even at the edge, else the shell's.
 
 use shelbi_state::keymap::GlobalAction;
 
-use super::{Direction, Layout, PaneId};
+use super::{Direction, Layout, PaneId, TabKind};
 
 /// Where a focus key sends the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,22 +65,28 @@ pub fn direction(action: GlobalAction) -> Option<Direction> {
 }
 
 /// Where a focus key in `dir` goes, from the sidebar's column (`in_column`)
-/// or from the layout's focused pane.
+/// or from the layout's focused pane. A shell tab has no column, so
+/// `in_column` says nothing there.
 pub fn step(layout: &Layout, in_column: bool, dir: Direction) -> FocusStep {
-    if in_column {
+    let has_column = layout.tab() == TabKind::Project;
+    if in_column && has_column {
         return match dir {
             Direction::Left => FocusStep::Column,
             Direction::Right => FocusStep::Pane(layout.focused().clone()),
             Direction::Up | Direction::Down => FocusStep::Pass,
         };
     }
-    if matches!(dir, Direction::Up | Direction::Down) && !stacked(layout) {
+    let ours = match dir {
+        Direction::Up | Direction::Down => stacked(layout),
+        Direction::Left | Direction::Right => has_column || beside(layout),
+    };
+    if !ours {
         return FocusStep::Pass;
     }
     match (layout.neighbour(dir), dir) {
         (Some(next), _) => FocusStep::Pane(next),
-        (None, Direction::Left) => FocusStep::Column,
-        (None, Direction::Right | Direction::Up | Direction::Down) => FocusStep::Stay,
+        (None, Direction::Left) if has_column => FocusStep::Column,
+        (None, _) => FocusStep::Stay,
     }
 }
 
@@ -84,17 +96,28 @@ pub fn stacked(layout: &Layout) -> bool {
     layout.neighbour(Direction::Up).is_some() || layout.neighbour(Direction::Down).is_some()
 }
 
+/// Whether the focused pane has a pane to its left or right: then, in a
+/// shell tab, Ctrl+H and Ctrl+L are Shelbi's.
+pub fn beside(layout: &Layout) -> bool {
+    layout.neighbour(Direction::Left).is_some() || layout.neighbour(Direction::Right).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::panes::{Metrics, Rect, SplitDir};
+    use crate::panes::{Metrics, PaneContent, Rect, SplitDir};
 
     fn split(layout: &mut Layout, how: SplitDir) -> PaneId {
         layout
             .split(how, PathBuf::from("/src/api"), Rect::new(0, 0, 400, 120), &Metrics::cells())
             .expect("room to split")
+    }
+
+    /// A shell tab of one pane.
+    fn shell_tab() -> Layout {
+        Layout::shell_tab(PaneContent::Choosing { dir: "/Users/me".into() })
     }
 
     /// The task's drawing: the main pane A on the left, B over C on the
@@ -229,6 +252,62 @@ mod tests {
         assert_eq!(right, FocusStep::Pane(c));
         go(&mut l, &right);
         assert_eq!(step(&l, false, Direction::Up), FocusStep::Pane(b));
+    }
+
+    /// Every direction, with what each does from the focused pane.
+    fn steps(l: &Layout) -> [FocusStep; 4] {
+        // A shell tab has no column: saying the keys are in one is no news.
+        [Direction::Left, Direction::Down, Direction::Up, Direction::Right].map(|dir| {
+            let step = step(l, false, dir);
+            assert_eq!(step, super::step(l, true, dir), "{dir:?}");
+            assert_ne!(step, FocusStep::Column, "{dir:?}: no sidebar to go to");
+            step
+        })
+    }
+
+    #[test]
+    fn an_unsplit_shell_tab_leaves_all_four_to_the_shell() {
+        let l = shell_tab();
+        assert_eq!(steps(&l), [FocusStep::Pass, FocusStep::Pass, FocusStep::Pass, FocusStep::Pass]);
+    }
+
+    #[test]
+    fn a_shell_tabs_panes_side_by_side_take_left_and_right_alone() {
+        let mut l = shell_tab();
+        let a = l.focused().clone();
+        let b = split(&mut l, SplitDir::Right);
+        let pane = |id: &PaneId| FocusStep::Pane(id.clone());
+        // H, J, K, L from each: the edge keeps the key, the sides are the
+        // shell's.
+        assert_eq!(steps(&l), [pane(&a), FocusStep::Pass, FocusStep::Pass, FocusStep::Stay]);
+        l.focus_pane(&a);
+        assert_eq!(steps(&l), [FocusStep::Stay, FocusStep::Pass, FocusStep::Pass, pane(&b)]);
+    }
+
+    #[test]
+    fn a_shell_tabs_stacked_panes_take_up_and_down_alone() {
+        let mut l = shell_tab();
+        let a = l.focused().clone();
+        let b = split(&mut l, SplitDir::Down);
+        let pane = |id: &PaneId| FocusStep::Pane(id.clone());
+        assert_eq!(steps(&l), [FocusStep::Pass, FocusStep::Stay, pane(&a), FocusStep::Pass]);
+        l.focus_pane(&a);
+        assert_eq!(steps(&l), [FocusStep::Pass, pane(&b), FocusStep::Stay, FocusStep::Pass]);
+    }
+
+    /// "Beside it" is the focused pane's own: A over a row of B and C.
+    #[test]
+    fn a_shell_tab_split_both_ways_goes_by_the_focused_pane() {
+        let mut l = shell_tab();
+        let a = l.focused().clone();
+        let b = split(&mut l, SplitDir::Down);
+        let c = split(&mut l, SplitDir::Right);
+        let pane = |id: &PaneId| FocusStep::Pane(id.clone());
+        assert_eq!(steps(&l), [pane(&b), FocusStep::Stay, pane(&a), FocusStep::Stay]);
+        l.focus_pane(&b);
+        assert_eq!(steps(&l), [FocusStep::Stay, FocusStep::Stay, pane(&a), pane(&c)]);
+        l.focus_pane(&a);
+        assert_eq!(steps(&l), [FocusStep::Pass, pane(&b), FocusStep::Stay, FocusStep::Pass], "none beside A");
     }
 
     #[test]

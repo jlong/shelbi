@@ -52,6 +52,8 @@ pub(super) struct State {
     resizes: Mutex<Vec<(PaneId, Size)>>,
     /// How many times a pane's terminal sent its program input.
     inputs: Mutex<usize>,
+    /// What was typed into each pane's program, in order.
+    typed: Mutex<Vec<(PaneId, Vec<u8>)>>,
     /// Where a pane's program is now (its `cwd` answer).
     cwd: Mutex<Option<PathBuf>>,
     /// How many times the facts were read.
@@ -101,6 +103,11 @@ impl State {
 
     pub(super) fn connects(&self, id: &PaneId) -> usize {
         self.streams.lock().unwrap().iter().filter(|(p, _)| p == id).count()
+    }
+
+    /// What was typed since the last call: the pane and the bytes, in order.
+    pub(super) fn take_typed(&self) -> Vec<(PaneId, Vec<u8>)> {
+        std::mem::take(&mut *self.typed.lock().unwrap())
     }
 
     pub(super) fn ended(&self) -> Vec<PaneId> {
@@ -222,7 +229,8 @@ struct FakeIo {
 }
 
 impl SessionIo for FakeIo {
-    fn input(&self, _: Vec<u8>) {
+    fn input(&self, bytes: Vec<u8>) {
+        self.state.typed.lock().unwrap().push((self.id.clone(), bytes));
         *self.state.inputs.lock().unwrap() += 1;
     }
     fn paste(&self, _: String, _: bool) {
@@ -309,7 +317,7 @@ fn shell_pane(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId 
 }
 
 /// Whether pane `id`'s terminal holds keyboard focus.
-fn pane_has_keys(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) -> bool {
+pub(super) fn pane_has_keys(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) -> bool {
     update(cx, h, |w, window, cx| {
         w.shown_panes().and_then(|s| s.sessions.get(id)).is_some_and(|s| s.view.read(cx).contains_focus(window, cx))
     })
@@ -666,7 +674,7 @@ fn ctrl_j_and_k_reach_the_program_without_stacked_panes(cx: &mut TestAppContext)
 /// The color painted in region `selector`: at its edge (a terminal's inset)
 /// and in its body, which must agree. Something floating over the body (the
 /// palette, a dialog) leaves the edge alone to go by.
-fn painted_in(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: String) -> gpui::Hsla {
+pub(super) fn painted_in(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: String) -> gpui::Hsla {
     let area = bounds_in(cx, h, leak(selector.clone())).unwrap_or_else(|| panic!("{selector} is drawn"));
     let (edge, body) = (
         // Clear of the card's rounded corner.

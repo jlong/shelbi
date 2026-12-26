@@ -105,6 +105,10 @@ too, in both apps, with the sidebar as the leftmost place:
   Enter in a shell, and `Ctrl+K` clears to the end of the line. Between
   stacked panes Shelbi takes both even at the end of the stack, so an extra
   `Ctrl+J` in the bottom pane never runs a half-typed command.
+- A shell tab has no sidebar, so nothing is to the left of its leftmost
+  pane. There Shelbi takes `Ctrl+H` and `Ctrl+L` only while the focused pane
+  has a pane to its left or right, and then even at the edge, where focus
+  stays. In a shell tab with one pane, all four keys reach the shell.
 - A text field (the doc editor, a search box) keeps its own `Ctrl+J` and
   `Ctrl+K`.
 - On Linux the desktop app leaves every plain `Ctrl` key to a focused

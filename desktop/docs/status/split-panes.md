@@ -1403,6 +1403,21 @@ leftmost place. The decision is shared, `shelbi_app::panes::focus_keys::step`:
   Enter is CR), so the Keybindings page no longer says Ctrl+J arrives as
   Enter. Backspace (and a legacy terminal's Ctrl+H) never moves focus.
 
+## shell-tab-focus-keys
+
+Ctrl+H, J, K and L in a shell tab, which has no sidebar. The window used to
+stop at the pane chords there, so the four keys always reached the shell.
+
+- **The rule is still `focus_keys::step`'s**, which reads it off the layout
+  (`TabKind::Shell`): Ctrl+H and Ctrl+L are Shelbi's only while the focused
+  pane has a pane to its left or right (`beside`, as `stacked` is for Ctrl+J
+  and Ctrl+K), then even at the edge. Otherwise the key is the shell's.
+- **Only the focus actions open up.** `on_key_down` runs them for a shell tab
+  and then stops: Zen, Switch Provider and the sidebar's keys stay off.
+- **Linux**: Ctrl+Shift+H steps left through a shell tab's panes, and is the
+  shell's where nothing is beside the pane.
+- The TUI has no tab without a project, so nothing changed there.
+
 ## workspace-shell-pane
 
 Shell on a workspace's page (the idle page's button, the panel's row, its key)
