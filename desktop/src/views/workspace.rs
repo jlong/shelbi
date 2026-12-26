@@ -1366,8 +1366,8 @@ impl WorkspaceView {
         let state = format!("{} {}", dec.glyph, header.state.label().to_lowercase());
         Some(
             PaneHeader::plain(header.name.clone())
-                .left(header::note("workspace-state", state, theme))
-                .left(header::note("workspace-place", place, theme))
+                .left_note(header::note("workspace-state", state, theme))
+                .left_note(header::note("workspace-place", place, theme))
                 .right(shell),
         )
     }

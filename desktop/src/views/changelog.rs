@@ -1038,7 +1038,7 @@ impl ChangelogView {
         let search = self.render_search(theme, window, cx).into_any_element();
         let mut head = PaneHeader::page(&View::Changelog);
         if let Some(subtitle) = self.subtitle() {
-            head = head.left(header::note("changelog-subtitle", subtitle, theme));
+            head = head.left_note(header::note("changelog-subtitle", subtitle, theme));
         }
         head.right(search).render(theme, cx)
     }

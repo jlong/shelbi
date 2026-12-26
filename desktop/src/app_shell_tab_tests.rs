@@ -885,3 +885,41 @@ fn the_focus_keys_do_nothing_on_the_new_tab(cx: &mut TestAppContext) {
     assert!(shells.panes.take_typed().is_empty());
     assert_eq!(read(cx, h, |w, _| w.panes.values().next().unwrap().layout().save()), before);
 }
+
+/// A shell tab's panes are dragged by their headers as a page's are
+/// (`pane-header-drag`), and come back where they were put.
+#[gpui::test]
+fn a_shell_tabs_panes_are_dragged_by_their_headers(cx: &mut TestAppContext) {
+    let (f, shells, h, first) = focus_rig(cx);
+    let id = tabs_of(cx, h).into_iter().find(|t| is_shell_tab(t)).unwrap();
+    let second = split_shell(cx, h);
+    let bar = bounds_in(cx, h, leak(format!("pane-header-pane-{second}"))).unwrap().center();
+    let over = bounds_in(cx, h, leak(format!("pane-{first}"))).unwrap();
+    let at = gpui::point(over.center().x, over.top() + px(20.0));
+    vcx(cx, h).simulate_mouse_down(bar, gpui::MouseButton::Left, Modifiers::none());
+    vcx(cx, h).simulate_mouse_move(at, gpui::MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, h, "pane-drop".into()));
+    vcx(cx, h).simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::none());
+    draw(cx, h);
+    let layout = read(cx, h, |w, _| w.panes[&PaneHome::shell(&id)].layout().clone());
+    assert_eq!(layout.leaves(), [second.clone(), first.clone()], "over it now");
+    assert_eq!(layout.focused(), &second);
+    assert!(pane_has_keys(cx, h, &second));
+
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    let state = read(cx, h, |w, _| w.window_state.clone());
+    assert_eq!(state.shell_tabs[0].layout, layout.save());
+    update(cx, h, |_, window, _| window.remove_window());
+    let h = cx.update(|cx| {
+        open_window("alpha", 0, state, None, cx);
+        cx.global::<Shell>().windows.last().unwrap().handle
+    });
+    draw(cx, h);
+    draw(cx, h);
+    let back = tabs_of(cx, h).into_iter().find(|t| is_shell_tab(t)).expect("its tab");
+    assert_eq!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&back)].layout().save()), layout.save());
+    for pane in [&first, &second] {
+        assert_eq!(shells.panes.spawned(pane), [true, false], "reattached, never started again");
+    }
+    drop(f);
+}

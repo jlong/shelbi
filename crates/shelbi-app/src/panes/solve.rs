@@ -508,7 +508,7 @@ fn place<U: Unit>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::layout::tests::{four_panes, project};
     use super::super::layout::{Direction, SplitDir};
     use super::*;
@@ -520,7 +520,7 @@ mod tests {
 
     /// A small deterministic generator (SplitMix64), so the property test
     /// needs no crate and every failure replays from its seed.
-    struct Gen(u64);
+    pub(crate) struct Gen(pub(crate) u64);
 
     impl Gen {
         fn next(&mut self) -> u64 {
@@ -531,14 +531,14 @@ mod tests {
             z ^ (z >> 31)
         }
 
-        fn below(&mut self, n: u64) -> u64 {
+        pub(crate) fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
     }
 
     /// A random layout built through the operations themselves, so it is a
     /// tree the UI could reach.
-    fn random_layout(g: &mut Gen) -> crate::panes::Layout {
+    pub(crate) fn random_layout(g: &mut Gen) -> crate::panes::Layout {
         let mut layout = project();
         let roomy = cells(2000, 2000);
         let metrics = Metrics::cells();

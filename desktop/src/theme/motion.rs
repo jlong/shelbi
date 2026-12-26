@@ -318,6 +318,13 @@ impl SlideTrack {
         }
     }
 
+    /// `key`'s row is at `bounds` of the window: for a layer with no rows of
+    /// its own to measure, drawn from the window's corner.
+    pub fn put(&mut self, key: &SharedString, bounds: Bounds<Pixels>) {
+        self.origin = Some(Point::default());
+        self.measured.insert(key.clone(), bounds);
+    }
+
     /// Where each row is, as last painted.
     pub fn rows(&self) -> impl Iterator<Item = (&SharedString, Bounds<Pixels>)> {
         self.measured.iter().map(|(key, bounds)| (key, *bounds))

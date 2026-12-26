@@ -225,7 +225,6 @@ pub struct IssuesView {
     /// The task pane's More button, measured so its menu opens under it,
     /// and the menu's scroll, following its cursor.
     pub(super) pane_menu_anchor: style::Anchor,
-    /// The header's ⋮ button, while its menu is open.
     pub(super) pane_menu_scroll: MenuScroll,
     /// Where the pointer was when a card's context menu opened (a
     /// zero-size box the menu opens under), and the menu's scroll.
@@ -370,7 +369,7 @@ impl IssuesView {
             dropdown_scroll: Default::default(),
             workspace_anchor: Default::default(),
             pane_menu_anchor: Default::default(),
-                    pane_menu_scroll: Default::default(),
+            pane_menu_scroll: Default::default(),
             card_menu_anchor: Default::default(),
             card_menu_scroll: Default::default(),
             property_anchor: Default::default(),
@@ -1599,7 +1598,7 @@ impl IssuesView {
         let search = self.render_search(theme, window, cx);
         let chip = |el: gpui::Stateful<gpui::Div>| header::gives_way(el, CHIP_MIN_W);
         let mut head = PaneHeader::page(&View::Issues)
-            .left(
+            .left_note(
                 // The gap after it goes with it in a narrow pane.
                 header::gives_way_first(div())
                     .flex()
@@ -1639,16 +1638,16 @@ impl IssuesView {
                 })),
             ));
         if let Some(banner) = banner {
-            head = head.left(header::note("board-banner", banner, theme));
+            head = head.left_note(header::note("board-banner", banner, theme));
         }
         if self.state.has_pending() {
-            head = head.right(heroicon(icons::ARROW_PATH).flex_none().text_color(theme.icon));
+            head = head.right_note(heroicon(icons::ARROW_PATH).flex_none().text_color(theme.icon));
         }
         if let Some(note) = search_note {
-            head = head.right(header::note("board-search-note", note, theme));
+            head = head.right_note(header::note("board-search-note", note, theme));
         }
         if let Some(connection) = connection {
-            head = head.right(
+            head = head.right_note(
                 header::note("board-connection", connection, theme).type_style(Type::Small).text_color(theme.foreground),
             );
         }

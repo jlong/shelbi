@@ -340,6 +340,7 @@ impl DocsView {
     ) -> AnyElement {
         let mut crumbs = vec!["Resolve".to_string()];
         crumbs.extend(edit::breadcrumb(self.tree.nodes(), &pane.path));
+        let name = crumbs.last().cloned().unwrap_or_default();
         let progress = match (ins, pane.applying) {
             (_, true) => "Applying…".to_string(),
             (Some(ins), false) => ins.progress(),
@@ -363,8 +364,8 @@ impl DocsView {
             style::disabled_button("docs-conflict-apply", "Apply", ButtonKind::Primary, ButtonSize::XSmall, theme)
                 .tooltip(style::tooltip("Choose a side for every change first"))
         };
-        PaneHeader::drawn(icons::BOOK_OPEN, super::doc::breadcrumb(crumbs, theme))
-            .right(header::note("docs-conflict-progress", progress, theme).type_style(Type::Small))
+        PaneHeader::drawn(icons::BOOK_OPEN, name, super::doc::breadcrumb(crumbs, theme))
+            .right_note(header::note("docs-conflict-progress", progress, theme).type_style(Type::Small))
             .right(all("docs-conflict-all-ours", "Use all ours", Side::Ours))
             .right(all("docs-conflict-all-theirs", "Use all theirs", Side::Theirs))
             .right(

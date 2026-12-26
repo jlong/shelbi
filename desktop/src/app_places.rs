@@ -236,6 +236,7 @@ impl ShelbiWindow {
             }
         }));
         self.observe_command_taps(window, cx);
+        self.observe_pane_drag(window, cx);
     }
 
     /// The user is on this window's place, when it's the window in front

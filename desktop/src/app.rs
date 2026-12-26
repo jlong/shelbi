@@ -1919,6 +1919,8 @@ pub struct ShelbiWindow {
     tab_menu: tab_bar::TabMenu,
     /// The panes' ⋮ menu (`app_pane_menu.rs`).
     pane_menu: crate::panes::header::PaneMenu,
+    /// The pane held by its header (`app_pane_drag.rs`).
+    pane_drag: crate::panes::drag::HeldPane,
     /// The tab's or project's name being edited in place.
     rename: Option<rename_host::NameEdit>,
     /// The projects' new names on their way to their configs, by tab id.
@@ -3776,6 +3778,7 @@ impl ShelbiWindow {
             cwd_watch: None,
             tab_menu: tab_bar::TabMenu::default(),
             pane_menu: Default::default(),
+            pane_drag: Default::default(),
             rename: None,
             name_saves: HashMap::new(),
             switcher: machine_switcher::MachineSwitcher::new(),
@@ -10266,6 +10269,7 @@ impl ShelbiWindow {
                     surfaces,
                     &self.pane_menu,
                     &self.surface.track,
+                    self.lifted_pane().as_ref(),
                     cx.background_executor().now(),
                     cx,
                 ),
@@ -10737,6 +10741,7 @@ impl ShelbiWindow {
             window.request_animation_frame();
         }
         self.pane_menu.follow();
+        self.follow_pane_drag();
         // The leading column: the sidebar, or a review's or workspace's panel
         // in its place, both while the push between them runs (clipped to
         // the column).
@@ -10806,8 +10811,9 @@ impl ShelbiWindow {
         if reveal.animating {
             window.request_animation_frame();
         }
-        // A pane divider's drag holds them too, until it's let go.
-        let held = reveal.animating || self.panes_dragging();
+        // A pane divider's drag holds them too, and a pane's, until it's let
+        // go.
+        let held = reveal.animating || self.panes_dragging() || self.lifted_pane().is_some();
         ResizeHold::set(window.window_handle().window_id(), held, cx);
         let column_px = |collapsed: bool| {
             column_swap::column(&frame, collapsed, self.client.sidebar_width(), self.collapsed_panel_cols)
@@ -11164,7 +11170,7 @@ impl ShelbiWindow {
                 .get(&tab)
                 .map(|set| {
                     let now = cx.background_executor().now();
-                    crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, &self.pane_menu, &card_track, now, cx)
+                    crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, &self.pane_menu, &card_track, self.lifted_pane().as_ref(), now, cx)
                 });
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             let main = div()
@@ -11369,6 +11375,8 @@ impl ShelbiWindow {
             .children(layer)
             .children(image_menu)
             .children(probe)
+            .children(self.render_pane_drag(reduce_motion, &theme, window))
+            .child(self.pane_drag_mouse(cx))
             .into_any_element()
     }
 }
@@ -11827,6 +11835,9 @@ pub(crate) mod surface_host;
 
 #[path = "app_pane_menu.rs"]
 mod pane_menu_host;
+
+#[path = "app_pane_drag.rs"]
+mod pane_drag_host;
 
 #[path = "app_pane_restore.rs"]
 mod panes_restore;
