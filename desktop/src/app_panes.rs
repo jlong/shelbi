@@ -36,6 +36,7 @@ use shelbi_app::toast::Toast;
 
 use super::*;
 use shelbi_app::panes::PaneCommand;
+use crate::panes::header::HEADER_H;
 use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession, WaitingSplit};
 use crate::panes::{self, PaneHome, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
 use crate::views::session_view::{OnDeath, PaneExit, SessionDeps, MAIN_AREA_SURFACE};
@@ -991,7 +992,7 @@ impl ShelbiWindow {
     // ----- the mouse -------------------------------------------------------------
 
     /// The split area's bounds this frame, and the cell size the panes'
-    /// minimum follows.
+    /// minimum follows: 20 by 5 cells, their insets and the header.
     pub(crate) fn pane_area_laid_out(&mut self, at: &PaneHome, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let settings = cx.try_global::<TerminalSettings>().cloned().unwrap_or_default();
         let cell = crate::elements::terminal::metrics::CellMetrics::cached(window, &settings.font_family, settings.font_size);
@@ -1000,7 +1001,7 @@ impl ShelbiWindow {
         };
         let min = shelbi_app::panes::Size::new(
             20.0 * cell.width.as_f32() + 2.0 * SPLIT_INSET_X,
-            5.0 * cell.height.as_f32() + 2.0 * SPLIT_INSET_Y,
+            HEADER_H + 5.0 * cell.height.as_f32() + 2.0 * SPLIT_INSET_Y,
         );
         let metrics = shelbi_app::panes::Metrics::points(min);
         let cell = (cell.width.as_f32(), cell.height.as_f32());
@@ -1076,7 +1077,7 @@ impl PaneSet {
             return fallback;
         }
         let cols = ((rect.w - 2.0 * SPLIT_INSET_X) / w).floor().max(1.0) as u16;
-        let rows = ((rect.h - 2.0 * SPLIT_INSET_Y) / h).floor().max(1.0) as u16;
+        let rows = ((rect.h - HEADER_H - 2.0 * SPLIT_INSET_Y) / h).floor().max(1.0) as u16;
         GridSize { cols, rows }
     }
 }

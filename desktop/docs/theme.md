@@ -116,6 +116,45 @@ with one pane, `2980:34541` and `2980:34799` with two):
   corners. Under a split tab's panes, and across the window's foot, each is
   a bar of its own with 12pt corners.
 
+### The pane header
+
+Every pane has the same header (`src/panes/header.rs`), alone or in a split:
+the Orchestrator, a workspace, a review, a shell or an agent in a split pane,
+Issues, a document, the Changelog, Jobs & Reminders, and a pane that is
+loading, ended or waiting for a choice. Settings keeps its page titles, and
+the sidebar, the Documentation tree and the side panels are not panes.
+
+```
+ 8 ( Claude Code · Opus ⌃⌄ )                              [⋮] 12    an agent
+ 16 [>_] Shell                        ( Zoomed · 3 panes ) [⋮] 12    any other
+ ──────────────────────────────────────────────────────────────── the focused pane's
+```
+
+- **52px** with its bottom line, 8px between its pieces, 16px in at the left
+  (8px when a button comes first), 12px at the right. The 32px ⋮ hangs 2px
+  into that room, as the Header component draws it.
+- **No fill**: the pane's background shows, so the card slides under it. A
+  page that scrolls starts under the header, not behind it.
+- **The line** is `divider_strong`, on the focused pane only. It is drawn by
+  the share of the card that is on the pane (`Surfaces::lit`), so it comes and
+  goes with the slide.
+- **At the left** the 20px icon in `icon` and the name in Base semibold, both
+  the sidebar's; for an agent, the Ghost button at Small that opens Switch
+  provider (a plain name where the provider can't be switched). A page adds
+  its own controls after the name, in the middle (Jobs & Reminders) or before
+  the ⋮.
+- **In a narrow pane** the name and notes are cut short first, then a search
+  field, then the filters. The ⋮ is never cut.
+- **The ⋮ menu** has the page's own items, a rule, then the pane's commands by
+  `PaneCommand::listed`. They act on the pane whose menu it is, which takes
+  the focus. ⌥⌘M (Ctrl+Shift+Alt+M on Linux and Windows) opens the focused
+  pane's; ↑ ↓ and Tab move, Enter chooses, Esc closes.
+- **A press** anywhere else on it focuses its pane.
+
+A view builds a `PaneHeader` and renders it; the window says which pane it is
+in and whether it has the focus through the ambient `PaneFrame`
+(`surface::on_pane`), so no view keeps track of either.
+
 ### The card's slide
 
 When the focus moves between the panes of a split, or between the nav and
@@ -323,8 +362,9 @@ The Figma text styles, all Geist (`assets/fonts/geist/` bundles 400, 500,
 | Section heading | Base medium, loud; the sidebar's section headers are Small medium in `muted`, with a count badge (`background`, X-Small medium, 16px) and a 12px chevron |
 | Button | The Figma Button component (`2220:17600`) at an explicit `ButtonSize`, every size Geist medium with 6px corners and no boundary: **X-Small** 24px, X-Small medium (12 / 16), 8px across, 4px between, an 18px glyph (the `_BUTTON` drawings) in a 14px slot; **Small** 28px, Small medium (13 / 18), 12px across, 4px between, a 20px glyph in a 12px slot; **Base** 32px, Base medium (14 / 18), 12px across, 6px between, a 20px glyph in a 14px slot. Content (`ButtonContent`) is the component's order: left icon, label, Hotkey, right icon; a hidden piece takes no gap. The left slot is flush right and the right slot flush left, so each glyph hangs past the slot's outer edge. Icons wear the style's icon role (`ButtonColors::icon`): the Default style `button_icon` (`button/default/icon`), the tinted styles their label's color. Disabled (`disabled_button`, `disabled_content_button`) keeps the enabled size and dims the whole control to 40% once. Styles: Secondary is the Default style (`background`, loud label); Primary the Primary style (`primary_fill`, `primary_label`), a dialog's confirming action; Success the Success style (`success_fill`, `success_label`); Danger the Danger style (`danger_fill`, the Danger label); Select the Select flag (`select_fill`, `select_label`); Ghost (`2565:13261`) no fill at rest, `background` on hover, `background_hover` pressed, a loud label and the Default icon gray, its Focus resting on the hover fill (`ButtonColors::focus_fill`) under the default ring, its Select the Select style (a picker's value while its picker is open), its Disable the 40% one; dialogs' Cancel, the pane's Done / Retry, and the task pane's property values. Fills fade on hover and press. Dialogs and forms use Base, headers, toolbars and rows Small, the task panels' Open X-Small |
 | Focus | Figma's focus state: a 1px `focus_ring` and a 4px `focus_glow` outside the control, the glow painted over the ring (so the ring reads a touch paler and 3px of glow show past it) (the board's keyboard card, a dialog's keyboard button, the task panels' back button on the keyboard's row, text fields). A focused button wears its style's focus (`ButtonColors::focus`): Success the green `success_focus_ring` and `success_focus_glow`, Danger the pink `danger_focus_ring` and `danger_focus_glow`, Primary, Default, Select and Ghost the default cyan (Select has no Figma focus variant; Ghost's Focus also rests on its hover fill, the one style whose focus changes its fill); every other control keeps the default. Focus adds the ring and nothing else: a button keeps its rest, hover or pressed fill and its label, and the bands sit outside its bounds, so its layout and hit area don't move. A disabled button (40%) takes no hover, press or focus. On a translucent control the ring is drawn as bands (`focus_bands`, `focus_bands_in` for a style's colors), never as a shadow, which gpui paints as a filled box under the control (Figma's own Focus variants swap the Primary label to `button/default/text`; the app doesn't). The widths are the Button component's 12 Focus variants' (a 1px and a 4px outside stroke on 6px corners around the control's own bounds); the `focus/ring-width` variable says 2, but no variant binds it, so the app follows the drawn geometry |
-| Filter chip | The board toolbar's workflow and workspace filters (`filter_chip`): the Figma Button at Small, label only, 28px, 12px across, 6px corners, Small medium; in the Select style (`select_fill`, `select_label`) while its filter is set, else the Default style (`background`, loud); pressed while its menu is open, and the menu opens 6px under it. Unfiltered the chips read `Workflows` and `Workspaces` |
-| Search box | The Searchbox component at Small (`search_box`): 28px, 6px corners, the overlay fill (hover fill under the pointer), the 20px magnifying glass in `icon` 6px in, then the input 6px on, Small, a `Search` placeholder in `form_hint`; focused, the 1px `focus_ring` and the 4px `focus_glow` over it, drawn as bands outside the box (`focus_bands`). The board's is 180px wide. While the query is non-empty, a clear button (`search_clear`) at its right end: the 20px x-mark as a 24px `icon_button` (the `icon` role, `text_loud` and the hover fill fading in under the pointer), hung 2px into the padding so the mark sits 6px in like the glass; the field shrinks to make room. Figma's Searchbox draws no clear button |
+| Pane header | Every pane's (`panes::header::PaneHeader`; Figma's Header `2251:26070`, `2992:27854` and `2993:28288`), whatever the pane shows; see "The pane header" below |
+| Filter chip | The board header's workflow and workspace filters (`filter_chip`): the Figma Button at Small, label only, 28px, 12px across, 6px corners, Small medium; in the Select style (`select_fill`, `select_label`) while its filter is set, else the Default style (`background`, loud); pressed while its menu is open, and the menu opens 6px under it. In a narrow pane its label is cut short. Unfiltered the chips read `Workflows` and `Workspaces` |
+| Search box | The Searchbox component at Small (`search_box`): 28px, 6px corners, the overlay fill (hover fill under the pointer), the 20px magnifying glass in `icon` 6px in, then the input 6px on, Small, a `Search` placeholder in `form_hint`; focused, the 1px `focus_ring` and the 4px `focus_glow` over it, drawn as bands outside the box (`focus_bands`). The board's is 180px wide, and narrower in a narrow pane. While the query is non-empty, a clear button (`search_clear`) at its right end: the 20px x-mark as a 24px `icon_button` (the `icon` role, `text_loud` and the hover fill fading in under the pointer), hung 2px into the padding so the mark sits 6px in like the glass; the field shrinks to make room. Figma's Searchbox draws no clear button |
 | Toolbar button | The board's New issue: the Figma Button at Small, Default style, with a left icon (`toolbar_button`) |
 | Status glyph | Figma's `status-*` drawings, 16px (`status_icon`): backlog a dashed circle and to do an open one in `icon`, in progress half filled in `accent`, review three quarters in `icon_purple`, done filled in `icon_green`, canceled (not in Figma) struck through in `muted`. A status heading (`status_heading`: the board's column headers, the task panels) is the glyph, 8px, then the label in caps at X-Small semibold, loud on the current column and muted otherwise |
 | Segmented control | The Segmented Control component (`elements::controls::segmented_track` / `segment`): a `search` track, 4px in, 10px corners; items 24px, 12px across, Base in `form_text`, a fill fading in on hover; the selected one Base medium and loud on the canvas with `shadow/raised card`'s drops (`selected_segment`), which slides between items. Activity's kind filter is its own (below) |
@@ -801,7 +841,7 @@ until a new role has its row here, with the values the palette really has.
 | `card` | `#020303` | `#ffffff` | `surface/depth-0`: a board card |
 | `raised` | `#2c3140` | `#f9f9fc` | Measured (Command palette): the palette, menus, popovers, tooltips |
 | `well` | `#1e2330` | `#ffffff` | `surface/background`: the bootstrap screen's command box |
-| `toolbar` | `#acb4cf1a` | `#acb4cf14` | `surface/depth-10` (the Issues Header): the board toolbar's band over the canvas |
+| `toolbar` | `#acb4cf1a` | `#acb4cf14` | `surface/depth-10`: a faint band or fill over the canvas, such as the task pane's header or a picker's hovered row |
 | `textbox` | `#020303` | `#ffffff` | `surface/depth-0` (`checkbox/default/background` aliases it): the Textbox component's well, and an unchecked box's fill |
 
 ### Overlay fills
@@ -812,7 +852,7 @@ until a new role has its row here, with the values the palette really has.
 | `background_hover` | `#acb4cf47` | `#acb4cf38` | `button/default/background-hover`: a control's hover |
 | `background_active` | `#acb4cf66` | `#acb4cf52` | `button/default/background-active`: pressed, or open |
 | `surface_depth_20` | `#acb4cf33` | `#acb4cf33` | `surface/depth-20`: the machine switcher's pill while pressed or its menu is open (the same value as `stroke/medium`, kept a fill role: the contrast setting strengthens strokes) |
-| `select_fill` | `#62cdf62e` | `#62cdf61f` | `button/select/background` (`Cyan/400` at the overlay's alphas): a set filter's chip on the board toolbar |
+| `select_fill` | `#62cdf62e` | `#62cdf61f` | `button/select/background` (`Cyan/400` at the overlay's alphas): a set filter's chip in the board's header |
 | `select_fill_hover` | `#62cdf647` | `#62cdf638` | `button/select/background-hover`: that chip hovered |
 | `select_fill_active` | `#62cdf666` | `#62cdf652` | `button/select/background-active`: that chip pressed, or its menu open |
 | `select_label` | `#b0e6fb` | `#1989c4` | `button/select/text` (`Cyan/300` / `Cyan/600`): the set filter chip's label |
@@ -829,7 +869,7 @@ until a new role has its row here, with the values the palette really has.
 | `foreground` | `#f2f3f7d9` | `#020303b2` | `text/foreground`: body text and labels |
 | `gray` | `#acb4cfe5` | `#7b85a7e5` | `icon/primary`'s color, as the frames draw secondary text: hotkeys, keycaps |
 | `form_text` | `#f2f3f7d9` | `#020303b2` | `text/foreground`, a role of its own: a textbox's value, an unselected segment or checkbox |
-| `form_hint` | `#f2f3f78c` | `#444c6580` | `text/muted`, a role of its own: a labeled control's helper, a textbox's placeholder, the board toolbar's `Filter:` and search placeholder |
+| `form_hint` | `#f2f3f78c` | `#444c6580` | `text/muted`, a role of its own: a labeled control's helper, a textbox's placeholder, the board header's `Filter:` and search placeholder |
 | `muted` | `#f2f3f78c` | `#444c6580` | `text/muted`: section headers, branches, hints, idle, placeholders |
 | `text_on_color` | `#ffffff` | `#ffffff` | `other/on_color`: the check mark |
 | `log_text` | `#7b85a7` | `#7b85a7` | The Activity frame's `text/gray` (not in `03 Desktop`; opaque, both modes): the log's titles, the `you` actor, the pickers' icon and label |
@@ -1039,13 +1079,12 @@ with its worst ratio. **Flagged for John.**
 | dark | text_on_color on check_fill | 2.53 | The check mark (white) on the dark checked box (`#31ade9`), as the Settings frame draws it; the box itself is 6.19 on the canvas |
 | dark | check_border on | 1.37 | `checkbox/default/border` (`#acb4cf` at 20%) around an unchecked box's near-black well; the box also differs by its well and its label |
 | dark | table_text on | 1.30 | The Machines frame's `text/gray` `#7b85a7`: a row's runner and task, 4.30 on the canvas, 1.30 on the selected row (`surface/selection` over the canvas), as the frame draws it |
-| dark | form_hint on search box | 3.69 | `text/muted` (`#f2f3f7` at 55%) as the board search's `Search` placeholder, on the Searchbox fill over the toolbar band; AA on the band itself |
-| dark | select_label on | 3.98 | `button/select/text` (`Cyan/300`) on a set filter chip pressed (its menu open); AA at rest and hovered |
+| dark | form_hint on search box | 4.19 | `text/muted` (`#f2f3f7` at 55%) as the board search's `Search` placeholder, on the Searchbox fill in the board's header; AA on the header itself |
 | dark | primary_label on | 3.75 | `button/primary/text` (`Cyan/300`) on the Primary button pressed over the sidebar or a dialog; AA at rest and hovered |
 | light | muted on | 2.20 | `text/muted` (`#444c65` at 50%): 2.46 on white, 2.37 on the sidebar, 2.20 on the selected row over it. Also the terminal's dim text (2.46) |
 | light | gray on | 2.33 | `icon/primary`'s color (`#7b85a7` at 90%): 3.12 on white, 2.88 on the sidebar; hotkeys, keycaps, secondary text |
 | light | log_text on | 2.80 | The same `#7b85a7` in Light: 3.65 on white, 2.80 on the selected row |
-| light | icon on | 2.80 | Icons in `icon/primary` on the sidebar (3.12 on white); 2.80 for the board search's magnifying glass on the Searchbox fill over the toolbar band |
+| light | icon on | 2.88 | Icons in `icon/primary` on the sidebar (3.12 on white), and the board search's magnifying glass on the Searchbox fill |
 | light | link on | 3.53 | `text/link` `#1989c4`: 3.88 on white, 3.53 on the sidebar |
 | light | green on green_tint | 4.30 | `[done]` on its (derived) chip tint |
 | light | success_label on pressed button | 4.20 | `button/success/text` on the Success button pressed, over the sidebar |
@@ -1056,10 +1095,10 @@ with its worst ratio. **Flagged for John.**
 | light | theme_green on selection | 4.02 | The same row: `working` in `other/green` (5.0 on white) |
 | light | theme_cyan on selection | 3.91 | The same row: `review` in `other/cyan` |
 | light | input_border on | 1.35 | `stroke/dark` (`#acb4cf` at 50%) as a textbox's edge |
-| light | form_hint on | 2.37 | `text/muted` (`#444c65` at 50%) in the forms: a helper line, a placeholder; the board toolbar's `Filter:` and its search's placeholder (2.37 on the Searchbox fill over the band) |
+| light | form_hint on | 2.39 | `text/muted` (`#444c65` at 50%) in the forms: a helper line, a placeholder; the board header's `Filter:` and its search's placeholder (2.39 on the Searchbox fill) |
 | light | check_border on | 1.41 | `checkbox/default/border` (`#acb4cf` at 50%) around an unchecked box |
 | light | table_text on | 2.80 | The same `#7b85a7`: 3.65 on white, 2.80 on the selected row |
-| light | select_label on | 3.08 | `button/select/text` (`Cyan/600` `#1989c4`) on a set filter chip over the toolbar band: 3.45 at rest, 3.25 hovered, 3.08 pressed, as the Header draws it |
+| light | select_label on | 3.20 | `button/select/text` (`Cyan/600` `#1989c4`) on a set filter chip in the board's header, pressed; more at rest and hovered |
 | light | primary_label on | 2.98 | `button/primary/text` (`Cyan/600` `#1989c4`) on the Primary button: 3.61 at rest on white, 3.46 at rest in a dialog, 3.09 pressed there, 2.98 pressed over the sidebar, as the Button component draws it |
 
 `button_icon` is no longer an exception: `button/default/icon` is opaque, so

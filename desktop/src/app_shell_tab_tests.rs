@@ -453,8 +453,19 @@ fn a_shell_tab_splits_and_its_last_pane_closes_it(cx: &mut TestAppContext) {
     let (f, shells) = setup(cx);
     let (h, id) = with_shell(cx, &f);
     let first = shells.last_pane();
+    let header = |cx: &mut TestAppContext, pane: &PaneId| {
+        let bar = bounds_in(cx, h, leak(format!("pane-header-pane-{pane}"))).expect("a shell's pane has a header");
+        assert_eq!(bar.size.height, px(crate::panes::header::HEADER_H));
+        assert!(drawn(cx, h, format!("pane-more-pane-{pane}")));
+        (bar.top(), drawn(cx, h, format!("pane-line-pane-{pane}")))
+    };
+    let (top, line) = header(cx, &first);
+    assert!(line, "alone, it has the focus");
     let second = split_shell(cx, h);
     assert_ne!(first, second);
+    update(cx, h, |w, _, _| w.land_card());
+    draw(cx, h);
+    assert_eq!((header(cx, &first), header(cx, &second)), ((top, false), (top, true)), "the line went with the focus");
     assert_eq!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&id)].layout().len()), 2);
     assert!(read(cx, h, |w, _| w.panes[&PaneHome::shell(&id)].layout().main_pane().is_none()), "no main pane");
     assert_eq!(shells.panes.connects(&second), 1);

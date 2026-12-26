@@ -34,6 +34,8 @@ use gpui::{
 };
 use gpui_kit::component::input::InputState;
 use shelbi_app::nav::{clamp_sidebar_width, View};
+use shelbi_app::settings::navigation::view_label;
+use shelbi_core::NavView;
 use shelbi_app::review::{Decision, ReviewDecisions};
 use shelbi_app::view::{ReviewBumpNote, ReviewState, SidebarModel, SidebarRow, WorkspaceBadge};
 use shelbi_state::ZenModeState;
@@ -774,6 +776,20 @@ pub fn nav_icon(view: &View) -> Icon {
         // bolt, Reminders the clock, the shells the command line).
         View::Jobs => icons::QUEUE_LIST,
         View::Reminders => icons::CLOCK,
+    }
+}
+
+/// A nav view's name: its row's, and its page's header.
+pub fn nav_name(view: &View) -> &'static str {
+    match view {
+        View::Session(_) => view_label(NavView::Orchestrator),
+        View::Issues => view_label(NavView::Issues),
+        View::Changelog => view_label(NavView::Changelog),
+        View::Docs => view_label(NavView::Docs),
+        View::Jobs | View::Reminders => view_label(NavView::JobsReminders),
+        // Palette-only: they have no row.
+        View::Activity => "Activity",
+        View::Machines => "Machines",
     }
 }
 

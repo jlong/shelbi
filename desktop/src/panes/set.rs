@@ -112,7 +112,7 @@ pub struct PaneSet {
     /// Where the split area was laid out last frame, in window coordinates.
     pub(crate) area: Option<Bounds<Pixels>>,
     /// The sizes the layout is solved with: the main pane's minimum and a
-    /// session pane's (20 × 5 cells of the current font, plus its insets).
+    /// session pane's (20 × 5 cells of the current font, plus its insets and header).
     pub(crate) metrics: Metrics<f32>,
     /// The terminal cell's size at the last layout, in points.
     pub(crate) cell: (f32, f32),
@@ -310,6 +310,11 @@ impl PaneSet {
             return Some(session.card_focus.clone());
         }
         Some(session.view.read(cx).focus_target(cx))
+    }
+
+    /// Whether a pane other than the main one has the keyboard.
+    pub fn pane_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.layout.panes().any(|(id, _)| self.focus_target(id, cx).is_some_and(|f| f.contains_focused(window, cx)))
     }
 
     /// Whether one of the panes' terminals holds keyboard focus (the window

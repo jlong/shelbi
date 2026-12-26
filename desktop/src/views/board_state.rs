@@ -90,9 +90,6 @@ pub enum Mode {
     /// Confirm deleting `id` (More ▸ Delete issue…, ⌘⌫): Enter deletes, Esc
     /// (or Cancel) goes back to the pane with nothing done.
     ConfirmDelete { id: String },
-    /// The header's ⋮ menu, its keyboard row at `cursor` (`None` until an
-    /// arrow key picks one) ([`BoardState::header_items`]).
-    HeaderMenu { cursor: Option<usize> },
 }
 
 /// The keyboard's next row in a menu of `n` (`n > 0`) from `cursor`,
@@ -902,40 +899,12 @@ impl BoardState {
         items
     }
 
-    /// The ⋮ button: open the menu, or close it.
-    pub fn toggle_header_menu(&mut self) {
-        self.mode = match self.mode {
-            Mode::HeaderMenu { .. } => self.rest(),
-            _ => Mode::HeaderMenu { cursor: None },
-        };
-    }
-
-    /// Run the ⋮ menu's row `ix` (a click, or Enter on it), closing it.
-    pub fn choose_header_item(&mut self, ix: usize) -> Vec<Intent> {
-        self.mode = self.rest();
-        match self.header_items().get(ix) {
-            Some(HeaderItem::ConnectTracker) => vec![Intent::Command(CommandKind::ConnectTracker)],
-            Some(HeaderItem::Settings) => {
-                vec![Intent::OpenSettings(shelbi_app::settings::SettingsPage::Issues)]
-            }
-            None => Vec::new(),
+    /// Run `item` of the ⋮ menu.
+    pub fn choose_header_item(&mut self, item: HeaderItem) -> Vec<Intent> {
+        match item {
+            HeaderItem::ConnectTracker => vec![Intent::Command(CommandKind::ConnectTracker)],
+            HeaderItem::Settings => vec![Intent::OpenSettings(shelbi_app::settings::SettingsPage::Issues)],
         }
-    }
-
-    fn header_menu_key(&mut self, cursor: Option<usize>, chord: KeyChord) -> Vec<Intent> {
-        let n = self.header_items().len();
-        match chord.code {
-            Key::Esc => self.mode = self.rest(),
-            Key::Up | Key::Char('k') => self.mode = Mode::HeaderMenu { cursor: Some(menu_step(cursor, n, false)) },
-            Key::Down | Key::Char('j') => self.mode = Mode::HeaderMenu { cursor: Some(menu_step(cursor, n, true)) },
-            Key::Enter | Key::Char(' ') => {
-                if let Some(cursor) = cursor {
-                    return self.choose_header_item(cursor);
-                }
-            }
-            _ => {}
-        }
-        Vec::new()
     }
 
     // ---- the pane's More menu --------------------------------------------
@@ -1649,7 +1618,6 @@ impl BoardState {
             Mode::WorkflowDropdown { cursor } => Some(self.workflow_dropdown_key(cursor, chord)),
             Mode::AssignPicker { id, cursor } => Some(self.assign_key(&id, cursor, chord)),
             Mode::ConfirmDelete { .. } => Some(self.confirm_delete_key(chord)),
-            Mode::HeaderMenu { cursor } => Some(self.header_menu_key(cursor, chord)),
         }
     }
 
@@ -3880,36 +3848,18 @@ pub(crate) mod tests {
     fn the_header_menu_offers_connect_only_on_the_local_board() {
         let mut b = board(vec![issue("A", "todo")]);
         assert_eq!(b.header_items(), [HeaderItem::ConnectTracker, HeaderItem::Settings]);
-        b.toggle_header_menu();
-        assert_eq!(b.mode, Mode::HeaderMenu { cursor: None }, "opening it highlights nothing");
-        assert!(press(&mut b, "enter").is_empty(), "nor does Enter run anything then");
-        assert!(press(&mut b, "down").is_empty());
-        assert_eq!(b.mode, Mode::HeaderMenu { cursor: Some(0) }, "down: the first row");
-        assert!(press(&mut b, "down").is_empty());
-        assert_eq!(b.mode, Mode::HeaderMenu { cursor: Some(1) });
         assert_eq!(
-            press(&mut b, "enter"),
+            b.choose_header_item(HeaderItem::Settings),
             vec![Intent::OpenSettings(shelbi_app::settings::SettingsPage::Issues)],
             "Settings opens on Issues, the tracker's page"
         );
-        assert_eq!(b.mode, Mode::Board);
-        b.toggle_header_menu();
-        assert_eq!(b.choose_header_item(0), vec![Intent::Command(CommandKind::ConnectTracker)]);
-        b.toggle_header_menu();
-        assert!(press(&mut b, "esc").is_empty());
-        assert_eq!(b.mode, Mode::Board);
+        assert_eq!(b.choose_header_item(HeaderItem::ConnectTracker), vec![Intent::Command(CommandKind::ConnectTracker)]);
 
         // Connected: only Settings.
         let mut r = read(vec![issue("A", "todo")]);
         r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Linear;
         b.apply_open(r);
         assert_eq!(b.header_items(), [HeaderItem::Settings]);
-        b.toggle_header_menu();
-        press(&mut b, "down");
-        assert_eq!(
-            press(&mut b, "enter"),
-            vec![Intent::OpenSettings(shelbi_app::settings::SettingsPage::Issues)]
-        );
     }
 
     /// `issue(id, status)` living in GitHub.

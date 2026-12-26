@@ -1724,6 +1724,22 @@ fn pane_phase(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneI
     read(cx, h, |w, cx| w.shown_panes().and_then(|s| s.sessions.get(id)).map(|s| s.view.read(cx).phase()))
 }
 
+/// Pane `id`'s terminal is under its header, with the rows that fit there.
+#[track_caller]
+fn lines_up(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) {
+    use crate::panes::{header::HEADER_H, SPLIT_INSET_X, SPLIT_INSET_Y};
+    draw(cx, h);
+    let area = bounds_in(cx, h, leak(format!("pane-{id}"))).unwrap();
+    let pane = read(cx, h, |w, cx| w.shown_panes().unwrap().sessions[id].view.read(cx).pane().unwrap().clone());
+    let (grid, viewer, line, _) = pane.read_with(cx, |p, _| p.last_frame()).expect("it is drawn");
+    assert_eq!(grid.top(), area.top() + px(HEADER_H + SPLIT_INSET_Y));
+    assert_eq!(grid.left(), area.left() + px(SPLIT_INSET_X));
+    assert!((grid.bottom() - (area.bottom() - px(SPLIT_INSET_Y))).abs() < px(0.5), "{grid:?} in {area:?}");
+    assert_eq!(viewer.rows, (grid.size.height / line).floor() as u16);
+    let told = read(cx, h, |w, _| w.shown_panes().unwrap().grid_of(id));
+    assert_eq!(told.rows, viewer.rows, "what its session starts at");
+}
+
 #[gpui::test]
 fn remote_panes_reconnect_with_their_machine(cx: &mut TestAppContext) {
     use crate::views::session_view::SessionPhase;
@@ -1743,6 +1759,7 @@ fn remote_panes_reconnect_with_their_machine(cx: &mut TestAppContext) {
     let shell = focused(cx, h);
     update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::LoadPane(LaunchKind::Shell), window, cx));
     settle(cx, "the far shell", |cx| pane_phase(cx, h, &shell) == Some(SessionPhase::Live));
+    lines_up(cx, h, &shell);
     let name = format!("{}/pane/{shell}", crate::remote_fixture::PROJECT);
     let far_panes = far.panes.clone().unwrap();
     assert_eq!(far_panes.names(), std::slice::from_ref(&name), "spawned there, under the far project's name");

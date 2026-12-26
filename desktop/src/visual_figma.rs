@@ -2509,6 +2509,127 @@ impl Run {
         self.restored_panes(orch);
     }
 
+    /// Open the focused pane's ⋮ menu, or close it.
+    fn pane_menu(&mut self, handle: WindowHandle<ShelbiWindow>, open: bool) {
+        handle
+            .update(&mut self.cx, |w, window, cx| match open {
+                true => w.offscreen_open_pane_menu(window, cx),
+                false => w.close_pane_menu(cx),
+            })
+            .unwrap();
+        self.settle(handle);
+    }
+
+    /// The header every pane has (`pane-headers`; Figma 2977:33621,
+    /// 2980:34541 and 3004:36722, checked by eye beside the frames):
+    ///
+    /// - `headers-orchestrator`, `-orchestrator-focused` and
+    ///   `-orchestrator-shell`: the chat alone, and beside a shell with
+    ///   either focused; `-zoomed`, `-menu` and `-switch`: the shell zoomed,
+    ///   its ⋮ menu, and the Switch provider panel under the name;
+    /// - `headers-shell-tab`: a shell tab;
+    /// - `headers-<page>` and `headers-<page>-shell` for each other page,
+    ///   alone and beside a shell, and `headers-issues-narrow`: the board as
+    ///   small as a pane goes.
+    ///
+    /// `SHELBI_VISUAL_ONLY=pane-headers` renders just these.
+    fn pane_headers(&mut self, orch: &View) {
+        use crate::views::docs::{fake::ask_of, fake::FakeHub, DocsPorts};
+        use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
+        use std::sync::{Arc, Mutex};
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle.update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+            run.settle(handle);
+        };
+        let command = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
+            handle.update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx)).unwrap();
+            settle(run, handle);
+        };
+        let beside_a_shell = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            command(run, handle, PaneCommand::SplitRight);
+            handle.update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
+            settle(run, handle);
+        };
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
+        settle(self, handle);
+        self.capture(handle, "headers-orchestrator");
+        beside_a_shell(self, handle);
+        self.capture(handle, "headers-orchestrator-shell");
+        self.pane_menu(handle, true);
+        self.capture(handle, "headers-menu");
+        self.pane_menu(handle, false);
+        command(self, handle, PaneCommand::Zoom);
+        self.capture(handle, "headers-zoomed");
+        command(self, handle, PaneCommand::Zoom);
+        command(self, handle, PaneCommand::Focus(Direction::Left));
+        self.capture(handle, "headers-orchestrator-focused");
+        handle.update(&mut self.cx, |w, window, cx| w.open_orchestrator_switch(window, cx)).unwrap();
+        self.settle(handle);
+        self.save(handle, "headers-switch");
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        handle.update(&mut self.cx, |w, window, cx| w.open_shell(window, cx)).unwrap();
+        settle(self, handle);
+        self.save(handle, "headers-shell-tab");
+
+        let hub = Arc::new(Mutex::new(FakeHub::sample()));
+        self.cx.update(|cx| {
+            cx.set_global(DocsPorts { ask: ask_of(&hub), store: shelbi_app::settings::store::Disk::store(PROJECT) })
+        });
+        let changelog = shelbi_state::changelog::changelog_dir(PROJECT).expect("the changelog directory");
+        let _ = std::fs::remove_dir_all(&changelog);
+        write_changelog_fixtures(pinned_now());
+        let pages = [
+            ("issues", View::Issues),
+            ("changelog", View::Changelog),
+            ("document", View::Docs),
+            ("jobs", View::Jobs),
+            ("activity", View::Activity),
+            ("machines", View::Machines),
+            ("workspace", View::Session("alpha".into())),
+            ("workspace-idle", View::Session("bravo".into())),
+        ];
+        for (name, view) in pages {
+            let handle = self.open();
+            self.click(handle, view.clone());
+            self.settle(handle);
+            if view == View::Docs {
+                let docs = handle.update(&mut self.cx, |w, _, _| w.offscreen_docs()).unwrap().expect("the Documentation");
+                let loaded = self.wait(handle, Duration::from_secs(10), |cx| docs.read_with(cx, |v, _| v.tree().is_loaded()));
+                self.expect("headers: the docs load", loaded);
+                handle
+                    .update(&mut self.cx, |_, window, cx| docs.update(cx, |v, cx| v.reveal("Plans/awareness-v2.md", window, cx)))
+                    .unwrap();
+                self.settle(handle);
+                handle.update(&mut self.cx, |_, window, cx| docs.update(cx, |v, cx| v.focus_document(window, cx))).unwrap();
+            } else {
+                handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
+            }
+            settle(self, handle);
+            self.capture(handle, &format!("headers-{name}"));
+            beside_a_shell(self, handle);
+            self.capture(handle, &format!("headers-{name}-shell"));
+            if view == View::Issues {
+                for _ in 0..40 {
+                    handle
+                        .update(&mut self.cx, |w, window, cx| w.run_pane_command(PaneCommand::Resize(Direction::Left), window, cx))
+                        .unwrap();
+                }
+                settle(self, handle);
+                self.capture(handle, "headers-issues-narrow");
+            }
+            self.cx.update_window(handle.into(), |_, window, _| window.remove_window()).unwrap();
+            self.cx.run_until_parked();
+        }
+        let _ = std::fs::remove_dir_all(&changelog);
+    }
+
     /// Renaming in place (`rename-shell-tabs`; no Figma frame draws it, so
     /// checked by eye):
     ///
@@ -3314,7 +3435,6 @@ impl Run {
         handle
             .update(&mut self.cx, |_, window, cx| {
                 docs.update(cx, |v, cx| {
-                    v.open_doc_menu(gpui::point(px(1180.0), px(80.0)), cx);
                     v.doc_action(crate::views::docs::doc::DocAction::ShowHistory, window, cx);
                 })
             })
@@ -7262,6 +7382,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "pane-headers") {
+            self.pane_headers(&orch);
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "card-slide") {
             self.card_slide(&orch);
             return;
@@ -7290,6 +7415,7 @@ impl Run {
         self.save(handle, "orchestrator");
         self.terminal_states(&orch);
         self.split_panes(&orch);
+        self.pane_headers(&orch);
         self.rename(&orch);
         self.remote_shells();
         self.focus_backgrounds(&orch);
@@ -8387,21 +8513,11 @@ impl Run {
             }
         }
 
-        // The header's ⋮ open (node 2753:11687): the Toolbar Button in its
-        // Select style over the Menu, as a click opens it (no row lit).
-        if let (Some(board), _, _) = self.views(handle) {
-            board.update(&mut self.cx, |v, cx| {
-                v.state_mut().toggle_header_menu();
-                cx.notify();
-            });
-        }
+        // The header's ⋮ open, as a click opens it (no row lit): the page's
+        // rows (node 2753:11687), then the pane's.
+        self.pane_menu(handle, true);
         self.capture(handle, "state-issues-more-menu");
-        if let (Some(board), _, _) = self.views(handle) {
-            board.update(&mut self.cx, |v, cx| {
-                v.state_mut().mode = crate::views::board_state::Mode::Board;
-                cx.notify();
-            });
-        }
+        self.pane_menu(handle, false);
 
         // Tracked cards (`Plans/tracker-per-workflow.md` [D16], U5, checked
         // by eye): the board's issues as Linear's (and, for the frame, two as

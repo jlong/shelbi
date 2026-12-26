@@ -1085,8 +1085,7 @@ impl Focusable for SessionView {
 
 /// The terminal grid's inset from the main area's leading and trailing
 /// edges, and from its top and bottom: the Orchestrator and Workspace
-/// frames' 16 across and 12 down (Figma 2164:173, 2172:991). The Review
-/// frame's terminal sits 12 across ([`REVIEW_TERMINAL_INSET_X`]).
+/// frames' 16 across and 12 down, under the header (Figma 2977:33621).
 pub const TERMINAL_INSET_X: f32 = 16.0;
 pub const TERMINAL_INSET_Y: f32 = 12.0;
 /// What a terminal in the main area sits on, the orchestrator's chat and a
@@ -1095,9 +1094,6 @@ pub const TERMINAL_INSET_Y: f32 = 12.0;
 /// Issues board beside it and switching between the orchestrator and a
 /// workspace never changes the terminal's background.
 pub const MAIN_AREA_SURFACE: TerminalSurface = TerminalSurface::Canvas;
-
-/// The Review frame's reviewer terminal inset across (Figma 2168:679).
-pub const REVIEW_TERMINAL_INSET_X: f32 = 12.0;
 
 impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

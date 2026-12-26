@@ -117,7 +117,7 @@ use crate::views::machine_switcher;
 use crate::views::name_field::NamePlace;
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
-use crate::views::orchestrator_switch::{SwitchEvent, SwitchPanel};
+use crate::views::orchestrator_switch::{agent_header, SwitchEvent, SwitchPanel};
 use shelbi_app::orchestrator_switch::Target as SwitchTarget;
 use crate::views::onboarding::{OnboardingEvent, OnboardingView};
 #[cfg(test)]
@@ -150,6 +150,7 @@ use crate::machine_tabs::{self, Away, MachineTabs};
 use shelbi_app::launch::machines::{Dot, MachineId, MachineStatus};
 use crate::menus;
 use crate::notify;
+use crate::panes::header::PaneHeader;
 use crate::projects::{self, Catalog, ProjectEntry};
 use crate::refresh::{ControlWatcher, DaemonLink, FeedEvent, SessionNoticeKind};
 use crate::tab_order::{self, Arrangements, Dragged};
@@ -1916,6 +1917,8 @@ pub struct ShelbiWindow {
     cwd_watch: Option<gpui::Task<()>>,
     /// A tab's context menu (a right-click on it).
     tab_menu: tab_bar::TabMenu,
+    /// The panes' ⋮ menu (`app_pane_menu.rs`).
+    pane_menu: crate::panes::header::PaneMenu,
     /// The tab's or project's name being edited in place.
     rename: Option<rename_host::NameEdit>,
     /// The projects' new names on their way to their configs, by tab id.
@@ -2010,10 +2013,10 @@ pub struct ShelbiWindow {
     pending_workflow_filter: Option<String>,
     /// The orchestrator chat, created the first time it is shown.
     chat: Option<Entity<ChatView>>,
-    /// The Orchestrator view's provider chip and Switch orchestrator panel,
+    /// What the Orchestrator runs on, for its header, and its Switch panel,
     /// built with the chat.
     orch_switch: Option<Entity<SwitchPanel>>,
-    /// The provider chip and Switch panel of the worker session the main
+    /// The same for the worker session the main
     /// area shows (a working workspace's agent, a review's Review agent):
     /// one per project and workspace, never another session's.
     worker_switch: Option<Entity<SwitchPanel>>,
@@ -3772,6 +3775,7 @@ impl ShelbiWindow {
             shells_restored: saved_shells.is_empty(),
             cwd_watch: None,
             tab_menu: tab_bar::TabMenu::default(),
+            pane_menu: Default::default(),
             rename: None,
             name_saves: HashMap::new(),
             switcher: machine_switcher::MachineSwitcher::new(),
@@ -4278,6 +4282,7 @@ impl ShelbiWindow {
         self.palette_chord = palette_chord(&keymaps);
         cx.set_global(sidebar::PaletteChord(self.palette_chord.clone().into()));
         cx.set_global(DiffKeys(Rc::new(keymaps.diff.clone())));
+        self.pane_menu.switch_chord = keymaps.global.first_chord_for(GlobalAction::SwitchProvider).copied();
         self.keymaps = keymaps;
         if let Some(ws) = self.workspace.clone() {
             let chord = self.palette_chord.clone();
@@ -6345,7 +6350,7 @@ impl ShelbiWindow {
         chat
     }
 
-    /// The Orchestrator view's provider chip and its panel, built with the
+    /// The Orchestrator view's Switch panel, built with the
     /// chat.
     fn ensure_orchestrator_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<SwitchPanel> {
         // Only the shown project's: a panel built for another (a project the
@@ -6374,7 +6379,7 @@ impl ShelbiWindow {
         panel
     }
 
-    /// Switch Orchestrator Provider (the palette's; the chip opens it too):
+    /// Switch Orchestrator Provider (the palette's; the header button opens it too):
     /// the Orchestrator view, the panel open over it. It waits while a
     /// dialog is up.
     pub(crate) fn open_orchestrator_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6467,7 +6472,7 @@ impl ShelbiWindow {
 
     /// The palette's Switch Provider · <workspace> (<Agent>) and View ▸
     /// Switch Provider…: the panel of the worker session `workspace` shows,
-    /// as its chip opens it. Listed only while that session shows; if the
+    /// as its header opens it. Listed only while that session shows; if the
     /// main area moved on since, it says so rather than switch another. It
     /// waits while a dialog is up.
     pub(crate) fn open_worker_session_switch(&mut self, workspace: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -6487,7 +6492,7 @@ impl ShelbiWindow {
 
     /// The `switch_provider` key (Alt+S by default): the Switch panel of the
     /// session the main area shows, a worker's or the orchestrator's, as its
-    /// chip opens it. Whether one showed.
+    /// header opens it. Whether one showed.
     fn open_shown_session_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.chooser || self.modal_open() {
             return false;
@@ -9600,6 +9605,12 @@ impl ShelbiWindow {
             cx.notify();
             return;
         }
+        // An open ⋮ menu's keys, ahead of its pane's: the pane keeps the
+        // focus under it.
+        if self.pane_menu.is_open() && self.pane_menu_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Esc closes the image menu, and nothing else (the lightbox under it
         // stays, the Changelog keeps its search).
         if event.keystroke.key == "escape" && self.close_image_menu(cx) {
@@ -9740,13 +9751,7 @@ impl ShelbiWindow {
         }
         self.client.focus_main();
         if main {
-            let content = if matches!(self.route, Route::Review) {
-                self.review.clone().map(|r| r.update(cx, |r, cx| r.focus_content(window, cx)))
-            } else if self.column.target() == Occupant::Workspace {
-                self.workspace.clone().map(|w| w.update(cx, |w, cx| w.focus_content(window, cx)))
-            } else {
-                None
-            };
+            let content = self.focus_main_content(window, cx);
             if content == Some(false) && dir == shelbi_app::panes::Direction::Right {
                 if let Some(set) = self.shown_panes_mut() {
                     if let Some(next) = set.layout.neighbour(dir) {
@@ -10035,6 +10040,11 @@ impl ShelbiWindow {
         if self.chooser && !self.on_shell_tab() {
             return;
         }
+        // The focused pane's ⋮ menu.
+        if crate::keys::is_pane_menu(&chord) && self.toggle_pane_menu(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // The pane chords (⌘\ to split, ⌥⌘ arrows to move ...), from a
         // terminal too (the capture phase hands them here). A focused text
         // editor claims its own first (the doc editor's ⌘[ and ⌘]). A shell
@@ -10186,11 +10196,14 @@ impl ShelbiWindow {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .children(self.review.clone().map(|r| r.update(cx, |r, cx| r.render_main(cx))))
+                .children(self.review.clone().map(|r| {
+                    let switch = self.worker_switch_shown(cx);
+                    r.update(cx, |r, cx| r.render_main(switch.as_ref(), cx))
+                }))
                 .children(self.worker_switch_shown(cx))
                 .into_any_element(),
             // Every view draws natively; a view whose entity isn't built yet
-            // (the first frame after routing) draws an empty main area.
+            // (the first frame after routing) draws its header alone.
             Route::View => {
                 let view = self.client.view();
                 let content = match view {
@@ -10201,23 +10214,22 @@ impl ShelbiWindow {
                     View::Machines => self.machines.clone().map(|v| v.into_any_element()),
                     View::Jobs | View::Reminders => self.jobs_reminders.clone().map(|v| v.into_any_element()),
                     View::Session(_) if is_chat(view) => match &self.onboarding {
-                        Some(onboarding) => Some(onboarding.clone().into_any_element()),
-                        // The provider chip at the top right, its panel over
-                        // the terminal while open.
+                        Some(onboarding) => Some(
+                            PaneHeader::page(view)
+                                .over(onboarding.clone(), theme, cx)
+                                .into_any_element(),
+                        ),
+                        // Its header names the provider; the panel that
+                        // switches it opens over the session.
                         None => self.chat.clone().map(|v| {
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_1()
-                                .min_h_0()
-                                .min_w_0()
-                                .child(v)
+                            agent_header(self.orch_switch.as_ref(), sidebar::nav_name(view), theme, cx)
+                                .over(v, theme, cx)
                                 .children(self.orch_switch.clone())
                                 .into_any_element()
                         }),
                     },
-                    // A working workspace: its agent's provider chip at the
-                    // top right, its panel over the panes while open.
+                    // A working workspace: its agent's provider in its
+                    // header, the panel over the panes while open.
                     View::Session(_) => self.workspace.clone().map(|w| {
                         div()
                             .relative()
@@ -10225,17 +10237,21 @@ impl ShelbiWindow {
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
-                            .child(w.update(cx, |w, cx| w.render_main(cx)))
+                            .child({
+                                let switch = self.worker_switch_shown(cx);
+                                w.update(cx, |w, cx| w.render_main(switch.as_ref(), cx))
+                            })
                             .children(self.worker_switch_shown(cx))
                             .into_any_element()
                     }),
                 };
+                let content = content.unwrap_or_else(|| PaneHeader::page(view).over(div(), theme, cx).into_any_element());
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .children(content)
+                    .child(content)
                     .into_any_element()
             }
         };
@@ -10243,7 +10259,16 @@ impl ShelbiWindow {
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
             Some(set) => match self.pane_home() {
-                Some(at) => crate::panes::render::render(set, &at, body, surfaces, &self.surface.track, cx.background_executor().now(), cx),
+                Some(at) => crate::panes::render::render(
+                    set,
+                    &at,
+                    body,
+                    surfaces,
+                    &self.pane_menu,
+                    &self.surface.track,
+                    cx.background_executor().now(),
+                    cx,
+                ),
                 None => body,
             },
             None => body,
@@ -10454,6 +10479,7 @@ fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord)
         || window_chord(keymaps, &chord).is_some()
         || tab_step
         || crate::keys::pane_chord(&chord).is_some()
+        || crate::keys::is_pane_menu(&chord)
 }
 
 /// Whether a text field has the keyboard: a gpui-kit input or a document
@@ -10710,6 +10736,7 @@ impl ShelbiWindow {
         if self.folds.animating(now) {
             window.request_animation_frame();
         }
+        self.pane_menu.follow();
         // The leading column: the sidebar, or a review's or workspace's panel
         // in its place, both while the push between them runs (clipped to
         // the column).
@@ -11135,7 +11162,10 @@ impl ShelbiWindow {
             let panes = self
                 .panes
                 .get(&tab)
-                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, &card_track, cx.background_executor().now(), cx));
+                .map(|set| {
+                    let now = cx.background_executor().now();
+                    crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, &self.pane_menu, &card_track, now, cx)
+                });
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             let main = div()
                 .debug_selector(|| "shell-tab".into())
@@ -11193,7 +11223,10 @@ impl ShelbiWindow {
             }
             self.sync_pane_insets(cx);
             self.keep_pane_keys(window, cx);
-            let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
+            let main = match self.main_pane_frame(&surfaces, cx) {
+                Some(pane) => surface::on_pane(&main_theme, pane, cx, |theme, cx| self.render_main(theme, &surfaces, cx)),
+                None => surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx)),
+            };
             (leading, main.into_any_element())
         };
         // Where the main area starts: a machine dialog centers over it.
@@ -11791,6 +11824,9 @@ mod far_shells;
 
 #[path = "app_surface.rs"]
 pub(crate) mod surface_host;
+
+#[path = "app_pane_menu.rs"]
+mod pane_menu_host;
 
 #[path = "app_pane_restore.rs"]
 mod panes_restore;

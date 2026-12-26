@@ -22,6 +22,7 @@
 //! Clicking (or Enter on) a workspace runs `CommandKind::FocusWorkspace`
 //! through the window's dispatch.
 
+use shelbi_app::nav::View;
 use shelbi_app::source::{ProjectHandle, ProjectSource};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ use shelbi_app::CommandKind;
 use super::machines_state::{Intent, MachinesState};
 use crate::assets::{heroicon, icons};
 use crate::keys::chord_from_keystroke;
+use crate::panes::header::{self, PaneHeader};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::Theme;
 use crate::theme::style::{Type, Typography};
@@ -300,6 +302,9 @@ impl Render for MachinesView {
         }
         let theme = Theme::of(cx);
         let count = self.state.model().workspace_count();
+        let header = PaneHeader::page(&View::Machines)
+            .left(header::note("machines-project", self.state.title().to_string(), &theme))
+            .render(&theme, cx);
         let divider = || div().h(px(1.0)).flex_none().bg(theme.divider);
         div()
             .id("machines")
@@ -314,30 +319,7 @@ impl Render for MachinesView {
             .bg(theme.nested(theme.canvas))
             .type_style(Type::Base)
             .text_color(theme.foreground)
-            // The toolbar: the view's name, loud, then the project's, muted.
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .h(px(37.0))
-                    .px_4()
-                    .child(
-                        div()
-                            .type_style(Type::BaseMedium)
-                            .text_color(theme.text_loud)
-                            .child("Machines"),
-                    )
-                    .child(
-                        div()
-                            .type_style(Type::XSmall)
-                            .text_color(theme.muted)
-                            .child(self.state.title().to_string()),
-                    ),
-            )
-            .child(divider())
+            .child(header)
             .child(self.render_body(&theme, cx))
             .child(divider())
             // The shortcuts: key hints left, the workspace count right.

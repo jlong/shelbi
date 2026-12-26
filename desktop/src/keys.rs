@@ -260,6 +260,23 @@ pub fn is_switch_machine(chord: &KeyChord) -> bool {
     switch_machine_chord().canonical() == chord.canonical()
 }
 
+/// The focused pane's ⋮ menu: ⌥⌘M on macOS. On Linux ⌘'s Ctrl+Shift+M is
+/// Switch Machine, so it is Ctrl+Shift+Alt+M. The window takes it before a
+/// focused terminal can.
+pub fn pane_menu_chord() -> KeyChord {
+    pane_menu_chord_in(MAC)
+}
+
+fn pane_menu_chord_in(mac: bool) -> KeyChord {
+    let spec = if mac { "super-alt-m" } else { "ctrl-shift-alt-m" };
+    KeyChord::parse(spec).unwrap_or_else(|e| panic!("pane menu chord {spec}: {e}"))
+}
+
+/// Whether `chord` is [`pane_menu_chord`].
+pub fn is_pane_menu(chord: &KeyChord) -> bool {
+    pane_menu_chord().canonical() == chord.canonical()
+}
+
 /// Window ▸ Previous Place as this platform binds it: ⌘` on macOS (taken
 /// over from AppKit's window cycling), Ctrl+Shift+` on Linux. Held and
 /// tapped again it walks further back; a quick double tap opens the machine
@@ -404,6 +421,7 @@ pub fn app_shortcuts() -> Vec<AppShortcut> {
         Some(previous_place_chord()),
     );
     push("Next window or machine", Some(next_place_chord()));
+    push("Pane menu", Some(pane_menu_chord()));
     push("Close window", fixed_chord(AppCommand::CloseWindow));
     push("Quit Shelbi (agents keep running)", fixed_chord(AppCommand::QuitClient));
     push("Hide Shelbi", fixed_chord(AppCommand::Hide));
@@ -935,6 +953,17 @@ mod tests {
                 }
             }
         }
+        // The ⋮ menu's chord is clear of all of them, and of the same others.
+        for mac in [true, false] {
+            let chord = pane_menu_chord_in(mac);
+            assert_eq!(pane_chord_in(&chord, mac), None, "{chord:?} is a pane command (mac: {mac})");
+            assert_ne!(chord.canonical(), pane_chord_for_in(PaneCommand::Close, mac).canonical());
+            assert_eq!(chord.mods.contains(Mods::SUPER), mac, "{chord:?}");
+        }
+        let chord = pane_menu_chord();
+        assert!(is_pane_menu(&chord) && nav_chord(&chord).is_none());
+        assert!(!is_new_window(&chord) && !opens_palette(&keymaps, &chord) && !is_submit(&chord));
+        assert_eq!(crate::menus::tree::reserved_by(&chord), None);
         // macOS: ⌘\ and ⇧⌘\ are two chords; Linux keeps clear of Super.
         assert_ne!(pane_chord_for_in(PaneCommand::SplitRight, true), pane_chord_for_in(PaneCommand::SplitDown, true));
         for (cmd, _, _) in PANE_CHORDS {

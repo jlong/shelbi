@@ -19,6 +19,10 @@ mod workspace_shell;
 #[path = "app_changelog_video_tests.rs"]
 mod changelog_video;
 
+/// The header every pane has, and its ⋮ menu (`pane-headers`).
+#[path = "app_pane_header_tests.rs"]
+mod headers;
+
 type Win = WindowHandle<ShelbiWindow>;
 
 /// A window on alpha whose commands run (the window tests' tap only records

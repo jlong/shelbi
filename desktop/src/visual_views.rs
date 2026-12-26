@@ -45,10 +45,7 @@
 //! not-connected, project-gone) and the
 //! notices where the window draws them, along the main area's foot and the
 //! window's (`notice-bars.png` dark, `notice-bars-light.png`,
-//! `notice-bars-glass.png` dark at 84% over a bright desktop), the
-//! provider chip over session text (`provider-chip.png`,
-//! `provider-chip-light.png`, and `provider-chip-glass.png` /
-//! `provider-chip-glass-light.png` at the clearest window setting), and the
+//! `notice-bars-glass.png` dark at 84% over a bright desktop), and the
 //! built-in diff over a real worktree through the live deps, as a window opens
 //! it: `diff-review.png` (the branch), `diff-workspace.png` (plus what isn't
 //! committed), `diff-workspace-edited.png` (after an edit it noticed by itself),
@@ -749,25 +746,6 @@ pub fn run(out: PathBuf) -> ! {
         save(&mut cx, window, &out, name);
     }
 
-    // The provider chip over busy session text, in each theme and on the
-    // glass at the most transparent setting over a bright desktop: no text
-    // may show through its fill.
-    let clearest = f32::from(*crate::theme::window::OPACITY_RANGE.start()) / 100.0;
-    for (name, preference, opacity) in [
-        ("provider-chip.png", shelbi_app::theme::ThemePreference::Dark, 1.0),
-        ("provider-chip-light.png", shelbi_app::theme::ThemePreference::Light, 1.0),
-        ("provider-chip-glass.png", shelbi_app::theme::ThemePreference::Dark, clearest),
-        ("provider-chip-glass-light.png", shelbi_app::theme::ThemePreference::Light, clearest),
-    ] {
-        let appearance = match preference {
-            shelbi_app::theme::ThemePreference::Light => gpui::WindowAppearance::Light,
-            _ => gpui::WindowAppearance::Dark,
-        };
-        let theme = crate::theme::Theme::resolve_with(preference, 0, appearance).with_opacity(opacity);
-        let (_, window) = open(&mut cx, |cx| cx.new(|_| Screen(Box::new(move |_, _| chip_layout(&theme)))));
-        save(&mut cx, window, &out, name);
-    }
-
     // The machine switcher (`ms-switcher-ui`) in the real tab bar, in each
     // theme: at rest on This Mac, the menu open (2952:33504, and devbox red
     // as in 2952:26308), each dot the button shows on a remote, and the
@@ -908,38 +886,6 @@ fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
         .child(card::corners(theme))
         .child(crate::views::bootstrap::render_relaunch_bar(&relaunch, theme, |_, _| {}))
         .into_any_element()
-}
-
-/// The provider chip where the session view puts it, at the main area's
-/// top right, over lines of session text that run under it
-/// (`provider-chip*.png`).
-fn chip_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
-    use gpui::{div, IntoElement, ParentElement, Styled};
-    const LINE: &str = "Next I'll run the desktop checks yourself (did the clippy pass?) and compare the chip's fill against the session text that scrolls beneath it, line after line ";
-    let lines = (0..14).map(|i| div().whitespace_nowrap().child(format!("{i:>3}  {LINE}{LINE}")));
-    let session = div()
-        .relative()
-        .size_full()
-        .bg(theme.canvas)
-        .p(px(12.0))
-        .font_family("Source Code Pro")
-        .text_size(px(13.0))
-        .line_height(px(18.0))
-        .text_color(theme.foreground)
-        .overflow_hidden()
-        .children(lines)
-        .child(
-            div()
-                .absolute()
-                .top(px(12.0))
-                .right(px(12.0))
-                .font_family("Geist")
-                .type_style(Type::Base)
-                .child(crate::views::orchestrator_switch::chip_button("Claude Code · Opus", &theme.opaque())),
-        );
-    // A bright desktop behind a translucent window.
-    let desktop = if theme.translucent() { gpui::rgb(0xd8c9a3).into() } else { theme.canvas };
-    div().size_full().bg(desktop).child(session).into_any_element()
 }
 
 fn open<V: gpui::Render + 'static>(

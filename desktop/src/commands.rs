@@ -136,11 +136,11 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // to Issue Tracker… and the palette's entry: the guided flow's
         // window, on this window's project.
         CommandKind::ConnectTracker => host.connect_tracker(),
-        // The Orchestrator view's provider chip and the palette's entry:
+        // The Orchestrator view's header button and the palette's entry:
         // the panel over the view.
         CommandKind::SwitchOrchestrator => host.switch_orchestrator(),
         // The palette's Switch Provider · <workspace> (<Agent>) and View ▸
-        // Switch Provider… over a worker session: its chip's panel.
+        // Switch Provider… over a worker session: its panel.
         CommandKind::SwitchSession { workspace } => host.switch_session(workspace),
         // Shelbi ▸ About Shelbi: its own small window.
         CommandKind::OpenAbout => host.open_about(),

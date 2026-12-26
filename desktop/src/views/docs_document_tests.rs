@@ -11,7 +11,7 @@ use shelbi_app::docs::{Author, DocsCommit, DocsRequest, SaveKind};
 use shelbi_app::docs_document::SAVE_AFTER;
 use shelbi_app::docs_sub::{DocsMove, DocsWake};
 
-use super::doc::{DocAction, DocMenu, BODY_LINE_HEIGHT};
+use super::doc::{DocAction, BODY_LINE_HEIGHT};
 use crate::elements::terminal::metrics::DEFAULT_FONT_SIZE;
 use crate::elements::terminal::settings::TerminalSettings;
 use crate::theme::style::Type;
@@ -300,7 +300,7 @@ fn a_refused_save_says_so_and_keeps_the_text(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_toolbar_names_the_last_change_and_its_menu_copies_the_path_and_lists_the_history(cx: &mut TestAppContext) {
+fn the_header_names_the_last_change_and_its_menu_copies_the_path_and_lists_the_history(cx: &mut TestAppContext) {
     let mut hub = FakeHub::sample();
     hub.commits.insert(
         DOC.into(),
@@ -316,15 +316,16 @@ fn the_toolbar_names_the_last_change_and_its_menu_copies_the_path_and_lists_the_
     assert_eq!(t.read(|v| v.updated_line(at)).as_deref(), Some("Updated by an agent · 5m ago"));
     assert!(t.drawn("docs-doc-updated"));
 
-    t.click("docs-doc-more");
-    assert_eq!(t.read(|v| v.doc_menu().cloned()), Some(DocMenu::Actions));
-    assert!(t.drawn("docs-doc-menu-open-in-editor") && t.drawn("docs-doc-menu-show-history"));
-    t.click("docs-doc-menu-copy-path");
+    let rows = t.update(|v, _, cx| v.doc_items(cx));
+    let ids: Vec<&str> = rows.iter().map(|r| r.id()).collect();
+    assert_eq!(ids, ["docs-doc-menu-open-in-editor", "docs-doc-menu-copy-path", "docs-doc-menu-show-history"]);
+    t.cx.update(|window, cx| rows[1].choose(window, cx));
     assert_eq!(t.cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(DOC));
-    assert_eq!(t.read(|v| v.doc_menu().cloned()), None);
+    assert_eq!(t.read(|v| v.history().cloned()), None);
 
-    t.update(|v, window, cx| v.doc_action(DocAction::ShowHistory, window, cx));
-    let Some(DocMenu::History(Some(Ok(commits)))) = t.read(|v| v.doc_menu().cloned()) else {
+    t.cx.update(|window, cx| rows[2].choose(window, cx));
+    t.cx.run_until_parked();
+    let Some(Some(Ok(commits))) = t.read(|v| v.history().cloned()) else {
         panic!("the history is read");
     };
     assert_eq!(commits.len(), 2);
@@ -343,9 +344,9 @@ fn docs_outside_git_show_no_history_and_no_sync(cx: &mut TestAppContext) {
     let mut t = T::open(cx, hub);
     t.open_doc();
     t.cx.run_until_parked();
-    t.click("docs-doc-more");
-    assert!(t.drawn("docs-doc-menu-open-in-editor") && t.drawn("docs-doc-menu-copy-path"));
-    assert!(!t.drawn("docs-doc-menu-show-history"));
+    let rows = t.update(|v, _, cx| v.doc_items(cx));
+    let ids: Vec<&str> = rows.iter().map(|r| r.id()).collect();
+    assert_eq!(ids, ["docs-doc-menu-open-in-editor", "docs-doc-menu-copy-path"]);
     assert!(!t.drawn("docs-footer") && !t.drawn("docs-sync-status"));
     assert!(!t.asked().iter().any(|r| matches!(r, DocsRequest::Log { .. })), "{:?}", t.asked());
 }
@@ -356,6 +357,8 @@ fn a_remote_docs_has_no_open_in_editor(cx: &mut TestAppContext) {
     t.update(|v, _, _| v.local = false);
     assert!(t.read(|v| v.doc_action_refusal(DocAction::OpenInEditor)).is_some());
     assert!(t.read(|v| v.doc_action_refusal(DocAction::CopyPath)).is_none());
+    let refused: Vec<bool> = t.update(|v, _, cx| v.doc_items(cx)).iter().map(|r| r.is_refused()).collect();
+    assert_eq!(refused, [true, false, false]);
 }
 
 #[gpui::test]

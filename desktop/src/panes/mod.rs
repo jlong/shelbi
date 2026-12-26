@@ -14,8 +14,10 @@
 //!   and reattach when it shows again.
 //! - [`render`] draws a split tab: the solved layout's panes at their rects
 //!   over the measured area, the dividers and their grab areas, the
-//!   unfocused panes' click layer, the zoom chip and the squeezed band. A tab of
-//!   one pane draws exactly as before panes existed.
+//!   unfocused panes' click layer and the squeezed band. A tab of one pane is
+//!   its page's view.
+//! - [`header`] is the header every pane has, whatever it shows, with the ⋮
+//!   menu and the zoom chip.
 //! - The window's half (`app_panes.rs`) runs the chords, the split → load
 //!   menu flow, focus, close and the pane sessions' events; `app_pane_pages.rs`
 //!   shows each page's panes and sees to those of a page that is gone.
@@ -39,6 +41,7 @@
 //! reached, until their sessions there have ended.
 
 pub mod far_ends;
+pub mod header;
 pub mod remote;
 pub mod render;
 pub mod set;
@@ -116,6 +119,9 @@ impl PaneHome {
 
 /// The placeholder a pane still choosing shows (plan 9.1).
 pub const CHOOSING_TEXT: &str = "Open a shell, editor, runner or agent";
+
+/// The name of a pane still choosing, in its header.
+pub const NEW_PANE: &str = "New Pane";
 
 /// What a restored pane says while its session is looked for.
 pub const REATTACHING_TEXT: &str = "Reattaching…";

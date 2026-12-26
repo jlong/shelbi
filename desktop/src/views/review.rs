@@ -89,14 +89,16 @@ use shelbi_app::view::{ReviewRow, ReviewState};
 use shelbi_app::{CommandKind, ReviewRole, ReviewSessionOp, WorkspaceSessionOp};
 use shelbi_core::{Column, StatusCategory};
 
-use super::diff_view::{DiffDeps, DiffView, DiffViewEvent, FilePlace};
+use super::diff_view::{self, DiffDeps, DiffView, DiffViewEvent, FilePlace};
+use super::orchestrator_switch::{agent_header, SwitchPanel};
 use super::session_view::{
-    OnDeath, SessionDeps, SessionPhase, SessionView, SessionViewEvent, MAIN_AREA_SURFACE, REVIEW_TERMINAL_INSET_X,
+    OnDeath, SessionDeps, SessionPhase, SessionView, SessionViewEvent, MAIN_AREA_SURFACE,
 };
 use super::sidebar;
 use super::task_panel;
 use crate::assets::{icons, Icon};
 use crate::keys::chord_from_keystroke;
+use crate::panes::header::PaneHeader;
 use crate::refresh::SessionSink;
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, ROW_RADIUS};
@@ -408,7 +410,6 @@ impl ReviewView {
         let shell = cx.new(|cx| {
             let mut v = SessionView::new(project, SessionRef::workspace_shell(""), "", window, (deps.sessions)(""), None, cx);
             v.set_on_death(OnDeath::Close);
-            v.set_inset_x(REVIEW_TERMINAL_INSET_X);
             v.set_surface(MAIN_AREA_SURFACE);
             v
         });
@@ -600,7 +601,6 @@ impl ReviewView {
             // A review pane with no session says so; the dev slot's idle
             // placeholder doesn't fit it (the TUI's review interface).
             v.set_idle_placeholder(false);
-            v.set_inset_x(REVIEW_TERMINAL_INSET_X);
             v.set_surface(MAIN_AREA_SURFACE);
             v
         });
@@ -1849,20 +1849,37 @@ impl Focusable for ReviewView {
 }
 
 impl ReviewView {
+    /// The header of what the main area shows, or `None` for the diff, which
+    /// draws its own.
+    fn pane_header(&self, switch: Option<&Entity<SwitchPanel>>, theme: &Theme, cx: &gpui::App) -> Option<PaneHeader> {
+        let of = |item: ReviewSwitch, name: &'static str| PaneHeader::new(switch_id_icon(item).1, name);
+        match self.panel().map_or(ActiveView::Chat, ReviewPanelState::active) {
+            ActiveView::Chat => Some(agent_header(switch, REVIEWER, theme, cx)),
+            ActiveView::Diff if self.diff_on_show().is_some() => None,
+            ActiveView::Diff => Some(of(ReviewSwitch::Diff, diff_view::TITLE)),
+            ActiveView::Editor => Some(of(ReviewSwitch::Editor, "Editor")),
+            ActiveView::Shell => Some(PaneHeader::new(icons::COMMAND_LINE, "Shell")),
+        }
+    }
+
     /// The main area beside the panel: the view on show (the content terminal,
-    /// Shelbi's own diff, or the user shell). Empty when nothing was shown.
-    pub fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Shelbi's own diff, or the user shell) under its header. `switch` is the
+    /// window's panel for switching the reviewer's provider.
+    pub fn render_main(&mut self, switch: Option<&Entity<SwitchPanel>>, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx);
+        let header = self.pane_header(switch, &theme, cx).map(|h| h.render(&theme, cx));
         let root = div()
             .id("review-view")
             .debug_selector(|| "review-view".into())
             .relative()
             .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .size_full()
-            .bg(theme.nested(theme.canvas));
+            .bg(theme.nested(theme.canvas))
+            .children(header);
         let Some(shown) = &self.review else {
             return root.into_any_element();
         };
@@ -1888,7 +1905,6 @@ impl ReviewView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .h_full()
             .child(
                 div()
                     .flex()
@@ -2004,6 +2020,8 @@ fn is_view_row(row: PanelRow) -> bool {
     matches!(row, PanelRow::Switch(_) | PanelRow::Shell)
 }
 
+/// The reviewer's name while what it runs on isn't read.
+const REVIEWER: &str = "Reviewer";
 /// The Shell row's element id.
 const SHELL_SWITCH: &str = "review-switch-shell";
 
@@ -2228,7 +2246,7 @@ pub(crate) mod tests {
 
     impl Render for Host {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let main = self.view.update(cx, |v, cx| v.render_main(cx));
+            let main = self.view.update(cx, |v, cx| v.render_main(None, cx));
             div()
                 .flex()
                 .flex_row()

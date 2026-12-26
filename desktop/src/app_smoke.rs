@@ -651,7 +651,7 @@ fn typing_jobs_in_the_palette_opens_the_jobs_screen(cx: &mut TestAppContext) {
     assert_eq!(h.window.read_with(&h.cx, |w, _| w.client.view().clone()), View::Jobs);
     assert!(h.window.read_with(&h.cx, |w, cx| w.offscreen_jobs(cx).is_some()), "the Jobs view is built");
     assert!(h.cx.debug_bounds("jobs").is_some(), "the Jobs screen draws in the main area");
-    assert!(h.cx.debug_bounds("jobs-reminders-toolbar").is_some(), "under the screen's toolbar");
+    assert!(h.cx.debug_bounds("jobs-reminders-segments").is_some(), "under the screen's header");
     assert!(h.window.read_with(&h.cx, |w, cx| w.offscreen_reminders(cx).is_none()), "Reminders waits to be shown");
 }
 
@@ -660,11 +660,11 @@ fn the_jobs_and_reminders_control_switches_the_windows_view(cx: &mut TestAppCont
     let mut h = Harness::open(cx);
     h.perform(vec![HostCall::ShowView(View::Jobs)]);
     h.draw();
-    let toolbar = h.cx.debug_bounds("jobs-reminders-toolbar").expect("the toolbar");
-    assert_eq!(toolbar.size.height, px(52.0), "the Issues toolbar's height");
+    let toolbar = h.cx.debug_bounds("pane-header-main").expect("the header");
+    assert_eq!(toolbar.size.height, px(crate::panes::header::HEADER_H));
     let control = h.cx.debug_bounds("jobs-reminders-segments").expect("the control");
     let center = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.origin.x) + f32::from(b.size.width) / 2.0;
-    assert!((center(control) - center(toolbar)).abs() < 0.5, "the control sits on the toolbar's center line");
+    assert!((center(control) - center(toolbar)).abs() < 0.5, "the control sits on the header's center line");
 
     h.take_calls();
     h.click_selector("reminders-segment");
@@ -708,7 +708,7 @@ fn reminders_waits_for_a_query_in_the_palette_then_opens_its_screen(cx: &mut Tes
     assert_eq!(h.window.read_with(&h.cx, |w, _| w.client.view().clone()), View::Reminders);
     assert!(h.window.read_with(&h.cx, |w, cx| w.offscreen_reminders(cx).is_some()), "the Reminders view is built");
     assert!(h.cx.debug_bounds("reminders").is_some(), "the Reminders screen draws in the main area");
-    assert!(h.cx.debug_bounds("jobs-reminders-toolbar").is_some(), "under the screen's toolbar");
+    assert!(h.cx.debug_bounds("jobs-reminders-segments").is_some(), "under the screen's header");
 }
 
 #[gpui::test]

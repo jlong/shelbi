@@ -44,6 +44,7 @@ use shelbi_app::theme::{Appearance, Rgb};
 
 use super::palette::{pairing_list, Pairing, Palette, Rgba, AA};
 use super::{card, Theme};
+use crate::panes::header::PaneFrame;
 
 /// Where a theme is painted. Anything but [`Place::App`] is one region's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,6 +138,17 @@ impl Surfaces {
         self.region(key, self.pane_is_card(focused), &self.main_resting, &self.app)
     }
 
+    /// How much of the card is on the main area, or on one pane, region
+    /// `key` (0 to 1): what goes with the highlight is drawn by it.
+    /// `focused` as for [`Self::pane`].
+    pub fn lit(&self, key: &str, focused: bool) -> f32 {
+        match &self.covered {
+            Some(covered) => covered.get(key).copied().unwrap_or(0.0),
+            None if self.pane_is_card(focused) => 1.0,
+            None => 0.0,
+        }
+    }
+
     /// The theme of what is drawn on the window's background, in the main
     /// area but in no pane (a divider's line).
     pub fn between_panes(&self) -> &Theme {
@@ -154,26 +166,40 @@ impl Theme {
 
 /// The theme of the region being built or drawn. A [`Cell`], so entering and
 /// leaving a region in every frame tells no observer of [`Theme`] that the
-/// theme changed.
+/// theme changed. With it goes the pane the region is, for its header
+/// ([`on_pane`]).
 ///
 /// It also notes which windows drew a dialog inside a region
 /// ([`dialog_shown`]) since they were last asked.
 #[derive(Default)]
 struct Painting {
     theme: Cell<Option<Theme>>,
+    pane: RefCell<Option<PaneFrame>>,
     dialogs: RefCell<Vec<WindowId>>,
 }
 
 impl Global for Painting {}
 
-/// Run `f` with [`Theme::of`] answering `theme`.
-fn scoped<C: BorrowMut<App>, R>(theme: Theme, cx: &mut C, f: impl FnOnce(&mut C) -> R) -> R {
+/// The pane being built or drawn now, if one is.
+pub fn pane_frame(cx: &App) -> Option<PaneFrame> {
+    cx.try_global::<Painting>().and_then(|p| p.pane.borrow().clone())
+}
+
+/// Run `f` with [`Theme::of`] answering `theme`, and [`pane_frame`] answering
+/// `pane` where there is one.
+fn scoped<C: BorrowMut<App>, R>(theme: Theme, pane: Option<&PaneFrame>, cx: &mut C, f: impl FnOnce(&mut C) -> R) -> R {
     if !cx.borrow().has_global::<Painting>() {
         cx.borrow_mut().set_global(Painting::default());
     }
-    let outer = cx.borrow().global::<Painting>().theme.replace(Some(theme));
+    let painting = cx.borrow().global::<Painting>();
+    let outer = painting.theme.replace(Some(theme));
+    let outer_pane = pane.map(|pane| painting.pane.replace(Some(pane.clone())));
     let out = f(cx);
-    cx.borrow().global::<Painting>().theme.set(outer);
+    let painting = cx.borrow().global::<Painting>();
+    painting.theme.set(outer);
+    if let Some(outer) = outer_pane {
+        painting.pane.replace(outer);
+    }
     out
 }
 
@@ -208,14 +234,26 @@ pub fn take_dialog_shown(window: &Window, cx: &App) -> bool {
 /// A region's content on `theme`: built now with it, and drawn with it,
 /// whatever views it holds.
 pub fn on<C: BorrowMut<App>, E: IntoElement>(theme: &Theme, cx: &mut C, build: impl FnOnce(&Theme, &mut C) -> E) -> OnSurface {
-    let child = scoped(*theme, cx, |cx| build(theme, cx).into_any_element());
-    OnSurface { theme: *theme, child }
+    let child = scoped(*theme, None, cx, |cx| build(theme, cx).into_any_element());
+    OnSurface { theme: *theme, pane: None, child }
+}
+
+/// [`on`] for a region that is a pane, whose header reads `pane`.
+pub fn on_pane<C: BorrowMut<App>, E: IntoElement>(
+    theme: &Theme,
+    pane: PaneFrame,
+    cx: &mut C,
+    build: impl FnOnce(&Theme, &mut C) -> E,
+) -> OnSurface {
+    let child = scoped(*theme, Some(&pane), cx, |cx| build(theme, cx).into_any_element());
+    OnSurface { theme: *theme, pane: Some(pane), child }
 }
 
 /// See [`on`]. It takes no room of its own: the child lays out as if it
 /// stood here.
 pub struct OnSurface {
     theme: Theme,
+    pane: Option<PaneFrame>,
     child: AnyElement,
 }
 
@@ -246,7 +284,7 @@ impl Element for OnSurface {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        (scoped(self.theme, cx, |cx| self.child.request_layout(window, cx)), ())
+        (scoped(self.theme, self.pane.as_ref(), cx, |cx| self.child.request_layout(window, cx)), ())
     }
 
     fn prepaint(
@@ -258,7 +296,7 @@ impl Element for OnSurface {
         window: &mut Window,
         cx: &mut App,
     ) {
-        scoped(self.theme, cx, |cx| {
+        scoped(self.theme, self.pane.as_ref(), cx, |cx| {
             self.child.prepaint(window, cx);
         });
     }
@@ -273,7 +311,7 @@ impl Element for OnSurface {
         window: &mut Window,
         cx: &mut App,
     ) {
-        scoped(self.theme, cx, |cx| self.child.paint(window, cx));
+        scoped(self.theme, self.pane.as_ref(), cx, |cx| self.child.paint(window, cx));
     }
 }
 
@@ -353,7 +391,7 @@ impl Palette {
             selection: self.thinned(self.selection, |p| p.canvas, canvas),
             background_active: self.thinned(
                 self.background_active,
-                |p| Rgba { rgb: p.toolbar.over(p.canvas.rgb), a: 0xff },
+                |p| p.canvas,
                 canvas,
             ),
             ..self
