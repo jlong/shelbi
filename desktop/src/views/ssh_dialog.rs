@@ -320,7 +320,7 @@ impl SshDialogView {
                 let mark = spinner::spinner_sized("ssh-dialog-spinner", theme.muted, 16.0);
                 parts.push(self.message(view, mark, theme));
                 if let Some(link) = view.link() {
-                    parts.push(well(format!("{ID}-link"), link, theme));
+                    parts.push(well(format!("{ID}-link"), link.as_str(), theme));
                 }
             }
             Phase::Failed(_) => {

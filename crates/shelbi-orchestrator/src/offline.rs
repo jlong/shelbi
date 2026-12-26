@@ -91,7 +91,7 @@ fn refuse_if_waiting(project: &Project, workspace: &WorkspaceSpec, task: &str) -
     link.map_or(Ok(()), |link| Err(approval_refusal(&link, workspace, task)))
 }
 
-fn approval_refusal(link: &str, workspace: &WorkspaceSpec, task: &str) -> Error {
+fn approval_refusal(link: &ssh::ApprovalLink, workspace: &WorkspaceSpec, task: &str) -> Error {
     let (needs, name) = (ssh::needs_approval(&workspace.machine), &workspace.name);
     // The link goes last, so that nothing after it reads as part of it.
     Error::MachineOffline(format!(
@@ -119,7 +119,7 @@ pub fn check_before_start(
     let machine = &workspace.machine;
     say(&format!("{machine} looks offline ({}). Trying it anyway…", says_who(&offline)));
     remote_session::try_host(&host).map_err(|failure| {
-        if let Some(link) = failure.line.as_deref().and_then(ssh::approval_in) {
+        if let Some(link) = &failure.approval {
             return approval_refusal(link, workspace, task);
         }
         let why = match (failure.part, &failure.line) {
@@ -144,7 +144,7 @@ pub fn explain_launch_failure(
     let ssh = error.contains("exit status: 255").then(|| classify_failure(Some(255), ssh_said(error)));
     let failure = ssh
         .filter(|f| f.part == FailedPart::Ssh)
-        .map(|f| Failure { part: tailnet::FailedPart::Ssh, line: f.line });
+        .map(|f| Failure { part: tailnet::FailedPart::Ssh, line: f.line, approval: None });
     let machine = &workspace.machine;
     match tailnet::host_state(&host_of(project, workspace)?, failure)? {
         MachineState::Offline(offline) => Some(format!(

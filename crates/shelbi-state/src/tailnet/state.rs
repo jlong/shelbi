@@ -8,7 +8,7 @@ use chrono::{DateTime, Datelike, Local, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::MachineOffline;
 
-use super::ssh::{approval_in, needs_approval};
+use super::ssh::{needs_approval, ApprovalLink};
 use super::{PeerState, TailnetFile, TailnetHost, CLOCK_NUDGE};
 
 /// How long an answer counts. Longer than [`super::STAMP_EVERY`], so a link in
@@ -90,6 +90,9 @@ pub struct Failure {
     /// The last thing it said, when it said anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
+    /// Tailscale holds the sign-in until someone approves it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalLink>,
 }
 
 /// A machine Tailscale says is offline.
@@ -158,7 +161,7 @@ impl Unreachable {
             let called = host.split('.').next().unwrap_or(host);
             return Some(format!("{name} is now called {called} on your tailnet. Change its SSH host to {host}."));
         }
-        if let Some(link) = self.failure.line.as_deref().and_then(approval_in) {
+        if let Some(link) = &self.failure.approval {
             return Some(format!("{}: {link}", needs_approval(name)));
         }
         let what = match self.failure.part {

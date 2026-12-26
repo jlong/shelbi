@@ -19,6 +19,7 @@ use super::machine_tests::{far_key, machines, open_far_in, reg, restored_on, sta
 use super::remote_tests::reach;
 use super::window_tests::{draw, frame, open_at, read, shown, tabs_of, tearoff_fixture, update, vcx, Fixture};
 use super::*;
+use crate::links::staged_approval;
 use crate::remote_fixture::{FarHost, HOST, PROJECT, USER};
 use boot_view::{MachineAction, MachineScreen, MachineScreenKind};
 
@@ -504,7 +505,7 @@ fn every_machine_screen_has_switch_to_this_mac(cx: &mut TestAppContext) {
         RemoteError::DaemonStopped { host: HOST.into() },
         RemoteError::AuthFailed { host: HOST.into(), reason: "Permission denied".into(), asked: true },
         RemoteError::HostKey { host: HOST.into() },
-        RemoteError::NeedsApproval { host: HOST.into(), link: "https://login.tailscale.com/a/123".into() },
+        RemoteError::NeedsApproval { host: HOST.into(), link: staged_approval("https://login.tailscale.com/a/123") },
         RemoteError::NoShelbi { host: HOST.into() },
         RemoteError::NoLongerNative { host: HOST.into(), message: "Shelbi on devbox is now 0.0.2.".into() },
     ];
@@ -516,6 +517,13 @@ fn every_machine_screen_has_switch_to_this_mac(cx: &mut TestAppContext) {
         assert!(s.action.is_some(), "{error:?}: {s:?}");
         assert!(drawn(cx, a, "machine-screen-local"), "{error:?}: Switch to This Mac");
         assert!(drawn(cx, a, "machine-screen-action"), "{error:?}: its action");
+    }
+    // Open Link opens Tailscale's page, and no other.
+    for (link, opens) in [("https://example.com/a/123", false), ("https://login.tailscale.com/a/123", true)] {
+        let error = RemoteError::NeedsApproval { host: HOST.into(), link: staged_approval(link) };
+        update(cx, a, |w, _, cx| w.set_machine_error(error, cx));
+        click(cx, a, "machine-screen-open-link");
+        assert_eq!(cx.opened_url().as_deref(), opens.then_some(link));
     }
     // And it takes the window home.
     let machines = machines(cx);

@@ -371,6 +371,11 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::MutexGuard;
 
+    /// `link`, as one to approve a sign-in at.
+    pub(crate) fn approve_at(link: &str) -> shelbi_state::tailnet::ssh::ApprovalLink {
+        shelbi_state::tailnet::ssh::ApprovalLink::read(link).expect("a link on Tailscale's login site")
+    }
+
     const VARS: [&str; 3] = ["SHELBI_HOME", "SHELBI_HUB_SOCK", "SHELBI_CONTROL_SOCK"];
 
     pub(crate) struct Sandbox {

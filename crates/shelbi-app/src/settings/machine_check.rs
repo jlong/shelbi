@@ -2033,7 +2033,7 @@ mod tests {
     }
 
     fn refused() -> Report {
-        let failure = Failure { part: shelbi_state::tailnet::FailedPart::Ssh, line: Some("Connection refused".into()) };
+        let failure = Failure { part: shelbi_state::tailnet::FailedPart::Ssh, line: Some("Connection refused".into()), approval: None };
         Report { failure: Some(failure), ..samples::unreachable() }
     }
 

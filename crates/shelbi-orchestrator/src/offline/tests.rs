@@ -16,8 +16,8 @@ use crate::remote_session::{set_test_seam, RelayHandle, RemoteSsh};
 struct Machine {
     /// What `ssh` printed as it failed; `None` for a machine that answers.
     down: Option<&'static str>,
-    /// What `ssh` printed instead of opening the shared connection.
-    not_ready: Option<String>,
+    /// Why the shared connection isn't open.
+    not_ready: Option<ConnectionFailure>,
     tries: AtomicUsize,
     others: AtomicUsize,
 }
@@ -27,7 +27,7 @@ impl Machine {
         Machine::install_with(down, None)
     }
 
-    fn install_with(down: Option<&'static str>, not_ready: Option<String>) -> Arc<Machine> {
+    fn install_with(down: Option<&'static str>, not_ready: Option<ConnectionFailure>) -> Arc<Machine> {
         let machine = Arc::new(Machine { down, not_ready, tries: AtomicUsize::new(0), others: AtomicUsize::new(0) });
         set_test_seam(Some(machine.clone()));
         machine
@@ -60,7 +60,7 @@ impl RemoteSsh for Machine {
     }
 
     fn ready(&self, _: &Host) -> std::result::Result<(), ConnectionFailure> {
-        self.not_ready.as_ref().map_or(Ok(()), |said| Err(classify_failure(Some(255), said)))
+        self.not_ready.clone().map_or(Ok(()), Err)
     }
 }
 
@@ -278,8 +278,10 @@ fn a_refused_dispatch_changes_nothing() {
 #[test]
 fn a_dispatch_needing_approval_changes_nothing() {
     let fixture = Fixture::new();
-    let link = "https://login.tailscale.com/a/123";
-    let machine = Machine::install_with(None, Some(ssh::approval_line(link)));
+    let link = ssh::ApprovalLink::read("https://login.tailscale.com/a/123").unwrap();
+    let waits = std::io::Error::from(shelbi_ssh::NeedsApproval(link.clone()));
+    let said = waits.to_string();
+    let machine = Machine::install_with(None, Some(waits.into()));
     let refused = format!(
         "devbox needs you to approve the sign-in on Tailscale, so delta can't start fix-login. \
          Nothing was changed. Approve it, then start it again: {link}"
@@ -293,11 +295,14 @@ fn a_dispatch_needing_approval_changes_nothing() {
     assert_eq!(fixture.everything(), before, "{loaded}");
     assert_eq!((machine.tries(), machine.others()), (0, 0));
 
-    // Any other trouble is for the launch to run into, as it always was.
-    let machine = Machine::install_with(None, Some(REFUSED.into()));
-    let error = fixture.start(None).0.unwrap_err().to_string();
-    assert!(!error.contains("Nothing was changed"), "{error}");
-    assert_eq!(machine.tries(), 0);
+    // Any other trouble is for the launch to run into, as it always was. So is
+    // a machine that prints the same words.
+    for printed in [REFUSED, &said] {
+        let machine = Machine::install_with(None, Some(classify_failure(Some(255), printed)));
+        let error = fixture.start(None).0.unwrap_err().to_string();
+        assert!(!error.contains("Nothing was changed"), "{error}");
+        assert_eq!(machine.tries(), 0);
+    }
 }
 
 #[test]

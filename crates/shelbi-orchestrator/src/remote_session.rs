@@ -262,7 +262,7 @@ impl RemoteSsh for SshSeam {
 
     fn answers(&self, host: &Host) -> std::result::Result<(), ConnectionFailure> {
         let out = shelbi_ssh::run_with_deadline(host, ["true"], TRY_DEADLINE)
-            .map_err(|e| classify_failure(None, &e.to_string()))?;
+            .map_err(ConnectionFailure::from)?;
         let code = out.status.code();
         match code {
             // The far side's own exit code: it ran.
@@ -275,7 +275,7 @@ impl RemoteSsh for SshSeam {
         match shelbi_ssh::not_ready(host, TRY_DEADLINE) {
             Ok(None) => Ok(()),
             Ok(Some(out)) => Err(classify_failure(out.status.code(), &String::from_utf8_lossy(&out.stderr))),
-            Err(e) => Err(classify_failure(None, &e.to_string())),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -650,9 +650,8 @@ pub fn try_host(host: &Host) -> std::result::Result<(), ConnectionFailure> {
 /// The link to approve before anything can be started on `host`, when Tailscale
 /// wants that. It opens the shared connection to find out, if it's down, and
 /// asks nothing of a machine that has no Tailscale SSH server.
-pub(crate) fn approval_link(host: &Host) -> Option<String> {
-    let failure = seam().ready(host).err()?;
-    Some(ssh::approval_in(&failure.line?)?.to_string())
+pub(crate) fn approval_link(host: &Host) -> Option<ssh::ApprovalLink> {
+    seam().ready(host).err()?.approval
 }
 
 /// Start a relay of its own on `host` and wait for its hello: whether Shelbi's

@@ -362,6 +362,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
+    use crate::launch::test_support::approve_at;
     use crate::launch::RemoteSession;
 
     #[derive(Default)]
@@ -550,7 +551,7 @@ mod tests {
             MachineError::Unreachable { retrying: false },
             MachineError::Offline(Offline { last_seen: None, expired: false }),
             MachineError::SignIn { asked: true },
-            MachineError::NeedsApproval { link: "https://login.tailscale.com/a/1".into() },
+            MachineError::NeedsApproval { link: approve_at("https://login.tailscale.com/a/1") },
             MachineError::HostKey,
             MachineError::NoShelbi,
             MachineError::NotNative { notice: "x".into() },

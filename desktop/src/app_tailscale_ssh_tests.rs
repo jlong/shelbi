@@ -21,6 +21,7 @@ use shelbi_app::settings::tailscale_ssh::Again;
 use super::smoke::Harness;
 use super::tailscale_tests::{config, general, saved};
 use super::*;
+use crate::links::staged_approval;
 use crate::elements::select::SelectEvent;
 use crate::platform::launch::StagedSsh;
 use crate::views::settings::SettingsView;
@@ -267,14 +268,16 @@ fn a_menu_pick_is_saved_and_a_refusal_shows(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_approval_opens_only_on_its_button(cx: &mut TestAppContext) {
-    let waits = Machine { approval: Some(LINK.into()), ..machine("devbox", Offers::Yes) };
+    let waits = Machine { approval: Some(staged_approval(LINK)), ..machine("devbox", Offers::Yes) };
     let mut t = rig(cx, vec![waits, machine("ohmacky", Offers::No)]);
     assert!(t.drawn("settings-tailscale-ssh-approve-n-devbox"));
+    assert_eq!(t.h.cx.opened_url(), None);
+    t.click("settings-tailscale-ssh-open-n-devbox");
+    assert_eq!(t.h.cx.opened_url().as_deref(), Some(LINK));
     t.ask("n-ohmacky", Turn::On);
-    let progress = Progress::NeedsApproval { link: LINK.into() };
+    let progress = Progress::NeedsApproval { link: staged_approval(LINK) };
     t.stage(Phase::Running { progress, cancelled: false });
     assert!(t.drawn("ssh-dialog-link"));
-    assert_eq!(t.h.cx.opened_url(), None);
     t.click("ssh-dialog-open-link");
     assert_eq!(t.h.cx.opened_url().as_deref(), Some(LINK));
 
@@ -286,6 +289,18 @@ fn the_approval_opens_only_on_its_button(cx: &mut TestAppContext) {
     assert!(t.dialog().is_none());
 }
 
+#[gpui::test]
+fn a_link_that_isnt_tailscales_never_opens(cx: &mut TestAppContext) {
+    let other = || staged_approval("https://login.tailscale.com.example.com/a/1");
+    let waits = Machine { approval: Some(other()), ..machine("devbox", Offers::Yes) };
+    let mut t = rig(cx, vec![waits, machine("ohmacky", Offers::No)]);
+    t.click("settings-tailscale-ssh-open-n-devbox");
+    t.ask("n-ohmacky", Turn::On);
+    t.stage(Phase::Running { progress: Progress::NeedsApproval { link: other() }, cancelled: false });
+    t.click("ssh-dialog-open-link");
+    assert_eq!(t.h.cx.opened_url(), None);
+}
+
 /// The link can come before the dialog first looks at what it runs. The keys
 /// go from the button that agreed to Cancel all the same.
 #[gpui::test]
@@ -293,7 +308,7 @@ fn the_keys_are_on_cancel_however_soon_the_link_comes(cx: &mut TestAppContext) {
     let mut t = rig(cx, vec![machine("ohmacky", Offers::No)]);
     t.ask("n-ohmacky", Turn::On);
     t.h.key("tab");
-    t.stage(Phase::Running { progress: Progress::NeedsApproval { link: LINK.into() }, cancelled: false });
+    t.stage(Phase::Running { progress: Progress::NeedsApproval { link: staged_approval(LINK) }, cancelled: false });
     t.h.key("tab enter");
     assert_eq!(t.h.cx.opened_url().as_deref(), Some(LINK), "{:?}", t.dialog().unwrap().phase);
 }

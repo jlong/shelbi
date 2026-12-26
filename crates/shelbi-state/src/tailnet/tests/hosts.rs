@@ -238,7 +238,7 @@ fn a_renamed_peer_is_named_in_the_error() {
     assert!(file.hosts.values().all(|h| h.renamed_to.is_none()));
 
     let renamed = status("renamed");
-    let failure = || Some(Failure { part: FailedPart::Ssh, line: Some("Could not resolve hostname mac2".into()) });
+    let failure = || Some(Failure { part: FailedPart::Ssh, line: Some("Could not resolve hostname mac2".into()), approval: None });
     let says = |routes: &Routes, host: &str| {
         let file = TailnetFile::after(None, &renamed, routes.clone(), at("15:00:20"), Duration::ZERO);
         match machine_state(Some(&file), host, failure(), at("15:00:21")) {

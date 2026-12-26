@@ -47,8 +47,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use shelbi_ssh::failure::tailscale_line;
-use shelbi_ssh::{connection_opts, has_tailscale_server, AT_INFO};
-use shelbi_state::tailnet::ssh::{approval_in, in_force, wrong_tailnet_key};
+use shelbi_ssh::{approval_of, connection_opts, has_tailscale_server, AT_INFO};
+use shelbi_state::tailnet::ssh::{in_force, wrong_tailnet_key};
 
 use super::remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
 use super::setup::SetupKind;
@@ -492,6 +492,7 @@ impl SshTransport for OpenSsh {
 /// Before anything on the shared connection to `host`: with Tailscale's SSH
 /// server there, make sure the connection is up
 /// ([`shelbi_ssh::open_shared`] says why). `Some` is `ssh`'s failure to open it.
+/// One that waits for an approval is an error ([`transport_error`] reads it).
 /// Every other host's connection is opened by the first step.
 pub(super) fn not_ready(host: &str, auth: &SshAuth, deadline: Duration) -> std::io::Result<Option<SshOutput>> {
     let control_path = remote_control_path().filter(|_| has_tailscale_server(host));
@@ -507,7 +508,7 @@ pub(super) fn not_ready(host: &str, auth: &SshAuth, deadline: Duration) -> std::
     let argv = step_command(host, "true", auth, Some(&control_path));
     let mut open = shelbi_core::platform::command(&argv[0]);
     open.args(AT_INFO).args(&argv[1..]);
-    let out = shelbi_ssh::open_shared(host, open, auth.askpass(), deadline.min(STEP_DEADLINE))?;
+    let out = shelbi_ssh::open_shared(host, open, auth.askpass(), deadline.min(STEP_DEADLINE), &is_up)?;
     Ok((out.status.code() == Some(SSH_CONNECTION_LOST)).then(|| SshOutput {
         code: out.status.code(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -897,9 +898,6 @@ pub fn classify_ssh_failure(host: &str, out: &SshOutput) -> Option<RemoteError> 
     let text = out.stderr.to_ascii_lowercase();
     let reason = || last_line(&out.stderr).unwrap_or("ssh exited without saying why").to_string();
     let host_s = host.to_string();
-    if let Some(link) = out.stderr.lines().find_map(approval_in) {
-        return Some(RemoteError::NeedsApproval { host: host_s, link: link.to_string() });
-    }
     if let Some(refusal) = tailscale_line(&out.stderr).filter(|_| out.code == Some(SSH_CONNECTION_LOST)) {
         return Some(RemoteError::Failed(format!("Couldn't sign in to {host}: {refusal}.")));
     }
@@ -923,9 +921,13 @@ pub fn classify_ssh_failure(host: &str, out: &SshOutput) -> Option<RemoteError> 
     None
 }
 
-/// A transport that couldn't run `ssh`: the host is unreachable, unless ssh
-/// isn't supported here at all (a Windows hub), which no retry fixes.
-fn transport_error(host: &str, e: &std::io::Error) -> RemoteError {
+/// A transport that got no answer: the host is unreachable, unless its sign-in
+/// waits for an approval, or ssh isn't supported here at all (a Windows hub),
+/// which no retry fixes.
+pub(super) fn transport_error(host: &str, e: &std::io::Error) -> RemoteError {
+    if let Some(link) = approval_of(e) {
+        return RemoteError::NeedsApproval { host: host.to_string(), link: link.clone() };
+    }
     if e.kind() == std::io::ErrorKind::Unsupported {
         return RemoteError::Failed(e.to_string());
     }
@@ -1003,7 +1005,7 @@ fn last_line(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::test_support::Sandbox;
+    use crate::launch::test_support::{approve_at, Sandbox};
     use std::sync::Mutex;
 
     /// A scripted transport: each host answers a fixed [`SshOutput`] (or an
@@ -1524,11 +1526,11 @@ mod tests {
 
     #[test]
     fn what_tailscale_says_about_a_sign_in_has_its_own_errors() {
-        use shelbi_state::tailnet::ssh::{approval_line, set_connection, Connection};
+        use shelbi_state::tailnet::ssh::{set_connection, Connection};
         let _home = Sandbox::new("ssh");
-        let link = "https://login.tailscale.com/a/123";
-        let error = classify_ssh_failure("jlong@devbox", &failed(255, &approval_line(link))).unwrap();
-        assert_eq!(error, RemoteError::NeedsApproval { host: "jlong@devbox".into(), link: link.into() });
+        let link = approve_at("https://login.tailscale.com/a/123");
+        let error = transport_error("jlong@devbox", &shelbi_ssh::NeedsApproval(link.clone()).into());
+        assert_eq!(error, RemoteError::NeedsApproval { host: "jlong@devbox".into(), link: link.clone() });
         assert_eq!(error.to_string(), format!("devbox needs you to approve the sign-in on Tailscale: {link}"));
         let refusal = "tailscale: tailnet policy does not permit you to SSH as user \"jlong\"";
         let said = classify_ssh_failure("devbox", &failed(255, &format!("{refusal}\nConnection closed by 100.64.0.3\n")));
@@ -1539,6 +1541,16 @@ mod tests {
         assert!(matches!(wrong(), RemoteError::HostKey { .. }));
         set_connection("devbox", &Connection::Tailscale { host_name: "devbox.ts.net".into() }, false).unwrap();
         assert!(wrong().to_string().contains("isn't the one Tailscale has for it"), "{}", wrong());
+    }
+
+    #[test]
+    fn what_a_machine_prints_is_never_an_approval() {
+        let _home = Sandbox::new("ssh");
+        let said = "approve the sign-in on Tailscale: https://login.tailscale.com/a/123";
+        for code in [1, 255] {
+            let error = classify_ssh_failure("devbox", &failed(code, said));
+            assert!(!matches!(error, Some(RemoteError::NeedsApproval { .. })), "{code}: {error:?}");
+        }
     }
 
     fn asking() -> SshAuth {

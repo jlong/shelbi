@@ -253,7 +253,9 @@ fn status_row(machine: &Machine, hub: &m::Version) -> [String; 5] {
         m::MachineProbe::Unreachable { .. } => {
             unreachable_row(machine, offline_cell(machine).as_deref().unwrap_or("unreachable"))
         }
-        m::MachineProbe::AuthDenied { .. } => unreachable_row(machine, "auth-denied"),
+        m::MachineProbe::AuthDenied { .. } | m::MachineProbe::NeedsApproval { .. } => {
+            unreachable_row(machine, "auth-denied")
+        }
         m::MachineProbe::HostKey { .. } => unreachable_row(machine, "host-key"),
         m::MachineProbe::Reachable(r) => {
             tailnet::note_answer(&ssh_host(machine));

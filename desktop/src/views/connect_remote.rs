@@ -436,7 +436,7 @@ impl ConnectDialog {
     /// Open Link: the page the sign-in is approved on.
     fn open_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, link)) = self.flow.approval() {
-            cx.open_url(link);
+            crate::links::open_approval(link, cx);
         }
         // Afresh, for one that was given up on.
         self.approval = None;

@@ -390,7 +390,7 @@ impl OccupiedKind {
 /// What a failed probe of `machine` means: offline if Tailscale says so by now,
 /// else unreachable for `reason`, which also says when Tailscale has it online.
 fn probe_failed(machine: &shelbi_core::Machine, reason: String) -> OccupiedKind {
-    let failure = Failure { part: FailedPart::Shelbi, line: None };
+    let failure = Failure { part: FailedPart::Shelbi, line: None, approval: None };
     match tailnet::host_state(&machine.host(), Some(failure)) {
         Some(MachineState::Offline(offline)) => OccupiedKind::Offline(machine.name.clone(), offline),
         Some(MachineState::Unreachable(it)) if it.online => {

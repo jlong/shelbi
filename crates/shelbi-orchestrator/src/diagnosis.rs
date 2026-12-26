@@ -79,9 +79,8 @@ fn ping(host: &str, name: &str, failure: &Failure, again: bool) -> Option<String
 /// Whether SSH got through and then waited for someone to sign in, as Tailscale
 /// SSH does when its policy asks for a check ("To authenticate, visit: …").
 pub fn waits_for_sign_in(failure: &Failure) -> bool {
-    failure.line.as_ref().is_some_and(|line| {
-        tailnet::ssh::approval_in(line).is_some() || line.to_ascii_lowercase().contains("authenticat")
-    })
+    let says_so = |line: &String| line.to_ascii_lowercase().contains("authenticat");
+    failure.approval.is_some() || failure.line.as_ref().is_some_and(says_so)
 }
 
 #[cfg(test)]

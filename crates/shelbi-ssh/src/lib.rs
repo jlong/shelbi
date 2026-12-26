@@ -14,9 +14,11 @@ use std::time::Duration;
 
 use shelbi_core::child_output::{self, Drain, Feed, GRACE};
 use shelbi_core::Host;
-use shelbi_state::tailnet::ssh::{set_approval, in_force, Connection};
+use shelbi_state::tailnet::ssh::{in_force, set_approval, ApprovalLink, Connection};
 
-pub use tailscale::{connection_opts, has_tailscale_server, hears_tailscale, open_shared, opts_for, AT_INFO};
+pub use tailscale::{
+    approval_of, connection_opts, has_tailscale_server, hears_tailscale, open_shared, opts_for, NeedsApproval, AT_INFO,
+};
 
 pub mod askpass;
 pub mod failure;
@@ -599,7 +601,7 @@ pub enum SignInError {
     /// The host couldn't be reached, or didn't answer in time.
     Unreachable(String),
     /// Tailscale wants someone to open this link and approve the sign-in.
-    NeedsApproval(String),
+    NeedsApproval(ApprovalLink),
 }
 
 /// Sign in to `host` for a connection the **user** started (opening a remote
@@ -632,11 +634,15 @@ pub fn sign_in(
     // The dialog names the host it is signing in to.
     let askpass = askpass.map(|a| a.clone().with_host(hostname.as_str()));
     let out = if has_tailscale_server(hostname) {
-        open_shared(hostname, opening(hostname, askpass.is_some()), askpass.as_ref(), deadline)
+        let is_up = || master_alive(hostname);
+        open_shared(hostname, opening(hostname, askpass.is_some()), askpass.as_ref(), deadline, &is_up)
     } else {
         askpass::run_until(&mut opening(hostname, askpass.is_some()), askpass.as_ref(), deadline)
     };
-    classify_sign_in(&out.map_err(|e| SignInError::Unreachable(e.to_string()))?)
+    classify_sign_in(&out.map_err(|e| match approval_of(&e) {
+        Some(link) => SignInError::NeedsApproval(link.clone()),
+        None => SignInError::Unreachable(e.to_string()),
+    })?)
 }
 
 /// The command that opens the shared connection to `hostname`: `ssh` running
@@ -653,7 +659,8 @@ fn opening(hostname: &str, interactive: bool) -> Command {
 /// Before a command that shares the connection to `host`: with Tailscale's SSH
 /// server there, make sure the connection is up, within `deadline`
 /// ([`open_shared`] says why). `Some` is `ssh`'s failure to open it, which is
-/// then the command's own. Every other machine's connection is opened by the
+/// then the command's own. One that waits for an approval is an error
+/// ([`approval_of`]). Every other machine's connection is opened by the
 /// first command that needs it.
 pub fn not_ready(host: &Host, deadline: Duration) -> std::io::Result<Option<Output>> {
     let Host::Ssh { host: hostname } = host else { return Ok(None) };
@@ -676,7 +683,9 @@ pub fn not_ready(host: &Host, deadline: Duration) -> std::io::Result<Option<Outp
     if is_open() {
         return Ok(None);
     }
-    let out = open_shared(hostname, opening(hostname, false), None, deadline.min(SIGN_IN_DEADLINE))?;
+    let out = open_shared(hostname, opening(hostname, false), None, deadline.min(SIGN_IN_DEADLINE), &|| {
+        master_alive(hostname)
+    })?;
     Ok((out.status.code() == Some(255)).then_some(out))
 }
 
@@ -725,9 +734,6 @@ fn classify_sign_in(out: &Output) -> Result<(), SignInError> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if let Some(link) = stderr.lines().find_map(shelbi_state::tailnet::ssh::approval_in) {
-        return Err(SignInError::NeedsApproval(link.to_string()));
-    }
     if let Some(refusal) = failure::tailscale_line(&stderr) {
         return Err(SignInError::Auth(refusal));
     }
@@ -1482,7 +1488,7 @@ fn open_master(hostname: &str, args: Vec<String>) -> std::io::Result<Output> {
             cmd.args(AT_INFO);
         }
         cmd.args(args);
-        return open_shared(hostname, cmd, None, SIGN_IN_DEADLINE);
+        return open_shared(hostname, cmd, None, SIGN_IN_DEADLINE, &|| master_alive(hostname));
     }
     cmd.args(args);
     tracing::debug!(?cmd, host = %hostname, "ssh::open_master");

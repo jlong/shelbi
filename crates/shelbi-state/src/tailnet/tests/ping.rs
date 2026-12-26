@@ -12,7 +12,7 @@ fn text(name: &str) -> String {
 }
 
 fn ssh_said(line: &str) -> Failure {
-    Failure { part: FailedPart::Ssh, line: Some(line.into()) }
+    Failure { part: FailedPart::Ssh, line: Some(line.into()), approval: None }
 }
 
 fn explained(printed: &str, line: &str) -> Option<String> {
@@ -101,7 +101,7 @@ fn no_line_says_the_network_is_fine() {
 fn only_ssh_that_didnt_connect_is_worth_a_ping() {
     assert!(ssh_said(REFUSED).is_worth_a_ping() && ssh_said(TIMED_OUT).is_worth_a_ping());
     for part in [FailedPart::SignIn, FailedPart::Shelbi] {
-        let failure = Failure { part, line: Some(TIMED_OUT.into()) };
+        let failure = Failure { part, line: Some(TIMED_OUT.into()), approval: None };
         assert!(!failure.is_worth_a_ping());
         assert_eq!(Pong::NoReply.explain("devbox", &failure), None);
     }
@@ -109,7 +109,7 @@ fn only_ssh_that_didnt_connect_is_worth_a_ping() {
     for line in ["Connection reset by peer", "Could not resolve hostname devbox: nodename nor servname provided"] {
         assert!(!ssh_said(line).is_worth_a_ping(), "{line}");
     }
-    assert!(!Failure { part: FailedPart::Ssh, line: None }.is_worth_a_ping());
+    assert!(!Failure { part: FailedPart::Ssh, line: None, approval: None }.is_worth_a_ping());
 }
 
 impl Home {
@@ -277,7 +277,7 @@ fn the_last_ping_is_shown_while_it_counts() {
     assert_eq!(line(), None);
     ping("100.64.0.3", false);
     assert!(line().unwrap().starts_with("Tailscale reaches devbox directly (7 ms)"));
-    assert_eq!(last_diagnosis("100.64.0.3", "devbox", &Failure { part: FailedPart::Shelbi, line: None }), None);
+    assert_eq!(last_diagnosis("100.64.0.3", "devbox", &Failure { part: FailedPart::Shelbi, line: None, approval: None }), None);
     // It answered since.
     std::thread::sleep(Duration::from_millis(5));
     note_answer("100.64.0.3");

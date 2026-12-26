@@ -86,7 +86,7 @@ impl Connections {
         let now = ssh::needing_approval();
         for (host, link) in &now {
             if !self.waiting.contains(host) {
-                tell_projects(host, |work| MachineEvent::NeedsApproval { link: link.clone(), work: work() });
+                tell_projects(host, |work| MachineEvent::NeedsApproval { link: link.to_string(), work: work() });
             }
         }
         self.waiting = now.into_keys().collect();

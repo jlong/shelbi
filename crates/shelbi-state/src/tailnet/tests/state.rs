@@ -10,7 +10,7 @@ fn file_with(host: TailnetHost) -> TailnetFile {
 }
 
 fn refused(part: FailedPart) -> Failure {
-    Failure { part, line: Some("Connection refused".into()) }
+    Failure { part, line: Some("Connection refused".into()), approval: None }
 }
 
 /// What `state` is, without its details.
@@ -104,9 +104,9 @@ fn online_and_refused_blames_ssh() {
         other => panic!("{other:?}"),
     };
     assert_eq!(says(refused(FailedPart::Ssh)), "devbox is online, but SSH didn't connect: Connection refused");
-    let relay = Failure { part: FailedPart::Shelbi, line: Some("shelbi: command not found".into()) };
+    let relay = Failure { part: FailedPart::Shelbi, line: Some("shelbi: command not found".into()), approval: None };
     assert_eq!(says(relay), "devbox is online, but Shelbi's connection didn't start: shelbi: command not found");
-    assert_eq!(says(Failure { part: FailedPart::Ssh, line: None }), "devbox is online, but SSH didn't connect");
+    assert_eq!(says(Failure { part: FailedPart::Ssh, line: None, approval: None }), "devbox is online, but SSH didn't connect");
 }
 
 /// In this home's file `devbox` is offline, last seen 5 seconds after it last

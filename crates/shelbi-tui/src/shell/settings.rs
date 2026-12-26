@@ -103,6 +103,7 @@ use shelbi_app::settings::orchestrator::{self as orch, OrchestratorForm};
 use shelbi_app::settings::workflows::{Committed, Edit, Target};
 use shelbi_core::{AwarenessMode, NavView};
 use shelbi_app::{EditTarget, Effect};
+use shelbi_state::tailnet::ssh::ApprovalLink;
 use shelbi_state::keymap::{DisplayStyle, Key, Keymaps, SidebarAction};
 use shelbi_app::settings::theme_gallery;
 use shelbi_app::theme::{Appearance, ClientTheme, ThemePreference};
@@ -473,7 +474,7 @@ enum Does {
     /// asks about turning it on there. By [`tailscale_ssh::Machine::id`].
     SshMachine(String),
     /// Open the link to approve the sign-in to a machine.
-    SshLink(String),
+    SshLink(ApprovalLink),
     /// Open a file in the editor.
     EditFile(PathBuf),
     /// One of the Orchestrator page's event delivery radio options (Enter
@@ -2339,7 +2340,9 @@ impl SettingsShell {
                 }
                 SettingsAction::Stay
             }
-            Does::SshLink(link) => SettingsAction::OpenUrl(link),
+            Does::SshLink(link) => {
+                link.to_open().map_or(SettingsAction::Stay, |link| SettingsAction::OpenUrl(link.into()))
+            }
             Does::EditFile(path) => SettingsAction::EditFile(path),
             Does::Awareness(mode) => {
                 let next = self.orchestrator.choose(mode);
@@ -5684,17 +5687,17 @@ mod tests {
     #[test]
     fn the_dialog_shows_the_approval_and_closing_settings_undoes_the_change() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
-        let link = "https://login.tailscale.com/a/123".to_string();
+        let link = ApprovalLink::read("https://login.tailscale.com/a/123").unwrap();
         fake.waits(&[Progress::Changing, Progress::NeedsApproval { link: link.clone() }]);
         press(&mut s, KeyCode::Enter);
         press(&mut s, KeyCode::Tab);
         press(&mut s, KeyCode::Enter);
         ssh_until(&mut s, |v| v.link().is_some());
         let text = screen(&mut s, 120, 60);
-        assert!(text.contains(&link) && text.contains("Shelbi waits up to"), "{text}");
+        assert!(text.contains(link.as_str()) && text.contains("Shelbi waits up to"), "{text}");
         // The link opens only when the user says so.
         press(&mut s, KeyCode::Tab);
-        assert_eq!(press(&mut s, KeyCode::Enter), SettingsAction::OpenUrl(link));
+        assert_eq!(press(&mut s, KeyCode::Enter), SettingsAction::OpenUrl(link.to_string()));
         assert_eq!(fake.calls(), ["turn on ohmacky"]);
         s.close();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -5710,7 +5713,7 @@ mod tests {
     #[test]
     fn the_keys_are_on_cancel_however_soon_the_link_comes() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
-        let link = "https://login.tailscale.com/a/123".to_string();
+        let link = ApprovalLink::read("https://login.tailscale.com/a/123").unwrap();
         fake.waits(&[Progress::Changing, Progress::NeedsApproval { link: link.clone() }]);
         press(&mut s, KeyCode::Enter);
         press(&mut s, KeyCode::Tab);
@@ -5723,7 +5726,7 @@ mod tests {
         assert!(s.poll_ssh(), "its first look");
         press(&mut s, KeyCode::Tab);
         let pressed = press(&mut s, KeyCode::Enter);
-        assert_eq!(pressed, SettingsAction::OpenUrl(link), "{:?}", s.ssh_layer.view().unwrap().phase);
+        assert_eq!(pressed, SettingsAction::OpenUrl(link.to_string()), "{:?}", s.ssh_layer.view().unwrap().phase);
     }
 
     #[test]
@@ -5815,7 +5818,7 @@ mod tests {
     #[test]
     fn tailscale_ssh_reads_in_light() {
         let ohmacky = ssh_machine("ohmacky", Offers::No);
-        let link = "https://login.tailscale.com/a/1234567890".to_string();
+        let link = ApprovalLink::read("https://login.tailscale.com/a/1234567890").unwrap();
         let approval = Phase::Running { progress: Progress::NeedsApproval { link }, cancelled: false };
         for (name, phase) in [
             ("table", None),

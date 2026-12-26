@@ -13,11 +13,11 @@
 //! the usual `LogLevel`. A command that opened the connection itself would hang
 //! there for half an hour.
 
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use shelbi_core::Host;
-use shelbi_state::tailnet::ssh::{self, Approval, Connection};
+use shelbi_state::tailnet::ssh::{self, Approval, ApprovalLink, Connection};
 
 use crate::askpass::{Askpass, AskingClock, PromptWatch};
 use crate::failure::{self, StderrTail};
@@ -80,24 +80,56 @@ fn level_is_ours() -> bool {
     std::env::var("SHELBI_SSH_LOG_LEVEL").map_or(true, |level| level.trim().is_empty())
 }
 
-/// Open the shared connection to `host` by running `open`: an `ssh` that runs
-/// `true` there and leaves the connection up. It gets `deadline`, not counting
-/// the time one of `askpass`'s dialogs is open.
+/// Tailscale holds the sign-in until someone opens this link and approves it.
 ///
-/// When Tailscale wants the sign-in approved, this returns at once with a
-/// failure that says so ([`ssh::approval_line`]), and the `ssh` stays: it
-/// becomes the shared connection once someone approves. Until then nothing
-/// dials again, in any process, since that would only make another link.
+/// Commands return it as the error inside their [`std::io::Error`], where
+/// [`approval_of`] finds it. It is never read back from what `ssh` printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsApproval(pub ApprovalLink);
+
+impl std::fmt::Display for NeedsApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "approve the sign-in on Tailscale: {}", self.0)
+    }
+}
+
+impl std::error::Error for NeedsApproval {}
+
+impl From<NeedsApproval> for std::io::Error {
+    fn from(needs: NeedsApproval) -> Self {
+        std::io::Error::other(needs)
+    }
+}
+
+/// The link to approve, when that is what `e` is about.
+pub fn approval_of(e: &std::io::Error) -> Option<&ApprovalLink> {
+    e.get_ref()?.downcast_ref::<NeedsApproval>().map(|needs| &needs.0)
+}
+
+/// How long an `ssh` that seems to wait for an approval is watched before it's
+/// believed.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// Open the shared connection to `host` by running `open`: an `ssh` that runs
+/// `true` there and leaves the connection up. `is_up` asks whether it is
+/// (`ssh -O check`). It gets `deadline`, not counting the time one of
+/// `askpass`'s dialogs is open.
+///
+/// When Tailscale wants the sign-in approved, this fails at once with
+/// [`NeedsApproval`], and the `ssh` stays: it becomes the shared connection once
+/// someone approves. Until then nothing dials again, in any process, since that
+/// would only make another link.
 pub fn open_shared(
     host: &str,
     mut open: Command,
     askpass: Option<&Askpass>,
     deadline: Duration,
+    is_up: &dyn Fn() -> bool,
 ) -> std::io::Result<Output> {
     // Unsupported on a Windows hub.
     crate::ssh_supported()?;
     if let Some(approval) = ssh::waiting_approval(host) {
-        return Ok(needs_approval(&approval.link));
+        return Err(NeedsApproval(approval.link).into());
     }
     let mut watch = askpass.and_then(|askpass| {
         askpass.apply(&mut open);
@@ -112,6 +144,8 @@ pub fn open_shared(
     let mut child = open.spawn()?;
     let said = StderrTail::follow(child.stderr.take().expect("stderr was piped"));
     let mut clock = AskingClock::start(watch.as_mut());
+    // The last word looked at as a link, and whether the sign-in is over.
+    let (mut looked_at, mut signed_in) = (None, false);
     loop {
         if let Some(status) = child.try_wait()? {
             // The connection it leaves behind doesn't hold the pipe.
@@ -122,16 +156,33 @@ pub fn open_shared(
             let stderr = failure::without_chatter(&said.text()).into_bytes();
             return Ok(Output { status, stdout: Vec::new(), stderr });
         }
-        if let Some(link) = failure::approval_link(&said.text()) {
-            ssh::set_approval(host, Some(Approval::now(&link, child.id())));
-            // Someone has to collect it, or it looks alive after it ended.
-            let host = host.to_string();
-            std::thread::spawn(move || {
-                if child.wait().is_ok_and(|status| status.code() != Some(SSH_FAILED)) {
-                    ssh::set_approval(&host, None);
+        let asked = if signed_in { None } else { failure::asked_link(&said.text()) };
+        if asked.is_some() && asked != looked_at {
+            // `ssh` listens for others on the connection from the moment it's
+            // signed in, before anything runs on the machine. So while nobody
+            // can share it, what was printed came with the sign-in. An `ssh`
+            // that just lost its connection can't be shared either, but ends.
+            signed_in = is_up();
+            if !signed_in {
+                std::thread::sleep(SETTLE);
+                if child.try_wait()?.is_some() {
+                    continue;
                 }
-            });
-            return Ok(needs_approval(&link));
+                signed_in = is_up();
+            }
+            let link = asked.as_deref().filter(|_| !signed_in).and_then(ApprovalLink::read);
+            looked_at = asked;
+            if let Some(link) = link {
+                ssh::set_approval(host, Some(Approval::now(&link, child.id())));
+                // Someone has to collect it, or it looks alive after it ended.
+                let host = host.to_string();
+                std::thread::spawn(move || {
+                    if child.wait().is_ok_and(|status| status.code() != Some(SSH_FAILED)) {
+                        ssh::set_approval(&host, None);
+                    }
+                });
+                return Err(NeedsApproval(link).into());
+            }
         }
         if clock.expired(deadline) {
             let _ = child.kill();
@@ -145,29 +196,6 @@ pub fn open_shared(
 
 /// The exit code `ssh` uses for its own failures.
 const SSH_FAILED: i32 = 255;
-
-/// The failure of an `ssh` that waits for `link`, for everything that reads
-/// `ssh`'s failures.
-fn needs_approval(link: &str) -> Output {
-    Output {
-        status: ssh_failed(),
-        stdout: Vec::new(),
-        stderr: format!("{}\n", ssh::approval_line(link)).into_bytes(),
-    }
-}
-
-/// An exit status of [`SSH_FAILED`].
-#[cfg(unix)]
-fn ssh_failed() -> ExitStatus {
-    use std::os::unix::process::ExitStatusExt;
-    ExitStatus::from_raw(SSH_FAILED << 8)
-}
-
-#[cfg(windows)]
-fn ssh_failed() -> ExitStatus {
-    use std::os::windows::process::ExitStatusExt;
-    ExitStatus::from_raw(SSH_FAILED as u32)
-}
 
 #[cfg(test)]
 mod tests {

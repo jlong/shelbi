@@ -16,6 +16,7 @@ use shelbi_app::launch::setup::{DaemonRefresh, FakeInstaller};
 use shelbi_app::launch::{FakeDaemon, FakeRemote, LocalProject, RemoteError};
 
 use super::*;
+use crate::links::staged_approval;
 use crate::views::connect_remote::{test_links, test_services};
 use crate::views::remote_session::{Decided, HostLinks};
 
@@ -539,7 +540,7 @@ fn what_went_wrong_shows_under_the_host_until_an_edit(cx: &mut TestAppContext) {
 fn a_sign_in_waiting_for_tailscale_goes_on_once_its_approved(cx: &mut TestAppContext) {
     let _home = Home::new("dialog-approval", &[]);
     let link = "https://login.tailscale.com/a/1";
-    let waits = RemoteError::NeedsApproval { host: "devbox".into(), link: link.into() };
+    let waits = RemoteError::NeedsApproval { host: "devbox".into(), link: staged_approval(link) };
     let remote = Arc::new(FakeRemote::new().with_failing_host("devbox", waits));
     let mut r = rig(cx, Vec::new(), remote.clone(), RecentRemotes::none(), FakeDaemon::new());
     r.ask_for("devbox");
@@ -562,7 +563,7 @@ fn a_sign_in_waiting_for_tailscale_goes_on_once_its_approved(cx: &mut TestAppCon
     assert_eq!(r.connected(), [("shelbi".to_string(), None)]);
 
     // Another host typed meanwhile: nothing goes on by itself.
-    remote.set_failing("devbox", RemoteError::NeedsApproval { host: "devbox".into(), link: link.into() });
+    remote.set_failing("devbox", RemoteError::NeedsApproval { host: "devbox".into(), link: staged_approval(link) });
     r.ask_for("devbox");
     r.keys("enter");
     r.type_host("mac2");
@@ -570,6 +571,18 @@ fn a_sign_in_waiting_for_tailscale_goes_on_once_its_approved(cx: &mut TestAppCon
     look(&mut r);
     assert_eq!(r.says(), (None, "Connect"));
     assert_eq!(r.connected().len(), 1);
+}
+
+#[gpui::test]
+fn open_link_opens_nothing_but_tailscales_page(cx: &mut TestAppContext) {
+    let _home = Home::new("dialog-approval-link", &[]);
+    let waits = RemoteError::NeedsApproval { host: "devbox".into(), link: staged_approval("https://example.com/a/1") };
+    let remote = Arc::new(FakeRemote::new().with_failing_host("devbox", waits));
+    let mut r = rig(cx, Vec::new(), remote, RecentRemotes::none(), FakeDaemon::new());
+    r.ask_for("devbox");
+    r.keys("enter");
+    r.click("connect-connect");
+    assert_eq!(cx.opened_url(), None);
 }
 
 #[gpui::test]

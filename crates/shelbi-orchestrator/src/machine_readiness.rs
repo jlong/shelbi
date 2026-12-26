@@ -39,7 +39,8 @@ use shelbi_app::settings::machine_check::{
 use shelbi_core::{shell_escape, Host};
 use shelbi_ssh::failure::classify_failure;
 use shelbi_state::machine_state::{self, MachineRecord};
-use shelbi_state::tailnet::{ssh, FailedPart, Failure};
+use shelbi_state::tailnet::ssh::{self, ApprovalLink};
+use shelbi_state::tailnet::{FailedPart, Failure};
 
 use crate::diagnosis;
 use crate::machine::{
@@ -88,6 +89,8 @@ pub enum Readiness {
     TimedOut { detail: String },
     /// SSH connected but refused to log in (keys, agent, user).
     AuthDenied { detail: String },
+    /// Tailscale holds the sign-in until someone approves it at `link`.
+    NeedsApproval { link: ApprovalLink },
     /// SSH refused the host's key (unknown under `BatchMode`, or changed).
     HostKey { detail: String },
     /// The check was cancelled before it answered.
@@ -247,7 +250,11 @@ impl Readiness {
                 m::tailnet_failure(&classify_failure(Some(255), said))
             }
             // The shared connection can be what hung, so a plain `ssh` says.
-            Readiness::TimedOut { detail } => Failure { part: FailedPart::Shelbi, line: Some(detail.clone()) },
+            Readiness::TimedOut { detail } => Failure {
+                part: FailedPart::Shelbi,
+                line: Some(detail.clone()),
+                approval: None,
+            },
             _ => return None,
         };
         let is_settled = failure.part == FailedPart::SignIn || diagnosis::waits_for_sign_in(&failure);
@@ -296,6 +303,7 @@ impl Readiness {
                     )
                 })
             }
+            Readiness::NeedsApproval { link } => m::approval_message(host, link),
             Readiness::HostKey { detail } => format!(
                 "SSH doesn’t trust {host}’s host key: {detail}. Run `ssh {host}` in a terminal to \
                  verify the key (or fix its entry in ~/.ssh/known_hosts), then test again."
@@ -706,12 +714,14 @@ pub fn check(exec: &dyn RemoteExec, hub: &Version, target: &ReadinessTarget) -> 
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Readiness::TimedOut {
             detail: first_nonempty_line(&e.to_string()),
         },
-        Err(e) => Readiness::Unreachable {
-            detail: first_nonempty_line(&e.to_string()),
+        Err(e) => match shelbi_ssh::approval_of(&e) {
+            Some(link) => Readiness::NeedsApproval { link: link.clone() },
+            None => Readiness::Unreachable { detail: first_nonempty_line(&e.to_string()) },
         },
         Ok(out) => match m::classify_probe_failure(&out) {
             Some(MachineProbe::Unreachable { detail }) => Readiness::Unreachable { detail },
             Some(MachineProbe::AuthDenied { detail }) => Readiness::AuthDenied { detail },
+            Some(MachineProbe::NeedsApproval { link }) => Readiness::NeedsApproval { link },
             Some(MachineProbe::HostKey { detail }) => Readiness::HostKey { detail },
             Some(MachineProbe::Reachable(_)) | None => {
                 Readiness::Reached(Box::new(parse_readiness_output(&out.stdout, hub)))
@@ -813,7 +823,7 @@ pub fn report(readiness: &Readiness, target: &ReadinessTarget) -> Report {
             Reach::TimedOut,
             &format!("No answer in {}s", READINESS_DEADLINE.as_secs()),
         ),
-        Readiness::AuthDenied { .. } => unreached(Reach::AuthDenied, "Login refused"),
+        Readiness::AuthDenied { .. } | Readiness::NeedsApproval { .. } => unreached(Reach::AuthDenied, "Login refused"),
         Readiness::HostKey { .. } => unreached(Reach::HostKey, "Host key not trusted"),
         Readiness::Cancelled => Report::cancelled(),
         Readiness::Reached(r) => reached_report(readiness, r, host, target.work_dir.trim()),
@@ -1689,10 +1699,11 @@ mod tests {
              user \"me\". Your tailnet policy has to allow it. Then test again."
         );
         assert_eq!(setup, check.replace("test again", "try again"));
-        let link = "https://login.tailscale.com/a/1";
-        let (check, setup) = says(ssh::approval_line(link));
-        assert_eq!(check, format!("devbox needs you to approve the sign-in on Tailscale: {link}"));
-        assert_eq!(setup, check);
+        let link = ApprovalLink::read("https://login.tailscale.com/a/1").unwrap();
+        let waits = format!("devbox needs you to approve the sign-in on Tailscale: {link}");
+        let check = Readiness::NeedsApproval { link: link.clone() }.failure_message("devbox", "devbox");
+        assert_eq!(check.unwrap(), waits);
+        assert_eq!(SetupError::NeedsApproval(link).failure_message("devbox", "devbox"), waits);
     }
 
     /// Its file isn't the one the user could fix a key in.
@@ -2210,6 +2221,7 @@ mod tests {
             Readiness::Unreachable { detail: detail("ssh: Could not resolve hostname devbox: nodename") },
             Readiness::AuthDenied { detail: detail("Permission denied (publickey).") },
             Readiness::HostKey { detail: detail("Host key verification failed.") },
+            Readiness::NeedsApproval { link: ApprovalLink::read("https://login.tailscale.com/a/1").unwrap() },
             Readiness::TimedOut { detail: detail("… stderr before kill: To authenticate, visit: https://example.com") },
             Readiness::Cancelled,
             Remote::default().check(),

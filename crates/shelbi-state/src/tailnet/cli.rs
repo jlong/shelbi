@@ -208,6 +208,13 @@ pub(super) fn serves_ssh(cli: &Path) -> Option<bool> {
     serde_json::from_slice::<serde_json::Value>(&prefs).ok()?["RunSSH"].as_bool()
 }
 
+/// The control server this machine signed in to, as its preferences have it.
+pub(super) fn control_server(cli: &Path) -> Option<String> {
+    let prefs = run(cli, &["debug", "prefs"], DEADLINE, OUTPUT_CAP).ok()?;
+    let prefs: serde_json::Value = serde_json::from_slice(&prefs).ok()?;
+    prefs["ControlURL"].as_str().map(str::to_string)
+}
+
 /// `tailscale set --ssh`, or `--ssh=false`. The error is everything it said.
 ///
 /// With `accept_risk` it also does what cuts off the caller's own connection.

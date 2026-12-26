@@ -254,7 +254,7 @@ fn unreachable_becomes_offline_when_the_peer_drops() {
     let mut poll = watching("online");
     assert!(poll.reading("online").is_empty());
     // It died, and Tailscale hasn't noticed: a failed attempt says why.
-    let failure = || Some(Failure { part: FailedPart::Ssh, line: Some("Connection timed out".into()) });
+    let failure = || Some(Failure { part: FailedPart::Ssh, line: Some("Connection timed out".into()), approval: None });
     let state = |poll: &FakePoll| {
         tailnet::machine_state(poll.tailnet.file.as_deref(), "devbox", failure(), poll.tailnet.now())
     };

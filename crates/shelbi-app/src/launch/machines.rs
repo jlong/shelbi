@@ -64,6 +64,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
+use shelbi_state::tailnet::ssh::ApprovalLink;
 use shelbi_state::tailnet::Offline;
 
 use super::remote::RemoteError;
@@ -234,7 +235,7 @@ pub enum MachineError {
     /// was refused or cancelled, so nothing asks again until Sign In.
     SignIn { asked: bool },
     /// Tailscale holds the sign-in until someone opens this link.
-    NeedsApproval { link: String },
+    NeedsApproval { link: ApprovalLink },
     /// SSH doesn't trust the host's key.
     HostKey,
     /// The host has no Shelbi.
@@ -830,6 +831,7 @@ impl MachineNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::test_support::approve_at;
 
     fn host(h: &str) -> MachineId {
         MachineId::Host(h.into())
@@ -850,7 +852,7 @@ mod tests {
             unreachable(),
             RemoteError::AuthFailed { host: h(), reason: "Permission denied".into(), asked: true },
             RemoteError::AuthFailed { host: h(), reason: "Permission denied".into(), asked: false },
-            RemoteError::NeedsApproval { host: h(), link: "https://login.tailscale.com/a/1".into() },
+            RemoteError::NeedsApproval { host: h(), link: approve_at("https://login.tailscale.com/a/1") },
             RemoteError::HostKey { host: h() },
             RemoteError::NoShelbi { host: h() },
             RemoteError::VersionMismatch { host: h(), local: "0.13.0".into(), remote: "0.12.1".into(), update: false },
@@ -881,7 +883,7 @@ mod tests {
             MachineError::Unreachable { retrying: false },
             MachineError::SignIn { asked: true },
             MachineError::SignIn { asked: false },
-            MachineError::NeedsApproval { link: "https://login.tailscale.com/a/1".into() },
+            MachineError::NeedsApproval { link: approve_at("https://login.tailscale.com/a/1") },
             MachineError::HostKey,
             MachineError::NoShelbi,
             MachineError::NotNative {
@@ -999,7 +1001,7 @@ mod tests {
         let clock = ManualClock::new();
         let mut life = up(&clock);
         assert!(life.lost(clock.now()));
-        let link = "https://login.tailscale.com/a/123".to_string();
+        let link = approve_at("https://login.tailscale.com/a/123");
         let error = RemoteError::NeedsApproval { host: "devbox".into(), link: link.clone() };
         retry_fails(&mut life, &clock, &error);
         assert_eq!(life.status(), &MachineStatus::Error(MachineError::NeedsApproval { link }));

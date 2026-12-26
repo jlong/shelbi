@@ -159,7 +159,7 @@ pub fn read_machines_input(project_name: &str) -> anyhow::Result<MachinesInput> 
 fn notice(machine: &shelbi_core::Machine) -> Option<String> {
     let shelbi_core::Host::Ssh { host } = machine.host() else { return None };
     if let Some(approval) = ssh::waiting_approval(&host) {
-        return Some(shelbi_app::view::approval_notice(&approval.link));
+        return Some(shelbi_app::view::approval_notice(approval.link.as_str()));
     }
     let is_cut_off = ssh::machines().get(&host).is_some_and(|m| m.cut_off);
     is_cut_off.then(|| shelbi_app::view::CUT_OFF_NOTICE.to_string())

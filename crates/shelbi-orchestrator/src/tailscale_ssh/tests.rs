@@ -274,7 +274,7 @@ fn a_peer_that_stops_offering_uses_plain_ssh() {
     assert!(!is_cut_off());
     assert_eq!(notice(), None);
 
-    let link = "https://login.tailscale.com/a/123";
+    let link = &ssh::ApprovalLink::read("https://login.tailscale.com/a/123").unwrap();
     ssh::set_approval("devbox", Some(ssh::Approval::now(link, std::process::id())));
     assert_eq!(notice().unwrap(), format!("Needs approval. Approve the sign-in on Tailscale: {link}"));
 }

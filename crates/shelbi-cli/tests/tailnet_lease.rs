@@ -401,7 +401,7 @@ fn a_pending_approval_holds_the_undo() {
         let turned = turn_with(&world.timing(), HOST, HOST, Turn::On, &hear, &AtomicBool::new(false));
         let links = links.into_inner().unwrap();
         assert_eq!(links.len(), 1, "one link is told once");
-        assert_eq!(links[0].0, LINK);
+        assert_eq!(links[0].0.to_open(), Some(LINK));
         assert!(links[0].1.elapsed() >= waited);
         turned
     });

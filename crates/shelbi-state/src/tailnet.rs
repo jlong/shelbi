@@ -143,6 +143,10 @@ pub struct TailnetFile {
     /// one while Tailscale doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<String>,
+    /// The tailnet's own control server, once a link to approve a sign-in on
+    /// it was asked about ([`ssh::ApprovalLink::read`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_server: Option<String>,
     /// This machine.
     #[serde(rename = "self", default, skip_serializing_if = "Option::is_none")]
     pub me: Option<Me>,
@@ -295,13 +299,16 @@ impl TailnetFile {
         };
         let mine = status.me.as_ref().map(|me| me.id.as_str());
         let trusted = status.is_trusted();
+        let tailnet = status.tailnet.clone().or_else(|| prev?.tailnet.clone());
         TailnetFile {
             version: VERSION,
             checked_at: now,
             every_secs: every.as_secs(),
             backend: status.backend,
             failures: 0,
-            tailnet: status.tailnet.clone().or_else(|| prev?.tailnet.clone()),
+            // Another tailnet can have another one.
+            control_server: prev.filter(|f| f.tailnet == tailnet).and_then(|f| f.control_server.clone()),
+            tailnet,
             me: status.me.as_ref().map(|me| Me { name: me.name().to_string(), online: trusted }),
             peers: status
                 .peers
@@ -367,6 +374,7 @@ impl TailnetFile {
             backend: Backend::Failing,
             failures,
             tailnet: prev.and_then(|f| f.tailnet.clone()),
+            control_server: prev.and_then(|f| f.control_server.clone()),
             me: None,
             peers: Vec::new(),
             hosts,
@@ -794,6 +802,14 @@ pub fn status_now() -> Option<Status> {
     let cli = is_enabled().then(find_cli)??;
     let status = read_status(&cli).map_err(|why| tracing::debug!("no Tailscale right now: {why}"));
     status.ok().filter(Status::is_trusted)
+}
+
+/// The control server of this machine's tailnet, unless asking would start
+/// Tailscale. `None` too with the setting off. Blocks for as long as
+/// `tailscale` runs.
+fn control_server_now() -> Option<String> {
+    let cli = is_enabled().then(find_cli)??;
+    cli::is_up(&cli).then(|| cli::control_server(&cli))?
 }
 
 /// Ask Tailscale, unless asking would start it.

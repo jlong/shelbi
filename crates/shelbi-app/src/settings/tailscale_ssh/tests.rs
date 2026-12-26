@@ -167,7 +167,7 @@ fn offline_own_server_no_longer_and_waiting() {
     tailnet.add("devbox", "devbox", true, json!({ "approval": approval }));
     let row = tailnet.row("devbox", &[]);
     assert_eq!(row.says(), "Yes · needs you to approve the sign-in");
-    assert_eq!(row.approval.as_deref(), Some("https://login.tailscale.com/a/1"));
+    assert_eq!(row.approval, ApprovalLink::read("https://login.tailscale.com/a/1"));
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn nothing_runs_without_consent() {
 #[test]
 fn it_turns_on_after_an_approval_whose_link_only_a_press_opens() {
     let fake = FakeSsh::default();
-    let link = "https://login.tailscale.com/a/123".to_string();
+    let link = ApprovalLink::read("https://login.tailscale.com/a/123").unwrap();
     fake.waits(&[Progress::Checking, Progress::Changing, Progress::NeedsApproval { link: link.clone() }]);
     let mut d = ask(Turn::On, fake, FakeInstaller::default());
     assert_eq!(d.dialog.press(Press::Confirm), Pressed::Stay);
@@ -288,7 +288,7 @@ fn it_turns_on_after_an_approval_whose_link_only_a_press_opens() {
     assert!(view.message().unwrap().starts_with("ohmacky needs you to approve the sign-in on Tailscale"));
     assert_eq!(d.labels(), ["Cancel", "Open Link"]);
     assert_eq!(d.dialog.press(Press::Confirm), Pressed::Stay, "it runs already");
-    assert_eq!(d.dialog.press(Press::OpenLink), Pressed::Open(link));
+    assert_eq!(d.dialog.press(Press::OpenLink), Pressed::Open(link.to_string()));
 
     // Cancel undoes it, and says how that ended.
     assert_eq!(d.dialog.press(Press::Cancel), Pressed::Stay);
@@ -407,7 +407,7 @@ fn the_keys_start_on_what_is_safe() {
 
     let running = |progress| View { phase: Phase::Running { progress, cancelled: false }, ..ask.clone() };
     // Open Link came while they were on Cancel.
-    let waits = running(Progress::NeedsApproval { link: "https://login.tailscale.com/a/1".into() });
+    let waits = running(Progress::NeedsApproval { link: ApprovalLink::read("https://login.tailscale.com/a/1").unwrap() });
     assert_eq!(waits.place_after(Place::Press(Press::Cancel)), Place::Press(Press::Cancel));
     assert_eq!(running(Progress::Changing).place_after(Place::Press(Press::Confirm)), Place::Press(Press::Cancel));
     // It came before the client looked, so they were still on the button that

@@ -44,7 +44,8 @@ use std::time::Duration;
 use chrono::Utc;
 use shelbi_core::Host;
 use shelbi_ssh::failure::{classify_failure, tailscale_line, ConnectionFailure, FailedPart};
-use shelbi_state::tailnet::{self, ssh, MachineState};
+use shelbi_state::tailnet::ssh::{self, ApprovalLink};
+use shelbi_state::tailnet::{self, MachineState};
 use shelbi_state::machine_state::{MachineRecord, SOURCE_PATH, SOURCE_SHELBI_BIN};
 
 // ===========================================================================
@@ -637,6 +638,8 @@ pub enum MachineProbe {
     /// SSH connected but authentication/authorization was refused (locked-down
     /// host). Distinct from Unreachable so the message can point at access.
     AuthDenied { detail: String },
+    /// Tailscale holds the sign-in until someone approves it at `link`.
+    NeedsApproval { link: ApprovalLink },
     /// SSH refused the host's key: unknown to `known_hosts` under
     /// `BatchMode`, or changed since it was recorded. Neither unreachable nor
     /// an auth refusal: the fix is verifying the key, by hand.
@@ -805,7 +808,7 @@ pub fn classify_probe_failure(out: &ExecOutput) -> Option<MachineProbe> {
         return None;
     }
     // Its SSH server answered, whatever `ssh` says about the connection after.
-    if let Some(detail) = turned_down_by_tailscale(&out.stderr).filter(|_| out.code == Some(255)) {
+    if let Some(detail) = tailscale_line(&out.stderr).filter(|_| out.code == Some(255)) {
         return Some(MachineProbe::AuthDenied { detail });
     }
     let text = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
@@ -830,19 +833,14 @@ pub fn classify_probe_failure(out: &ExecOutput) -> Option<MachineProbe> {
     None
 }
 
-/// What Tailscale's own SSH server said when it didn't let a sign-in through:
-/// its refusal, or the approval it waits for ([`ssh::approval_line`]).
-fn turned_down_by_tailscale(stderr: &str) -> Option<String> {
-    let link = stderr.lines().find_map(ssh::approval_in);
-    link.map(ssh::approval_line).or_else(|| tailscale_line(stderr))
+/// What to do when Tailscale waits for someone to approve the sign-in.
+pub(crate) fn approval_message(host: &str, link: &ApprovalLink) -> String {
+    format!("{}: {link}", ssh::needs_approval(host))
 }
 
-/// What to do when `detail` is [`turned_down_by_tailscale`]'s, as no SSH key
-/// helps then. `again` is how the sentence about trying again starts.
+/// What to do when `detail` is Tailscale's own refusal ([`tailscale_line`]), as
+/// no SSH key helps then. `again` is how the sentence about trying again starts.
 pub(crate) fn tailscale_message(host: &str, detail: &str, again: &str) -> Option<String> {
-    if let Some(link) = ssh::approval_in(detail) {
-        return Some(format!("{}: {link}", ssh::needs_approval(host)));
-    }
     let why = detail.strip_prefix("tailscale:")?.trim().trim_end_matches('.');
     Some(format!(
         "SSH reached {host}, but Tailscale refused the sign-in: {why}. Your tailnet policy has to allow it. {again}"
@@ -870,8 +868,9 @@ fn last_nonempty_line(s: &str) -> String {
 /// (timeout) becomes [`MachineProbe::Unreachable`].
 pub fn probe_machine(exec: &dyn RemoteExec, hub: &Version) -> MachineProbe {
     match exec.run_script(&probe_script()) {
-        Err(e) => MachineProbe::Unreachable {
-            detail: e.to_string(),
+        Err(e) => match shelbi_ssh::approval_of(&e) {
+            Some(link) => MachineProbe::NeedsApproval { link: link.clone() },
+            None => MachineProbe::Unreachable { detail: e.to_string() },
         },
         Ok(out) => {
             if let Some(failure) = classify_probe_failure(&out) {
@@ -946,6 +945,7 @@ pub fn tailnet_failure(failure: &ConnectionFailure) -> tailnet::Failure {
             FailedPart::Shelbi => tailnet::FailedPart::Shelbi,
         },
         line: failure.line.clone(),
+        approval: failure.approval.clone(),
     }
 }
 
@@ -975,10 +975,12 @@ pub fn try_ssh(exec: &dyn RemoteExec) -> Result<(), ConnectionFailure> {
         // The transport itself failed or timed out (an unreachable host, or a
         // Tailscale-SSH wedge the deadline killed): unreachable, IO error as the
         // reason.
+        Err(e) if shelbi_ssh::approval_of(&e).is_some() => Err(e.into()),
         Err(e) => Err(ConnectionFailure {
             part: FailedPart::Ssh,
             code: None,
             line: Some(first_nonempty_line(&e.to_string())),
+            approval: None,
         }),
         Ok(out) if out.success() => Ok(()),
         // `ssh`'s last line, the same one a dead relay reports. Any failure
@@ -1123,6 +1125,7 @@ pub enum SetupAction {
 pub enum SetupError {
     Unreachable(String),
     AuthDenied(String),
+    NeedsApproval(ApprovalLink),
     HostKey(String),
     UnsupportedPlatform(PlatformError),
     ReadOnlyHome(String),
@@ -1198,6 +1201,7 @@ impl SetupError {
                     why(d)
                 )
             }),
+            SetupError::NeedsApproval(link) => approval_message(host, link),
             SetupError::HostKey(d) => format!(
                 "SSH doesn’t trust {host}’s host key{}. Verify it with `ssh` in a terminal, then try again.",
                 why(d)
@@ -1248,6 +1252,7 @@ impl SetupError {
             self,
             SetupError::Unreachable(_)
                 | SetupError::AuthDenied(_)
+                | SetupError::NeedsApproval(_)
                 | SetupError::HostKey(_)
                 | SetupError::UnsupportedPlatform(_)
                 | SetupError::NoRelease
@@ -1546,6 +1551,7 @@ pub fn setup_watched(
     let reachable = match probe_machine(exec, hub) {
         MachineProbe::Unreachable { detail } => return Err(SetupError::Unreachable(detail)),
         MachineProbe::AuthDenied { detail } => return Err(SetupError::AuthDenied(detail)),
+        MachineProbe::NeedsApproval { link } => return Err(SetupError::NeedsApproval(link)),
         MachineProbe::HostKey { detail } => return Err(SetupError::HostKey(detail)),
         MachineProbe::Reachable(r) => r,
     };
@@ -1860,13 +1866,16 @@ mod tests {
         // Tailscale's server turned the sign-in down, so the machine is there.
         let refusal = "tailscale: tailnet policy does not permit you to SSH as user \"me\"";
         let closed = format!("{refusal}\r\nConnection closed by 100.64.0.3 port 22\r\n");
-        let approve = ssh::approval_line("https://login.tailscale.com/a/1");
-        for (said, want) in [(closed.as_str(), refusal), (approve.as_str(), approve.as_str())] {
-            let Some(MachineProbe::AuthDenied { detail }) = classify_probe_failure(&out(255, "", said)) else {
-                panic!("{said}")
-            };
-            assert_eq!(detail, want);
-        }
+        let Some(MachineProbe::AuthDenied { detail }) = classify_probe_failure(&out(255, "", &closed)) else { panic!() };
+        assert_eq!(detail, refusal);
+        // What a machine prints is never an approval. Shelbi's own error is.
+        let link = ApprovalLink::read("https://login.tailscale.com/a/1").unwrap();
+        let needs = shelbi_ssh::NeedsApproval(link.clone());
+        let said = classify_probe_failure(&out(255, "", &needs.to_string()));
+        assert!(matches!(said, Some(MachineProbe::Unreachable { .. })), "{said:?}");
+        let waits = FakeExec::new(vec![Err(needs.into())]);
+        let MachineProbe::NeedsApproval { link: found } = probe_machine(&waits, &hub_version()) else { panic!() };
+        assert_eq!(found, link);
         // The box of `@`s around a changed key isn't the reason.
         let changed = "@@@@@@@@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n@@@@@@@@@@@\n\
                        Host key verification failed.";
