@@ -292,6 +292,10 @@ impl TrackerSection {
                     .detail(e.clone()),
             );
         }
+        if let Some((title, detail)) = self.board.list.older_filters_note() {
+            section = section
+                .child(ui::callout("board-rules-older-filters", CalloutTone::Warning, title, theme).detail(detail));
+        }
         if !rows.is_empty() {
             section = section.child(card);
         }

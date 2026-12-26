@@ -524,11 +524,11 @@ impl LinearChoice {
         self.logging_in() || self.preflighting()
     }
 
-    /// Carry the board rules saved meanwhile (Settings' Board rules) into the
+    /// Carry the board saved meanwhile (Settings' Board rules) into the
     /// connection as picked, so saving the picked connection doesn't write
-    /// the old rules back.
-    pub fn keep_rules(&mut self, rules: &[shelbi_core::matching::BoardRule]) {
-        self.connection.rules = rules.to_vec();
+    /// the old rules back, or the older filters those rules replaced.
+    pub fn keep_board(&mut self, saved: &LinearConnection) {
+        self.connection = LinearConnection { team: self.connection.team.clone(), ..saved.clone() };
     }
 
     /// The connection as written, after a Connect: its rules replace the

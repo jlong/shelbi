@@ -222,30 +222,21 @@ pub fn validate_tracker_rules(
         .filter_map(|(k, v)| v.map(|v| format!("`linear.{k}: {v}`")))
         .collect();
         if !legacy.is_empty() {
-            if linear.rules.is_empty() {
-                out.push(RuleDiagnostic::new(
-                    "rules.legacy-filters",
-                    DiagnosticLevel::Hint,
-                    None,
-                    format!(
-                        "{} {} the older Linear filter form; it becomes the rule `{}`",
-                        legacy.join(", "),
-                        if legacy.len() == 1 { "is" } else { "are" },
-                        super::LEGACY_LINEAR_RULE_NAME
-                    ),
-                ));
+            // Hints: both forms work, and only an edit to the rules rewrites
+            // them (Shelbi 0.17 and earlier read the filters and not rules).
+            let (is, them, they_narrow) = if legacy.len() == 1 {
+                ("is an older Linear filter, which still works", "it", "it narrows")
             } else {
-                out.push(RuleDiagnostic::new(
-                    "rules.legacy-and-rules",
-                    DiagnosticLevel::Error,
-                    None,
-                    format!(
-                        "`linear.rules` is set together with {}; move the filter into a rule \
-                         (until then it narrows every include rule)",
-                        legacy.join(", ")
-                    ),
-                ));
-            }
+                ("are older Linear filters, which still work", "them", "they narrow")
+            };
+            let (code, reads) = if linear.rules.is_empty() {
+                let rule = super::LEGACY_LINEAR_RULE_NAME;
+                ("rules.legacy-filters", format!("the board reads {them} as the rule `{rule}`"))
+            } else {
+                ("rules.legacy-and-rules", format!("beside `linear.rules`, {they_narrow} every include rule"))
+            };
+            let message = format!("{} {is}; {reads}", legacy.join(", "));
+            out.push(RuleDiagnostic::new(code, DiagnosticLevel::Hint, None, message));
         }
     }
     out

@@ -2828,6 +2828,31 @@ fn the_issues_page_adds_reorders_turns_off_and_deletes_board_rules(cx: &mut Test
 }
 
 #[gpui::test]
+fn the_older_linear_filters_show_as_a_rule_that_the_first_edit_saves(cx: &mut TestAppContext) {
+    let home = Home::with_project("issues-older-filters", "alpha");
+    let file = home.root.join("projects").join("alpha.yaml");
+    let yaml = std::fs::read_to_string(&file).unwrap();
+    let written =
+        format!("{yaml}issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n    label: shelbi\n    assignee: me\n");
+    std::fs::write(&file, &written).unwrap();
+    let mut s = Settings::open_issues(cx);
+    let page = s.issues();
+    let section = s.read(|_, cx| page.read(cx).tracker());
+    s.update(|_, _, cx| section.update(cx, |t, _| t.set_service(rules_service("alpha"))));
+
+    assert!(s.drawn("board-rules-older-filters") && s.drawn("board-rule-0-row") && !s.drawn("board-rule-1-row"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written, "opening the page writes nothing");
+
+    s.click("board-rule-0-toggle");
+    s.saved();
+    let linear = shelbi_state::load_project("alpha").unwrap().issue_tracker.linear.unwrap();
+    assert!(!linear.has_legacy_filters(), "{linear:?}");
+    assert_eq!((linear.rules.len(), linear.rules[0].enabled), (1, false));
+    assert!(!s.drawn("board-rules-older-filters"), "they're rules now");
+    assert!(s.drawn("board-rules-footnote"), "and the save says so");
+}
+
+#[gpui::test]
 fn the_issues_page_stacks_its_trackers_and_the_arrows_move_between_them(cx: &mut TestAppContext) {
     let _home = Home::with_project("issues-stacked", "alpha");
     let mut s = Settings::open_issues(cx);

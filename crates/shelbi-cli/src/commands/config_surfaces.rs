@@ -72,6 +72,8 @@ pub struct Location {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
+    /// Something to know, with nothing to change: the report stays clean.
+    Note,
     Warning,
     Error,
 }
@@ -86,8 +88,9 @@ pub struct LintReport {
 }
 
 impl LintReport {
+    /// No warnings and no errors (notes don't count).
     pub fn is_clean(&self) -> bool {
-        self.diagnostics.is_empty()
+        self.warnings == 0 && self.errors == 0
     }
 }
 
@@ -803,11 +806,8 @@ fn lint_inventory(
             &b.code,
         ))
     });
-    let warnings = diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Warning)
-        .count();
-    let errors = diagnostics.len() - warnings;
+    let count = |severity| diagnostics.iter().filter(|d| d.severity == severity).count();
+    let (warnings, errors) = (count(Severity::Warning), count(Severity::Error));
     Ok(LintReport {
         schema_version: INVENTORY_SCHEMA_VERSION,
         shelbi_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1618,13 +1618,16 @@ fn lint_board_rules(
     for finding in findings {
         let severity = match finding.level {
             DiagnosticLevel::Error => Severity::Error,
-            DiagnosticLevel::Warning | DiagnosticLevel::Hint => Severity::Warning,
+            DiagnosticLevel::Warning => Severity::Warning,
+            DiagnosticLevel::Hint => Severity::Note,
         };
+        // A hint is about the older Linear filters, not a rule.
+        let key = if finding.level == DiagnosticLevel::Hint { "linear" } else { "rules" };
         let location = finding
             .rule
             .as_deref()
             .and_then(|rule| locate_rule(text, rule))
-            .unwrap_or_else(|| locate_key(text, "rules"));
+            .unwrap_or_else(|| locate_key(text, key));
         out.push(diag(entry, severity, finding.code, finding.message, None, location));
     }
 }
@@ -1818,6 +1821,7 @@ pub fn render_human(report: &LintReport) -> String {
     let mut out = String::new();
     for diagnostic in &report.diagnostics {
         let severity = match diagnostic.severity {
+            Severity::Note => "note",
             Severity::Warning => "warning",
             Severity::Error => "error",
         };

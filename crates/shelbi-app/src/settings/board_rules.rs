@@ -90,6 +90,11 @@ pub mod copy {
     pub const PICK_VALUE: &str = "Add…";
     pub const TOO_DEEP: &str =
         "This rule nests groups deeper than the builder shows. Edit it as YAML to change its conditions.";
+    /// The note while a Linear project is on the older filters, and what the
+    /// save that turns them into rules says.
+    pub const OLDER_FILTERS: &str = "This board uses Linear filters from before board rules.";
+    pub const OLDER_FILTERS_SAVED: &str =
+        "The older Linear filters are now saved as board rules. Shelbi 0.17 and earlier don't read rules, so update Shelbi wherever this project file is shared.";
     pub const GRANT_TITLE: &str = "GitHub Projects need the read:project permission.";
     pub const GRANT_BODY: &str =
         "Shelbi's GitHub login can't read Projects yet, so the Project condition is hidden. Grant access runs `gh auth refresh -s read:project`; finish it in the terminal, then check again.";
@@ -273,6 +278,9 @@ pub struct BoardRulesList {
     counts_due: bool,
     /// The board's scope in words ("jlong/shelbi", "ENG").
     scope: String,
+    /// The rules shown are (or are narrowed by) Linear's older filters: the
+    /// first edit saves them as rules.
+    older_filters: bool,
 }
 
 impl BoardRulesList {
@@ -285,7 +293,7 @@ impl BoardRulesList {
                 None => (None, Vec::new(), String::new()),
             },
             IssueTrackerBackend::Linear => match &cfg.linear {
-                Some(l) => (Some(cfg.backend), l.rules.clone(), l.team.clone()),
+                Some(l) => (Some(cfg.backend), l.effective_rules(), l.team.clone()),
                 None => (None, Vec::new(), String::new()),
             },
             _ => (None, Vec::new(), String::new()),
@@ -293,6 +301,7 @@ impl BoardRulesList {
         let changed = backend != self.backend || rules != self.saved;
         self.backend = backend;
         self.scope = scope;
+        self.older_filters = cfg.has_legacy_filters();
         self.saved = rules.clone();
         if !self.saving {
             self.rules = rules;
@@ -335,6 +344,21 @@ impl BoardRulesList {
     /// The scope in words, for the empty list's line.
     pub fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// The note above the list while the project is on Linear's older filters:
+    /// its title ([`copy::OLDER_FILTERS`]) and what editing the rules means
+    /// for a Shelbi that doesn't read them.
+    pub fn older_filters_note(&self) -> Option<(&'static str, String)> {
+        self.older_filters.then(|| {
+            let detail = format!(
+                "They still work, and are shown here as rules. Changing the rules saves them that way. Shelbi 0.17 and \
+                 earlier don't read rules, so anyone still on those versions who shares this project file would then \
+                 see every open issue in {}.",
+                self.scope
+            );
+            (copy::OLDER_FILTERS, detail)
+        })
     }
 
     /// The line under an empty list (or one whose include rules are all
@@ -467,6 +491,8 @@ impl BoardRulesList {
             Ok(saved) => {
                 self.warnings = saved.warnings;
                 self.error = None;
+                // The filters went into the rules just written.
+                self.older_filters &= self.rules == self.saved;
                 self.saved = self.rules.clone();
                 self.counts_due = true;
             }

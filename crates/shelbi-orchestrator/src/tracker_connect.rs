@@ -536,9 +536,11 @@ pub fn apply_tracker_connection_with(
     // Linear's project / label / assignee filters are written as the one
     // board rule they mean (the user's decision U8): the same board, in the
     // form the rest of Shelbi reads. The preflight above checked them as given.
+    // A project already on the filters keeps them: Shelbi 0.17 and earlier
+    // read those and not rules, and only an edit to the rules changes that.
     let mut new = new;
     let mut resolved = resolved;
-    if let Some(conn) = new.linear.as_mut().filter(|c| c.has_legacy_filters()) {
+    if let Some(conn) = new.linear.as_mut().filter(|c| c.has_legacy_filters() && !current.has_legacy_filters()) {
         *conn = conn.with_filters_as_rules();
         if let Some(r) = resolved.as_mut() {
             // The rules hold those names now; the cache is the team's.
@@ -752,6 +754,21 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
         assert_eq!(done.statuses, StatusSync::NotNeeded);
         assert!(!std::fs::read_to_string(&file).unwrap().contains("issue_tracker"));
         assert!(!linear_client::filter_cache_path("app").unwrap().exists());
+    }
+
+    #[test]
+    fn saving_the_agent_rules_keeps_a_projects_older_linear_filters() {
+        let _home = crate::test_lock::isolated_home();
+        let linear = "  linear:\n    team: ENG # engineering\n    label: shelbi\n    assignee: me\n";
+        let file = register(&format!("issue_tracker:\n  backend: linear\n{linear}"));
+        let current = shelbi_state::load_project("app").unwrap().issue_tracker;
+        let rules = shelbi_core::AgentRules { require_review: true, assigned_only: true };
+        let req = ConnectTracker::new(TrackerChoice::from_config(&current), false).with_rules(rules);
+        apply_tracker_connection_with(&mut FakeEnv::default(), "app", &req).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(linear), "{text}");
+        let now = shelbi_state::load_project("app").unwrap().issue_tracker;
+        assert_eq!((now.agent_rules, now.linear), (rules, current.linear));
     }
 
     #[test]

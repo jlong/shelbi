@@ -1374,7 +1374,8 @@ fn legacy_lint_codes() {
     );
     let diags = both.rule_diagnostics(None, None);
     assert_eq!(codes(&diags), vec!["rules.legacy-and-rules"]);
-    assert_eq!(diags[0].level, DiagnosticLevel::Error);
+    assert_eq!(diags[0].level, DiagnosticLevel::Hint, "nothing to do about it");
+    assert!(diags[0].message.contains("narrows every include rule"), "{}", diags[0].message);
     assert!(tracker("backend: linear\nlinear:\n  team: ENG\n").rule_diagnostics(None, None).is_empty());
 }
 

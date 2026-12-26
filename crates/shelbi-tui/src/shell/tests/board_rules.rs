@@ -28,17 +28,18 @@ fn yaml() -> String {
 /// commented include rule, one exclude), its rules saved for real and
 /// counted over the fixture's issues; the keys in the page.
 fn rules_state() -> ShellState {
+    rules_state_on(
+        "issue_tracker:\n  backend: github\n  github:\n    repo: jlong/shelbi\n    rules:\n      \
+         # Mine, always.\n      - name: Mine\n        match: { assignee: me }\n      - name: Private\n        \
+         exclude: true\n        match: { label: private }\n",
+    )
+}
+
+/// [`rules_state`] on the `issue_tracker:` block given.
+fn rules_state_on(tracker: &str) -> ShellState {
     let file = shelbi_state::projects_dir().unwrap().join("proj.yaml");
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(
-        &file,
-        format!(
-            "{text}issue_tracker:\n  backend: github\n  github:\n    repo: jlong/shelbi\n    rules:\n      \
-             # Mine, always.\n      - name: Mine\n        match: {{ assignee: me }}\n      - name: Private\n        \
-             exclude: true\n        match: {{ label: private }}\n"
-        ),
-    )
-    .unwrap();
+    std::fs::write(&file, format!("{text}{tracker}")).unwrap();
     let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
     st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
     let base = recording_tracker(Arc::new(Mutex::new(Vec::new())));
@@ -259,5 +260,30 @@ fn the_rule_editor_edits_a_rule_and_esc_leaves_it_as_it_was() {
     assert_eq!(mine.workflow.as_deref(), Some("bugfix"));
     let text = yaml();
     assert!(text.contains("needs-triage") && text.contains("workflow: bugfix"), "{text}");
+    drop(home);
+}
+
+#[test]
+fn the_older_linear_filters_show_as_a_rule_that_the_first_edit_saves() {
+    let home = agents_home("board-rules-older");
+    let filters = "  linear:\n    team: ENG\n    label: shelbi\n    assignee: me\n";
+    let mut st = rules_state_on(&format!("issue_tracker:\n  backend: linear\n{filters}"));
+    let text = capture_screen(&mut st, "settings-board-rules-older");
+    for want in ["filters from before board rules", "Shelbi 0.17 and", "[x] Linear filters"] {
+        assert!(text.contains(want), "{want:?} on the page:\n{text}");
+    }
+    assert!(yaml().contains(filters), "opening the page writes nothing:\n{}", yaml());
+
+    cursor_to(&mut st, Item::Rule(0));
+    type_key(&mut st, ' ');
+    settle_save(&mut st, "the rule is off");
+    let linear = || shelbi_state::load_project("proj").unwrap().issue_tracker.linear.unwrap();
+    assert!(!linear().has_legacy_filters(), "{}", yaml());
+    assert_eq!(linear().rules.iter().map(|r| (r.name.as_str(), r.enabled)).collect::<Vec<_>>(), [("Linear filters", false)]);
+    settle_agents(&mut st, "the page reads the project again", |st| {
+        st.settings.issues().board().list().older_filters_note().is_none()
+    });
+    let text = capture_screen(&mut st, "settings-board-rules-older-saved");
+    assert!(!text.contains("filters from before board rules") && text.contains("now saved as board rules"), "{text}");
     drop(home);
 }
