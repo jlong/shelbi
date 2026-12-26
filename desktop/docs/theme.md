@@ -135,9 +135,11 @@ the sidebar, the Documentation tree and the side panels are not panes.
   into that room, as the Header component draws it.
 - **No fill**: the pane's background shows, so the card slides under it. A
   page that scrolls starts under the header, not behind it.
-- **The line** is `divider_strong`, on the focused pane only. It is drawn by
-  the share of the card that is on the pane (`Surfaces::lit`), so it comes and
-  goes with the slide.
+- **The line** is `Theme::header_line`, on the focused pane only: in Light the
+  window's background (`sidebar`), so it is the color of a pane without the
+  focus; in Dark `divider_strong`. On glass the Light one is the tint that
+  makes the canvas that color. It is drawn by the share of the card that is on
+  the pane (`Surfaces::lit`), so it comes and goes with the slide.
 - **At the left** the 20px icon in `icon` and the name in Base semibold, both
   the sidebar's; for an agent, the Ghost button at Small that opens Switch
   provider (a plain name where the provider can't be switched). A page adds

@@ -363,7 +363,8 @@ impl Theme {
     /// rather than on the canvas (the board's workflow badge on a card): the
     /// tint that paints `fill`'s solid color over `base`'s, at the window
     /// opacity. Both must be roles this theme tints over the canvas
-    /// ([`glass::OnGlass::TintOverCanvas`]). The role itself while opaque.
+    /// ([`glass::OnGlass::TintOverCanvas`]), or surfaces. The role itself
+    /// while opaque.
     pub fn fill_on(&self, fill: Hsla, base: Hsla) -> Hsla {
         if !self.translucent() {
             return fill;
@@ -372,6 +373,20 @@ impl Theme {
         let solid = |c: Hsla| glass::over(Hsla { a: c.a / self.opacity, ..c }, canvas);
         let tint = glass::unblend(solid(fill), solid(base));
         Hsla { a: tint.a * self.opacity, ..tint }
+    }
+
+    /// The line under the focused pane's header, once the highlight is at
+    /// rest there. In Light it is what a pane without the focus shows, the
+    /// window's background (`sidebar`), whatever the theme or contrast;
+    /// `divider_strong` is darker than that on a light canvas. On glass it is
+    /// the tint that makes the canvas that color ([`Theme::fill_on`]): a
+    /// second coat of the background would let less of the desktop through.
+    pub fn header_line(&self) -> Hsla {
+        if self.is_dark() {
+            self.divider_strong
+        } else {
+            self.fill_on(self.sidebar, self.canvas)
+        }
     }
 
     /// The window opacity the surfaces carry (1 is opaque).
