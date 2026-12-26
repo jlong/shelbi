@@ -10630,7 +10630,16 @@ impl Render for ShelbiWindow {
                 },
             ),
         };
-        window_controls::over(content, window_controls::Buttons::All, &theme, window)
+        // Every view that shows has rendered by the time this lays out: a
+        // Changelog that hasn't was left, and its videos stop.
+        let left = self.changelog.clone().filter(|c| c.read(cx).plays_video(cx)).map(|changelog| {
+            changelog.update(cx, |c, _| c.before_draw());
+            gpui::canvas(move |_, _, cx| changelog.update(cx, |c, cx| c.after_draw(cx)), |_, _, _, _| {})
+                .absolute()
+                .size_0()
+        });
+        let content = div().relative().size_full().child(content).children(left);
+        window_controls::over(content.into_any_element(), window_controls::Buttons::All, &theme, window)
     }
 }
 

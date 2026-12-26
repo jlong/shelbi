@@ -297,6 +297,97 @@ fn a_far_attachment_that_cant_be_copied_says_why(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_far_video_is_copied_when_its_clicked_then_plays(cx: &mut TestAppContext) {
+    use crate::views::changelog_video::tests::Fake;
+    setup(cx);
+    let far = FarHost::new("ffvid");
+    let body = "![Demo](assets/e/demo.mp4)";
+    let dir = entry("e", body);
+    let there = dir.join("assets/e/demo.mp4");
+    let file = dir.join("e.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let recorded = "attachments:\n  - path: assets/e/demo.mp4\n    name: demo.mp4\n    size: 2048\n";
+    std::fs::write(&file, text.replacen("attachments:\n", recorded, 1)).unwrap();
+    let handle = changelog(cx, &far);
+    let fake = Fake::default();
+    let page = read(cx, handle, |w, _| w.changelog.clone().unwrap());
+    page.update(cx, |p, cx| p.videos().update(cx, |v, _| v.set_reader(fake.reader(), true)));
+    let video = figure(body, "![");
+    let click = |cx: &mut TestAppContext, part: &str| {
+        let at = bounds(cx, handle, &format!("{video}{part}")).expect("drawn").center();
+        gpui::VisualTestContext::from_window(handle.into(), cx).simulate_click(at, gpui::Modifiers::none());
+    };
+
+    // Drawn, it's a card: nothing is copied.
+    assert!(bounds(cx, handle, "video-note: 2 KB").is_some());
+    linger(cx);
+    draw(cx, handle);
+    assert_eq!(asked(&far), 0);
+
+    // Its file is gone there: the card says so, and a click tries again.
+    click(cx, "-card");
+    settle(cx, "why it didn't come", |cx| {
+        bounds(cx, handle, "video-note: The file is missing on devbox").is_some()
+    });
+    std::fs::write(&there, "video").unwrap();
+    click(cx, "-card");
+    settle(cx, "it to play", |cx| bounds(cx, handle, &format!("{video}-playing")).is_some());
+    assert!(fake.tape("demo.mp4").running);
+
+    // It's here now: left and come back to, it's at rest in its place, and
+    // plays with nothing asked of its machine.
+    run(cx, handle, CommandKind::ShowView(View::Issues));
+    draw(cx, handle);
+    assert_eq!(fake.tape("demo.mp4").open, 0);
+    let before = asked(&far);
+    run(cx, handle, CommandKind::ShowView(View::Changelog));
+    settle(cx, "it at rest", |cx| bounds(cx, handle, &format!("{video}-rest")).is_some());
+    click(cx, "-video");
+    settle(cx, "it to play again", |cx| bounds(cx, handle, &format!("{video}-playing")).is_some());
+    assert_eq!(asked(&far), before);
+}
+
+#[gpui::test]
+fn a_far_video_that_arrives_after_the_page_was_left_doesnt_play(cx: &mut TestAppContext) {
+    use crate::views::changelog_video::tests::Fake;
+    setup(cx);
+    let far = FarHost::new("ffvidleft");
+    let body = "![Demo](assets/e/demo.mp4)";
+    let dir = entry("e", body);
+    std::fs::write(dir.join("assets/e/demo.mp4"), "video").unwrap();
+    let handle = changelog(cx, &far);
+    let fake = Fake::default();
+    let page = read(cx, handle, |w, _| w.changelog.clone().unwrap());
+    page.update(cx, |p, cx| p.videos().update(cx, |v, _| v.set_reader(fake.reader(), true)));
+    let video = figure(body, "![");
+    let at = bounds(cx, handle, &format!("{video}-card")).unwrap().center();
+    gpui::VisualTestContext::from_window(handle.into(), cx).simulate_event(gpui::MouseDownEvent {
+        position: at,
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    // The click, then the page left, before the copy's task has run.
+    let window = gpui::AnyWindowHandle::from(handle);
+    cx.update_window(window, |_, window, cx| {
+        let up = gpui::MouseUpEvent { position: at, button: gpui::MouseButton::Left, click_count: 1, ..Default::default() };
+        window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+    })
+    .unwrap();
+    super::remote_tests::update(cx, handle, |w, window, cx| {
+        w.perform(HostCall::ShowView(View::Issues), window, cx);
+    });
+    draw(cx, handle);
+    settle(cx, "the copy", |_| asked(&far) > 0);
+    linger(cx);
+    draw(cx, handle);
+    run(cx, handle, CommandKind::ShowView(View::Changelog));
+    settle(cx, "it at rest", |cx| bounds(cx, handle, &format!("{video}-rest")).is_some());
+    linger(cx);
+    assert_eq!(fake.tape("demo.mp4").open, 0);
+}
+
+#[gpui::test]
 fn a_far_documents_images_are_copied_here(cx: &mut TestAppContext) {
     use crate::views::docs::tests::{ask_of, FakeHub};
     setup(cx);

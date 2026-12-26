@@ -118,6 +118,8 @@
 //! tracked cards (`SHELBI_VISUAL_ONLY=tracked`, with the issues frames).
 //! `state-tab-slide-*` is the selected tab's pill on its way to another
 //! project's tab and to the New tab (`SHELBI_VISUAL_ONLY=tab-slide`).
+//! `state-changelog-video-*` is a video on the Changelog, really played
+//! (`SHELBI_VISUAL_ONLY=changelog-video`).
 //! `state-settings-focus-sidebar` and `-page` are General with the keyboard
 //! on each side (`SHELBI_VISUAL_ONLY=settings-focus` renders just those).
 //! `state-settings-narrow-<page>` is every Settings page in a 940pt window
@@ -7189,6 +7191,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "changelog-video") {
+            self.changelog_video();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "tab-slide") {
             self.tab_slide();
             return;
@@ -7318,6 +7325,7 @@ impl Run {
         self.save(handle, "activity");
 
         self.changelog();
+        self.changelog_video();
         self.lightbox();
 
         self.review(&orch, "review", |_, _| {});
@@ -8026,6 +8034,127 @@ impl Run {
             self.save(handle, screen);
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A video on the Changelog (no Figma frame; checked by eye), read and
+    /// played by AVFoundation itself, which needs the main thread no test
+    /// has: `state-changelog-video-rest`, `-playing` with the pointer over it
+    /// and `-watching` without, `-paused` partway, and `-under` the lightbox;
+    /// then a drag along its bar, and its end. The clip is the tests', or the
+    /// file `SHELBI_VISUAL_VIDEO` names (a few seconds or more).
+    /// `SHELBI_VISUAL_ONLY=changelog-video` renders just these.
+    fn changelog_video(&mut self) {
+        use gpui::{point, px, Modifiers, MouseButton};
+        use shelbi_state::changelog::{add_entry, attach_files, prepare_attachments, AttachAs, NewAttachment, NewEntry};
+        let dir = shelbi_state::changelog::changelog_dir(PROJECT).expect("the changelog directory");
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = std::env::var_os("SHELBI_VISUAL_VIDEO").map(PathBuf::from).unwrap_or_else(|| {
+            let clip = self.out.join("clip.mp4");
+            std::fs::write(&clip, include_bytes!("../tests/fixtures/clip.mp4")).expect("write the clip");
+            clip
+        });
+        let entry = add_entry(
+            PROJECT,
+            NewEntry {
+                title: "The highlight slides between panes".into(),
+                date: pinned_now().fixed_offset(),
+                author: "orchestrator".into(),
+                issues: vec!["pane-focus-slide".into()],
+                prs: vec![],
+                urls: vec![],
+                description: "Moving the focus slides the highlight to the pane it goes to.".into(),
+            },
+        )
+        .expect("add the entry");
+        let video = NewAttachment { source, attach_as: AttachAs::Video, alt: Some("The highlight sliding".into()) };
+        attach_files(&entry, &prepare_attachments(&[video]).expect("a video")).expect("attach it");
+
+        let handle = self.open();
+        self.click(handle, View::Changelog);
+        let page = handle.update(&mut self.cx, |w, _, _| w.offscreen_changelog()).unwrap().expect("the page");
+        let videos = page.read_with(&self.cx, |p, _| p.videos().clone());
+        let now = |cx: &VisualTestAppContext| videos.read_with(cx, |v, _| v.offscreen().pop());
+        let ready = self.wait(handle, Duration::from_secs(20), |cx| now(cx).is_some_and(|v| v.ready));
+        self.expect("changelog video: its first frame is read", ready);
+        let Some(video) = now(&self.cx).filter(|_| ready) else {
+            return;
+        };
+        self.settle(handle);
+        self.capture_frame(handle, "state-changelog-video-rest");
+        let at = now(&self.cx).map_or(video.at, |v| v.at);
+
+        self.cx.simulate_click(handle.into(), at.center(), Modifiers::none());
+        let partway = self.play_frames(handle, |cx| now(cx).is_some_and(|v| v.position > 0.3));
+        self.expect("changelog video: a click plays it", partway);
+        self.capture_frame(handle, "state-changelog-video-playing");
+        let away = point(at.center().x, at.bottom() + px(120.0));
+        self.cx.simulate_mouse_move(handle.into(), away, None, Modifiers::none());
+        self.capture_frame(handle, "state-changelog-video-watching");
+        self.cx.simulate_click(handle.into(), at.center(), Modifiers::none());
+        self.cx.simulate_mouse_move(handle.into(), away, None, Modifiers::none());
+        self.expect("changelog video: another pauses it", now(&self.cx).is_some_and(|v| v.open && !v.running));
+        self.capture_frame(handle, "state-changelog-video-paused");
+        let paused = now(&self.cx).map(|v| v.position);
+
+        // Along the bar, which the time beside it leaves about two thirds of
+        // the picture.
+        let (from, to) = (at.left() + px(60.0), at.left() + at.size.width * 0.6);
+        let y = at.bottom() - px(8.0 + 16.0);
+        self.cx.simulate_mouse_down(handle.into(), point(from, y), MouseButton::Left, Modifiers::none());
+        self.cx.simulate_mouse_move(handle.into(), point(to, y), Some(MouseButton::Left), Modifiers::none());
+        self.cx.simulate_mouse_up(handle.into(), point(to, y), MouseButton::Left, Modifiers::none());
+        let sought = now(&self.cx).map(|v| v.position);
+        self.expect("changelog video: the bar seeks", sought.is_some() && sought != paused);
+        let idle = self.play_frames(handle, |_| false);
+        self.expect("changelog video: a seek while paused stays there", !idle && now(&self.cx).map(|v| v.position) == sought);
+        self.capture_frame(handle, "state-changelog-video-sought");
+
+        let shot = crate::views::overlay::lightbox::LightboxImage {
+            source: shelbi_app::changelog::ImageSource::Missing("none.png".into()),
+            width: 300.0,
+            height: 200.0,
+            caption: "A lightbox over the page".into(),
+        };
+        let shot = crate::views::overlay::lightbox::Lightbox::single(shot);
+        handle.update(&mut self.cx, |w, window, cx| w.open_lightbox(shot, window, cx)).unwrap();
+        self.settle(handle);
+        self.capture_frame(handle, "state-changelog-video-under");
+        self.cx.simulate_keystrokes(handle.into(), "escape");
+        self.settle(handle);
+
+        self.cx.simulate_click(handle.into(), at.center(), Modifiers::none());
+        let ended = self.play_frames(handle, |cx| now(cx).is_some_and(|v| !v.open));
+        self.expect("changelog video: its end goes back to its first frame", ended);
+        self.capture_frame(handle, "state-changelog-video-ended");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Draw `handle` as the display would, the main run loop turning between
+    /// frames, until `done` or no frame is asked for (30 seconds at most).
+    /// Whether it was `done`.
+    fn play_frames(&mut self, handle: WindowHandle<ShelbiWindow>, done: impl Fn(&VisualTestAppContext) -> bool) -> bool {
+        use objc2_foundation::{NSDate, NSRunLoop};
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.008));
+            self.cx.advance_clock(Duration::from_millis(8));
+            self.cx.run_until_parked();
+            let asked = self
+                .cx
+                .update_window(handle.into(), |_, window, cx| {
+                    let asked = window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                    asked
+                })
+                .unwrap();
+            if done(&self.cx) {
+                return true;
+            }
+            if asked == 0 {
+                return false;
+            }
+        }
+        false
     }
 
     fn changelog_pages(&mut self) {

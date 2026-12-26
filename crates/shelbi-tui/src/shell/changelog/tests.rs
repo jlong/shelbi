@@ -541,6 +541,29 @@ fn images_are_placeholders_and_files_are_listed_and_open() {
     assert!(matches!(step, Step::OpenFile(_)), "{step:?}");
 }
 
+#[test]
+fn a_video_is_a_chip_that_opens_the_systems_player() {
+    let mut e = with_files();
+    let id = e.id.clone();
+    e.description = format!("It slides.\n\n![The panel sliding](assets/{id}/demo.mp4)");
+    e.attachments[1] = ChangelogAttachment {
+        name: "demo.mp4".into(),
+        path: format!("assets/{id}/demo.mp4"),
+        listed: false,
+        ..e.attachments[1].clone()
+    };
+    for graphics in [None, Some(crate::kitty::Graphics { cell: (10, 20) })] {
+        let mut page = page_with(vec![e.clone()]);
+        page.set_graphics(graphics);
+        let text = rows(&render(&mut page, 100, 30)).join("\n");
+        assert!(text.contains("[video: The panel sliding]") && !text.contains("[image:"), "{text}");
+        assert!(text.contains("⎘ demo.mp4  12 KB"), "{text}");
+        press(&mut page, KeyCode::Tab);
+        let video = PathBuf::from(format!("/h/changelog/assets/{id}/demo.mp4"));
+        assert_eq!(press(&mut page, KeyCode::Enter), Step::OpenFile(video));
+    }
+}
+
 /// [`with_files`] stored under `dir`, its image a real 400×100 PNG there.
 fn with_a_picture(dir: &std::path::Path) -> ChangelogEntryView {
     let mut e = with_files();

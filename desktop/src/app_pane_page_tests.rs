@@ -14,6 +14,11 @@ use crate::views::review::tests::{fake_deps, info, row};
 #[path = "app_workspace_shell_tests.rs"]
 mod workspace_shell;
 
+/// The Changelog's videos as its page is split, left and closed
+/// (`changelog-video`).
+#[path = "app_changelog_video_tests.rs"]
+mod changelog_video;
+
 type Win = WindowHandle<ShelbiWindow>;
 
 /// A window on alpha whose commands run (the window tests' tap only records

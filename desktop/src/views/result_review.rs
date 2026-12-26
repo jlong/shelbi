@@ -415,7 +415,7 @@ impl Render for ResultReviewView {
                 div()
                     .debug_selector(|| "result-body".into())
                     .text_color(theme.foreground)
-                    .child(crate::views::markdown::body_with_state(&body, &theme, None, None))
+                    .child(crate::views::markdown::body_with_state(&body, &theme, None, None, None))
             }))
             .children(link_rows)
             .children(files)

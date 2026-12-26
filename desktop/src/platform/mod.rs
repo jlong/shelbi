@@ -20,7 +20,8 @@
 //! [`update`] the once-a-day new-release check. [`font_smoothing`] turns
 //! macOS stem thickening off for the app at launch, so text draws at the
 //! frames' weight, and [`metal_blend`] corrects gpui's Metal alpha blending
-//! so a translucent window's fills tint the glass. Native menus and system
+//! so a translucent window's fills tint the glass. [`video`] reads and plays
+//! the Changelog's videos with macOS's AVFoundation. Native menus and system
 //! notifications (`dt-menus-notifications`) are platform concerns too, but
 //! live where that subtask puts them; the app bundle is `scripts/bundle.sh`.
 
@@ -53,6 +54,7 @@ pub mod screen;
 pub mod scrollers;
 pub mod update;
 pub mod version;
+pub mod video;
 pub mod wake;
 
 // A `#!/bin/sh` fake CLI and the macOS installer's release fixture: Unix only

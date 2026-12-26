@@ -145,7 +145,7 @@ pub struct ChangelogAttachment {
     /// Relative to the changelog directory: `assets/<entry-id>/<name>`.
     pub path: String,
     /// Whether it belongs in the entry's Attachments list: every file, and an
-    /// image the description doesn't show.
+    /// image or a video the description doesn't show.
     pub listed: bool,
 }
 
@@ -201,13 +201,28 @@ pub struct ChangelogEntryView {
     pub dir: Option<PathBuf>,
 }
 
-/// Where one entry's images come from: the changelog's folder here, or its
-/// project's machine ([`ImageSource::Far`]).
+/// Whether an image reference's destination is a video, which a client plays,
+/// or opens in the system's player, instead of drawing.
+pub fn is_video(url: &str) -> bool {
+    changelog::has_video_extension(url.trim())
+}
+
+/// The file name in an image reference's destination: what a video's card is
+/// labeled with.
+pub fn file_name(url: &str) -> String {
+    let path = url.trim().split(['?', '#']).next().unwrap_or_default();
+    percent_decode(path.rsplit('/').next().unwrap_or(path))
+}
+
+/// Where one entry's images and videos come from: the changelog's folder here,
+/// or its project's machine ([`ImageSource::Far`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryImages {
     pub dir: Option<PathBuf>,
     pub entry: String,
     pub project: ProjectKey,
+    /// Each file the entry records, by path, and its size.
+    pub sizes: Vec<(String, u64)>,
 }
 
 impl EntryImages {
@@ -216,10 +231,26 @@ impl EntryImages {
         match resolve_image(self.dir.as_deref(), url) {
             ImageSource::Unavailable if !self.project.is_local() => ImageSource::Far(FarFile {
                 project: self.project.clone(),
-                file: FileRef::ChangelogImage { entry: self.entry.clone(), url: url.trim().to_string() },
+                // A video has an attachment's limit, not an image's, and is
+                // copied like one: when it's clicked.
+                file: if is_video(url) {
+                    FileRef::ChangelogAttachment { entry: self.entry.clone(), path: percent_decode(url.trim()) }
+                } else {
+                    FileRef::ChangelogImage { entry: self.entry.clone(), url: url.trim().to_string() }
+                },
             }),
             source => source,
         }
+    }
+
+    /// How large the file at `url` is, in bytes: what the entry recorded, or
+    /// the file here. Reads the disk.
+    pub fn size(&self, url: &str) -> Option<u64> {
+        let path = percent_decode(url.trim());
+        self.sizes.iter().find(|(p, _)| *p == path).map(|(_, size)| *size).or_else(|| match self.source(url) {
+            ImageSource::File(path) => std::fs::metadata(path).ok().map(|m| m.len()),
+            _ => None,
+        })
     }
 }
 
@@ -337,7 +368,12 @@ impl ChangelogEntryView {
     /// Where the images in its description come from, in a window on
     /// `project`.
     pub fn images(&self, project: &ProjectKey) -> EntryImages {
-        EntryImages { dir: self.dir.clone(), entry: self.id.clone(), project: project.clone() }
+        EntryImages {
+            dir: self.dir.clone(),
+            entry: self.id.clone(),
+            project: project.clone(),
+            sizes: self.attachments.iter().map(|a| (a.path.clone(), a.size)).collect(),
+        }
     }
 
     /// `attachment` on `project`'s machine, for a window here to copy.
@@ -891,8 +927,8 @@ pub fn percent_decode(s: &str) -> String {
 }
 
 /// `markdown` with every image (`![alt](url)`, outside code) as a text
-/// placeholder, `[image: alt]` (the file name when the alt text is empty):
-/// how a client that can't draw images (the TUI) shows where one sits.
+/// placeholder, `[image: alt]` or `[video: alt]` ([`image_placeholder`]): how a
+/// client that can't draw images (the TUI) shows where one sits.
 pub fn image_placeholders(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
     let mut in_fence = false;
@@ -950,6 +986,13 @@ pub fn image_label(alt: &str, url: &str) -> String {
     label.trim().to_string()
 }
 
+/// What stands for an image, or a video, where it can't be drawn:
+/// `[image: alt]`, `[video: alt]` ([`image_label`]).
+pub fn image_placeholder(alt: &str, url: &str) -> String {
+    let what = if is_video(url) { "video" } else { "image" };
+    format!("[{what}: {}]", image_label(alt, url))
+}
+
 fn replace_images(text: &str, out: &mut String) {
     let mut rest = text;
     while let Some(start) = rest.find("![") {
@@ -959,7 +1002,7 @@ fn replace_images(text: &str, out: &mut String) {
             continue;
         };
         out.push_str(&rest[..start]);
-        out.push_str(&format!("[image: {}]", image_label(alt, url)));
+        out.push_str(&image_placeholder(alt, url));
         rest = &rest[start + len..];
     }
     out.push_str(rest);
@@ -1745,12 +1788,12 @@ mod tests {
         let files = changelog::prepare_attachments(&[
             changelog::NewAttachment {
                 source: src.join("shot.png"),
-                kind: changelog::AttachmentKind::Image,
+                attach_as: changelog::AttachAs::Image,
                 alt: Some("Sidebar".into()),
             },
             changelog::NewAttachment {
                 source: src.join("bench.csv"),
-                kind: changelog::AttachmentKind::File,
+                attach_as: changelog::AttachAs::File,
                 alt: None,
             },
         ])
@@ -1793,6 +1836,37 @@ mod tests {
 
         std::env::remove_var("SHELBI_HOME");
     }
+
+    #[test]
+    fn a_video_is_told_from_an_image_and_copied_as_an_attachment() {
+        assert!(is_video("assets/e/demo.mp4") && is_video(" assets/e/DEMO.MOV ") && is_video("https://x.dev/a.m4v?t=1"));
+        assert!(!is_video("assets/e/demo.gif") && !is_video("assets/e/mp4") && !is_video("assets/e/demo.mp4.png"));
+        assert_eq!(file_name("assets/e/a%20demo.mp4?x=1"), "a demo.mp4");
+        assert_eq!(
+            image_placeholders("See ![Sliding](assets/e/demo.mp4) and ![](assets/e/b.mov), ![Still](c.png)."),
+            "See [video: Sliding] and [video: b.mov], [image: Still]."
+        );
+
+        let project = ProjectKey::remote("box", "p");
+        let far = EntryImages {
+            dir: None,
+            entry: "e".into(),
+            project: project.clone(),
+            sizes: vec![("assets/e/demo.mp4".into(), 2048)],
+        };
+        let file = |file| ImageSource::Far(FarFile { project: project.clone(), file });
+        assert_eq!(
+            far.source("assets/e/demo.mp4"),
+            file(FileRef::ChangelogAttachment { entry: "e".into(), path: "assets/e/demo.mp4".into() })
+        );
+        assert_eq!(
+            far.source("assets/e/c.png"),
+            file(FileRef::ChangelogImage { entry: "e".into(), url: "assets/e/c.png".into() })
+        );
+        assert_eq!(far.size("assets/e/demo.mp4"), Some(2048));
+        assert_eq!(far.size("assets/e/other.mp4"), None);
+    }
+
     #[test]
     fn the_label_names_the_slot_nearest_the_pointer() {
         // Ticks 9 apart: halfway between two goes to the lower one, short

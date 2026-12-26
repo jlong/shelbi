@@ -27,7 +27,8 @@
 //! description through the TUI's markdown renderer
 //! ([`crate::markdown::render_note`], each image as an `[image: alt]`
 //! placeholder, or, where the terminal speaks the kitty graphics protocol,
-//! the picture itself under its caption: [`crate::kitty`]), the entry's files under an "Attachments" label (`⎘` a file,
+//! the picture itself under its caption: [`crate::kitty`]), the entry's files and
+//! the videos its description shows under an "Attachments" label (`⎘` a file,
 //! its name and size, opened with the system opener), and the entry's links
 //! as a row of chips (`⧉` an issue, opened in Shelbi; `↗` a PR or URL, opened
 //! in the browser). Over them, the title row: "Changelog", the match count, and
@@ -63,7 +64,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use shelbi_app::changelog::{
-    entry_slot, entry_starts, release_date, strip_target, ChangelogAttachment, ChangelogData,
+    entry_slot, entry_starts, is_video, release_date, strip_target, ChangelogAttachment, ChangelogData,
     ChangelogEntryView, ChangelogLink, ChangelogModel, LinkKind, LinkTarget, StripSlot,
 };
 use unicode_width::UnicodeWidthStr;
@@ -336,12 +337,13 @@ impl Doc {
             if !folded {
                 (body, figures) = description_lines(e, width as usize, graphics);
                 y += body.len();
-                // The files, one chip a row under their label.
+                // The files, one chip a row under their label: a video the
+                // description shows too, which only opens from here.
                 let files: Vec<(usize, &ChangelogAttachment)> = e
                     .attachments
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.listed)
+                    .filter(|(_, a)| a.listed || is_video(&a.path))
                     .map(|(i, a)| (e.links.len() + i, a))
                     .collect();
                 if !files.is_empty() {

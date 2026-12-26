@@ -16,7 +16,7 @@ Changelog page of the TUI and the desktop app, and for agents through
 Open it with **Changelog** in the sidebar (or the palette). `n` / `p` step to
 the next and previous entry, `/` searches, and `Tab` steps through an entry's
 attachments and links; `Enter` opens one. An image shows as `[image: <alt>]`
-where it sits.
+where it sits, and a video opens in your system's player.
 
 </Tui>
 <Desktop>
@@ -24,9 +24,10 @@ where it sits.
 Open it with **Changelog** in the sidebar (`⌘L`). `j` / `k` step to the next and
 previous entry, `⌘F` or `/` searches, and each entry's link chips open the
 issue on the board or the pull request in your browser. Images show inline at
-the column's width with their caption, and an entry's attachments open in
-their default app. In a window on another machine's project, both are copied
-from that machine as you need them.
+the column's width with their caption, a video plays in place on macOS (click it;
+`Space` pauses), and an entry's attachments open in their default app. In a
+window on another machine's project, they are copied from that machine as you
+need them.
 
 </Desktop>
 
@@ -80,7 +81,7 @@ The orchestrator writes each entry for people and agents reading it later:
 - **Links**: the issue (`--issue`), the pull request (`--pr`) when there is
   one, and any other relevant page (`--link`).
 - **Attachments**: a screenshot (`--image`) when the merge visibly changes the
-  UI, and other artifacts a reader would want, such as a benchmark or a log
+  UI, a short video (`--video`) when it changes how something moves, and other artifacts a reader would want, such as a benchmark or a log
   (`--attach`). See [images and attachments](/docs/cli/changelog#images-and-attachments).
 
 ## Releases on the timeline
