@@ -38,7 +38,9 @@ Each run is **detect, classify, apply, re-detect, emit**:
    - **`auto_heal`**: a deterministic, non-lossy, unambiguous rewrite exists.
      Examples: a renamed key (`workers:` becomes `workspaces:`), a tag shorthand
      (`tag: x` becomes `tags: [x]`), a moved keybinding, a legacy status-id
-     spelling, or a
+     spelling, a project that was using GitHub on a host whose name doesn't say so
+     ([`git.host: github`](/docs/configuration/project#how-the-host-is-detected)),
+     or a
      lifecycle-owned default a project is missing because it
      predates the file (today the per-project
      [`pr-template.md`](/docs/configuration/project#the-pr-body-template-pr-templatemd),

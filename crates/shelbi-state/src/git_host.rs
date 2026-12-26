@@ -14,6 +14,18 @@
 //! anything else (another host, a path on disk) or no `origin` at all means
 //! local.
 //!
+//! A GitHub Enterprise host often has a name that says nothing, like
+//! `git.corp.example`. `gh` works with one when a login for it is saved or
+//! `GH_HOST` names it, so [`url_is_github`] looks in the same places. When
+//! they don't settle it either, two things keep a guess from changing how
+//! work lands:
+//!
+//! - A project with GitHub history on that host ([`has_github_history`]) gets
+//!   `git.host: github` saved for this machine by the config upgrade that runs
+//!   when the hub starts.
+//! - Any other has to say what the host is before the first merge without a
+//!   pull request ([`unknown_host`]).
+//!
 //! No Git is only ever chosen (`git.host: none`), never detected. A project
 //! that expects a repository and has none that git can read (a drive that
 //! isn't mounted, a deleted `.git`) is a [`Problem`], and behaves as it did
@@ -28,9 +40,10 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use shelbi_core::{GitHost, MachineKind, Project, Requirement, TransitionAction};
+use shelbi_core::{GitHost, IssueTrackerBackend, MachineKind, Project, Requirement, TransitionAction};
 
 use crate::issue_auth::{gh_sign_in, GhSignIn};
+use crate::IssueStore;
 
 /// What a project has, resolved against its hub checkout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +90,9 @@ pub enum Cause {
     NotSignedIn,
     /// There is no `gh` to run ([`check`] only).
     GhMissing,
+    /// `origin` is on this host, and nothing says whether it's GitHub
+    /// ([`check`] only; see [`unknown_host`]).
+    UnknownHost(String),
 }
 
 impl Cause {
@@ -111,6 +127,9 @@ impl Problem {
             Cause::GhMissing => {
                 "The GitHub CLI (gh) isn't installed. Install it from https://cli.github.com, then check again.".into()
             }
+            Cause::UnknownHost(host) => format!(
+                "Can't tell whether {host} is GitHub. Choose GitHub if it's GitHub Enterprise, or Local git if it isn't."
+            ),
         }
     }
 }
@@ -383,9 +402,15 @@ pub fn check(project: &Project) -> Capabilities {
 
 fn check_with(project: &Project, sign_in: impl FnOnce(&Path) -> GhSignIn) -> Capabilities {
     let found = for_project(project);
-    let (Capabilities::Github, Some(folder)) = (&found, hub_checkout(project)) else {
+    let Some(folder) = hub_checkout(project) else {
         return found;
     };
+    if let Some(host) = unknown_host(project.git_host(), &folder) {
+        return Capabilities::Problem(Problem { cause: Cause::UnknownHost(host), folder, on_github: false });
+    }
+    if found != Capabilities::Github {
+        return found;
+    }
     let cause = match sign_in(&folder) {
         GhSignIn::SignedIn => return found,
         GhSignIn::SignedOut => Cause::NotSignedIn,
@@ -486,17 +511,124 @@ fn unreadable(repo: &Path, stderr: &str) -> Cause {
     Cause::Unreadable(why.to_string())
 }
 
-/// Whether a remote URL points at GitHub: its host is `github.com` or any
-/// host with `github` in its name (GitHub Enterprise usually is, and `gh`'s
-/// `ssh.github.com`), or a host `gh` is logged in to. A path on disk or a
-/// `file://` URL is never GitHub. A GitHub Enterprise host that matches
-/// neither rule sets `git.host: github`.
+/// Whether a remote URL points at GitHub: its host is `github.com`, any host
+/// with `github` in its name (GitHub Enterprise usually is, and `gh`'s
+/// `ssh.github.com`) or one of GitHub's own `ghe.com` hosts, or a host `gh` is
+/// set up for ([`gh_hosts`]). A path on disk or a `file://` URL is never
+/// GitHub.
 pub fn url_is_github(url: &str) -> bool {
-    let Some(host) = url_host(url) else {
+    match url_says(url) {
+        UrlSays::Github => true,
+        UrlSays::NotGithub | UrlSays::Unknown(_) => url_host(url).is_some_and(gh_knows),
+    }
+}
+
+/// What a remote URL says about GitHub by itself.
+#[derive(Debug, PartialEq, Eq)]
+enum UrlSays<'a> {
+    Github,
+    /// Another service, a path on disk, or an address GitHub can't have.
+    NotGithub,
+    /// It could be GitHub Enterprise or any other server, on this host.
+    Unknown(&'a str),
+}
+
+/// Names of Git services that aren't GitHub, as their hosts carry them.
+const OTHER_SERVICES: [&str; 7] = ["gitlab", "bitbucket", "codeberg", "gitea", "forgejo", "gogs", "gitee"];
+
+fn url_says(url: &str) -> UrlSays<'_> {
+    let Some(remote) = remote_url(url) else {
+        return UrlSays::NotGithub;
+    };
+    let host = remote.host.to_ascii_lowercase();
+    if host.contains("github") || host.ends_with(".ghe.com") {
+        return UrlSays::Github;
+    }
+    // GitHub's addresses are `<owner>/<repo>`, and over SSH its user is `git`
+    // (or `org-<id>`, for an organization's SSH certificates).
+    let github_user = remote.ssh_user.is_none_or(|user| user == "git" || user.starts_with("org-"));
+    if OTHER_SERVICES.iter().any(|name| host.contains(name)) || !github_user || slug(remote.path).is_none() {
+        return UrlSays::NotGithub;
+    }
+    UrlSays::Unknown(remote.host)
+}
+
+/// The host of `repo`'s `origin` when nothing says whether it's GitHub: not
+/// the setting, not the address, not `gh`. The project counts as one that
+/// isn't ([`for_repo`]), which is a guess; a merge without a pull request is
+/// where a wrong one can't be taken back, so that asks first.
+pub fn unknown_host(setting: Option<GitHost>, repo: &Path) -> Option<String> {
+    if setting.is_some() {
+        return None;
+    }
+    let Origin::Url(url) = origin_url(repo) else {
+        return None;
+    };
+    match url_says(&url) {
+        UrlSays::Unknown(host) if !gh_knows(host) => Some(host.to_string()),
+        _ => None,
+    }
+}
+
+/// What a merge says instead of merging `issue` without a pull request, on a
+/// project whose `origin` is on an [`unknown_host`].
+pub fn unknown_host_message(host: &str, issue: &str) -> String {
+    format!(
+        "Nothing was merged: Shelbi can't tell whether {host} is GitHub, and without GitHub `{issue}` merges \
+         straight into its target branch, with no pull request. Say which it is in Settings ▸ Project ▸ Code host \
+         (`git.host` in the project's config):\n\
+         - Local git, if it isn't GitHub. Then merge `{issue}` again.\n\
+         - GitHub, if it's GitHub Enterprise. Then open its pull request with `shelbi action open-pr {issue}`, \
+         and merge it once its checks pass."
+    )
+}
+
+/// Whether the project `name` was already using GitHub through an `origin`
+/// whose address doesn't say it's GitHub, so an upgrade can save that for it
+/// instead of leaving it to detection: its GitHub tracker is `origin`'s own
+/// repository, or a pull request it recorded is on `origin`'s host. `false`
+/// once `git.host` is set, and where the address answers by itself.
+///
+/// Reads the project's files and its checkout, never the network.
+pub fn has_github_history(name: &str) -> bool {
+    let Ok(project) = crate::load_project_bare(name) else {
         return false;
     };
-    let host = host.to_ascii_lowercase();
-    host.contains("github") || gh_logged_in_hosts().iter().any(|h| h.eq_ignore_ascii_case(&host))
+    if project.git_host().is_some() {
+        return false;
+    }
+    let Some(Origin::Url(url)) = hub_checkout(&project).map(|dir| origin_url(&dir)) else {
+        return false;
+    };
+    let (UrlSays::Unknown(host), Some(repo)) = (url_says(&url), remote_url(&url).and_then(|r| slug(r.path))) else {
+        return false;
+    };
+    let tracker = &project.issue_tracker;
+    let tracked_there = tracker.backend == IssueTrackerBackend::Github
+        && tracker.github.as_ref().is_some_and(|github| slug(&github.repo).as_ref() == Some(&repo));
+    tracked_there || recorded_pr_urls(name).iter().any(|pr| pr_is_from(pr, host, &repo))
+}
+
+/// The URLs of the pull requests on record for the project `name`: the hub's
+/// PR cache, and the issues it keeps on disk.
+fn recorded_pr_urls(name: &str) -> Vec<String> {
+    let cached = crate::pr_status::load(name).prs.into_values().filter_map(|pr| pr.url);
+    let issues = crate::FileSystemStore::new(name).list().unwrap_or_default();
+    cached.chain(issues.into_iter().filter_map(|issue| issue.task.pr?.url)).collect()
+}
+
+/// Whether the pull request at `pr` shows that `origin`, `repo` on `host`, is
+/// on GitHub: it is on the same host, or on the same repository where `host`
+/// is a name from the user's SSH config, which has no dots. A pull request
+/// elsewhere is from before the project moved.
+fn pr_is_from(pr: &str, host: &str, repo: &str) -> bool {
+    let Some(remote) = remote_url(pr) else {
+        return false;
+    };
+    let Some((pr_repo, _)) = remote.path.split_once("/pull/") else {
+        return false;
+    };
+    remote.host.eq_ignore_ascii_case(host) || (!host.contains('.') && slug(pr_repo).as_deref() == Some(repo))
 }
 
 /// What to call `repo`'s `origin` in a sentence ("Checking GitHub for …"):
@@ -520,50 +652,94 @@ pub fn origin_label(setting: Option<GitHost>, repo: &Path) -> String {
     }
 }
 
-/// The host part of a git remote URL: `https://host/…`, `ssh://user@host:22/…`,
-/// or scp-like `user@host:path`. `None` for a local path or `file://`.
+/// The parts of a git remote URL that say where it points.
+struct RemoteUrl<'a> {
+    /// The user it signs in as over SSH, when it names one.
+    ssh_user: Option<&'a str>,
+    host: &'a str,
+    path: &'a str,
+}
+
+/// The host part of a git remote URL ([`remote_url`]).
 fn url_host(url: &str) -> Option<&str> {
+    remote_url(url).map(|remote| remote.host)
+}
+
+/// A git remote URL's parts: `https://host/…`, `ssh://user@host:22/…`, or
+/// scp-like `user@host:path`. `None` for a local path or `file://`.
+fn remote_url(url: &str) -> Option<RemoteUrl<'_>> {
     let url = url.trim();
-    if let Some((scheme, rest)) = url.split_once("://") {
+    let (ssh, authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
         if scheme.eq_ignore_ascii_case("file") {
             return None;
         }
-        let authority = rest.split('/').next()?;
-        let host_port = authority.rsplit('@').next()?;
-        let host = host_port.split(':').next()?;
-        return (!host.is_empty()).then_some(host);
-    }
-    // scp-like `[user@]host:path`. A Windows path (`C:\…`, `C:/…`) and a
-    // plain path have no host.
-    if url.starts_with('/') || url.starts_with('.') || url.starts_with('~') {
-        return None;
-    }
-    let (before, _) = url.split_once(':')?;
-    if before.contains('/') || before.contains('\\') || before.len() == 1 {
-        return None;
-    }
-    let host = before.rsplit('@').next()?;
-    (!host.is_empty()).then_some(host)
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        (scheme.to_ascii_lowercase().contains("ssh"), authority, path)
+    } else {
+        // scp-like `[user@]host:path`. A Windows path (`C:\…`, `C:/…`) and a
+        // plain path have no host.
+        if url.starts_with('/') || url.starts_with('.') || url.starts_with('~') {
+            return None;
+        }
+        let (before, path) = url.split_once(':')?;
+        if before.contains('/') || before.contains('\\') || before.len() == 1 {
+            return None;
+        }
+        (true, before, path)
+    };
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((user, host_port)) => (Some(user), host_port),
+        None => (None, authority),
+    };
+    let host = host_port.split(':').next()?;
+    (!host.is_empty()).then_some(RemoteUrl { ssh_user: user.filter(|_| ssh), host, path })
 }
 
-/// The hosts `gh auth login` has saved (the top-level keys of its
-/// `hosts.yml`), so a GitHub Enterprise host whose name doesn't say GitHub is
-/// still recognized on a machine logged in to it.
-fn gh_logged_in_hosts() -> Vec<String> {
-    let dir = match std::env::var_os("GH_CONFIG_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => match shelbi_core::home_dir() {
-            Some(home) => home.join(".config").join("gh"),
-            None => return Vec::new(),
-        },
-    };
-    let Ok(text) = std::fs::read_to_string(dir.join("hosts.yml")) else {
-        return Vec::new();
-    };
+/// `<owner>/<repo>` from a remote URL's path, in lower case as GitHub compares
+/// them. `None` for a path of any other shape.
+fn slug(path: &str) -> Option<String> {
+    let path = path.trim_matches('/');
+    let (owner, repo) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
+    let whole = !owner.is_empty() && !owner.starts_with('~') && !repo.is_empty() && !repo.contains('/');
+    whole.then(|| format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
+/// Whether `gh` is set up for `host`.
+fn gh_knows(host: &str) -> bool {
+    gh_hosts().iter().any(|known| known.eq_ignore_ascii_case(host))
+}
+
+/// The hosts `gh` takes for GitHub in a repository's remotes, by its own rule:
+/// the one `GH_HOST` names, which is how a sign-in by token
+/// (`GH_ENTERPRISE_TOKEN`) says whose it is, and every one `gh auth login`
+/// saved. Read from the environment a `gh` started here would have
+/// ([`shelbi_core::gh_cli::var`]) and from its file, so it never starts `gh`.
+fn gh_hosts() -> Vec<String> {
+    gh_hosts_in(shelbi_core::gh_cli::var, shelbi_core::home_dir(), cfg!(windows))
+}
+
+fn gh_hosts_in(var: impl Fn(&str) -> Option<String>, home: Option<PathBuf>, windows: bool) -> Vec<String> {
+    let named = var("GH_HOST").map(|host| host.trim().to_string()).filter(|host| !host.is_empty());
+    let saved = gh_config_dir(var, home, windows).and_then(|dir| std::fs::read_to_string(dir.join("hosts.yml")).ok());
+    named.into_iter().chain(saved.as_deref().map(saved_hosts).unwrap_or_default()).collect()
+}
+
+/// The folder `gh` keeps its settings in, by its own rule. A variable that is
+/// set and empty counts as unset.
+fn gh_config_dir(var: impl Fn(&str) -> Option<String>, home: Option<PathBuf>, windows: bool) -> Option<PathBuf> {
+    let dir = |name: &str| var(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    dir("GH_CONFIG_DIR")
+        .or_else(|| Some(dir("XDG_CONFIG_HOME")?.join("gh")))
+        .or_else(|| Some(dir("AppData").filter(|_| windows)?.join("GitHub CLI")))
+        .or_else(|| Some(home?.join(".config").join("gh")))
+}
+
+/// The hosts in a `hosts.yml`: its top-level keys.
+fn saved_hosts(text: &str) -> Vec<String> {
     text.lines()
-        .filter(|line| !line.starts_with(' ') && !line.starts_with('\t') && !line.starts_with('#'))
-        .filter_map(|line| line.strip_suffix(':').or_else(|| line.split_once(':').map(|(k, _)| k)))
-        .map(|host| host.trim().trim_matches('"').to_string())
+        .filter(|line| !line.starts_with([' ', '\t', '#', '-']))
+        .filter_map(|line| line.split_once(':').map(|(key, _)| key))
+        .map(|host| host.trim().trim_matches(['"', '\'']).to_string())
         .filter(|host| !host.is_empty())
         .collect()
 }
@@ -651,6 +827,87 @@ mod tests {
         ] {
             assert!(!url_is_github(url), "{url}");
         }
+    }
+
+    #[test]
+    fn an_address_that_could_be_github_enterprise_is_told_from_one_that_cannot() {
+        for url in [
+            "git@git.corp.example:acme/widgets.git",
+            "ssh://git@git.corp.example:2222/acme/widgets.git",
+            "https://me@git.corp.example/acme/widgets/",
+            "work:acme/widgets.git",
+            "org-12@git.corp.example:acme/widgets",
+        ] {
+            assert!(matches!(url_says(url), UrlSays::Unknown(_)), "{url}");
+        }
+        for url in [
+            "git@gitlab.corp.example:acme/widgets.git",
+            "git@git.corp.example:acme/tools/widgets.git",
+            "git@bitbucket.org:acme/widgets.git",
+            "ssh://me@server.lan/srv/widgets.git",
+            "git@server.lan:widgets.git",
+            "git@server.lan:/srv/git/widgets.git",
+            "git@git.sr.ht:~me/widgets",
+            "/srv/git/widgets.git",
+        ] {
+            assert_eq!(url_says(url), UrlSays::NotGithub, "{url}");
+        }
+        for url in ["git@github.com:acme/widgets.git", "https://acme.ghe.com/acme/widgets"] {
+            assert_eq!(url_says(url), UrlSays::Github, "{url}");
+        }
+    }
+
+    #[test]
+    fn gh_settings_are_looked_for_where_gh_keeps_them() {
+        let dir = |vars: &[(&str, &str)], windows| {
+            let var = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
+            gh_config_dir(var, Some("/home/me".into()), windows).unwrap()
+        };
+        let all = [("GH_CONFIG_DIR", "/own"), ("XDG_CONFIG_HOME", "/xdg"), ("AppData", "/roaming")];
+        assert_eq!(dir(&all, true), Path::new("/own"));
+        assert_eq!(dir(&all[1..], true), Path::new("/xdg/gh"));
+        assert_eq!(dir(&all[2..], true), Path::new("/roaming/GitHub CLI"));
+        assert_eq!(dir(&all[2..], false), Path::new("/home/me/.config/gh"));
+        assert_eq!(dir(&[("GH_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "")], true), Path::new("/home/me/.config/gh"));
+    }
+
+    #[test]
+    fn saved_logins_are_the_top_level_keys() {
+        let text = "# mine\r\ngithub.com:\r\n    user: me\r\n\"git.corp.example\":\r\n    users:\r\n        me:\r\n";
+        assert_eq!(saved_hosts(text), ["github.com", "git.corp.example"]);
+        assert!(saved_hosts("").is_empty());
+    }
+
+    #[test]
+    fn a_pull_request_counts_only_where_origin_is() {
+        let repo = "acme/widgets";
+        for (pr, host, counts) in [
+            ("https://git.corp.example/acme/widgets/pull/7", "git.corp.example", true),
+            ("https://git.corp.example/acme/renamed/pull/7", "git.corp.example", true),
+            // Moved from GitHub to a server of one's own.
+            ("https://github.com/acme/widgets/pull/7", "git.corp.example", false),
+            // A name from the SSH config.
+            ("https://github.com/Acme/Widgets/pull/7", "work", true),
+            ("https://github.com/acme/other/pull/7", "work", false),
+            ("https://git.corp.example/acme/widgets/issues/7", "git.corp.example", false),
+        ] {
+            assert_eq!(pr_is_from(pr, host, repo), counts, "{pr} on {host}");
+        }
+    }
+
+    #[test]
+    fn settings_asks_about_a_host_it_cannot_tell() {
+        let dir = repo();
+        git(dir.path(), &["remote", "add", "origin", "git@git.corp.invalid:acme/widgets.git"]);
+        let found = |host| check_with(&project(dir.path(), host), |_| GhSignIn::SignedIn);
+        let auto = found(None);
+        let problem = auto.problem().expect("a problem");
+        assert_eq!(problem.cause, Cause::UnknownHost("git.corp.invalid".into()));
+        assert!(!auto.on_github() && problem.message(true).contains("git.corp.invalid"));
+        assert_eq!(found(Some("github")), Capabilities::Github);
+        assert_eq!(found(Some("local")), Capabilities::LocalGit { origin: true });
+        // It's for Settings: routing goes on as plain Git.
+        assert_eq!(for_repo(None, dir.path()), Capabilities::LocalGit { origin: true });
     }
 
     #[test]

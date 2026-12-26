@@ -378,7 +378,9 @@ fn roots(project: &str, surface: Surface) -> Result<(Vec<PathBuf>, Vec<PathBuf>)
         Surface::Workflows => {
             let dir = crate::workflows_dir(project).map_err(|e| e.to_string())?;
             let project_file = crate::workflow_config::project_config_file(project).map_err(|e| e.to_string())?;
-            Ok((vec![dir], vec![project_file]))
+            // An in-repo project's own half, for the `git.host:` it may hold.
+            let local = crate::workflow_config::project_local_file(project).map_err(|e| e.to_string())?;
+            Ok((vec![dir], std::iter::once(project_file).chain(local).collect()))
         }
         Surface::Agents => Ok((vec![crate::agents_dir(project).map_err(|e| e.to_string())?], Vec::new())),
     }
@@ -386,8 +388,8 @@ fn roots(project: &str, surface: Surface) -> Result<(Vec<PathBuf>, Vec<PathBuf>)
 
 /// Refuse a plan this machine won't write for `project`: one with a path
 /// that isn't absolute, climbs (`..`), or lies outside the surface's config
-/// (the workflows directory and the project YAML, or the agents
-/// directory); or one that writes YAML this binary's loader can't read (a
+/// (the workflows directory, the project YAML and an in-repo project's
+/// `local.yaml`, or the agents directory); or one that writes YAML this binary's loader can't read (a
 /// status catalog, a workflow, the project YAML, an `agent.yaml`). Checks
 /// only read, but stay inside the same config.
 pub fn validate(project: &str, plan: &Plan) -> Result<(), WriteError> {

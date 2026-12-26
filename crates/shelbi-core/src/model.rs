@@ -307,6 +307,10 @@ pub const SHARED_PROJECT_FIELDS: &[&str] = &[
 /// YAML keys that belong in the *user-local* half of a split project
 /// config. Includes the legacy `workers` alias so a misplaced legacy key
 /// still routes to the right side of the split.
+///
+/// The user-local half may also say `git.host:`, and nothing else of the
+/// `git:` block: where the repository is hosted as this machine worked it out
+/// ([`local_git_host_only`]). The shared half's own `git.host:` wins over it.
 pub const LOCAL_PROJECT_FIELDS: &[&str] = &["repo", "machines", "editor", "workspaces", "workers"];
 
 /// One blocking-dialog signature: a substring that, when present in a
@@ -1839,7 +1843,9 @@ impl Project {
     ///
     /// Duplicate keys — the same field name appearing in both halves —
     /// are rejected: which side wins is not a decision this layer should
-    /// make, so the merge refuses instead of silently dropping one.
+    /// make, so the merge refuses instead of silently dropping one. The one
+    /// exception is `git.host:` ([`LOCAL_PROJECT_FIELDS`]): what the team
+    /// committed wins, and the user-local one fills in when it says nothing.
     pub fn from_split_yaml_str(shared_yaml: &str, local_yaml: &str) -> crate::Result<Self> {
         let shared_val: yaml_serde::Value = yaml_serde::from_str(shared_yaml)?;
         let local_val: yaml_serde::Value = yaml_serde::from_str(local_yaml)?;
@@ -1856,7 +1862,7 @@ impl Project {
         )?;
         check_field_placement(
             local_map,
-            "user-local",
+            USER_LOCAL,
             LOCAL_PROJECT_FIELDS,
             SHARED_PROJECT_FIELDS,
             "shared",
@@ -1867,6 +1873,10 @@ impl Project {
             merged.insert(k.clone(), v.clone());
         }
         for (k, v) in local_map {
+            if k.as_str() == Some(GIT_KEY) {
+                fill_in_git_host(&mut merged, v);
+                continue;
+            }
             if merged.contains_key(k) {
                 let name = k.as_str().unwrap_or("<non-string key>").to_string();
                 return Err(crate::Error::Other(format!(
@@ -1909,6 +1919,38 @@ fn require_mapping<'a>(
     })
 }
 
+/// What the split's user-local half is called in an error.
+const USER_LOCAL: &str = "user-local";
+const GIT_KEY: &str = "git";
+
+/// Whether `git`, the `git:` block of a split project's user-local half, holds
+/// only what it may there: `host:`. Everything else in the block is the
+/// team's, and belongs in the shared half.
+pub fn local_git_host_only(git: &yaml_serde::Value) -> bool {
+    git.as_mapping()
+        .is_some_and(|block| block.keys().all(|key| key.as_str() == Some("host")))
+}
+
+/// Add the user-local half's `git.host:` to `merged`, the shared half, unless
+/// that says one itself.
+fn fill_in_git_host(merged: &mut yaml_serde::Mapping, local_git: &yaml_serde::Value) {
+    let Some(host) = local_git.get("host").filter(|host| !host.is_null()) else {
+        return;
+    };
+    let block = merged
+        .entry(GIT_KEY.into())
+        .or_insert_with(|| yaml_serde::Value::Mapping(Default::default()));
+    if block.is_null() {
+        *block = yaml_serde::Value::Mapping(Default::default());
+    }
+    // A shared `git:` that isn't a mapping is left for the parser to refuse.
+    if let Some(block) = block.as_mapping_mut() {
+        if block.get("host").is_none_or(yaml_serde::Value::is_null) {
+            block.insert("host".into(), host.clone());
+        }
+    }
+}
+
 fn check_field_placement(
     map: &yaml_serde::Mapping,
     found_in: &'static str,
@@ -1916,9 +1958,12 @@ fn check_field_placement(
     valid_elsewhere: &[&str],
     other_file: &'static str,
 ) -> crate::Result<()> {
-    for (k, _) in map {
+    for (k, v) in map {
         let Some(name) = k.as_str() else { continue };
         if valid_here.contains(&name) {
+            continue;
+        }
+        if found_in == USER_LOCAL && name == GIT_KEY && local_git_host_only(v) {
             continue;
         }
         if valid_elsewhere.contains(&name) {
@@ -7234,6 +7279,37 @@ zen:
                 assert_eq!(expected_in, "shared");
             }
             other => panic!("expected MisplacedProjectField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_local_half_may_say_only_where_the_repository_is_hosted() {
+        const SHARED: &str = "config_mode: in-repo\norchestrator: { runner: claude }\n\
+             agent_runners:\n  claude: { command: claude, flags: [] }\n";
+        const LOCAL: &str = "repo: r\nmachines:\n  - { name: hub, kind: local, work_dir: /tmp }\n";
+        let load = |shared: &str, local: &str| {
+            Project::from_split_yaml_str(&format!("{SHARED}{shared}"), &format!("{LOCAL}{local}"))
+        };
+        let host = |shared: &str, local: &str| load(shared, local).unwrap().git_host();
+
+        assert_eq!(host("", ""), None);
+        assert_eq!(host("", "git: { host: github }\n"), Some(GitHost::Github));
+        assert_eq!(host("git:\n", "git: { host: github }\n"), Some(GitHost::Github), "an empty shared block");
+        assert_eq!(
+            host("git: { host: local }\n", "git: { host: github }\n"),
+            Some(GitHost::Local),
+            "what the team committed wins"
+        );
+        // The rest of the shared block stays.
+        let kept = load("git: { base_branch: trunk }\n", "git: { host: github }\n").unwrap();
+        assert_eq!((kept.base_branch(), kept.git_host()), ("trunk", Some(GitHost::Github)));
+
+        // Anything else of the block is the team's.
+        for misplaced in ["git: { base_branch: trunk }\n", "git: { host: github, branch_prefix: me }\n", "git: github\n"] {
+            assert!(
+                matches!(load("", misplaced), Err(crate::Error::MisplacedProjectField { .. })),
+                "{misplaced}"
+            );
         }
     }
 

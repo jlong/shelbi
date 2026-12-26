@@ -429,6 +429,9 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
         || id.ends_with(".registration.shared")
         || id.ends_with(".registration.local")
     {
+        if codes.contains(super::config_upgrade::PROJECT_GIT_HOST_CODE) {
+            heal_git_host(entry, applied);
+        }
         heal_registration(entry, &codes, applied);
     } else if id.ends_with(".statuses") {
         heal_statuses(entry, applied);
@@ -446,6 +449,24 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
 
 // ---------------------------------------------------------------------------
 // Project registration YAML — structural mutation
+
+/// Save `git.host: github` for a project that was already using GitHub
+/// ([`shelbi_state::project_properties::pin_git_host`]), comments kept. A file
+/// that sets a host by now is left alone.
+fn heal_git_host(entry: &InventoryEntry, applied: &mut Vec<AppliedChange>) {
+    let path = &entry.canonical_path;
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Some(out) = shelbi_state::project_properties::pin_git_host(&text, shelbi_core::GitHost::Github) else {
+        return;
+    };
+    if let Err(e) = write_atomic(path, &out) {
+        eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
+        return;
+    }
+    record(applied, entry, super::config_upgrade::PROJECT_GIT_HOST_CODE, path, "git.host->github".into());
+}
 
 fn heal_registration(entry: &InventoryEntry, codes: &BTreeSet<&str>, applied: &mut Vec<AppliedChange>) {
     let path = &entry.canonical_path;

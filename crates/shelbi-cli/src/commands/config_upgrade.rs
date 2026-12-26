@@ -212,6 +212,8 @@ pub fn detect(projects: &[String]) -> Result<UpgradeReport> {
     // Missing lifecycle-owned shipped defaults added in a newer release —
     // materialize them into projects that predate the addition.
     sniff_missing_lifecycle_defaults(&entries, &mut findings);
+    // Reads each project's checkout and PR records, not only its config.
+    sniff_git_host(&entries, &mut findings);
     // Runtime state, not a config surface, so it reads the hub root directly.
     sniff_legacy_workspace_state(&mut findings);
 
@@ -2172,6 +2174,39 @@ pub(crate) fn pre_local_issues_template() -> String {
 /// *only* when it carries no real data (an inert default) — a removed key that
 /// still holds user data routes to needs_judgment so nothing is silently lost.
 pub(crate) const REMOVED_PROJECT_KEYS: &[&str] = &["contextstore_sync", "assistant_name", "review"];
+
+/// A project that used GitHub before Shelbi looked at where a project is
+/// hosted, on a host whose name doesn't say so.
+pub(crate) const PROJECT_GIT_HOST_CODE: &str = "PROJECT_GIT_HOST_UNSET";
+
+/// Sniff projects that were already on GitHub through a host whose name
+/// doesn't say so ([`shelbi_state::git_host::has_github_history`]). Detection
+/// alone could call one plain Git, which merges without pull requests, so
+/// `git.host: github` is written down. It goes in the file on this machine:
+/// an in-repo project's `local.yaml`, never the one the repository shares.
+fn sniff_git_host(entries: &[InventoryEntry], out: &mut Vec<UpgradeFinding>) {
+    for entry in entries.iter().filter(|e| e.exists) {
+        let project = scope_label(&entry.scope);
+        let in_repo = entry.logical_id.ends_with(".registration.local");
+        if !in_repo && !entry.logical_id.ends_with(".registration") {
+            continue;
+        }
+        // A flat file beside a `local.yaml` is stale: nothing loads it.
+        let stale = !in_repo
+            && shelbi_state::project_dir(project).is_ok_and(|dir| dir.join("local.yaml").is_file());
+        if stale || !shelbi_state::git_host::has_github_history(project) {
+            continue;
+        }
+        out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            PROJECT_GIT_HOST_CODE,
+            "the project uses GitHub on a host whose name doesn't say so, and `git.host:` isn't set",
+            "Set `git.host: github`, so it keeps opening pull requests.",
+            Location { line: 1, column: 1 },
+        ));
+    }
+}
 
 fn sniff_project_registration(
     project: &str,
@@ -9467,6 +9502,110 @@ zen:
         assert!(f.id.starts_with("cfg-"));
         assert!(!f.rationale.is_empty());
         assert!(f.proposed_fix.contains("extend"));
+    }
+
+    /// A project at `<home>/repo` whose `origin` is `url`, registered in one
+    /// file or (`in_repo`) split between the repository and `local.yaml`.
+    /// Returns the file that belongs to this machine.
+    fn hosted_project(home: &Path, url: &str, in_repo: bool, extra: &str) -> PathBuf {
+        let repo = home.join("repo");
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join(".shelbi")).unwrap();
+        for args in [vec!["init", "-q"], vec!["remote", "add", "origin", url]] {
+            let done = shelbi_core::platform::command("git").arg("-C").arg(&repo).args(&args).status().unwrap();
+            assert!(done.success(), "git {args:?}");
+        }
+        let dir = repo.display();
+        let shared = format!(
+            "# Ours.\norchestrator:\n  runner: claude\nagent_runners:\n  claude:\n    command: claude\n{extra}"
+        );
+        let mine = format!(
+            "# Mine.\nrepo: '{dir}'\nmachines:\n  - name: hub\n    kind: local\n    work_dir: '{dir}'\nworkspaces: []\n"
+        );
+        let projects = home.join("projects");
+        let _ = std::fs::remove_dir_all(&projects);
+        std::fs::create_dir_all(projects.join("demo")).unwrap();
+        if in_repo {
+            std::fs::write(repo.join(".shelbi/project.yaml"), format!("config_mode: in-repo\n{shared}")).unwrap();
+            std::fs::write(projects.join("demo/local.yaml"), mine).unwrap();
+            projects.join("demo/local.yaml")
+        } else {
+            std::fs::write(projects.join("demo.yaml"), format!("{mine}{shared}")).unwrap();
+            projects.join("demo.yaml")
+        }
+    }
+
+    #[test]
+    fn a_project_that_used_github_keeps_doing_so_after_the_upgrade() {
+        use shelbi_state::git_host::for_project;
+        const CORP: &str = "git@git.corp.invalid:acme/widgets.git";
+        const TRACKER: &str = "issue_tracker:\n  backend: github\n  github:\n    repo: Acme/widgets\n";
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = fresh_home();
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        guard.set("SHELBI_HOME", &home);
+        guard.remove("SHELBI_HUB_SOCK");
+        let opened = |url: &str| {
+            shelbi_state::pr_status::note_state("demo", 7, Some("b"), Some(url), shelbi_core::PrState::Merged).unwrap();
+        };
+        let pinned = |outcome: &UpgradeOutcome| outcome.applied.iter().any(|c| c.code == PROJECT_GIT_HOST_CODE);
+        let opens_prs = || {
+            let project = shelbi_state::load_project("demo").unwrap();
+            for_project(&project).skips(shelbi_core::TransitionAction::OpenPr).is_none()
+        };
+
+        for in_repo in [false, true] {
+            for by_tracker in [true, false] {
+                let file = hosted_project(&home, CORP, in_repo, if by_tracker { TRACKER } else { "" });
+                if !by_tracker {
+                    opened("https://git.corp.invalid/acme/widgets/pull/7");
+                }
+                assert!(!opens_prs(), "the host's name doesn't say GitHub");
+                let shared = home.join("repo/.shelbi/project.yaml");
+                let shared_before = std::fs::read_to_string(&shared).ok();
+                let before = std::fs::read_to_string(&file).unwrap();
+
+                assert!(pinned(&run_startup_pass()), "in repo: {in_repo}, by tracker: {by_tracker}");
+                assert!(opens_prs());
+                let after = std::fs::read_to_string(&file).unwrap();
+                assert_eq!(after, format!("{before}git:\n  host: github\n"));
+                assert_eq!(std::fs::read_to_string(&shared).ok(), shared_before, "the shared file is the team's");
+                let entries = live_entries(&["demo".to_string()]).unwrap();
+                let entry = entries.iter().find(|e| e.canonical_path.ends_with(file.file_name().unwrap())).unwrap();
+                let lint = super::super::config_surfaces::lint_live(
+                    &["demo".to_string()],
+                    super::super::config_surfaces::TrackerLint::Offline,
+                );
+                let about: Vec<_> =
+                    lint.unwrap().diagnostics.into_iter().filter(|d| d.file == entry.canonical_path).collect();
+                assert!(about.is_empty(), "{about:?}");
+
+                assert!(!pinned(&run_startup_pass()), "once");
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+            }
+        }
+
+        // No history, a host that says for itself, a setting of its own, and
+        // a project that left GitHub: nothing is written.
+        const GITLAB: &str = "git@gitlab.corp.invalid:acme/widgets.git";
+        const LOCAL: &str = "git:\n  host: local\n";
+        let bare = home.join("bare/widgets.git").display().to_string();
+        for (url, extra, pr) in [
+            (CORP, "", None),
+            (GITLAB, TRACKER, None),
+            (bare.as_str(), TRACKER, None),
+            ("git@github.com:acme/widgets.git", TRACKER, None),
+            (CORP, LOCAL, Some("https://git.corp.invalid/acme/widgets/pull/7")),
+            (CORP, "", Some("https://github.com/acme/widgets/pull/7")),
+        ] {
+            let file = hosted_project(&home, url, false, extra);
+            if let Some(pr) = pr {
+                opened(pr);
+            }
+            let before = std::fs::read_to_string(&file).unwrap();
+            assert!(!pinned(&run_startup_pass()), "{url} {extra} {pr:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        }
     }
 
     #[test]
