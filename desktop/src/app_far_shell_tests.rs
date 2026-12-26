@@ -421,6 +421,77 @@ fn a_far_shell_tab_splits_there_in_the_focused_panes_folder(cx: &mut TestAppCont
     assert_eq!(tabs_of(cx, h), [FAR]);
 }
 
+/// What each of the shown tab's `panes` shows.
+#[cfg(unix)]
+fn screens<const N: usize>(cx: &mut TestAppContext, h: Win, panes: [&PaneId; N]) -> [String; N] {
+    read(cx, h, |w, cx| {
+        let sessions = &w.shown_panes().unwrap().sessions;
+        panes.map(|id| {
+            let text = sessions[id].view.read(cx).pane().map(|t| t.read(cx).terminal_text());
+            text.unwrap_or_default().trim().to_string()
+        })
+    })
+}
+
+/// Ctrl+H, J, K and L (`shell-tab-focus-keys`) in a far shell tab, as in one
+/// here: the shell's in one pane, the focus's between two side by side. `cat`
+/// runs in each, so the terminal shows what reached it (`^H`, once).
+#[cfg(unix)]
+#[gpui::test]
+fn the_focus_keys_move_between_a_far_shell_tabs_panes(cx: &mut TestAppContext) {
+    let (rig, h) = setup(cx, "fx");
+    let id = open_one(cx, h);
+    let first = read(cx, h, |w, _| w.shown_panes().unwrap().layout().focused().clone());
+    // The letter after them shows that each arrived before it was looked at.
+    keys(cx, h, "ctrl-h ctrl-l ctrl-k x");
+    settle(cx, "the shell's keys", |cx| {
+        draw(cx, h);
+        screens(cx, h, [&first])[0].contains('x')
+    });
+    assert_eq!(screens(cx, h, [&first]), ["^H^L^Kx"], "once each");
+
+    let second = split(cx, h, PaneCommand::SplitRight);
+    live(cx, h, &id, 2);
+    let focused = |cx: &mut TestAppContext| {
+        update(cx, h, |w, window, cx| {
+            let set = w.shown_panes().unwrap();
+            let at = set.layout().focused().clone();
+            assert!(set.sessions[&at].view.read(cx).contains_focus(window, cx), "{at} has the keyboard");
+            at
+        })
+    };
+    assert_eq!(focused(cx), second);
+    if !crate::keys::MAC {
+        // A terminal keeps every plain Ctrl key; Ctrl+Shift+H steps left.
+        keys(cx, h, "ctrl-shift-h");
+        assert_eq!(focused(cx), first);
+        return;
+    }
+    keys(cx, h, "ctrl-l");
+    assert_eq!(focused(cx), second, "the right edge");
+    keys(cx, h, "ctrl-h");
+    assert_eq!(focused(cx), first);
+    keys(cx, h, "ctrl-h");
+    assert_eq!(focused(cx), first, "the left edge");
+    keys(cx, h, "y");
+    keys(cx, h, "ctrl-l");
+    assert_eq!(focused(cx), second);
+    keys(cx, h, "z");
+    let mut on = [String::new(), String::new()];
+    for _ in 0..200 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        draw(cx, h);
+        on = screens(cx, h, [&first, &second]);
+        if on[0].contains('y') && on[1].contains('z') {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(on, ["^H^L^Kxy", "z"], "no focus key reached a shell");
+    rig.nothing_here();
+}
+
 /// A split of a remote project tab: the main pane's folder is the project's
 /// there, or the shown workspace's worktree there.
 #[gpui::test]

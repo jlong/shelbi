@@ -246,7 +246,7 @@ stub the app writes lists it as comments. Making it rebindable in
 | Close window | ⌘W | Ctrl+Shift+W |
 | Quit (agents keep running) | ⌘Q | Ctrl+Shift+Q |
 | Sidebar | ⌃⌘S | Ctrl+Shift+S |
-| Focus the sidebar from a terminal | `keys.yaml`'s ⌃H | Ctrl+Shift+H |
+| Focus the pane on the left, else the sidebar, from a terminal | `keys.yaml`'s ⌃H | Ctrl+Shift+H |
 | Orchestrator, Issues, Changelog | ⌘O ⌘I ⌘L | Ctrl+Shift+O, I, L |
 | Project tabs | ⌘1 to ⌘9 | Ctrl+Shift+1 to 9 |
 | Sidebar rows | ⌃1 to ⌃9 | Alt+1 to Alt+9 |
