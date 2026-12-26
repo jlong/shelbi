@@ -64,6 +64,7 @@ use crate::git::{
     wait_for_merge_commit_sha,
 };
 use crate::workspace::workspace_worktree;
+use crate::zen_flow::GitLandingPin;
 
 mod local;
 
@@ -685,10 +686,14 @@ pub fn merge(
         // `gh`. Merge with git in the hub checkout: through `origin` when the
         // project has one (fetch, merge, push), in its own refs when it has
         // no remote. The outcomes are the hub-side path's.
+        //
+        // A Zen-flowed task lands only the commits the probe graded.
+        let pin = crate::zen_flow::git_landing_pin(project, task)?;
+        let pin = pin.as_ref();
         let merged = if hosting.has_origin() {
-            merge_hub_side(&host, &wt, &branch, &target, strategy, &task.id)?
+            merge_via_origin(&host, &wt, &branch, &target, strategy, &task.id, pin)?
         } else {
-            local::merge(&host, &wt, &branch, &target, strategy, &task.id)?
+            local::merge(&host, &wt, &branch, &target, strategy, &task.id, pin)?
         };
         let outcome = match merged {
             HubMerge::Merged(sha) => MergeOutcome::HubSide { sha, target: target.clone() },
@@ -1370,6 +1375,22 @@ fn merge_hub_side(
     strategy: MergeStrategy,
     task_id: &str,
 ) -> Result<HubMerge> {
+    merge_via_origin(host, wt, branch, target, strategy, task_id, None)
+}
+
+/// [`merge_hub_side`], held to `pin` when there is one. Then the tips are read
+/// once after the fetch, and the commits compared with the pin are the ones
+/// merged, whatever else fetches meanwhile. A branch that has to be rebased is
+/// rebased only for the merge, and stays as it is on origin.
+fn merge_via_origin(
+    host: &Host,
+    wt: &str,
+    branch: &str,
+    target: &str,
+    strategy: MergeStrategy,
+    task_id: &str,
+    pin: Option<&GitLandingPin>,
+) -> Result<HubMerge> {
     // Probe `origin` for the branch *before* fetching so we can surface
     // the workflow-contract violation directly. A bare `git fetch
     // origin <branch>` against a missing ref dies with `couldn't find
@@ -1380,6 +1401,18 @@ fn merge_hub_side(
             "branch `{branch}` is not on origin — run the `push_branch` action \
              first, or push the branch manually and retry"
         )));
+    }
+
+    if let Some(pin) = pin {
+        let (branch_tip, target_tip) = fetch_tips(host, wt, branch, target)?;
+        let source =
+            checked_landing(host, wt, branch, &branch_tip, target, &target_tip, task_id, pin)?;
+        return match source {
+            Some(source) => merge_tips_and_push(
+                host, wt, &source, &target_tip, branch, target, strategy, task_id, Some(pin),
+            ),
+            None => Ok(HubMerge::AlreadyIntegrated),
+        };
     }
 
     run_or_command_err(
@@ -1416,20 +1449,102 @@ fn merge_hub_side(
     // wrong-base branch. `merge()` stays in handoff on the error.
     ensure_branch_descends_from_target(host, wt, branch, target, task_id)?;
 
+    merge_tips_and_push(
+        host,
+        wt,
+        &format!("origin/{branch}"),
+        &format!("origin/{target}"),
+        branch,
+        target,
+        strategy,
+        task_id,
+        None,
+    )
+}
+
+/// Fetch `branch` and `target` from origin and return the commits they are at.
+/// The refspecs are spelled out so the answer is what origin holds now, however
+/// the clone's own fetch settings are narrowed.
+fn fetch_tips(host: &Host, wt: &str, branch: &str, target: &str) -> Result<(String, String)> {
+    let tracking = |name: &str| format!("refs/remotes/origin/{name}");
+    let refspec = |name: &str| format!("+refs/heads/{name}:{}", tracking(name));
+    let (branch_spec, target_spec) = (refspec(branch), refspec(target));
+    run_or_command_err(
+        host,
+        wt,
+        &["git", "fetch", "-q", "origin", "--", &target_spec, &branch_spec],
+        || format!("git -C {wt} fetch -q origin -- {target_spec} {branch_spec}"),
+    )?;
+    let tip = |name: &str| {
+        rev_parse_commit(host, wt, &tracking(name))?.ok_or_else(|| {
+            Error::Other(format!("`origin/{name}` isn't in the hub checkout {wt} after a fetch"))
+        })
+    };
+    Ok((tip(branch)?, tip(target)?))
+}
+
+/// The tree of commit `rev`.
+fn tree_of(host: &Host, wt: &str, rev: &str) -> Result<String> {
+    let tree = run_capture_stdout(host, wt, &["git", "rev-parse", &format!("{rev}^{{tree}}")])?;
+    Ok(tree.trim().to_string())
+}
+
+/// Hold a merge of `branch_tip` into `target_tip` to `pin`, before any branch
+/// moves. Returns the commit to merge: `branch_tip`, or a rebase of it when it
+/// doesn't descend from the target. `None` when the checked work is on the
+/// target already.
+#[allow(clippy::too_many_arguments)]
+fn checked_landing(
+    host: &Host,
+    wt: &str,
+    branch: &str,
+    branch_tip: &str,
+    target: &str,
+    target_tip: &str,
+    task_id: &str,
+    pin: &GitLandingPin,
+) -> Result<Option<String>> {
+    pin.check_branch(branch, branch_tip)?;
+    let nothing_to_merge = is_ancestor(host, wt, branch_tip, target_tip)?
+        || local::content_already_in(host, wt, branch_tip, target_tip);
+    if nothing_to_merge && pin.landed_already(branch_tip, &tree_of(host, wt, target_tip)?) {
+        return Ok(None);
+    }
+    pin.check_target(target, target_tip)?;
+    if nothing_to_merge || is_ancestor(host, wt, target_tip, branch_tip)? {
+        return Ok(Some(branch_tip.to_string()));
+    }
+    local::rebase_detached(host, wt, branch, branch_tip, target, target_tip, task_id).map(Some)
+}
+
+/// Merge `source` into `base` in a throwaway worktree and push the result to
+/// `target` on origin. The two are the tips of `branch` and `target`.
+#[allow(clippy::too_many_arguments)]
+fn merge_tips_and_push(
+    host: &Host,
+    wt: &str,
+    source: &str,
+    base: &str,
+    branch: &str,
+    target: &str,
+    strategy: MergeStrategy,
+    task_id: &str,
+    pin: Option<&GitLandingPin>,
+) -> Result<HubMerge> {
     let tmp_path = unique_temp_worktree_path("merge", task_id);
     // git worktree add refuses to overwrite an existing path. Clean up
     // any stale dir from a previous crashed merge before we re-add.
     let _ = std::fs::remove_dir_all(&tmp_path);
     let tmp = tmp_path.to_string_lossy().into_owned();
-    let origin_target = format!("origin/{target}");
     run_or_command_err(
         host,
         wt,
-        &["git", "worktree", "add", "--detach", &tmp, &origin_target],
-        || format!("git -C {wt} worktree add --detach {tmp} {origin_target}"),
+        &["git", "worktree", "add", "--detach", &tmp, base],
+        || format!("git -C {wt} worktree add --detach {tmp} {base}"),
     )?;
 
-    let merged = merge_and_push_in_worktree(host, &tmp, branch, target, strategy, task_id);
+    let merged =
+        merge_and_push_in_worktree(host, &tmp, source, base, branch, target, strategy, task_id, pin);
 
     // Tear the worktree down regardless of outcome — a conflicted merge
     // must not leak a half-merged tree into $TMPDIR. Best-effort, same
@@ -1441,21 +1556,27 @@ fn merge_hub_side(
     merged
 }
 
-/// The mutating half of [`merge_hub_side`], run entirely inside the
-/// throwaway worktree at `tmp` (detached at `origin/<target>`). Split
+/// The mutating half of [`merge_tips_and_push`], run entirely inside the
+/// throwaway worktree at `tmp` (detached at `base`). Split
 /// out so the caller can tear the worktree down on every exit path
 /// without repeating the cleanup before each `?`.
+#[allow(clippy::too_many_arguments)]
 fn merge_and_push_in_worktree(
     host: &Host,
     tmp: &str,
+    source: &str,
+    base: &str,
     branch: &str,
     target: &str,
     strategy: MergeStrategy,
     task_id: &str,
+    pin: Option<&GitLandingPin>,
 ) -> Result<HubMerge> {
-    let origin_branch = format!("origin/{branch}");
-    let origin_target = format!("origin/{target}");
-    if !merge_into_worktree(host, tmp, &origin_branch, &origin_target, branch, strategy, task_id)? {
+    let merged = merge_into_worktree(host, tmp, source, base, branch, strategy, task_id)?;
+    if let Some(pin) = pin {
+        pin.check_result(branch, &tree_of(host, tmp, "HEAD")?)?;
+    }
+    if !merged {
         return Ok(HubMerge::AlreadyIntegrated);
     }
 
@@ -4634,6 +4755,9 @@ mod tests {
     /// Merging, restacking and the PR actions for a project that isn't on
     /// GitHub (`git_host`), against the GitHub routing.
     mod local_routing;
+
+    /// What a Zen check on record holds a merge off GitHub to.
+    mod zen_pin;
 
     fn auto_fire_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::test_lock::acquire()

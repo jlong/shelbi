@@ -21,11 +21,12 @@
 use shelbi_core::{validate_branch, Error, Host, Issue, MergeStrategy, Project, Result};
 
 use super::{
-    is_ancestor, merge_into_worktree, rev_parse_commit, run_capture_stdout, run_in_dir,
-    run_or_command_err, unique_temp_worktree_path, workspace_holding_branch, worktree_head,
-    HubMerge, RestackOutcome,
+    checked_landing, is_ancestor, merge_into_worktree, rev_parse_commit, run_capture_stdout,
+    run_in_dir, run_or_command_err, tree_of, unique_temp_worktree_path, workspace_holding_branch,
+    worktree_head, HubMerge, RestackOutcome,
 };
 use crate::git::locate_hub_workdir;
+use crate::zen_flow::GitLandingPin;
 
 fn heads(branch: &str) -> String {
     format!("refs/heads/{branch}")
@@ -40,6 +41,9 @@ fn heads(branch: &str) -> String {
 /// [`Error::RebaseConflict`] when that conflicts); a squash that stages
 /// nothing is already integrated; otherwise the merge commit lands on
 /// `target` and its SHA comes back.
+///
+/// Under a `pin` it merges the commit compared with the pin, and a branch that
+/// has to be rebased first is rebased only for the merge: its ref stays.
 pub(super) fn merge(
     host: &Host,
     wt: &str,
@@ -47,29 +51,37 @@ pub(super) fn merge(
     target: &str,
     strategy: MergeStrategy,
     task_id: &str,
+    pin: Option<&GitLandingPin>,
 ) -> Result<HubMerge> {
-    if rev_parse_commit(host, wt, &heads(branch))?.is_none() {
+    let Some(branch_tip) = rev_parse_commit(host, wt, &heads(branch))? else {
         return Err(Error::Other(format!(
             "branch `{branch}` isn't in the hub checkout {wt}. This project has no git \
              remote, so only branches made by its local workspaces can be merged"
         )));
-    }
+    };
     let Some(target_tip) = rev_parse_commit(host, wt, &heads(target))? else {
         return Err(Error::Other(format!(
             "base branch `{target}` doesn't exist in the hub checkout {wt}"
         )));
     };
 
-    let ahead = run_capture_stdout(
-        host,
-        wt,
-        &["git", "rev-list", "--count", &format!("{}..{}", heads(target), heads(branch))],
-    )?;
-    if ahead.trim() == "0" || content_already_in(host, wt, branch, &target_tip) {
-        return Ok(HubMerge::AlreadyIntegrated);
-    }
-
-    ensure_branch_descends_from_target(host, wt, branch, target, &target_tip, task_id)?;
+    let source = if let Some(pin) = pin {
+        match checked_landing(host, wt, branch, &branch_tip, target, &target_tip, task_id, pin)? {
+            Some(source) => source,
+            None => return Ok(HubMerge::AlreadyIntegrated),
+        }
+    } else {
+        let ahead = run_capture_stdout(
+            host,
+            wt,
+            &["git", "rev-list", "--count", &format!("{}..{}", heads(target), heads(branch))],
+        )?;
+        if ahead.trim() == "0" || content_already_in(host, wt, &heads(branch), &target_tip) {
+            return Ok(HubMerge::AlreadyIntegrated);
+        }
+        ensure_branch_descends_from_target(host, wt, branch, target, &target_tip, task_id)?;
+        heads(branch)
+    };
 
     let tmp_path = unique_temp_worktree_path("merge", task_id);
     let _ = std::fs::remove_dir_all(&tmp_path);
@@ -81,8 +93,13 @@ pub(super) fn merge(
         || format!("git -C {wt} worktree add --detach {tmp} {target_tip}"),
     )?;
 
-    let merged = merge_into_worktree(host, &tmp, &heads(branch), &target_tip, branch, strategy, task_id)
-        .and_then(|merged| merged.then(|| worktree_head(host, &tmp)).transpose());
+    let merged = merge_into_worktree(host, &tmp, &source, &target_tip, branch, strategy, task_id)
+        .and_then(|merged| {
+            if let Some(pin) = pin {
+                pin.check_result(branch, &tree_of(host, &tmp, "HEAD")?)?;
+            }
+            merged.then(|| worktree_head(host, &tmp)).transpose()
+        });
 
     let _ = run_in_dir(host, wt, &["git", "worktree", "remove", "--force", &tmp]);
     let _ = std::fs::remove_dir_all(&tmp_path);
@@ -94,14 +111,14 @@ pub(super) fn merge(
     Ok(HubMerge::Merged(sha))
 }
 
-/// Whether `branch`'s changes are already in `target_tip` under other
+/// Whether `source`'s changes are already in `target_tip` under other
 /// commits (an earlier squash): merging it in changes no file. Checked
 /// before the ancestry guard, whose rebase would replay a squashed
 /// branch's commits one by one and can conflict on the way to nothing.
 /// A git too old for `merge-tree --write-tree` (before 2.38) answers no,
 /// and the merge goes on as before.
-fn content_already_in(host: &Host, wt: &str, branch: &str, target_tip: &str) -> bool {
-    let Ok(out) = run_in_dir(host, wt, &["git", "merge-tree", "--write-tree", target_tip, &heads(branch)]) else {
+pub(super) fn content_already_in(host: &Host, wt: &str, source: &str, target_tip: &str) -> bool {
+    let Ok(out) = run_in_dir(host, wt, &["git", "merge-tree", "--write-tree", target_tip, source]) else {
         return false;
     };
     let merged = String::from_utf8_lossy(&out.stdout);
@@ -109,8 +126,7 @@ fn content_already_in(host: &Host, wt: &str, branch: &str, target_tip: &str) -> 
     if !out.status.success() || merged.is_empty() {
         return false;
     }
-    let tree = format!("{target_tip}^{{tree}}");
-    run_capture_stdout(host, wt, &["git", "rev-parse", &tree]).is_ok_and(|t| t.trim() == merged)
+    tree_of(host, wt, target_tip).is_ok_and(|tree| tree == merged)
 }
 
 /// The local twin of the hub-side ancestry guard: a branch that doesn't
@@ -129,39 +145,15 @@ fn ensure_branch_descends_from_target(
     if is_ancestor(host, wt, target_tip, &heads(branch))? {
         return Ok(());
     }
-    let conflict = || Error::RebaseConflict {
-        branch: branch.to_string(),
-        target: target.to_string(),
-        target_tip: Some(target_tip.to_string()),
-    };
     if checked_out_in(host, wt, branch)?.is_some() {
-        return Err(conflict());
+        return Err(rebase_conflict(branch, target, target_tip));
     }
     let Some(old) = rev_parse_commit(host, wt, &heads(branch))? else {
         return Err(Error::Other(format!("branch `{branch}` vanished from {wt} mid-merge")));
     };
+    let rebased = rebase_detached(host, wt, branch, &old, target, target_tip, task_id)?;
 
-    let tmp_path = unique_temp_worktree_path("merge-rebase", task_id);
-    let _ = std::fs::remove_dir_all(&tmp_path);
-    let tmp = tmp_path.to_string_lossy().into_owned();
-    run_or_command_err(
-        host,
-        wt,
-        &["git", "worktree", "add", "--detach", &tmp, &old],
-        || format!("git -C {wt} worktree add --detach {tmp} {old}"),
-    )?;
-    let rebased = (|| {
-        let rebase = run_in_dir(host, &tmp, &["git", "rebase", target_tip])?;
-        if !rebase.status.success() {
-            let _ = run_in_dir(host, &tmp, &["git", "rebase", "--abort"]);
-            return Err(conflict());
-        }
-        worktree_head(host, &tmp)
-    })();
-    let _ = run_in_dir(host, wt, &["git", "worktree", "remove", "--force", &tmp]);
-    let _ = std::fs::remove_dir_all(&tmp_path);
-
-    update_ref(host, wt, branch, &old, &rebased?)?;
+    update_ref(host, wt, branch, &old, &rebased)?;
     if !is_ancestor(host, wt, target_tip, &heads(branch))? {
         return Err(Error::Other(format!(
             "branch `{branch}` still does not descend from `{target}` after an auto-rebase; \
@@ -169,6 +161,47 @@ fn ensure_branch_descends_from_target(
         )));
     }
     Ok(())
+}
+
+fn rebase_conflict(branch: &str, target: &str, target_tip: &str) -> Error {
+    Error::RebaseConflict {
+        branch: branch.to_string(),
+        target: target.to_string(),
+        target_tip: Some(target_tip.to_string()),
+    }
+}
+
+/// Rebase `branch_tip` onto `target_tip` in a throwaway worktree and return
+/// the new commit. No branch moves. [`Error::RebaseConflict`] when it conflicts.
+pub(super) fn rebase_detached(
+    host: &Host,
+    wt: &str,
+    branch: &str,
+    branch_tip: &str,
+    target: &str,
+    target_tip: &str,
+    task_id: &str,
+) -> Result<String> {
+    let tmp_path = unique_temp_worktree_path("merge-rebase", task_id);
+    let _ = std::fs::remove_dir_all(&tmp_path);
+    let tmp = tmp_path.to_string_lossy().into_owned();
+    run_or_command_err(
+        host,
+        wt,
+        &["git", "worktree", "add", "--detach", &tmp, branch_tip],
+        || format!("git -C {wt} worktree add --detach {tmp} {branch_tip}"),
+    )?;
+    let rebased = (|| {
+        let rebase = run_in_dir(host, &tmp, &["git", "rebase", target_tip])?;
+        if !rebase.status.success() {
+            let _ = run_in_dir(host, &tmp, &["git", "rebase", "--abort"]);
+            return Err(rebase_conflict(branch, target, target_tip));
+        }
+        worktree_head(host, &tmp)
+    })();
+    let _ = run_in_dir(host, wt, &["git", "worktree", "remove", "--force", &tmp]);
+    let _ = std::fs::remove_dir_all(&tmp_path);
+    rebased
 }
 
 /// Move `target` from `old` to `new` (a descendant of it). Where a checkout
