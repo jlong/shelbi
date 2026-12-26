@@ -183,6 +183,11 @@ can come onto the board, or leave it, without changing status:
 between reading every open issue and using GitHub's search, as the repo passes
 1,000 open issues.
 
+`board shared-id id=<id> issues=#<N>,#<M> note="..."` marks an id that two open
+GitHub issues both have, with or without board rules. Shelbi acts on neither until
+one of them loses the label: see
+[Two issues with the same id](/docs/concepts/github-issues#two-issues-with-the-same-id).
+
 To see why one issue came or went, run
 [`shelbi issue why <id>`](/docs/cli/issue#why).
 

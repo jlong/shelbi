@@ -309,10 +309,33 @@ impl GhWorld {
         self.issues.iter_mut().find(|i| i["number"] == n)
     }
 
-    fn by_label(&self, label: &str) -> Option<&serde_json::Value> {
+    fn by_label(&self, label: &str) -> Vec<&serde_json::Value> {
         self.issues
             .iter()
-            .find(|i| i["labels"].as_array().is_some_and(|l| l.iter().any(|x| x["name"] == label)))
+            .filter(|i| i["labels"].as_array().is_some_and(|l| l.iter().any(|x| x["name"] == label)))
+            .collect()
+    }
+
+    /// `BoardIssues` and `IssuesByNumber`: each `iN: issue(number: n)` alias
+    /// answered from the table, null for a number that names nothing.
+    fn issues_by_number(&self, query: &str, with_projects: bool) -> String {
+        let mut repo = serde_json::Map::new();
+        for line in query.lines().map(str::trim) {
+            let Some((alias, rest)) = line.split_once(": issue(number: ") else { continue };
+            let n = rest.split(')').next().and_then(|n| n.parse::<i64>().ok());
+            let node = self
+                .issues
+                .iter()
+                .find(|i| n.is_some_and(|n| i["number"] == n))
+                .map(|i| board_node(i, with_projects))
+                .unwrap_or(serde_json::Value::Null);
+            repo.insert(alias.to_string(), node);
+        }
+        json!({ "data": {
+            "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-08-01T01:00:00Z" },
+            "repository": repo,
+        }})
+        .to_string()
     }
 }
 
@@ -393,24 +416,16 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
                     }
                     return Ok(w.search_response(&q, after, with_projects));
                 }
-                "BoardIssues" => {
-                    let mut repo = serde_json::Map::new();
-                    for line in query.lines().map(str::trim) {
-                        let Some((alias, rest)) = line.split_once(": issue(number: ") else { continue };
-                        let n = rest.split(')').next().and_then(|n| n.parse::<i64>().ok());
-                        let node = w
-                            .issues
-                            .iter()
-                            .find(|i| n.is_some_and(|n| i["number"] == n))
-                            .map(|i| board_node(i, with_projects))
-                            .unwrap_or(serde_json::Value::Null);
-                        repo.insert(alias.to_string(), node);
-                    }
-                    return Ok(json!({ "data": {
-                        "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-08-01T01:00:00Z" },
-                        "repository": repo,
-                    }})
-                    .to_string());
+                "BoardIssues" | "IssuesByNumber" => return Ok(w.issues_by_number(query, with_projects)),
+                // GitHub answers with every issue that has the label, up to the
+                // query's `first: 2`.
+                "IdSearch" => {
+                    let q = fields(args).into_iter().find(|(k, _)| k == "q").map(|(_, v)| v).unwrap_or_default();
+                    let label = q.split_once("label:\"").and_then(|(_, l)| l.split('"').next()).unwrap_or("");
+                    let nodes: Vec<serde_json::Value> =
+                        w.by_label(label).into_iter().take(2).map(|i| json!({ "number": i["number"] })).collect();
+                    return Ok(json!({ "data": { "rateLimit": { "remaining": 4999 }, "search": { "nodes": nodes } } })
+                        .to_string());
                 }
                 "IssueWhy" => {
                     let f = fields(args);
@@ -592,7 +607,8 @@ pub fn gh_world_runner(world: GhShared) -> impl Fn(&[&str]) -> crate::Result<Str
             }
             ("GET", Some("issues"), None, _) => {
                 if let Some(label) = args.iter().find_map(|a| a.strip_prefix("labels=")) {
-                    return Ok(w.by_label(label).map(|i| i.to_string()).unwrap_or_default());
+                    let hits = w.by_label(label);
+                    return Ok(hits.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("\n"));
                 }
                 let state = if joined.contains("state=closed") {
                     Some("closed")

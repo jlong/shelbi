@@ -10225,6 +10225,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             rules_resolution: None,
             facts: Default::default(),
             read_strategy: None,
+            shared_ids: Default::default(),
         };
         shelbi_state::write_board_index(name, &idx).unwrap();
     }

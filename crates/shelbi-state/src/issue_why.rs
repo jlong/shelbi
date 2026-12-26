@@ -228,6 +228,14 @@ fn github_why(project: &str, cfg: &IssueTrackerConfig, reference: &str) -> Resul
         }
     };
 
+    // An id several open issues have names none of them, and none is on the
+    // board, whatever the rules say.
+    let shared = index.as_ref().and_then(|i| i.shared_ids.get_key_value(&found.row.issue.task.id));
+    if let Some((id, numbers)) = shared.filter(|_| !found.closed) {
+        let problem = crate::board_index::shared_id_text(id, numbers);
+        return Ok(IssueWhy::new(reference, WhyOutcome::Unresolved { problem }));
+    }
+
     let viewer = index.as_ref().and_then(|i| i.viewer_login.clone());
     let check = read_github_rules_cache(project)
         .filter(|c| c.schema_version == crate::board_rules::GITHUB_RULES_SCHEMA_VERSION && c.repo == repo);
