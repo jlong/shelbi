@@ -63,6 +63,10 @@
 //! PgDn/PgUp a page, Home/End (⌘↑/⌘↓) the ends, J/K or ⌥↓/⌥↑ the next and
 //! previous entry, ⌘F or `/` search, Esc clear the search.
 //!
+//! A video in a description plays where it sits on macOS, and is a card that
+//! opens it elsewhere (`views::changelog_video`): right after a click on one,
+//! Space is its play and pause.
+//!
 //! Links: an issue chip opens the issue in Shelbi (its detail on the board,
 //! [`ChangelogEvent::OpenIssue`]); a PR or URL chip opens the browser. A PR
 //! number with no known GitHub repository draws disabled.
@@ -90,6 +94,7 @@ use shelbi_app::changelog::{
 use super::activity_list::{FeedList, OVERDRAW};
 use super::activity_state::ItemKey;
 use super::changelog_strip::{self as strip, Glide, StripLabel, StripMotion};
+use super::changelog_video::Videos;
 use super::overlay::lightbox::{Lightbox, LightboxImage};
 use super::{board_scroll, markdown, version_tag};
 use crate::assets::{icons, Icon};
@@ -323,6 +328,10 @@ pub struct ChangelogView {
     clock: Rc<dyn Fn() -> Instant>,
     reduce_motion: Rc<dyn Fn() -> bool>,
     bodies: HashMap<String, Body>,
+    videos: Entity<Videos>,
+    /// The page rendered in the window's frame being drawn
+    /// ([`Self::before_draw`], [`Self::after_draw`]).
+    rendered: bool,
     /// The band's search field, made on first draw (an input needs the
     /// window).
     search_input: Option<Entity<InputState>>,
@@ -378,9 +387,11 @@ impl ChangelogView {
                 break;
             }
         });
+        let focus = cx.focus_handle();
+        let videos = cx.new(|_| Videos::new(focus.clone()));
         ChangelogView {
             model: ChangelogModel::new(),
-            focus: cx.focus_handle(),
+            focus,
             needs_focus: true,
             refresher,
             list: FeedList::new(),
@@ -404,6 +415,8 @@ impl ChangelogView {
             clock: Rc::new(Instant::now),
             reduce_motion: Rc::new(crate::platform::motion::reduce_motion),
             bodies: HashMap::new(),
+            videos,
+            rendered: false,
             search_input: None,
             loading_more: false,
             reveal: None,
@@ -431,6 +444,31 @@ impl ChangelogView {
     /// background reads without waiting on one in flight.
     pub fn stop_workers(&mut self) {
         self.refresher.stop_without_waiting();
+    }
+
+    /// Whether the window should say when a frame doesn't show the page
+    /// ([`Self::before_draw`]): a video was played on it.
+    pub fn plays_video(&self, cx: &App) -> bool {
+        self.videos.read(cx).is_held()
+    }
+
+    /// The window starts a frame, which may show the page or not.
+    pub fn before_draw(&mut self) {
+        self.rendered = false;
+    }
+
+    /// Every view of that frame has rendered: one without the page stops its
+    /// videos.
+    pub fn after_draw(&mut self, cx: &mut Context<Self>) {
+        if !self.rendered {
+            self.videos.update(cx, |v, _| v.leave());
+        }
+    }
+
+    /// The page's videos, for tests to give a fake player.
+    #[cfg(any(test, feature = "visual-check"))]
+    pub(crate) fn videos(&self) -> &Entity<Videos> {
+        &self.videos
     }
 
     /// Take keyboard focus on the next frame (the window calls this when the
@@ -797,7 +835,21 @@ impl ChangelogView {
         if self.search_focused(window, cx) {
             return;
         }
-        let Some(nav) = nav_for(&ev.keystroke) else {
+        let nav = nav_for(&ev.keystroke);
+        // Right after a click on a video, Space is that video's.
+        let toggled = self.videos.update(cx, |v, cx| {
+            let space = nav == Some(Nav::PageDown) && ev.keystroke.key == "space";
+            // Held down, it does nothing more.
+            let toggled = space && if ev.is_held { v.is_armed() } else { v.space(window, cx) };
+            if !toggled {
+                v.disarm();
+            }
+            toggled
+        });
+        if toggled {
+            return cx.stop_propagation();
+        }
+        let Some(nav) = nav else {
             return;
         };
         if nav == Nav::ClearSearch && self.model.query().is_empty() {
@@ -1721,7 +1773,7 @@ impl ChangelogView {
                     cx.emit(event);
                 });
             });
-            markdown::body_with_state(&state, theme, Some(entry.images(&self.project)), Some(open))
+            markdown::body_with_state(&state, theme, Some(entry.images(&self.project)), Some(open), Some(&self.videos))
         });
         let files: Vec<AnyElement> = entry
             .listed_attachments()
@@ -1923,7 +1975,7 @@ pub fn link_icon(kind: LinkKind) -> Icon {
 }
 
 /// Open an attachment with the system opener. A test records it instead.
-fn open_file(path: &std::path::Path, cx: &mut App) {
+pub(super) fn open_file(path: &std::path::Path, cx: &mut App) {
     #[cfg(test)]
     {
         let _ = cx;
@@ -2113,6 +2165,7 @@ impl Render for ChangelogView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
+        self.rendered = true;
         let theme = Theme::of(cx);
         let header = self.render_header(&theme, window, cx);
         let body = self.render_body(&theme, window, cx);
@@ -2121,6 +2174,7 @@ impl Render for ChangelogView {
             .track_focus(&self.focus)
             .key_context("Changelog")
             .on_key_down(cx.listener(Self::on_key))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.videos.update(cx, |v, _| v.disarm())))
             .relative()
             .flex()
             .flex_col()
@@ -2335,12 +2389,12 @@ pub(crate) mod tests {
         let files = shelbi_state::changelog::prepare_attachments(&[
             shelbi_state::changelog::NewAttachment {
                 source: src.join("shot.png"),
-                kind: shelbi_state::changelog::AttachmentKind::Image,
+                attach_as: shelbi_state::changelog::AttachAs::Image,
                 alt: Some("The board after".into()),
             },
             shelbi_state::changelog::NewAttachment {
                 source: src.join("bench.csv"),
-                kind: shelbi_state::changelog::AttachmentKind::File,
+                attach_as: shelbi_state::changelog::AttachAs::File,
                 alt: None,
             },
         ])
@@ -2403,7 +2457,7 @@ pub(crate) mod tests {
         let added = add_entry(project, entry("Lightbox", &[], "Click to zoom.")).unwrap();
         let image = |name: &str, alt: &str| shelbi_state::changelog::NewAttachment {
             source: src.join(name),
-            kind: shelbi_state::changelog::AttachmentKind::Image,
+            attach_as: shelbi_state::changelog::AttachAs::Image,
             alt: Some(alt.into()),
         };
         let files =
@@ -3793,7 +3847,7 @@ pub(crate) mod tests {
             if i >= 12 && i % 4 == 0 && i < 46 || (52..60).contains(&i) {
                 let files = shelbi_state::changelog::prepare_attachments(&[shelbi_state::changelog::NewAttachment {
                     source: src.join("tall.png"),
-                    kind: shelbi_state::changelog::AttachmentKind::Image,
+                    attach_as: shelbi_state::changelog::AttachAs::Image,
                     alt: Some("A tall one".into()),
                 }])
                 .unwrap();

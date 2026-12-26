@@ -7,7 +7,7 @@
 //! versioned by `schema_version` and documented on the CLI docs page
 //! (`site/content/docs/cli/changelog.mdx`). `strip-links` cleans up older
 //! entries whose description ends with a list that only repeats their
-//! frontmatter links. `add --image/--attach` and `attach` copy files into the
+//! frontmatter links. `add --image/--video/--attach` and `attach` copy files into the
 //! entry's `assets/<entry-id>/` directory and print where each one landed.
 
 use std::io::{IsTerminal, Read};
@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 use shelbi_state::changelog::{
-    self, Attachment, AttachmentKind, BareDate, ChangelogEntry, Link, NewAttachment, NewEntry,
+    self, AttachAs, Attachment, AttachmentKind, BareDate, ChangelogEntry, Link, NewAttachment, NewEntry,
     PrRef, StoredAttachment,
 };
 
@@ -50,8 +50,14 @@ Attachments:
                           entry and show it inline: `![alt](assets/...)` is
                           added at the end of the description. The alt text
                           (its caption) defaults to the file name.
-  --attach <file>         copy any other file (a log, a PDF, a zip, a video);
-                          it is listed under the entry.
+  --video <file>[:<caption>]
+                          copy a video (mp4, m4v, mov) into the entry and show
+                          it inline, the same way. The desktop app on macOS
+                          plays it on the Changelog page; elsewhere it opens
+                          in the system's player.
+  --attach <file>         copy any other file (a log, a PDF, a zip); it is
+                          listed under the entry. So is a video attached with
+                          this instead of --video.
 
   Files are copied, never moved, into the changelog's assets/<entry-id>/
   directory, at most 50 MB each. A name already taken there gets a number
@@ -106,7 +112,7 @@ EXAMPLES
     /// changelog-template.md.
     #[command(after_long_help = format!("{LINK_HELP}\n\n{ATTACH_HELP}"))]
     Add(AddArgs),
-    /// Add images and files to an existing entry. ENTRY_ID is the id `list`
+    /// Add images, videos and files to an existing entry. ENTRY_ID is the id `list`
     /// shows, or a unique prefix of one.
     #[command(after_long_help = ATTACH_HELP)]
     Attach {
@@ -281,6 +287,10 @@ pub struct FileArgs {
     /// `shot.png:Jobs sheet after the change`. Repeatable.
     #[arg(long = "image", value_name = "FILE[:ALT]")]
     images: Vec<String>,
+    /// A video (mp4, m4v or mov) to show inline, with an optional caption:
+    /// `demo.mp4` or `demo.mp4:The panel sliding open`. Repeatable.
+    #[arg(long = "video", value_name = "FILE[:CAPTION]")]
+    videos: Vec<String>,
     /// Any other file to list under the entry. Repeatable.
     #[arg(long = "attach", value_name = "FILE")]
     attach: Vec<String>,
@@ -288,24 +298,24 @@ pub struct FileArgs {
 
 impl FileArgs {
     fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.attach.is_empty()
+        self.images.is_empty() && self.videos.is_empty() && self.attach.is_empty()
     }
 
-    /// The files asked for, images first, each in the order given.
+    /// The files asked for: images, then videos, then the rest, each in the
+    /// order given.
     fn new_attachments(&self) -> Result<Vec<NewAttachment>> {
         let mut out = Vec::new();
-        for value in &self.images {
-            let (source, alt) = split_image_arg(value, |p| p.is_file())?;
-            out.push(NewAttachment {
-                source,
-                kind: AttachmentKind::Image,
-                alt,
-            });
+        let inline = [("--image", AttachAs::Image, &self.images), ("--video", AttachAs::Video, &self.videos)];
+        for (flag, attach_as, values) in inline {
+            for value in values {
+                let (source, alt) = split_caption_arg(flag, value, |p| p.is_file())?;
+                out.push(NewAttachment { source, attach_as, alt });
+            }
         }
         for value in &self.attach {
             out.push(NewAttachment {
                 source: PathBuf::from(value),
-                kind: AttachmentKind::File,
+                attach_as: AttachAs::File,
                 alt: None,
             });
         }
@@ -313,10 +323,10 @@ impl FileArgs {
     }
 }
 
-/// Split `--image <file>[:<alt>]`: the whole value when it names a file (a
+/// Split `flag`'s `<file>[:<caption>]` (`--image`, `--video`): the whole value when it names a file (a
 /// path may hold a colon), else the shortest prefix before a `:` that does,
-/// the rest being the alt text.
-fn split_image_arg(value: &str, exists: impl Fn(&Path) -> bool) -> Result<(PathBuf, Option<String>)> {
+/// the rest being the caption.
+fn split_caption_arg(flag: &str, value: &str, exists: impl Fn(&Path) -> bool) -> Result<(PathBuf, Option<String>)> {
     if exists(Path::new(value)) {
         return Ok((PathBuf::from(value), None));
     }
@@ -328,7 +338,7 @@ fn split_image_arg(value: &str, exists: impl Fn(&Path) -> bool) -> Result<(PathB
         }
     }
     let path = value.split(':').next().unwrap_or(value);
-    bail!("--image {value}: no such file `{path}`")
+    bail!("{flag} {value}: no such file `{path}`")
 }
 
 /// How entries print.
@@ -440,7 +450,7 @@ pub fn run(project_opt: Option<String>, cmd: ChangelogCmd) -> Result<()> {
             format,
         } => {
             if files.is_empty() {
-                bail!("nothing to attach: give --image <file> or --attach <file>");
+                bail!("nothing to attach: give --image <file>, --video <file> or --attach <file>");
             }
             ensure_writable(&project)?;
             let prepared =
@@ -1088,7 +1098,7 @@ mod tests {
     #[test]
     fn image_args_split_off_alt_text_only_after_a_real_file() {
         let exists = |p: &Path| ["shot.png", "a:b.png", "/tmp/x.png"].contains(&p.to_str().unwrap());
-        let split = |v: &str| split_image_arg(v, exists).map_err(|e| e.to_string());
+        let split = |v: &str| split_caption_arg("--image", v, exists).map_err(|e| e.to_string());
         assert_eq!(split("shot.png").unwrap(), (PathBuf::from("shot.png"), None));
         assert_eq!(
             split("shot.png:The board: after").unwrap(),

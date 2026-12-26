@@ -171,3 +171,65 @@ are on the project's machine. `shelbi_app::far_files` copies them here:
   are asked for again on their own.
 - **Where copies are.** A private folder under the temp directory. Images go when
   the app quits; opened attachments stay, since another app may have them open.
+
+## Videos (`changelog-video`)
+
+`![caption](assets/<entry>/demo.mp4)`, what `shelbi changelog add --video` and
+`attach --video` write, is a video: `mp4`, `m4v` or `mov`, told from an image by
+its extension (`shelbi_state::changelog::has_video_extension`). Its frontmatter
+`kind` is `file`, since a version of Shelbi from before this reads only `image`
+and `file`; that version lists it under the entry, where a click opens it.
+
+```
+ at rest                            playing, the pointer over it
+ ┌─────────────────────────────┐    ┌─────────────────────────────┐
+ │                             │    │                             │
+ │             ( ▶ )           │    │                             │
+ │                       0:12  │    │ ❚❚ ━━━━━●──────  0:05 / 0:12│
+ └─────────────────────────────┘    └─────────────────────────────┘
+ The highlight sliding              The highlight sliding
+```
+
+- **On macOS it plays in its place** (`src/views/changelog_video.rs`), at its own
+  size or scaled down to the column, as an image is. A click plays it and another
+  pauses it; so does Space right after a click, until another key or a press
+  elsewhere, when Space is a page down again. The controls show while the pointer
+  is over it or it's paused partway. The bar seeks as it's dragged. At the end it
+  goes back to its first frame.
+- **Elsewhere, and for a codec macOS doesn't have**, it's a card (a play button,
+  the name, the size) that opens the system's player. The TUI writes
+  `[video: caption]` where it sits and keeps its chip under Attachments.
+- **Damaged or missing**, it's the placeholder an image has, with why.
+- **What stops it.** Starting another video, in any window; scrolling it out of
+  view; another page or tab, or a zoomed pane over the page; closing the window.
+  Leaving the page lets go of its players, so it's at rest when you come back.
+- **Never in a gallery or the lightbox.** A video between images splits them.
+
+How it works:
+
+- **Frames are drawn by gpui, not by a view over the window**
+  (`src/platform/video.rs`). AVFoundation hands over pixel buffers
+  (`AVPlayerItemVideoOutput`) and `Window::paint_surface` draws them in gpui's own
+  scene, so they scroll, clip and stack with the page. An `AVPlayerLayer` would
+  draw over menus and out of its pane. gpui 0.3.9's surfaces take one format
+  (`420f`) and one matrix (BT.601) and have no corner radius; the module's docs
+  say how each is met. No new crate: `objc2` message sends, and the frameworks
+  linked by the module.
+- **Cost.** A first frame is read off the UI thread, two at a time, once its place
+  is within 200pt of the view, at no more than twice the size it can be drawn.
+  Up to 24 are kept, and every size, so scrolling back doesn't move the page. A
+  player exists only from a click to the end of the video or of the visit. Only a
+  video that's playing asks for frames; with none, the page isn't drawn again.
+- **A remote project's video** is the card, and nothing is copied until it's
+  clicked: then `far_files` copies it as an attachment (50 MB), the card says
+  "Downloading…" or why it failed, and it plays in place when it's here, unless
+  the reader moved on. Another click tries again.
+- **Tests**: `views/changelog_video_tests.rs` (over a fake reader and player, on
+  every system), `app_changelog_video_tests.rs` (pages, tabs, windows, splits),
+  `app_far_files_tests.rs` (the copy), and `platform/video.rs`, which reads a
+  2 KB clip (`tests/fixtures/clip.mp4`) with AVFoundation itself. It was made
+  with ffmpeg: four color quarters, one second, a silent sound track.
+- **Real playback** needs the main thread, which no test has:
+  `SHELBI_VISUAL_ONLY=changelog-video shelbi-desktop --visual-figma <dir>` plays
+  the same clip, or the file `SHELBI_VISUAL_VIDEO` names, checks play, pause,
+  seek and end, and saves a picture of each, and one under the lightbox.

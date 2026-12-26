@@ -544,6 +544,8 @@ pub mod glyphs {
 
     /// A workspace whose agent is working (green).
     pub const PLAY: Glyph = Glyph { name: "play", size: 12 };
+    /// A playing video's pause button, beside [`PLAY`]'s (the Changelog's).
+    pub const PAUSE: Glyph = Glyph { name: "pause", size: 12 };
     /// A review being served (cyan).
     pub const CHECK: Glyph = Glyph { name: "check", size: 12 };
     /// An idle workspace, a queued review.
@@ -574,12 +576,13 @@ pub mod glyphs {
 
     #[cfg(test)]
     pub const ALL: &[Glyph] =
-        &[PLAY, CHECK, DOT, QUESTION, WAITING, CHEVRON_DOWN, DISCARD, CHAT_BUBBLE, CIRCLE_SOLID, HAND_RAISED];
+        &[PLAY, PAUSE, CHECK, DOT, QUESTION, WAITING, CHEVRON_DOWN, DISCARD, CHAT_BUBBLE, CIRCLE_SOLID, HAND_RAISED];
 }
 
 /// Every glyph drawing, by asset path.
 const GLYPHS: &[(&str, &[u8])] = &[
     ("icons/glyphs/play.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/play.svg"))),
+    ("icons/glyphs/pause.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/pause.svg"))),
     ("icons/glyphs/check.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/check.svg"))),
     ("icons/glyphs/dot.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/dot.svg"))),
     ("icons/glyphs/question.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/question.svg"))),

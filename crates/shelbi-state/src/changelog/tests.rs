@@ -663,7 +663,7 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0
 fn image(source: &Path, alt: Option<&str>) -> NewAttachment {
     NewAttachment {
         source: source.to_path_buf(),
-        kind: AttachmentKind::Image,
+        attach_as: AttachAs::Image,
         alt: alt.map(str::to_string),
     }
 }
@@ -671,7 +671,7 @@ fn image(source: &Path, alt: Option<&str>) -> NewAttachment {
 fn file(source: &Path) -> NewAttachment {
     NewAttachment {
         source: source.to_path_buf(),
-        kind: AttachmentKind::File,
+        attach_as: AttachAs::File,
         alt: None,
     }
 }
@@ -737,6 +737,44 @@ fn attaching_copies_files_records_them_and_references_images() {
     assert_eq!(stored[0].attachment.name, "bench-2.csv");
     assert_eq!(entry.attachments.len(), 3);
     assert!(entry.body.contains("Jobs-sheet.png"), "{}", entry.body);
+}
+
+#[test]
+fn a_video_is_shown_inline_and_recorded_as_a_file() {
+    let dir = scratch("attach-video");
+    let src = scratch("attach-video-src");
+    for name in ["demo.mp4", "Second.MOV", "listed.m4v", "clip.webm"] {
+        fs::write(src.join(name), b"video").unwrap();
+    }
+    let video = |name: &str, alt: Option<&str>| NewAttachment { attach_as: AttachAs::Video, ..image(&src.join(name), alt) };
+    let mut new = new_entry("Panels slide", "2026-12-25T17:00:00Z");
+    new.description = "They slide.".into();
+    let entry = add_entry_in(&dir, "{{description}}", REPO, new).unwrap();
+
+    // Not a video it shows: refused, naming the ones it does.
+    let refused = prepare_attachments(&[video("demo.mp4", None), video("clip.webm", None)]).unwrap_err().to_string();
+    assert!(refused.contains("clip.webm") && refused.contains("mp4, m4v, mov"), "{refused}");
+
+    let files = [video("demo.mp4", Some("The highlight sliding")), video("Second.MOV", None), file(&src.join("listed.m4v"))];
+    let (entry, stored) = attach_files(&entry, &prepare_attachments(&files).unwrap()).unwrap();
+    let assets = format!("assets/{}", entry.id);
+    assert_eq!(
+        entry.body,
+        format!("They slide.\n\n![The highlight sliding]({assets}/demo.mp4)\n\n![Second]({assets}/Second.MOV)")
+    );
+    // A kind every version reads, so an older one still lists them all.
+    assert!(stored.iter().all(|s| s.attachment.kind == AttachmentKind::File));
+    assert!(fs::read_to_string(&entry.path).unwrap().contains("  kind: file\n"));
+    // Here the ones it shows aren't listed; the one given with --attach is.
+    let listed = |body: &str| -> Vec<String> {
+        attachments::listed_attachments(&entry.attachments, body).iter().map(|a| a.name.clone()).collect()
+    };
+    assert_eq!(listed(&entry.body), ["listed.m4v"]);
+    // Only an image reference shows a video: a link to it doesn't.
+    let linked = |mark: &str| listed(&format!("{mark}({assets}/demo.mp4)")).contains(&"demo.mp4".to_string());
+    assert!(linked("[the video]") && linked("[![a](b.png) more]") && linked("\\![x]") && linked("![x] "));
+    assert!(!linked("![a [nested] \\[ one]") && !linked("Text ![x]") && !linked("![]"));
+    assert!(!listed(&format!("![x](<{assets}/demo.mp4>)")).contains(&"demo.mp4".to_string()));
 }
 
 #[test]

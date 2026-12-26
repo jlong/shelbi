@@ -89,6 +89,7 @@ pub mod bundled_software;
 pub mod changelog;
 pub mod changelog_storage;
 pub mod changelog_strip;
+pub mod changelog_video;
 pub mod cli_setup;
 pub mod board_state;
 pub mod chat;

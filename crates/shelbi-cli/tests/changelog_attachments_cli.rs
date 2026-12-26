@@ -1,4 +1,4 @@
-//! `shelbi changelog add --image/--attach` and `shelbi changelog attach`:
+//! `shelbi changelog add --image/--video/--attach` and `shelbi changelog attach`:
 //! files are copied into the entry's `assets/<entry-id>/` directory, recorded
 //! in its frontmatter, images referenced from its description, a taken name
 //! numbered (`shot.png`, `shot-2.png`), and every success prints each file's
@@ -182,6 +182,29 @@ fn add_with_an_image_and_a_file_stores_and_reports_both() {
 }
 
 #[test]
+fn a_video_goes_into_the_description_with_its_caption() {
+    let root = Root::new("video");
+    std::fs::write(root.path.join("files/demo.mp4"), b"video").unwrap();
+    let add = ["changelog", "add", "--title", "Slides", "--author", "user", "-d", "It slides."];
+    let out = ok(&root.run(&[&add[..], &["--video", "demo.mp4:The highlight sliding"]].concat()));
+    let id = out.lines().next().unwrap().strip_prefix("✓ added ").unwrap().to_string();
+    let out = ok(&root.run(&["changelog", "attach", &id, "--video", "demo.mp4", "--attach", "demo.mp4"]));
+    let rel: Vec<String> = stored_lines(&out).into_iter().map(|(_, _, r)| r).collect();
+    assert_eq!(rel, [format!("assets/{id}/demo-2.mp4"), format!("assets/{id}/demo-3.mp4")], "{out}");
+
+    let md = ok(&root.run(&["changelog", "show", &id]));
+    let shown = format!("It slides.\n\n![The highlight sliding](assets/{id}/demo.mp4)\n\n![demo](assets/{id}/demo-2.mp4)\n");
+    assert!(md.contains(&shown), "{md}");
+    // The one attached as a file is the one listed.
+    assert!(md.contains("Attachments:\n\n- [demo-3.mp4](") && !md.contains("- [demo.mp4]"), "{md}");
+
+    for cmd in ["add", "attach"] {
+        let help = ok(&root.run(&["changelog", cmd, "--help"]));
+        assert!(help.contains("--video <FILE[:CAPTION]>") && help.contains("mp4, m4v, mov"), "{help}");
+    }
+}
+
+#[test]
 fn attach_numbers_a_taken_name_and_prints_the_final_path() {
     let root = Root::new("attach");
     let out = ok(&root.run(&[
@@ -220,6 +243,18 @@ fn attach_numbers_a_taken_name_and_prints_the_final_path() {
 #[test]
 fn a_bad_file_is_refused_and_nothing_is_written() {
     let root = Root::new("bad");
+    std::fs::write(root.path.join("files/clip.webm"), b"video").unwrap();
+    let huge = std::fs::File::create(root.path.join("files/huge.mp4")).unwrap();
+    huge.set_len(50 * 1024 * 1024 + 1).unwrap();
+    for (args, why) in [
+        (["--video", "clip.webm"], "mp4, m4v, mov"),
+        (["--video", "huge.mp4"], "at most 50.0 MB"),
+        (["--video", "nope.mp4:x"], "--video nope.mp4:x: no such file"),
+    ] {
+        let out = root.run(&[&["changelog", "add", "--title", "T", "--author", "user", "-d", "x"][..], &args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{args:?}: {err}");
+    }
     for args in [
         &["--image", "build log.txt"][..],
         &["--attach", "missing.bin"],

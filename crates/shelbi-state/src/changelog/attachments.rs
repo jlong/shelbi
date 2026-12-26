@@ -1,5 +1,5 @@
-//! Files carried by a changelog entry: images shown inline and any other file
-//! (a log, a PDF, a zip, a video) listed under it.
+//! Files carried by a changelog entry: images and videos shown inline, and any
+//! other file (a log, a PDF, a zip) listed under it.
 //!
 //! An entry's files live beside the entries, in
 //! `changelog/assets/<entry-id>/`, one directory per entry. They are copied in
@@ -19,6 +19,11 @@
 //! stays readable Markdown and the description says where the image sits. A
 //! Markdown image the author writes by hand with a relative `assets/...` path
 //! resolves the same way, whether or not the frontmatter lists it.
+//!
+//! A video is referenced the same way, and told from an image by its extension
+//! ([`has_video_extension`]). Its `kind` is `file`: a version of Shelbi from
+//! before videos reads only `image` and `file`, and lists every `file` under
+//! the entry, so there it can still be opened.
 //!
 //! A stored name is the source's file name made safe for a path and a
 //! Markdown link (ASCII letters, digits, `.`, `_` and `-`; anything else
@@ -46,14 +51,45 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 /// The image extensions an `--image` (and an inline image) can be.
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
-/// Whether a file is shown inline or listed.
+/// The video extensions a `--video` (and an inline video) can be.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov"];
+
+/// What a file is recorded as. Versions of Shelbi that sync the same changelog
+/// read only these two, so a new kind of file takes one of them (a video is a
+/// [`AttachmentKind::File`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AttachmentKind {
     /// Shown inline, where the description references it.
     Image,
-    /// Listed under the entry, opened with the system opener.
+    /// Listed under the entry, opened with the system opener; or a video the
+    /// description shows ([`has_video_extension`]).
     File,
+}
+
+/// How a file is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachAs {
+    /// Shown inline (`--image`).
+    Image,
+    /// Shown inline, to play (`--video`).
+    Video,
+    /// Listed under the entry (`--attach`), whatever it is.
+    File,
+}
+
+impl AttachAs {
+    /// Whether the description gets a reference to it.
+    fn is_inline(self) -> bool {
+        self != AttachAs::File
+    }
+
+    fn kind(self) -> AttachmentKind {
+        match self {
+            AttachAs::Image => AttachmentKind::Image,
+            AttachAs::Video | AttachAs::File => AttachmentKind::File,
+        }
+    }
 }
 
 /// One file recorded in an entry's frontmatter.
@@ -105,17 +141,18 @@ pub fn format_size(bytes: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAttachment {
     pub source: PathBuf,
-    pub kind: AttachmentKind,
-    /// An image's alt text (its caption). The file's stem when `None`.
+    pub attach_as: AttachAs,
+    /// An image's or a video's alt text (its caption). The file's stem when
+    /// `None`.
     pub alt: Option<String>,
 }
 
 /// A [`NewAttachment`] that has been checked: it exists, is a file, is under
-/// [`MAX_ATTACHMENT_BYTES`], and an image is one.
+/// [`MAX_ATTACHMENT_BYTES`], and an image or a video is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedAttachment {
     source: PathBuf,
-    kind: AttachmentKind,
+    attach_as: AttachAs,
     alt: String,
     size: u64,
 }
@@ -139,11 +176,18 @@ fn prepare(new: &NewAttachment) -> Result<PreparedAttachment> {
             format_size(MAX_ATTACHMENT_BYTES)
         )));
     }
-    if new.kind == AttachmentKind::Image && !is_image(&new.source) {
-        return Err(Error::Other(format!(
-            "{shown} isn't an image ({}); attach it with --attach instead",
-            IMAGE_EXTENSIONS.join(", ")
-        )));
+    let isnt = |what: &str, extensions: &[&str]| {
+        Err(Error::Other(format!(
+            "{shown} isn't {what} ({}); attach it with --attach instead",
+            extensions.join(", ")
+        )))
+    };
+    match new.attach_as {
+        AttachAs::Image if !is_image(&new.source) => return isnt("an image", IMAGE_EXTENSIONS),
+        AttachAs::Video if !has_video_extension(&new.source.to_string_lossy()) => {
+            return isnt("a video Shelbi shows inline", VIDEO_EXTENSIONS)
+        }
+        _ => {}
     }
     let alt = new
         .alt
@@ -158,7 +202,7 @@ fn prepare(new: &NewAttachment) -> Result<PreparedAttachment> {
         });
     Ok(PreparedAttachment {
         source: new.source.clone(),
-        kind: new.kind,
+        attach_as: new.attach_as,
         alt,
         size: meta.len(),
     })
@@ -179,11 +223,21 @@ pub fn is_image(path: &Path) -> bool {
 
 /// Whether a path or URL names an image by its extension.
 pub fn has_image_extension(path: &str) -> bool {
+    has_extension(path, IMAGE_EXTENSIONS)
+}
+
+/// Whether a path or URL names a video by its extension: what tells an inline
+/// video from an image.
+pub fn has_video_extension(path: &str) -> bool {
+    has_extension(path, VIDEO_EXTENSIONS)
+}
+
+fn has_extension(path: &str, extensions: &[&str]) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .is_some_and(|e| extensions.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn image_magic(head: &[u8]) -> bool {
@@ -212,7 +266,7 @@ pub fn entry_assets_dir(entry_path: &Path) -> PathBuf {
 /// Attach `files` (from [`prepare_attachments`]) to the entry stored at
 /// `entry.path`: copy each into the entry's assets directory under a free
 /// name, record it in the frontmatter, and append a Markdown reference for
-/// each image to the description. Returns the entry as written and the files
+/// each image and video to the description. Returns the entry as written and the files
 /// in the order given.
 ///
 /// The frontmatter is rewritten keeping every other key (including ones this
@@ -248,22 +302,22 @@ pub fn attach_files(
             path: format!("{ASSETS_DIR}/{id}/{name}"),
             name,
             size: file.size,
-            kind: file.kind,
+            kind: file.attach_as.kind(),
         };
         stored.push(StoredAttachment {
             absolute: attachment.absolute(&dir),
             attachment,
         });
     }
-    let images: Vec<String> = stored
+    let inline: Vec<String> = stored
         .iter()
         .zip(files)
-        .filter(|(s, _)| s.attachment.kind == AttachmentKind::Image)
+        .filter(|(_, f)| f.attach_as.is_inline())
         .map(|(s, f)| s.attachment.image_markdown(&f.alt))
         .collect();
     let mut all = entry.attachments.clone();
     all.extend(stored.iter().map(|s| s.attachment.clone()));
-    let written = rewrite_entry(&entry.path, &all, &images);
+    let written = rewrite_entry(&entry.path, &all, &inline);
     if let Err(e) = written {
         for s in &stored {
             let _ = fs::remove_file(&s.absolute);
@@ -376,9 +430,10 @@ fn escape_alt(alt: &str) -> String {
 }
 
 /// Rewrite the entry file at `path` with `attachments` in its frontmatter and
-/// `images` appended to its description, each its own paragraph. Every other
+/// `inline` (Markdown references) appended to its description, each its own
+/// paragraph. Every other
 /// frontmatter key is kept as it was.
-fn rewrite_entry(path: &Path, attachments: &[Attachment], images: &[String]) -> Result<()> {
+fn rewrite_entry(path: &Path, attachments: &[Attachment], inline: &[String]) -> Result<()> {
     let text = fs::read_to_string(path).map_err(|e| crate::annotate_io_error(path, e))?;
     let (front, body) = crate::split_frontmatter(&text)
         .ok_or_else(|| Error::Other(format!("{}: missing frontmatter", path.display())))?;
@@ -393,11 +448,11 @@ fn rewrite_entry(path: &Path, attachments: &[Attachment], images: &[String]) -> 
         map.insert(key, yaml_serde::to_value(attachments)?);
     }
     let mut body = body.trim_end().to_string();
-    for image in images {
+    for reference in inline {
         if !body.is_empty() {
             body.push_str("\n\n");
         }
-        body.push_str(image);
+        body.push_str(reference);
     }
     let out = crate::render_frontmatter(&value, &body)?;
     atomic_write(path, out.as_bytes())?;
@@ -405,11 +460,38 @@ fn rewrite_entry(path: &Path, attachments: &[Attachment], images: &[String]) -> 
 }
 
 /// The attachments a reader would miss in the rendered description: every
-/// file, and each image the description doesn't reference (its reference was
-/// edited out, or it was recorded by hand).
+/// file but a video it shows, and each image it doesn't reference (its
+/// reference was edited out, or it was recorded by hand).
 pub fn listed_attachments<'a>(attachments: &'a [Attachment], body: &str) -> Vec<&'a Attachment> {
     attachments
         .iter()
-        .filter(|a| a.kind == AttachmentKind::File || !body.contains(&a.path))
+        .filter(|a| match a.kind {
+            AttachmentKind::Image => !body.contains(&a.path),
+            AttachmentKind::File => !(has_video_extension(&a.path) && shows_inline(body, &a.path)),
+        })
         .collect()
+}
+
+/// Whether `body` shows the file at `path` with an image reference
+/// (`![…](path)`), and doesn't only link to it (`[…](path)`).
+fn shows_inline(body: &str, path: &str) -> bool {
+    body.match_indices(path).any(|(at, _)| {
+        let before = &body[..at];
+        let Some(text) = before.strip_suffix('<').unwrap_or(before).strip_suffix("](") else {
+            return false;
+        };
+        // Back to the `[` that opens the alt text, over escaped and nested ones.
+        let bytes = text.as_bytes();
+        let escaped = |i: usize| bytes[..i].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1;
+        let mut depth = 0;
+        for i in (0..bytes.len()).rev() {
+            match bytes[i] {
+                b']' if !escaped(i) => depth += 1,
+                b'[' if !escaped(i) && depth > 0 => depth -= 1,
+                b'[' if !escaped(i) => return i > 0 && bytes[i - 1] == b'!' && !escaped(i - 1),
+                _ => {}
+            }
+        }
+        false
+    })
 }

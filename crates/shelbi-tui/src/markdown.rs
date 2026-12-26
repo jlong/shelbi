@@ -51,7 +51,7 @@ pub fn render_note(body: &str, width: usize) -> Vec<Line<'static>> {
 }
 
 /// [`render_note`] over a changelog-style description, its images as
-/// `[image: alt]` placeholders; with `figures` (a terminal that draws kitty
+/// `[image: alt]` placeholders (`[video: alt]` for a video); with `figures` (a terminal that draws kitty
 /// graphics), a line holding only images draws each one that can be drawn as
 /// a figure instead ([`crate::kitty::figure`]), returned beside the lines.
 /// Without `figures` the lines are exactly the placeholders'.
@@ -60,7 +60,7 @@ pub(crate) fn render_note_figures(
     width: usize,
     figures: Option<&Figures<'_>>,
 ) -> (Vec<Line<'static>>, Vec<Figure>) {
-    use shelbi_app::changelog::{image_label, image_line, image_placeholders};
+    use shelbi_app::changelog::{image_line, image_placeholder, image_placeholders};
     let Some(f) = figures else {
         return (render_note(&image_placeholders(body), width), Vec::new());
     };
@@ -88,7 +88,7 @@ pub(crate) fn render_note_figures(
                     figs.push(Figure { line: out.len(), ..fig });
                     out.extend(lines);
                 }
-                None => out.extend(render_note(&format!("[image: {}]", image_label(&alt, &url)), width)),
+                None => out.extend(render_note(&image_placeholder(&alt, &url), width)),
             }
         }
     }

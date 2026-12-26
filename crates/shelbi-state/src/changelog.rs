@@ -72,8 +72,8 @@ pub mod releases;
 pub mod storage;
 
 pub use attachments::{
-    attach_files, attach_to_entry, format_size, prepare_attachments, Attachment, AttachmentKind, NewAttachment,
-    PreparedAttachment, StoredAttachment,
+    attach_files, attach_to_entry, format_size, has_video_extension, prepare_attachments, AttachAs, Attachment,
+    AttachmentKind, NewAttachment, PreparedAttachment, StoredAttachment,
 };
 pub use releases::{read_releases, read_releases_of, Release, ReleaseRead};
 pub use storage::{not_set_up_message, storage, storage_for, writable_storage, Storage};

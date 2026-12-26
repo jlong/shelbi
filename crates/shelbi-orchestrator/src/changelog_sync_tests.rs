@@ -157,7 +157,7 @@ fn an_existing_state_changelog_keeps_working_then_moves_to_a_branch_in_one_commi
     std::fs::write(&shot, b"png").unwrap();
     changelog::attach_files(
         &first,
-        &changelog::prepare_attachments(&[changelog::NewAttachment { source: shot.clone(), kind: changelog::AttachmentKind::File, alt: None }]).unwrap(),
+        &changelog::prepare_attachments(&[changelog::NewAttachment { source: shot.clone(), attach_as: changelog::AttachAs::File, alt: None }]).unwrap(),
     )
     .unwrap();
 

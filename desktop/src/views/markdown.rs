@@ -12,7 +12,9 @@
 //! --image` writes) as figures (a custom block, [`FIGURE`]), its alt text as
 //! each caption, and one that can't be drawn as the alt text in a placeholder
 //! that says why (or that it's still on its way from a remote project's
-//! machine, `crate::far_files`). An image on its own is drawn at the column's width and at
+//! machine, `crate::far_files`). A reference to a video is a figure of its own
+//! that plays, or a card that opens it (`views::changelog_video`): never in a
+//! gallery with the images beside it, nor in the lightbox. An image on its own is drawn at the column's width and at
 //! most 400pt tall ([`SINGLE_MAX_HEIGHT`]); two or more one after another
 //! (one paragraph, or image paragraphs with only blank lines between them,
 //! which [`with_galleries`] joins into one) are a gallery: each within 300 by
@@ -36,10 +38,11 @@ use gpui::{
 };
 use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, TextView, TextViewState, TextViewStyle};
 use markdown::mdast::Node;
-use shelbi_app::changelog::{resolve_image, EntryImages, ImageSource};
+use shelbi_app::changelog::{file_name, is_video, resolve_image, EntryImages, ImageSource};
 use shelbi_app::theme::Appearance;
 
 use crate::elements::controls;
+use crate::views::changelog_video::{self, VideoFile, Videos};
 use crate::views::overlay::lightbox::LightboxImage;
 use crate::theme::style::{Headings, Type, Typography};
 use crate::theme::Theme;
@@ -90,34 +93,43 @@ pub type OnImage = Arc<dyn Fn(ImageAction, &mut Window, &mut App) + Send + Sync>
 /// checkbox rows, its image paragraphs as figures. `images` is where the
 /// entry's images come from (`None`: only from the web). `open` is
 /// what a click on a figure drawn smaller than its own size, or a right-click
-/// on any drawn figure, does; `None` leaves figures inert.
+/// on any drawn figure, does; `None` leaves figures inert. `videos` plays the
+/// entry's videos; `None` leaves each a card.
 pub fn body_with_state(
     state: &Entity<TextViewState>,
     theme: &Theme,
     images: Option<EntryImages>,
     open: Option<OnImage>,
+    videos: Option<&Entity<Videos>>,
 ) -> TextView {
     let style = text_style(theme);
     let theme = *theme;
+    let videos = videos.map(Entity::downgrade);
     let items = style.clone();
     TextView::new(state)
         .style(style)
         .markdown_block_parser(parse_checklist)
         .markdown_block_parser(move |node, _| parse_figures(node, images.as_ref()))
         .markdown_block_renderer(CHECKLIST, move |node, _, _| render_checklist(node, &items, &theme))
-        .markdown_block_renderer(FIGURE, move |node, window, cx| render_figures(node, &theme, open.as_ref(), window, cx))
+        .markdown_block_renderer(FIGURE, move |node, window, cx| {
+            let videos = videos.as_ref().and_then(|v| v.upgrade());
+            render_figures(node, &theme, open.as_ref(), videos.as_ref(), window, cx)
+        })
 }
 
-/// One image of a [`FIGURE`] block: its alt text and where it comes from.
+/// One image or video of a [`FIGURE`] block: its alt text and where it comes
+/// from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Figure {
     alt: String,
     source: ImageSource,
+    video: Option<VideoFile>,
 }
 
 /// The images of a paragraph that holds nothing else (blank text and line
 /// breaks aside), as `(alt, url)`. `None` for any other node, and for a
-/// paragraph of web images only, which the text view draws itself.
+/// paragraph of web images only, which the text view draws itself (it can't
+/// draw a video).
 fn image_paragraph(node: &Node) -> Option<Vec<(String, String)>> {
     let Node::Paragraph(paragraph) = node else {
         return None;
@@ -133,7 +145,7 @@ fn image_paragraph(node: &Node) -> Option<Vec<(String, String)>> {
     }
     let local = images
         .iter()
-        .any(|(_, url)| !(url.starts_with("https://") || url.starts_with("http://")));
+        .any(|(_, url)| is_video(url) || !(url.starts_with("https://") || url.starts_with("http://")));
     (local && !images.is_empty()).then_some(images)
 }
 
@@ -145,6 +157,8 @@ fn parse_figures(node: &Node, images: Option<&EntryImages>) -> Option<MarkdownNo
         .into_iter()
         .map(|(alt, url)| Figure {
             source: images.map_or_else(|| resolve_image(None, &url), |images| images.source(&url)),
+            video: is_video(&url)
+                .then(|| VideoFile { name: file_name(&url), size: images.and_then(|images| images.size(&url)) }),
             alt,
         })
         .collect();
@@ -159,11 +173,12 @@ fn parse_figures(node: &Node, images: Option<&EntryImages>) -> Option<MarkdownNo
 
 /// The images `prose` draws as [`FIGURE`] blocks, in order, as `(alt,
 /// source)` resolved by `images` as the figures are: what the lightbox
-/// steps through. Image paragraphs nested in a list or a quote count too.
+/// steps through, so no videos. Image paragraphs nested in a list or a quote count too.
 pub fn figure_images(prose: &str, images: &EntryImages) -> Vec<(String, ImageSource)> {
     fn walk(node: &Node, images: &EntryImages, out: &mut Vec<(String, ImageSource)>) {
         if let Some(figures) = image_paragraph(node) {
-            out.extend(figures.into_iter().map(|(alt, url)| (alt, images.source(&url))));
+            let figures = figures.into_iter().filter(|(_, url)| !is_video(url));
+            out.extend(figures.map(|(alt, url)| (alt, images.source(&url))));
             return;
         }
         for child in node.children().map(Vec::as_slice).unwrap_or_default() {
@@ -205,7 +220,7 @@ fn own_size(image: &gpui::RenderImage) -> Option<(f32, f32)> {
 /// with nothing but blank lines between them) joined into one paragraph, so
 /// the run parses as one block: a gallery. Any other block between two of
 /// them (text, a heading, a paragraph of web images only) ends the run, and
-/// each side is laid out on its own. What the Changelog hands its text view.
+/// each side is laid out on its own, as a paragraph with a video is. What the Changelog hands its text view.
 ///
 /// Only the room between the paragraphs changes, so the text the view
 /// renders (and its search matches) is the same.
@@ -218,7 +233,10 @@ pub fn with_galleries(prose: &str) -> std::borrow::Cow<'_, str> {
         .map(Vec::as_slice)
         .unwrap_or_default()
         .windows(2)
-        .filter(|pair| pair.iter().all(|n| image_paragraph(n).is_some()))
+        .filter(|pair| {
+            let images = |n| image_paragraph(n).is_some_and(|images| !images.iter().any(|(_, url)| is_video(url)));
+            pair.iter().all(images)
+        })
         .filter_map(|pair| Some(pair[0].position()?.end.offset..pair[1].position()?.start.offset))
         .filter(|gap| prose.get(gap.clone()).is_some_and(|g| g.trim().is_empty()))
         .collect();
@@ -354,6 +372,7 @@ fn render_figures(
     node: &MarkdownNode,
     theme: &Theme,
     open: Option<&OnImage>,
+    videos: Option<&Entity<Videos>>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -363,8 +382,16 @@ fn render_figures(
     figure_block(
         layout,
         figures.into_iter().enumerate().map(|(ix, figure)| {
+            let id = format!("changelog-figure-{start}-{ix}");
+            if let Some(file) = &figure.video {
+                let bound = layout.bound();
+                let picture = changelog_video::picture(videos, &id, &figure.alt, file, &figure.source, bound, theme, window, cx);
+                return figure_box(id, layout, picture.widest)
+                    .child(picture.element)
+                    .children(caption(&figure.alt, theme));
+            }
             let (figure, state) = figure_state(figure, window, cx);
-            figure_element(format!("changelog-figure-{start}-{ix}"), &figure, state, layout, open.cloned(), theme)
+            figure_element(id, &figure, state, layout, open.cloned(), theme)
         }),
     )
 }
@@ -394,12 +421,7 @@ fn figure_element(
     open: Option<OnImage>,
     theme: &Theme,
 ) -> gpui::Stateful<Div> {
-    let caption = (!figure.alt.trim().is_empty()).then(|| {
-        div()
-            .type_style(Type::Small)
-            .text_color(theme.muted)
-            .child(figure.alt.clone())
-    });
+    let caption = caption(&figure.alt, theme);
     let image = match (&figure.source, &state) {
         (ImageSource::File(path), &FigureState::Image { width, height }) if width > 0.0 && height > 0.0 => {
             Some((img(path.clone()), width, height))
@@ -424,6 +446,24 @@ fn figure_element(
         });
         framed(format!("{id}-image"), image, (width, height), widest.unwrap_or(width), zoom, theme)
     });
+    let out = figure_box(id, layout, widest);
+    match (picture, state) {
+        (Some(picture), _) => out.child(picture).children(caption),
+        (None, FigureState::Placeholder(why)) => out.child(placeholder(&figure.alt, &why, bound.1, theme)),
+        (None, _) => out.children(caption),
+    }
+}
+
+/// A figure's alt text under it; none when it has none.
+fn caption(alt: &str, theme: &Theme) -> Option<Div> {
+    (!alt.trim().is_empty()).then(|| div().type_style(Type::Small).text_color(theme.muted).child(alt.to_string()))
+}
+
+/// The box of one figure in `layout`: its picture over its caption. A
+/// gallery's cell is as wide as its image, `widest` (a caption wraps within
+/// it), or the whole cell for a placeholder or a caption still waiting on its
+/// image.
+fn figure_box(id: String, layout: Layout, widest: Option<f32>) -> gpui::Stateful<Div> {
     let selector = id.clone();
     let out = div()
         .id(SharedString::from(id))
@@ -432,17 +472,9 @@ fn figure_element(
         .flex_col()
         .gap(px(FIGURE_GAP))
         .w_full();
-    // A gallery's cell is as wide as its image (a caption wraps within it),
-    // or the whole cell for a placeholder or a caption still waiting on its
-    // image.
-    let out = match layout {
+    match layout {
         Layout::Single => out,
-        Layout::Gallery => out.max_w(px(widest.unwrap_or(bound.0))),
-    };
-    match (picture, state) {
-        (Some(picture), _) => out.child(picture).children(caption),
-        (None, FigureState::Placeholder(why)) => out.child(placeholder(&figure.alt, &why, bound.1, theme)),
-        (None, _) => out.children(caption),
+        Layout::Gallery => out.max_w(px(widest.unwrap_or(layout.bound().0))),
     }
 }
 
@@ -545,7 +577,7 @@ fn framed(
 
 /// What a figure shows when there is no image to draw: its alt text, and why
 /// in the muted role, at most `tallest` (its layout's box).
-fn placeholder(alt: &str, why: &str, tallest: f32, theme: &Theme) -> Div {
+pub(crate) fn placeholder(alt: &str, why: &str, tallest: f32, theme: &Theme) -> Div {
     let says = why.to_string();
     let alt = if alt.trim().is_empty() { "Image" } else { alt };
     div()
@@ -729,7 +761,7 @@ mod tests {
 
     fn images_in(dir: &Path) -> EntryImages {
         let project = shelbi_app::source::ProjectKey::local("p");
-        EntryImages { dir: Some(dir.to_path_buf()), entry: "e".into(), project }
+        EntryImages { dir: Some(dir.to_path_buf()), entry: "e".into(), project, sizes: Vec::new() }
     }
 
     /// The block kinds a body parses into, in document order.
@@ -870,6 +902,22 @@ The column keeps its cards.
         );
     }
 
+    #[test]
+    fn a_video_is_a_figure_of_its_own_and_never_the_lightboxs() {
+        let dir = std::env::temp_dir();
+        let body = "![a](assets/a.png)\n\n![v](assets/v.mp4)\n\n![b](assets/b.png)\n\n![c](assets/c.png)";
+        // Only the two images after it are a gallery.
+        assert_eq!(
+            with_galleries(body),
+            "![a](assets/a.png)\n\n![v](assets/v.mp4)\n\n![b](assets/b.png)\n![c](assets/c.png)"
+        );
+        let shown: Vec<String> = figure_images(body, &images_in(&dir)).into_iter().map(|(alt, _)| alt).collect();
+        assert_eq!(shown, ["a", "b", "c"]);
+        // One on the web too, which the text view would draw as an image.
+        assert_eq!(figures("![v](https://x.dev/v.mp4)").len(), 1);
+        assert!(figures("![v](https://x.dev/v.png)").is_empty());
+    }
+
     /// The figures a body's paragraphs claim, as `(alt, url)` lists.
     fn figures(body: &str) -> Vec<Vec<(String, String)>> {
         let root = markdown::to_mdast(body, &options()).unwrap();
@@ -995,6 +1043,7 @@ The column keeps its cards.
                 let figure = Figure {
                     alt: format!("Shot {ix}"),
                     source: ImageSource::File(PathBuf::from(format!("/nonexistent/shot-{ix}.png"))),
+                    video: None,
                 };
                 figure_element(format!("fig-{ix}"), &figure, FigureState::Image { width, height }, layout, open.clone(), &theme)
             });
@@ -1230,8 +1279,8 @@ The column keeps its cards.
         impl Render for Placeholders {
             fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
                 let theme = Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark);
-                let missing = Figure { alt: "Gone".into(), source: ImageSource::Missing("/nonexistent/gone.png".into()) };
-                let remote = Figure { alt: "There".into(), source: ImageSource::Unavailable };
+                let missing = Figure { alt: "Gone".into(), source: ImageSource::Missing("/nonexistent/gone.png".into()), video: None };
+                let remote = Figure { alt: "There".into(), source: ImageSource::Unavailable, video: None };
                 let placeholders = |layout, at: &str| {
                     figure_block(
                         layout,

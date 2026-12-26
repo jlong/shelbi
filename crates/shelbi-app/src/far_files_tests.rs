@@ -66,6 +66,18 @@ fn an_entrys_images_and_attachments_are_sent() {
 }
 
 #[test]
+fn a_video_the_entry_shows_is_sent_with_an_attachments_limit() {
+    let (_home, dir) = far("ff-video");
+    // Over an image's limit.
+    let big = vec![7; MAX_IMAGE_BYTES + 1];
+    fs::write(dir.join("assets/e/demo.mp4"), &big).unwrap();
+    fs::write(dir.join("assets/e/hidden.mp4"), b"video").unwrap();
+    entry(&dir, "![Demo](assets/e/demo.mp4)", &[]);
+    assert_eq!(fetch(&attachment("assets/e/demo.mp4"), &no_docs).unwrap(), big);
+    assert_eq!(fetch(&attachment("assets/e/hidden.mp4"), &no_docs), Err(FileRefusal::NotReferred));
+}
+
+#[test]
 fn a_path_out_of_the_changelog_is_refused_however_its_written() {
     let (home, dir) = far("ff-out");
     let up = "../".repeat(dir.strip_prefix(&home.root).unwrap().components().count()) + "secret.png";

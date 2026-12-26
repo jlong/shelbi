@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use shelbi_client::ClientError;
 use shelbi_state::changelog::attachments::MAX_ATTACHMENT_BYTES;
 
-use crate::changelog::{resolve_image, ImageSource};
+use crate::changelog::{is_video, resolve_image, ImageSource};
 use crate::diff::image::{file_size, ImageBytes, MAX_IMAGE_BYTES};
 use crate::docs_document::{normalized, ImageBase};
 use crate::far::{Reply, Request};
@@ -51,7 +51,8 @@ const RESTARTS: usize = 3;
 pub enum FileRef {
     /// An image in changelog entry `entry`'s description, as written there.
     ChangelogImage { entry: String, url: String },
-    /// One of changelog entry `entry`'s attachments, by its recorded path.
+    /// One of changelog entry `entry`'s attachments, by its recorded path, or
+    /// a video its description shows.
     ChangelogAttachment { entry: String, path: String },
     /// An image in the docs' document `doc`, as written there.
     DocsImage { doc: String, url: String },
@@ -144,7 +145,8 @@ fn locate(project: &str, file: &FileRef, doc: &ReadDoc<'_>) -> Result<PathBuf, F
         }
         FileRef::ChangelogAttachment { entry, path } => {
             let (dir, entry) = changelog_entry(project, entry)?;
-            if !entry.attachments.iter().any(|a| a.path == *path) {
+            let recorded = entry.attachments.iter().any(|a| a.path == *path);
+            if !recorded && !(is_video(path) && shows_image(&entry.body, path)) {
                 return Err(FileRefusal::NotReferred);
             }
             inside(&dir, ImageSource::File(dir.join(path)))
