@@ -546,8 +546,8 @@ pub fn settings_rows<V: 'static>(
     let error = teams_failed.map(|e| format!("{} {e}", copy::TEAMS_FAILED)).or(team_error.map(str::to_string));
     rows.push(pick_row(Pick::Team, TEAM_LABEL, selects, error, teams_failed.is_some(), enabled, on, theme, cx));
     // No Project, Label or Assignee pickers: which of the team's issues are
-    // on the board is the Board rules card's (the old filters became rules,
-    // `Plans/tracker-matching-rules.md` U8).
+    // on the board is the Board rules card's, which shows a project's older
+    // filters as a rule (`Plans/tracker-matching-rules.md` U8).
     rows
 }
 

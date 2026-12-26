@@ -77,14 +77,11 @@ pub fn rules_block(cfg: &IssueTrackerConfig) -> Result<&'static str> {
     }
 }
 
-/// The rule list in effect as written: the live backend's block's `rules`
-/// (empty when there is none, or the backend has no rules).
+/// The rule list an edit starts from: the live backend's rules, Linear's
+/// older filters among them ([`IssueTrackerConfig::effective_rules`]). Empty
+/// when there is none, or the backend has no rules.
 pub fn board_rules(cfg: &IssueTrackerConfig) -> Vec<BoardRule> {
-    match cfg.backend {
-        IssueTrackerBackend::Github => cfg.github.as_ref().map(|g| g.rules.clone()).unwrap_or_default(),
-        IssueTrackerBackend::Linear => cfg.linear.as_ref().map(|l| l.rules.clone()).unwrap_or_default(),
-        _ => Vec::new(),
-    }
+    cfg.effective_rules()
 }
 
 /// Replace `project`'s board rules (in the live backend's block, see
@@ -93,13 +90,20 @@ pub fn board_rules(cfg: &IssueTrackerConfig) -> Vec<BoardRule> {
 /// user wrote it, comments above it included, except for what changed: each
 /// new rule continues the old one with the same name (case-insensitive), or,
 /// failing that, the old one at its index that nothing else continued (a
-/// rename). An empty list removes the `rules` key. The project must still
-/// load afterwards, else the old text is put back and the load error returned.
+/// rename). An empty list removes the `rules` key. `rules` is the whole board,
+/// so Linear's older `project` / `label` / `assignee` filters go: start from
+/// [`board_rules`], which holds them. A list that changes nothing isn't
+/// written, so those filters stay until the user edits the rules (Shelbi 0.17
+/// and earlier read them and not `rules`). The project must still load
+/// afterwards, else the old text is put back and the load error returned.
 /// Returns the file written.
 pub fn write_board_rules(project: &str, rules: &[BoardRule]) -> Result<PathBuf> {
     let project_cfg = crate::load_project(project)?;
     let block = rules_block(&project_cfg.issue_tracker)?;
     let path = issue_tracker_file(project)?;
+    if board_rules(&project_cfg.issue_tracker) == rules {
+        return Ok(path);
+    }
     let old = std::fs::read_to_string(&path)
         .map_err(|e| Error::Other(format!("reading {}: {e}", path.display())))?;
     let mut tree =
@@ -119,6 +123,11 @@ pub fn write_board_rules(project: &str, rules: &[BoardRule]) -> Result<PathBuf> 
         .unwrap_or_default();
     let old_rules: Vec<BoardRule> = yaml_serde::from_value(yaml_serde::Value::Sequence(raw.clone()))
         .map_err(|e| Error::Other(format!("{}: issue_tracker.{block}.rules: {e}", path.display())))?;
+    if block == "linear" {
+        for filter in ["project", "label", "assignee"] {
+            conn.shift_remove(yaml_serde::Value::String(filter.into()));
+        }
+    }
     if rules.is_empty() {
         conn.shift_remove(&key);
     } else {
@@ -171,59 +180,6 @@ fn continue_rules(old: &[BoardRule], new: &[BoardRule]) -> Vec<Option<usize>> {
         }
     }
     pairs
-}
-
-/// What a project YAML's Linear block says about the legacy filters
-/// (`project`, `label`, `assignee`) the board rules replace (the user's
-/// decision U8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LegacyLinearFilters {
-    /// None set (or no Linear block): nothing to migrate.
-    None,
-    /// Set, with no `rules`: [`migrate_legacy_linear_filters`] writes them as
-    /// one rule with the same board.
-    Migratable,
-    /// Set beside `rules`: they narrow every include rule, and folding them
-    /// in rewrites the user's rules, so it is left to judgment.
-    WithRules,
-}
-
-/// The Linear connection in a project YAML's `issue_tracker.linear` block.
-fn linear_block(text: &str) -> Option<shelbi_core::LinearConnection> {
-    let value: yaml_serde::Value = yaml_serde::from_str(text).ok()?;
-    let block = value.get("issue_tracker")?.get("linear")?;
-    yaml_serde::from_value(block.clone()).ok()
-}
-
-/// Whether `text` (a project YAML) still has the legacy Linear filters.
-pub fn legacy_linear_filters(text: &str) -> LegacyLinearFilters {
-    match linear_block(text) {
-        Some(conn) if conn.has_legacy_filters() && conn.rules.is_empty() => LegacyLinearFilters::Migratable,
-        Some(conn) if conn.has_legacy_filters() => LegacyLinearFilters::WithRules,
-        _ => LegacyLinearFilters::None,
-    }
-}
-
-/// `text` (a project YAML) with its Linear block's legacy filters written as
-/// the one board rule they always meant ([`LinearConnection::with_legacy_as_rules`]):
-/// the same issues on the board, the same new-issue fields. Comment-preserving;
-/// `None` when there is nothing to migrate ([`LegacyLinearFilters::Migratable`]
-/// only) or the file can't be edited.
-///
-/// [`LinearConnection::with_legacy_as_rules`]: shelbi_core::LinearConnection::with_legacy_as_rules
-pub fn migrate_legacy_linear_filters(text: &str) -> Option<String> {
-    if legacy_linear_filters(text) != LegacyLinearFilters::Migratable {
-        return None;
-    }
-    let migrated = linear_block(text)?.with_legacy_as_rules()?;
-    let mut tree = yaml_edit::parse(text).ok()?;
-    let block = tree.get_mut("issue_tracker")?.get_mut("linear")?.as_mapping_mut()?;
-    for key in ["project", "label", "assignee"] {
-        block.shift_remove(yaml_serde::Value::String(key.into()));
-    }
-    block.insert(yaml_serde::Value::String("rules".into()), yaml_serde::to_value(&migrated.rules).ok()?);
-    let patched = yaml_edit::patch(text, &tree).ok()?;
-    (patched.text != text).then_some(patched.text)
 }
 
 #[cfg(test)]
@@ -474,33 +430,57 @@ issue_tracker:
         assert!(err.contains("connect a tracker"), "{err}");
     }
 
-    const LEGACY: &str = "name: p\n# The tracker.\nissue_tracker:\n  backend: linear\n  linear:\n    team: ENG  # engineering\n    project: Shelbi\n    label: shelbi\n    assignee: me\nworkspaces: 2\n";
+    const LINEAR: &str = "issue_tracker:\n  backend: linear\n  linear:\n    team: ENG # engineering\n    label: shelbi # ours\n    assignee: me\n";
 
-    #[test]
-    fn legacy_linear_filters_migrate_to_one_rule_with_the_same_board() {
-        assert_eq!(legacy_linear_filters(LEGACY), LegacyLinearFilters::Migratable);
-        let out = migrate_legacy_linear_filters(LEGACY).unwrap();
-        // Comments and the keys around the block survive.
-        assert!(out.contains("# The tracker."), "{out}");
-        assert!(out.contains("team: ENG  # engineering"), "{out}");
-        assert!(out.contains("workspaces: 2"), "{out}");
-        assert!(!out.contains("\n    project: Shelbi"), "{out}");
-        let before = linear_block(LEGACY).unwrap();
-        let after = linear_block(&out).unwrap();
-        assert!(!after.has_legacy_filters());
-        assert_eq!(after.effective_rules(), before.effective_rules(), "{out}");
-        // Already migrated: nothing to do.
-        assert_eq!(legacy_linear_filters(&out), LegacyLinearFilters::None);
-        assert_eq!(migrate_legacy_linear_filters(&out), None);
+    fn with_linear(home: &Home, tracker: &str) -> PathBuf {
+        let file = home.path.join("projects/app.yaml");
+        let project = PROJECT.split_once("issue_tracker:").unwrap().0;
+        std::fs::write(&file, format!("{project}{tracker}")).unwrap();
+        file
     }
 
     #[test]
-    fn legacy_filters_beside_rules_or_none_at_all_are_left_alone() {
-        let both = "issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n    label: shelbi\n    rules:\n      - name: Bugs\n        match:\n          label: bug\n";
-        assert_eq!(legacy_linear_filters(both), LegacyLinearFilters::WithRules);
-        assert_eq!(migrate_legacy_linear_filters(both), None);
-        let none = "issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n";
-        assert_eq!(legacy_linear_filters(none), LegacyLinearFilters::None);
-        assert_eq!(legacy_linear_filters("name: p\n"), LegacyLinearFilters::None);
+    fn editing_the_rules_saves_the_older_linear_filters_as_one() {
+        let home = home();
+        let file = with_linear(&home, LINEAR);
+        let cfg = || crate::load_project("app").unwrap().issue_tracker;
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let before = read();
+
+        // Written back unchanged, it isn't an edit.
+        write_board_rules("app", &board_rules(&cfg())).unwrap();
+        assert_eq!(read(), before);
+
+        let was = board_rules(&cfg());
+        assert_eq!(was.len(), 1, "the filters read as a rule");
+        let bugs: BoardRule = yaml_serde::from_str("name: Bugs\nmatch: { label: bug }\n").unwrap();
+        write_board_rules("app", &[was[0].clone(), bugs.clone()]).unwrap();
+        let text = read();
+        assert!(text.contains("team: ENG # engineering"), "{text}");
+        assert!(text.contains("command: claude"), "{text}");
+        assert!(!cfg().has_legacy_filters(), "{text}");
+        assert_eq!(cfg().effective_rules(), [was[0].clone(), bugs], "{text}");
+
+        // Deleting the only rule takes the filters with it.
+        with_linear(&home, LINEAR);
+        write_board_rules("app", &[]).unwrap();
+        assert_eq!(cfg().linear, Some(LinearConnection::for_team("ENG")), "{}", read());
+    }
+
+    #[test]
+    fn editing_rules_beside_the_older_filters_keeps_each_rules_board() {
+        let home = home();
+        let file = with_linear(
+            &home,
+            &format!("{LINEAR}    rules:\n      # Broken things.\n      - name: Bugs\n        match: {{ label: bug }}\n"),
+        );
+        let cfg = || crate::load_project("app").unwrap().issue_tracker;
+        let mut rules = board_rules(&cfg());
+        let narrowed = rules[0].clone();
+        rules.push(BoardRule::exclude("Private", shelbi_core::matching::Condition::default()));
+        write_board_rules("app", &rules).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!cfg().has_legacy_filters() && text.contains("# Broken things."), "{text}");
+        assert_eq!(cfg().effective_rules()[0], narrowed, "{text}");
     }
 }

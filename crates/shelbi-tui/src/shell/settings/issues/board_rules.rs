@@ -378,6 +378,10 @@ impl BoardUi {
             width,
         )));
         wrapped(rows, copy::HELP, width, muted);
+        if let Some((title, detail)) = list.older_filters_note() {
+            wrapped(rows, &format!("⚠ {title}"), width, Style::default().fg(palette().yellow));
+            wrapped(rows, &detail, width, muted);
+        }
         if let Some(line) = list.empty_line() {
             wrapped(rows, &line, width, muted);
         }

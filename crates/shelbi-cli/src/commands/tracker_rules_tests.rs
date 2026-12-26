@@ -370,3 +370,52 @@ fn lint_reports_unknown_names_and_downgrades_offline() {
     let all = lint_findings("proj", &p, None, None, true);
     assert!(all.iter().any(|d| d.code == "rules.name-duplicate" && d.level == DiagnosticLevel::Error), "{all:?}");
 }
+
+/// The project on Linear's older filters: `PROJECT` up to its tracker, then
+/// the block.
+fn older_filters() -> String {
+    let project = PROJECT.split_once("issue_tracker:").unwrap().0;
+    format!("{project}issue_tracker:\n  backend: linear\n  linear:\n    team: ENG # engineering\n    label: shelbi\n    assignee: me\n")
+}
+
+#[test]
+fn lint_mentions_the_older_linear_filters_and_the_report_stays_clean() {
+    use crate::commands::config_surfaces::{lint_live, render_human, Location, Severity, TrackerLint};
+    let rig = Rig::new("lint-older");
+    let text = older_filters();
+    std::fs::write(rig.file(), &text).unwrap();
+    let report = lint_live(&["proj".to_string()], TrackerLint::Offline).unwrap();
+    let found: Vec<_> = report.diagnostics.iter().filter(|d| d.code.starts_with("rules.")).collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].code.as_str(), found[0].severity), ("rules.legacy-filters", Severity::Note));
+    assert!(found[0].message.contains("still work") && found[0].remediation.is_none(), "{found:?}");
+    let line = text.lines().position(|l| l == "  linear:").unwrap() + 1;
+    assert_eq!(found[0].location, Location { line, column: 3 });
+    assert!(render_human(&report).contains("note[rules.legacy-filters]"));
+
+    // Alone, it leaves the report clean (exit 0).
+    let mut only = report.clone();
+    only.diagnostics.retain(|d| d.code == "rules.legacy-filters");
+    let others = report.diagnostics.len() - only.diagnostics.len();
+    assert_eq!(report.warnings + report.errors, others, "a note counts as neither: {report:?}");
+    (only.warnings, only.errors) = (0, 0);
+    assert!(only.is_clean());
+}
+
+#[test]
+fn listing_leaves_the_older_linear_filters_and_an_edit_saves_them_as_a_rule() {
+    let rig = Rig::new("older");
+    std::fs::write(rig.file(), older_filters()).unwrap();
+    let out = rig.run(&["list"]).unwrap();
+    assert!(out.contains("Linear filters") && out.contains("Shelbi 0.17 and earlier don't read rules"), "{out}");
+    assert_eq!(rig.text(), older_filters(), "reading writes nothing");
+
+    let out = rig.run(&["add", "Bugs", "--label", "bug"]).unwrap();
+    assert!(out.contains(OLDER_FILTERS_SAVED), "{out}");
+    assert_eq!(rig.names(), ["Linear filters", "Bugs"]);
+    let p = shelbi_state::load_project("proj").unwrap();
+    assert!(!p.issue_tracker.has_legacy_filters() && rig.text().contains("team: ENG # engineering"), "{}", rig.text());
+
+    let out = rig.run(&["off", "Bugs"]).unwrap();
+    assert!(!out.contains(OLDER_FILTERS_SAVED), "said once: {out}");
+}

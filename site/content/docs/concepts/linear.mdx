@@ -360,8 +360,9 @@ linear:
   assignee: me
 ```
 
-You don't need to do anything. The next time Shelbi starts, it rewrites them as one
-rule, `Linear filters`, that shows exactly the same issues:
+You don't need to do anything. They keep working, and Shelbi doesn't change them. The
+board treats them as one rule, `Linear filters`, and that is how Settings ▸ Issues
+shows them. When you edit the board's rules, they are saved as that rule:
 
 ```yaml
 linear:
@@ -374,8 +375,8 @@ linear:
         assignee: me
 ```
 
-Rename it or add more rules beside it as you like. The one case Shelbi leaves to you
-is a config with both the old filters and `rules`; see
+Shelbi 0.17 and earlier don't read board rules. If a teammate or another machine shares
+the project file, update Shelbi there before you edit them. See
 [the older Linear filters](/docs/configuration/project#the-older-linear-filters).
 
 ## Statuses

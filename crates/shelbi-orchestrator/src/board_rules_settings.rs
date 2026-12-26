@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use shelbi_app::settings::board_rules::{
-    ChoiceItem, PreviewAnswer, ProjectsAccess, RuleChoices, RulesReply, RulesRequest, Saved,
+    copy, ChoiceItem, PreviewAnswer, ProjectsAccess, RuleChoices, RulesReply, RulesRequest, Saved,
 };
 use shelbi_core::matching::{
     self, check_references, preview_rule, preview_rules, validate_rules, BoardRule, DiagnosticLevel, PreviewIssue,
@@ -111,6 +111,9 @@ pub fn save(project: &str, rules: &[BoardRule], touched: Option<&str>) -> Result
     }
     refusals(&diags)?;
     let file = write_board_rules(project, rules).map_err(|e| e.to_string())?;
+    if tracker.has_legacy_filters() && tracker.effective_rules() != rules {
+        notes.push(copy::OLDER_FILTERS_SAVED.into());
+    }
     let mut warnings: Vec<String> = diags
         .iter()
         .filter(|d| d.level != DiagnosticLevel::Hint && !is_touched(d))
@@ -144,8 +147,7 @@ pub(crate) fn resolve_for_save(project: &str, tracker: &IssueTrackerConfig, rule
             Ok(br::github_resolution(rules, viewer_login(project).as_deref(), check.as_ref(), &rows))
         }
         IssueTrackerBackend::Linear => {
-            let mut conn = tracker.linear.clone().ok_or("no Linear team")?;
-            conn.rules = rules.to_vec();
+            let conn = tracker.linear.as_ref().ok_or("no Linear team")?.with_board_rules(rules.to_vec());
             let client = shelbi_state::linear_client::LinearClient::for_project(Some(project)).map_err(|e| e.to_string())?;
             shelbi_state::linear_client::resolve_board_rules(&client, &conn)
                 .map(|b| b.resolution)
@@ -247,8 +249,7 @@ static LINEAR_SCOPE: Mutex<Vec<ScopeRead>> = Mutex::new(Vec::new());
 type ScopeRead = (String, String, Instant, Vec<shelbi_state::linear_store::preview::ScopeIssue>, bool);
 
 fn linear_issues(project: &str, tracker: &IssueTrackerConfig, rules: &[BoardRule]) -> Result<Read, String> {
-    let mut conn = tracker.linear.clone().ok_or("no Linear team")?;
-    conn.rules = rules.to_vec();
+    let conn = tracker.linear.as_ref().ok_or("no Linear team")?.with_board_rules(rules.to_vec());
     let client = shelbi_state::linear_client::LinearClient::for_project(Some(project)).map_err(|e| e.to_string())?;
     let board = shelbi_state::linear_client::resolve_board_rules(&client, &conn).map_err(|e| e.to_string())?;
     let cached = LINEAR_SCOPE.lock().ok().and_then(|memo| {
@@ -470,6 +471,29 @@ issue_tracker:\n  backend: github\n  github:\n    repo: jlong/shelbi\n    rules:
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("# Mine, always.") && text.contains("name: Hidden") && text.contains("exclude: true"), "{text}");
         assert!(saved.warnings.iter().any(|w| w.contains("Hidden")), "an exclude rule matching everything is a warning: {saved:?}");
+    }
+
+    #[test]
+    fn a_save_over_the_older_linear_filters_says_what_it_means_for_older_versions() {
+        let (_home, file) = github_project("rules-older");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let project = text.split_once("issue_tracker:").unwrap().0;
+        std::fs::write(
+            &file,
+            format!("{project}issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n    label: shelbi\n"),
+        )
+        .unwrap();
+        let tracker = || shelbi_state::load_project("rules-older").unwrap().issue_tracker;
+        let mut list = tracker().effective_rules();
+        // Saved as it was: nothing changed, nothing to say.
+        assert_eq!(save("rules-older", &list, None).unwrap().warnings, Vec::<String>::new());
+        assert!(tracker().has_legacy_filters());
+
+        list[0].enabled = false;
+        let saved = save("rules-older", &list, None).unwrap();
+        assert!(saved.warnings.iter().any(|w| w == copy::OLDER_FILTERS_SAVED), "{saved:?}");
+        assert!(!tracker().has_legacy_filters());
+        assert_eq!(tracker().effective_rules(), list);
     }
 
     #[test]

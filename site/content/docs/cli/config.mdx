@@ -99,7 +99,8 @@ that Shelbi itself uses, so a clean lint means the file will load at runtime:
 Diagnostics come back with a stable `code` (for example `CONFIG_UNKNOWN_FIELD`,
 `KEYBINDINGS_COLLISION`, `WORKFLOW_STATUS_REFERENCE_INVALID`,
 `TEMPLATE_UNKNOWN_PLACEHOLDER`, `ZENMODE_SUMMARY_MISSING`), a `severity`
-(`warning` or `error`), a source `location`, and often a `remediation` hint.
+(`note`, `warning` or `error`), a source `location`, and often a `remediation` hint.
+A `note` is there to tell you something. It needs no change.
 
 ### Board rules
 
@@ -116,13 +117,14 @@ that start with `rules.`:
 | `rules.workflow-unknown` | error | A rule names a workflow the project doesn't have. |
 | `rules.reference-unknown` | error | A rule names a label, person, milestone or project the repo doesn't have. A warning when GitHub couldn't be asked. |
 | `rules.reference-ambiguous` | error | A name fits more than one thing. Use its id. |
-| `rules.legacy-and-rules` | error | A Linear project has [the older filters](/docs/configuration/project#the-older-linear-filters) beside `rules`. |
 | `rules.projects-scope` | warning | A rule tests a GitHub Project, and the token can't read projects. |
 | `rules.matches-everything` | warning | An include rule has no conditions, so the other include rules do nothing. |
 | `rules.exclude-everything` | warning | An exclude rule has no conditions, so the board is empty. |
 | `rules.unreachable` | warning | An exclude rule hides everything an include rule matches. |
 | `rules.not-creatable` | warning | No include rule can hold an issue created in Shelbi. |
 | `rules.empty-group` | warning | A rule has an empty `all: []` or `any: []`. |
+| `rules.legacy-filters` | note | A Linear project uses [the older filters](/docs/configuration/project#the-older-linear-filters). They still work. |
+| `rules.legacy-and-rules` | note | A Linear project has the older filters beside `rules`, so they narrow every include rule. |
 
 Checking names asks GitHub. With `--offline`, `lint` makes no request and goes by the
 last check the board made. On a Linear project, `lint` doesn't check names.
@@ -132,6 +134,7 @@ last check the board made. On a Linear project, `lint` doesn't check names.
 `lint` **exits 1 when the report is not clean**: warnings and errors both count.
 Configuration is either valid or it is not, so a warning is not something to
 apply and move past; it slots the command cleanly into a pre-flight check.
+Notes don't count: a report with nothing but notes exits 0.
 
 ## upgrade
 

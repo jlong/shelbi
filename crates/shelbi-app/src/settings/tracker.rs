@@ -229,7 +229,7 @@ impl TrackerForm {
                     && l.team.trim().eq_ignore_ascii_case(self.choice.linear().connection().team.trim())
             });
             if let Some(l) = same_team {
-                self.choice.linear_mut().keep_rules(&l.rules);
+                self.choice.linear_mut().keep_board(l);
             }
         }
     }
@@ -976,6 +976,19 @@ mod tests {
         assert_eq!(form.primary_label(), SAVE);
         form.select_filter(Filter::Label, Some("shelbi"));
         assert!(!form.dirty(), "back as it was");
+    }
+
+    #[test]
+    fn a_draft_kept_over_a_rules_edit_drops_the_older_filters_it_replaced() {
+        let mut form = TrackerForm::default();
+        let conn = LinearConnection { label: Some("shelbi".into()), ..LinearConnection::for_team("ENG") };
+        form.load(&linear_cfg(conn.clone()));
+        answer_reads(&mut form);
+        form.toggle_require_review();
+        let saved = conn.with_legacy_as_rules().unwrap();
+        form.load(&linear_cfg(saved.clone()));
+        assert!(form.dirty() && form.rules().require_review, "the draft stays");
+        assert_eq!(form.submit(false).unwrap().choice, TrackerChoice::Linear(saved));
     }
 
     #[test]

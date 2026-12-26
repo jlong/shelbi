@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
+use shelbi_app::settings::board_rules::copy::OLDER_FILTERS_SAVED;
 use shelbi_core::matching::{
     self, check_references, creation_rule, derive_creation, describe_attrs, describe_condition, find_rule,
     preview_rule, preview_rules, rule_kind, validate_rules, BoardRule, CreationRule, DiagnosticLevel, Field,
@@ -443,21 +444,6 @@ impl Ctx {
         };
         let mut diags = validate_rules(rules, &rctx);
         let mut notes: Vec<String> = Vec::new();
-        if self.backend == IssueTrackerBackend::Linear {
-            // Rules beside the older `linear.project/label/assignee` filters:
-            // the filters still narrow every include rule until they're moved
-            // into a rule (`rules.legacy-and-rules`).
-            let mut cfg = self.tracker().clone();
-            if let Some(linear) = cfg.linear.as_mut() {
-                linear.rules = rules.to_vec();
-            }
-            diags.extend(
-                cfg.rule_diagnostics(None, None)
-                    .into_iter()
-                    .filter(|d| d.code == "rules.legacy-and-rules")
-                    .map(|d| RuleDiagnostic { level: DiagnosticLevel::Warning, ..d }),
-            );
-        }
         if let (Some(_), IssueTrackerBackend::Github) = (touched, self.backend) {
             let check = if check_names { Check::Live } else { Check::CacheOnly };
             let names = github_names(&self.project, self.tracker(), rules, check);
@@ -486,6 +472,9 @@ impl Ctx {
         }
         let path = write_board_rules(&self.project, rules).map_err(|e| anyhow!(e))?;
         say!(out, "{done} in {}.", path.display());
+        if self.tracker().has_legacy_filters() && self.rules != rules {
+            notes.push(OLDER_FILTERS_SAVED.into());
+        }
         for d in diags.iter().filter(|d| d.level != DiagnosticLevel::Hint) {
             let level = if d.level == DiagnosticLevel::Error { "error" } else { "warning" };
             say!(out, "  {level}: {}", d.message);
@@ -793,6 +782,13 @@ fn list(ctx: &Ctx, format: Format, out: &mut dyn Write) -> Result<()> {
     if default.is_some() {
         say!(out, "★ new issues are created under this rule.");
     }
+    if ctx.tracker().has_legacy_filters() {
+        say!(
+            out,
+            "This project uses the older Linear filters, shown here as rules. Changing the rules saves them \
+             that way; Shelbi 0.17 and earlier don't read rules."
+        );
+    }
     Ok(())
 }
 
@@ -1049,7 +1045,7 @@ fn print_sample(out: &mut dyn Write, sample: &[matching::SampleIssue], of: usize
 /// (fresh when one is, else asked now unless `offline`). When the names can't
 /// be checked now, unknown names from an older check are reported as warnings
 /// that say so, and with no check at all one warning says the names weren't
-/// checked. Hints are left out (lint has errors and warnings only).
+/// checked.
 pub fn lint_findings(
     project: &str,
     config: &Project,
@@ -1058,12 +1054,7 @@ pub fn lint_findings(
     offline: bool,
 ) -> Vec<RuleDiagnostic> {
     let terminal = statuses.map(terminal_of);
-    let mut out: Vec<RuleDiagnostic> = config
-        .issue_tracker
-        .rule_diagnostics(workflows, terminal.as_deref())
-        .into_iter()
-        .filter(|d| d.level != DiagnosticLevel::Hint)
-        .collect();
+    let mut out = config.issue_tracker.rule_diagnostics(workflows, terminal.as_deref());
     out.extend(reference_diagnostics(project, &config.issue_tracker, offline));
     out
 }

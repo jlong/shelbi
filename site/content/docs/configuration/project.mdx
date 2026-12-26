@@ -628,7 +628,7 @@ and people you can name.
 | --- | --- | --- | --- | --- |
 | `team` | string | yes (when `backend: linear`) | — | Team key, name or id (e.g. `ENG`). Statuses come from this team. |
 | `rules` | list of [board rules](#board-rules) | no | every open issue | Which of the team's open issues are on the board. |
-| `project`, `label`, `assignee` | string | no | none | The [older filters](#the-older-linear-filters), rewritten as a rule on the next start. |
+| `project`, `label`, `assignee` | string | no | none | The [older filters](#the-older-linear-filters). They still work, as one rule. |
 
 ```yaml
 issue_tracker:
@@ -816,7 +816,7 @@ came from.
 #### The older Linear filters
 
 Before board rules, `linear:` had three optional filters beside `team`. They still
-load:
+work, and Shelbi leaves them as you wrote them:
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -825,10 +825,17 @@ load:
 | `assignee` | string | Only issues assigned to `me`, an email or a user id. |
 
 **With no `rules`**, they act as a single rule named `Linear filters` that needs all
-of them. The [config-upgrade pass](/docs/concepts/config-upgrade) rewrites them that
-way on the next hub start or `shelbi reload`. The board shows the same issues, your
-comments are kept, and the change is recorded in `events.log` as
-`LINEAR_LEGACY_FILTERS`.
+of them. `shelbi config lint` mentions them in a note, `rules.legacy-filters`. There is
+nothing to fix.
+
+**When you edit the board's rules**, in Settings ▸ Issues or with
+[`shelbi tracker rules`](/docs/cli/tracker-rules), the filters are saved as that rule
+along with your edit. The board shows the same issues, apart from what you changed, and
+your comments are kept.
+
+Shelbi 0.17 and earlier read the filters but not `rules`. If a teammate or another
+machine shares the project file, update Shelbi there before you edit the rules.
+Otherwise its board shows every open issue in the team.
 
 ```yaml
 # Before
@@ -847,11 +854,9 @@ linear:
         assignee: me
 ```
 
-**Beside `rules`**, they narrow every include rule, which is rarely what you meant.
-Shelbi doesn't rewrite this one, because it can't tell which rules should keep the
-filters. `shelbi config lint` reports it as `rules.legacy-and-rules`, and the
-orchestrator brings it up with you. Add the conditions to the rules that need them
-and delete the old keys.
+**Beside `rules`**, they narrow every include rule. `shelbi config lint` mentions this
+in a note, `rules.legacy-and-rules`. The next edit to the board's rules adds the
+filters' conditions to each include rule and removes the old keys.
 
 ### issue_tracker agent rules
 

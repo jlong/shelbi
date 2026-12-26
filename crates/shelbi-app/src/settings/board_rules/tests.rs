@@ -1,5 +1,5 @@
 use shelbi_core::matching::{BoardRule, Condition, Field, FieldCondition, Priority, Value};
-use shelbi_core::{GithubConnection, IssueTrackerBackend, IssueTrackerConfig};
+use shelbi_core::{GithubConnection, IssueTrackerBackend, IssueTrackerConfig, LinearConnection};
 
 use super::draft::{DraftItem, Join, Op, RowPath, RuleDraft, TooDeep};
 use super::*;
@@ -243,4 +243,33 @@ fn a_new_row_starts_on_the_first_field_and_paths_list_group_rows() {
     b.remove_row(RowPath::in_group(1, 0));
     b.remove_row(RowPath::in_group(1, 0));
     assert_eq!(b.draft().items.len(), 1, "an emptied group goes");
+}
+
+#[test]
+fn the_older_linear_filters_show_as_a_rule_with_a_note_until_an_edit_saves_them() {
+    let conn = LinearConnection { label: Some("shelbi".into()), ..LinearConnection::for_team("ENG") };
+    let cfg = |conn: &LinearConnection| IssueTrackerConfig {
+        backend: IssueTrackerBackend::Linear,
+        linear: Some(conn.clone()),
+        ..IssueTrackerConfig::default()
+    };
+    let mut list = BoardRulesList::default();
+    list.load(&cfg(&conn));
+    assert_eq!(names(list.rules()), ["Linear filters"]);
+    assert_eq!(list.empty_line(), None, "not every issue in the team");
+    let (title, detail) = list.older_filters_note().expect("the note");
+    assert_eq!(title, copy::OLDER_FILTERS);
+    assert!(detail.contains("Shelbi 0.17 and earlier don't read rules") && detail.contains("in ENG"), "{detail}");
+
+    // An edit is made to the rule they mean, and saves it.
+    let Some(RulesRequest::Save { rules, .. }) = list.edit(ListEdit::Duplicate(0)) else { panic!("a save") };
+    assert_eq!(names(&rules), ["Linear filters", "Linear filters copy"]);
+    list.saved(Err("no".into()));
+    assert!(list.older_filters_note().is_some(), "nothing was written");
+    assert!(list.edit(ListEdit::Duplicate(0)).is_some());
+    list.saved(Ok(Saved::default()));
+    assert_eq!(list.older_filters_note(), None, "before the page reads the project again");
+    list.load(&cfg(&conn.with_board_rules(rules)));
+    assert_eq!(list.older_filters_note(), None);
+    assert_eq!(list.rules().len(), 2);
 }

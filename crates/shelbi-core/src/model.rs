@@ -1079,7 +1079,7 @@ impl LinearConnection {
     /// - no `rules` ⇒ the legacy filters as one rule named
     ///   [`LEGACY_LINEAR_RULE_NAME`](crate::matching::LEGACY_LINEAR_RULE_NAME),
     ///   or no rules (everything in the team) when none is set;
-    /// - `rules` and legacy filters together (a lint error) ⇒ the filters
+    /// - `rules` and legacy filters together ⇒ the filters
     ///   keep their old meaning, "narrow the board": they are ANDed into
     ///   every include rule, and added as their own rule when no include
     ///   rule is enabled.
@@ -1109,22 +1109,21 @@ impl LinearConnection {
         rules
     }
 
+    /// This team with `rules` as its whole board, the legacy filters gone:
+    /// what an edit to the board's rules means. `rules` starts from
+    /// [`effective_rules`](Self::effective_rules), which holds the filters.
+    pub fn with_board_rules(&self, rules: Vec<crate::matching::BoardRule>) -> LinearConnection {
+        LinearConnection { team: self.team.clone(), rules, ..Default::default() }
+    }
+
     /// This connection with the legacy `project` / `label` / `assignee`
-    /// filters written as board rules (the user's decision U8): `rules`
-    /// becomes [`effective_rules`](Self::effective_rules) and the legacy
-    /// fields are cleared, so the board is exactly the same. `None` when no
-    /// legacy filter is set (nothing to migrate).
+    /// filters as board rules: `rules` becomes
+    /// [`effective_rules`](Self::effective_rules) and the legacy fields are
+    /// cleared, so the board is exactly the same. `None` when no legacy
+    /// filter is set. Shelbi 0.17 and earlier don't read `rules`, so a
+    /// project's file is only written this way when the user edits its rules.
     pub fn with_legacy_as_rules(&self) -> Option<LinearConnection> {
-        if !self.has_legacy_filters() {
-            return None;
-        }
-        Some(LinearConnection {
-            team: self.team.clone(),
-            project: None,
-            label: None,
-            assignee: None,
-            rules: self.effective_rules(),
-        })
+        self.has_legacy_filters().then(|| self.with_board_rules(self.effective_rules()))
     }
 
     /// This connection as a new one is written: its `project` / `label` /
@@ -1401,6 +1400,13 @@ impl IssueTrackerConfig {
             IssueTrackerBackend::Linear => self.linear.as_ref().map_or(&[], |l| &l.rules),
             IssueTrackerBackend::FileSystem | IssueTrackerBackend::Jira => &[],
         }
+    }
+
+    /// Whether the live backend is Linear with any of its legacy filters set
+    /// ([`LinearConnection::has_legacy_filters`]).
+    pub fn has_legacy_filters(&self) -> bool {
+        self.backend == IssueTrackerBackend::Linear
+            && self.linear.as_ref().is_some_and(LinearConnection::has_legacy_filters)
     }
 
     /// The rules that decide the live backend's board: GitHub's as written,
