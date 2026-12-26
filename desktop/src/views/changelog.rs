@@ -91,6 +91,7 @@ use shelbi_app::changelog::{
     self, ChangelogAttachment, ChangelogData, ChangelogEntryView, ChangelogLink, ChangelogModel, ImageSource,
     LinkKind, LinkTarget, Release, StripCaption, StripSlot,
 };
+use shelbi_app::changelog_files::{file_manager, is_program_name, short_name, shown_name, Opening};
 
 use super::activity_list::{FeedList, OVERDRAW};
 use super::activity_state::ItemKey;
@@ -123,6 +124,8 @@ const LINE_STEP: f32 = 40.0;
 const PAGE_OVERLAP: f32 = 48.0;
 /// The key-hint footer's height, its rule included (Activity's).
 const FOOTER_H: f32 = 27.0;
+/// The most characters of a file's name on its button; its middle goes first.
+pub(super) const FILE_NAME_MAX: usize = 48;
 /// The timeline strip (the Figma frame's "Timeline"): its inset from the
 /// page's left edge and from the top and bottom of the room under the band,
 /// and the pitch of its slots (a 1pt tick and 8pt of space).
@@ -350,6 +353,9 @@ pub struct ChangelogView {
     /// Read the changelog on the next tick whatever its stamp says (it was
     /// just set up somewhere new).
     force_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Why an attachment here didn't open when it was last clicked, by entry
+    /// and path.
+    unopened: HashMap<(String, String), String>,
     /// Whose changelog it is.
     project: ProjectKey,
     /// Its images and files, when it's on another machine.
@@ -428,6 +434,7 @@ impl ChangelogView {
                 std::sync::Arc::new(move |req| shelbi_app::changelog_storage::ask(&link, req))
             },
             force_read,
+            unopened: HashMap::new(),
             project: project.link.key().clone(),
             _far: crate::far_files::using(&project.link, cx),
             _subscriptions: Vec::new(),
@@ -521,6 +528,7 @@ impl ChangelogView {
     fn tick(&mut self, cx: &mut Context<Self>) {
         if let Some(Some(data)) = self.refresher.latest() {
             self.model.set_data(data);
+            self.unopened.clear();
             self.apply_reveal(cx);
             crate::far_files::recheck(&self.project, cx);
             cx.notify();
@@ -782,7 +790,7 @@ impl ChangelogView {
         for entry in self.model.visible() {
             for (alt, source) in markdown::figure_images(entry.prose(), &entry.images(&self.project)) {
                 let source = match source {
-                    ImageSource::Missing(_) | ImageSource::Unavailable => continue,
+                    ImageSource::Missing(_) | ImageSource::Outside | ImageSource::Unavailable => continue,
                     ImageSource::Far(file) if crate::far_files::failed(&file, cx).is_some() => continue,
                     source => crate::far_files::as_copied(source, cx),
                 };
@@ -1845,8 +1853,9 @@ impl ChangelogView {
 
     /// An attachment's row: the Button at Small with the document icon and
     /// the file's name, its size beside it in the muted role. A click opens
-    /// the file with the system opener; in a remote window it's copied here
-    /// first, and the row says so, or why it couldn't be.
+    /// the file with the system opener, or shows a program in its folder
+    /// ([`Opening`]); in a remote window it's copied here first. The row says
+    /// so, or why the file didn't open.
     fn render_attachment(
         &self,
         ix: usize,
@@ -1857,19 +1866,39 @@ impl ChangelogView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = format!("changelog-file-{ix}-{fi}");
-        let content = ButtonContent::label(file.name.clone()).left(icons::DOCUMENT_TEXT);
-        let mut note = None;
-        let button = match entry.attachment_file(file) {
-            Some(path) => style::content_button(id, content, ButtonKind::Secondary, ButtonSize::Small, false, theme)
-                .tooltip(style::tooltip(path.display().to_string()))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| open_file(&path, cx)))
-                .into_any_element(),
+        let content = ButtonContent::label(short_name(&file.name, FILE_NAME_MAX, |_| 1)).left(icons::DOCUMENT_TEXT);
+        let note;
+        let button = match entry.dir.clone() {
+            Some(dir) => {
+                let (key, path) = ((entry.id.clone(), file.path.clone()), file.path.clone());
+                note = self.unopened.get(&key).cloned();
+                style::content_button(id, content, ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                    .tooltip(style::tooltip(shown_name(&dir.join(&path).display().to_string())))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        match Opening::in_changelog(&dir, &path) {
+                            Ok(opening) => {
+                                this.unopened.remove(&key);
+                                carry_out(opening, cx);
+                            }
+                            Err(why) => {
+                                this.unopened.insert(key.clone(), why);
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
             None => {
                 let far = entry.far_attachment(&self.project, file);
                 note = crate::far_files::note(&far, cx);
                 let host = shelbi_app::remote_window::bare_host(self.project.host().unwrap_or_default());
+                let then = if is_program_name(&file.name) {
+                    format!("show it in {}", file_manager())
+                } else {
+                    "open it".to_string()
+                };
                 style::content_button(id, content, ButtonKind::Secondary, ButtonSize::Small, false, theme)
-                    .tooltip(style::tooltip(format!("Copy it from {host} and open it")))
+                    .tooltip(style::tooltip(format!("Copy it from {host} and {then}")))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let view = cx.entity_id();
                         crate::far_files::open(&far, view, |path, cx| open_file(&path, cx), cx);
@@ -1956,15 +1985,28 @@ pub fn link_icon(kind: LinkKind) -> Icon {
     }
 }
 
-/// Open an attachment with the system opener. A test records it instead.
+/// Open the changelog's file at `path`, or a copy of one, as its button does.
 pub(super) fn open_file(path: &std::path::Path, cx: &mut App) {
+    carry_out(Opening::of(path), cx);
+}
+
+/// Open a file with the system opener, or show it in the file manager. A test
+/// records it instead.
+fn carry_out(opening: Opening, cx: &mut App) {
     #[cfg(test)]
     {
         let _ = cx;
-        tests::OPENED_FILES.with(|o| o.borrow_mut().push(path.to_path_buf()));
+        let (files, path) = match opening {
+            Opening::Open(path) => (&tests::OPENED_FILES, path),
+            Opening::Reveal(path) => (&tests::REVEALED_FILES, path),
+        };
+        files.with(|o| o.borrow_mut().push(path));
     }
     #[cfg(not(test))]
-    cx.open_with_system(path);
+    match opening {
+        Opening::Open(path) => cx.open_with_system(&path),
+        Opening::Reveal(path) => cx.reveal_path(&path),
+    }
 }
 
 /// An entry's list key: its id, and what it reads (an edited entry is
@@ -2190,8 +2232,11 @@ pub(crate) mod tests {
     use shelbi_state::changelog::{add_entry, NewEntry, PrRef};
 
     thread_local! {
-        /// The files [`open_file`] was asked to open.
+        /// The files [`carry_out`] was asked to open.
         pub(crate) static OPENED_FILES: std::cell::RefCell<Vec<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// The files it was asked to show in the file manager.
+        pub(crate) static REVEALED_FILES: std::cell::RefCell<Vec<std::path::PathBuf>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
@@ -2408,7 +2453,64 @@ pub(crate) mod tests {
         vcx.simulate_click(file.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         let opened = OPENED_FILES.with(|o| o.borrow().clone());
-        assert_eq!(opened, [stored[1].absolute.clone()]);
+        assert_eq!(opened, [shelbi_core::platform::canonicalize(&stored[1].absolute).unwrap()]);
+
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[gpui::test]
+    fn a_program_is_shown_in_its_folder_and_a_file_outside_the_changelog_doesnt_open(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "clo";
+        let dir = shelbi_state::changelog::changelog_dir(project).unwrap();
+        std::fs::create_dir_all(dir.join("assets/e")).unwrap();
+        std::fs::write(dir.join("assets/e/setup.command"), "echo hi").unwrap();
+        std::fs::write(home.join("other.txt"), "x").unwrap();
+        let outside = home.join("other.txt").display().to_string();
+        let file = |path: &str| format!("  - path: '{path}'\n    name: notes.txt\n    size: 7\n");
+        let files = file("assets/e/setup.command") + &file(&outside);
+        let text = format!(
+            "---\ntitle: E\ndate: 2026-12-01T10:00:00Z\nauthor: a\nattachments:\n{files}---\n![Out](<{outside}.png>)\n"
+        );
+        std::fs::write(dir.join("e.md"), text).unwrap();
+
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let source = shelbi_orchestrator::source::local_handle(project);
+        let handle = cx
+            .update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|cx| ChangelogView::new(&source, cx))))
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        settle(&view, &mut vcx);
+        let names = view.read_with(&vcx, |v, _| {
+            v.entries().unwrap()[0].attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>()
+        });
+        assert_eq!(names, ["setup.command", "other.txt"], "the files' own names");
+        assert!(vcx.debug_bounds("figure-says: Image is outside the changelog\u{2019}s folder").is_some());
+
+        let taken = |files: &'static std::thread::LocalKey<std::cell::RefCell<Vec<std::path::PathBuf>>>| files.take();
+        taken(&OPENED_FILES);
+        taken(&REVEALED_FILES);
+        for row in ["changelog-file-0-0", "changelog-file-0-1"] {
+            let at = vcx.debug_bounds(row).expect("the file's row").center();
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            vcx.run_until_parked();
+        }
+        let script = shelbi_core::platform::canonicalize(dir.join("assets/e/setup.command")).unwrap();
+        assert_eq!(taken(&REVEALED_FILES), [script]);
+        assert!(taken(&OPENED_FILES).is_empty());
+        let why = "changelog-file-note: The file is outside the changelog\u{2019}s folder";
+        assert!(vcx.debug_bounds(why).is_some());
 
         unsafe { std::env::remove_var("SHELBI_HOME") };
         let _ = std::fs::remove_dir_all(&home);

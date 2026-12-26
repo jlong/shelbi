@@ -38,7 +38,8 @@ use serde::{Deserialize, Serialize};
 pub use shelbi_state::changelog::Release;
 use shelbi_state::changelog::{self, AttachmentKind, ChangelogStamp, Link};
 
-use crate::far_files::{FarFile, FileRef};
+use crate::changelog_files::{shown_name, within, Opening};
+use crate::far_files::{local_name, FarFile, FileRef, FileRefusal};
 use crate::source::ProjectKey;
 
 /// How many entries a page shows, and how many more each
@@ -136,8 +137,10 @@ fn display_url(url: &str) -> String {
 
 /// One file on an entry, as a client lists or draws it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SentAttachment")]
 pub struct ChangelogAttachment {
-    /// The stored file name.
+    /// The file's own name, as text ([`shown_name`]): never what the entry
+    /// calls it. On another machine, the name its copy will have here.
     pub name: String,
     pub kind: AttachmentKind,
     /// Bytes.
@@ -147,6 +150,23 @@ pub struct ChangelogAttachment {
     /// Whether it belongs in the entry's Attachments list: every file, and an
     /// image or a video the description doesn't show.
     pub listed: bool,
+}
+
+/// A [`ChangelogAttachment`] from another machine. Its name is read from its
+/// path, which is what its copy is asked for and saved by.
+#[derive(Deserialize)]
+struct SentAttachment {
+    kind: AttachmentKind,
+    size: u64,
+    path: String,
+    listed: bool,
+}
+
+impl From<SentAttachment> for ChangelogAttachment {
+    fn from(sent: SentAttachment) -> Self {
+        let SentAttachment { kind, size, path, listed } = sent;
+        ChangelogAttachment { name: local_name(&path), kind, size, path, listed }
+    }
 }
 
 impl ChangelogAttachment {
@@ -169,6 +189,8 @@ pub enum ImageSource {
     /// A file on the project's own machine, which is copied here to be drawn
     /// ([`crate::far_files`]).
     Far(FarFile),
+    /// A file outside the changelog's folder, which isn't read.
+    Outside,
     /// It can't be read from here: draw the alt text.
     Unavailable,
 }
@@ -228,7 +250,7 @@ pub struct EntryImages {
 impl EntryImages {
     /// The image at `url`, as the entry's Markdown has it.
     pub fn source(&self, url: &str) -> ImageSource {
-        match resolve_image(self.dir.as_deref(), url) {
+        match changelog_image(self.dir.as_deref(), url) {
             ImageSource::Unavailable if !self.project.is_local() => ImageSource::Far(FarFile {
                 project: self.project.clone(),
                 // A video has an attachment's limit, not an image's, and is
@@ -240,6 +262,16 @@ impl EntryImages {
                 },
             }),
             source => source,
+        }
+    }
+
+    /// What the file at `url` is called, as a video's card shows it: its own
+    /// name, links followed. Reads the disk.
+    pub fn name(&self, url: &str) -> String {
+        match self.source(url) {
+            ImageSource::File(path) => real_name(&path),
+            ImageSource::Far(far) => far.file.name(),
+            _ => shown_name(&file_name(url)),
         }
     }
 
@@ -264,21 +296,21 @@ impl ChangelogEntryView {
             .iter()
             .map(|a| a.path.clone())
             .collect();
+        let dir = entry.dir().to_path_buf();
         let attachments = entry
             .attachments
             .iter()
             .map(|a| ChangelogAttachment {
-                name: a.name.clone(),
+                name: real_name(&within(&dir, &dir.join(&a.path)).unwrap_or_else(|_| PathBuf::from(&a.path))),
                 kind: a.kind,
                 size: a.size,
                 path: a.path.clone(),
                 listed: listed.contains(&a.path),
             })
             .collect();
-        let dir = Some(entry.dir().to_path_buf());
         ChangelogEntryView {
             attachments,
-            dir,
+            dir: Some(dir),
             links: entry
                 .links(repo)
                 .into_iter()
@@ -350,19 +382,20 @@ impl ChangelogEntryView {
         self.attachments.iter().filter(|a| a.listed)
     }
 
-    /// The file behind `attachment` on this machine, or `None` where the
-    /// changelog can't be read from here (a remote window, which copies it:
-    /// [`Self::far_attachment`]).
-    pub fn attachment_file(&self, attachment: &ChangelogAttachment) -> Option<PathBuf> {
-        Some(self.dir.as_ref()?.join(&attachment.path))
+    /// What a click on `attachment` does on this machine, or why it does
+    /// nothing. `None` where the changelog can't be read from here (a remote
+    /// window, which copies it: [`Self::far_attachment`]). Reads the disk.
+    pub fn open_attachment(&self, attachment: &ChangelogAttachment) -> Option<Result<Opening, String>> {
+        Some(Opening::in_changelog(self.dir.as_ref()?, &attachment.path))
     }
 
     /// Where the description's image `url` (a Markdown image's destination)
     /// comes from: a web URL as itself; a path relative to the changelog
     /// directory (`assets/<entry-id>/shot.png`, what `--image` writes), an
-    /// absolute path or a `file://` URL as a file here when it exists.
+    /// absolute path or a `file://` URL as a file here when it exists and is
+    /// in the changelog's folder.
     pub fn image_source(&self, url: &str) -> ImageSource {
-        resolve_image(self.dir.as_deref(), url)
+        changelog_image(self.dir.as_deref(), url)
     }
 
     /// Where the images in its description come from, in a window on
@@ -879,9 +912,30 @@ impl ChangelogModel {
     }
 }
 
-/// [`ChangelogEntryView::image_source`] over a changelog directory (`None`
-/// where it can't be read from here), for a renderer that keeps only the
-/// directory.
+/// The name of the file at `path`, as text, once links are followed.
+fn real_name(path: &Path) -> String {
+    let real = path.canonicalize();
+    let real = real.as_deref().unwrap_or(path);
+    let name = real.file_name().unwrap_or(real.as_os_str());
+    shown_name(&name.to_string_lossy())
+}
+
+/// [`resolve_image`] in the changelog's folder `dir`, and nowhere else.
+fn changelog_image(dir: Option<&Path>, url: &str) -> ImageSource {
+    let source = resolve_image(dir, url);
+    match (dir, &source) {
+        (Some(dir), ImageSource::File(path) | ImageSource::Missing(path))
+            if within(dir, path) == Err(FileRefusal::Outside) =>
+        {
+            ImageSource::Outside
+        }
+        _ => source,
+    }
+}
+
+/// Where the image `url` of a document comes from, its relative paths in
+/// `dir` (`None` where that can't be read from here). A changelog's go
+/// through [`ChangelogEntryView::image_source`], which keeps to its folder.
 pub fn resolve_image(dir: Option<&Path>, url: &str) -> ImageSource {
     let url = url.trim();
     if url.starts_with("https://") || url.starts_with("http://") {
@@ -1808,8 +1862,10 @@ mod tests {
         assert_eq!(e.attachments[1].size_label(), "4 B");
         let dir = changelog::changelog_dir("p").unwrap();
         assert_eq!(
-            e.attachment_file(&e.attachments[1]),
-            Some(dir.join(format!("assets/{}/bench.csv", e.id)))
+            e.open_attachment(&e.attachments[1]),
+            Some(Ok(Opening::Open(
+                shelbi_core::platform::canonicalize(dir.join(format!("assets/{}/bench.csv", e.id))).unwrap()
+            )))
         );
         assert_eq!(
             e.image_source(&e.attachments[0].path),
@@ -1821,7 +1877,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(e).unwrap()).unwrap();
         assert_eq!(far.attachments, e.attachments);
         assert_eq!(far.dir, None);
-        assert_eq!(far.attachment_file(&far.attachments[1]), None);
+        assert_eq!(far.open_attachment(&far.attachments[1]), None);
         assert_eq!(far.image_source(&far.attachments[0].path), ImageSource::Unavailable);
         // No GitHub repository for this project: the PR stays unresolved.
         let kinds: Vec<(LinkKind, &LinkTarget)> =
@@ -1835,6 +1891,70 @@ mod tests {
         );
 
         std::env::remove_var("SHELBI_HOME");
+    }
+
+    #[test]
+    fn a_file_outside_the_changelog_doesnt_resolve() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("changelog");
+        std::fs::create_dir_all(dir.join("assets/e")).unwrap();
+        let mut entry = view("e", "t", "", vec![]);
+        entry.dir = Some(dir.clone());
+        let images = entry.images(&ProjectKey::local("p"));
+        for name in ["other.png", "other.mp4"] {
+            std::fs::write(home.path().join(name), b"x").unwrap();
+            let absolute = home.path().join(name).display().to_string();
+            let (up, url) = (format!("../{name}"), format!("file://{absolute}"));
+            for path in [&up, &absolute, &url, &up.replace("..", "%2e%2e"), &up.replace("other", "gone")] {
+                assert_eq!(entry.image_source(path), ImageSource::Outside, "{path}");
+                assert_eq!(images.source(path), ImageSource::Outside, "{path}");
+            }
+            for path in [&up, &absolute] {
+                let kind = AttachmentKind::File;
+                let file = ChangelogAttachment { name: name.into(), kind, size: 1, path: path.clone(), listed: true };
+                assert!(entry.open_attachment(&file).unwrap().is_err(), "{path}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path(), dir.join("assets/up")).unwrap();
+            assert_eq!(images.source("assets/up/other.mp4"), ImageSource::Outside);
+            std::fs::write(dir.join("assets/e/real.mp4"), b"x").unwrap();
+            std::os::unix::fs::symlink("real.mp4", dir.join("assets/e/link.mp4")).unwrap();
+            assert_eq!(images.name("assets/e/link.mp4"), "real.mp4");
+        }
+    }
+
+    #[test]
+    fn an_attachment_has_its_files_name_whatever_the_entry_calls_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets/e");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("setup.command"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("setup.command", assets.join("link.pdf")).unwrap();
+        let record = |path: &str| changelog::Attachment {
+            path: path.into(),
+            name: "notes.pdf".into(),
+            size: 1,
+            kind: AttachmentKind::File,
+        };
+        let text = "---\ntitle: E\ndate: 2026-12-01T10:00:00Z\nauthor: a\n---\nBody\n";
+        let mut entry = changelog::parse_entry("e", &dir.path().join("e.md"), text).unwrap();
+        entry.attachments =
+            ["assets/e/setup.command", "assets/e/link.pdf", "../up.sh"].map(record).to_vec();
+        let here = ChangelogEntryView::new(entry, None);
+        assert_eq!(here.attachments[0].name, "setup.command");
+        #[cfg(unix)]
+        assert_eq!(here.attachments[1].name, "setup.command", "the file a link leads to");
+        assert_eq!(here.attachments[2].name, "up.sh");
+
+        // From another machine, it's the name the copy is asked for by and
+        // saved as, whatever that machine says.
+        let sent = r#"{"name":"notes.pdf","kind":"file","size":1,"path":"assets/e/setup.command","listed":true}"#;
+        let far: ChangelogAttachment = serde_json::from_str(sent).unwrap();
+        assert_eq!(far.name, "setup.command");
+        assert_eq!(here.far_attachment(&ProjectKey::remote("box", "p"), &far).file.name(), far.name);
     }
 
     #[test]

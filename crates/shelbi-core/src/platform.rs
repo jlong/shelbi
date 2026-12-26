@@ -232,6 +232,29 @@ pub fn canonicalize(path: impl AsRef<std::path::Path>) -> io::Result<std::path::
     dunce::canonicalize(path)
 }
 
+/// Mark the file at `path` as downloaded, as a browser marks one it saves:
+/// macOS then checks it before running it, and asks. Nothing on other systems.
+pub fn mark_downloaded(path: &std::path::Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let file = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let mark = format!("0081;{now:08x};Shelbi;");
+        // SAFETY: both names are NUL-terminated, and `mark` holds the length
+        // given; the call keeps none of them.
+        let rc = unsafe {
+            libc::setxattr(file.as_ptr(), c"com.apple.quarantine".as_ptr(), mark.as_ptr().cast(), mark.len(), 0, 0)
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+    Ok(())
+}
+
 /// A [`Command`] for a background child: one that isn't meant to show a window.
 ///
 /// Unix: `Command::new`. On Windows a console program (`git`, `sh`,

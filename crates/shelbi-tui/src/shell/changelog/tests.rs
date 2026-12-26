@@ -509,9 +509,22 @@ fn with_files() -> ChangelogEntryView {
     )
 }
 
+/// Write `e`'s file `name` in `dir`, which becomes its changelog's folder;
+/// its real path.
+fn stored(e: &mut ChangelogEntryView, dir: &std::path::Path, name: &str) -> PathBuf {
+    let assets = dir.join("assets").join(&e.id);
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join(name), "text").unwrap();
+    e.dir = Some(dir.to_path_buf());
+    shelbi_core::platform::canonicalize(assets.join(name)).unwrap()
+}
+
 #[test]
 fn images_are_placeholders_and_files_are_listed_and_open() {
-    let mut page = page_with(vec![with_files()]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_files();
+    let bench = stored(&mut e, dir.path(), "bench-results.csv");
+    let mut page = page_with(vec![e]);
     let buf = render(&mut page, 100, 30);
     let text = rows(&buf).join("\n");
     assert!(text.contains("[image: Jobs sheet after the change]"), "{text}");
@@ -529,7 +542,7 @@ fn images_are_placeholders_and_files_are_listed_and_open() {
     press(&mut page, KeyCode::Tab);
     assert_eq!(
         press(&mut page, KeyCode::Enter),
-        Step::OpenFile(PathBuf::from("/h/changelog/assets/2026-11-16-170000-board-scrolls/bench-results.csv"))
+        Step::OpenFile(Opening::Open(bench))
     );
     press(&mut page, KeyCode::Tab);
     assert_eq!(press(&mut page, KeyCode::Enter), Step::OpenIssue("job-sheet-pane".into()));
@@ -542,8 +555,40 @@ fn images_are_placeholders_and_files_are_listed_and_open() {
 }
 
 #[test]
-fn a_video_is_a_chip_that_opens_the_systems_player() {
+fn a_program_is_shown_and_a_file_outside_the_changelog_says_why_it_doesnt_open() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("changelog");
     let mut e = with_files();
+    let script = stored(&mut e, &dir, "setup.command");
+    std::fs::write(home.path().join("other.csv"), "a").unwrap();
+    let open = |path: String| {
+        let mut e = e.clone();
+        e.attachments[1].path = path;
+        let mut page = page_with(vec![e]);
+        render(&mut page, 100, 30);
+        press(&mut page, KeyCode::Tab);
+        press(&mut page, KeyCode::Enter)
+    };
+    assert_eq!(open(format!("assets/{}/setup.command", e.id)), Step::OpenFile(Opening::Reveal(script)));
+    for path in ["../other.csv".to_string(), home.path().join("other.csv").display().to_string()] {
+        assert_eq!(open(path), Step::Say("The file is outside the changelog\u{2019}s folder".into()));
+    }
+    assert_eq!(open("assets/gone.csv".into()), Step::Say("The file is missing".into()));
+}
+
+#[test]
+fn a_long_file_name_keeps_its_extension() {
+    let mut e = with_files();
+    e.attachments[1].name = format!("report.pdf{}.command", " ".repeat(80));
+    let text = rows(&render(&mut page_with(vec![e]), 60, 30)).join("\n");
+    assert!(text.contains("⎘ report.pdf ") && text.contains(".command  12 KB"), "{text}");
+}
+
+#[test]
+fn a_video_is_a_chip_that_opens_the_systems_player() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_files();
+    let video = stored(&mut e, dir.path(), "demo.mp4");
     let id = e.id.clone();
     e.description = format!("It slides.\n\n![The panel sliding](assets/{id}/demo.mp4)");
     e.attachments[1] = ChangelogAttachment {
@@ -559,8 +604,7 @@ fn a_video_is_a_chip_that_opens_the_systems_player() {
         assert!(text.contains("[video: The panel sliding]") && !text.contains("[image:"), "{text}");
         assert!(text.contains("⎘ demo.mp4  12 KB"), "{text}");
         press(&mut page, KeyCode::Tab);
-        let video = PathBuf::from(format!("/h/changelog/assets/{id}/demo.mp4"));
-        assert_eq!(press(&mut page, KeyCode::Enter), Step::OpenFile(video));
+        assert_eq!(press(&mut page, KeyCode::Enter), Step::OpenFile(Opening::Open(video.clone())));
     }
 }
 

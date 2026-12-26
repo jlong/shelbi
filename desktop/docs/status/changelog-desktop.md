@@ -147,6 +147,25 @@ menu.
   `views/markdown.rs` (right-click on a drawn figure, none on a
   placeholder), `views/changelog.rs` (a real figure's right-click).
 
+## Opening a file (`changelog-attachment-open`)
+
+Both clients follow `shelbi_app::changelog_files`:
+
+- **Inside the changelog.** An attachment opens, and an image or a video in a
+  description draws, only when it's in the changelog's folder once every link
+  is followed. Another says why beside its button, or in its place (the TUI: on
+  the status line, and an image as its placeholder).
+- **Named as it is.** `ChangelogAttachment::name` is the file's own name, not
+  the `name` in the entry's frontmatter. A long one loses its middle
+  (`short_name`), so the extension always shows.
+- **Programs are shown, not opened.** `Opening::of` tells a program, a script, an
+  installer or a shortcut by its extension and, when that names nothing known, by
+  its permissions and first bytes. Those are revealed in the file manager.
+- **A copy from another machine** is asked for by the path in the entry, shown and
+  saved under that path's file name, and refused when the file that comes has
+  another name. macOS marks it as downloaded
+  (`shelbi_core::platform::mark_downloaded`).
+
 ## A remote project's images and attachments (`remote-changelog-images`)
 
 In a remote window the page's images and files, and the Documentation's images,
