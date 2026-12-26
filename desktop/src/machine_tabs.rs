@@ -79,7 +79,7 @@ pub fn park(away: &mut Away, set: MachineTabs) {
 /// host, or nothing open) gives the listed projects, in its order, up to
 /// [`FIRST_VISIT_MAX`]. They are in the user's own order for the machine
 /// (`mine`), else its app's ([`tab_order`]). Nothing left: the New tab. The
-/// first tab is selected.
+/// one selected in that app is selected, else the first.
 pub fn first_visit(machine: &MachineId, listing: &RemoteListing, mine: &[String], elsewhere: &[String]) -> MachineTabs {
     let host = machine.host();
     let id = |name: &str| match host {
@@ -104,7 +104,8 @@ pub fn first_visit(machine: &MachineId, listing: &RemoteListing, mine: &[String]
     if tabs.is_empty() {
         tabs.insert(NEW_TAB);
     }
-    let selected = tabs.order().first().cloned();
+    let there = listing.selected_tab.as_deref().map(id).filter(|id| tabs.contains(id));
+    let selected = there.or_else(|| tabs.order().first().cloned());
     MachineTabs::new(tabs, selected)
 }
 
@@ -170,6 +171,7 @@ mod tests {
                 })
                 .collect(),
             tab_order: None,
+            selected_tab: None,
             native: None,
             binary: None,
         }
@@ -197,6 +199,18 @@ mod tests {
         assert_eq!(set.selection(), Some("devbox:docs"));
         let set = first_visit(&devbox(), &l, &names(&["web", "shut", "api"]), &[]);
         assert_eq!(set.tabs.order(), ["devbox:web", "devbox:api", "devbox:docs", "devbox:new"]);
+    }
+
+    #[test]
+    fn first_visit_selects_the_one_selected_there() {
+        let mut l = listing(&[("api", true), ("shut", false), ("web", true)]);
+        let mut selected = |name: &str, elsewhere: &[String]| {
+            l.selected_tab = Some(name.into());
+            first_visit(&devbox(), &l, &[], elsewhere).selected
+        };
+        assert_eq!(selected("web", &[]).as_deref(), Some("devbox:web"));
+        assert_eq!(selected("shut", &[]).as_deref(), Some("devbox:api"), "it has no tab");
+        assert_eq!(selected("web", &["devbox:web".into()]).as_deref(), Some("devbox:api"), "another window's");
     }
 
     #[test]

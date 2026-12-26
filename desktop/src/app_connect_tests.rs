@@ -1,13 +1,13 @@
 //! Connect to Remote Session over a project window (`launch-desktop`): the
 //! palette's and the menu's Connect to Remote Session… both run the
 //! registry's command, which opens the one dialog over the window; it is
-//! modal (⌘W cancels it, keys stay in it) and a connection closes it.
+//! modal (⌘W cancels it, keys stay in it). What a connection opens is
+//! `app_tab_order_tests`'.
 //!
 //! The window is the smoke test's headless one ([`Harness`]); the dialog runs
 //! against the foundation's `FakeRemote`, with no recent list.
 
 use gpui::TestAppContext;
-use shelbi_app::launch::connect::Stage;
 use shelbi_app::launch::{FakeRemote, RecentRemotes};
 
 use super::smoke::Harness;
@@ -53,15 +53,4 @@ fn the_menu_opens_the_dialog_once_and_cmd_w_cancels_it(cx: &mut TestAppContext) 
     });
     h.cx.run_until_parked();
     assert!(dialog(&h).is_none(), "⌘W cancels the dialog, not the window");
-}
-
-#[gpui::test]
-fn a_connection_from_the_window_closes_the_dialog(cx: &mut TestAppContext) {
-    let mut h = open(cx);
-    let d = run_connect(&mut h);
-    h.cx.update(|window, cx| d.update(cx, |d, cx| d.type_host("devbox", window, cx)));
-    h.key("enter");
-    assert_eq!(d.read_with(&h.cx, |d, _| d.flow().stage()), Stage::Choose);
-    h.key("enter");
-    assert!(dialog(&h).is_none(), "connected, so closed");
 }

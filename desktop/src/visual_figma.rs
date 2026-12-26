@@ -101,7 +101,7 @@
 //! `launch-projects` and `launch-empty-<theme>.png` are the launch window
 //! (900 × 620, Figma 2539:10949 and 2544:10318), and `connect-host`,
 //! `connect-choose` (580 wide, 2539:10950 and 2539:10951) the Connect to
-//! Remote Session dialog alone, with `connect-host-finding`,
+//! Remote Session dialog alone, with `connect-host-connecting`,
 //! `-host-error`, `connect-choose-error` and `launch-connect` (the dialog
 //! over the launch window) and `launch-offline` (two machines Tailscale says
 //! are offline) checked by eye; it runs against the foundation's
@@ -5744,6 +5744,8 @@ impl Run {
                 },
             )
             .with_failing_host("gpu-box", RemoteError::NoShelbi { host: "gpu-box".into() })
+            // Its terminal view opens one project, so there's one to choose.
+            .with_far_version("build-server", "0.12.1", None)
             .failing_connect(RemoteError::Failed("Shelbi on build-server isn't running.".into()));
         self.cx.update(|cx| {
             cx.set_global(crate::platform::launch::HostInstall(Arc::new(
@@ -5826,21 +5828,21 @@ impl Run {
             /// The Tailnet button, then its menu on the second machine.
             Tailnet,
             TailnetMenu,
-            Finding,
-            Find,
-            FindThenConnect,
+            Connecting,
+            Press,
+            PressTwice,
         }
         let states = [
             ("connect-host", "devbox", 340.0, Then::Nothing),
-            ("connect-host-finding", "devbox", 340.0, Then::Finding),
+            ("connect-host-connecting", "devbox", 340.0, Then::Connecting),
             // An error line grows the panel past the frame's height.
-            ("connect-host-error", "devbox", 372.0, Then::Find),
-            ("connect-choose", "build-server", 456.0, Then::Find),
-            ("connect-choose-error", "build-server", 486.0, Then::FindThenConnect),
+            ("connect-host-error", "devbox", 372.0, Then::Press),
+            ("connect-choose", "build-server", 520.0, Then::Press),
+            ("connect-choose-error", "build-server", 550.0, Then::PressTwice),
             // No frame draws these (`tn-setup-ui`): Install Shelbi offered,
             // and its checklist after a failure.
-            ("state-connect-install-offered", "gpu-box", 372.0, Then::Find),
-            ("state-connect-install-failed", "gpu-box", 372.0, Then::FindThenConnect),
+            ("state-connect-install-offered", "gpu-box", 372.0, Then::Press),
+            ("state-connect-install-failed", "gpu-box", 372.0, Then::PressTwice),
             ("connect-host-tailnet", "devbox", 340.0, Then::Tailnet),
             ("connect-host-tailnet-menu", "", 500.0, Then::TailnetMenu),
         ];
@@ -5880,13 +5882,13 @@ impl Run {
                         })
                         .unwrap();
                 }
-                Then::Finding => {
+                Then::Connecting => {
                     self.cx
-                        .update_window(window, |_, _, cx| view.update(cx, |d, cx| d.offscreen_finding(cx)))
+                        .update_window(window, |_, _, cx| view.update(cx, |d, cx| d.offscreen_connecting(cx)))
                         .unwrap();
                 }
-                Then::Find => enter(self),
-                Then::FindThenConnect => {
+                Then::Press => enter(self),
+                Then::PressTwice => {
                     enter(self);
                     enter(self);
                 }

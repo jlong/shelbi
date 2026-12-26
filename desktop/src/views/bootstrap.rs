@@ -1798,6 +1798,7 @@ mod tests {
                     open: true,
                 }],
                 tab_order: None,
+                selected_tab: None,
                 native: Some(shelbi_app::launch::NativeCapability::current()),
                 binary: None,
             };

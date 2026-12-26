@@ -200,6 +200,7 @@ mod tests {
                 },
             ],
             tab_order: None,
+            selected_tab: None,
             native: None,
             binary: None,
         };

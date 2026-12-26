@@ -125,6 +125,7 @@ use shelbi_app::view::OnboardingStep;
 use crate::views::update::{self as update_view, UpdateState};
 use crate::views::workspace_dialog::{Body as DialogBody, WorkspaceDialog, WorkspaceDialogEvent};
 use crate::views::connect_remote::{ConnectDialog, ConnectEvent};
+use crate::views::remote_session::RemotePick;
 use crate::views::feedback::{FeedbackDialog, FeedbackEvent};
 use crate::views::new_task::{NewTaskDialog, NewTaskEvent};
 use shelbi_app::settings::workspaces::Intent;
@@ -675,8 +676,8 @@ enum NewTabChoice {
     /// A project on the window's machine (this Mac's, or its remote's from
     /// the listing).
     Project(ProjectKey),
-    /// A remote session the Connect dialog connected to.
-    Remote(RemoteSession),
+    /// A machine the Connect dialog connected to, or a recent remote session.
+    Remote(Box<RemotePick>),
     /// A machine row (`ms-new-tab-machines`).
     Machine(crate::views::launch::MachinePick),
 }
@@ -692,7 +693,7 @@ enum NewTabChoice {
 ///
 /// A remote session moves the window to its machine (`ms-window-machine`),
 /// once its host's listing decides it opens natively
-/// ([`crate::views::remote_session::open_remote_session_in`]); one that
+/// ([`crate::views::remote_session::open_pick_in`]); one that
 /// can't opens its terminal window, and the New tab goes. "Has a tab" is per
 /// project key: a local `api` and `devbox:api` are two projects.
 ///
@@ -702,8 +703,8 @@ enum NewTabChoice {
 /// tab stays ([`open_machine_window`]).
 fn new_tab_chose(choice: NewTabChoice, me: AnyWindowHandle, weak: gpui::WeakEntity<ShelbiWindow>, cx: &mut App) {
     let key = match choice {
-        NewTabChoice::Remote(session) => {
-            crate::views::remote_session::open_remote_session_in(session, Some(me), cx);
+        NewTabChoice::Remote(pick) => {
+            crate::views::remote_session::open_pick_in(*pick, Some(me), cx);
             return;
         }
         NewTabChoice::Machine(pick) => {
@@ -867,6 +868,26 @@ pub(crate) fn open_remote_in(
     into: Option<AnyWindowHandle>,
     cx: &mut App,
 ) -> Option<WindowHandle<ShelbiWindow>> {
+    open_remote_with(remote, into, false, cx)
+}
+
+/// Open the machine `remote` is on, its session's project selected (the
+/// Connect dialog): as [`open_remote_in`], but a window of its own has a tab
+/// for each project open there, as one that moves there has.
+pub(crate) fn open_machine_in(
+    remote: RemoteWindow,
+    into: Option<AnyWindowHandle>,
+    cx: &mut App,
+) -> Option<WindowHandle<ShelbiWindow>> {
+    open_remote_with(remote, into, true, cx)
+}
+
+fn open_remote_with(
+    remote: RemoteWindow,
+    into: Option<AnyWindowHandle>,
+    all_its_tabs: bool,
+    cx: &mut App,
+) -> Option<WindowHandle<ShelbiWindow>> {
     let key = remote.key();
     if let Some(handle) = window_with_tab(&key, cx) {
         let picked_here = into.is_some_and(|i| i.window_id() == handle.window_id());
@@ -900,7 +921,26 @@ pub(crate) fn open_remote_in(
         }
         return None;
     }
-    open_remote_window_alone(remote, cx)
+    let tabs = match all_its_tabs {
+        true => first_visit_to(&machine, &remote.listing, cx).tabs.keys(),
+        false => Vec::new(),
+    };
+    open_remote_window_alone(remote, tabs, cx)
+}
+
+/// The tabs a window with none on `machine` yet has there.
+fn first_visit_to(machine: &MachineId, listing: &RemoteListing, cx: &App) -> MachineTabs {
+    let mine = machine.host().map(|host| arrangement_of(host, cx)).unwrap_or_default();
+    machine_tabs::first_visit(machine, listing, mine, &tabbed_on(machine, None, cx))
+}
+
+/// The project a connect to `host` lands on: the one selected there, else the
+/// first of its tabs.
+pub(crate) fn project_to_land_on(host: &str, listing: &RemoteListing, cx: &App) -> Option<String> {
+    let machine = MachineId::from_host(Some(host));
+    // Whichever window has its tab: that one comes up.
+    let set = machine_tabs::first_visit(&machine, listing, arrangement_of(host, cx), &[]);
+    set.selected.filter(|id| is_project_tab(id)).map(|id| tab_key(&id).name)
 }
 
 /// What an `edit:*` target opens, named for a far editor window's title.
@@ -924,14 +964,19 @@ pub fn open_remote_window(remote: RemoteWindow, cx: &mut App) -> Option<WindowHa
     open_remote_in(remote, None, cx)
 }
 
-/// A window of its own for `remote`'s project (no Shelbi window is open).
-fn open_remote_window_alone(mut remote: RemoteWindow, cx: &mut App) -> Option<WindowHandle<ShelbiWindow>> {
+/// A window of its own for `remote`'s project, with `tabs` (none is on its
+/// machine).
+fn open_remote_window_alone(
+    mut remote: RemoteWindow,
+    tabs: Vec<ProjectKey>,
+    cx: &mut App,
+) -> Option<WindowHandle<ShelbiWindow>> {
     let taken: Vec<usize> = cx
         .try_global::<Shell>()
         .map(|s| s.windows.iter().map(|w| w.slot).collect())
         .unwrap_or_default();
     let slot = WindowSession::free_slot(&taken);
-    let mut state = WindowState::default();
+    let mut state = WindowState { tabs, ..WindowState::default() };
     if let Some(from) = frontmost(cx) {
         let _ = from.update(cx, |w, _, _| {
             state.sidebar_width = w.window_state.sidebar_width;
@@ -4968,9 +5013,9 @@ impl ShelbiWindow {
             let weak = machine.clone();
             cx.defer(move |cx| new_tab_chose(NewTabChoice::Machine(pick), me, weak, cx));
         });
-        deps.remote = Rc::new(move |session, cx| {
+        deps.remote = Rc::new(move |pick, cx| {
             let weak = weak.clone();
-            cx.defer(move |cx| new_tab_chose(NewTabChoice::Remote(session), me, weak, cx));
+            cx.defer(move |cx| new_tab_chose(NewTabChoice::Remote(Box::new(pick)), me, weak, cx));
         });
         let from = me.downcast::<ShelbiWindow>();
         deps.add = Rc::new(move |cx| crate::views::add_project::show(Origin::Workspace, from, cx));
@@ -6098,16 +6143,15 @@ impl ShelbiWindow {
             None => ConnectDialog::new(window, cx),
         });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &ConnectEvent, window, cx| match event {
-            ConnectEvent::Closed(session) => {
+            ConnectEvent::Closed(pick) => {
                 if let Some((_, _, restore)) = this.connect.take() {
                     this.give_keys_back(restore, window, cx);
                 }
-                if let Some(s) = session {
-                    this.flash(format!("Connected to {} on {}.", s.display_label(), s.host), cx);
-                    // A tab in this window (`mixed-host-tabs`), after this
-                    // update.
-                    let (s, me) = (s.clone(), window.window_handle());
-                    cx.defer(move |cx| crate::views::remote_session::open_remote_session_in(s, Some(me), cx));
+                if let Some(pick) = pick {
+                    this.flash(format!("Connected to {}.", pick.session().host), cx);
+                    // This window moves there, after this update.
+                    let (pick, me) = (pick.clone(), window.window_handle());
+                    cx.defer(move |cx| crate::views::remote_session::open_pick_in(pick, Some(me), cx));
                 }
                 cx.notify();
             }

@@ -16,7 +16,8 @@ use shelbi_app::launch::setup::{DaemonRefresh, FakeInstaller};
 use shelbi_app::launch::{FakeDaemon, FakeRemote, LocalProject, RemoteError};
 
 use super::*;
-use crate::views::connect_remote::test_services;
+use crate::views::connect_remote::{test_links, test_services};
+use crate::views::remote_session::{Decided, HostLinks};
 
 pub(crate) fn project(slug: &str) -> LocalProject {
     LocalProject {
@@ -89,6 +90,8 @@ struct Rig {
     added: Rc<RefCell<usize>>,
     /// The machines picked, in order.
     picks: Rc<RefCell<Vec<MachinePick>>>,
+    /// What the dialog connected to, in order.
+    connected: Rc<RefCell<Vec<RemotePick>>>,
 }
 
 /// Recorders for a view's machine picks and far opens.
@@ -110,6 +113,7 @@ fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: impl Into<A
     let daemon = Arc::new(daemon);
     let opened = Rc::new(RefCell::new(Vec::new()));
     let added = Rc::new(RefCell::new(0));
+    let connected = Rc::new(RefCell::new(Vec::new()));
     let (far, machine, picks) = recorders();
     let deps = Deps {
         load: Arc::new(move |recents| LaunchModel {
@@ -129,12 +133,16 @@ fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: impl Into<A
             let added = added.clone();
             move |_| *added.borrow_mut() += 1
         }),
-        remote: Rc::new(crate::views::remote_session::open_remote_session),
+        remote: Rc::new({
+            let connected = connected.clone();
+            move |pick, _| connected.borrow_mut().push(pick)
+        }),
         far,
         machine,
     };
     cx.update(|cx| {
         cx.set_global(test_services(remote, recents));
+        cx.set_global(test_links());
         cx.set_global(TestDeps(deps));
     });
     let handle = cx.update(|cx| show(cx).expect("the launch window opens"));
@@ -148,6 +156,7 @@ fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: impl Into<A
         opened,
         added,
         picks,
+        connected,
     }
 }
 
@@ -201,6 +210,48 @@ impl Rig {
 
     fn dialog(&mut self) -> Entity<ConnectDialog> {
         self.read(|v| v.dialog()).expect("the Connect dialog is open")
+    }
+
+    /// Connect to remote, with `host` in the field.
+    fn ask_for(&mut self, host: &str) {
+        self.click("launch-connect-remote");
+        self.type_host(host);
+    }
+
+    /// What the dialog says, and its primary button.
+    fn says(&mut self) -> (Option<String>, &'static str) {
+        let dialog = self.dialog();
+        dialog.read_with(&self.cx, |d, _| (d.flow().error().map(str::to_string), d.flow().primary_label()))
+    }
+
+    /// The projects connected to, each with why it opens in its terminal view
+    /// (`None`: the machine's full window).
+    fn connected(&self) -> Vec<(String, Option<String>)> {
+        let one = |pick: &RemotePick| {
+            let RemotePick::Connected { session, decided } = pick else {
+                panic!("the dialog connects before it hands over");
+            };
+            let why = match decided {
+                Decided::Native { link, .. } => {
+                    assert!(link.is_up());
+                    None
+                }
+                Decided::Terminal { notice } => Some(notice.clone().unwrap_or_default()),
+            };
+            (session.project.clone(), why)
+        };
+        self.connected.borrow().iter().map(one).collect()
+    }
+
+    fn closed(&mut self) -> bool {
+        self.read(|v| v.dialog().is_none())
+    }
+
+    /// Connect was pressed, and nothing it started has run yet.
+    fn press(&mut self) {
+        let dialog = self.dialog();
+        dialog.update_in(&mut self.cx, |d, window, cx| d.press_primary(window, cx));
+        assert_eq!(self.says(), (None, "Connecting…"));
     }
 
     fn step(&mut self) -> Stage {
@@ -403,87 +454,232 @@ fn a_project_gone_since_the_list_was_read_starts_no_daemon(cx: &mut TestAppConte
     assert!(r.opened.borrow().is_empty());
 }
 
-#[gpui::test]
-fn the_dialog_finds_sessions_then_connects_and_remembers(cx: &mut TestAppContext) {
-    let home = Home::new("dialog", &[]);
-    let recents = home.recents();
-    let remote = FakeRemote::new().with_host(
-        "build-server",
-        "jlong",
-        &[("shelbi", "~/Workspaces/shelbi"), ("ContextStore", "~/Workspaces/ContextStore")],
-    );
-    let mut r = rig(cx, vec![project("shelbi")], remote, recents.clone(), FakeDaemon::new());
-    r.click("launch-connect-remote");
-    assert!(r.drawn("connect-dialog"));
-    assert_eq!(r.step(), Stage::Host);
-    assert!(r.drawn("connect-host-hint"));
-
-    r.type_host("build-server");
-    r.keys("enter");
-    assert_eq!(r.step(), Stage::Choose);
-    assert!(r.drawn("connect-connected"));
-    assert!(r.drawn("connect-session-1-connect"));
-
-    // ↓ then Return connects the second session; the dialog closes and the
-    // launch window lists it.
-    r.keys("down enter");
-    assert!(r.read(|v| v.dialog().is_none()), "connected, so closed");
-    assert_eq!(recents.load()[0].session.project, "ContextStore");
-    assert_eq!(r.read(|v| v.model().remotes.len()), 1);
+/// build-server with two projects.
+fn build_server() -> FakeRemote {
+    let projects = [("shelbi", "~/Workspaces/shelbi"), ("ContextStore", "~/Workspaces/ContextStore")];
+    FakeRemote::new().with_host("build-server", "jlong", &projects)
 }
 
 #[gpui::test]
-fn a_stopped_remote_daemon_starts_only_on_start_shelbi_then_its_window_opens(cx: &mut TestAppContext) {
-    use crate::views::remote_session::tests::OPENED;
-    OPENED.with(|o| o.borrow_mut().clear());
+fn one_press_connects_to_the_machine_and_remembers_it(cx: &mut TestAppContext) {
+    let home = Home::new("dialog", &[]);
+    let recents = home.recents();
+    let remote = Arc::new(build_server());
+    let mut r = rig(cx, vec![project("shelbi")], remote.clone(), recents.clone(), FakeDaemon::new());
+    r.ask_for("build-server");
+    assert!(r.drawn("connect-dialog") && r.drawn("connect-host-hint"));
+    assert_eq!(r.says(), (None, "Connect"));
+    r.keys("enter");
+    assert!(r.closed(), "one Return");
+    assert_eq!(r.connected(), [("shelbi".to_string(), None)], "the first of its projects is selected");
+    assert_eq!(remote.listings("build-server"), 1, "asked once");
+    assert_eq!(recents.load()[0].session.project, "shelbi");
+    assert_eq!(r.read(|v| v.model().remotes.len()), 1, "the launch window lists it");
+
+    // The one selected there, by mouse.
+    remote.set_far_selected("build-server", "ContextStore");
+    r.ask_for("build-server");
+    r.click("connect-connect");
+    assert!(r.closed());
+    assert_eq!(r.connected()[1], ("ContextStore".to_string(), None));
+}
+
+#[gpui::test]
+fn a_stopped_remote_daemon_starts_only_on_start_shelbi_then_it_connects(cx: &mut TestAppContext) {
     let home = Home::new("stopped", &[]);
     let recents = home.recents();
     let remote = FakeRemote::new()
         .with_host("devbox", "jlong", &[("shelbi", "~/Workspaces/shelbi")])
         .with_stopped_daemon("devbox");
     let mut r = rig(cx, Vec::new(), remote, recents.clone(), FakeDaemon::new());
-    r.click("launch-connect-remote");
-    r.type_host("devbox");
+    r.ask_for("devbox");
     r.keys("enter");
-    assert_eq!(r.step(), Stage::Choose);
-
-    // Connect finds Shelbi stopped there: said, and Start Shelbi offered.
-    r.click("connect-connect");
-    let dialog = r.dialog();
-    let (error, label) = dialog.read_with(&r.cx, |d, _| {
-        (d.flow().error().map(str::to_string), d.flow().primary_label())
-    });
-    assert_eq!(error.as_deref(), Some("Shelbi isn't running on devbox."));
-    assert_eq!(label, "Start Shelbi");
+    assert_eq!(r.says(), (Some("Shelbi isn't running on devbox.".into()), "Start Shelbi"));
+    assert_eq!(r.step(), Stage::Host);
     assert!(recents.load().is_empty(), "not connected, so not remembered");
-    assert!(OPENED.with(|o| o.borrow().is_empty()));
+    assert!(r.connected().is_empty());
 
-    // Start Shelbi starts it (the fake refuses to connect until then) and
-    // connects: the dialog closes and the session's window opens.
-    r.click("connect-connect");
-    assert!(r.read(|v| v.dialog().is_none()), "connected, so closed");
+    // The fake refuses to connect until it's started.
+    r.keys("enter");
+    assert!(r.closed(), "started, so it went on by itself");
     assert_eq!(recents.load()[0].session.project, "shelbi");
-    let opened: Vec<String> = OPENED.with(|o| o.borrow().iter().map(|s| s.project.clone()).collect());
-    assert_eq!(opened, ["shelbi"]);
+    assert_eq!(r.connected(), [("shelbi".to_string(), None)]);
 }
 
 #[gpui::test]
-fn ssh_errors_show_under_the_host_field(cx: &mut TestAppContext) {
+fn what_went_wrong_shows_under_the_host_until_an_edit(cx: &mut TestAppContext) {
     let _home = Home::new("dialog-errors", &[]);
-    let remote = FakeRemote::new().with_failing_host("down", RemoteError::NoShelbi { host: "down".into() });
+    let refused = RemoteError::AuthFailed { host: "shut".into(), reason: "Permission denied".into(), asked: true };
+    let remote = FakeRemote::new()
+        .with_failing_host("down", RemoteError::NoShelbi { host: "down".into() })
+        .with_failing_host("shut", refused)
+        .with_host("empty", "jlong", &[]);
     let mut r = rig(cx, Vec::new(), remote, RecentRemotes::none(), FakeDaemon::new());
     r.click("launch-connect-remote");
-    r.type_host("down");
-    r.click("connect-find");
+    for (host, says, button) in [
+        ("-bad", "", "Connect"),
+        ("nowhere", "Couldn't connect to nowhere", "Connect"),
+        ("shut", "Couldn't sign in to shut", "Connect"),
+        ("down", "Shelbi isn't installed on down.", "Install Shelbi"),
+        ("empty", "There are no Shelbi sessions on empty.", "Connect"),
+    ] {
+        r.type_host(host);
+        assert!(!r.drawn("connect-error"), "editing the host clears the error");
+        r.click("connect-connect");
+        assert_eq!(r.step(), Stage::Host);
+        assert!(r.drawn("connect-error"));
+        let (error, label) = r.says();
+        assert!(error.as_deref().unwrap().starts_with(says), "{host}: {error:?}");
+        assert_eq!(label, button, "{host}");
+    }
+    assert!(r.connected().is_empty());
+}
+
+#[gpui::test]
+fn a_sign_in_waiting_for_tailscale_goes_on_once_its_approved(cx: &mut TestAppContext) {
+    let _home = Home::new("dialog-approval", &[]);
+    let link = "https://login.tailscale.com/a/1";
+    let waits = RemoteError::NeedsApproval { host: "devbox".into(), link: link.into() };
+    let remote = Arc::new(FakeRemote::new().with_failing_host("devbox", waits));
+    let mut r = rig(cx, Vec::new(), remote.clone(), RecentRemotes::none(), FakeDaemon::new());
+    r.ask_for("devbox");
+    r.keys("enter");
+    let (error, label) = r.says();
+    assert!(error.unwrap().contains(link));
+    assert_eq!(label, "Open Link");
+    r.click("connect-connect");
+    assert_eq!(cx.opened_url().as_deref(), Some(link));
+    let look = |r: &mut Rig| {
+        r.cx.executor().advance_clock(std::time::Duration::from_secs(3));
+        r.cx.run_until_parked();
+    };
+    look(&mut r);
+    assert_eq!(r.says().1, "Open Link", "not approved yet");
+
+    remote.add_host("devbox", "jlong", &[("shelbi", "~/Workspaces/shelbi")]);
+    look(&mut r);
+    assert!(r.closed());
+    assert_eq!(r.connected(), [("shelbi".to_string(), None)]);
+
+    // Another host typed meanwhile: nothing goes on by itself.
+    remote.set_failing("devbox", RemoteError::NeedsApproval { host: "devbox".into(), link: link.into() });
+    r.ask_for("devbox");
+    r.keys("enter");
+    r.type_host("mac2");
+    remote.add_host("devbox", "jlong", &[("shelbi", "~/Workspaces/shelbi")]);
+    look(&mut r);
+    assert_eq!(r.says(), (None, "Connect"));
+    assert_eq!(r.connected().len(), 1);
+}
+
+#[gpui::test]
+fn cancel_stops_it_at_any_point_and_nothing_opens_later(cx: &mut TestAppContext) {
+    let home = Home::new("dialog-cancel", &[]);
+    let recents = home.recents();
+    let mut r = rig(cx, Vec::new(), build_server(), recents.clone(), FakeDaemon::new());
+    let status = |r: &mut Rig| {
+        r.cx.update(|_, cx| crate::machine_registry::registry(cx).read(cx).status("build-server"))
+    };
+    let nothing_came_of_it = |r: &mut Rig| {
+        r.cx.run_until_parked();
+        assert!(r.closed() && r.connected().is_empty());
+        assert_eq!(status(r), MachineStatus::Recent, "and it isn't held");
+        assert!(recents.load().is_empty());
+    };
+
+    // While the host is asked for its projects.
+    r.ask_for("build-server");
+    r.press();
+    r.cx.update(|window, cx| window.dispatch_keystroke(gpui::Keystroke::parse("x").unwrap(), cx));
+    let typed = r.dialog().read_with(&r.cx, |d, cx| d.host_text(cx));
+    assert_eq!(typed, "build-server", "the host stays what it is");
+    r.keys("escape");
+    nothing_came_of_it(&mut r);
+
+    // While the connection is made, and as it lands.
+    for (until, by_button) in [(MachineStatus::Connecting, false), (MachineStatus::Connecting, true), (MachineStatus::Connected, false)] {
+        r.ask_for("build-server");
+        r.press();
+        while status(&mut r) != until {
+            assert!(r.cx.executor().tick(), "it never got to {until:?}");
+        }
+        let dialog = r.dialog();
+        assert_eq!(r.says(), (None, "Connecting…"));
+        match by_button {
+            // In one go: `click` lets the connection finish between the press
+            // and the release.
+            true => {
+                let at = r.cx.debug_bounds("connect-cancel").expect("Cancel is drawn").center();
+                r.cx.update(|window, cx| {
+                    let down = gpui::MouseDownEvent { position: at, click_count: 1, ..Default::default() };
+                    let up = gpui::MouseUpEvent { position: at, click_count: 1, ..Default::default() };
+                    window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+                    window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+                });
+            }
+            false => dialog.update_in(&mut r.cx, |d, window, cx| d.escape(window, cx)),
+        }
+        drop(dialog);
+        nothing_came_of_it(&mut r);
+    }
+}
+
+#[gpui::test]
+fn a_host_on_another_version_opens_one_project_which_is_picked_only_among_several(cx: &mut TestAppContext) {
+    let home = Home::new("dialog-older", &[]);
+    let remote = build_server()
+        .with_host("one", "jlong", &[("api", "~/api")])
+        .with_far_version("build-server", "0.0.1", None)
+        .with_far_version("one", "0.0.1", None);
+    let mut r = rig(cx, Vec::new(), remote, home.recents(), FakeDaemon::new());
+    r.ask_for("one");
+    r.keys("enter");
+    assert!(r.closed(), "the only one: nothing to pick");
+    let (project, why) = r.connected().remove(0);
+    assert_eq!(project, "api");
+    assert!(why.unwrap().contains("terminal view"));
+
+    r.ask_for("build-server");
+    r.keys("enter");
+    assert_eq!(r.step(), Stage::Choose);
+    assert!(r.drawn("connect-one-at-a-time") && r.drawn("connect-connected") && r.drawn("connect-session-1-connect"));
+    r.click("connect-change-host");
     assert_eq!(r.step(), Stage::Host);
-    assert!(r.drawn("connect-error"));
-    let dialog = r.dialog();
-    assert_eq!(
-        dialog.read_with(&r.cx, |d, _| d.flow().error().map(str::to_string)).as_deref(),
-        Some("Shelbi isn't installed on down.")
-    );
-    r.type_host("down2");
-    assert!(!r.drawn("connect-error"), "editing the host clears the error");
+    r.keys("enter");
+    r.keys("down enter");
+    assert!(r.closed());
+    let (project, why) = r.connected().remove(1);
+    assert_eq!(project, "ContextStore");
+    assert!(why.unwrap().contains("0.0.1"));
+    assert_eq!(home.recents().load()[0].session.project, "ContextStore");
+}
+
+/// The listing came, but the link can't be made: its terminal view still opens
+/// when that would work, and what the user can deal with shows here.
+#[gpui::test]
+fn a_link_that_wont_open_leaves_the_terminal_view(cx: &mut TestAppContext) {
+    let _home = Home::new("dialog-link", &[]);
+    let mut r = rig(cx, Vec::new(), build_server(), RecentRemotes::none(), FakeDaemon::new());
+    let fails = |r: &mut Rig, error: RemoteError| {
+        let links = HostLinks(Arc::new(move |host: &str| {
+            let error = error.clone();
+            Arc::new(launch::HostLink::new(host, move |_| Err(error.clone())))
+        }));
+        r.cx.update(|_, cx| cx.set_global(links));
+    };
+    let host = || "build-server".to_string();
+    fails(&mut r, RemoteError::HostKey { host: host() });
+    r.ask_for("build-server");
+    r.keys("enter");
+    assert_eq!(r.says(), (Some(RemoteError::HostKey { host: host() }.to_string()), "Connect"));
+
+    fails(&mut r, RemoteError::AuthFailed { host: host(), reason: "Permission denied".into(), asked: false });
+    r.keys("enter");
+    assert_eq!(r.step(), Stage::Choose, "several projects, and it opens one");
+    r.keys("enter");
+    let (project, why) = r.connected().remove(0);
+    assert_eq!(project, "shelbi");
+    assert!(why.unwrap().contains("terminal view"));
 }
 
 fn install_with(cx: &mut TestAppContext, installer: FakeInstaller) -> Arc<FakeInstaller> {
@@ -494,7 +690,7 @@ fn install_with(cx: &mut TestAppContext, installer: FakeInstaller) -> Arc<FakeIn
 }
 
 #[gpui::test]
-fn a_typed_host_without_shelbi_installs_it_on_the_click_and_lists_its_sessions(cx: &mut TestAppContext) {
+fn a_typed_host_without_shelbi_installs_it_on_the_click_then_connects(cx: &mut TestAppContext) {
     let _home = Home::new("dialog-install", &[]);
     let remote = FakeRemote::new().with_failing_host("devbox", RemoteError::NoShelbi { host: "devbox".into() });
     let remote = Arc::new(remote);
@@ -512,12 +708,12 @@ fn a_typed_host_without_shelbi_installs_it_on_the_click_and_lists_its_sessions(c
     let mut r = rig(cx, Vec::new(), remote, RecentRemotes::none(), FakeDaemon::new());
     r.click("launch-connect-remote");
     r.type_host("devbox");
-    r.click("connect-find");
+    r.click("connect-connect");
     let label = |r: &mut Rig| r.dialog().read_with(&r.cx, |d, _| d.flow().primary_label());
     assert_eq!(label(&mut r), "Install Shelbi");
     assert!(installer.calls().is_empty(), "nothing installs without the click");
 
-    r.click("connect-find");
+    r.click("connect-connect");
     assert_eq!(installer.calls(), ["install devbox"]);
     assert_eq!(r.step(), Stage::Setup, "a failure keeps the checklist");
     assert!(r.drawn("host-setup-message"));
@@ -526,8 +722,8 @@ fn a_typed_host_without_shelbi_installs_it_on_the_click_and_lists_its_sessions(c
 
     r.click("host-setup-retry");
     assert_eq!(installer.calls().len(), 2);
-    assert_eq!(r.step(), Stage::Choose, "installed, so it was searched again");
-    assert!(r.drawn("connect-session-0"));
+    assert!(r.closed(), "installed, so it went on by itself");
+    assert_eq!(r.connected(), [("shelbi".to_string(), None)]);
 }
 
 #[gpui::test]
@@ -539,8 +735,8 @@ fn esc_cancels_an_install_then_goes_back_to_the_host(cx: &mut TestAppContext) {
     let mut r = rig(cx, Vec::new(), remote.clone(), RecentRemotes::none(), FakeDaemon::new());
     r.click("launch-connect-remote");
     r.type_host("devbox");
-    r.click("connect-find");
-    let searched = remote.searched().len();
+    r.click("connect-connect");
+    let searched = remote.listings("devbox");
     let dialog = r.dialog();
     // Pressed and cancelled before the install's work runs.
     r.cx.update(|window, cx| {
@@ -553,7 +749,7 @@ fn esc_cancels_an_install_then_goes_back_to_the_host(cx: &mut TestAppContext) {
     r.cx.run_until_parked();
     let flow = dialog.read_with(&r.cx, |d, _| d.setup_flow()).unwrap();
     assert!(flow.message().unwrap().starts_with("Stopped."), "{flow:?}");
-    assert_eq!(remote.searched().len(), searched, "its late answer searches nothing");
+    assert_eq!(remote.listings("devbox"), searched, "its late answer searches nothing");
     r.keys("escape");
     assert_eq!(r.step(), Stage::Host);
     r.keys("escape");
@@ -561,24 +757,13 @@ fn esc_cancels_an_install_then_goes_back_to_the_host(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn change_host_goes_back_and_esc_cancels(cx: &mut TestAppContext) {
+fn cmd_w_cancels_the_dialog_before_it_closes_the_window(cx: &mut TestAppContext) {
     let _home = Home::new("dialog-back", &[]);
-    let remote = FakeRemote::new().with_host("devbox", "jlong", &[("shelbi", "~/Workspaces/shelbi")]);
-    let mut r = rig(cx, Vec::new(), remote, RecentRemotes::none(), FakeDaemon::new());
-    r.click("launch-connect-remote");
-    r.type_host("devbox");
-    r.keys("enter");
-    assert_eq!(r.step(), Stage::Choose);
-    r.click("connect-change-host");
-    assert_eq!(r.step(), Stage::Host);
-    r.keys("escape");
-    assert!(r.read(|v| v.dialog().is_none()));
-
-    // ⌘W cancels the dialog before it closes the window.
+    let mut r = rig(cx, Vec::new(), FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
     r.click("launch-connect-remote");
     r.cx.dispatch_action(CloseWindow);
     r.cx.run_until_parked();
-    assert!(r.read(|v| v.dialog().is_none()));
+    assert!(r.closed());
     assert!(r.cx.update(|_, cx| open_window(cx).is_some()), "the window stays");
 }
 

@@ -22,14 +22,22 @@ Open **Connect to Remote Session** from any of these:
 - the command palette (**Connect to Remote Session…**),
 - a terminal: [`shelbi remote connect <host> [project]`](/docs/cli/remote).
 
-It is the same two-step dialog wherever you start:
+In the desktop app it is one dialog wherever you start. Type an SSH alias from
+your `~/.ssh/config` (`devbox`) or `user@hostname`, then press **Connect**. If
+you use Tailscale, you can [pick a machine from your tailnet](#with-tailscale)
+instead of typing it.
 
-1. **SSH host.** Type an SSH alias from your `~/.ssh/config` (`devbox`) or
-   `user@hostname`, then **Find Sessions**. If you use Tailscale, you can
-   [pick a machine from your tailnet](#with-tailscale) instead.
-2. **Choose session.** Shelbi signs in, shows the user it is **Connected as**,
-   and lists that machine's projects with their folders. Pick one and
-   **Connect**. **Change host** goes back to step 1.
+Shelbi signs in and goes to that machine. The projects open there open here too,
+each in a tab, in the order they have there and on the one selected there. If
+something needs doing first, such as installing Shelbi, the dialog says so and
+has a button for it, then carries on connecting. **Cancel** stops it at any
+point.
+
+The TUI opens one project at a time, so it asks which: **Find Sessions** lists
+the machine's projects with their folders, and **Connect** opens the one you
+pick. The desktop app asks the same way when the other machine
+[can't open the full window](#what-a-remote-session-looks-like) and has more
+than one project.
 
 Every project you connect to lands in **Recent remote sessions** on the launch
 screen, newest first, so next time it is one click. The list keeps the eight
@@ -40,7 +48,7 @@ most recent, one entry per host, user and project.
 How a remote session opens depends on the Shelbi on the other machine.
 
 **The same version as yours: the full window.** The desktop app opens its
-whole window for the project, as it does for a project on this Mac: the
+whole window for the machine's projects, as it does for those on this Mac: the
 sidebar, the Orchestrator, the Issues board and task pane, Workspaces,
 Activity, Machines and Settings. The title bar and the sidebar name the user
 and host (`jlong@devbox`), and the **+** tab lists that machine's
@@ -220,7 +228,7 @@ Shelbi uses your existing SSH setup:
 Shelbi does not start or stop the other machine's daemon on its own. If Shelbi
 is installed there but not running, the dialog says so and offers
 **Start Shelbi**, which starts it the same way a client on that machine
-would. Stopping it is up to you, on that machine.
+would, then connects. Stopping it is up to you, on that machine.
 
 ## Requirements and errors
 
@@ -232,9 +240,11 @@ can install it, and explains each thing that can go wrong:
 | Couldn't connect to *host* | Check the name, your network, or VPN. `ssh <host>` in a terminal shows the same failure. |
 | Couldn't sign in to *host* | The password was wrong, or you clicked **Cancel**: connect again. Without a dialog (see above), load your key (`ssh-add`) or add it to the host (`ssh-copy-id <host>`). |
 | *host*'s host key isn't trusted | You answered **No** to the host-key question, or the key changed. Run `ssh <host>` once to check it. |
+| *host* needs you to approve the sign-in on Tailscale | Click **Open Link** and approve it there. Shelbi connects once you do. |
 | Shelbi isn't installed on *host* | Click **Install Shelbi**. It goes in `~/.shelbi/bin` on that machine. Shelbi looks on your login shell's `PATH` there first, then in that folder. |
 | Shelbi on *host* is *X*, and this machine has *Y* | Update one so both share the same major and minor version (patch releases mix fine). When the other machine has the older one and Shelbi installed it, click **Update Shelbi**. |
 | Shelbi isn't running on *host* | Click **Start Shelbi**, or start it there yourself. |
+| There are no Shelbi sessions on *host* | Add a project on that machine, then connect again. |
 
 To see what a remote client will find on a machine, run
 [`shelbi remote list`](/docs/cli/remote) on it.

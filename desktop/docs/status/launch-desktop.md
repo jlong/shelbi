@@ -76,34 +76,52 @@ becomes the Primary button.
   only what needs none), with Shelbi ▸ Connect to Remote Session… live.
 
 **Connect to Remote Session** (`views/connect_remote.rs`, Figma "Host"
-2539:10950 and "Choose session" 2539:10951) is one dialog, a modal layer on
-the scrim over whichever window asked: the launch window (its button, or
-the menu with no project window frontmost), a project window (Shelbi ▸
-Connect to Remote Session…, under Settings…, per 2544:10362; and the
-palette). 580pt wide, 32pt in, 26pt corners, at least the frames' heights
-(340 and 456) with the actions at the bottom.
+2539:10950) is one dialog, a modal layer on the scrim over whichever window
+asked: the launch window (its button, or the menu with no project window
+frontmost), a project window (Shelbi ▸ Connect to Remote Session…, under
+Settings…, per 2544:10362; and the palette), and a machine screen's Change
+Host…. 580pt wide, 32pt in, 26pt corners, at least the frame's height (340)
+with the actions at the bottom.
 
-- **Host**: "Connect to remote", "Connect to Shelbi running on another
-  machine.", the SSH host Textbox (focused) and its note, Cancel and Find
-  Sessions (Primary). While the search runs, Find Sessions is the disabled
-  "Finding Sessions…" with a spinner. An error (an invalid host, SSH
-  unreachable, no Shelbi there, no sessions there) shows in red under the
-  field, the field's edge red; editing the host clears it.
-- **Choose session**: "Choose a session on <host>.", the green check and
-  "Connected as <user>" with Change host (back, the host kept), the
-  sessions as the launch window's cards each with its own Connect (the
-  first selected), then Cancel and Connect (Primary) for the selected one,
-  "Connecting…" while it runs, an error under the list.
+*Since `remote-projects-plain-list` (2026-12-26)* one press of Connect goes from
+a host to its open projects. Until then Find Sessions listed the projects first
+(Figma "Choose session" 2539:10951), and a second Connect opened them.
+
+- "Connect to remote", "Connect to Shelbi running on another machine.", the
+  SSH host Textbox (focused) and its note, Cancel and Connect (Primary).
+- **Connect** reads the host's listing, then connects through the app's machine
+  registry, and the dialog stays up until both are done: the disabled
+  "Connecting…" with a spinner, the host not editable, Cancel and Esc working.
+  Closing it drops a connect nobody else wants (`machine_registry::give_up`).
+- **Then** the window under it moves to the machine, with its open projects in
+  tabs (`machine_tabs::first_visit`): in the user's own order for it, else that
+  machine's, on the one selected there (`RemoteListing::selected_tab`, read from
+  its app's `desktop-windows.json` as the order is), else the first. A window
+  that already has that tab comes up instead. From the launch window, a window
+  on the machine takes it, or one opens with the same tabs.
+- **An error** shows in red under the field, the field's edge red; editing the
+  host clears it. What would fix it is the primary button, and once it's done
+  the dialog goes on connecting by itself: Install Shelbi and Update Shelbi (the
+  checklist), Start Shelbi, and Open Link for a sign-in Tailscale wants
+  approved (it looks every 3 seconds whether it was, for 10 minutes). A machine
+  with no projects says so and stays.
+- **One at a time**: a host that can't have the full window here (another
+  version, say, or its link won't open) opens in its terminal view, on one
+  project. With one project it connects to it. With several the dialog says why
+  and lists them ("Choose a session on <host>.", "Connected as <user>" with
+  Change host, a card each with its own Connect).
 - **Keys**, ahead of the field: Return is the screen's primary action, Esc
   cancels, ↑ / ↓ move through the sessions; ⌘W cancels it.
 - Connected: the session is remembered and the dialog closes (the launch
   window re-reads its list; a project window flashes "Connected to …").
 
 The dialog's state is the TUI's (`launch-tui`), shared and toolkit-free:
-`shelbi_app::launch::connect::ConnectFlow` (the two steps, the labels, what a
-press does, busy while a call runs). The desktop adds what is its own: the
-keys (Return, Esc, the arrows), the pointer selecting a row, and whether the
-primary button can be pressed.
+`shelbi_app::launch::connect::ConnectFlow` (the labels, what a press does, busy
+while a call runs), made for what a connection opens (`Opens`): the machine
+here, one project in the TUI, whose far client shows one and which keeps Find
+Sessions and its list. The desktop adds what is its own: the keys (Return, Esc,
+the arrows), the pointer selecting a row, and whether the primary button can be
+pressed.
 
 ## The remote connector
 
@@ -113,9 +131,8 @@ The app's connector is `shelbi_app::launch::SshRemote` (the user's own
 `--visual-figma` run the foundation's `FakeRemote` (`shelbi-app`'s
 `test-support` feature, now also enabled by `visual-check`). The connector
 is the `LaunchServices` global (`platform::launch`), with the recent list.
-A connection opens the session's own window
-(`views::remote_session::open_remote_session`), and the launch window
-re-reads its list.
+What it connected to opens through `views::remote_session::open_pick`, and the
+launch window re-reads its list.
 
 ## Design
 
@@ -167,7 +184,7 @@ windowless (`menus::run_windowless_command`). The TUI's flags stay off until
   `cargo test -p shelbi-tui launch`.
 - `SHELBI_VISUAL_ONLY=launch cargo run --features visual-check --
   --visual-figma <dir>`: `launch-projects`, `launch-empty`,
-  `launch-connect`, `connect-host`, `connect-host-finding`,
+  `launch-connect`, `connect-host`, `connect-host-connecting`,
   `connect-host-error`, `connect-choose`, `connect-choose-error`, dark and
   light, compared with the frames.
 - The real app in a sandboxed `SHELBI_HOME` with the hub's socket variables

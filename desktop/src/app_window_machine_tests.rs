@@ -85,7 +85,7 @@ fn a_remote_session_picked_on_the_new_tab_moves_the_window_to_its_machine(cx: &m
     // to devbox, the New tab used up by the pick.
     cx.update(|cx| {
         let weak = a.update(cx, |_, _, cx| cx.weak_entity()).unwrap();
-        new_tab_chose(NewTabChoice::Remote(far.session()), a.into(), weak, cx);
+        new_tab_chose(NewTabChoice::Remote(Box::new(RemotePick::Session(far.session()))), a.into(), weak, cx);
     });
     cx.run_until_parked();
     assert_eq!(machine_of(cx, a), devbox());

@@ -1046,7 +1046,8 @@ sees doesn't change yet (windows still mix tabs; no switcher).
     that gets through holds the machine, starts its watch and calls
     `remember_machine` (off-thread). Both entry points use it: a window's
     pending tab (`open_host`, so restore and Reopen) and
-    `open_remote_session_in` (New tab, Connect dialog, launch window).
+    `open_remote_session_in` (New tab, launch window; the Connect dialog has
+    connected already, and opens through `open_pick_in`).
   - **One watch per machine** (moved from `ShelbiWindow::watch_host` /
     `host_kept` / `host_changed`): every `REMOTE_WATCH` (3s) a look notices a
     wake, lets the grace run out (`tick`) and probes when due. A probe is

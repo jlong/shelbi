@@ -228,12 +228,16 @@ pub struct RemoteListing {
     /// The registered projects, most recently opened first.
     pub projects: Vec<RemoteProject>,
     /// The names of the projects with a tab in this machine's own desktop
-    /// app, in its tabs' order ([`super::desktop_windows::own_tab_order`]): a
+    /// app, in its tabs' order ([`super::desktop_windows::own_tabs`]): a
     /// window on another machine puts its tabs here in it. `None` from a host
     /// with no desktop app, or that predates this. Additive, so
     /// [`REMOTE_PROTOCOL`] is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_order: Option<Vec<String>>,
+    /// The project selected in that app, which a window coming here lands on.
+    /// `None` as for [`Self::tab_order`]. Additive too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_tab: Option<String>,
     /// The protocols this Shelbi speaks for a native remote window. `None`
     /// from a host that predates it (its listing has no `native`), which
     /// then opens in the terminal view. Additive, so [`REMOTE_PROTOCOL`] is
@@ -267,10 +271,13 @@ impl RemoteListing {
                 name: p.name,
             })
             .collect();
-        let tab_order = super::desktop_windows::own_tab_order().map(|mut names| {
-            names.retain(|name| projects.iter().any(|p| p.name == *name));
+        let tabs = super::desktop_windows::own_tabs();
+        let is_listed = |name: &String| projects.iter().any(|p| p.name == *name);
+        let tab_order = tabs.order.map(|mut names| {
+            names.retain(is_listed);
             names
         });
+        let selected_tab = tabs.selected.filter(is_listed);
         Ok(RemoteListing {
             protocol: REMOTE_PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -278,6 +285,7 @@ impl RemoteListing {
             daemon_running: super::route::daemon_state() == super::DaemonState::Running,
             projects,
             tab_order,
+            selected_tab,
             native: Some(NativeCapability::current()),
             binary: None,
         })
@@ -1059,6 +1067,7 @@ mod tests {
                 },
             ],
             tab_order: None,
+            selected_tab: None,
             native: None,
             binary: None,
         }
@@ -1739,10 +1748,12 @@ mod tests {
     fn the_tab_order_is_optional_both_ways() {
         let mut new = listing("0.42.0", true);
         let text = serde_json::to_string(&new).unwrap();
-        assert!(!text.contains("tab_order"), "{text}");
-        assert_eq!(serde_json::from_str::<RemoteListing>(&text).unwrap().tab_order, None);
+        assert!(!text.contains("tab_order") && !text.contains("selected_tab"), "{text}");
+        let old = serde_json::from_str::<RemoteListing>(&text).unwrap();
+        assert_eq!((old.tab_order, old.selected_tab), (None, None));
 
         new.tab_order = Some(vec!["web".into(), "shelbi".into()]);
+        new.selected_tab = Some("shelbi".into());
         let text = serde_json::to_string(&new).unwrap();
         assert_eq!(serde_json::from_str::<RemoteListing>(&text).unwrap(), new);
         // An older client ignores it.

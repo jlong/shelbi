@@ -1,40 +1,44 @@
-//! The Connect to Remote Session dialog's state: the same two steps in every
-//! client (the SSH host, then the host's sessions), whichever way it was
-//! opened (the launch screen's Connect to remote, the palette, the Shelbi
-//! menu).
+//! The Connect to Remote Session dialog's state, whichever way it was opened
+//! (the launch screen's Connect to remote, the palette, the Shelbi menu).
 //!
-//! [`ConnectFlow`] decides what each step shows and what a press does; the
-//! client draws it, keeps its focus, and runs the two blocking calls
-//! ([`RemoteConnector::find_sessions`], [`super::connect_remote`]) off its
-//! UI thread, handing each answer back ([`ConnectFlow::found`],
-//! [`ConnectFlow::connected`]). While a call runs the flow is busy: it
+//! [`ConnectFlow`] decides what the dialog shows and what a press does; the
+//! client draws it, keeps its focus, and runs the blocking calls off its UI
+//! thread, handing each answer back. While a call runs the flow is busy: it
 //! starts nothing else, and the field and buttons wait.
 //!
-//! A host whose Shelbi isn't running ([`RemoteError::DaemonStopped`]) is
-//! said under the list, and the primary button offers to start it
-//! ([`super::remote::START_DAEMON_LABEL`]): [`ConnectFlow::start`] hands
-//! back the host for the client to run [`RemoteConnector::start_daemon`] on,
-//! and [`ConnectFlow::started`] the session to connect to once it's up.
-//! Nothing starts the far daemon without that press.
+//! What a connection opens depends on the client ([`Opens`]):
 //!
-//! A host with no Shelbi, or an older copy Shelbi manages there, is said the
-//! same way, and the primary button becomes Install Shelbi or Update Shelbi
-//! ([`ConnectFlow::offers_setup`]). A press hands back what to run
-//! ([`ConnectFlow::begin_setup`], on a [`super::setup::HostSetup`]), the dialog
-//! shows its checklist ([`Stage::Setup`]), and when it's done the host is
-//! searched again ([`ConnectFlow::setup_done`]). Nothing is installed without
-//! that press.
+//! - **The machine** (the desktop app): the host's open projects all open, so
+//!   there is nothing to pick. One press of Connect reads the host's listing
+//!   ([`ConnectFlow::listed`]) and goes on to connect. Only a host whose
+//!   projects can't open in the full window, which opens them one at a time in
+//!   its terminal view, asks which ([`Stage::Choose`]), and only when it has
+//!   more than one.
+//! - **One project** (the terminal client, which runs the far TUI on it): Find
+//!   Sessions lists them ([`ConnectFlow::found`]), then Connect opens the one
+//!   picked.
 //!
-//! [`RemoteConnector::find_sessions`]: super::RemoteConnector::find_sessions
-//! [`RemoteConnector::start_daemon`]: super::RemoteConnector::start_daemon
+//! What goes wrong shows where the user is, and what would fix it takes the
+//! primary button's place. Nothing on the host is changed without that press.
+//! Once it's dealt with, the flow goes on by itself:
+//!
+//! - Shelbi isn't running there ([`RemoteError::DaemonStopped`]): Start Shelbi
+//!   ([`ConnectFlow::start`]).
+//! - It isn't installed, or an older copy that Shelbi manages is: Install
+//!   Shelbi or Update Shelbi ([`ConnectFlow::begin_setup`], on a
+//!   [`super::setup::HostSetup`]), whose checklist shows ([`Stage::Setup`])
+//!   until it's done ([`ConnectFlow::setup_done`]).
+//! - Tailscale wants the sign-in approved, for a client that connects to the
+//!   machine: Open Link ([`ConnectFlow::approval`]). The client looks now and
+//!   then whether it was, and hands back what it found.
 
 use super::remote::{validate_host, RemoteError, RemoteSession};
 use super::setup::SetupKind;
-use super::LaunchError;
+use super::{LaunchError, RemoteListing};
 
 /// The Host step's primary button while the search runs.
 pub const FINDING_LABEL: &str = "Finding Sessions…";
-/// The Choose session step's primary button while the connection is made.
+/// The primary button while the connection is made.
 pub const CONNECTING_LABEL: &str = "Connecting…";
 /// The primary button while the host's Shelbi starts.
 pub const STARTING_LABEL: &str = "Starting Shelbi…";
@@ -46,14 +50,29 @@ pub fn no_sessions(host: &str) -> String {
 
 /// What it says instead once Shelbi was just installed there: there was
 /// nothing to have sessions until now.
-pub fn installed_without_projects(host: &str) -> String {
-    format!("Shelbi is installed on {host}, with no projects yet. Add one there, then find its sessions.")
+pub fn installed_without_projects(host: &str, opens: Opens) -> String {
+    let then = match opens {
+        Opens::Machine => "connect again",
+        Opens::Project => "find its sessions",
+    };
+    format!("Shelbi is installed on {host}, with no projects yet. Add one there, then {then}.")
+}
+
+/// What a connection opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Opens {
+    /// The one project picked.
+    #[default]
+    Project,
+    /// Every project open on the machine.
+    Machine,
 }
 
 /// Which of the screens shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
-    /// The SSH host field, Cancel, Find Sessions.
+    /// The SSH host field, Cancel, Find Sessions (or Connect).
+    #[default]
     Host,
     /// "Connected as <user>", Change Host, the host's sessions, Cancel,
     /// Connect.
@@ -72,6 +91,18 @@ pub enum Busy {
     Starting,
 }
 
+/// The call the client makes next, the flow already busy with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next {
+    /// Search this host again.
+    Find(String),
+    /// Connect to this project, which opens on its own.
+    Project(RemoteSession),
+    /// Connect to the machine this project is on, over its `listing`. All its
+    /// open projects open, this one selected.
+    Machine { session: RemoteSession, listing: Box<RemoteListing> },
+}
+
 /// The host's answer to a search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
@@ -80,64 +111,61 @@ struct Found {
     sessions: Vec<RemoteSession>,
 }
 
-/// The dialog's state.
+/// A host whose Shelbi isn't running.
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct Stopped {
+    host: String,
+    /// The project picked there, to connect to once it runs.
+    picked: Option<RemoteSession>,
+}
+
+/// The dialog's state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConnectFlow {
+    opens: Opens,
     host: String,
     stage: Stage,
     found: Option<Found>,
     selected: usize,
     busy: Option<Busy>,
+    /// What the connection being made is for.
+    connecting: Option<RemoteSession>,
     error: Option<String>,
-    /// The session a connect found the host's daemon stopped for: the
-    /// primary button offers to start it.
-    stopped: Option<RemoteSession>,
+    /// A connect found the host's daemon stopped: the primary button offers to
+    /// start it.
+    stopped: Option<Stopped>,
     /// What would fix the error shown, and the host to do it on: the primary
     /// button offers it.
     setup: Option<(String, SetupKind)>,
+    /// The host whose sign-in Tailscale wants approved, and the link to do it
+    /// at.
+    approval: Option<(String, String)>,
+    /// Why the host's projects open one at a time.
+    one_at_a_time: Option<String>,
     /// Shelbi was set up there since the host was typed.
     was_set_up: bool,
 }
 
-impl Default for ConnectFlow {
-    fn default() -> Self {
-        ConnectFlow::new()
-    }
-}
-
 impl ConnectFlow {
-    /// The Host step with an empty field.
-    pub fn new() -> ConnectFlow {
-        ConnectFlow {
-            host: String::new(),
-            stage: Stage::Host,
-            found: None,
-            selected: 0,
-            busy: None,
-            error: None,
-            stopped: None,
-            setup: None,
-            was_set_up: false,
-        }
+    /// An empty host field.
+    pub fn new(opens: Opens) -> ConnectFlow {
+        ConnectFlow { opens, ..ConnectFlow::default() }
     }
 
-    /// The Host step with `host` in the field and `error` under it: a
-    /// machine screen's Change Host… (the address that failed, and why), so
-    /// the user can fix it or type another. Editing the field clears the
-    /// line, as for any refusal.
-    pub fn with_host(host: &str, error: Option<String>) -> ConnectFlow {
-        let mut flow = ConnectFlow::new();
-        flow.host = host.to_string();
-        flow.set_error(error);
-        flow
+    /// With `host` in the field: a machine screen's Change Host…, or a recent
+    /// session that wouldn't connect.
+    pub fn with_host(mut self, host: &str) -> ConnectFlow {
+        self.host = host.to_string();
+        self
     }
 
     /// [`Self::with_host`] for a connect to `host` that failed with `error`:
-    /// said under the field, with Install Shelbi or Update Shelbi offered when
-    /// that would fix it.
-    pub fn with_failure(host: &str, error: &RemoteError) -> ConnectFlow {
-        let mut flow = ConnectFlow::with_host(host, Some(error.to_string()));
-        flow.setup = error.setup().map(|kind| (host.to_string(), kind));
+    /// said under the field, with what would fix it offered. Editing the field
+    /// clears it, as any refusal.
+    pub fn with_failure(self, host: &str, error: &RemoteError) -> ConnectFlow {
+        let mut flow = self.with_host(host);
+        flow.refused(host, error);
+        flow.error = Some(error.to_string());
         flow
     }
 
@@ -145,23 +173,16 @@ impl ConnectFlow {
         self.stage
     }
 
-    /// Show `error` under the field (Host) or the list (Choose), or clear
-    /// it (`None`). Nothing else changes: a call in flight keeps running.
-    pub fn set_error(&mut self, error: Option<String>) {
-        self.error = error.filter(|line| !line.trim().is_empty());
-    }
-
     /// The host field's text.
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// The host field changed: a refusal it showed goes.
+    /// The host field changed: what was said about the last one goes.
     pub fn set_host(&mut self, text: &str) {
         if text != self.host {
             self.host = text.to_string();
-            self.error = None;
-            self.setup = None;
+            self.forget_error();
             self.was_set_up = false;
         }
     }
@@ -189,6 +210,12 @@ impl ConnectFlow {
         Some(super::remote::connected_as(&found.user))
     }
 
+    /// Why the host's projects open one at a time, in its terminal view: a
+    /// line for the Choose step, and for the window that opens.
+    pub fn one_at_a_time(&self) -> Option<&str> {
+        self.one_at_a_time.as_deref()
+    }
+
     /// The host's sessions (empty on the Host step).
     pub fn sessions(&self) -> &[RemoteSession] {
         match (&self.stage, &self.found) {
@@ -210,70 +237,159 @@ impl ConnectFlow {
 
     /// The primary button's label, its busy form while its call runs.
     pub fn primary_label(&self) -> &'static str {
+        use super::remote::{CONNECT_LABEL, FIND_SESSIONS_LABEL, START_DAEMON_LABEL};
         match (self.stage, self.busy) {
-            (Stage::Host, Some(Busy::Finding)) => FINDING_LABEL,
-            (Stage::Host | Stage::Choose, None) if self.setup.is_some() => {
-                self.setup.as_ref().map_or("", |(_, kind)| kind.label())
-            }
-            (Stage::Host, _) => super::remote::FIND_SESSIONS_LABEL,
-            (_, Some(Busy::Starting)) => STARTING_LABEL,
-            (Stage::Choose, Some(Busy::Connecting)) => CONNECTING_LABEL,
-            (Stage::Choose, _) if self.stopped.is_some() => super::remote::START_DAEMON_LABEL,
-            (Stage::Choose, _) => super::remote::CONNECT_LABEL,
             // The checklist has its own buttons.
             (Stage::Setup, _) => "",
+            (_, Some(Busy::Starting)) => STARTING_LABEL,
+            (_, Some(Busy::Finding)) if self.opens == Opens::Project => FINDING_LABEL,
+            (_, Some(Busy::Finding | Busy::Connecting)) => CONNECTING_LABEL,
+            (_, None) if self.setup.is_some() => self.setup.as_ref().map_or("", |(_, kind)| kind.label()),
+            (_, None) if self.approval.is_some() => crate::settings::tailscale_ssh::OPEN_LINK_LABEL,
+            (_, None) if self.stopped.is_some() => START_DAEMON_LABEL,
+            (Stage::Host, None) if self.opens == Opens::Project => FIND_SESSIONS_LABEL,
+            (_, None) => CONNECT_LABEL,
         }
     }
 
-    /// Find Sessions: the host to search, or `None` (a refusal shows under
-    /// the field, or a call is already running).
+    /// Find Sessions, or Connect on the Host step: the host to search, or
+    /// `None` (a refusal shows under the field, or a call is already running).
     pub fn find(&mut self) -> Option<String> {
         if self.busy.is_some() || self.stage != Stage::Host {
             return None;
         }
         match validate_host(&self.host) {
             Ok(host) => {
-                self.error = None;
-                self.setup = None;
-                self.busy = Some(Busy::Finding);
+                self.start_finding();
                 Some(host)
             }
             Err(e) => {
+                self.forget_error();
                 self.error = Some(e.to_string());
                 None
             }
         }
     }
 
-    /// The search for `host` came back: its sessions on the Choose step, or
-    /// the reason under the field.
+    fn start_finding(&mut self) {
+        self.forget_error();
+        self.found = None;
+        self.one_at_a_time = None;
+        self.busy = Some(Busy::Finding);
+    }
+
+    fn forget_error(&mut self) {
+        self.error = None;
+        self.setup = None;
+        self.stopped = None;
+        self.approval = None;
+    }
+
+    /// The search for `host` came back, for a client that opens one project:
+    /// its sessions on the Choose step, or the reason under the field.
     pub fn found(&mut self, host: &str, result: Result<(String, Vec<RemoteSession>), RemoteError>) {
         if self.busy != Some(Busy::Finding) {
             return;
         }
         self.busy = None;
         match result {
-            Ok((_, sessions)) if sessions.is_empty() => {
-                self.error = Some(if self.was_set_up { installed_without_projects(host) } else { no_sessions(host) });
-            }
             Ok((user, sessions)) => {
-                self.found = Some(Found {
-                    host: host.to_string(),
-                    user,
-                    sessions,
-                });
-                self.stage = Stage::Choose;
-                self.selected = 0;
-                self.error = None;
+                if self.keep_found(host, user, sessions) {
+                    self.stage = Stage::Choose;
+                }
             }
             Err(e) => self.refused(host, &e),
         }
     }
 
+    /// Keep what a search found. `false`, saying so, when it's nothing.
+    fn keep_found(&mut self, host: &str, user: String, sessions: Vec<RemoteSession>) -> bool {
+        self.forget_error();
+        self.selected = 0;
+        if sessions.is_empty() {
+            let line = if self.was_set_up { installed_without_projects(host, self.opens) } else { no_sessions(host) };
+            self.error = Some(line);
+            return false;
+        }
+        self.found = Some(Found { host: host.to_string(), user, sessions });
+        true
+    }
+
+    /// The search for `host` came back, for a client that connects to the
+    /// machine: what it connects to now, or `None` with the reason said or the
+    /// projects to pick from shown. `selected` is the project the machine opens
+    /// on. While a sign-in waits for its approval ([`Self::approval`]), a look
+    /// at whether it has it lands here as well.
+    pub fn listed(&mut self, host: &str, result: Result<RemoteListing, RemoteError>, selected: Option<&str>) -> Option<Next> {
+        let is_waited_for = self.busy.is_none() && self.approval().is_some_and(|(waits, _)| waits == host);
+        if self.busy != Some(Busy::Finding) && !is_waited_for {
+            return None;
+        }
+        self.busy = None;
+        let listing = match result {
+            Ok(listing) => listing,
+            Err(e) => {
+                self.refused(host, &e);
+                return None;
+            }
+        };
+        let sessions = listing.sessions(host);
+        let session = sessions.iter().find(|s| Some(s.project.as_str()) == selected).or(sessions.first()).cloned();
+        if !self.keep_found(host, listing.user.clone(), sessions) {
+            return None;
+        }
+        let decision = listing.window_decision();
+        if !decision.is_native() {
+            return self.open_one(decision.notice(host));
+        }
+        if !listing.daemon_running {
+            self.refused(host, &RemoteError::DaemonStopped { host: host.to_string() });
+            return None;
+        }
+        let session = session?;
+        self.connecting = Some(session.clone());
+        self.busy = Some(Busy::Connecting);
+        Some(Next::Machine { session, listing: Box::new(listing) })
+    }
+
+    /// The host's projects open one at a time, `why`: the only one connects,
+    /// and of several the user picks one.
+    pub fn open_one(&mut self, why: Option<String>) -> Option<Next> {
+        self.busy = None;
+        self.connecting = None;
+        self.one_at_a_time = why;
+        self.found.as_ref()?;
+        self.stage = Stage::Choose;
+        if self.sessions().len() > 1 {
+            return None;
+        }
+        let only = self.connect(None);
+        // Nothing to pick, so it shows where it was.
+        self.stage = Stage::Host;
+        only.map(Next::Project)
+    }
+
     /// `error` on `host`, with what would fix it.
     fn refused(&mut self, host: &str, error: &RemoteError) {
+        self.forget_error();
         self.error = Some(error.said());
         self.setup = error.setup().map(|kind| (host.to_string(), kind));
+        match error {
+            RemoteError::DaemonStopped { .. } => {
+                let picked = self.connecting.take().filter(|_| self.stage == Stage::Choose);
+                self.stopped = Some(Stopped { host: host.to_string(), picked });
+            }
+            RemoteError::NeedsApproval { link, .. } if self.opens == Opens::Machine => {
+                self.approval = Some((host.to_string(), link.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    /// The host whose sign-in waits for an approval on Tailscale, and the link
+    /// to give it at.
+    pub fn approval(&self) -> Option<(&str, &str)> {
+        self.approval.as_ref().map(|(host, link)| (host.as_str(), link.as_str()))
     }
 
     /// What the primary button does instead of finding or connecting: the
@@ -292,14 +408,14 @@ impl ConnectFlow {
     }
 
     /// The setup went through: the host to search again (the flow is finding;
-    /// hand its answer to [`Self::found`]).
+    /// hand it the answer).
     pub fn setup_done(&mut self, host: &str) -> Option<String> {
         if self.stage != Stage::Setup {
             return None;
         }
         self.leave_setup();
+        self.start_finding();
         self.was_set_up = true;
-        self.busy = Some(Busy::Finding);
         Some(host.to_string())
     }
 
@@ -307,8 +423,7 @@ impl ConnectFlow {
     pub fn leave_setup(&mut self) {
         if self.stage == Stage::Setup {
             self.stage = Stage::Host;
-            self.error = None;
-            self.stopped = None;
+            self.forget_error();
         }
     }
 
@@ -318,9 +433,8 @@ impl ConnectFlow {
             return;
         }
         self.stage = Stage::Host;
-        self.error = None;
-        self.stopped = None;
-        self.setup = None;
+        self.one_at_a_time = None;
+        self.forget_error();
     }
 
     /// Connect to session `index` (a row's Connect), or the selected one
@@ -333,44 +447,47 @@ impl ConnectFlow {
         let index = index.unwrap_or(self.selected);
         let session = self.sessions().get(index)?.clone();
         self.selected = index;
-        self.error = None;
-        self.setup = None;
+        self.forget_error();
+        self.connecting = Some(session.clone());
         self.busy = Some(Busy::Connecting);
         Some(session)
     }
 
     /// The connection came back: `true` when it was made (the client closes
-    /// the dialog), else the reason under the list.
+    /// the dialog), else the reason is shown.
     pub fn connected(&mut self, result: Result<RemoteSession, LaunchError>) -> bool {
         if self.busy != Some(Busy::Connecting) {
             return false;
         }
         self.busy = None;
         match result {
-            Ok(_) => {
-                self.stopped = None;
-                true
+            Ok(_) => return true,
+            Err(LaunchError::Remote(error)) => {
+                let host = self.found.as_ref().map(|f| f.host.clone()).unwrap_or_default();
+                self.refused(&host, &error);
             }
             Err(e) => {
-                if let LaunchError::Remote(RemoteError::DaemonStopped { .. }) = &e {
-                    self.stopped = self.sessions().get(self.selected).cloned();
-                }
-                match &e {
-                    LaunchError::Remote(error) => {
-                        let host = self.found.as_ref().map(|f| f.host.clone()).unwrap_or_default();
-                        self.refused(&host, error);
-                    }
-                    e => self.error = Some(e.to_string()),
-                }
-                false
+                self.forget_error();
+                self.error = Some(e.to_string());
             }
+        }
+        self.connecting = None;
+        false
+    }
+
+    /// The connection was called off elsewhere (the machine was disconnected):
+    /// nothing opens.
+    pub fn called_off(&mut self) {
+        if self.busy == Some(Busy::Connecting) {
+            self.busy = None;
+            self.connecting = None;
         }
     }
 
     /// Whether the primary button starts the host's Shelbi (a connect found
     /// it stopped) rather than connecting.
     pub fn offers_start(&self) -> bool {
-        self.stage == Stage::Choose && self.stopped.is_some()
+        self.stage != Stage::Setup && self.stopped.is_some()
     }
 
     /// Start Shelbi: the host to start it on, or `None` (nothing to start, or
@@ -384,36 +501,36 @@ impl ConnectFlow {
         self.stopped.as_ref().map(|s| s.host.clone())
     }
 
-    /// The start came back: the session to connect to now (the flow is
-    /// connecting; hand its answer to [`Self::connected`]), or `None` with
-    /// the reason under the list.
-    pub fn started(&mut self, result: Result<(), RemoteError>) -> Option<RemoteSession> {
+    /// The start came back: what to do now that it runs, or `None` with the
+    /// reason shown.
+    pub fn started(&mut self, result: Result<(), RemoteError>) -> Option<Next> {
         if self.busy != Some(Busy::Starting) {
             return None;
         }
         self.busy = None;
-        match result {
-            Ok(()) => {
-                let session = self.stopped.take()?;
-                self.busy = Some(Busy::Connecting);
-                Some(session)
-            }
-            Err(e) => {
-                self.error = Some(e.to_string());
-                None
-            }
+        if let Err(e) = result {
+            self.error = Some(e.to_string());
+            return None;
         }
+        let stopped = self.stopped.take()?;
+        let Some(session) = stopped.picked else {
+            self.start_finding();
+            return Some(Next::Find(stopped.host));
+        };
+        self.connecting = Some(session.clone());
+        self.busy = Some(Busy::Connecting);
+        Some(Next::Project(session))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::remote::{choose_intro, HOST_INTRO, START_DAEMON_LABEL};
+    use crate::launch::remote::{choose_intro, FakeRemote, RemoteConnector, HOST_INTRO, START_DAEMON_LABEL};
 
     #[test]
     fn a_host_without_shelbi_offers_to_install_it_then_searches_again() {
-        let mut flow = ConnectFlow::new();
+        let mut flow = ConnectFlow::new(Opens::Project);
         assert_eq!(flow.begin_setup(), None, "nothing to install yet");
         flow.set_host("devbox");
         let host = flow.find().unwrap();
@@ -431,7 +548,7 @@ mod tests {
         assert_eq!(flow.setup_done("devbox").as_deref(), Some("devbox"));
         assert_eq!((flow.stage(), flow.busy()), (Stage::Host, Some(Busy::Finding)));
         flow.found("devbox", Ok(("jlong".into(), Vec::new())));
-        assert_eq!(flow.error(), Some(installed_without_projects("devbox").as_str()));
+        assert_eq!(flow.error(), Some(installed_without_projects("devbox", Opens::Project).as_str()));
         assert_eq!(flow.offers_setup(), None);
     }
 
@@ -443,10 +560,10 @@ mod tests {
             remote: "0.16.0".into(),
             update,
         };
-        let flow = ConnectFlow::with_failure("devbox", &mismatch(true));
+        let flow = ConnectFlow::new(Opens::Project).with_failure("devbox", &mismatch(true));
         assert_eq!(flow.primary_label(), "Update Shelbi");
         assert_eq!(flow.host(), "devbox");
-        let mut theirs = ConnectFlow::with_failure("devbox", &mismatch(false));
+        let mut theirs = ConnectFlow::new(Opens::Project).with_failure("devbox", &mismatch(false));
         assert_eq!(theirs.primary_label(), "Find Sessions");
         assert_eq!(theirs.begin_setup(), None);
 
@@ -474,7 +591,7 @@ mod tests {
         assert_eq!(flow.start().as_deref(), Some("devbox"));
         assert_eq!(flow.primary_label(), STARTING_LABEL);
         assert!(flow.connect(None).is_none(), "busy while it starts");
-        assert_eq!(flow.started(Ok(())), Some(web.clone()));
+        assert_eq!(flow.started(Ok(())), Some(Next::Project(web.clone())));
         assert_eq!(flow.busy(), Some(Busy::Connecting));
         assert!(flow.connected(Ok(web)));
         assert!(!flow.offers_start());
@@ -504,7 +621,7 @@ mod tests {
     }
 
     fn on_choose() -> ConnectFlow {
-        let mut flow = ConnectFlow::new();
+        let mut flow = ConnectFlow::new(Opens::Project);
         flow.set_host(" devbox ");
         let host = flow.find().unwrap();
         flow.found(&host, Ok(("jlong".into(), vec![session("shelbi"), session("web")])));
@@ -513,7 +630,7 @@ mod tests {
 
     #[test]
     fn find_validates_the_host_and_waits_for_the_answer() {
-        let mut flow = ConnectFlow::new();
+        let mut flow = ConnectFlow::new(Opens::Project);
         assert_eq!(flow.intro(), HOST_INTRO);
         assert_eq!(flow.find(), None);
         assert_eq!(flow.error(), Some("Enter an SSH host."));
@@ -531,7 +648,7 @@ mod tests {
 
     #[test]
     fn a_failed_or_empty_search_stays_on_the_host_step() {
-        let mut flow = ConnectFlow::new();
+        let mut flow = ConnectFlow::new(Opens::Project);
         flow.set_host("down");
         flow.find();
         flow.found("down", Err(RemoteError::NoShelbi { host: "down".into() }));
@@ -576,27 +693,20 @@ mod tests {
     }
 
     #[test]
-    fn with_host_prefills_the_field_and_the_error_until_an_edit() {
-        let mut flow = ConnectFlow::with_host("devbox", Some("devbox's host key isn't trusted.".into()));
-        assert_eq!(flow.stage(), Stage::Host);
-        assert_eq!(flow.host(), "devbox");
-        assert_eq!(flow.error(), Some("devbox's host key isn't trusted."));
-        assert_eq!(flow.busy(), None);
+    fn a_failed_host_and_its_error_show_until_an_edit() {
+        let error = RemoteError::HostKey { host: "devbox".into() };
+        let mut flow = ConnectFlow::new(Opens::Machine).with_failure("devbox", &error);
+        assert_eq!((flow.stage(), flow.host(), flow.busy()), (Stage::Host, "devbox", None));
+        assert_eq!(flow.error(), Some(error.to_string().as_str()));
         // The same text again keeps it; an edit clears it, as any refusal.
         flow.set_host("devbox");
         assert!(flow.error().is_some());
         flow.set_host("devbox2");
         assert!(flow.error().is_none());
-        // Find Sessions searches the prefilled (or edited) host.
         assert_eq!(flow.find().as_deref(), Some("devbox2"));
 
-        // A blank line is no error; set_error clears one.
-        let mut flow = ConnectFlow::with_host("devbox", Some("  ".into()));
-        assert!(flow.error().is_none());
-        flow.set_error(Some("Shelbi isn't installed on devbox.".into()));
-        assert_eq!(flow.error(), Some("Shelbi isn't installed on devbox."));
-        flow.set_error(None);
-        assert!(flow.error().is_none());
+        let flow = ConnectFlow::new(Opens::Machine).with_host("devbox");
+        assert_eq!((flow.host(), flow.error()), ("devbox", None));
     }
 
     #[test]
@@ -607,5 +717,161 @@ mod tests {
         assert_eq!(flow.host(), " devbox ");
         assert!(flow.sessions().is_empty());
         assert!(flow.connected_as().is_none());
+    }
+
+    // ---- Connecting to the machine ----------------------------------------
+
+    /// devbox with `projects`.
+    fn devbox(projects: &[&str]) -> FakeRemote {
+        let projects: Vec<_> = projects.iter().map(|p| (*p, "~/src")).collect();
+        FakeRemote::new().with_host("devbox", "jlong", &projects)
+    }
+
+    /// Connect pressed on devbox: the flow is finding.
+    fn pressed() -> ConnectFlow {
+        let mut flow = ConnectFlow::new(Opens::Machine).with_host("devbox");
+        assert_eq!(flow.primary_label(), "Connect");
+        assert_eq!(flow.find().as_deref(), Some("devbox"));
+        assert_eq!(flow.primary_label(), CONNECTING_LABEL);
+        flow
+    }
+
+    fn project_of(next: Option<Next>) -> Option<String> {
+        match next? {
+            Next::Machine { session, .. } => Some(session.project),
+            other => panic!("not the machine: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_press_finds_the_projects_and_connects_to_the_machine() {
+        let listing = devbox(&["api", "web"]).listing("devbox").unwrap();
+        for (selected, project) in [(Some("web"), "web"), (None, "api"), (Some("gone"), "api")] {
+            let mut flow = pressed();
+            let next = flow.listed("devbox", Ok(listing.clone()), selected);
+            assert_eq!(project_of(next).as_deref(), Some(project));
+            assert_eq!((flow.stage(), flow.busy()), (Stage::Host, Some(Busy::Connecting)), "no second step");
+            assert_eq!(flow.primary_label(), CONNECTING_LABEL);
+            assert!(flow.connected(Ok(session(project))));
+        }
+    }
+
+    #[test]
+    fn a_machine_with_no_projects_says_so() {
+        let empty = || devbox(&[]).listing("devbox");
+        let mut flow = pressed();
+        assert_eq!(flow.listed("devbox", empty(), None), None);
+        assert_eq!((flow.stage(), flow.busy()), (Stage::Host, None));
+        assert_eq!(flow.error(), Some(no_sessions("devbox").as_str()));
+        assert_eq!(flow.primary_label(), "Connect");
+
+        // Just installed: there's nothing there yet.
+        flow = ConnectFlow::new(Opens::Machine).with_failure("devbox", &RemoteError::NoShelbi { host: "devbox".into() });
+        flow.begin_setup().unwrap();
+        assert_eq!(flow.setup_done("devbox").as_deref(), Some("devbox"));
+        flow.listed("devbox", empty(), None);
+        assert!(flow.error().unwrap().ends_with("Add one there, then connect again."), "{:?}", flow.error());
+    }
+
+    #[test]
+    fn what_stood_in_the_way_is_dealt_with_and_it_carries_on() {
+        let host = || "devbox".to_string();
+        let listing = || devbox(&["api"]).listing("devbox");
+
+        // Installed or updated.
+        let old = RemoteError::VersionMismatch { host: host(), local: "2".into(), remote: "1".into(), update: true };
+        for (error, label) in [(RemoteError::NoShelbi { host: host() }, "Install Shelbi"), (old, "Update Shelbi")] {
+            let mut flow = pressed();
+            assert_eq!(flow.listed("devbox", Err(error), None), None);
+            assert_eq!(flow.primary_label(), label);
+            flow.begin_setup().unwrap();
+            flow.setup_done("devbox").unwrap();
+            assert_eq!(flow.primary_label(), CONNECTING_LABEL);
+            assert!(flow.listed("devbox", listing(), None).is_some());
+        }
+
+        // Started: found out from the listing, or while connecting.
+        let mut flow = pressed();
+        let stopped = devbox(&["api"]).with_stopped_daemon("devbox");
+        assert_eq!(flow.listed("devbox", stopped.listing("devbox"), None), None);
+        assert_eq!((flow.stage(), flow.primary_label()), (Stage::Host, START_DAEMON_LABEL));
+        flow.start().unwrap();
+        assert_eq!(flow.started(Ok(())), Some(Next::Find(host())));
+        let mut flow = pressed();
+        flow.listed("devbox", listing(), None).unwrap();
+        assert!(!flow.connected(Err(LaunchError::Remote(RemoteError::DaemonStopped { host: host() }))));
+        assert_eq!((flow.stage(), flow.primary_label()), (Stage::Host, START_DAEMON_LABEL));
+        assert_eq!(flow.start().as_deref(), Some("devbox"));
+        assert_eq!(flow.primary_label(), STARTING_LABEL);
+        assert_eq!(flow.started(Ok(())), Some(Next::Find(host())));
+        assert!(flow.listed("devbox", listing(), None).is_some());
+
+        // The same offer for a machine screen's error, and an edit takes it.
+        let stopped = RemoteError::DaemonStopped { host: host() };
+        let mut flow = ConnectFlow::new(Opens::Machine).with_failure("devbox", &stopped);
+        assert!(flow.offers_start());
+        flow.set_host("mac2");
+        assert!(!flow.offers_start());
+    }
+
+    #[test]
+    fn a_sign_in_to_approve_offers_its_link_and_goes_on_once_approved() {
+        let waits = |link: &str| RemoteError::NeedsApproval { host: "devbox".into(), link: link.into() };
+        let listing = || devbox(&["api"]).listing("devbox");
+        let mut flow = pressed();
+        assert_eq!(flow.listed("devbox", Err(waits("https://a/1")), None), None);
+        assert_eq!((flow.primary_label(), flow.busy()), ("Open Link", None));
+        assert_eq!(flow.approval(), Some(("devbox", "https://a/1")));
+        // Not yet, with a new link.
+        assert_eq!(flow.listed("devbox", Err(waits("https://a/2")), None), None);
+        assert_eq!(flow.approval(), Some(("devbox", "https://a/2")));
+
+        // Another host is typed: a late look at the first says nothing.
+        let mut other = flow.clone();
+        other.set_host("mac2");
+        assert_eq!((other.approval(), other.primary_label()), (None, "Connect"));
+        assert_eq!(other.listed("devbox", listing(), None), None);
+        assert_eq!((other.error(), other.busy()), (None, None));
+
+        assert_eq!(project_of(flow.listed("devbox", listing(), None)).as_deref(), Some("api"));
+        assert_eq!((flow.approval(), flow.error()), (None, None));
+
+        // The terminal client doesn't look again: it says what it always did.
+        let mut one = ConnectFlow::new(Opens::Project).with_host("devbox");
+        one.find().unwrap();
+        one.found("devbox", Err(waits("https://a/1")));
+        assert_eq!((one.approval(), one.primary_label()), (None, "Find Sessions"));
+    }
+
+    #[test]
+    fn a_host_that_opens_one_at_a_time_asks_only_when_there_are_several() {
+        let older = |projects: &[&str]| devbox(projects).with_far_version("devbox", "0.0.1", None).listing("devbox");
+        let mut flow = pressed();
+        let Some(Next::Project(only)) = flow.listed("devbox", older(&["api"]), None) else {
+            panic!("the only one connects");
+        };
+        assert_eq!((only.project.as_str(), flow.stage()), ("api", Stage::Host));
+        assert_eq!(flow.primary_label(), CONNECTING_LABEL);
+        assert!(flow.one_at_a_time().unwrap().contains("terminal view"));
+
+        let mut flow = pressed();
+        assert_eq!(flow.listed("devbox", older(&["api", "web"]), None), None);
+        assert_eq!((flow.stage(), flow.busy(), flow.sessions().len()), (Stage::Choose, None, 2));
+        assert!(flow.one_at_a_time().unwrap().contains("0.0.1"));
+        flow.select(1);
+        let web = flow.connect(None).unwrap();
+        assert_eq!(web.project, "web");
+        // It's stopped there: started, the one picked connects.
+        flow.connected(Err(LaunchError::Remote(RemoteError::DaemonStopped { host: "devbox".into() })));
+        flow.start().unwrap();
+        assert_eq!(flow.started(Ok(())), Some(Next::Project(web)));
+
+        // The full window didn't work out after all.
+        let mut flow = pressed();
+        flow.listed("devbox", devbox(&["api", "web"]).listing("devbox"), None).unwrap();
+        assert_eq!(flow.open_one(Some("It opens in its terminal view.".into())), None);
+        assert_eq!((flow.stage(), flow.busy()), (Stage::Choose, None));
+        flow.change_host();
+        assert_eq!((flow.stage(), flow.one_at_a_time()), (Stage::Host, None));
     }
 }

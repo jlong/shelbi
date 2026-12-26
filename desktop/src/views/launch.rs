@@ -80,6 +80,7 @@ use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 use shelbi_state::tailnet::Offline;
 
 use super::connect_remote::{ConnectDialog, ConnectEvent};
+use super::remote_session::RemotePick;
 use super::tailnet_menu::watch_peers;
 use crate::app::CloseWindow;
 use crate::assets::{heroicon, icons};
@@ -141,7 +142,7 @@ pub type OpenFn = dyn Fn(&str, &mut App);
 /// Runs Add project.
 pub type AddFn = dyn Fn(&mut App);
 /// Opens a remote session connected to (and remembered).
-pub type RemoteFn = dyn Fn(RemoteSession, &mut App);
+pub type RemoteFn = dyn Fn(RemotePick, &mut App);
 /// Opens a project on the view's remote machine (a remote New tab's row).
 pub type FarFn = dyn Fn(ProjectKey, &mut App);
 /// Goes to a machine picked under "Remote machines".
@@ -191,7 +192,7 @@ impl Deps {
             }),
             open: Rc::new(crate::app::open_project_window),
             add: Rc::new(|cx| super::add_project::show(Origin::Workspace, None, cx)),
-            remote: Rc::new(crate::views::remote_session::open_remote_session),
+            remote: Rc::new(crate::views::remote_session::open_pick),
             far: Rc::new(|key, cx| {
                 crate::app::open_machine_window(MachineId::from_host(key.host()), Some(key), false, cx);
             }),
@@ -728,11 +729,11 @@ impl LaunchView {
             None => ConnectDialog::new(window, cx),
         });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &ConnectEvent, window, cx| match event {
-            ConnectEvent::Closed(session) => {
+            ConnectEvent::Closed(pick) => {
                 this.dialog = None;
                 this.focus.focus(window, cx);
-                if let Some(session) = session {
-                    this.connected(session.clone(), cx);
+                if let Some(pick) = pick {
+                    this.connected(pick.clone(), cx);
                 }
                 cx.notify();
             }
@@ -892,7 +893,7 @@ impl LaunchView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 match outcome {
-                    Ok(session) => this.connected(session, cx),
+                    Ok(session) => this.connected(RemotePick::Session(session), cx),
                     // It needs Shelbi installed or updated: the dialog says so
                     // and offers it.
                     Err(launch::LaunchError::Remote(e)) if e.setup().is_some() => {
@@ -907,12 +908,13 @@ impl LaunchView {
         cx.notify();
     }
 
-    /// Connected to `session` (remembered): its window opens
+    /// Connected to `pick` (remembered): its window opens
     /// ([`crate::views::remote_session`], or the New tab's [`Deps::remote`]),
     /// and the list re-reads, so it is on top.
-    fn connected(&mut self, session: RemoteSession, cx: &mut Context<Self>) {
+    fn connected(&mut self, pick: RemotePick, cx: &mut Context<Self>) {
+        let session = pick.session();
         tracing::info!(host = %session.host, project = %session.project, "connected to a remote session");
-        (self.deps.remote.clone())(session, cx);
+        (self.deps.remote.clone())(pick, cx);
         self.reload(cx);
     }
 

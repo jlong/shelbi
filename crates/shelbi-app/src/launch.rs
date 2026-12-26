@@ -11,7 +11,7 @@
 //! - [`recent`] keeps the recent remote sessions under the Shelbi home.
 //! - [`remote`] is the Connect to Remote Session seam ([`RemoteConnector`]),
 //!   its session type, and the dialog's words.
-//! - [`connect`] is that dialog's two steps ([`ConnectFlow`]).
+//! - [`connect`] is that dialog's state ([`ConnectFlow`]).
 //! - [`setup`] is Install Shelbi and Update on a host that needs it: the
 //!   checklist, and what runs it ([`setup::HostSetup`]).
 //! - [`ssh`] is the real connector ([`ssh::SshRemote`]): the host's own
@@ -351,10 +351,15 @@ pub fn connect_remote(
     recents: &RecentRemotes,
 ) -> Result<RemoteSession, LaunchError> {
     remote.connect(&session)?;
+    remember_remote(&session, recents);
+    Ok(session)
+}
+
+/// Remember `session`, which was just connected to.
+pub fn remember_remote(session: &RemoteSession, recents: &RecentRemotes) {
     if let Err(error) = recents.remember(session.clone(), chrono::Utc::now()) {
         tracing::warn!(host = %session.host, %error, "couldn't save the recent remote session");
     }
-    Ok(session)
 }
 
 /// A throwaway Shelbi home for a test, with the hub socket inside it, so no
