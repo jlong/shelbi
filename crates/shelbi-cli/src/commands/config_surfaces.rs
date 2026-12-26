@@ -1337,7 +1337,11 @@ fn lint_split_unknown(
         return;
     };
     for key in mapping.keys().filter_map(|v| v.as_str()) {
-        if !allowed.contains(&key) {
+        // The one key of the shared half's that `local.yaml` may hold too.
+        let local_host = key == "git"
+            && allowed == LOCAL_PROJECT_FIELDS
+            && mapping.get("git").is_some_and(shelbi_core::local_git_host_only);
+        if !allowed.contains(&key) && !local_host {
             out.push(diag(
                 entry,
                 Severity::Error,

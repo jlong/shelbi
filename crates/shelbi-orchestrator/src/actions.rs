@@ -687,6 +687,11 @@ pub fn merge(
         // project has one (fetch, merge, push), in its own refs when it has
         // no remote. The outcomes are the hub-side path's.
         //
+        // When that's only a guess, ask before the first such merge: a merge
+        // pushed past the pull request it should have had can't be taken back.
+        if let Some(on) = shelbi_state::git_host::unknown_host(project.git_host(), &dir) {
+            return Err(Error::Other(shelbi_state::git_host::unknown_host_message(&on, &task.id)));
+        }
         // A Zen-flowed task lands only the commits the probe graded.
         let pin = crate::zen_flow::git_landing_pin(project, task)?;
         let pin = pin.as_ref();

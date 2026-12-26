@@ -1635,6 +1635,31 @@ agent_runners:
         .save_plan()
         .unwrap();
     crate::config_write::validate(PROJECT, &plan.plan).unwrap();
+
+    // A host saved for this machine shows as the project's, and a pick takes
+    // its place.
+    use shelbi_core::GitHost;
+    let pin = || {
+        let text = crate::project_properties::pin_git_host(&local, GitHost::Github).unwrap();
+        fs::write(&local_path, text).unwrap();
+    };
+    let pick = |host| {
+        let cfg = load();
+        assert_eq!(cfg.properties().git_host, Some(GitHost::Github));
+        cfg.set_properties(Properties { git_host: host, ..cfg.properties().clone() }).unwrap()
+    };
+    let host = || crate::load_project(PROJECT).unwrap().git_host();
+    pin();
+    assert_eq!(host(), Some(GitHost::Github));
+    let automatic = pick(None);
+    crate::config_write::validate(PROJECT, &automatic.save_plan().unwrap().plan).unwrap();
+    assert_eq!(automatic.save().unwrap().written, vec![local_path.clone()], "the project YAML had none");
+    assert_eq!(host(), None);
+    assert_eq!(fs::read_to_string(&local_path).unwrap(), local);
+    pin();
+    pick(Some(GitHost::Local)).save().unwrap();
+    assert_eq!(host(), Some(GitHost::Local));
+    assert_eq!(fs::read_to_string(&local_path).unwrap(), local);
 }
 
 #[test]

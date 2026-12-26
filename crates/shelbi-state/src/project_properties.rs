@@ -18,6 +18,11 @@
 //! editor opens with Settings ▸ General's), so the page doesn't offer it,
 //! and a save keeps whatever the file has.
 //!
+//! `git.host:` is the exception: an in-repo project's `local.yaml` may hold it
+//! too, saved there by the config upgrade ([`pin_git_host`]). The page shows
+//! the one in effect (the project YAML's, else that one), and picking another
+//! drops the `local.yaml` one, so the pick is what holds.
+//!
 //! ## Decisions
 //!
 //! - The label is `name:`. A project still on the deprecated `display_name:`
@@ -124,21 +129,50 @@ impl IssueTracker {
 }
 
 /// Read the settings out of the project YAML (`shared`). A key that's
-/// missing or of the wrong type reads as its default.
-pub fn read(shared: &Value) -> Properties {
+/// missing or of the wrong type reads as its default. `git.host:` alone falls
+/// back to `local`, an in-repo project's `local.yaml`, as at load
+/// ([`shelbi_core::Project::from_split_yaml_str`]).
+pub fn read(shared: &Value, local: Option<&Value>) -> Properties {
     let text = |key: &str| shared.get(key).and_then(Value::as_str).map(str::to_string);
     let secs = |key: &str, default: u64| shared.get(key).and_then(Value::as_u64).unwrap_or(default);
     Properties {
         label: text("display_name").or_else(|| text("name")),
         github_url: text("github_url"),
         default_branch: text("default_branch").unwrap_or_else(|| DEFAULT_BRANCH.into()),
-        git_host: shared
-            .get("git")
-            .and_then(|git| git.get("host"))
-            .and_then(|host| yaml_serde::from_value(host.clone()).ok()),
+        git_host: git_host(shared).or_else(|| git_host(local?)),
         workspace_poll_interval_secs: secs("workspace_poll_interval_secs", DEFAULT_POLL_SECS),
         github_reconcile_interval_secs: secs("github_reconcile_interval_secs", DEFAULT_RECONCILE_SECS),
     }
+}
+
+/// The `git.host:` a project file's tree sets.
+pub fn git_host(tree: &Value) -> Option<GitHost> {
+    yaml_serde::from_value(tree.get("git")?.get("host")?.clone()).ok()
+}
+
+/// `text`, a project YAML or an in-repo project's `local.yaml`, with
+/// `git.host:` set to `host` and the rest as it was, comments included. `None`
+/// when it already sets one, or can't be edited.
+pub fn pin_git_host(text: &str, host: GitHost) -> Option<String> {
+    let mut tree = crate::yaml_edit::parse(text).ok()?;
+    if tree.get("git").and_then(|git| git.get("host")).is_some_and(|host| !host.is_null()) {
+        return None;
+    }
+    set_git_host(tree.as_mapping_mut()?, Some(host));
+    Some(crate::yaml_edit::patch(text, &tree).ok()?.text)
+}
+
+/// `text`, an in-repo project's `local.yaml`, without its `git.host:`. `None`
+/// when it has none.
+pub(crate) fn unpin_git_host(text: &str) -> Result<Option<String>, crate::yaml_edit::PatchError> {
+    let mut tree = crate::yaml_edit::parse(text)?;
+    if tree.get("git").and_then(|git| git.get("host")).is_none() {
+        return Ok(None);
+    }
+    if let Some(map) = tree.as_mapping_mut() {
+        set_git_host(map, None);
+    }
+    Ok(Some(crate::yaml_edit::patch(text, &tree)?.text))
 }
 
 /// The project's issue tracker, from the project YAML.
@@ -295,7 +329,7 @@ mod tests {
 
     #[test]
     fn missing_keys_read_as_their_defaults() {
-        let p = read(&yaml("repo: /tmp/x\n"));
+        let p = read(&yaml("repo: /tmp/x\n"), None);
         assert_eq!(p, Properties::default());
         let p = read(
             &yaml(
@@ -303,11 +337,38 @@ mod tests {
                  default_branch: trunk\neditor: zed\nworkspace_poll_interval_secs: 9\n\
                  github_reconcile_interval_secs: 0\n",
             ),
+            None,
         );
         assert_eq!(p.label.as_deref(), Some("Old"), "the legacy key wins, as at load");
         assert_eq!(p.github_url.as_deref(), Some("git@github.com:a/b.git"));
         assert_eq!(p.default_branch, "trunk");
         assert_eq!((p.workspace_poll_interval_secs, p.github_reconcile_interval_secs), (9, 0));
+    }
+
+    #[test]
+    fn the_machines_own_host_shows_until_the_project_says_one() {
+        let local = yaml("repo: x\ngit:\n  host: github\n");
+        let host = |shared: &str| read(&yaml(shared), Some(&local)).git_host;
+        assert_eq!(host("name: x\n"), Some(GitHost::Github));
+        assert_eq!(host("git:\n  host: local\n"), Some(GitHost::Local));
+    }
+
+    #[test]
+    fn a_pinned_host_keeps_the_rest_of_the_file_and_never_replaces_one() {
+        let pinned = |text| pin_git_host(text, GitHost::Github);
+        assert_eq!(
+            pinned("# Mine.\nrepo: x # here\n").unwrap(),
+            "# Mine.\nrepo: x # here\ngit:\n  host: github\n"
+        );
+        let beside = pinned("git:\n  # Trunk.\n  base_branch: trunk\nrepo: x\n").unwrap();
+        assert!(beside.contains("  # Trunk.\n  base_branch: trunk\n  host: github\n"), "{beside}");
+        assert_eq!(pinned("git:\n  host: local\n"), None);
+
+        assert_eq!(
+            unpin_git_host("# Mine.\nrepo: x # here\ngit:\n  host: github\n").unwrap().unwrap(),
+            "# Mine.\nrepo: x # here\n"
+        );
+        assert_eq!(unpin_git_host("repo: x\n").unwrap(), None);
     }
 
     #[test]
@@ -356,7 +417,7 @@ mod tests {
 
     #[test]
     fn apply_writes_only_what_changed_and_keeps_the_editor() {
-        let before = read(&yaml("display_name: Old\neditor: vim\n"));
+        let before = read(&yaml("display_name: Old\neditor: vim\n"), None);
         let mut shared = yaml("display_name: Old\neditor: vim\n").as_mapping().unwrap().clone();
         let after = Properties {
             label: Some("New".into()),
@@ -372,7 +433,7 @@ mod tests {
         // The host goes in the `git:` block beside its other keys, and
         // automatic removes it (and a block left empty).
         let text = "git:\n  merge_strategy: merge\n";
-        let before = read(&yaml(text));
+        let before = read(&yaml(text), None);
         assert_eq!(before.git_host, None);
         let mut shared = yaml(text).as_mapping().unwrap().clone();
         let local = Properties { git_host: Some(GitHost::Local), ..before.clone() };
@@ -381,14 +442,14 @@ mod tests {
             Value::Mapping(shared.clone()),
             yaml("git:\n  merge_strategy: merge\n  host: local\n")
         );
-        assert_eq!(read(&Value::Mapping(shared.clone())).git_host, Some(GitHost::Local));
+        assert_eq!(read(&Value::Mapping(shared.clone()), None).git_host, Some(GitHost::Local));
         let no_git = Properties { git_host: Some(GitHost::NoGit), ..before.clone() };
         let mut none = yaml(text).as_mapping().unwrap().clone();
         assert!(apply(&mut none, &before, &no_git));
         assert_eq!(Value::Mapping(none.clone()), yaml("git:\n  merge_strategy: merge\n  host: none\n"));
-        assert_eq!(read(&Value::Mapping(none)).git_host, Some(GitHost::NoGit));
+        assert_eq!(read(&Value::Mapping(none), None).git_host, Some(GitHost::NoGit));
         let mut bare = yaml("git:\n  host: github\n").as_mapping().unwrap().clone();
-        let github = read(&Value::Mapping(bare.clone()));
+        let github = read(&Value::Mapping(bare.clone()), None);
         assert_eq!(github.git_host, Some(GitHost::Github));
         assert!(apply(&mut bare, &github, &Properties { git_host: None, ..github.clone() }));
         assert!(bare.is_empty(), "an emptied git: block goes");

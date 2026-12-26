@@ -293,6 +293,29 @@ fn a_merge_is_refused_while_a_branch_is_off_the_checked_commit_and_lands_what_wa
     });
 }
 
+/// A host nobody can place is asked about first, whatever the check graded, and
+/// the check's record is still there to hold the merge once that's answered.
+#[test]
+fn a_merge_asks_about_an_unknown_host_first_and_keeps_the_record() {
+    let mut f = Fixture::new(true);
+    f.record("checked", "checked");
+    f.move_branch("late");
+    let origin = f.published().to_str().unwrap().to_string();
+    run_git(&f.repo, &["remote", "set-url", "origin", "git@git.corp.invalid:acme/widgets.git"]);
+
+    let before = f.branches();
+    let error = f.merge_into(None).unwrap_err().to_string();
+    assert!(error.contains("git.corp.invalid") && error.contains("Code host"), "{error}");
+    assert_eq!(f.branches(), before, "no branch may move");
+    assert!(f.has_record());
+
+    f.project.git.host = Some(shelbi_core::GitHost::Local);
+    run_git(&f.repo, &["remote", "set-url", "origin", &origin]);
+    f.assert_refused("branch `feature` moved after the check");
+    f.move_branch("checked");
+    f.assert_merged(&["README.md", "feature.txt"]);
+}
+
 /// The new check rebases the branch, and the merge leaves it as it is.
 #[test]
 fn a_new_check_after_a_refusal_lets_the_moved_branches_merge() {

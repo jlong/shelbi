@@ -184,6 +184,10 @@ shipped `task` workflow runs unchanged in every kind of project:
 | `delete_branch`, `restack` | skipped | runs | runs | runs |
 | `run:` commands | run, in the project's folder | run | run | run |
 
+Where Shelbi [can't tell](/docs/configuration/project#how-the-host-is-detected)
+whether the remote is GitHub, the first `merge` stops and asks you before
+anything lands.
+
 An edge that skips anything says so once in the activity feed, on the issue:
 `Skipped: open pull request (this project isn't on GitHub)`. On `events.log`
 it is one `actions-skipped` line with the edge and each skipped action's

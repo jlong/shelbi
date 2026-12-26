@@ -512,7 +512,8 @@ impl WorkflowConfig {
         let awareness = awareness_in(&project_text);
         let shared_tree = yaml_edit::parse(&project_text).unwrap_or(Value::Null);
         let nav = NavConfig::from_project_tree(&shared_tree);
-        let properties = project_properties::read(&shared_tree);
+        let local_tree = local.as_ref().and_then(|l| yaml_edit::parse(&l.text).ok());
+        let properties = project_properties::read(&shared_tree, local_tree.as_ref());
         let (docs, docs_unreadable) = docs_in(&shared_tree);
         let (changelog, changelog_unreadable) = changelog_in(&shared_tree);
         let issue_tracker = project_properties::issue_tracker(&shared_tree);
@@ -1417,6 +1418,21 @@ impl WorkflowConfig {
             });
         }
 
+        // An in-repo project's `local.yaml` holds a `git.host:` of its own at
+        // most: a pick on the page goes in the project YAML and replaces it.
+        let mut local_op = None;
+        if self.properties.git_host != disk.properties.git_host {
+            if let Some(local) = &disk.local {
+                local_op = project_properties::unpin_git_host(&local.text)
+                    .map_err(|e| file_err(&local.path, e))?
+                    .map(|text| FileOp {
+                        path: local.path.clone(),
+                        expected: Some(local.text.clone()),
+                        text: Some(text),
+                        dropped_comments: Vec::new(),
+                    });
+            }
+        }
         let mut project_op = None;
         let default_changed = self.default_workflow != disk.default_workflow;
         let awareness_changed = self.awareness != disk.awareness;
@@ -1541,6 +1557,7 @@ impl WorkflowConfig {
             workflow_ops.into_values().partition(|op| op.text.is_some());
         plan.extend(writes);
         plan.extend(project_op);
+        plan.extend(local_op);
         plan.extend(removes);
         plan.extend(statuses_op);
         Ok(plan)

@@ -47,7 +47,9 @@ the already-committed shared half in place:
   `<repo>/.shelbi/project.yaml`, so every clone shares them.
 - **User-local** fields (`LOCAL_PROJECT_FIELDS`) — `repo`, `machines`,
   `workspaces`, `editor` — live in a per-machine
-  `~/.shelbi/projects/<id>/local.yaml`.
+  `~/.shelbi/projects/<id>/local.yaml`. It may also hold
+  [`git.host`](#git), which the shared half overrides, and nothing else of the
+  `git` block.
 
 There is no flat `~/.shelbi/projects/<id>.yaml` for an in-repo project. Putting
 a field on the wrong side errors at load time. The canonical bucket lists are
@@ -485,6 +487,7 @@ and how they integrate back. See [understanding workflows](/docs/guides/understa
 | `branch` | string | no | none | Full branch-name template for generated task branches when a task omits `branch:`. Rendered with `{{var}}` substitution, including `{{github_user}}` (authenticated GitHub username) and `{{id}}` (task id), plus the task's frontmatter params. So `branch: '{{github_user}}/{{id}}'` yields e.g. `jlong/fix-login`. Mutually exclusive with `branch_prefix`. |
 | `branch_prefix` | string | no | none | Shorthand alternative to `branch`: when a task omits `branch:`, Shelbi cuts `<branch_prefix>/<task-id>`. Use it when a bare prefix is all you need and you don't want to spell out a full `{{var}}` template. Mutually exclusive with `branch` — declaring both in one `git:` block fails the load. |
 | `merge_strategy` | `squash` \| `merge` \| `rebase` | no | `squash` | How the workflow `merge` action integrates a reviewed branch. The `merge` action supports `squash` and `merge`; `rebase` is accepted by the parser but the action rejects it. Zen exact-ref auto-integration currently supports `squash`; other strategies require human PR merge. |
+| `host` | `github` \| `local` \| `none` | no | detected | Where the repository is hosted. `github` opens pull requests and merges through them, `local` merges with git, `none` is a folder without Git. Unset, Shelbi [works it out](#how-the-host-is-detected). Settings ▸ Project ▸ Code host sets it. |
 
 ```yaml
 git:
@@ -506,6 +509,32 @@ with `/`. A task's branch name resolves in this order:
    `user/<id>` when it can't be determined.
 
 The shipped `task` workflow sets `branch: '{{github_user}}/{{id}}'`.
+
+### How the host is detected
+
+With no `git.host`, the address of the checkout's `origin` decides. The project
+is on GitHub when the host:
+
+- has `github` in its name, or ends in `.ghe.com`, or
+- is one the GitHub CLI is set up for: `gh auth login` saved it, or `GH_HOST`
+  names it, as it does when you sign in with `GH_ENTERPRISE_TOKEN`. Shelbi looks
+  for `gh`'s settings where `gh` does: `GH_CONFIG_DIR`, then
+  `XDG_CONFIG_HOME/gh`, then `%AppData%\GitHub CLI` on Windows, then
+  `~/.config/gh`.
+
+Anything else is Git without GitHub: another service such as GitLab, a
+repository on disk or on a server, or no remote.
+
+Some addresses could be either, like `git@git.example.com:acme/widgets.git`.
+Such a project counts as Git without GitHub, but Shelbi doesn't merge on a
+guess. The first merge stops and asks you to choose GitHub or Local git in
+Settings ▸ Project ▸ Code host, and nothing is merged until you have.
+
+A project that was already using GitHub on such a host doesn't have to be asked.
+When the hub starts, the [config upgrade](/docs/concepts/config-upgrade) sets
+`git.host: github` for it if its GitHub issues are in `origin`'s own repository,
+or a pull request it recorded is on `origin`'s host. An in-repo project gets it
+in `local.yaml`, so the file you share doesn't change.
 
 ## review
 

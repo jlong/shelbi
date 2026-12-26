@@ -66,6 +66,37 @@ fn the_hosting_follows_the_origin_and_the_setting() {
 }
 
 #[test]
+fn a_host_nobody_can_place_is_asked_about_before_anything_is_merged() {
+    let _home = crate::test_lock::isolated_home();
+    let (_tmp, repo) = repo_without_remote();
+    let bare = tempfile::tempdir().unwrap();
+    run_git(bare.path(), &["init", "-q", "--bare", "-b", "main"]);
+    run_git(&repo, &["remote", "add", "origin", &bare.path().to_string_lossy()]);
+    run_git(&repo, &["push", "-q", "origin", "main", "feature"]);
+    // The address of a server that could be anything.
+    run_git(&repo, &["remote", "set-url", "origin", "git@git.corp.invalid:acme/widgets.git"]);
+    let task = task_on_branch("t", "feature");
+    let tip = || git_out(bare.path(), &["rev-parse", "main"]);
+    let before = tip();
+
+    let mut project = auto_project(&repo);
+    assert!(!hosting_at(&project, &repo).on_github(), "it counts as plain Git");
+    for _ in 0..2 {
+        let (result, called_gh) = merge_recorded(&project, &task);
+        let said = result.unwrap_err().to_string();
+        assert!(said.contains("git.corp.invalid") && said.contains("Code host"), "{said}");
+        assert!(!called_gh);
+        assert_eq!(tip(), before, "nothing reached the target");
+    }
+
+    // Once the project says, it merges (to a server that answers).
+    project.git.host = Some(shelbi_core::GitHost::Local);
+    run_git(&repo, &["remote", "set-url", "origin", &bare.path().to_string_lossy()]);
+    merge_recorded(&project, &task).0.unwrap();
+    assert_ne!(tip(), before);
+}
+
+#[test]
 fn with_no_remote_merging_squashes_into_the_checked_out_base_without_gh() {
     let _home = crate::test_lock::isolated_home();
     let (_tmp, repo) = repo_without_remote();
