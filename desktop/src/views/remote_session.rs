@@ -75,15 +75,59 @@ pub fn host_links(cx: &App) -> HostLinks {
     HostLinks(Arc::new(HostLink::shared))
 }
 
-/// Open `session`, a remote project the Connect dialog or a recent remote
-/// session just connected to: as a tab in the frontmost window, or in a
-/// window of its own when there is none ([`open_remote_session_in`]).
+/// What to open on another machine.
+#[derive(Clone)]
+pub enum RemotePick {
+    /// A recent remote session: its host's listing decides how it opens.
+    Session(RemoteSession),
+    /// What the Connect dialog connected to: the machine itself, with its open
+    /// projects and the session's selected ([`Decided::Native`]), or the
+    /// session alone in its terminal view.
+    Connected { session: RemoteSession, decided: Decided },
+}
+
+impl RemotePick {
+    /// The project it names.
+    pub fn session(&self) -> &RemoteSession {
+        match self {
+            RemotePick::Session(session) | RemotePick::Connected { session, .. } => session,
+        }
+    }
+}
+
+/// Open `pick` in the frontmost window on its machine, or in a window of its
+/// own when there is none ([`open_pick_in`]).
+pub fn open_pick(pick: RemotePick, cx: &mut App) {
+    open_pick_in(pick, None, cx);
+}
+
+/// Open `pick` in window `into`: the one it was picked in (its New tab, its
+/// Connect dialog).
+pub fn open_pick_in(pick: RemotePick, into: Option<AnyWindowHandle>, cx: &mut App) {
+    match pick {
+        RemotePick::Session(session) => open_remote_session_in(session, into, cx),
+        RemotePick::Connected { session, decided } => {
+            let remote = crate::platform::launch::services(cx).remote;
+            match decided {
+                Decided::Native { listing, link } => {
+                    let machine = crate::app::RemoteWindow::new(session, listing, link, remote);
+                    crate::app::open_machine_in(machine, into, cx);
+                }
+                Decided::Terminal { notice } => open_in_terminal(session, remote, notice, into, cx),
+            }
+        }
+    }
+}
+
+/// Open `session`, a remote project, in the frontmost window on its machine or
+/// a window of its own ([`open_remote_session_in`]).
+#[cfg(test)]
 pub fn open_remote_session(session: RemoteSession, cx: &mut App) {
     open_remote_session_in(session, None, cx);
 }
 
 /// Open `session` in window `into` (the window it was picked in: its New
-/// tab, its Connect dialog), else as [`open_remote_session`] does.
+/// tab), else as [`open_pick`] does.
 ///
 /// The host's listing decides ([`remote_window::choose`]): the same Shelbi
 /// opens natively, a tab over the host's relay link
@@ -194,7 +238,7 @@ pub fn machine_session(host: &str, listing: &RemoteListing) -> Option<RemoteSess
 }
 
 /// [`reach_with`] once `session`'s host has given its `listing`.
-fn reach_listed(
+pub fn reach_listed(
     session: &RemoteSession,
     listing: RemoteListing,
     remote: Arc<dyn RemoteConnector>,
@@ -248,6 +292,7 @@ impl Reached {
 }
 
 /// What [`decide`] decided.
+#[derive(Clone)]
 pub enum Decided {
     /// The full main window, over `link` (up).
     Native { listing: RemoteListing, link: Arc<HostLink> },
@@ -268,14 +313,23 @@ pub fn open_decided(
     into: Option<AnyWindowHandle>,
     cx: &mut App,
 ) {
-    let notice = match decided {
+    match decided {
         Decided::Native { listing, link } => {
             let window = crate::app::RemoteWindow::new(session, listing, link, remote);
             crate::app::open_remote_in(window, into, cx);
-            return;
         }
-        Decided::Terminal { notice } => notice,
-    };
+        Decided::Terminal { notice } => open_in_terminal(session, remote, notice, into, cx),
+    }
+}
+
+/// [`open_decided`]'s terminal window, `notice` saying why.
+fn open_in_terminal(
+    session: RemoteSession,
+    remote: Arc<dyn RemoteConnector>,
+    notice: Option<String>,
+    into: Option<AnyWindowHandle>,
+    cx: &mut App,
+) {
     if let Some(into) = into {
         crate::app::leave_new_tab(into, cx);
     }

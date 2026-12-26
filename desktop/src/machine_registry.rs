@@ -104,6 +104,8 @@ pub type Waiter = Box<dyn FnOnce(Option<Reached>, &mut App)>;
 #[derive(Debug, Clone)]
 enum Target {
     Session(RemoteSession),
+    /// One whose host just gave its listing (the Connect dialog's).
+    Listed(RemoteSession, Box<RemoteListing>),
     Machine(String),
 }
 
@@ -326,6 +328,23 @@ pub fn sweep(cx: &mut App) {
     };
     let in_use = crate::app::hosts_in_use(cx);
     machines.update(cx, |r, cx| r.sweep(&in_use, cx));
+}
+
+/// The Connect dialog that was first to ask for `host` was cancelled: let go of
+/// it, its connect in the air or just landed, unless somebody else wants it, so
+/// nothing of it stays or opens later. Run after the update that closed the
+/// dialog (deferred), so every window can be read.
+pub fn give_up(host: &str, cx: &mut App) {
+    let Some(machines) = cx.try_global::<Machines>().map(|m| m.0.clone()) else {
+        return;
+    };
+    let in_use = crate::app::hosts_in_use(cx).contains(host);
+    machines.update(cx, |r, cx| {
+        let is_asked_for = r.machines.get(host).is_some_and(|m| m.waiters.len() > 1);
+        if !is_asked_for && !in_use {
+            r.release(host, cx);
+        }
+    });
 }
 
 impl MachineRegistry {
@@ -595,6 +614,12 @@ impl MachineRegistry {
         self.connect_to(host, Target::Session(session), done, cx);
     }
 
+    /// [`Self::connect`], over the listing its host just gave.
+    pub fn connect_listed(&mut self, session: RemoteSession, listing: RemoteListing, done: Waiter, cx: &mut Context<Self>) {
+        let host = session.host.clone();
+        self.connect_to(host, Target::Listed(session, Box::new(listing)), done, cx);
+    }
+
     /// Connect to the machine `host` itself (`ms-switcher-ui`: a hollow or
     /// red pick in the machine switcher, which names no project): its
     /// listing decides as [`Self::connect`]'s does, and its link checks the
@@ -640,7 +665,7 @@ impl MachineRegistry {
     fn start_connect(&mut self, target: Target, cx: &mut Context<Self>) {
         let now = self.clock.now();
         let host = match &target {
-            Target::Session(session) => session.host.clone(),
+            Target::Session(session) | Target::Listed(session, _) => session.host.clone(),
             Target::Machine(host) => host.clone(),
         };
         let offline = self.offline(&host);
@@ -663,10 +688,14 @@ impl MachineRegistry {
         let reach = cx.background_executor().spawn({
             let connector = connector.clone();
             async move {
-                use crate::views::remote_session::{reach_machine, reach_with};
+                use crate::views::remote_session::{reach_listed, reach_machine, reach_with};
                 match target {
                     Target::Session(session) => {
                         let reached = reach_with(&session, connector, &*links.0);
+                        (reached, Some(session))
+                    }
+                    Target::Listed(session, listing) => {
+                        let reached = reach_listed(&session, *listing, connector, &*links.0);
                         (reached, Some(session))
                     }
                     Target::Machine(host) => reach_machine(&host, connector, &*links.0),

@@ -1140,15 +1140,15 @@ mod tests {
     /// The file as this app writes it, read by what `shelbi remote list`
     /// tells other machines with.
     #[test]
-    fn the_saved_slots_say_this_machines_tab_order() {
-        use shelbi_app::launch::desktop_windows::own_tab_order_in;
+    fn the_saved_slots_say_this_machines_tabs() {
+        use shelbi_app::launch::desktop_windows::own_tabs_in;
         let local = |names: &[&str]| names.iter().map(|n| ProjectKey::local(*n)).collect::<Vec<_>>();
         let mut session = WindowSession::default();
-        let open = |state: WindowState| Slot { project: None, open: true, state };
+        let open = |state: WindowState| Slot { project: Some(ProjectKey::remote("devbox", "far")), open: true, state };
         // Away on devbox, its tabs here waiting, a shell among devbox's.
         let state = WindowState {
             tabs: vec![ProjectKey::remote("devbox", "far")],
-            away: vec![SavedMachineTabs { host: None, tabs: local(&["web", "api"]), selected: None }],
+            away: vec![SavedMachineTabs { host: None, tabs: local(&["web", "api"]), selected: Some(ProjectKey::local("api")) }],
             machine: Some("devbox".into()),
             far_shell_tabs: vec![SavedShellTab { set: Some("devbox".into()), ..shell_tab(1, false) }],
             ..WindowState::default()
@@ -1160,7 +1160,9 @@ mod tests {
         session.set(2, open(state));
         let path = temp_dir("order").join(SESSION_FILE_NAME);
         write_json(&path, &session).unwrap();
-        assert_eq!(own_tab_order_in(&path).unwrap(), ["web", "api", "docs"]);
+        let tabs = own_tabs_in(&path);
+        assert_eq!(tabs.order.unwrap(), ["web", "api", "docs"]);
+        assert_eq!(tabs.selected.as_deref(), Some("api"));
     }
 
     #[test]

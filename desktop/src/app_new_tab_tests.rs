@@ -407,7 +407,7 @@ fn a_remote_session_that_opens_elsewhere_closes_the_new_tab(cx: &mut TestAppCont
     let f = setup(cx);
     let h = with_new_tab(cx, &f);
     crate::views::remote_session::tests::OPENED.with(|o| o.borrow_mut().clear());
-    chose(cx, h, NewTabChoice::Remote(session("web")));
+    chose(cx, h, NewTabChoice::Remote(Box::new(RemotePick::Session(session("web")))));
     let opened = crate::views::remote_session::tests::OPENED.with(|o| o.borrow().clone());
     assert_eq!(opened, [session("web")], "as from the launch window");
     assert_eq!(tabs_of(cx, h), ["alpha", "beta"], "the New tab went");

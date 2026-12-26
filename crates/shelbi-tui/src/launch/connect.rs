@@ -1,6 +1,7 @@
-//! Connect to Remote Session in the TUI: the desktop's two-step dialog in
-//! the dialogs' bordered panel ([`crate::overlay::dialog_frame`]), opened
-//! from the launch screen's Connect to remote and from the palette.
+//! Connect to Remote Session in the TUI, in two steps (the far TUI it opens
+//! shows one project, so the user picks it): the dialogs' bordered panel
+//! ([`crate::overlay::dialog_frame`]), opened from the launch screen's Connect
+//! to remote and from the palette.
 //!
 //! [`ConnectFlow`] (shared with the desktop) holds the steps and decides
 //! what a press does; this draws it, keeps the keyboard, types into the
@@ -61,7 +62,7 @@ use ratatui::{
     widgets::Clear,
     Frame,
 };
-use shelbi_app::launch::connect::{ConnectFlow, Stage};
+use shelbi_app::launch::connect::{ConnectFlow, Next, Opens, Stage};
 use shelbi_app::launch::remote::{self, RemoteError};
 use shelbi_app::launch::setup::{self, HostInstaller, HostSetup, SetupPress};
 use shelbi_app::launch::{connect_remote, LaunchError, RecentRemotes, RemoteConnector, RemoteSession};
@@ -141,7 +142,8 @@ impl ConnectDialog {
     /// The Host step, the field empty and typed in.
     pub fn new(remote: Arc<dyn RemoteConnector>, recents: RecentRemotes, emoji: bool) -> Self {
         ConnectDialog {
-            flow: ConnectFlow::new(),
+            // The far TUI opens one project: the user picks it.
+            flow: ConnectFlow::new(Opens::Project),
             host: TextArea::default(),
             focus: Focus::Host,
             hover: None,
@@ -160,7 +162,7 @@ impl ConnectDialog {
     /// The dialog for a connect to `host` that failed with `error`, its fix
     /// offered (a recent session whose host has no Shelbi any more).
     pub fn for_failure(mut self, host: &str, error: &RemoteError) -> Self {
-        self.flow = ConnectFlow::with_failure(host, error);
+        self.flow = ConnectFlow::new(Opens::Project).with_failure(host, error);
         self.host.insert_str(host);
         if self.flow.offers_setup().is_some() {
             self.focus = Focus::Primary;
@@ -340,8 +342,8 @@ impl ConnectDialog {
                     self.focus = Focus::Host;
                 }
             }
-            Focus::Host | Focus::Primary if self.flow.stage() == Stage::Host => self.find(),
             Focus::Primary if self.flow.offers_start() => self.start(),
+            Focus::Host | Focus::Primary if self.flow.stage() == Stage::Host => self.find(),
             Focus::Primary => self.connect(None),
             Focus::Session(i) => self.connect(Some(i)),
             Focus::Host => {}
@@ -456,9 +458,6 @@ impl ConnectDialog {
         if self.setup.is_some() {
             return self.poll_setup();
         }
-        if self.setup.is_some() {
-            return self.poll_setup();
-        }
         let gone = || "stopped unexpectedly".to_string();
         match self.job.as_ref()? {
             Job::Find(host, rx) => {
@@ -484,8 +483,10 @@ impl ConnectDialog {
                     Err(TryRecvError::Disconnected) => Err(RemoteError::Failed(gone())),
                 };
                 self.job = None;
-                if let Some(session) = self.flow.started(result) {
-                    self.spawn_connect(session);
+                match self.flow.started(result) {
+                    Some(Next::Find(host)) => self.spawn_find(host),
+                    Some(Next::Project(session) | Next::Machine { session, .. }) => self.spawn_connect(session),
+                    None => {}
                 }
                 Some(ConnectStep::Stay)
             }

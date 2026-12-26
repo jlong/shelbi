@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// The dialog's name: the command and the menu item (the TUI's heading).
 pub const DIALOG_TITLE: &str = "Connect to Remote Session";
-/// The heading the Host and Choose session frames draw (Figma 2541:10275):
+/// The heading its frames draw (Figma 2541:10275):
 /// the desktop dialog's.
 pub const DIALOG_HEADING: &str = "Connect to remote";
 /// The line under the title on the Host screen.
@@ -19,13 +19,15 @@ pub const HOST_LABEL: &str = "SSH host";
 /// The note under the host field.
 pub const HOST_HINT: &str =
     "Use an SSH alias or user@hostname. Your existing SSH keys and configuration are used.";
-/// The Host screen's primary button.
+/// The note there instead while a sign-in waits to be approved.
+pub const APPROVAL_HINT: &str = "Shelbi connects once you approve it.";
+/// The Host screen's primary button, where a project is picked next.
 pub const FIND_SESSIONS_LABEL: &str = "Find Sessions";
 /// Both screens' secondary button.
 pub const CANCEL_LABEL: &str = "Cancel";
 /// The Choose session screen's button back to the Host screen.
 pub const CHANGE_HOST_LABEL: &str = "Change host";
-/// The Choose session screen's primary button, and each row's.
+/// The button that connects, on either screen, and each row's.
 pub const CONNECT_LABEL: &str = "Connect";
 /// The button beside [`RemoteError::DaemonStopped`]: the one way a client
 /// starts Shelbi on another machine ([`RemoteConnector::start_daemon`]).
@@ -226,6 +228,8 @@ pub struct FakeRemote {
     connect_error: std::sync::Mutex<Option<RemoteError>>,
     stopped: std::sync::Mutex<std::collections::HashSet<String>>,
     searched: std::sync::Mutex<Vec<String>>,
+    /// The hosts asked for their listing, in order.
+    listed: std::sync::Mutex<Vec<String>>,
     connected: std::sync::Mutex<Vec<RemoteSession>>,
     started: std::sync::Mutex<Vec<String>>,
     /// Hosts whose listing names another version or no native capability.
@@ -234,6 +238,8 @@ pub struct FakeRemote {
     open: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     /// The hosts that say how their own app's tabs are ordered.
     tab_orders: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    /// The project selected in each host's own app, where it says.
+    selected_tabs: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Hosts whose `shelbi` is the copy Shelbi manages there.
     managed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -374,6 +380,17 @@ impl FakeRemote {
             .insert(host.to_string(), names.iter().map(|n| n.to_string()).collect());
     }
 
+    /// `host`'s listing says `name` is the project selected in its own app
+    /// ([`super::RemoteListing::selected_tab`]).
+    pub fn set_far_selected(&self, host: &str, name: &str) {
+        self.selected_tabs.lock().unwrap_or_else(|p| p.into_inner()).insert(host.to_string(), name.to_string());
+    }
+
+    /// How many times `host` was asked for its listing.
+    pub fn listings(&self, host: &str) -> usize {
+        self.listed.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|h| *h == host).count()
+    }
+
     /// The hosts searched, in order.
     pub fn searched(&self) -> Vec<String> {
         self.searched.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -448,6 +465,7 @@ impl RemoteConnector for FakeRemote {
 
     fn listing(&self, host: &str) -> Result<super::RemoteListing, RemoteError> {
         let host = validate_host(host)?;
+        self.listed.lock().unwrap_or_else(|p| p.into_inner()).push(host.clone());
         let (user, sessions) = self.lock_hosts().get(&host).cloned().unwrap_or_else(|| {
             Err(RemoteError::Unreachable {
                 host: host.clone(),
@@ -477,6 +495,7 @@ impl RemoteConnector for FakeRemote {
                 })
                 .collect(),
             tab_order: self.tab_orders.lock().unwrap_or_else(|p| p.into_inner()).get(&host).cloned(),
+            selected_tab: self.selected_tabs.lock().unwrap_or_else(|p| p.into_inner()).get(&host).cloned(),
             native,
             binary: self
                 .managed

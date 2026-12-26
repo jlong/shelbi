@@ -11,8 +11,8 @@ use shelbi_app::launch::machines::MachineStatus;
 use super::machine_tests::{away_tabs, far_key, machines, reg, status_of, tick, watch_with_clock, FAR};
 use super::remote_tests::reach;
 use super::window_tests::{
-    bounds_in, draw, frame, move_to, open_at, press_and_start, read, release_at, tabs_of, tearoff_fixture, update, windows,
-    Fixture,
+    bounds_in, draw, frame, move_to, open_at, press_and_start, read, release_at, tabs_of, tearoff_fixture, update, vcx,
+    windows, Fixture,
 };
 use super::*;
 use crate::project_tabs::shell_tab_id;
@@ -124,11 +124,58 @@ fn the_new_tab_and_a_new_window_order_them_the_same(cx: &mut TestAppContext) {
     update(cx, a, |w, window, cx| w.switch_machine(MachineId::Local, window, cx));
     cx.update(|cx| a.update(cx, |w, _, _| w.away.clear()).unwrap());
 
-    // The Connect dialog, on one project: that one selected, in its place.
+    // A recent session, on one project: that one selected, in its place.
     cx.update(|cx| crate::views::remote_session::open_remote_session_in(host.session(), Some(a.into()), cx));
     cx.run_until_parked();
     assert_eq!(tabs_of(cx, a), far(&["web", "ops", "docs", PROJECT]));
     assert!(read(cx, a, |w, _| w.shows(FAR)));
+}
+
+/// The Connect dialog over window `h`: devbox typed, and one Return.
+fn connect_by_dialog(cx: &mut TestAppContext, h: Win) {
+    update(cx, h, |w, window, cx| w.open_connect(window, cx));
+    let dialog = read(cx, h, |w, _| w.connect_dialog()).expect("the dialog is open");
+    update(cx, h, |_, window, cx| dialog.update(cx, |d, cx| d.type_host(HOST, window, cx)));
+    vcx(cx, h).simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(read(cx, h, |w, _| w.connect_dialog().is_none()), "connected, so closed");
+    draw(cx, h);
+}
+
+#[gpui::test]
+fn the_connect_dialog_opens_every_project_on_the_one_selected_there(cx: &mut TestAppContext) {
+    let (f, host, a) = setup(cx, "to-dialog");
+    host.remote.set_far_tab_order(HOST, &["web", "ops", "docs", PROJECT]);
+    host.remote.set_far_selected(HOST, "docs");
+    connect_by_dialog(cx, a);
+    assert_eq!(tabs_of(cx, a), far(&["web", "ops", "docs", PROJECT]));
+    assert!(read(cx, a, |w, _| w.shows("devbox:docs")));
+    assert_eq!(reg(cx, |r| r.connects(HOST)), 1, "the window connected nothing more");
+    assert_eq!(windows(cx).len(), 1);
+
+    // From a window here, while that one is there: it comes up.
+    update(cx, a, |w, window, cx| w.switch_to("devbox:web", window, cx));
+    let b = open_at(cx, &f, "gamma", 1, frame(1000.0, 0.0), &["gamma"]);
+    connect_by_dialog(cx, b);
+    assert!(read(cx, a, |w, _| w.shows("devbox:docs")));
+    assert_eq!(tabs_of(cx, b), ["gamma"]);
+}
+
+/// The launch window's: there's no window to move, so one opens there.
+#[gpui::test]
+fn a_window_of_its_own_has_every_project_too(cx: &mut TestAppContext) {
+    use crate::views::remote_session::{open_pick, Decided, RemotePick};
+    use shelbi_app::launch::RemoteConnector;
+    let (_f, host, a) = setup(cx, "to-alone");
+    host.remote.set_far_tab_order(HOST, &["web", PROJECT, "ops", "docs"]);
+    let decided = Decided::Native { listing: host.remote.listing(HOST).unwrap(), link: host.link.clone() };
+    cx.update(|cx| open_pick(RemotePick::Connected { session: host.session(), decided }, cx));
+    cx.run_until_parked();
+    assert_eq!(windows(cx).len(), 2);
+    let b = cx.update(|cx| cx.global::<Shell>().windows[1].handle);
+    assert_eq!(tabs_of(cx, b), far(&["web", PROJECT, "ops", "docs"]));
+    assert!(read(cx, b, |w, _| w.shows(FAR)));
+    assert_eq!(tabs_of(cx, a), ["alpha"]);
 }
 
 /// A drag's order outlives the disconnect, the window and the app.

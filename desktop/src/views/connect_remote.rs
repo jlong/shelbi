@@ -1,30 +1,38 @@
 //! Connect to Remote Session (`launch-desktop`, Figma "Connect to Remote
-//! Session · Host" 2539:10950 and "· Choose session" 2539:10951): one dialog
-//! wherever it starts. The launch window's Connect to remote, Shelbi ▸
-//! Connect to Remote Session… and the palette all open it over the window
-//! they were asked from, on the scrim.
+//! Session · Host" 2539:10950): one dialog wherever it starts. The launch
+//! window's Connect to remote, Shelbi ▸ Connect to Remote Session… and the
+//! palette all open it over the window they were asked from, on the scrim.
 //!
-//! [`ConnectFlow`] (shared with the TUI) holds the two steps and decides
-//! what each button does; this view paints it, takes the keys, keeps the host field in
-//! step with it, and runs its searches and connections through the
-//! [`LaunchServices`] connector on the background executor, remembering a
-//! connected session in the recent remote sessions.
+//! One press of Connect goes from a host to its open projects.
+//! [`ConnectFlow`] (shared with the TUI) decides what each button does; this
+//! view paints it, takes the keys, keeps the host field in step with it, and
+//! runs its calls on the background executor:
 //!
-//! - **Host**: "Connect to remote", the line under it, the SSH host
-//!   Textbox and its note, then Cancel and Find Sessions (Primary). While a
-//!   search runs Find Sessions is the disabled "Finding Sessions…" with a
-//!   spinner; an SSH error shows under the field, which edits clear.
-//! - **Choose session**: "Choose a session on <host>.", the green check and
-//!   "Connected as <user>" with Change host, the sessions as cards (the
-//!   launch window's, [`super::launch::card`]) each with its own Connect,
-//!   then Cancel and Connect (Primary) for the selected one.
+//! 1. the host's listing, through the [`LaunchServices`] connector;
+//! 2. the connection, through the app's machine registry, which holds the
+//!    machine from then on.
 //!
-//! - **Setup** (`tn-setup-ui`): a host with no Shelbi, or an older copy Shelbi
-//!   manages there, makes the Host screen's button Install Shelbi or Update
-//!   Shelbi, with what that does beside it. A press shows the checklist
-//!   ([`super::host_setup`]) and its buttons, and once it's done the host is
-//!   searched again. Nothing is installed without the press.
+//! It stays up until both are done, so whatever goes wrong shows in it, and
+//! Cancel stops either. Closing it any other way does too
+//! ([`machine_registry::give_up`]). The connected machine is remembered in the
+//! recent remote sessions and handed to the window under the dialog
+//! ([`ConnectEvent::Closed`]).
 //!
+//! - **Host**: "Connect to remote", the line under it, the SSH host Textbox
+//!   and its note, then Cancel and Connect (Primary), the disabled
+//!   "Connecting…" with a spinner while it works. The host can't be edited
+//!   meanwhile. An error shows under the field, which edits clear, and what
+//!   would fix it is the primary button: Install Shelbi, Update Shelbi, Start
+//!   Shelbi, or Open Link for a sign-in Tailscale wants approved. Once that's
+//!   done it goes on connecting by itself.
+//! - **Setup** (`tn-setup-ui`): Install Shelbi or Update Shelbi shows the
+//!   checklist ([`super::host_setup`]) and its buttons. Nothing is installed
+//!   without the press.
+//! - **Choose session** (2539:10951): only for a host that can't have the full
+//!   window here (another version of Shelbi, say) and has several projects.
+//!   Its terminal view opens one project, so the dialog says why and lists them
+//!   as cards (the launch window's, [`super::launch::card`]), each with its own
+//!   Connect.
 //! - **Tailnet** (`tn-picker-desktop`): with machines on the user's tailnet,
 //!   the host field has a Tailnet button whose menu fills it in
 //!   ([`TailnetMenu`]). Without any, there's nothing about it.
@@ -34,25 +42,30 @@
 //! through the sessions, and Tab goes between the host field and the Tailnet
 //! button. An open menu has them first. The pointer over a session selects it.
 
+use std::time::Duration;
+
+use futures::channel::oneshot;
 use gpui::{
     div, prelude::*, px, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Role, Stateful,
-    Subscription, Window,
+    Subscription, Task, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
-use shelbi_app::launch::connect::{Busy, ConnectFlow, Stage};
+use shelbi_app::launch::connect::{ConnectFlow, Next, Opens, Stage};
 use shelbi_app::launch::remote as copy;
 use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupPress};
 use shelbi_app::launch::tailnet_picker::PickerKey;
-use shelbi_app::launch::{self, RemoteError, RemoteSession, TailnetPeer};
+use shelbi_app::launch::{self, LaunchError, RemoteError, RemoteListing, RemoteSession, TailnetPeer};
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 
 use super::host_setup;
 use super::launch::card;
+use super::remote_session::{Decided, Reached, RemotePick};
 use super::tailnet_menu::{TailnetEvent, TailnetMenu};
 use super::workflow_editor::dialog_text_field_with;
 use crate::assets::{heroicon, icons};
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
+use crate::machine_registry;
 use crate::platform::launch::{services, tailnet_peers, LaunchServices};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
@@ -72,11 +85,17 @@ const TITLE_SIZE: f32 = 18.0;
 /// How many sessions show before the list scrolls.
 const VISIBLE_ROWS: f32 = 5.0;
 
+/// How often to look whether a sign-in was approved, and how many times before
+/// leaving it to the button. A look doesn't dial while the first `ssh` waits.
+const APPROVAL_LOOK: Duration = Duration::from_secs(3);
+const APPROVAL_LOOKS: usize = 200;
+
 /// What the dialog tells the window it is over.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum ConnectEvent {
-    /// Close it: cancelled, or connected to this session (remembered).
-    Closed(Option<RemoteSession>),
+    /// Close it: cancelled, or connected (and remembered), for the window to
+    /// open.
+    Closed(Option<RemotePick>),
 }
 
 /// The open dialog.
@@ -86,7 +105,12 @@ pub struct ConnectDialog {
     host_input: Entity<InputState>,
     services: LaunchServices,
     /// The setup the checklist shows, and the task that follows it.
-    setup: Option<(HostSetup, gpui::Task<()>)>,
+    setup: Option<(HostSetup, Task<()>)>,
+    /// The host the machine registry is connecting for this dialog, which it
+    /// didn't hold before.
+    connecting: Option<String>,
+    /// Looks whether a sign-in was approved ([`ConnectFlow::approval`]).
+    approval: Option<Task<()>>,
     tailnet: Entity<TailnetMenu>,
     /// The Tailnet button has the keyboard, not the host field.
     on_tailnet: bool,
@@ -116,10 +140,16 @@ impl ConnectDialog {
                     cx.stop_propagation();
                 }
             }),
-            cx.subscribe_in(&host_input, window, |this, input, event: &InputEvent, _, cx| match event {
+            cx.subscribe_in(&host_input, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
-                    this.flow.set_host(&text);
+                    if this.flow.busy().is_none() {
+                        this.set_host(&text);
+                    } else if text != this.flow.host() {
+                        // It names the host being connected to.
+                        let host = this.flow.host().to_string();
+                        input.update(cx, |s, cx| s.set_value(host, window, cx));
+                    }
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -139,17 +169,22 @@ impl ConnectDialog {
                 if let TailnetEvent::Picked(peer) = event {
                     this.pick_peer(peer, window, cx);
                 }
+                this.close_menu_if_busy(cx);
                 this.on_tailnet = false;
                 this.sync_focus(window, cx);
                 cx.notify();
             }),
+            // Gone with the window's project: as if it was cancelled.
+            cx.on_release(|this, cx| this.give_up(cx)),
         ];
         let mut dialog = ConnectDialog {
-            flow: ConnectFlow::default(),
+            flow: ConnectFlow::new(Opens::Machine),
             focus,
             host_input,
             services,
             setup: None,
+            connecting: None,
+            approval: None,
             tailnet,
             on_tailnet: false,
             _subscriptions: subscriptions,
@@ -165,11 +200,21 @@ impl ConnectDialog {
     pub fn with_host(host: &str, error: Option<&RemoteError>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut dialog = ConnectDialog::new(window, cx);
         dialog.host_input.update(cx, |s, cx| s.set_value(host.to_string(), window, cx));
+        let flow = ConnectFlow::new(Opens::Machine);
         dialog.flow = match error {
-            Some(error) => ConnectFlow::with_failure(host, error),
-            None => ConnectFlow::with_host(host, None),
+            Some(error) => flow.with_failure(host, error),
+            None => flow.with_host(host),
         };
+        dialog.watch_approval(window, cx);
         dialog
+    }
+
+    /// The host is `text` now: what was said about the last one goes.
+    fn set_host(&mut self, text: &str) {
+        self.flow.set_host(text);
+        if self.flow.approval().is_none() {
+            self.approval = None;
+        }
     }
 
     #[cfg(test)]
@@ -186,11 +231,21 @@ impl ConnectDialog {
     /// Fill the host field from a picked machine. Nothing is searched until
     /// the user asks.
     fn pick_peer(&mut self, peer: &TailnetPeer, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flow.busy().is_some() {
+            return;
+        }
         self.host_input.update(cx, |s, cx| s.set_value(peer.host.clone(), window, cx));
-        self.flow.set_host(&peer.host);
+        self.set_host(&peer.host);
         self.on_tailnet = false;
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    /// While it connects, the host stays what it is.
+    fn close_menu_if_busy(&mut self, cx: &mut Context<Self>) {
+        if self.flow.busy().is_some() && self.tailnet.read(cx).picker().is_open() {
+            self.tailnet.update(cx, |menu, cx| menu.toggle(cx));
+        }
     }
 
     /// Whether the host field has the Tailnet button now.
@@ -202,21 +257,29 @@ impl ConnectDialog {
     #[cfg(any(test, feature = "visual-check"))]
     pub fn type_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.host_input.update(cx, |s, cx| s.set_value(host.to_string(), window, cx));
-        self.flow.set_host(host);
+        self.set_host(host);
         cx.notify();
     }
 
-    /// Hold Find Sessions busy without searching (`--visual-figma`'s
+    /// Hold Connect busy without connecting (`--visual-figma`'s
     /// progress frame).
     #[cfg(feature = "visual-check")]
-    pub fn offscreen_finding(&mut self, cx: &mut Context<Self>) {
+    pub fn offscreen_connecting(&mut self, cx: &mut Context<Self>) {
         let _ = self.flow.find();
         cx.notify();
+    }
+
+    /// Drop the connection being made: nothing opens later.
+    fn give_up(&mut self, cx: &mut App) {
+        if let Some(host) = self.connecting.take() {
+            cx.defer(move |cx| machine_registry::give_up(&host, cx));
+        }
     }
 
     /// Close without connecting (Cancel, Esc, the window's ⌘W), dropping
     /// whatever runs. A setup is stopped.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.give_up(cx);
         if let Some((setup, _)) = self.setup.take() {
             setup.cancel();
         }
@@ -225,7 +288,7 @@ impl ConnectDialog {
 
     /// A key the dialog takes. `false` lets it through to the host field.
     pub(crate) fn key(&mut self, chord: KeyChord, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.offers_tailnet(cx) {
+        if self.offers_tailnet(cx) && self.flow.busy().is_none() {
             if let Some(key) = self.tailnet.update(cx, |menu, cx| menu.key(chord, cx)) {
                 if let PickerKey::Picked(peer) = key {
                     self.pick_peer(&peer, window, cx);
@@ -266,14 +329,10 @@ impl ConnectDialog {
         true
     }
 
-    /// The screen's primary action: Find Sessions, or Connect (to row
-    /// `row`, else the selected one).
+    /// The screen's primary action: Connect (to row `row`, else the selected
+    /// one), or what would fix the error shown.
     fn primary(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         match self.flow.stage() {
-            // A row's own Connect is still that.
-            Stage::Host | Stage::Choose if row.is_none() && self.flow.offers_setup().is_some() => {
-                self.set_up(window, cx)
-            }
             // Return is the checklist's main button.
             Stage::Setup => {
                 let main = self.setup.as_ref().and_then(|(s, _)| s.flow().buttons().pop());
@@ -281,16 +340,17 @@ impl ConnectDialog {
                     self.press_setup(main.press, cx);
                 }
             }
+            // A row's own Connect is still that.
+            _ if row.is_none() && self.flow.offers_setup().is_some() => self.set_up(window, cx),
+            _ if row.is_none() && self.flow.offers_start() => {
+                if let Some(host) = self.flow.start() {
+                    self.start(host, window, cx);
+                }
+            }
+            _ if row.is_none() && self.flow.approval().is_some() => self.open_approval(window, cx),
             Stage::Host => {
                 if let Some(host) = self.flow.find() {
                     self.search(host, window, cx);
-                }
-            }
-            // A connect found the host's Shelbi stopped: the user asked to
-            // start it.
-            Stage::Choose if row.is_none() && self.flow.offers_start() => {
-                if let Some(host) = self.flow.start() {
-                    self.start(host, window, cx);
                 }
             }
             Stage::Choose => {
@@ -299,6 +359,7 @@ impl ConnectDialog {
                 }
             }
         }
+        self.close_menu_if_busy(cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -372,16 +433,56 @@ impl ConnectDialog {
         self.setup.as_ref().map(|(s, _)| s.flow())
     }
 
-    /// Start Shelbi on `host` off the UI thread, then connect.
+    /// Open Link: the page the sign-in is approved on.
+    fn open_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, link)) = self.flow.approval() {
+            cx.open_url(link);
+        }
+        // Afresh, for one that was given up on.
+        self.approval = None;
+        self.watch_approval(window, cx);
+    }
+
+    /// While a sign-in waits to be approved, look now and then whether it was,
+    /// from here or another device, and go on once it is.
+    fn watch_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((host, _)) = self.flow.approval() else {
+            self.approval = None;
+            return;
+        };
+        if self.approval.is_some() {
+            return;
+        }
+        let (host, remote) = (host.to_string(), self.services.remote.clone());
+        self.approval = Some(cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..APPROVAL_LOOKS {
+                cx.background_executor().timer(APPROVAL_LOOK).await;
+                let (asked, remote) = (host.clone(), remote.clone());
+                let answer = cx.background_executor().spawn(async move { remote.listing(&asked) }).await;
+                let waits = this.update_in(cx, |this, window, cx| {
+                    this.listed(&host, answer, window, cx);
+                    let waits = this.flow.approval().is_some();
+                    if !waits {
+                        this.approval = None;
+                    }
+                    waits
+                });
+                if !waits.unwrap_or(false) {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Start Shelbi on `host` off the UI thread, then go on.
     fn start(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         let remote = self.services.remote.clone();
         let work = cx.background_executor().spawn(async move { remote.start_daemon(&host) });
         cx.spawn_in(window, async move |this, cx| {
             let answer = work.await;
             this.update_in(cx, |this, window, cx| {
-                if let Some(session) = this.flow.started(answer) {
-                    this.connect(session, window, cx);
-                }
+                let next = this.flow.started(answer);
+                this.go_on(next, window, cx);
                 this.sync_focus(window, cx);
                 cx.notify();
             })
@@ -412,28 +513,112 @@ impl ConnectDialog {
             }
     }
 
-    /// Find `host`'s sessions off the UI thread; the answer goes to the flow
+    /// Read `host`'s listing off the UI thread; the answer goes to the flow
     /// (a closed dialog drops it).
     fn search(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.approval = None;
         let remote = self.services.remote.clone();
         let searched = host.clone();
-        let work = cx.background_executor().spawn(async move { remote.find_sessions(&searched) });
+        let work = cx.background_executor().spawn(async move { remote.listing(&searched) });
         cx.spawn_in(window, async move |this, cx| {
             let answer = work.await;
             this.update_in(cx, |this, window, cx| {
-                if let Err(e) = &answer {
-                    tracing::info!("no remote sessions: {e}");
-                }
-                this.flow.found(&host, answer);
-                this.sync_focus(window, cx);
-                cx.notify();
+                this.listed(&host, answer, window, cx);
+                this.watch_approval(window, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    /// Connect to `session` (remembering it) off the UI thread.
+    /// `host`'s listing came: go on to connect, or say what's wrong.
+    fn listed(&mut self, host: &str, answer: Result<RemoteListing, RemoteError>, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = match &answer {
+            Ok(listing) => crate::app::project_to_land_on(host, listing, cx),
+            Err(error) => {
+                tracing::info!(host, %error, "no listing for the Connect dialog");
+                None
+            }
+        };
+        let next = self.flow.listed(host, answer, selected.as_deref());
+        self.go_on(next, window, cx);
+    }
+
+    /// Make the call the flow is busy with now.
+    fn go_on(&mut self, next: Option<Next>, window: &mut Window, cx: &mut Context<Self>) {
+        match next {
+            Some(Next::Find(host)) => self.search(host, window, cx),
+            Some(Next::Project(session)) => self.connect(session, window, cx),
+            Some(Next::Machine { session, listing }) => self.connect_machine(session, *listing, window, cx),
+            None => {}
+        }
+        self.close_menu_if_busy(cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Connect to the machine `session` is on through the app's registry, so
+    /// the window that opens on it has nothing left to wait for.
+    fn connect_machine(&mut self, session: RemoteSession, listing: RemoteListing, window: &mut Window, cx: &mut Context<Self>) {
+        let (tell, landed) = oneshot::channel();
+        let asked = session.clone();
+        let registry = machine_registry::registry(cx);
+        self.connecting = registry.read(cx).remote(&session.host).is_none().then(|| session.host.clone());
+        registry.update(cx, |r, cx| {
+            let done = Box::new(move |reached, _: &mut App| {
+                let _ = tell.send(reached);
+            });
+            r.connect_listed(asked, listing, done, cx);
+        });
+        let recents = self.services.recents.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let reached = landed.await.ok().flatten();
+            if matches!(reached, Some(Reached::Native { .. })) && this.upgrade().is_some() {
+                let session = session.clone();
+                let saved = cx.background_executor().spawn(async move { launch::remember_remote(&session, &recents) });
+                saved.await;
+            }
+            this.update_in(cx, |this, window, cx| this.reached(session, reached, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// The registry's connect landed.
+    fn reached(&mut self, session: RemoteSession, reached: Option<Reached>, window: &mut Window, cx: &mut Context<Self>) {
+        self.connecting = None;
+        let next = match reached {
+            Some(reached @ Reached::Native { .. }) => {
+                self.connected(session, reached.decided(), cx);
+                return;
+            }
+            Some(Reached::NotNative { notice, .. }) => self.flow.open_one(notice),
+            // The machine is fine, but its link isn't, and nothing in the
+            // dialog would help: its terminal view still opens.
+            Some(Reached::Failed { error, notice: Some(notice) }) if leaves_the_terminal(&error) => {
+                self.flow.open_one(Some(notice))
+            }
+            Some(Reached::Failed { error, .. }) => {
+                self.flow.connected(Err(LaunchError::Remote(error)));
+                None
+            }
+            // Disconnected meanwhile.
+            None => {
+                self.flow.called_off();
+                None
+            }
+        };
+        self.go_on(next, window, cx);
+        self.watch_approval(window, cx);
+    }
+
+    /// Connected: the window under the dialog opens it.
+    fn connected(&mut self, session: RemoteSession, decided: Decided, cx: &mut Context<Self>) {
+        self.flow.connected(Ok(session.clone()));
+        cx.emit(ConnectEvent::Closed(Some(RemotePick::Connected { session, decided })));
+    }
+
+    /// Connect to `session`, which opens alone in its terminal view
+    /// (remembering it), off the UI thread.
     fn connect(&mut self, session: RemoteSession, window: &mut Window, cx: &mut Context<Self>) {
         let LaunchServices { remote, recents } = self.services.clone();
         let work = cx
@@ -442,13 +627,18 @@ impl ConnectDialog {
         cx.spawn_in(window, async move |this, cx| {
             let answer = work.await;
             this.update_in(cx, |this, window, cx| {
-                let session = answer.as_ref().ok().cloned();
-                if this.flow.connected(answer) {
-                    cx.emit(ConnectEvent::Closed(session));
-                    return;
+                match answer {
+                    Ok(session) => {
+                        let notice = this.flow.one_at_a_time().map(str::to_string);
+                        this.connected(session, Decided::Terminal { notice }, cx);
+                    }
+                    Err(error) => {
+                        this.flow.connected(Err(error));
+                        this.watch_approval(window, cx);
+                        this.sync_focus(window, cx);
+                        cx.notify();
+                    }
                 }
-                this.sync_focus(window, cx);
-                cx.notify();
             })
             .ok();
         })
@@ -469,6 +659,12 @@ impl ConnectDialog {
 }
 
 impl EventEmitter<ConnectEvent> for ConnectDialog {}
+
+/// Whether a machine whose listing came but whose link failed with `error`
+/// can still open in its terminal view, which has a way to ask for a password.
+fn leaves_the_terminal(error: &RemoteError) -> bool {
+    matches!(error, RemoteError::Failed(_) | RemoteError::NoLongerNative { .. } | RemoteError::AuthFailed { asked: false, .. })
+}
 
 impl Focusable for ConnectDialog {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -568,17 +764,12 @@ impl ConnectDialog {
                     .type_style(Type::Small)
                     .text_color(theme.muted)
                     // What Install Shelbi or Update Shelbi does, beside it.
-                    .child(flow.offers_setup().map_or_else(|| copy::HOST_HINT.to_string(), |kind| kind.note(flow.host()))),
+                    .child(match (flow.offers_setup(), flow.approval()) {
+                        (Some(kind), _) => kind.note(flow.host()),
+                        (None, Some(_)) => copy::APPROVAL_HINT.to_string(),
+                        (None, None) => copy::HOST_HINT.to_string(),
+                    }),
             );
-        let find = action(
-            "connect-find",
-            flow.primary_label(),
-            self.primary_enabled(),
-            flow.busy() == Some(Busy::Finding),
-            theme,
-        )
-        .aria_keyshortcuts("Return")
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.primary(None, window, cx)));
         div()
             .flex()
             .flex_col()
@@ -587,7 +778,7 @@ impl ConnectDialog {
             .child(heading(flow.intro(), theme))
             .child(details)
             .child(div().flex_1().min_h(px(12.0)))
-            .child(self.footer(find, theme, cx))
+            .child(self.footer(theme, cx))
     }
 
     fn render_choose(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -653,21 +844,19 @@ impl ConnectDialog {
             .max_h(px(VISIBLE_ROWS * 64.0))
             .overflow_y_scroll()
             .children(rows);
-        let connect = action(
-            "connect-connect",
-            flow.primary_label(),
-            self.primary_enabled(),
-            matches!(flow.busy(), Some(Busy::Connecting | Busy::Starting)),
-            theme,
-        )
-        .aria_keyshortcuts("Return")
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.primary(None, window, cx)));
         div()
             .flex()
             .flex_col()
             .gap(px(GAP))
             .size_full()
             .child(heading(flow.intro(), theme))
+            .children(flow.one_at_a_time().map(|why| {
+                div()
+                    .debug_selector(|| "connect-one-at-a-time".into())
+                    .type_style(Type::Small)
+                    .text_color(theme.muted)
+                    .child(why.to_string())
+            }))
             .child(connected)
             .child(
                 div()
@@ -686,7 +875,7 @@ impl ConnectDialog {
                     })),
             )
             .child(div().flex_1().min_h(px(12.0)))
-            .child(self.footer(connect, theme, cx))
+            .child(self.footer(theme, cx))
     }
 
     /// The checklist of the setup running, and its buttons.
@@ -713,7 +902,11 @@ impl ConnectDialog {
     }
 
     /// Cancel and the screen's primary button, at the right.
-    fn footer(&self, primary: Stateful<Div>, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn footer(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let busy = self.flow.busy().is_some();
+        let primary = action("connect-connect", self.flow.primary_label(), self.primary_enabled(), busy, theme)
+            .aria_keyshortcuts("Return")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.primary(None, window, cx)));
         let cancel = style::button("connect-cancel", copy::CANCEL_LABEL, ButtonKind::Secondary, ButtonSize::Base, false, theme)
             .role(Role::Button)
             .aria_label(copy::CANCEL_LABEL)
@@ -784,14 +977,57 @@ impl Render for ConnectDialog {
     }
 }
 
-/// The [`LaunchServices`] a test runs the dialog against.
 #[cfg(test)]
-pub fn test_services(
-    remote: impl Into<std::sync::Arc<shelbi_app::launch::FakeRemote>>,
-    recents: shelbi_app::launch::RecentRemotes,
-) -> LaunchServices {
-    LaunchServices {
-        remote: remote.into(),
-        recents,
+pub use fixture::{test_links, test_services};
+
+#[cfg(test)]
+mod fixture {
+    use std::sync::Arc;
+
+    use shelbi_app::launch::{FakeRemote, HostLink, RecentRemotes};
+    use shelbi_app::source::remote::RelayLink;
+    use shelbi_client::{ClientError, QueryStream, RelayStream};
+    use shelbi_proto::{RelayService, RelaySession};
+
+    use super::LaunchServices;
+    use crate::views::remote_session::HostLinks;
+
+    /// The [`LaunchServices`] a test runs the dialog against.
+    pub fn test_services(remote: impl Into<Arc<FakeRemote>>, recents: RecentRemotes) -> LaunchServices {
+        LaunchServices { remote: remote.into(), recents }
+    }
+
+    /// Links that come up on every host its connector lets through, and serve
+    /// nothing.
+    pub fn test_links() -> HostLinks {
+        HostLinks(Arc::new(|host: &str| {
+            Arc::new(HostLink::new(host, |host| Ok(Arc::new(Up(host.to_string())) as Arc<dyn RelayLink>)))
+        }))
+    }
+
+    struct Up(String);
+
+    impl RelayLink for Up {
+        fn host(&self) -> &str {
+            &self.0
+        }
+        fn is_reachable(&self) -> bool {
+            true
+        }
+        fn silent_for(&self) -> Option<std::time::Duration> {
+            Some(std::time::Duration::ZERO)
+        }
+        fn open_query(&self) -> Result<QueryStream, ClientError> {
+            Err(ClientError::RelayUnreachable)
+        }
+        fn open_service(&self, _: RelayService) -> Result<RelayStream, ClientError> {
+            Err(ClientError::RelayUnreachable)
+        }
+        fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
+            Err(ClientError::RelayUnreachable)
+        }
+        fn open_session(&self, _: &str) -> Result<RelayStream, ClientError> {
+            Err(ClientError::RelayUnreachable)
+        }
     }
 }
