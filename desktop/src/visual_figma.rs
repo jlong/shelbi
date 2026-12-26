@@ -7931,7 +7931,7 @@ impl Run {
     /// `SHELBI_VISUAL_ONLY=card-slide` renders just these.
     fn card_slide(&mut self, orch: &View) {
         use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
-        const AT: [u64; 8] = [0, 48, 96, 144, 192, 240, 288, 400];
+        const AT: [u64; 8] = [0, 24, 48, 72, 96, 120, 144, 200];
         type Move<'a> = (&'a str, &'a dyn Fn(&mut ShelbiWindow, &mut gpui::Window, &mut gpui::Context<ShelbiWindow>));
         let handle = self.open();
         self.click(handle, orch.clone());

@@ -13,7 +13,8 @@
 //!   the longer it takes, as a thing pushed by a steady force does
 //!   ([`slide_time`], [`slide_spring`]). Nothing below travels, so it keeps
 //!   one time. The window's card ([`super::card`]) slides so between its
-//!   regions when the keyboard moves.
+//!   regions when the keyboard moves, in half the time: its regions are big
+//!   and far apart ([`SlideTrack::shared_taking`]).
 //! - Clickable things fade their fill on hover and press ([`fill_layer`])
 //!   instead of switching it, over about 200ms (Taskpage's
 //!   `transition-colors`).
@@ -68,7 +69,9 @@ const SLIDE_MIN: f32 = 0.166;
 /// enough to see it travel, short of waiting for it.
 const SLIDE_MAX: f32 = 0.48;
 /// The most of a slide's time one frame plays where the slide is paced
-/// ([`SlideTrack::pace`]): a frame and a half at 60Hz.
+/// ([`SlideTrack::pace`]): a frame and a half at 60Hz, so frames on time
+/// never hold one up. It is the same for a quicker track, whose frames are no
+/// closer together.
 const SLIDE_STEP: Duration = Duration::from_millis(25);
 /// Between two frames this far apart nobody was watching (the window was
 /// hidden): the slide is over, not held up.
@@ -164,8 +167,11 @@ pub fn sync_reduce_motion(cx: &mut App) {
 /// moves to another measured row, and [`SlideTrack::frame`] gives the
 /// floating chip's bounds each frame until it settles. Rows report their
 /// bounds through [`probe`], the layer its origin through [`origin_probe`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SlideTrack {
+    /// How much of [`slide_time`] its slides take: 1, but where they are
+    /// quicker ([`Self::shared_taking`]).
+    share: f32,
     /// Each row's bounds in window coordinates, from the last frame it
     /// painted in.
     measured: HashMap<SharedString, Bounds<Pixels>>,
@@ -190,9 +196,27 @@ struct Slide {
 
 pub type SharedTrack = Rc<RefCell<SlideTrack>>;
 
+impl Default for SlideTrack {
+    fn default() -> Self {
+        Self {
+            share: 1.0,
+            measured: HashMap::new(),
+            origin: None,
+            target: None,
+            motion: None,
+        }
+    }
+}
+
 impl SlideTrack {
     pub fn shared() -> SharedTrack {
         Rc::new(RefCell::new(Self::default()))
+    }
+
+    /// A track whose slides take `share` of the time others do at every
+    /// distance: the same motion, played faster.
+    pub fn shared_taking(share: f32) -> SharedTrack {
+        Rc::new(RefCell::new(Self { share, ..Self::default() }))
     }
 
     /// Point the chip at `key` (`None`: no row is selected). When it moves
@@ -220,7 +244,7 @@ impl SlideTrack {
                 start: now,
                 paced_at: now,
                 from,
-                spring: slide_spring(from, to),
+                spring: slide_spring(from, to, self.share),
                 moved: false,
             }),
             _ => None,
@@ -243,7 +267,7 @@ impl SlideTrack {
         // tab left): the distance is the one to where it is by then. No
         // spring has moved it yet, so changing it can't show.
         if !motion.moved {
-            motion.spring = slide_spring(motion.from, target);
+            motion.spring = slide_spring(motion.from, target, self.share);
             motion.moved = now > motion.start;
             self.motion = Some(motion);
         }
@@ -346,6 +370,16 @@ fn slide_time(distance: f32) -> f32 {
     (0.105 + 0.0101 * distance.sqrt()).clamp(SLIDE_MIN, SLIDE_MAX)
 }
 
+/// How long a slide from `from` to `to` takes to arrive on a track of the
+/// usual pace, for a test of a view's.
+#[cfg(test)]
+pub fn arrival(from: Bounds<Pixels>, to: Bounds<Pixels>) -> Duration {
+    let gap = |a: Pixels, b: Pixels, c: Pixels, d: Pixels| (a - b).abs().max((c - d).abs()).as_f32();
+    let across = gap(from.left(), to.left(), from.right(), to.right());
+    let down = gap(from.top(), to.top(), from.bottom(), to.bottom());
+    Duration::from_secs_f32(slide_time(across.hypot(down)))
+}
+
 /// The spring that takes a shape in the state `from` (x, y, width, height)
 /// to `to`: one for all four, so that it arrives as one piece.
 ///
@@ -353,13 +387,13 @@ fn slide_time(distance: f32) -> f32 {
 /// place. A shape that grows without moving has corners that travel, so
 /// growing counts as moving does.
 ///
-/// The spring's frequency is the one that gets there in [`slide_time`] from
-/// rest. One already under way keeps its speed, and gets there sooner or
+/// The spring's frequency is the one that gets there in `share` of
+/// [`slide_time`] from rest. One already under way keeps its speed, and gets there sooner or
 /// later for it. If any edge would pass its place by more than
 /// [`SLIDE_OVERSHOOT`], the spring is damped harder; if that isn't enough
 /// (it comes in fast at a target close by), it is made stiffer, to brake in
 /// the room there is.
-fn slide_spring(from: [SpringState; 4], to: [f32; 4]) -> SpringConfig {
+fn slide_spring(from: [SpringState; 4], to: [f32; 4], share: f32) -> SpringConfig {
     // The left, top, right and bottom edges, each from its place.
     let [x, y, w, h] = [0, 1, 2, 3].map(|i| SpringState {
         position: from[i].position - to[i],
@@ -373,7 +407,7 @@ fn slide_spring(from: [SpringState; 4], to: [f32; 4]) -> SpringConfig {
     let gap = |a: SpringState, b: SpringState| a.position.abs().max(b.position.abs());
     let distance = gap(edges[0], edges[2]).hypot(gap(edges[1], edges[3]));
 
-    let (mut damping, mut time) = (SLIDE_DAMPING, slide_time(distance));
+    let (mut damping, mut time) = (SLIDE_DAMPING, share * slide_time(distance));
     loop {
         let spring = spring_arriving_in(time, damping);
         if edges.iter().all(|edge| overshoot(spring, *edge) <= SLIDE_OVERSHOOT) {
@@ -890,7 +924,12 @@ mod tests {
 
     /// A slide from `from` to `to`, about to start at `t0`.
     fn slide(from: Bounds<Pixels>, to: Bounds<Pixels>, t0: Instant) -> SlideTrack {
-        let mut t = track();
+        slide_taking(1.0, from, to, t0)
+    }
+
+    /// The same on a track that takes `share` of the time.
+    fn slide_taking(share: f32, from: Bounds<Pixels>, to: Bounds<Pixels>, t0: Instant) -> SlideTrack {
+        let mut t = SlideTrack { share, ..track() };
         t.measure("from".into(), from);
         t.measure("to".into(), to);
         t.select(Some("from".into()), t0, || false);
@@ -910,8 +949,13 @@ mod tests {
     /// A slide of a tab-sized pill `distance` to the right, from rest: when
     /// it arrives and settles (ms), and how far past it goes.
     fn measured(distance: f32) -> (usize, usize, f32) {
+        measured_taking(1.0, distance)
+    }
+
+    /// The same on a track that takes `share` of the time.
+    fn measured_taking(share: f32, distance: f32) -> (usize, usize, f32) {
         let t0 = Instant::now();
-        let mut t = slide(shape(0.0, 0.0, 120.0, 28.0), shape(distance, 0.0, 120.0, 28.0), t0);
+        let mut t = slide_taking(share, shape(0.0, 0.0, 120.0, 28.0), shape(distance, 0.0, 120.0, 28.0), t0);
         let xs: Vec<f32> = play(&mut t, t0).iter().map(|e| e[0]).collect();
         let arrives = xs.iter().position(|x| *x >= distance).expect("arrives");
         let peak = xs.iter().fold(0.0f32, |a, b| a.max(*b));
@@ -938,6 +982,73 @@ mod tests {
             let (arrives, settles, _) = measured(distance);
             assert!((478..=482).contains(&arrives), "{distance}pt: {arrives}ms");
             assert!(settles < 850, "{distance}pt settles in {settles}ms");
+        }
+    }
+
+    #[test]
+    fn the_cards_slide_takes_half_the_time_at_every_distance() {
+        use crate::theme::card::SLIDE_SHARE;
+        let mut last = 0;
+        // The shortest, near, middle, far and the longest.
+        for (distance, about) in [(20.0, 83), (300.0, 140), (600.0, 175), (1200.0, 228), (1500.0, 240), (6000.0, 240)] {
+            let (arrives, settles, past) = measured_taking(SLIDE_SHARE, distance);
+            let (others, others_settle, _) = measured(distance);
+            println!("{distance:>5}pt: arrives {arrives}ms, settles {settles}ms, {past:.1}pt past; others {others}ms");
+            assert!(arrives.abs_diff(about) <= 4, "{distance}pt arrives in {arrives}ms, not about {about}");
+            assert!((arrives * 2).abs_diff(others) <= 2, "{distance}pt: {arrives}ms, half of {others}ms");
+            assert!((settles * 2).abs_diff(others_settle) <= 2, "{distance}pt settles in {settles}ms, others in {others_settle}ms");
+            assert!(past <= SLIDE_OVERSHOOT + 0.05, "{distance}pt: {past}pt past");
+            assert!(arrives >= last, "{distance}pt: farther is no quicker");
+            last = arrives;
+        }
+    }
+
+    /// Turned to another region on the way it is still the same motion at
+    /// twice the speed: the place, the bounce and what the turn does.
+    #[test]
+    fn a_quicker_track_plays_the_same_motion_faster() {
+        let region = |x: f32, w: f32| shape(x, 60.0, w, 900.0);
+        for turn_at in [20u32, 60, 110, 180, 235] {
+            for next in [region(0.0, 280.0), region(700.0, 500.0), region(1300.0, 290.0)] {
+                let t0 = Instant::now();
+                let run = |share: f32, each: Duration| {
+                    let mut t = slide_taking(share, region(0.0, 280.0), region(900.0, 690.0), t0);
+                    t.measure("next".into(), next);
+                    let mut places = Vec::new();
+                    for step in 0..500 {
+                        let now = t0 + each * step;
+                        if step == turn_at {
+                            t.select(Some("next".into()), now, || false);
+                        }
+                        places.extend(t.frame(now).map(|b| (step, rect(b))));
+                    }
+                    places
+                };
+                let (quick, plain) = (run(0.5, MS), run(1.0, MS * 2));
+                assert!(quick.len().abs_diff(plain.len()) <= 1, "{} and {} steps", quick.len(), plain.len());
+                for ((step, a), (_, b)) in quick.iter().zip(&plain) {
+                    assert!((0..4).all(|i| (a[i] - b[i]).abs() < 0.1), "turned at {turn_at}, step {step}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    /// Frames at 60Hz, a few milliseconds early or late, don't stretch even
+    /// the shortest of the card's slides.
+    #[test]
+    fn frames_on_time_never_hold_a_slide_up() {
+        for distance in [20.0, 300.0, 1200.0] {
+            let t0 = Instant::now();
+            let to = shape(distance, 0.0, 120.0, 28.0);
+            let new = || slide_taking(crate::theme::card::SLIDE_SHARE, shape(0.0, 0.0, 120.0, 28.0), to, t0);
+            let (mut paced, mut free) = (new(), new());
+            let mut now = t0;
+            for early_or_late in [0u64, 4, 0, 8, 3, 5].iter().cycle().take(60) {
+                paced.pace(now);
+                assert_eq!(paced.frame(now), free.frame(now), "{distance}pt, {:?} in", now - t0);
+                now += Duration::from_micros(12_667 + early_or_late * 1000);
+            }
+            assert!(!paced.is_sliding(), "{distance}pt landed");
         }
     }
 
@@ -1276,7 +1387,11 @@ mod pointer_tests {
         let (top, tall, main) = (bar + TOP, h - bar - TOP - EDGE, 280.0 + EDGE + GAP);
         let half = (w - main - EDGE - GAP) / 2.0;
         let short = (tall - GAP) / 2.0;
-        let mut t = SlideTrack { origin: Some(gpui::point(px(0.0), px(0.0))), ..Default::default() };
+        let mut t = SlideTrack {
+            share: crate::theme::card::SLIDE_SHARE,
+            origin: Some(gpui::point(px(0.0), px(0.0))),
+            ..Default::default()
+        };
         t.measure("a".into(), place(EDGE, top, 280.0, tall));
         t.measure("b".into(), place(main, top, half, tall));
         t.measure("c".into(), place(main + half + GAP, top, half, short));

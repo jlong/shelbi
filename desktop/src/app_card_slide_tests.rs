@@ -27,6 +27,9 @@ struct Rig<'a> {
     now: Rc<Cell<Instant>>,
 }
 
+/// A change of focus, and what it is called or goes to.
+type Move = (&'static str, fn(&mut Rig));
+
 impl<'a> Rig<'a> {
     /// A window with one pane, the main area focused.
     fn open(cx: &'a mut TestAppContext) -> Rig<'a> {
@@ -218,6 +221,93 @@ fn it_slides_between_the_sidebar_and_the_main_area_on_every_page(cx: &mut TestAp
         r.focus(false);
         r.slides(nav, "main-area", &why);
     }
+}
+
+/// The card's own time, half of what a tab's pill or the sidebar's chip takes
+/// over the same way (`the_pill_takes_longer_to_a_farther_tab`,
+/// `the_nav_chip_takes_longer_to_a_farther_row`).
+#[gpui::test]
+fn it_arrives_in_half_the_time_of_other_slides(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let moves: [Move; 3] = [
+        ("pane-main", |r| r.command(PaneCommand::Focus(Direction::Left))),
+        ("leading-column", |r| r.focus(true)),
+        (shell, |r| {
+            update(r.cx, r.h, |w, window, cx| {
+                w.focus_main(window, cx);
+                w.run_pane_command(PaneCommand::Focus(Direction::Right), window, cx);
+            });
+            r.draw();
+        }),
+    ];
+    for (to, go) in moves {
+        let (from, start, region) = (r.card(), r.now.get(), r.at(to));
+        go(&mut r);
+        assert!(r.sliding(), "{to}");
+        // The edge with the farthest to go says when it is there.
+        let left = (region.left() - from.left()).abs() > (region.right() - from.right()).abs();
+        let edge = |b: Bounds<Pixels>| if left { b.left() } else { b.right() };
+        let ahead = edge(region) > edge(from);
+        loop {
+            let at = edge(r.card());
+            if if ahead { at >= edge(region) } else { at <= edge(region) } {
+                break;
+            }
+            r.now.set(r.now.get() + Duration::from_millis(2));
+            r.draw();
+        }
+        let took = r.now.get() - start;
+        let others = crate::theme::motion::arrival(from, region);
+        println!("{to}: {}ms, others {}ms", took.as_millis(), others.as_millis());
+        assert!(took.abs_diff(others / 2) <= Duration::from_millis(3), "{to}: {took:?}, others {others:?}");
+        assert!(took <= Duration::from_millis(242), "{to}: {took:?}");
+        r.land();
+    }
+}
+
+/// The regions' colors and a terminal's go by where the card is in the same
+/// frame, at whatever pace it moves.
+#[gpui::test]
+fn colors_keep_in_step_with_the_card(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let key = {
+        let id = focused(r.cx, r.h);
+        read(r.cx, r.h, move |w, _| w.shown_panes().expect("a split").region(&id))
+    };
+    let regions = [("pane-main", gpui::SharedString::from(card::MAIN)), (shell, key)].map(|(s, key)| (r.at(s), key));
+    let surfaces = |r: &mut Rig| {
+        let now = r.now.get();
+        read(r.cx, r.h, move |w, _| w.drawn_surfaces(now))
+    };
+    let app = *surfaces(&mut r).app();
+    let resting = *surfaces(&mut r).between_panes();
+    assert!(app.terminal != resting.terminal, "a terminal's colors differ on the card");
+    r.command(PaneCommand::Focus(Direction::Left));
+    let mut changes = [0, 0];
+    let mut last = [None, None];
+    while r.sliding() {
+        let (card, drawn) = (r.card(), surfaces(&mut r));
+        for (ix, (region, key)) in regions.iter().enumerate() {
+            let under = region.intersect(&card).size;
+            let covered = (under.width.max(px(0.0)) / region.size.width) * (under.height.max(px(0.0)) / region.size.height);
+            let theme = drawn.pane(key, ix == 0);
+            let want = crate::theme::motion::mix(resting.canvas, app.canvas, covered);
+            assert!(painted::same(theme.canvas, want), "{key}, {covered:.2} covered: {:?}, not {want:?}", theme.canvas);
+            // Clear of the very middle, where a rounding decides.
+            if (covered - 0.5).abs() > 0.01 {
+                let on = theme.terminal == app.terminal;
+                assert!(on || theme.terminal == resting.terminal);
+                assert_eq!(on, covered > 0.5, "{key}: a terminal's change half way, {covered:.2} covered");
+                changes[ix] += usize::from(last[ix].is_some_and(|was| was != on));
+                last[ix] = Some(on);
+            }
+        }
+        r.now.set(r.now.get() + Duration::from_millis(4));
+        r.draw();
+    }
+    assert_eq!(changes, [1, 1], "once each");
+    let drawn = surfaces(&mut r);
+    assert!(drawn.pane(card::MAIN, true) == app && drawn.pane(&regions[1].1, false) == resting, "landed with it");
 }
 
 #[gpui::test]
@@ -462,7 +552,6 @@ fn every_frame_shows_one_whole_card_and_nothing_else_changing(cx: &mut TestAppCo
         Theme::resolve_in(None, light, 50, WindowAppearance::Light),
         Theme::resolve_in(None, dark, 0, WindowAppearance::Dark).with_opacity(0.7),
     ];
-    type Move = (&'static str, fn(&mut Rig));
     let moves: [Move; 4] = [
         ("to the main pane", |r| r.command(PaneCommand::Focus(Direction::Left))),
         ("to the sidebar", |r| r.focus(true)),

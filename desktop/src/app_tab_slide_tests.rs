@@ -112,9 +112,11 @@ fn the_pill_takes_longer_to_a_farther_tab(cx: &mut TestAppContext) {
     let mut b = Bar::open(cx, "alpha", &["alpha", "beta", "gamma"]);
     // How long it takes to reach `tab`, and how far that is.
     let mut slide = |id: &str, tab: &'static str| {
-        let (from, to) = (b.now.get(), b.bounds(tab).left());
+        let (from, end) = (b.now.get(), b.bounds(tab));
+        let to = end.left();
         b.switch(id);
-        let distance = (to - b.pill().expect("slides").left()).as_f32();
+        let start = b.pill().expect("slides");
+        let distance = (to - start.left()).as_f32();
         while b.pill().is_some_and(|pill| pill.left() < to) {
             b.now.set(b.now.get() + Duration::from_millis(4));
             draw(b.cx, b.h);
@@ -124,6 +126,9 @@ fn the_pill_takes_longer_to_a_farther_tab(cx: &mut TestAppContext) {
         b.switch("alpha");
         b.land();
         println!("{id}: {distance:.0}pt in {}ms", took.as_millis());
+        // The usual pace, not the card's.
+        let usual = crate::theme::motion::arrival(start, end);
+        assert!(took.abs_diff(usual) <= Duration::from_millis(6), "{id}: {took:?}, not {usual:?}");
         (distance, took)
     };
     let (near, soon) = slide("beta", "tab-pill-beta");

@@ -92,8 +92,8 @@ with one pane, `2980:34541` and `2980:34799` with two):
   and no content. Regions sit 8pt from the window's left, right and bottom
   edges, 4pt under the title bar and 8pt from each other
   (`card::EDGE`, `TOP`, `GAP`).
-- **It slides** to the region the focus goes to, on the spring of the tabs'
-  pill and the sidebar's chip; see "The card's slide" below.
+- **It slides** to the region the focus goes to, as the tabs' pill and the
+  sidebar's chip do but twice as fast; see "The card's slide" below.
 - **Resizing**: the whole 8pt gap beside the nav, or between two panes,
   takes the drag. A 2pt line in `icon` shows in its middle meanwhile.
 - **Its corners** are drawn, not clipped: gpui clips to rectangles.
@@ -128,6 +128,14 @@ at once, and no content moves and no terminal is resized.
   card starts as the pane it was split from and draws in to the new one; a
   closed pane's card grows over the pane that takes its place. A change on
   the way turns it from where it is.
+- **It takes half the time** another slide of its length does
+  (`card::SLIDE_SHARE` of `slide_time`, see Motion): it arrives in 140ms over
+  300px, 175ms over 600px and 228ms over 1200px, never sooner than 83ms or
+  later than 240ms. Regions are big and far apart, so at the others' pace
+  nearly every slide would be a long one. It is the same motion played
+  faster: the same small overshoot, and a turn on the way keeps its place and
+  speed. The regions' colors and a terminal's go by where the card is, so
+  they keep up with it.
 - **It is in place at once** when the regions themselves changed or are
   moving: the first frame, another tab, page or Settings page, a machine
   screen, the window or a divider or the nav's edge being resized, the nav
@@ -457,6 +465,10 @@ tiles follow the galleries.
   mid-slide starts from where the chip is, with its velocity, and takes the
   time of the distance left. Every `SlideTrack` does this by itself: no
   caller passes a duration.
+- **The window's card** slides the same way in half those times, at both
+  limits too (83ms and 240ms): its track is made with
+  `SlideTrack::shared_taking(card::SLIDE_SHARE)`, and every other one with
+  `SlideTrack::shared()`. See "The card's slide".
 - **Hover and press** fade a control's fill over about 200ms (a critically
   damped spring, no overshoot).
 - **Switches** (`controls::switch` and `controls::settings_switch`, so every
