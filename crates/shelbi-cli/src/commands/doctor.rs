@@ -190,6 +190,9 @@ fn board_rules_lines(project: &str, cfg: &shelbi_core::IssueTrackerConfig, now: 
         for notice in &index.rule_notices {
             out.push(format!("  ⚠ {}", notice.describe()));
         }
+        for (id, numbers) in &index.shared_ids {
+            out.push(format!("  ⚠ {}", shelbi_state::board_index::shared_id_text(id, numbers)));
+        }
     }
     let names = shelbi_core::matching::rule_names(&rules);
     if !names.is_empty() {

@@ -694,6 +694,9 @@ struct Membership {
     /// The read strategy, when this publish changed it (repo scan to search
     /// or back): one `board-strategy` line.
     strategy_change: Option<shelbi_state::board_rules::StrategyRead>,
+    /// Ids this publish found on several open issues, that the last one didn't
+    /// (or found on others): one `board shared-id` line each.
+    shared: Vec<(String, Vec<i64>)>,
 }
 
 /// Stamp the rules' outcome on the index being published, and work out who
@@ -766,7 +769,15 @@ fn stamp_rules(
     let before = fresh.and_then(|f| f.read_strategy.as_ref()).map(|s| s.strategy).unwrap_or_default();
     let strategy_change = rules.strategy.clone().filter(|s| s.strategy != before);
     index.read_strategy = rules.strategy.clone();
-    Membership { active: rules.active, joined, left, strategy_change }
+    index.shared_ids = rules.shared_ids.clone();
+    let known = fresh.map(|f| &f.shared_ids);
+    let shared = rules
+        .shared_ids
+        .iter()
+        .filter(|(id, numbers)| known.and_then(|k| k.get(*id)) != Some(*numbers))
+        .map(|(id, numbers)| (id.clone(), numbers.clone()))
+        .collect();
+    Membership { active: rules.active, joined, left, strategy_change, shared }
 }
 
 /// Write the join/leave lines for one publish: per issue between publishes
@@ -777,6 +788,18 @@ fn emit_membership(project: &str, events: MembershipEvents, membership: &Members
         let line = board_strategy_line(project, strategy);
         if let Err(e) = shelbi_state::append_external_event(&line) {
             tracing::debug!(project, error = %e, "shelbi daemon: failed to append a board-strategy event");
+        }
+    }
+    for (id, numbers) in &membership.shared {
+        let refs: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+        let note = board_index::shared_id_text(id, numbers);
+        let line = format!(
+            "project={project} board shared-id id={id} issues={} note={}",
+            refs.join(","),
+            shelbi_state::quote_event_text(&note, 400)
+        );
+        if let Err(e) = shelbi_state::append_external_event(&line) {
+            tracing::debug!(project, error = %e, "shelbi daemon: failed to append a shared-id event");
         }
     }
     if !membership.active {

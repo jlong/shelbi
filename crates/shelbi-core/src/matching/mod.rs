@@ -590,7 +590,8 @@ pub struct IssueFacts {
     pub priority: Option<Priority>,
     #[serde(default)]
     pub cycle: Option<CycleFact>,
-    /// The issue was made in the tracker and carries no Shelbi metadata. Not
+    /// The issue was made in the tracker and carries no Shelbi metadata (on
+    /// GitHub: its labels don't say it is Shelbi's, whatever its text has). Not
     /// something a condition tests: a rule's `workflow` applies only to these
     /// (plan D6). Off when unknown, so a rule never overrides a workflow it
     /// can't see.

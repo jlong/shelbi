@@ -63,10 +63,12 @@
 //! * **id** — the `shelbi:id/<slug>` label (the round-trip anchor). GitHub
 //!   caps a label at 50 chars, so an id whose label would overflow is anchored
 //!   under a truncated `shelbi:id/<slug>-<hash8>` label and carries its full id
-//!   in the metadata block; the read path prefers that block, falling back to
-//!   the label, then the issue number for an un-migrated issue. Because the
-//!   label stays a deterministic function of the id, `get(id)` still resolves
-//!   with a single server-side `labels=` query.
+//!   in the metadata block. The label decides: the block's id counts only when
+//!   it shortens to a label the issue has, and an issue without a matching label
+//!   goes by its number, whatever its text says. Because the label stays a
+//!   deterministic function of the id, `get(id)` still resolves with a single
+//!   server-side `labels=` query. When two open issues have one id, neither is
+//!   on the board: the index names both and every lookup of the id is refused.
 //! * **status** — the `shelbi:status/<id>` label. GitHub's `state` and the
 //!   label must agree on terminality, in both directions. A *closed* issue
 //!   always maps to a terminal status (`done`, or `canceled` when GitHub's
@@ -81,7 +83,9 @@
 //!   `prefers_machine` / `priority` / `zen` / `launch`) — parsed from the fenced
 //!   `<!-- shelbi:begin -->` … `<!-- shelbi:end -->` YAML block in the issue
 //!   body. The block is stripped from [`IssueFile::body`] so the human prose and
-//!   the shelbi metadata never clobber each other.
+//!   the shelbi metadata never clobber each other. It counts only on an issue
+//!   with an id label, so the first write of settings to an issue made on GitHub
+//!   labels it `shelbi:id/<number>` in the same request.
 //! * **assignment** (`assigned_to`) — never read from GitHub. The raw mapping
 //!   ([`GhIssue::into_issue_file`]) always yields `None`; the [`IssueStore`]
 //!   read methods then fold in the local assignment overlay (see above), so a
@@ -135,6 +139,9 @@ const GH_REST_API_VERSION_HEADER: &str = "X-GitHub-Api-Version: 2022-11-28";
 const META_BEGIN: &str = "<!-- shelbi:begin -->";
 /// Closing marker of the fenced shelbi-metadata block in an issue body.
 const META_END: &str = "<!-- shelbi:end -->";
+/// What the opening marker becomes when a block that was not in use is kept as
+/// text ([`retire_meta_blocks`]).
+const META_RETIRED: &str = "<!-- shelbi:unused -->";
 /// Prefix of the hidden per-comment marker shelbi appends to a comment it posts
 /// (`<!-- shelbi:comment/<16 hex> -->`), following the same `<!-- shelbi:... -->`
 /// convention as [`META_BEGIN`] / [`META_END`]. It lets a lost-response create
@@ -620,15 +627,23 @@ impl GitHubStore {
         // Fold the local assignment overlay onto every issue in one read, rather
         // than statting a marker file per card.
         let assignments = crate::task_assignments(&self.project)?;
-        let mut out: Vec<IssueFile> = issues
+        let mut rows: Vec<(i64, IssueFile)> = issues
             .into_iter()
             .filter(|gh| !gh.is_pull_request())
             .map(|gh| {
+                let number = gh.number;
                 let mut tf = self.to_issue_file(gh);
                 tf.task.assigned_to = assignments.get(&tf.task.id).cloned();
-                tf
+                (number, tf)
             })
             .collect();
+        if state == "open" {
+            // As on the published board: an id two open issues have names
+            // neither, so neither is a card to reorder or start.
+            let shared = crate::board_rules::shared_ids(rows.iter().map(|(n, tf)| (tf.task.id.as_str(), *n)));
+            rows.retain(|(_, tf)| !shared.contains_key(&tf.task.id));
+        }
+        let mut out: Vec<IssueFile> = rows.into_iter().map(|(_, tf)| tf).collect();
         sort_board(&mut out);
         Ok(out)
     }
@@ -906,7 +921,7 @@ impl IssueStore for GitHubStore {
             IssueOrPr::Missing => WhySubject::Missing,
             IssueOrPr::PullRequest => WhySubject::PullRequest,
             IssueOrPr::Issue(node) => {
-                let gh = node.into_gh_issue();
+                let gh = self.gh_issue_hydrating_labels(*node)?;
                 let closed = gh.is_closed();
                 let mut row = self.scan_row(gh);
                 row.issue.task.assigned_to = crate::get_task_assignment(&self.project, &row.issue.task.id)?;
@@ -1030,6 +1045,7 @@ impl IssueStore for GitHubStore {
 
     fn get(&self, id: &str) -> Result<Option<IssueFile>> {
         shelbi_core::validate_task_id(id)?;
+        self.refuse_shared_id(id)?;
         // The fresh single-issue path (`Plans/github-issue-caching-and-rate-limits.md`
         // §3). Resolve the id to a GitHub `number` — from the process-local cache,
         // then the published index's id→number map — and fetch that one issue
@@ -1369,8 +1385,8 @@ impl IssueStore for GitHubStore {
     }
 
     fn is_native_id(&self, id: &str) -> bool {
-        // An issue with no Shelbi metadata and no `shelbi:id/*` label reads as
-        // its bare number.
+        // An issue with no matching `shelbi:id/*` label reads as its bare
+        // number.
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
     }
 
@@ -1584,6 +1600,9 @@ impl IssueStore for GitHubStore {
         // ownership scans. Apply it first so an `assigned_to`-only update still
         // lands (it just touches nothing on the remote).
         if let Some(assigned_to) = &fields.assigned_to {
+            if assigned_to.is_some() {
+                self.refuse_shared_id(id)?;
+            }
             crate::set_task_assignment(&self.project, id, assigned_to.as_deref())?;
         }
         if fields.branch.is_none()
@@ -1608,8 +1627,7 @@ impl IssueStore for GitHubStore {
         let Some(gh) = self.get_raw(id)? else {
             return Err(Error::Other(format!("issue `{id}` not found in {}", self.repo)));
         };
-        let body_raw = gh.body.clone().unwrap_or_default();
-        let (mut prose, mut meta) = split_shelbi_meta_for_write(id, &body_raw)?;
+        let (mut prose, mut meta) = gh.text_for_write(id)?;
         // The GitHub issue title and the shelbi body prose are stored natively;
         // branch / depends_on / prefers_machine / workflow live in the meta
         // block folded into the issue body. Accumulate a single PATCH.
@@ -1674,20 +1692,15 @@ impl IssueStore for GitHubStore {
             if !sets_workflow {
                 self.keep_rule_workflow(&gh, &mut meta);
             }
-            params.push(("body", build_body(&prose, &meta)));
+            params.extend(self.text_fields(id, &gh, &prose, &meta)?);
         }
         if params.is_empty() {
             return Ok(());
         }
-        let out = self.api_send(
-            "PATCH",
-            &format!("repos/{}/issues/{}", self.repo, gh.number),
-            &params,
-        )?;
         // The PATCH response is the full updated issue — publish it into the
         // render-path caches so the new title/body/fields show before the next
         // daemon tick, sourced from the mutation's own response, not a re-read.
-        let after: GhIssue = parse_json_object(&out)?;
+        let after = self.patch_text(id, &gh, &params)?;
         let mut tf = self.to_issue_file(after);
         tf.task.assigned_to = crate::get_task_assignment(&self.project, &tf.task.id)?;
         self.publish_write(&tf, gh.number);
@@ -1784,17 +1797,11 @@ impl IssueStore for GitHubStore {
                 self.repo
             )));
         };
-        let body_raw = gh.body.clone().unwrap_or_default();
-        let (prose, mut meta) = split_shelbi_meta_for_write(id, &body_raw)?;
+        let (prose, mut meta) = gh.text_for_write(id)?;
         self.keep_rule_workflow(&gh, &mut meta);
         let feedback = crate::format_review_feedback_section(reason, date);
         let new_prose = format!("{}{}", prose, feedback);
-        let body = build_body(&new_prose, &meta);
-        self.api_send(
-            "PATCH",
-            &format!("repos/{}/issues/{}", self.repo, gh.number),
-            &[("body", body)],
-        )?;
+        self.patch_text(id, &gh, &self.text_fields(id, &gh, &new_prose, &meta)?)?;
         // Move to `ready` and clear the owner overlay in one step — the same
         // move-and-unassign the filesystem reject performs. Returns `None` when
         // the card was already in `ready` (the body edit + unassign still land),
@@ -1951,8 +1958,8 @@ impl GitHubStore {
             .unwrap_or_else(|_| DEFAULT_WORKFLOW_NAME.to_string())
     }
 
-    /// The workflow a board rule gives `gh`: only an issue made on GitHub that
-    /// carries no Shelbi metadata takes one (plan D6), and it is the one the
+    /// The workflow a board rule gives `gh`: only an issue without an id label
+    /// takes one ([`GhIssue::is_native`], plan D6), and it is the one the
     /// published board shows. No API call, and nothing read with no rules.
     fn rule_workflow(&self, gh: &GhIssue) -> Option<String> {
         if self.rules.is_empty() || !gh.is_native() {
@@ -2023,7 +2030,7 @@ impl GitHubStore {
     /// the process-local cache or the published index's id→number map is fetched
     /// directly and verified against the request (a stale mapping is dropped and
     /// falls through); an all-digit id is taken as a native GitHub issue number —
-    /// the inverse of [`GhIssue::resolve_id`]'s number-as-id fallback, which is
+    /// the inverse of [`GhIssue::read_text`]'s number-as-id fallback, which is
     /// what makes an un-migrated issue (one carrying no `shelbi:id/*` label)
     /// actionable through every write and comment path; only then does it fall
     /// back to the `shelbi:id/*` label search. A label carried by more than one
@@ -2033,6 +2040,7 @@ impl GitHubStore {
     /// write-through) resolves from the cache and never pays a search.
     fn get_raw(&self, id: &str) -> Result<Option<GhIssue>> {
         shelbi_core::validate_task_id(id)?;
+        self.refuse_shared_id(id)?;
 
         // 1. A number the cache or index already resolved. It is fetched directly
         //    and verified against the request, so a (practically impossible)
@@ -2049,7 +2057,7 @@ impl GitHubStore {
         }
 
         // 2. An all-digit id names a native GitHub issue number, fetched directly
-        //    — the exact inverse of `resolve_id`'s number-as-id fallback. On a
+        //    — the exact inverse of `read_text`'s number-as-id fallback. On a
         //    miss (the number names no issue) fall through to the label search,
         //    which still finds a labeled id that happens to be all digits.
         if id.bytes().all(|b| b.is_ascii_digit()) {
@@ -2061,42 +2069,67 @@ impl GitHubStore {
             }
         }
 
-        // 3. The label search. The list already fetched up to per_page=100
-        //    matches, so counting the non-PR ones costs nothing — and more than
-        //    one means a duplicated identity label, which resolves to a hard
-        //    error (naming the id, repo and conflicting numbers) rather than
-        //    acting on whichever the API listed first.
-        let path = format!("repos/{}/issues", self.repo);
-        let label = format!("labels={}", id_label(id));
-        let issues = self.api_issues(
-            &path,
-            &["-f", "state=all", "-f", &label, "-f", "per_page=100"],
-        )?;
-        let mut numbers: Vec<i64> = issues
-            .iter()
-            .filter(|gh| !gh.is_pull_request())
-            .map(|gh| gh.number)
-            .collect();
-        if numbers.len() > 1 {
-            numbers.sort_unstable();
-            let list = numbers
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(Error::Other(format!(
-                "id `{id}` resolves ambiguously in {}: issues {list} all carry the \
-                 `{}` label — remove the duplicate label so id resolution is \
-                 unambiguous",
-                self.repo,
-                id_label(id),
-            )));
-        }
-        let found = issues.into_iter().find(|gh| !gh.is_pull_request());
+        // 3. The label search.
+        let found = self.labeled_issue(id)?;
         if let Some(gh) = &found {
             self.remember_number(id, gh.number);
         }
         Ok(found)
+    }
+
+    /// The issue whose `shelbi:id/*` label says it is `id`, open or closed, by
+    /// the REST label list. More than one is an error naming them, never
+    /// whichever the API listed first, and so is an issue that has the label
+    /// but whose text names another id: the label is taken, so nothing else may
+    /// be created under it.
+    fn labeled_issue(&self, id: &str) -> Result<Option<GhIssue>> {
+        let path = format!("repos/{}/issues", self.repo);
+        let label = id_label(id);
+        let query = format!("labels={label}");
+        let issues = self.api_issues(&path, &["-f", "state=all", "-f", &query, "-f", "per_page=100"])?;
+        let (mut unmatched, mut found): (Vec<GhIssue>, Vec<GhIssue>) =
+            issues.into_iter().filter(|gh| !gh.is_pull_request()).partition(GhIssue::is_native);
+        if found.len() > 1 {
+            return Err(self.shared_id_error(id, found.iter().map(|gh| gh.number).collect()));
+        }
+        if let (true, Some(gh)) = (found.is_empty(), unmatched.pop()) {
+            return Err(Error::Other(format!(
+                "issue #{n} in {} has the label `{label}`, but the settings in its text name another \
+                 id, so it goes by its number: use `{n}`. To make it `{id}`, take the `id:` line out \
+                 of its text",
+                self.repo,
+                n = gh.number,
+            )));
+        }
+        Ok(found.pop())
+    }
+
+    fn shared_id_error(&self, id: &str, mut numbers: Vec<i64>) -> Error {
+        numbers.sort_unstable();
+        Error::Other(format!("{}: {}", self.repo, crate::board_index::shared_id_text(id, &numbers)))
+    }
+
+    /// Refuse `id` when the last board read found it on more than one open
+    /// issue. No request for any other id. For one of those, the issues are
+    /// read again first, so the id works as soon as the label is fixed.
+    fn refuse_shared_id(&self, id: &str) -> Result<()> {
+        let repo = self.board_repo_identity();
+        let Some(numbers) = crate::issue_rules::published_shared_id(&self.project, &repo, id) else {
+            return Ok(());
+        };
+        let mut having = Vec::new();
+        for (node, number) in self.graphql_issues_by_number(&numbers)? {
+            let gh = self.gh_issue_hydrating_labels(node)?;
+            if !gh.is_closed() && gh.resolved_id() == id {
+                having.push(number);
+            }
+        }
+        match having.as_slice() {
+            [] => self.forget_number(id),
+            [only] => self.remember_number(id, *only),
+            _ => return Err(self.shared_id_error(id, having)),
+        }
+        Ok(())
     }
 
     /// Fetch one issue by number as a raw [`GhIssue`] (the shape `get_raw` and
@@ -2108,7 +2141,9 @@ impl GitHubStore {
         let Some(node) = self.graphql_single_issue(number)? else {
             return Ok(None);
         };
-        let gh = node.into_gh_issue();
+        // Every label, not the first ten: the id label decides the issue's id,
+        // and a write that replaces the label set must keep the rest.
+        let gh = self.gh_issue_hydrating_labels(node)?;
         if gh.is_pull_request() {
             return Ok(None);
         }
@@ -2480,6 +2515,7 @@ impl GitHubStore {
     /// an id the open index doesn't carry). A number learned from the index or
     /// search is remembered so the next resolution is free.
     fn resolve_number(&self, id: &str) -> Result<Option<i64>> {
+        self.refuse_shared_id(id)?;
         if let Some(n) = self.cached_number(id) {
             return Ok(Some(n));
         }
@@ -2759,7 +2795,12 @@ impl GitHubStore {
         let q_arg = format!("q={q}");
         let args: Vec<&str> = vec!["api", "graphql", "-f", &query_arg, "-f", &q_arg];
         let out = (self.graphql)(&args)?;
-        parse_search_number_response(&out)
+        match parse_search_number_response(&out)?.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some(*only)),
+            // Several issues have the label: the list says whose id it is.
+            _ => Ok(self.labeled_issue(id)?.map(|gh| gh.number)),
+        }
     }
 
     /// One page (50, newest-updated first) of the terminal `done`/`canceled`
@@ -3009,26 +3050,64 @@ impl GitHubStore {
         let Some(gh) = self.get_raw(id)? else {
             return Err(Error::Other(format!("issue `{id}` not found in {}", self.repo)));
         };
-        let body_raw = gh.body.clone().unwrap_or_default();
-        let (prose, mut meta) = split_shelbi_meta_for_write(id, &body_raw)?;
+        let (prose, mut meta) = gh.text_for_write(id)?;
         meta.priority = Some(priority);
         self.keep_rule_workflow(&gh, &mut meta);
-        let body = build_body(&prose, &meta);
-        let out = self.api_send(
-            "PATCH",
-            &format!("repos/{}/issues/{}", self.repo, gh.number),
-            &[("body", body)],
-        )?;
+        let after = self.patch_text(id, &gh, &self.text_fields(id, &gh, &prose, &meta)?)?;
         // The PATCH response carries the full updated issue, so the new priority
         // reads back from the metadata block. Publish it into the render-path
         // caches so the reorder shows before the next daemon tick. `set_priority`
         // renumbers a whole column, so one `prio` command can publish several
         // cards — intended.
-        let after: GhIssue = parse_json_object(&out)?;
         let mut tf = self.to_issue_file(after);
         tf.task.assigned_to = crate::get_task_assignment(&self.project, &tf.task.id)?;
         self.publish_write(&tf, gh.number);
         Ok(())
+    }
+
+    /// The PATCH fields that write `prose` and `meta` as `gh`'s text.
+    ///
+    /// Settings count only under a `shelbi:id/*` label, so the first ones
+    /// written to an issue that goes by its number bring the label with them,
+    /// `shelbi:id/<number>`: its id stays what it was. A block already in that
+    /// text was not in use, so it is kept as text ([`retire_meta_blocks`]) and
+    /// none of it carries over.
+    fn text_fields(
+        &self,
+        id: &str,
+        gh: &GhIssue,
+        prose: &str,
+        meta: &ShelbiMeta,
+    ) -> Result<Vec<(&'static str, String)>> {
+        if !gh.is_native() || meta_yaml(meta).is_none() {
+            return Ok(vec![("body", build_body(prose, meta))]);
+        }
+        let prose = retire_meta_blocks(prose).map_err(|detail| malformed_meta(id, detail))?;
+        let label = id_label(&gh.number.to_string());
+        self.create_label(&label)?;
+        let mut fields = vec![("body", build_body(&prose, meta))];
+        let others = gh.labels.iter().filter(|l| !l.name.starts_with(ID_LABEL_PREFIX));
+        fields.extend(others.map(|l| ("labels[]", l.name.clone())));
+        fields.push(("labels[]", label));
+        Ok(fields)
+    }
+
+    /// Send [`GitHubStore::text_fields`] (and any other field) to `gh` and
+    /// return the issue as GitHub now has it. GitHub drops a label the account
+    /// may not add without an error, and settings without one don't count, so
+    /// that is a failed write.
+    fn patch_text(&self, id: &str, gh: &GhIssue, fields: &[(&str, String)]) -> Result<GhIssue> {
+        let out = self.api_send("PATCH", &format!("repos/{}/issues/{}", self.repo, gh.number), fields)?;
+        let after: GhIssue = parse_json_object(&out)?;
+        let sent = fields.iter().find(|(k, v)| *k == "labels[]" && v.starts_with(ID_LABEL_PREFIX));
+        if let Some((_, label)) = sent.filter(|(_, label)| !after.labels.iter().any(|l| l.name == *label)) {
+            return Err(Error::Other(format!(
+                "GitHub didn't add the label `{label}` to issue `{id}` in {}, so its settings can't be \
+                 kept there: the account needs permission to label issues",
+                self.repo
+            )));
+        }
+        Ok(after)
     }
 
     /// The full label set to ensure on first use: the caller's specific labels
@@ -4840,14 +4919,19 @@ impl GitHubStore {
     ) -> Result<BoardRead> {
         let assignments = crate::task_assignments(&self.project)?;
         let res = crate::board_rules::github_resolution(&self.rules, viewer, check, &rows);
+        // An id two open issues have names neither: both stay off the board,
+        // and the index says which they are.
+        let shared = crate::board_rules::shared_ids(rows.iter().map(|r| (r.issue.task.id.as_str(), r.number)));
         let rows = rows
             .into_iter()
+            .filter(|r| !shared.contains_key(&r.issue.task.id))
             .map(|mut r| {
                 r.issue = fold_assignment(r.issue, &assignments);
                 r
             })
             .collect();
-        let out = crate::board_rules::apply_rules(&self.project, &self.rules, &res, rows, previous);
+        let mut out = crate::board_rules::apply_rules(&self.project, &self.rules, &res, rows, previous);
+        out.rules.shared_ids = shared;
         let mut board = out.board;
         sort_board(&mut board);
         Ok(BoardRead {
@@ -5169,8 +5253,10 @@ impl GitHubStore {
             }
             Some(scan) => {
                 let touched = !page.issues.is_empty();
-                let mut by_id: std::collections::HashMap<String, br::ScanRow> =
-                    scan.issues.into_iter().map(|r| (r.issue.task.id.clone(), r)).collect();
+                // By number: two issues can have one id, and an issue's id
+                // changes when its label does.
+                let mut by_number: std::collections::HashMap<i64, br::ScanRow> =
+                    scan.issues.into_iter().map(|r| (r.number, r)).collect();
                 for gh in page.issues {
                     // The scan is the GitHub-*open* set: a closed issue (however
                     // its stale status label reads) leaves it; every other
@@ -5181,12 +5267,12 @@ impl GitHubStore {
                     }
                     let row = self.scan_row(gh);
                     if closed {
-                        by_id.remove(&row.issue.task.id);
+                        by_number.remove(&row.number);
                     } else {
-                        by_id.insert(row.issue.task.id.clone(), row);
+                        by_number.insert(row.number, row);
                     }
                 }
-                (by_id.into_values().collect(), touched, scan.strategy, scan.queries)
+                (by_number.into_values().collect(), touched, scan.strategy, scan.queries)
             }
         };
         let viewer = viewer_login.clone().or_else(|| self.index_viewer_login());
@@ -5793,11 +5879,10 @@ struct SearchNode {
     number: Option<i64>,
 }
 
-/// The issue number a label search resolved to, or `None` when nothing matched.
-/// A GraphQL `errors` array is a hard error — and so is more than one match: a
-/// duplicated `shelbi:id/*` label must never resolve to an arbitrary issue. The
-/// query asks for `first: 2`, exactly enough to detect the duplicate.
-fn parse_search_number_response(text: &str) -> Result<Option<i64>> {
+/// The issue numbers a label search found (at most two, the query's `first:`,
+/// which is enough to see that a label isn't one issue's alone). A GraphQL
+/// `errors` array is a hard error.
+fn parse_search_number_response(text: &str) -> Result<Vec<i64>> {
     let resp: SearchResponse = serde_json::from_str(text.trim())
         .map_err(|e| Error::Other(format!("gh graphql returned unparseable JSON: {e}")))?;
     if let Some(errors) = resp.errors.as_ref().filter(|e| !e.is_empty()) {
@@ -5806,24 +5891,8 @@ fn parse_search_number_response(text: &str) -> Result<Option<i64>> {
             summarize_graphql_errors(errors)
         )));
     }
-    let numbers: Vec<i64> = resp
-        .data
-        .and_then(|d| d.search)
-        .map(|s| s.nodes)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|n| n.number)
-        .collect();
-    match numbers.as_slice() {
-        [] => Ok(None),
-        [only] => Ok(Some(*only)),
-        many => Err(Error::Other(format!(
-            "id search resolves ambiguously: issues {} all carry the same \
-             `shelbi:id/*` label — remove the duplicate label so id resolution \
-             is unambiguous",
-            many.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
-        ))),
-    }
+    let nodes = resp.data.and_then(|d| d.search).map(|s| s.nodes).unwrap_or_default();
+    Ok(nodes.into_iter().filter_map(|n| n.number).collect())
 }
 
 /// Process-local id→number resolution cache, keyed by `(repo, shelbi id)`. Small
@@ -6321,16 +6390,35 @@ impl GhIssue {
         self.pull_request.is_some()
     }
 
-    /// True when Shelbi has written nothing onto this issue that makes it its
-    /// own: no `shelbi:id/*` anchor (every issue Shelbi creates has one) and no
-    /// metadata block. A block that doesn't parse counts as metadata, so a
-    /// board rule never overrides a workflow that is there but unreadable. A
-    /// status label alone doesn't count: moving a card writes only that.
+    /// The values of the issue's `shelbi:id/*` labels.
+    fn id_labels(&self) -> impl Iterator<Item = &str> {
+        self.labels.iter().filter_map(|l| l.name.strip_prefix(ID_LABEL_PREFIX))
+    }
+
+    /// The issue's text split into prose and settings, when the settings are
+    /// this issue's: it has a `shelbi:id/*` label, and the block names no id or
+    /// the one the label stands for ([`id_label`]). `None` for any other issue:
+    /// its block, if it has one, is part of the text like the rest.
+    fn own_text(&self) -> Option<(String, std::result::Result<ShelbiMeta, String>)> {
+        self.id_labels().next()?;
+        let (prose, meta) = split_shelbi_meta(self.body.as_deref().unwrap_or_default());
+        if let Ok(ShelbiMeta { id: Some(id), .. }) = &meta {
+            let label = id_label(id);
+            if !self.labels.iter().any(|l| l.name == label) {
+                return None;
+            }
+        }
+        Some((prose, meta))
+    }
+
+    /// True for an issue that goes by its number and is under the board rules
+    /// like any other on GitHub: it has no `shelbi:id/*` label, or its text
+    /// names an id the label doesn't match. A status label alone doesn't make
+    /// it Shelbi's: moving a card writes only that. A block that is there but
+    /// doesn't parse still counts as the settings of a labeled issue, so a
+    /// board rule never overrides a workflow it can't read.
     fn is_native(&self) -> bool {
-        let scan = scan_meta_block(self.body.as_deref().unwrap_or_default());
-        scan.last_complete.is_none()
-            && !scan.saw_unterminated
-            && !self.labels.iter().any(|l| l.name.starts_with(ID_LABEL_PREFIX))
+        self.own_text().is_none()
     }
 
     /// True when GitHub reports the issue closed — the signal the incremental
@@ -6340,48 +6428,47 @@ impl GhIssue {
         self.state == "closed"
     }
 
-    /// The stable shelbi id, in resolution order: the authoritative `id` in the
-    /// parsed metadata block (set when the anchor label was truncated) wins;
-    /// else the `shelbi:id/<slug>` label, prefix-stripped (the anchor for a
-    /// short id); else the issue number as a string (so an un-migrated repo
-    /// still renders). Takes the already-parsed `meta` so the body isn't split
-    /// twice.
-    fn resolve_id(&self, meta: &ShelbiMeta) -> String {
-        if let Some(id) = &meta.id {
-            return id.clone();
-        }
-        self.labels
-            .iter()
-            .find_map(|l| l.name.strip_prefix(ID_LABEL_PREFIX))
-            .map(str::to_string)
-            .unwrap_or_else(|| self.number.to_string())
-    }
-
-    /// Split this issue's body for a *read*, warning once (deduped) on a
-    /// malformed hand-edited block and falling back to empty metadata so one
-    /// broken issue never blanks the board or breaks a refresh tick (decision 6,
-    /// 2026-09-14). The daemon re-reads the whole board every ~30s, so the
-    /// warning is deduped on `(number, parse message)`: the same break logs once,
-    /// a *different* break on the same issue logs again, and a clean parse forgets
-    /// the issue so a later regression warns afresh. A body with no block at all
-    /// is ordinary prose — no warning.
-    fn split_meta_or_warn(&self) -> (String, ShelbiMeta) {
-        let body = self.body.clone().unwrap_or_default();
-        match split_shelbi_meta(&body) {
-            (prose, Ok(meta)) => {
+    /// The issue's id, prose and settings, the one mapping every read uses.
+    ///
+    /// The `shelbi:id/*` label decides the id: its value, or the whole id the
+    /// settings block carries when the label had to be shortened. An issue the
+    /// label doesn't settle ([`GhIssue::is_native`]) goes by its number, with
+    /// no settings and its text as it stands.
+    ///
+    /// A block that doesn't parse reads as no settings, so one hand edit never
+    /// blanks the board or breaks a refresh tick (decision 6, 2026-09-14). The
+    /// daemon re-reads the board every ~30s, so what is wrong with a block is
+    /// logged once per `(number, message)`, and again after a clean read.
+    fn read_text(&self) -> IssueText {
+        let Some((prose, meta)) = self.own_text() else {
+            let body = self.body.as_deref().unwrap_or_default();
+            if scan_meta_block(body).last_complete.is_none() {
                 forget_meta_warn(self.number);
-                (prose, meta)
+            } else if should_warn_meta(self.number, "no matching id label") {
+                tracing::warn!(
+                    number = self.number,
+                    "GitHub issue #{n} has a settings block but no `shelbi:id/*` label that \
+                     matches it, so the block is not used. If Shelbi wrote it, give the issue \
+                     the label `shelbi:id/{n}`",
+                    n = self.number,
+                );
             }
-            (prose, Err(detail)) => {
+            return IssueText {
+                id: self.number.to_string(),
+                prose: body.trim().to_string(),
+                meta: ShelbiMeta::default(),
+            };
+        };
+        let label = self.id_labels().next().unwrap_or_default().to_string();
+        match meta {
+            Ok(meta) => {
+                forget_meta_warn(self.number);
+                IssueText { id: meta.id.clone().unwrap_or(label), prose, meta }
+            }
+            Err(detail) => {
                 if should_warn_meta(self.number, &detail) {
-                    let id = self
-                        .labels
-                        .iter()
-                        .find_map(|l| l.name.strip_prefix(ID_LABEL_PREFIX))
-                        .map(str::to_string)
-                        .unwrap_or_else(|| self.number.to_string());
                     tracing::warn!(
-                        issue = %id,
+                        issue = %label,
                         number = self.number,
                         error = %detail,
                         "GitHub issue has a malformed shelbi metadata block; \
@@ -6389,8 +6476,17 @@ impl GhIssue {
                          on github.com",
                     );
                 }
-                (prose, ShelbiMeta::default())
+                IssueText { id: label, prose, meta: ShelbiMeta::default() }
             }
+        }
+    }
+
+    /// The prose and settings a write starts from. Refuses a labeled issue
+    /// whose block doesn't parse rather than writing defaults over a hand edit.
+    fn text_for_write(&self, id: &str) -> Result<(String, ShelbiMeta)> {
+        match self.own_text() {
+            Some((prose, meta)) => Ok((prose, meta.map_err(|detail| malformed_meta(id, detail))?)),
+            None => Ok((self.body.as_deref().unwrap_or_default().trim().to_string(), ShelbiMeta::default())),
         }
     }
 
@@ -6433,14 +6529,11 @@ impl GhIssue {
             .collect()
     }
 
-    /// This issue's stable shelbi id: split the body's metadata block once and
-    /// delegate to [`GhIssue::resolve_id`] — the same resolution the board uses,
-    /// so a number-first `get_raw` can verify a fetched issue against the
-    /// requested id (and drop a stale cache/index mapping that no longer names
-    /// it).
+    /// This issue's id, as the board resolves it ([`GhIssue::read_text`]), so a
+    /// number-first `get_raw` can verify a fetched issue against the requested
+    /// id (and drop a stale cache/index mapping that no longer names it).
     fn resolved_id(&self) -> String {
-        let (_, meta) = self.split_meta_or_warn();
-        self.resolve_id(&meta)
+        self.read_text().id
     }
 
     /// The issue's explicit `workflow:` from its metadata block, or `None`
@@ -6450,7 +6543,7 @@ impl GhIssue {
     /// [`GitHubStore::move_workflow_name`]), so the canonical `default` is only
     /// the last-resort fallback rather than the answer for every unset card.
     fn explicit_workflow(&self) -> Option<String> {
-        self.split_meta_or_warn().1.workflow
+        self.read_text().meta.workflow
     }
 
     /// Map GitHub state + labels onto a shelbi [`Column`]. A closed issue is
@@ -6498,9 +6591,8 @@ impl GhIssue {
     /// [`GitHubStore::to_issue_file`]) so an unlabeled-open issue's initial
     /// status is resolved with project context rather than hardcoded here.
     fn into_issue_file(self, column: Column, repo: &str) -> IssueFile {
-        let (prose, meta) = self.split_meta_or_warn();
+        let IssueText { id, prose, meta } = self.read_text();
         let home = github_home(repo, self.number);
-        let id = self.resolve_id(&meta);
         // GitHub's native assignee logins — the read-only ownership signal the Zen
         // scan gates on. Distinct from `Issue::assigned_to` (local workspace
         // routing), so it rides on the `IssueFile` wrapper and is never written
@@ -6533,6 +6625,13 @@ impl GhIssue {
             home,
         }
     }
+}
+
+/// What an issue's labels and text say ([`GhIssue::read_text`]).
+struct IssueText {
+    id: String,
+    prose: String,
+    meta: ShelbiMeta,
 }
 
 /// One comment object from `GET /repos/{owner}/{repo}/issues/{n}/comments`.
@@ -6675,7 +6774,7 @@ fn status_label_name(col: &Column) -> String {
 /// label is truncated the authoritative id no longer lives in the label, so the
 /// caller carries it in the body metadata block (`ShelbiMeta::id`) for a
 /// lossless read-back — see [`id_is_truncated`].
-fn id_label(id: &str) -> String {
+pub(crate) fn id_label(id: &str) -> String {
     if ID_LABEL_PREFIX.len() + id.len() <= GITHUB_LABEL_MAX {
         return format!("{ID_LABEL_PREFIX}{id}");
     }
@@ -6753,6 +6852,14 @@ fn meta_from_new(spec: &NewIssue, priority: u32) -> ShelbiMeta {
     }
 }
 
+/// The settings as the block's YAML, or `None` when nothing is set.
+fn meta_yaml(meta: &ShelbiMeta) -> Option<String> {
+    let yaml = yaml_serde::to_string(meta).unwrap_or_default();
+    let yaml = yaml.trim();
+    // yaml_serde renders a struct with every field skipped as `{}`.
+    (!yaml.is_empty() && yaml != "{}").then(|| yaml.to_string())
+}
+
 /// Compose an issue body from human `prose` and shelbi `meta`, emitting the
 /// fenced `<!-- shelbi:begin -->` … `<!-- shelbi:end -->` block that
 /// [`split_shelbi_meta`] reads back. The inverse of that split, so a
@@ -6760,16 +6867,13 @@ fn meta_from_new(spec: &NewIssue, priority: u32) -> ShelbiMeta {
 /// all-empty `meta` emits no block at all rather than an empty fence.
 fn build_body(prose: &str, meta: &ShelbiMeta) -> String {
     let prose = prose.trim();
-    let yaml = yaml_serde::to_string(meta).unwrap_or_default();
-    let yaml = yaml.trim();
-    // yaml_serde renders a struct with every field skipped as `{}`.
-    if yaml.is_empty() || yaml == "{}" {
+    let Some(yaml) = meta_yaml(meta) else {
         return if prose.is_empty() {
             String::new()
         } else {
             format!("{prose}\n")
         };
-    }
+    };
     let block = format!("{META_BEGIN}\n```yaml\n{yaml}\n```\n{META_END}\n");
     if prose.is_empty() {
         block
@@ -6793,8 +6897,8 @@ fn parse_json_object<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T> {
 struct ShelbiMeta {
     /// The authoritative shelbi id, carried here only when the `shelbi:id/*`
     /// anchor label had to be truncated to fit GitHub's 50-char cap (a short id
-    /// round-trips through the label alone, so it is omitted). The read path
-    /// prefers this over the label — see [`GhIssue::resolve_id`].
+    /// round-trips through the label alone, so it is omitted). It counts only
+    /// when the label is the one it shortens to — see [`GhIssue::read_text`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7014,18 +7118,30 @@ fn is_fence_close(t: &str, fence: char, len: usize) -> bool {
     run >= len && run >= 3 && t.chars().all(|c| c == fence)
 }
 
-/// Split a body a write path is about to rewrite, refusing an unparseable block
-/// with a typed [`Error::MalformedIssueMetadata`] rather than dropping the
-/// human's hand-edit and PATCHing default metadata over it. `set_fields`,
-/// `reject_review` and `rewrite_priority` all read-modify-write the fenced block,
-/// so they route through here; the id names the offending issue in the error.
-fn split_shelbi_meta_for_write(id: &str, body: &str) -> Result<(String, ShelbiMeta)> {
-    let (prose, meta) = split_shelbi_meta(body);
-    let meta = meta.map_err(|detail| Error::MalformedIssueMetadata {
-        id: id.to_string(),
-        detail,
-    })?;
-    Ok((prose, meta))
+/// The refusal of a write to an issue whose settings block can't be read: the
+/// id names the issue to fix.
+fn malformed_meta(id: &str, detail: String) -> Error {
+    Error::MalformedIssueMetadata { id: id.to_string(), detail }
+}
+
+/// `text` with every settings block in it turned into plain text: the opening
+/// marker is replaced, so the block still reads as written and is never taken
+/// for the one about to be written after it. `Err` for a block that never ends,
+/// which would swallow what follows.
+fn retire_meta_blocks(text: &str) -> std::result::Result<String, String> {
+    let mut text = text.to_string();
+    loop {
+        let scan = scan_meta_block(&text);
+        let Some((start, end, _)) = scan.last_complete else {
+            return if scan.saw_unterminated {
+                Err(format!("`{META_BEGIN}` marker with no matching `{META_END}`"))
+            } else {
+                Ok(text)
+            };
+        };
+        let block = text[start..end].replacen(META_BEGIN, META_RETIRED, 1);
+        text.replace_range(start..end, &block);
+    }
 }
 
 /// Parse the inner YAML of a shelbi block into [`ShelbiMeta`]. [`scan_meta_block`]
@@ -8205,6 +8321,7 @@ pub(crate) mod tests {
             rules_resolution: None,
             facts: Default::default(),
             read_strategy: None,
+            shared_ids: Default::default(),
         };
         crate::write_board_index("gp", &index).unwrap();
         let token = |id| crate::ownership::event_owner_token("gp", id);
@@ -12481,7 +12598,7 @@ pub(crate) mod tests {
         let _home = HomeGuard::new("native-set");
         // The PATCH response is the canonical post-write issue `set_fields` now
         // publishes, so it must parse as a `GhIssue`.
-        let after = r#"{"number":1234,"title":"Native issue","body":"Native body","state":"open","labels":[],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let after = r#"{"number":1234,"title":"Native issue","body":"Native body","state":"open","labels":[{"name":"shelbi:id/1234"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
         let (store, calls) = native_issue_store(1234, after);
         store
             .set_fields(
@@ -12496,6 +12613,39 @@ pub(crate) mod tests {
         let patch = call_containing(&calls, &["-X PATCH", "repos/owner/repo/issues/1234"])
             .expect("body PATCH on the native issue");
         assert!(patch.contains("branch: jlong/native"));
+        assert!(patch.contains("labels[]=shelbi:id/1234"), "settings bring the id label: {patch}");
+    }
+
+    #[test]
+    fn set_fields_reports_an_id_label_github_did_not_add() {
+        let _home = HomeGuard::new("native-set-unlabeled");
+        let after = r#"{"number":1234,"title":"Native issue","body":"Native body","state":"open","labels":[],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let (store, _calls) = native_issue_store(1234, after);
+        let fields = IssueFields { branch: Some(Some("jlong/native".into())), ..Default::default() };
+        let err = store.set_fields("1234", fields).unwrap_err().to_string();
+        assert!(err.contains("`shelbi:id/1234`") && err.contains("permission"), "{err}");
+    }
+
+    #[test]
+    fn a_title_edit_on_a_native_issue_adds_no_label() {
+        let _home = HomeGuard::new("native-title");
+        let after = r#"{"number":1234,"title":"New","body":"Native body","state":"open","labels":[],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let (store, calls) = native_issue_store(1234, after);
+        store.set_fields("1234", IssueFields { title: Some("New".into()), ..Default::default() }).unwrap();
+        assert!(!calls.lock().unwrap().iter().any(|c| c.contains("shelbi:id/")));
+    }
+
+    #[test]
+    fn retiring_blocks_leaves_none_that_reads_as_settings() {
+        let one = build_body("Text.", &ShelbiMeta { branch: Some("a".into()), ..Default::default() });
+        let two = format!("{one}\nMore.\n\n{one}");
+        let text = retire_meta_blocks(&two).unwrap();
+        assert!(scan_meta_block(&text).last_complete.is_none());
+        assert_eq!(text.replace(META_RETIRED, META_BEGIN), two, "nothing else changed");
+        let after = build_body(&text, &ShelbiMeta { branch: Some("b".into()), ..Default::default() });
+        let (prose, meta) = split_shelbi_meta(&after);
+        assert_eq!((prose.as_str(), meta.unwrap().branch.as_deref()), (text.trim(), Some("b")));
+        assert!(retire_meta_blocks(&format!("Text.\n\n{META_BEGIN}\n```yaml\nbranch: a\n")).is_err());
     }
 
     #[test]
@@ -12564,18 +12714,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parse_search_number_response_errors_on_a_duplicated_label() {
-        // Acceptance: the GraphQL id search reports ambiguity instead of taking
-        // the first of the two nodes it already fetches.
+    fn parse_search_number_response_reports_every_issue_with_the_label() {
+        // The GraphQL id search never settles on the first of two nodes: the
+        // caller sees both and asks whose id it is.
         let two = r#"{"data":{"rateLimit":{"remaining":4999},"search":{"nodes":[{"number":7},{"number":9}]}}}"#;
-        let err = parse_search_number_response(two).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains('7') && msg.contains('9'), "names the conflicting numbers: {msg}");
-        // A single match still resolves; an empty result is still `None`.
+        assert_eq!(parse_search_number_response(two).unwrap(), [7, 9]);
         let one = r#"{"data":{"rateLimit":{"remaining":4999},"search":{"nodes":[{"number":7}]}}}"#;
-        assert_eq!(parse_search_number_response(one).unwrap(), Some(7));
+        assert_eq!(parse_search_number_response(one).unwrap(), [7]);
         let none = r#"{"data":{"rateLimit":{"remaining":4999},"search":{"nodes":[]}}}"#;
-        assert_eq!(parse_search_number_response(none).unwrap(), None);
+        assert!(parse_search_number_response(none).unwrap().is_empty());
     }
 
     #[test]

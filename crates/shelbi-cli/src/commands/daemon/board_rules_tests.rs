@@ -896,3 +896,6 @@ mod rule_settings_tests;
 
 #[path = "example_rules_tests.rs"]
 mod example_rules_tests;
+
+#[path = "issue_id_tests.rs"]
+mod issue_id_tests;

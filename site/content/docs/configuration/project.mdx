@@ -791,7 +791,9 @@ project's.
 **`workflow`** is for issues made in the tracker. An issue that Shelbi created, or
 whose workflow someone has set, keeps its own. The first time Shelbi writes its own
 metadata to an issue (a branch, for example), it records the workflow too, and later
-edits to the rule don't change that issue. A rule never moves an issue between the
+edits to the rule don't change that issue. On GitHub the
+[`shelbi:id/*` label](/docs/concepts/github-issues#the-label-scheme) marks those issues,
+not what an issue's text says. A rule never moves an issue between the
 tracker and Shelbi's own board, even when its workflow has `tracked: false`.
 
 **`agent_rules`** work as they do for the project, in either direction.

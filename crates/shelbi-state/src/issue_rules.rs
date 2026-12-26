@@ -239,6 +239,7 @@ pub(crate) struct Published {
     fingerprint: Option<String>,
     pub(crate) settings: BTreeMap<String, ResolvedAttrs>,
     unsettled: BTreeSet<String>,
+    shared_ids: BTreeMap<String, Vec<i64>>,
 }
 
 /// The workflow a board rule gives issue `id`, as published: what a store
@@ -251,6 +252,12 @@ pub(crate) fn published_workflow(project: &str, repo: &str, rules: &[BoardRule],
     }
     let published = published(project, repo)?;
     published.settings.get(id)?.workflow.as_ref().map(|w| w.value.clone())
+}
+
+/// The numbers of the open issues that share `id`, when the last publish found
+/// more than one.
+pub(crate) fn published_shared_id(project: &str, repo: &str, id: &str) -> Option<Vec<i64>> {
+    published(project, repo)?.shared_ids.get(id).cloned()
 }
 
 /// `project`'s published settings when its index describes `repo`. Parsed once
@@ -285,6 +292,7 @@ pub(crate) fn published_any(project: &str) -> Option<Arc<Published>> {
         repo: index.repo,
         fingerprint: index.rules_fingerprint,
         settings: index.settings,
+        shared_ids: index.shared_ids,
     });
     lock().insert(path, (stamp, published.clone()));
     Some(published)

@@ -98,9 +98,11 @@ Each tracked issue carries two Shelbi labels:
   GitHub issue back to its Shelbi id. GitHub caps a label at 50 characters, so an
   id whose label would overflow is anchored under a truncated
   `shelbi:id/<slug>-<hash8>` label and carries its full id in the
-  [metadata block](#the-metadata-block) instead. Because the label stays a
+  [metadata block](#the-metadata-block) as well. Because the label stays a
   deterministic function of the id, resolving a card by id is a single
-  server-side label query.
+  server-side label query. The label decides: an id in the issue's text counts
+  only when it matches the label. An issue without a matching label goes by its
+  issue number.
 - **A single status label:** `shelbi:status/<status>`, naming the card's current
   column (for example `shelbi:status/in-progress`). Exactly one status label is
   present at a time.
@@ -108,6 +110,18 @@ Each tracked issue carries two Shelbi labels:
 Every other label on the issue is Shelbi's to leave alone. A move swaps only the
 single `shelbi:status/*` label and preserves every non-Shelbi label untouched, so
 your own triage, area, or priority labels ride along undisturbed.
+
+#### Two issues with the same id
+
+An id belongs to one issue. When two open issues have the same `shelbi:id/*`
+label, Shelbi takes both off the board and refuses to show, move, comment on, or
+start either by that id. The board's banner, `shelbi doctor`, and a
+[`board shared-id` event](/docs/concepts/events-log#board-rules) name both issue
+numbers.
+
+To fix it, keep the label on the issue the id belongs to and remove it from the
+other one on GitHub. That one then goes by its issue number. The id works again
+right away, and the board follows on its next refresh.
 
 ### The metadata block
 
@@ -133,7 +147,7 @@ The fields written into the block are:
 
 | Field | Meaning |
 | --- | --- |
-| `id` | The full Shelbi id, present **only** when the `shelbi:id/*` anchor label had to be truncated. A short id round-trips through the label alone and omits this. |
+| `id` | The full Shelbi id, present **only** when the `shelbi:id/*` anchor label had to be truncated, and used only when it matches that label. A short id round-trips through the label alone and omits this. |
 | `workflow` | The [workflow](/docs/guides/getting-started/workflows) the card runs under. |
 | `branch` | The card's `branch:` override, when set. |
 | `pr` | The card's pull request: its `number` and `url`, recorded when the workflow's `open_pr` opens or finds it. Its state and CI aren't stored here: the hub reads them locally, so a CI result never rewrites the issue or moves it in the Done column. |
@@ -146,6 +160,18 @@ The fields written into the block are:
 Any unknown keys flatten into the card's params, so a newer Shelbi binary's
 fields survive a read by an older one. A block with no set fields is omitted
 entirely rather than written as an empty fence.
+
+**The block counts only on an issue with a `shelbi:id/*` label.** On any other
+issue it is part of the text: the issue goes by its number, and
+[board rules](/docs/configuration/project#board-rules) apply to it as to any
+other. The first time Shelbi saves settings on an issue made on GitHub, it adds
+the label `shelbi:id/<number>` along with the block.
+
+An earlier version of Shelbi could write a block without adding a label. Those
+settings are no longer used, though they stay in the issue's text. To use them
+again, give the issue the label `shelbi:id/<number>`, with its own number (for
+issue #42, `shelbi:id/42`). If Shelbi saves new settings first, it keeps the old
+block as text and starts a new one.
 
 **Shelbi never rewrites the human prose around the block.** A field update
 (`set_fields` / `set_priority`) rewrites only the fenced block and preserves the
@@ -182,7 +208,8 @@ for re-triage, and the stale label is repaired by the next Shelbi-initiated move
 
 An issue someone files on github.com without Shelbi's labels is still handled:
 
-- **No `shelbi:id/*` label:** the issue number stands in as the card's id, so an
+- **No `shelbi:id/*` label:** the issue number stands in as the card's id,
+  whatever a metadata block in its text says, so an
   un-migrated repo still renders and every write, move, and comment path can act
   on the issue by its number.
 - **No `shelbi:status/*` label:** the card enters at its workflow's declared

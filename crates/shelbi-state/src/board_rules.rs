@@ -49,7 +49,9 @@ pub const GITHUB_RULES_FILE: &str = "github-rules.json";
 ///
 /// 2: [`IssueFacts::native`] and [`ScanRow::entering`], without which a rule's
 /// workflow can't be applied.
-pub const TRACKER_SCAN_SCHEMA_VERSION: u32 = 2;
+///
+/// 3: an issue's id is its label's or its number, never only its text's.
+pub const TRACKER_SCAN_SCHEMA_VERSION: u32 = 3;
 
 /// The name-check cache's on-disk shape version.
 pub const GITHUB_RULES_SCHEMA_VERSION: u32 = 1;
@@ -271,9 +273,10 @@ pub fn write_tracker_scan(project: &str, scan: &TrackerScan) -> Result<()> {
 ///
 /// `r2` boards carry each issue's settings ([`RulesRead::settings`]); one an
 /// older build published reads as another rule list and is published again.
+/// `r3` boards apply a rule's workflow to every issue without an id label.
 pub fn rules_fingerprint(rules: &[BoardRule]) -> String {
     let json = serde_json::to_string(rules).unwrap_or_default();
-    format!("r2:{:016x}", fnv1a(json.as_bytes()))
+    format!("r3:{:016x}", fnv1a(json.as_bytes()))
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -352,6 +355,23 @@ pub struct RulesRead {
     /// How the board was read (repo scan or search), for the index; `None`
     /// from a backend with one way to read.
     pub strategy: Option<StrategyRead>,
+    /// Ids that more than one open issue has, with those issues' numbers. None
+    /// of them is on the board ([`shared_ids`]).
+    pub shared_ids: BTreeMap<String, Vec<i64>>,
+}
+
+/// The ids that more than one of `issues` (id, tracker number) has, with the
+/// numbers in order.
+pub(crate) fn shared_ids<'a>(issues: impl Iterator<Item = (&'a str, i64)>) -> BTreeMap<String, Vec<i64>> {
+    let mut by_id: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+    for (id, number) in issues {
+        by_id.entry(id).or_default().insert(number);
+    }
+    by_id
+        .into_iter()
+        .filter(|(_, numbers)| numbers.len() > 1)
+        .map(|(id, numbers)| (id.to_string(), numbers.into_iter().collect()))
+        .collect()
 }
 
 /// What the board rules made of a published board

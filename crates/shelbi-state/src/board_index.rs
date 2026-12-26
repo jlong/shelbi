@@ -269,6 +269,37 @@ pub struct BoardIndex {
     /// search pushdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_strategy: Option<crate::board_rules::StrategyRead>,
+    /// Ids that more than one open issue has, with those issues' numbers. None
+    /// of them is on [`board`](Self::board), and the store refuses the id until
+    /// one label is removed ([`shared_id_text`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shared_ids: std::collections::BTreeMap<String, Vec<i64>>,
+}
+
+/// What to say about an id that several open issues have: which issues, and how
+/// to fix it.
+pub fn shared_id_text(id: &str, numbers: &[i64]) -> String {
+    let refs: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    let two = refs.len() == 2;
+    let issues = match refs.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => refs.join(""),
+    };
+    let label = crate::github_store::id_label(id);
+    // An id that is one issue's own number: only the others have it by label.
+    let fix = match numbers.iter().find(|n| n.to_string() == id) {
+        Some(own) => format!("Remove the label `{label}` from every issue but #{own}: it then goes by its own number"),
+        None if two => format!(
+            "Keep the label `{label}` on the one it belongs to and remove it from the other, which then goes by \
+             its number"
+        ),
+        None => format!(
+            "Keep the label `{label}` on the one it belongs to and remove it from the rest, which then go by \
+             their numbers"
+        ),
+    };
+    let (all, none) = if two { ("both", "neither") } else { ("all", "none of them") };
+    format!("Issues {issues} {all} have the id `{id}`, so Shelbi acts on {none}. {fix}")
 }
 
 /// How long an issue that stopped matching stays in [`BoardIndex::left`]: one
@@ -334,6 +365,7 @@ impl BoardIndex {
             facts: Default::default(),
             settings: Default::default(),
             read_strategy: None,
+            shared_ids: Default::default(),
         }
     }
 
@@ -354,8 +386,8 @@ impl BoardIndex {
         })
     }
 
-    /// The board notice for rules the board couldn't apply (non-blocking), or
-    /// `None` when every rule applies.
+    /// The board notice (non-blocking) for rules the board couldn't apply and
+    /// issues that share an id, or `None` when there is nothing to say.
     pub fn rules_notice(&self) -> Option<String> {
         // A search that hit its result cap comes first: the board is missing
         // issues the rules match (`Plans/tracker-matching-rules.md` §2.2).
@@ -373,10 +405,15 @@ impl BoardIndex {
                 Some(format!("{} board rules can't be applied ({})", rules.len(), rules.join(", ")))
             }
         };
-        match (cap, rules) {
-            (Some(cap), Some(rules)) => Some(format!("{cap} · {rules}")),
-            (cap, rules) => cap.or(rules),
-        }
+        let shared = self.shared_ids.iter().next().map(|(id, numbers)| {
+            let text = shared_id_text(id, numbers);
+            match self.shared_ids.len() - 1 {
+                0 => text,
+                more => format!("{text} ({more} more shared)"),
+            }
+        });
+        let parts: Vec<String> = [cap, shared, rules].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// Whether `id` left this board within [`LEFT_RETENTION`] because it
@@ -1635,6 +1672,7 @@ mod tests {
             rules_resolution: None,
             facts: Default::default(),
             read_strategy: None,
+            shared_ids: Default::default(),
         }
     }
 
@@ -2339,5 +2377,17 @@ mod tests {
             "length capped: {} chars",
             rec.error.chars().count()
         );
+    }
+
+    #[test]
+    fn a_shared_id_names_its_issues_and_the_label_to_remove() {
+        assert_eq!(
+            shared_id_text("fix-login", &[12, 30]),
+            "Issues #12 and #30 both have the id `fix-login`, so Shelbi acts on neither. Keep the label \
+             `shelbi:id/fix-login` on the one it belongs to and remove it from the other, which then goes by \
+             its number"
+        );
+        assert!(shared_id_text("a", &[1, 2, 3]).starts_with("Issues #1, #2 and #3 all have the id `a`"));
+        assert!(shared_id_text("12", &[12, 30]).contains("Remove the label `shelbi:id/12` from every issue but #12"));
     }
 }
