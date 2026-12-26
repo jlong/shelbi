@@ -57,6 +57,11 @@ impl ShelbiWindow {
         self.name_edit().is_some()
     }
 
+    /// Tab `id`'s own name is being edited.
+    pub(crate) fn renames(&self, id: &str) -> bool {
+        self.name_edit().is_some_and(|r| r.id == id)
+    }
+
     /// A name's field has the keyboard.
     pub(crate) fn rename_has_keys(&self, window: &Window, cx: &App) -> bool {
         self.name_edit().is_some_and(|r| r.input.focus_handle(cx).is_focused(window))
@@ -150,14 +155,8 @@ impl ShelbiWindow {
         }
         // The window's own handle says nothing about whose the keys were (a
         // press on the header takes it from a pane): the region does.
-        let before = edit
-            .before
-            .filter(|before| *before != self.focus_handle && self.focus_handle.contains(before, window));
-        match before {
-            Some(before) => before.focus(window, cx),
-            None if self.client.focus() == Focus::Main => self.focus_main_view(window, cx),
-            None => self.focus_handle.focus(window, cx),
-        }
+        let before = edit.before.filter(|before| *before != self.focus_handle);
+        self.give_keys_back(before, window, cx);
     }
 
     /// Give tab `id` the name `name`.

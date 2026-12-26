@@ -272,7 +272,7 @@ impl ShelbiWindow {
     /// The keyboard goes to the shown shell tab's focused pane, unless
     /// something else has it.
     pub(crate) fn keep_shell_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.client.focus() == Focus::Main && self.overlay.is_none() && !self.renaming() {
+        if self.main_may_take_keys(window, cx) {
             self.focus_main_view(window, cx);
         }
     }

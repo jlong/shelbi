@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, SharedString, Subscription, Window};
+use shelbi_app::Focus;
 use shelbi_app::panes::store::{SaveDebounce, SavedLayout};
 use shelbi_app::panes::{
     self, Axis, DividerPath, Layout, LaunchKind, Metrics, Page, PaneContent, PaneId, PaneLaunch, Size, SplitDir,
@@ -76,6 +77,8 @@ pub(crate) struct WaitingSplit {
     pub(crate) dir: PathBuf,
     /// What the new pane runs: `None` asks in the load menu.
     pub(crate) run: Option<LaunchKind>,
+    /// The region that had the keyboard as it was asked for.
+    pub(crate) asked_in: Focus,
 }
 
 /// One page's (or shell tab's) panes. See the module docs.
@@ -134,6 +137,9 @@ pub struct PaneSet {
     pub(crate) visible: bool,
     /// Its page is gone, and its panes are being asked what they do.
     pub(crate) asking: bool,
+    /// A shell tab's last pane, whose shell exited while something over the
+    /// tab was in use: it closes, and the tab with it, once that is done.
+    pub(crate) closes: Option<PaneId>,
 }
 
 /// A session pane's runtime. Its times are the executor's
@@ -218,6 +224,7 @@ impl PaneSet {
             split_waiting: None,
             visible: true,
             asking: false,
+            closes: None,
         }
     }
 

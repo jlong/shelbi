@@ -193,7 +193,7 @@ impl ShelbiWindow {
         }
         match pane_store::outcome_in(set.layout.tab(), &launch, restored) {
             Outcome::Attach => self.start_pane(at, id, launch, false, None, window, cx),
-            Outcome::Close => self.pane_close(at, id, window, cx),
+            Outcome::Close => self.pane_closes(at, id, window, cx),
             Outcome::Card(ended) => self.start_pane(at, id, launch, false, Some(ended), window, cx),
             // A shell tab's shell whose session is gone: a fresh one where
             // it last was (`restore-session`).
@@ -211,8 +211,7 @@ impl ShelbiWindow {
             self.sweep_gone_pages(window, cx);
         }
         // The pane that has focus takes the keyboard as it comes up.
-        let focused = self.panes.get(at).is_some_and(|s| s.layout.focused() == id);
-        if focused && self.pane_home_shown(at) && self.client.focus() == Focus::Main && self.overlay.is_none() {
+        if self.pane_may_take_keys(at, id, window, cx) {
             self.focus_main_view(window, cx);
         }
         cx.notify();
@@ -325,6 +324,8 @@ impl ShelbiWindow {
                     continue;
                 };
                 let (layout, cwds) = match (self.panes.get(&PaneHome::shell(id)), tab.waits_for()) {
+                    // On its way out: its shell is gone.
+                    (Some(set), _) if set.closes.is_some() => continue,
                     (Some(set), _) => {
                         let cwds = set
                             .cwds
