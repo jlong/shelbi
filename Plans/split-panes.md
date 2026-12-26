@@ -130,6 +130,7 @@ pub enum LaunchKind { Shell, Editor, Runner(RunnerKey), Agent(String) }
   - `focus(Direction)`: the geometric neighbor whose edge touches the focused pane, preferring the most recently focused when several touch (tmux's rule). `focus_next()` / `focus_previous()` go in reading order.
   - `resize(Direction, Step)`: moves the nearest ancestor divider on that axis, toward the direction. The step is 2 cells in the TUI and 5% of the parent on the desktop. It clamps at the minimums.
   - `swap(Direction)`: exchanges the focused pane with its neighbor, contents and focus included. Weights stay with the positions.
+  - `land(id, onto, Place, area, metrics)`: moves any pane beside another (`Place::Beside(Direction)`) or swaps the two (`Place::Swap`), the main pane included. Beside, it leaves its place as a closed pane does and takes half of the other's share. It keeps its id, content and session and takes the focus. It is refused, changing nothing, when every pane would be where it is or one would fall under its minimum. `landing(id, x, y, area, metrics)` says which of these a pointer over the panes asks for, and offers only what `land` would do (`pane-header-drag`).
   - `zoom()`: toggles `zoomed` on the focused pane. Any split or close un-zooms first. Focus moves keep the zoom on the newly focused pane, as tmux does with `-Z`.
   - `equalize()`: sets every weight to 1, recursively.
   - `drag(divider, pos)`: the mouse version of `resize`. `load(id, PaneLaunch)` turns a `Choosing` pane into a session pane.
@@ -397,6 +398,11 @@ The session answers a new **`cwd` request**: capability `cwd`, ext frames `0x8c`
   - Desktop: dragging holds PTY resizes (`ResizeHold`) until the button is released, so N sessions don't each reflow per pixel. The layout itself redraws live.
   - TUI: the divider follows the mouse cell by cell, and each pane's session gets its size once the drag ends.
   - A double-click on a divider equalizes that split's children.
+- **Drag a pane by its header to move it** (desktop only, `pane-header-drag`). Over another pane's left, right, top or bottom quarter it goes on that side; over its middle the two swap; over its own place, outside the panes, or where there is no room, nothing is offered and a drop changes nothing.
+  - It starts after 5pt of travel from the header's empty area, icon or name, never from a control, so a click still focuses the pane and works the buttons.
+  - While it lasts the pane is dimmed, a chip with its icon and name follows the pointer, and the place it would take is lit in the accent, moving from place to place on the app's slide. The layout itself changes on the drop, and each session gets its new size once.
+  - Esc cancels it, as do the window losing focus, another tab or page, a dialog, a resized or zoomed split, and the pane or its program ending.
+  - A pane stays in its tab and page. One pane showing, alone or zoomed, doesn't drag. The TUI and the keyboard keep Swap Pane.
 - **The focused-pane indicator.**
   - **Desktop**: the pane with the focus is on the dark `canvas` background, and every other pane and the nav are on the lighter `sidebar` one. While the nav has the focus, it is the one on `canvas` and no pane is (`focus-background`, from John on 2026-12-15; it replaced the `pane_inactive_scrim` tint this shipped with). The focused pane's cursor is solid while the others are hollow. There is no ring: a ring around every terminal is noisy. With one pane, the main area follows the same rule. The details are in `desktop/docs/theme.md`, "The focused region".
   - **TUI**: the divider segments that border the focused pane are drawn in the accent color, as tmux's `pane-active-border-style` does. Only the focused pane shows its cursor (today's rule, `mod.rs:7541`).
