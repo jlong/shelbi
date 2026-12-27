@@ -214,6 +214,8 @@ Shelbi uses your existing SSH setup:
   after you leave.
 - If a full window loses its connection, it asks once to reconnect. If you click
   **Cancel**, it stops asking and shows **Sign In** until you're ready.
+- Quitting Shelbi while a dialog is open closes the dialog and stops that
+  sign-in. Connections that are already open stay open.
 - Shelbi never stores, logs or sees your password: the dialog hands it straight
   to `ssh`.
 - Where no dialog can be shown (on Linux, or when Shelbi itself runs over SSH
