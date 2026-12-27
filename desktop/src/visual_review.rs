@@ -17,7 +17,7 @@
 //!   `diff-unified.png`, `diff-split.png`, `diff-list-focused.png` (the file
 //!   list holding the keyboard, a file marked viewed), `diff-list-hidden.png`,
 //!   `diff-help.png`, `diff-palette-files.png`, `diff-palette-commands.png`,
-//!   `diff-palette-commits.png`, `diff-search.png`, `diff-folded.png`,
+//!   `diff-commits-menu.png`, `diff-base-menu.png`, `diff-search.png`, `diff-folded.png`,
 //!   `diff-blame.png`, `diff-filter.png`, `diff-visual.png`,
 //!   `diff-image-side-by-side.png`, `diff-image-onion-skin.png` (a changed
 //!   image each way),
@@ -382,6 +382,12 @@ impl Run {
         self.settle();
     }
 
+    /// Press `keys` in an open menu, which has the keyboard in the diff's place.
+    fn menu_keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(self.window, keys);
+        self.settle();
+    }
+
     fn diff_read<R>(&mut self, f: impl FnOnce(&DiffView) -> R) -> R {
         let diff = self.diff().expect("the diff is up");
         diff.read_with(&self.cx, |d, _| f(d))
@@ -431,8 +437,11 @@ impl Run {
         self.diff_keys("esc :");
         self.save("diff-palette-commands.png");
         self.diff_keys("esc c");
-        self.save("diff-palette-commits.png");
-        self.diff_keys("esc");
+        self.save("diff-commits-menu.png");
+        self.menu_keys("escape");
+        self.diff_keys("g b");
+        self.save("diff-base-menu.png");
+        self.menu_keys("escape");
 
         self.diff_keys("/ s e l f enter");
         let matches = self.diff_read(|d| d.state().match_count());

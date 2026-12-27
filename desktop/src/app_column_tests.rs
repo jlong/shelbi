@@ -1892,6 +1892,51 @@ fn a_view_chord_and_back_keeps_the_keyboard_in_the_diff(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn the_diffs_base_menu_types_in_the_window_and_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let mut c = Column::open(cx);
+    let diff = builtin_diff_up(&mut c);
+    let has_keys = |c: &mut Column| c.h.cx.update(|window, cx| diff.read(cx).contains_focus(window));
+    let settle = |c: &mut Column| {
+        for _ in 0..40 {
+            c.h.cx.run_until_parked();
+            c.h.cx.update(|_, cx| diff.update(cx, |d, cx| d.poll_now(cx)));
+            c.h.cx.run_until_parked();
+            if !c.h.cx.update(|_, cx| diff.read(cx).state().loading()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.h.draw();
+    };
+    c.h.cx.simulate_keystrokes("g b");
+    c.h.draw();
+    assert!(c.h.cx.debug_bounds("diff-base-menu").is_some());
+    // Neither the diff, the panel nor the window takes what's typed.
+    c.h.cx.simulate_keystrokes("j r e l enter");
+    settle(&mut c);
+    assert_eq!(c.h.cx.update(|_, cx| diff.read(cx).state().changeset().against.clone()), "jrel");
+    assert!(c.h.cx.debug_bounds("diff-base-menu").is_none());
+    assert!(has_keys(&mut c));
+
+    // Leaving for the reviewer's terminal with it open takes the keyboard.
+    c.h.cx.simulate_keystrokes("g b");
+    c.h.draw();
+    c.h.cx.simulate_keystrokes(&crate::keys::test_keys::row_spec("ctrl-1"));
+    c.advance(Duration::from_secs(1));
+    c.h.cx.run_until_parked();
+    c.h.draw();
+    let review = c.review();
+    assert!(c.h.cx.update(|_, cx| review.read(cx).diff_on_show().is_none()));
+    assert!(c.h.cx.update(|window, cx| review.read(cx).contains_focus(window, cx)), "the reviewer's pane has it");
+    c.h.cx.simulate_keystrokes(&crate::keys::test_keys::row_spec("ctrl-2"));
+    c.advance(Duration::from_secs(1));
+    c.h.cx.run_until_parked();
+    c.h.draw();
+    assert!(has_keys(&mut c));
+    assert!(c.h.cx.debug_bounds("diff-base-menu").is_none(), "and it isn't open on the way back");
+}
+
+#[gpui::test]
 fn the_diffs_keys_beat_the_windows_chords_and_the_rest_get_through(cx: &mut TestAppContext) {
     let mut c = Column::open(cx);
     let diff = builtin_diff_up(&mut c);

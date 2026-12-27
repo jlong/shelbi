@@ -344,44 +344,228 @@ fn a_palette_row_clicks(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_commit_picker_reads_one_commit(cx: &mut TestAppContext) {
+fn the_commit_dropdown_reads_one_commit(cx: &mut TestAppContext) {
     let mut h = open(cx);
-    h.click("diff-commits");
-    assert_eq!(h.mode(), "PALETTE");
-    assert!(h.drawn("diff-palette-row-3"), "all, uncommitted, two commits");
-    h.click("diff-palette-row-2");
+    h.click("diff-commits-button");
+    assert!(h.drawn("diff-commits-option-3"), "all, uncommitted, two commits");
+    let (button, menu) = (h.bounds("diff-commits-button"), h.bounds("diff-commits-menu"));
+    assert_eq!((menu.left(), menu.top()), (button.left(), button.bottom() + px(4.0)), "under its button");
+    h.click("diff-commits-option-2");
     h.wait(|s| !s.loading() && s.scope_label() == "abc1234");
     assert_eq!(h.read(|v| v.state().changeset().scope.clone()), shelbi_app::diff::CommitScope::Commit("abc1234def".into()));
+    // `c` opens the same menu, on the commit that shows.
+    h.keys("c");
+    assert!(h.drawn("diff-commits-menu"));
+    assert_eq!(h.mode(), "NORMAL");
+    h.keys("up enter");
+    h.wait(|s| !s.loading() && s.scope_label() == "uncommitted");
+    assert!(h.diff_has_keys());
+}
+
+impl Harness {
+    fn against(&self) -> String {
+        self.read(|v| v.state().changeset().against.clone())
+    }
+
+    /// The diff, and not a field in it, has the keyboard.
+    fn diff_has_keys(&mut self) -> bool {
+        let view = self.view.clone();
+        self.cx.update(|window, cx| view.read(cx).contains_focus(window))
+    }
+
+    /// The base menu's rows: each one's label and what it says after it, then
+    /// its note.
+    fn base_rows(&mut self) -> (Vec<(String, String)>, Option<String>) {
+        self.draw();
+        self.view.read_with(&self.cx, |v, cx| {
+            let select = v.menus.bases.select.read(cx);
+            let options = select.shown_options(cx).into_iter();
+            let detail = |d: Option<gpui::SharedString>| d.unwrap_or_default().to_string();
+            (options.map(|o| (o.label.to_string(), detail(o.detail))).collect(), select.note_text())
+        })
+    }
+
+    fn base_label(&mut self) -> String {
+        self.draw();
+        self.view.read_with(&self.cx, |v, cx| v.menus.bases.select.read(cx).label_text())
+    }
+}
+
+fn row(label: &str, detail: &str) -> (String, String) {
+    (label.to_string(), detail.to_string())
+}
+
+/// The view over `canned`, with `hold` over its branches and other bases.
+fn open_canned(cx: &mut TestAppContext, canned: impl Fn() -> super::canned::Canned + 'static) -> Harness {
+    open_deps(cx, FilePlace::Local("/wt".into()), |opened| DiffDeps::over(canned, opened))
 }
 
 #[gpui::test]
-fn the_header_names_the_base_and_its_picker_switches_it(cx: &mut TestAppContext) {
+fn the_base_is_a_dropdown_with_one_arrow_and_nothing_after_it(cx: &mut TestAppContext) {
     use super::canned::DEFAULT_BASE;
     let mut h = open(cx);
     assert!(h.drawn("pane-header-main"));
-    let header = h.read(|v| v.state().base_header());
-    assert_eq!((header.branch.as_str(), header.is_default), (DEFAULT_BASE, true));
-    assert_eq!(header.note, "merge target · default");
+    assert_eq!(h.base_label(), DEFAULT_BASE, "no arrow of its own in the label");
+    assert!(h.drawn("diff-base-button-right"), "the header's own chevron");
+    assert!(!h.drawn("diff-base-note"));
 
-    h.click("diff-base");
-    assert_eq!(h.mode(), "PALETTE");
+    h.click("diff-base-button");
+    let (button, menu) = (h.bounds("diff-base-button"), h.bounds("diff-base-menu"));
+    assert_eq!((menu.left(), menu.top()), (button.left(), button.bottom() + px(4.0)), "under its button");
+    assert!(!h.drawn("diff-palette"));
     h.wait(|s| matches!(s.base().branches, Some(Ok(_))));
-    assert!(h.drawn("diff-palette-marked"), "the base on show is checked");
-    // The default, then the project's base.
-    h.click("diff-palette-row-1");
+    assert_eq!(h.base_rows(), (vec![row(DEFAULT_BASE, "default"), row("main", "project base"), row("origin/main", "remote")], None));
+    let marked = |h: &Harness| h.view.read_with(&h.cx, |v, cx| v.menus.bases.select.read(cx).selected_index());
+    assert_eq!(marked(&h), Some(0), "the base on show is checked");
+
+    h.click("diff-base-option-1");
     h.wait(|s| !s.loading() && s.changeset().against == "main");
-    let header = h.read(|v| v.state().base_header());
-    assert!(!header.is_default);
-    assert_eq!(header.note, format!("default: {DEFAULT_BASE}"));
-    assert!(h.drawn("diff-base-note"));
+    assert_eq!(h.base_label(), "main");
+    assert!(!h.drawn("diff-base-menu"));
+    assert!(!h.drawn("diff-base-note"), "nor beside another branch");
+    assert!(h.diff_has_keys());
 
-    // `g b` opens it from the keys as well, and the default goes back.
+    // `g b` opens the same menu: the pick is checked, the default still named.
     h.keys("g b");
-    assert_eq!(h.mode(), "PALETTE");
+    assert_eq!(h.bounds("diff-base-menu").top(), h.bounds("diff-base-button").bottom() + px(4.0));
+    assert_eq!(h.mode(), "NORMAL");
     h.wait(|s| matches!(s.base().branches, Some(Ok(_))));
-    h.click("diff-palette-row-0");
+    assert_eq!(h.base_rows().0[0], row(DEFAULT_BASE, "default"));
+    assert_eq!(marked(&h), Some(1));
+    // It opened on the branch that shows: the one above is the default.
+    h.keys("up enter");
     h.wait(|s| !s.loading() && s.changeset().against == DEFAULT_BASE);
     assert!(h.read(|v| v.state().base_header().is_default));
+}
+
+#[gpui::test]
+fn the_base_menu_searches_and_takes_a_ref_that_isnt_listed(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    let cursor = h.cursor();
+    h.keys("g b");
+    h.wait(|s| matches!(s.base().branches, Some(Ok(_))));
+    // Letters the diff has keys for go to the search.
+    h.keys("m a i n");
+    assert_eq!(h.cursor(), cursor);
+    assert_eq!(h.base_rows().0, [row("main", "project base"), row("origin/main", "remote")], "`main` is listed: no row for it as typed");
+    h.keys("~ 2");
+    assert_eq!(h.base_rows().0, [row("Compare with “main~2”", "a branch, tag or commit")]);
+    h.keys("enter");
+    h.wait(|s| !s.loading() && s.changeset().against == "main~2");
+    assert_eq!(h.base_label(), "main~2");
+    assert!(h.diff_has_keys());
+    h.keys("j");
+    assert_eq!(h.cursor(), cursor + 1, "the diff's keys work again");
+
+    // The typed ref stays findable, and checked.
+    h.keys("g b");
+    h.wait(|s| matches!(s.base().branches, Some(Ok(_))));
+    assert_eq!(h.base_rows().0.last(), Some(&row("main~2", "")));
+    // A commit or a tag no branch has the name of.
+    h.keys("v 1 enter");
+    h.wait(|s| !s.loading() && s.changeset().against == "v1");
+}
+
+#[gpui::test]
+fn escape_or_a_click_elsewhere_closes_a_menu_and_the_diff_has_the_keys(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    for button in ["diff-base-button", "diff-commits-button"] {
+        let menu = if button == "diff-base-button" { "diff-base-menu" } else { "diff-commits-menu" };
+        h.click(button);
+        assert!(h.drawn(menu));
+        assert!(!h.diff_has_keys(), "the search has them");
+        h.keys("escape");
+        assert!(!h.drawn(menu));
+        assert!(h.diff_has_keys());
+
+        // The press only closes it: the row under it isn't clicked.
+        h.click(button);
+        assert!(h.drawn(menu));
+        let cursor = h.cursor();
+        let body = h.bounds("diff-body");
+        h.cx.simulate_click(body.bottom_right() - gpui::point(px(20.0), px(20.0)), Modifiers::none());
+        assert!(!h.drawn(menu));
+        assert!(h.diff_has_keys());
+        assert_eq!(h.cursor(), cursor);
+
+        // A second click on the button closes it too.
+        h.click(button);
+        h.click(button);
+        assert!(!h.drawn(menu));
+        assert!(h.diff_has_keys());
+    }
+    assert_eq!(h.against(), super::canned::DEFAULT_BASE);
+}
+
+#[gpui::test]
+fn the_base_menu_closes_when_the_keyboard_goes_elsewhere(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    h.keys("g b");
+    assert!(h.drawn("diff-base-menu"));
+    let view = h.view.clone();
+    let held = h.cx.update(|window, cx| view.read(cx).holds_focus(window, cx));
+    assert!(held, "a host hiding the view knows to take the keyboard back");
+    let elsewhere = h.cx.update(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        handle
+    });
+    assert!(!h.drawn("diff-base-menu"));
+    assert!(h.cx.update(|window, _| elsewhere.is_focused(window)), "and it doesn't take the keyboard");
+}
+
+#[gpui::test]
+fn a_base_menu_says_its_branches_are_coming_and_a_read_spins(cx: &mut TestAppContext) {
+    use super::canned::{Canned, Hold, DEFAULT_BASE};
+    let hold = Hold::default();
+    let held = hold.clone();
+    let mut h = open_canned(cx, move || Canned::new(SAMPLE_PATCH).holding_bases(held.clone()));
+    let lock = hold.lock().unwrap();
+    h.click("diff-base-button");
+    let known = vec![row(DEFAULT_BASE, "default"), row("main", "project base")];
+    assert_eq!(h.base_rows(), (known, Some("Listing branches…".to_string())));
+    assert!(!h.drawn("diff-base-pending"));
+    drop(lock);
+    h.wait(|s| matches!(s.base().branches, Some(Ok(_))));
+    assert_eq!((h.base_rows().0.len(), h.base_rows().1), (3, None), "they came in while it was open");
+
+    let lock = hold.lock().unwrap();
+    h.click("diff-base-option-1");
+    assert_eq!(h.base_label(), "main", "the pick, while it's read");
+    assert!(h.drawn("diff-base-pending"));
+    assert!(!h.drawn("diff-base-note"));
+    // Another can be picked meanwhile.
+    h.keys("g b");
+    assert!(h.drawn("diff-base-menu"));
+    h.keys("escape");
+    drop(lock);
+    h.wait(|s| !s.loading() && s.changeset().against == "main");
+    assert!(!h.drawn("diff-base-pending"));
+}
+
+#[gpui::test]
+fn a_base_menu_says_why_its_branches_cant_be_listed(cx: &mut TestAppContext) {
+    use super::canned::Canned;
+    let mut h = open_canned(cx, || Canned::new(SAMPLE_PATCH).unlisted("the machine is offline, and it was a long way to go to find that out"));
+    h.keys("g b");
+    h.wait(|s| s.base().branches.is_some());
+    let (rows, note) = h.base_rows();
+    assert_eq!(rows.len(), 2, "the default and the project's base are still there");
+    assert!(note.unwrap().starts_with("Couldn't list the branches: the machine is offline"));
+}
+
+#[gpui::test]
+fn a_narrow_pane_shortens_the_base_and_keeps_its_arrow(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    let wide = h.bounds("diff-base-button").size.width;
+    h.cx.simulate_resize(gpui::size(px(240.0), px(500.0)));
+    let (button, arrow) = (h.bounds("diff-base-button"), h.bounds("diff-base-button-right"));
+    let header = h.bounds("pane-header-main");
+    assert!(button.size.width < wide, "{button:?}");
+    assert!(button.size.width >= px(44.0));
+    assert!(arrow.right() <= button.right() && button.right() <= header.right(), "{arrow:?} in {button:?} in {header:?}");
+    h.click("diff-base-button");
+    assert!(h.bounds("diff-base-menu").left() >= px(8.0), "inside the window");
 }
 
 #[gpui::test]

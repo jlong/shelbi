@@ -11652,6 +11652,11 @@ impl ShelbiWindow {
         self.open_review_pending(task, window, cx);
     }
 
+    /// The Workspace view, if one was opened.
+    pub(crate) fn offscreen_workspace(&self) -> Option<Entity<WorkspaceView>> {
+        self.workspace.clone()
+    }
+
     pub(crate) fn offscreen_review(&self) -> Option<Entity<ReviewView>> {
         self.review.clone()
     }

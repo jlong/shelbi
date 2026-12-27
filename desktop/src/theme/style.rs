@@ -38,7 +38,7 @@
 //! Spacing follows Figma's scale (2, 4, 6, 8, 12, 16).
 
 use gpui::{
-    div, point, prelude::*, px, AnyView, App, BoxShadow, Div, FontWeight, Hsla, Pixels,
+    div, point, prelude::*, px, AnyElement, AnyView, App, BoxShadow, Div, FontWeight, Hsla, Pixels,
     SharedString, Stateful, Svg, Window,
 };
 use shelbi_core::StatusCategory;
@@ -1316,8 +1316,27 @@ pub fn filter_chip(
     open: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    dropdown_chip(id, label, ChipEnd::Chevron, filter_chip_kind(selected, open), theme)
+}
+
+/// What stands at a [`dropdown_chip`]'s right.
+pub enum ChipEnd {
+    /// The dropdown's chevron.
+    Chevron,
+    /// Something in its place (a spinner while a pick is read).
+    Other(AnyElement),
+}
+
+/// A dropdown in a pane's header ([`filter_chip`]) in the `kind` style, with
+/// `end` after its label.
+pub fn dropdown_chip(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    end: ChipEnd,
+    kind: ButtonKind,
+    theme: &Theme,
+) -> Stateful<Div> {
     let id: SharedString = id.into();
-    let kind = filter_chip_kind(selected, open);
     let c = button_colors(kind, theme);
     let part = |name: &'static str| {
         let selector = format!("{id}-{name}");
@@ -1326,7 +1345,13 @@ pub fn filter_chip(
     let d = button_shell(id.clone(), kind, ButtonSize::Small, theme).cursor_pointer();
     fill_layer(d, id.clone(), px(6.0), [c.fill, c.hover, c.pressed])
         .child(div().debug_selector(part("label")).min_w_0().truncate().child(label.into()))
-        .child(dropdown_slot(ButtonSize::Small, c.icon).debug_selector(part("right")))
+        .child(
+            match end {
+                ChipEnd::Chevron => dropdown_slot(ButtonSize::Small, c.icon),
+                ChipEnd::Other(end) => right_slot(ButtonSize::Small, end),
+            }
+            .debug_selector(part("right")),
+        )
 }
 
 /// The style a board filter chip draws in: Select while its filter is set

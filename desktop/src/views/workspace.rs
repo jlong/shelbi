@@ -473,7 +473,7 @@ impl WorkspaceView {
     /// from its own handle once its pane attaches. Left on a handle that isn't
     /// drawn, no key would reach anything, the window's chords included.
     fn focus_off_hidden_diff(&self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
-        let (diff, _) = self.diff.as_ref().filter(|(d, _)| d.read(cx).contains_focus(window))?;
+        let (diff, _) = self.diff.as_ref().filter(|(d, _)| d.read(cx).holds_focus(window, cx))?;
         if self.diff_on_show().is_some_and(|shown| shown == diff) {
             return None;
         }
@@ -885,6 +885,16 @@ impl WorkspaceView {
                 }
             }
         });
+    }
+
+    /// Shelbi's own diff, whatever the fixture's settings say, with the
+    /// keyboard.
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_show_diff(&mut self, cx: &mut Context<Self>) {
+        if let Some(details) = &mut self.details {
+            details.apps.builtin_diff = true;
+        }
+        self.apply(WsEffect::ShowDiff, cx);
     }
 
     /// Whether View Diff is Shelbi's own, as the settings read last.
@@ -2228,6 +2238,36 @@ pub(crate) mod tests {
         h.draw();
         let in_diff = h.cx.update(|window, cx| h.view.read(cx).diff_with_focus(window, cx).is_some());
         assert!(in_diff, "and back to the diff");
+    }
+
+    #[gpui::test]
+    fn the_diffs_base_menu_takes_the_keys_and_gives_them_back(cx: &mut TestAppContext) {
+        let mut h = open_builtin(cx);
+        h.update(|v, cx| v.show("alpha", Some(row("alpha", Some("t-1"), WorkspaceBadge::Working, false)), cx));
+        h.draw();
+        h.click("ws-switch-diff");
+        h.draw();
+        let in_diff = |h: &mut Harness| h.cx.update(|window, cx| h.view.read(cx).diff_with_focus(window, cx).is_some());
+        h.click("diff-base-button");
+        h.draw();
+        assert!(h.cx.debug_bounds("diff-base-menu").is_some());
+        // `m` and `j` are the panel's keys, and the diff's: here they're typed.
+        h.cx.simulate_keystrokes("m j");
+        h.draw();
+        assert!(!in_diff(&mut h));
+        assert!(!h.events().iter().any(|e| matches!(e, WorkspaceEvent::OpenTask(_))));
+        h.cx.simulate_keystrokes("escape");
+        h.draw();
+        assert!(h.cx.debug_bounds("diff-base-menu").is_none());
+        assert!(in_diff(&mut h), "Escape is the menu's: the diff keeps the keyboard");
+
+        // The agent's view, asked for with the menu open, gets the keyboard.
+        h.click("diff-base-button");
+        h.update(|v, cx| v.view_shortcut(1, cx));
+        h.cx.run_until_parked();
+        h.draw();
+        let in_agent = h.cx.update(|window, cx| h.view.read(cx).content.read(cx).contains_focus(window, cx));
+        assert!(in_agent);
     }
 
     #[gpui::test]

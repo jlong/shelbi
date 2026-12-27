@@ -34,6 +34,12 @@
 //! fill at rest and the chevron hidden, both showing while the pointer is
 //! over the control or its row (a gpui group), and the full control with
 //! its ring while focused or open.
+//!
+//! The **header** variant ([`Select::set_header`]) is for a pane's header: the
+//! trigger is the header's own dropdown button (28 tall, the down chevron, the
+//! Select style while open), as wide as its value and cut short in a narrow
+//! pane. [`Select::set_home`] says what has the keyboard when the menu closes,
+//! and [`Select::set_typed`] lets a search pick what was typed itself.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -203,6 +209,10 @@ pub enum SelectEvent {
     OpenChanged(bool),
 }
 
+/// What was typed was picked itself, not an option ([`Select::set_typed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedPick(pub String);
+
 /// A line of the open menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuLine {
@@ -282,6 +292,9 @@ pub fn typeahead(labels: &[&str], from: usize, typed: &str) -> Option<usize> {
         .find(|&i| labels[i].to_lowercase().starts_with(&typed))
 }
 
+/// Makes the row for what was typed ([`Select::set_typed`]).
+type TypedRow = Rc<dyn Fn(&str) -> SelectOption>;
+
 /// A Select. Its parts are `{id}-button`, `{id}-menu`, `{id}-option-{ix}`
 /// (by index among all options), `{id}-search`, `{id}-pending` and
 /// `{id}-invalid` (the error edge) to a
@@ -301,8 +314,14 @@ pub struct Select {
     /// The table row group whose hover shows a quiet Select's fill; `Some`
     /// makes it quiet.
     quiet: Option<SharedString>,
+    /// A pane header's button, no narrower than this ([`Self::set_header`]).
+    header: Option<f32>,
+    /// What has the keyboard once the menu closes, if not the trigger.
+    home: Option<FocusHandle>,
     enabled: bool,
     pending: bool,
+    /// The spinner shows, and a pick is still taken ([`Self::set_busy`]).
+    busy: bool,
     invalid: bool,
     tooltip: Option<SharedString>,
     search: Search,
@@ -311,6 +330,8 @@ pub struct Select {
     note: Option<SharedString>,
     /// What a search that matches nothing says.
     empty: SharedString,
+    /// The row for a search that names no option, if that can be picked.
+    typed_row: Option<TypedRow>,
     open: bool,
     /// The keyboard's row, among the shown options.
     highlight: usize,
@@ -325,6 +346,7 @@ pub struct Select {
 }
 
 impl EventEmitter<SelectEvent> for Select {}
+impl EventEmitter<TypedPick> for Select {}
 
 impl Focusable for Select {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -343,14 +365,18 @@ impl Select {
             width: SelectWidth::Fixed(SELECT_W),
             menu_width: 0.0,
             quiet: None,
+            header: None,
+            home: None,
             enabled: true,
             pending: false,
+            busy: false,
             invalid: false,
             tooltip: None,
             search: Search::Auto,
             search_placeholder: "Search".into(),
             note: None,
             empty: "No matches".into(),
+            typed_row: None,
             open: false,
             highlight: 0,
             query: None,
@@ -363,10 +389,17 @@ impl Select {
         }
     }
 
-    /// The options, in groups. The keyboard's row stays in range.
+    /// The options, in groups. In an open menu the keyboard's row stays on
+    /// its option wherever that moved to, or on the one the search names.
     pub fn set_groups(&mut self, groups: Vec<SelectGroup>, cx: &mut Context<Self>) {
+        let label = |this: &Self, row: usize| this.row(row, cx).map(|o| o.label);
+        let was = if self.open { label(self, self.highlight) } else { None };
         self.groups = groups;
         let count = self.shown(cx).len();
+        if was.is_some() && label(self, self.highlight) != was {
+            let moved = (0..count).find(|&row| label(self, row) == was);
+            self.highlight = moved.or_else(|| self.named_row(cx)).unwrap_or(self.highlight);
+        }
         self.highlight = self.highlight.min(count.saturating_sub(1));
         cx.notify();
     }
@@ -410,6 +443,22 @@ impl Select {
         cx.notify();
     }
 
+    /// Draw the trigger as a dropdown in a pane's header: as wide as its
+    /// value, shortened to no less than `min` where the header is narrow (as
+    /// [`crate::panes::header::gives_way`] has it).
+    pub fn set_header(&mut self, min: f32, cx: &mut Context<Self>) {
+        self.header = Some(min);
+        cx.notify();
+    }
+
+    /// Give the keyboard to `home` when the menu closes, however it does. The
+    /// trigger then never holds it, and Tab passes it by.
+    pub fn set_home(&mut self, home: FocusHandle, cx: &mut Context<Self>) {
+        self.focus = self.focus.clone().tab_stop(false);
+        self.home = Some(home);
+        cx.notify();
+    }
+
     /// Whether it takes a pick. Disabled, it draws at 40% and closes. (A
     /// disabled setting row already dims and covers its control: a Select
     /// in one needs only that.)
@@ -432,6 +481,15 @@ impl Select {
             if pending {
                 self.close(cx);
             }
+            cx.notify();
+        }
+    }
+
+    /// What was picked is being read: the spinner in the chevron's place.
+    /// Another pick is still taken, unlike [`Self::set_pending`].
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if self.busy != busy {
+            self.busy = busy;
             cx.notify();
         }
     }
@@ -470,9 +528,47 @@ impl Select {
         cx.notify();
     }
 
-    #[allow(dead_code)] // Built ahead of the Settings pages that use it.
+    /// Let a search that is no option's label be picked itself, as the last
+    /// row, which `row` draws from what was typed ([`TypedPick`]).
+    pub fn set_typed(&mut self, row: impl Fn(&str) -> SelectOption + 'static, cx: &mut Context<Self>) {
+        self.typed_row = Some(Rc::new(row));
+        cx.notify();
+    }
+
+    /// What the search holds, trimmed.
+    fn typed_text(&self, cx: &App) -> String {
+        self.query_text(cx).trim().to_string()
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Whether the keyboard is in the menu's search, or on the trigger.
+    pub fn has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self.query.as_ref().is_some_and(|q| q.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// What the open menu lists, for tests.
+    #[cfg(test)]
+    pub fn shown_options(&self, cx: &App) -> Vec<SelectOption> {
+        (0..self.shown(cx).len()).filter_map(|row| self.row(row, cx)).collect()
+    }
+
+    #[cfg(test)]
+    pub fn note_text(&self) -> Option<String> {
+        self.note.as_ref().map(|n| n.to_string())
+    }
+
+    #[cfg(test)]
+    pub fn label_text(&self) -> String {
+        self.shown_value().map_or_else(|| self.placeholder.to_string(), |v| v.label.to_string())
+    }
+
+    #[cfg(test)]
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected
     }
 
     /// The option at `ix` among all of them.
@@ -496,9 +592,39 @@ impl Select {
         self.query.as_ref().map(|q| q.read(cx).value().to_string()).unwrap_or_default()
     }
 
-    /// The menu's lines for the current search.
+    /// The menu's lines for the current search. The row for what was typed is
+    /// the option one past the last, and stands in for "No matches".
     pub fn lines(&self, cx: &App) -> Vec<MenuLine> {
-        menu_lines(&self.groups, &self.query_text(cx), &self.empty)
+        let mut lines = menu_lines(&self.groups, &self.query_text(cx), &self.empty);
+        if self.typed_option(cx).is_some() {
+            lines.retain(|l| !matches!(l, MenuLine::Note(_)));
+            lines.push(MenuLine::Option(self.count()));
+        }
+        lines
+    }
+
+    /// The row for what was typed, unless that is an option's label.
+    fn typed_option(&self, cx: &App) -> Option<SelectOption> {
+        let row = self.typed_row.as_ref()?;
+        let typed = self.typed_text(cx);
+        let listed = self.groups.iter().flat_map(|g| &g.options).any(|o| o.label.as_ref() == typed);
+        (!typed.is_empty() && !listed).then(|| row(&typed))
+    }
+
+    /// The row whose option the search names in full, if one does.
+    fn named_row(&self, cx: &App) -> Option<usize> {
+        let typed = self.typed_text(cx);
+        self.shown(cx).iter().position(|&ix| self.option(ix).is_some_and(|o| o.label.as_ref() == typed))
+    }
+
+    /// What the menu's row `row` draws, for the current search.
+    fn row(&self, row: usize, cx: &App) -> Option<SelectOption> {
+        let ix = *self.shown(cx).get(row)?;
+        if ix < self.count() {
+            self.option(ix).cloned()
+        } else {
+            self.typed_option(cx)
+        }
     }
 
     /// The options shown for the current search, in order.
@@ -527,9 +653,15 @@ impl Select {
         } else {
             window.focus(&self.focus, cx);
         }
+        self.light_selected(cx);
+        cx.emit(SelectEvent::OpenChanged(true));
+    }
+
+    /// Put the keyboard's row on the current option: where opening starts it,
+    /// for an owner that fills the menu as it opens.
+    pub fn light_selected(&mut self, cx: &mut Context<Self>) {
         let shown = self.shown(cx);
         self.highlight = self.selected.and_then(|s| shown.iter().position(|&ix| ix == s)).unwrap_or(0);
-        cx.emit(SelectEvent::OpenChanged(true));
         cx.notify();
     }
 
@@ -542,7 +674,8 @@ impl Select {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         self._query_changed = Some(cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.highlight = 0;
+                // The option it names in full, else the first.
+                this.highlight = this.named_row(cx).unwrap_or(0);
                 this.scroll.handle().scroll_to_item(0);
                 cx.notify();
             }
@@ -560,12 +693,12 @@ impl Select {
         }
     }
 
-    /// Close the menu, the trigger taking the keyboard back (from the search
-    /// field).
+    /// Close the menu, the trigger (or [`Self::set_home`]'s place) taking the
+    /// keyboard back from the search field.
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open {
             self.close(cx);
-            window.focus(&self.focus, cx);
+            window.focus(self.home.as_ref().unwrap_or(&self.focus), cx);
         }
     }
 
@@ -587,11 +720,15 @@ impl Select {
         cx.notify();
     }
 
-    /// Pick the option `ix` (among all of them): announced, and the menu
-    /// closed.
+    /// Pick the option `ix` (among all of them, then the row for what was
+    /// typed): announced, and the menu closed.
     fn pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(window, cx);
-        cx.emit(SelectEvent::Picked(ix));
+        if ix < self.count() {
+            cx.emit(SelectEvent::Picked(ix));
+        } else {
+            cx.emit(TypedPick(self.typed_text(cx)));
+        }
     }
 
     /// Pick the keyboard's row.
@@ -655,6 +792,44 @@ impl Select {
     /// its place), else the placeholder.
     fn shown_value(&self) -> Option<SelectOption> {
         self.value.clone().or_else(|| self.selected.and_then(|ix| self.option(ix).cloned()))
+    }
+
+    /// What stands in the chevron's place while a pick is on its way.
+    fn spinner(&self, theme: &Theme) -> Option<impl IntoElement> {
+        let id = format!("{}-pending", self.id);
+        (self.pending || self.busy).then(|| {
+            let selector = id.clone();
+            div()
+                .debug_selector(move || selector)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(CHEVRON))
+                .child(spinner_sized(SharedString::from(id), theme.icon, SPINNER))
+        })
+    }
+
+    /// The trigger in a pane's header: the dropdown button the other headers
+    /// have ([`style::filter_chip`]), with this Select's value.
+    fn render_header_trigger(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx);
+        let id = SharedString::from(format!("{}-button", self.id));
+        let label = self.shown_value().map_or_else(|| self.placeholder.clone(), |v| v.label);
+        let end = match self.spinner(&theme) {
+            Some(spinner) => style::ChipEnd::Other(spinner.into_any_element()),
+            None => style::ChipEnd::Chevron,
+        };
+        style::dropdown_chip(id, label, end, style::filter_chip_kind(false, self.open), &theme)
+            .min_w_0()
+            .flex_shrink(1.0)
+            .when(!self.enabled, |d| d.opacity(0.4))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .when(self.takes_input(), |d| d.on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))))
+            .child(style::anchor_probe(&self.trigger))
+            .when_some(self.tooltip.clone(), |d, t| d.tooltip(style::tooltip(t)))
+            .into_any_element()
     }
 
     fn render_trigger(&self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -729,17 +904,8 @@ impl Select {
                 .text_color(theme.form_hint)
                 .child(self.placeholder.clone()),
         };
-        let end = if self.pending {
-            let pending_id = format!("{}-pending", self.id);
-            let selector = pending_id.clone();
-            div()
-                .debug_selector(move || selector)
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(CHEVRON))
-                .child(spinner_sized(SharedString::from(pending_id), theme.icon, SPINNER))
+        let end = if let Some(spinner) = self.spinner(&theme) {
+            spinner.into_any_element()
         } else {
             let chevron_id = format!("{}-chevron", self.id);
             div()
@@ -747,6 +913,7 @@ impl Select {
                 .flex_none()
                 .when(quiet.is_some(), |d| d.opacity(0.0).group_hover(group, |s| s.opacity(1.0)))
                 .child(heroicon(icons::CHEVRON_UP_DOWN).size(px(CHEVRON)).text_color(theme.icon))
+                .into_any_element()
         };
         let d = d
             .children(leading.map(|l| leading_element(&l, &theme)))
@@ -816,7 +983,8 @@ impl Select {
                 MenuLine::Note(text) => note(text.clone(), &theme),
                 MenuLine::Option(ix) => {
                     let ix = *ix;
-                    let Some(option) = self.option(ix) else { continue };
+                    let option = if ix < self.count() { self.option(ix).cloned() } else { self.typed_option(cx) };
+                    let Some(option) = option else { continue };
                     style::select_row(
                         SharedString::from(format!("{prefix}-option-{ix}")),
                         Some(ix) == highlighted,
@@ -929,23 +1097,28 @@ impl Select {
             placed(&self.trigger, menu)
                 .gap(MENU_GAP)
                 // A press outside the menu, the trigger included, closes it.
-                .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.close(cx))),
+                .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| match this.home {
+                    Some(_) => this.dismiss(window, cx),
+                    None => this.close(cx),
+                })),
         )
         .with_priority(1)
         .into_any_element()
     }
 }
 
-/// A line in the menu that isn't an option (still reading, no matches).
+/// A line in the menu that isn't an option (still reading, no matches, why a
+/// list couldn't be read). A long one wraps.
 fn note(text: SharedString, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(ROW_H))
+        .min_h(px(ROW_H))
         .px(px(8.0))
+        .py(px(5.0))
         .text_color(theme.muted)
-        .child(text)
+        .child(div().flex_1().min_w_0().child(text))
         .into_any_element()
 }
 
@@ -964,15 +1137,20 @@ fn leading_element(leading: &Leading, theme: &Theme) -> AnyElement {
 impl Render for Select {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let trigger = self.render_trigger(focused, cx);
+        let trigger = match self.header {
+            Some(_) => self.render_header_trigger(cx),
+            None => self.render_trigger(focused, cx),
+        };
         if !self.open {
             self.scroll.follow(None);
         }
         let menu = self.open.then(|| self.render_menu(cx));
         div()
             .relative()
-            .flex_none()
-            .when(self.width == SelectWidth::Full, |d| d.w_full())
+            .map(|d| match self.header {
+                Some(min) => d.flex().min_w(px(min)).flex_shrink(1.0),
+                None => d.flex_none().when(self.width == SelectWidth::Full, |d| d.w_full()),
+            })
             .child(trigger)
             .children(menu)
     }
@@ -1100,6 +1278,53 @@ mod tests {
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
         assert_eq!(*picked.borrow(), [9]);
+    }
+
+    #[gpui::test]
+    fn a_search_starts_on_the_option_it_names_and_can_pick_what_was_typed(cx: &mut TestAppContext) {
+        let (select, mut cx, picked) = select(cx, 0);
+        let typed = Rc::new(RefCell::new(Vec::new()));
+        let sink = typed.clone();
+        cx.update(|_, cx| cx.subscribe(&select, move |_, TypedPick(t): &TypedPick, _| sink.borrow_mut().push(t.clone())).detach());
+        let options = |labels: &[&'static str]| vec![SelectGroup::new(labels.iter().map(|l| SelectOption::new(*l)).collect())];
+        select.update_in(&mut cx, |s, window, cx| {
+            s.set_search(Search::Always, "Search", cx);
+            s.set_groups(options(&["old/main", "main"]), cx);
+            s.set_typed(|t| SelectOption::new(format!("Use {t}")), cx);
+            s.open(window, cx);
+        });
+        cx.run_until_parked();
+        // Both have it in them; Return is for the one that is it.
+        cx.simulate_input("main");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*picked.borrow(), [1]);
+        // What was typed comes after what it matches, and alone otherwise.
+        select.update_in(&mut cx, |s, window, cx| s.open(window, cx));
+        cx.simulate_input("mai");
+        let rows = |cx: &VisualTestContext| {
+            select.read_with(cx, |s, cx| s.shown_options(cx).iter().map(|o| o.label.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(rows(&cx), ["old/main", "main", "Use mai"]);
+        cx.simulate_input("x");
+        assert_eq!(rows(&cx), ["Use maix"], "in place of No matches");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*typed.borrow(), ["maix"]);
+        assert_eq!(picked.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn options_that_arrive_leave_the_keyboard_on_its_row(cx: &mut TestAppContext) {
+        let (select, mut cx, picked) = select(cx, 0);
+        let options = |labels: &[&'static str]| vec![SelectGroup::new(labels.iter().map(|l| SelectOption::new(*l)).collect())];
+        select.update_in(&mut cx, |s, window, cx| {
+            s.set_groups(options(&["Alpha", "Zeta"]), cx);
+            s.set_selected(Some(1), cx);
+            s.open(window, cx);
+            s.set_groups(options(&["Alpha", "Beta", "Gamma", "Zeta"]), cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*picked.borrow(), [3], "still Zeta");
     }
 
     #[gpui::test]
