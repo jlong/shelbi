@@ -75,7 +75,7 @@
 
 use gpui::{
     canvas, deferred, div, prelude::*, px, AnyElement, ClickEvent, Context, CursorStyle, Div, ElementId, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString, Stateful, Window,
+    MouseButton, MouseDownEvent, ScrollHandle, SharedString, Stateful,
 };
 use gpui_kit::base::TextView;
 use shelbi_app::issue_edit::{Field, Resolution, SaveStatus};
@@ -98,6 +98,7 @@ use super::task_panel;
 use super::tab_bar::CONTEXT_GAP;
 use super::workflow_editor::{dropdown, menu_dropdown, MENU_W};
 use crate::assets::{heroicon, icons};
+use crate::elements::edge_drag;
 use crate::elements::placed::{placed, MenuScroll};
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
@@ -513,12 +514,6 @@ fn with_session(
 ) -> AnyElement {
     let session_h = p.bounds.map_or(SESSION_H, |b| p.split.session_height(b.size.height.as_f32()));
     let this = cx.entity().downgrade();
-    let stop_drag = |this: &mut IssuesView, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<IssuesView>| {
-        if let Some(p) = this.pane_session.as_mut().filter(|p| p.dragging) {
-            p.dragging = false;
-            cx.notify();
-        }
-    };
     div()
         .id("pane-split")
         .debug_selector(|| "pane-split".into())
@@ -528,16 +523,6 @@ fn with_session(
         .flex_1()
         .min_h_0()
         .w_full()
-        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-            if let Some(p) = this.pane_session.as_mut() {
-                if let (true, Some(b)) = (p.dragging, p.bounds) {
-                    p.split.drag_to((ev.position.y - b.origin.y).as_f32(), b.size.height.as_f32());
-                    cx.notify();
-                }
-            }
-        }))
-        .on_mouse_up(MouseButton::Left, cx.listener(stop_drag))
-        .on_mouse_up_out(MouseButton::Left, cx.listener(stop_drag))
         .child(details)
         .child(split_handle(p, theme, cx))
         .child(
@@ -577,6 +562,26 @@ fn with_session(
             .absolute()
             .size_full(),
         )
+        .child(edge_drag::follow(
+            "pane-split-edge",
+            p.drag.is_some().then_some(CursorStyle::ResizeUpDown),
+            |this: &mut IssuesView| this.pane_session.as_ref().is_some_and(|p| p.drag.is_some()),
+            |this, to, _, cx| {
+                if let Some(p) = this.pane_session.as_mut() {
+                    if let (Some(grab), Some(b)) = (p.drag, p.bounds) {
+                        p.split.drag_to((to.y - b.origin.y).as_f32() - grab, b.size.height.as_f32());
+                        cx.notify();
+                    }
+                }
+            },
+            |this, cx| {
+                if let Some(p) = this.pane_session.as_mut() {
+                    p.drag = None;
+                }
+                cx.notify();
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -584,7 +589,7 @@ fn with_session(
 /// at its foot and the 32 x 4 grip centered over it. Drag it, or give it the
 /// keys (a click) and step it with ↑ / ↓.
 fn split_handle(p: &PaneSession, theme: &Theme, cx: &mut Context<IssuesView>) -> Stateful<Div> {
-    let grip = if p.dragging { theme.icon } else { theme.divider };
+    let grip = if p.drag.is_some() { theme.icon } else { theme.divider };
     let hover = theme.icon;
     div()
         .id("pane-split-handle")
@@ -616,9 +621,11 @@ fn split_handle(p: &PaneSession, theme: &Theme, cx: &mut Context<IssuesView>) ->
         )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 if let Some(p) = this.pane_session.as_mut() {
-                    p.dragging = true;
+                    p.drag = Some(p.bounds.map_or(0.0, |b| {
+                        (ev.position.y - b.origin.y).as_f32() - p.split.handle_middle(b.size.height.as_f32())
+                    }));
                     window.focus(&p.handle_focus, cx);
                 }
                 window.prevent_default();

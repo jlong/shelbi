@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use gpui::{
     canvas, div, prelude::*, px, AnyElement, Context, CursorStyle, Div, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Role, SharedString,
+    Role, SharedString,
 };
 use shelbi_app::orchestrator_switch::agent_title;
 use shelbi_app::panes::launch::{describe, program_label, spoken, SpokenState};
@@ -228,28 +228,14 @@ fn render_panes(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
-                        w.pane_divider_pressed(&at, path.clone(), axis, ev.click_count, cx);
+                        w.pane_divider_pressed(&at, path.clone(), axis, ev.position, ev.click_count, cx);
                         cx.stop_propagation();
                     }),
                 )
                 .into_any_element(),
         );
     }
-    let moved = at.clone();
-    let released = at.clone();
-    let released_out = at.clone();
     container
-        .on_mouse_move(cx.listener(move |w, ev: &MouseMoveEvent, _, cx| {
-            w.pane_divider_moved(&moved, ev.position, cx);
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(move |w, _, _, cx| w.pane_divider_released(&released, cx)),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(move |w, _, _, cx| w.pane_divider_released(&released_out, cx)),
-        )
         .children(children)
         .child(measure)
         .into_any_element()

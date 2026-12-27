@@ -34,8 +34,8 @@
 //! the value).
 
 use gpui::{
-    canvas, div, prelude::*, px, AnyElement, BoxShadow, Bounds, Context, CursorStyle, DispatchPhase, Div,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Stateful,
+    canvas, div, prelude::*, px, AnyElement, BoxShadow, Bounds, Context, CursorStyle, Div, MouseButton,
+    MouseDownEvent, Pixels, Stateful,
 };
 
 use super::column_swap::SLIDE;
@@ -43,6 +43,7 @@ use super::pane_width::PaneWidth;
 use crate::app::RESIZE_GRAB;
 use crate::assets::{heroicon, Icon};
 use crate::elements::clocked_animation::clocked_animation;
+use crate::elements::edge_drag;
 use crate::theme::motion::{ease_out_expo, ease_out_expo_reversed, fill_layer};
 use crate::theme::style::{self, Type, Typography};
 use crate::theme::Theme;
@@ -309,12 +310,12 @@ pub fn render<V: PaneHost>(
         .flex_row()
         .justify_end()
         .child(pane)
-        .when(!closing, |layer| layer.child(resize_probe(frame, cx)))
+        .when(!closing, |layer| layer.child(layer_probe(cx)).child(resize_follow(frame, cx)))
         .into_any_element()
 }
 
 /// The pane's left edge: the sidebar edge's grab room and cursor, laid over
-/// the pane's first points. A press starts a drag ([`resize_probe`] follows
+/// the pane's first points. A press starts a drag ([`resize_follow`] follows
 /// it); while it's on, a rule lights the edge between the corners, as the
 /// sidebar's edge lights.
 fn resize_handle<V: PaneHost>(frame: &PaneFrame, id: &'static str, theme: &Theme, cx: &mut Context<V>) -> Stateful<Div> {
@@ -343,13 +344,9 @@ fn resize_handle<V: PaneHost>(frame: &PaneFrame, id: &'static str, theme: &Theme
 }
 
 /// Measures the pane's layer for the drag (and for the width the pane
-/// shows, which picks its host's layout: a change repaints), and while a drag of the pane's
-/// edge is on follows the pointer anywhere in the window until the button
-/// comes up (the pointer leaves the pane, and the layer, as it goes).
-fn resize_probe<V: PaneHost>(frame: &PaneFrame, cx: &mut Context<V>) -> impl IntoElement {
+/// shows, which picks its host's layout: a change repaints).
+fn layer_probe<V: PaneHost>(cx: &mut Context<V>) -> impl IntoElement {
     let measured = cx.entity().downgrade();
-    let weak = cx.entity().downgrade();
-    let resizing = frame.resizing();
     canvas(
         move |bounds, _, cx| {
             let _ = measured.update(cx, |this, cx| {
@@ -360,40 +357,34 @@ fn resize_probe<V: PaneHost>(frame: &PaneFrame, cx: &mut Context<V>) -> impl Int
                 }
             });
         },
-        move |_, _, window, _| {
-            if !resizing {
-                return;
-            }
-            let moved = weak.clone();
-            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Bubble {
-                    let _ = moved.update(cx, |this, cx| {
-                        if this.pane_frame().drag_to(e.position.x.as_f32()) {
-                            cx.notify();
-                        }
-                    });
-                }
-            });
-            let up = weak.clone();
-            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                if phase == DispatchPhase::Bubble {
-                    let _ = up.update(cx, |this, cx| {
-                        if !this.pane_frame().resizing() {
-                            return;
-                        }
-                        if let Some(width) = this.pane_frame().end_resize() {
-                            this.pane_resized(width, cx);
-                        }
-                        cx.notify();
-                    });
-                }
-            });
-        },
+        |_, _, _, _| {},
     )
     .absolute()
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Follows a drag of the pane's edge: the pointer leaves the pane, and the
+/// layer, as it goes.
+fn resize_follow<V: PaneHost>(frame: &PaneFrame, cx: &mut Context<V>) -> impl IntoElement {
+    edge_drag::follow(
+        "floating-pane-edge",
+        frame.resizing().then_some(CursorStyle::ResizeLeftRight),
+        |this: &mut V| this.pane_frame().resizing(),
+        |this, to, _, cx| {
+            if this.pane_frame().drag_to(to.x.as_f32()) {
+                cx.notify();
+            }
+        },
+        |this, cx| {
+            if let Some(width) = this.pane_frame().end_resize() {
+                this.pane_resized(width, cx);
+            }
+            cx.notify();
+        },
+        cx,
+    )
 }
 
 /// The frame's elevation over what it covers: Figma's `0 8 32` drop in

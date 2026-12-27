@@ -327,6 +327,9 @@ pub struct TerminalPane {
     view: TerminalView,
     /// The PTY's size (the most recently active client's).
     session_size: Size,
+    /// The latest sizes reported, newest last: one the session has is this
+    /// pane's doing.
+    asked: Vec<Size>,
     /// The session program's working directory, for clicked relative paths.
     cwd: Option<PathBuf>,
     /// What the grid's default background is ([`Self::set_surface`]).
@@ -644,9 +647,8 @@ impl TerminalPane {
     /// Report a debounced resize now (gpui timers don't fire offscreen).
     #[cfg(feature = "visual-check")]
     pub fn offscreen_flush_resize(&mut self) {
-        if let (Some(io), Some(size)) = (self.io.as_ref(), self.pending_size.take()) {
-            io.resize(size);
-            self.reported_size = Some(size);
+        if let Some(size) = self.pending_size.take() {
+            self.report_size(size);
             self.resize_task = None;
         }
     }
@@ -750,6 +752,7 @@ impl TerminalPane {
             status: PaneStatus::Connecting,
             view: TerminalView::new(size),
             session_size: size,
+            asked: Vec::new(),
             cwd: None,
             surface: TerminalSurface::default(),
             io: None,
@@ -820,14 +823,15 @@ impl TerminalPane {
         self.status = PaneStatus::Live;
         // Report our size at once if we've already been laid out, and take
         // the session's size if we have focus (a reattach after a restart).
-        if let Some(viewer) = self.geometry.as_ref().map(|g| g.viewer) {
-            io.resize(viewer);
-            self.reported_size = Some(viewer);
+        let laid_out = self.geometry.as_ref().map(|g| g.viewer);
+        self.io = Some(io);
+        self.asked.clear();
+        if let Some(viewer) = laid_out {
+            self.report_size(viewer);
         }
-        if self.focused {
+        if let Some(io) = self.io.as_ref().filter(|_| self.focused) {
             io.claim();
         }
-        self.io = Some(io);
         cx.notify();
     }
 
@@ -837,15 +841,16 @@ impl TerminalPane {
     /// so a taller client that typed last (the TUI in a bigger terminal, a
     /// second window) stops sizing the session the user is now looking at.
     fn claim_size(&mut self) {
-        let Some(io) = self.io.as_ref() else {
+        if self.io.is_none() {
             return;
-        };
+        }
         if let Some(size) = self.pending_size.take() {
-            io.resize(size);
-            self.reported_size = Some(size);
+            self.report_size(size);
             self.resize_task = None;
         }
-        io.claim();
+        if let Some(io) = self.io.as_ref() {
+            io.claim();
+        }
         self.claim_wanted = false;
     }
 
@@ -1033,7 +1038,13 @@ impl TerminalPane {
         active: bool,
         cx: &mut Context<Self>,
     ) {
-        let placement = self.view.placement(self.session_size, viewer);
+        // A session with this pane's own size is about to get the next one
+        // (an edge is dragged, or the answer is on its way): its text is
+        // where that will leave it. Centered is for another viewer's size.
+        let placement = match self.asked.contains(&self.session_size) {
+            true => self.view.placement_ahead(self.session_size, viewer),
+            false => self.view.placement(self.session_size, viewer),
+        };
         self.geometry = Some(Geometry {
             bounds,
             viewer,
@@ -1119,6 +1130,20 @@ impl TerminalPane {
         self.search.is_some()
     }
 
+    /// Tell the session this pane's size.
+    fn report_size(&mut self, size: Size) {
+        let Some(io) = self.io.as_ref() else {
+            return;
+        };
+        io.resize(size);
+        self.reported_size = Some(size);
+        self.asked.retain(|s| *s != size);
+        self.asked.push(size);
+        // Enough for the answers still on their way.
+        let old = self.asked.len().saturating_sub(4);
+        self.asked.drain(..old);
+    }
+
     fn note_viewer_size(&mut self, viewer: Size, held: bool, cx: &mut Context<Self>) {
         if self.reported_size == Some(viewer) {
             self.pending_size = None;
@@ -1128,12 +1153,11 @@ impl TerminalPane {
         if self.pending_size == Some(viewer) && (held || self.resize_task.is_some()) {
             return;
         }
-        let Some(io) = self.io.as_ref() else {
+        if self.io.is_none() {
             return;
-        };
+        }
         if self.reported_size.is_none() {
-            io.resize(viewer);
-            self.reported_size = Some(viewer);
+            self.report_size(viewer);
             return;
         }
         if held {
@@ -1145,9 +1169,8 @@ impl TerminalPane {
         }
         if self.pending_size.is_some() && self.resize_task.is_none() {
             // A hold just lifted: the motion is over, report its size now.
-            io.resize(viewer);
+            self.report_size(viewer);
             self.pending_size = None;
-            self.reported_size = Some(viewer);
             return;
         }
         self.pending_size = Some(viewer);
@@ -1155,9 +1178,8 @@ impl TerminalPane {
         self.resize_task = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |pane, _| {
-                if let (Some(io), Some(size)) = (pane.io.as_ref(), pane.pending_size.take()) {
-                    io.resize(size);
-                    pane.reported_size = Some(size);
+                if let Some(size) = pane.pending_size.take() {
+                    pane.report_size(size);
                 }
                 // A claim waiting on the settled size (the window is still
                 // active: deactivating drops the wish).

@@ -54,6 +54,12 @@ impl PaneSplit {
         clamp(self.session_h, total)
     }
 
+    /// Where the middle of the handle is, from the top of a column `total`
+    /// tall.
+    pub fn handle_middle(&self, total: f32) -> f32 {
+        total - self.session_height(total) - HANDLE_H / 2.0
+    }
+
     /// Follow a handle drag: the pointer is `y` from the column's top, in a
     /// column `total` tall. The handle centers on the pointer, as far as the
     /// minimums allow.

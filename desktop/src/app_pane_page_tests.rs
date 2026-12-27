@@ -312,9 +312,10 @@ fn a_handler_from_a_page_that_left_changes_nothing_here(cx: &mut TestAppContext)
     let before = layout(cx, h).save();
     update(cx, h, |w, window, cx| {
         w.pane_close(&from, &first, window, cx);
-        w.pane_divider_pressed(&from, divider, shelbi_app::panes::Axis::Row, 2, cx);
-        w.pane_divider_moved(&from, point(px(500.0), px(300.0)), cx);
-        w.pane_divider_released(&from, cx);
+        for clicks in [1, 2] {
+            w.pane_divider_pressed(&from, divider.clone(), shelbi_app::panes::Axis::Row, point(px(500.0), px(300.0)), clicks, cx);
+            assert!(!w.panes_dragging());
+        }
     });
     draw(cx, h);
     assert_eq!(layout(cx, h).save(), before);

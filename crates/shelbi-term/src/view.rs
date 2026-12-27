@@ -294,6 +294,16 @@ impl TerminalView {
         viewport::fit_showing(session, viewer, self.emu.content_bottom(), self.emu.cursor_screen_row())
     }
 
+    /// [`Self::placement`] for a session that is about to take the viewer's
+    /// size: its content is where the resize will leave it, so it doesn't
+    /// jump when that comes. A screen that grows keeps its top-left, except
+    /// that lines come back from history above it.
+    pub fn placement_ahead(&self, session: Size, viewer: Size) -> Placement {
+        let taller = viewer.rows.saturating_sub(session.rows) as usize;
+        let back = self.emu.history_len().min(taller).saturating_sub(self.emu.display_offset());
+        self.placement(session, viewer).at_top_left(back as u16)
+    }
+
     /// The grid line (0 = top of the live screen, negative = history) shown on
     /// the first row of `placement`'s window at the current scroll position.
     /// Viewer row `r` of the window shows line `first_shown_line + r`.
@@ -525,6 +535,36 @@ mod tests {
         assert_eq!(v.first_shown_line(&p) + viewer.rows as i32 - 1, 29);
         // A viewer at least as tall isn't anchored at all.
         assert_eq!(v.placement(session, Size::new(40, 30)).rows.src_start, 0);
+    }
+
+    /// The cursor is where the placement said it would be once the session
+    /// has the viewer's size: with no history, less of it than the rows
+    /// gained, and more; scrolled back or not; taller, shorter, and wider.
+    #[test]
+    fn a_placement_ahead_is_where_the_resize_leaves_the_screen() {
+        let session = Size::new(80, 24);
+        for lines in [3, 30, 100] {
+            for scrolled in [0, 4, 40] {
+                for viewer in [Size::new(80, 34), Size::new(110, 24), Size::new(110, 40), Size::new(80, 12)] {
+                    let what = format!("{lines} lines, scrolled {scrolled}, {viewer:?}");
+                    let mut v = TerminalView::new(session);
+                    fill_history(&mut v, lines);
+                    v.feed(b"$ ");
+                    v.scroll_up(scrolled);
+                    let shown_at = |v: &TerminalView, p: &Placement| {
+                        let row = v.emulator().grid().cursor.point.line.0 - v.first_shown_line(p);
+                        row + p.rows.pad_before as i32
+                    };
+                    let ahead = shown_at(&v, &v.placement_ahead(session, viewer));
+                    let shrinks = viewer.rows < session.rows;
+                    if shrinks && v.emulator().display_offset() > 0 {
+                        continue; // Scrolled back, a shorter screen keeps other lines in view.
+                    }
+                    v.resize(viewer);
+                    assert_eq!(shown_at(&v, &v.placement(viewer, viewer)), ahead, "{what}");
+                }
+            }
+        }
     }
 
     /// Produce enough output to build scrollback history on the normal screen.

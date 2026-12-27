@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{App, Bounds, Entity, FocusHandle, Pixels, SharedString, Subscription, Window};
+use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Point, SharedString, Subscription, Window};
 use shelbi_app::Focus;
 use shelbi_app::panes::store::{SaveDebounce, SavedLayout};
 use shelbi_app::panes::{
@@ -192,6 +192,11 @@ pub struct Ended {
 pub struct DividerDrag {
     pub path: DividerPath,
     pub axis: Axis,
+    /// How far into the gap it was pressed, in points: it stays that far
+    /// from the pointer.
+    pub grab: f32,
+    /// What was laid out when it was pressed ([`PaneSet::arrangement`]).
+    pub(crate) among: (Vec<PaneId>, Vec<DividerPath>),
 }
 
 impl PaneSet {
@@ -282,6 +287,50 @@ impl PaneSet {
     pub fn area_rect(&self) -> Option<panes::Rect<f32>> {
         let a = self.area?;
         Some(panes::Rect::new(0.0, 0.0, a.size.width.as_f32(), a.size.height.as_f32()))
+    }
+
+    /// The panes and dividers shown, in order: what a divider's path is good
+    /// for. A pane that closes under a drag may leave another divider at it.
+    pub(crate) fn arrangement(&self) -> Option<(Vec<PaneId>, Vec<DividerPath>)> {
+        let solved = self.layout.solve(self.area_rect()?, &self.metrics);
+        let panes = solved.panes.into_iter().map(|(id, _)| id).collect();
+        Some((panes, solved.dividers.into_iter().map(|d| d.path).collect()))
+    }
+
+    /// The divider at `path` held from a press at `at`, in window
+    /// coordinates.
+    pub(crate) fn hold_divider(&self, path: DividerPath, axis: Axis, at: Point<Pixels>) -> Option<DividerDrag> {
+        let solved = self.layout.solve(self.area_rect()?, &self.metrics);
+        let gap = solved.dividers.iter().find(|d| d.path == path)?.rect;
+        let start = if axis == Axis::Row { gap.x } else { gap.y };
+        Some(DividerDrag { grab: self.along(axis, at)? - start, path, axis, among: self.arrangement()? })
+    }
+
+    /// How far `at`, in window coordinates, is into the split area.
+    fn along(&self, axis: Axis, at: Point<Pixels>) -> Option<f32> {
+        let into = at - self.area?.origin;
+        Some(if axis == Axis::Row { into.x } else { into.y }.as_f32())
+    }
+
+    /// Bring the held divider to the pointer, `to` in window coordinates, or
+    /// as near as its neighbours' minimums let it. Whether anything changed.
+    /// The panes having changed under it, it is let go of.
+    pub(crate) fn drag_divider(&mut self, to: Point<Pixels>) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        if self.arrangement().as_ref() != Some(&drag.among) {
+            return true;
+        }
+        let place = self.along(drag.axis, to).zip(self.area_rect());
+        let metrics = self.metrics;
+        let moved = place.is_some_and(|(at, area)| self.layout.drag(&drag.path, at - drag.grab, area, &metrics));
+        self.drag = Some(drag);
+        if moved {
+            // The next press on it is no second click.
+            self.divider_press = None;
+        }
+        moved
     }
 
     /// The focused pane, when it is a session pane.

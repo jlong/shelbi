@@ -116,6 +116,17 @@ impl Placement {
         self.cols.pad_before + self.cols.pad_after > 0 || self.rows.pad_before + self.rows.pad_after > 0
     }
 
+    /// The same with the content at the viewer's top-left instead of
+    /// centered, under at most `above` rows of the letterbox margin.
+    pub fn at_top_left(mut self, above: u16) -> Placement {
+        for (axis, before) in [(&mut self.cols, 0), (&mut self.rows, above)] {
+            let margin = axis.pad_before + axis.pad_after;
+            axis.pad_before = before.min(margin);
+            axis.pad_after = margin - axis.pad_before;
+        }
+        self
+    }
+
     /// Translate a viewer cell `(col, row)` to the session cell it covers, or
     /// `None` if it lands in the letterbox margin or outside a clipped window.
     pub fn viewer_to_session(&self, col: u16, row: u16) -> Option<(u16, u16)> {
@@ -198,6 +209,21 @@ mod tests {
         // Right / bottom margin map to nothing.
         assert_eq!(p.viewer_to_session(90, 3), None);
         assert_eq!(p.viewer_to_session(10, 27), None);
+    }
+
+    #[test]
+    fn at_the_top_left_the_margin_is_all_after() {
+        let p = fit(Size::new(80, 24), Size::new(101, 30)).at_top_left(0);
+        assert!(p.is_letterboxed());
+        assert_eq!(p.viewer_to_session(0, 0), Some((0, 0)));
+        assert_eq!(p.viewer_to_session(79, 23), Some((79, 23)));
+        assert_eq!((p.cols.pad_after, p.rows.pad_after), (21, 6));
+        let p = p.at_top_left(4);
+        assert_eq!(p.viewer_to_session(0, 4), Some((0, 0)));
+        assert_eq!(p.at_top_left(9).rows.pad_after, 0, "no more than there is");
+        // What is clipped stays as it was: here the last of 40 rows.
+        let p = fit_showing(Size::new(80, 40), Size::new(100, 30), 39, Some(39));
+        assert_eq!(p.at_top_left(3).rows, p.rows);
     }
 
     #[test]
