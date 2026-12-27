@@ -2262,13 +2262,13 @@ impl Run {
                 ReviewDeps {
                     ops: Arc::new(Ops),
                     sessions: Rc::new(move |_task| d()),
-                    diff: DiffDeps::canned("", Arc::default()),
+                    diff: DiffDeps::canned(crate::views::diff_view::canned::SAMPLE_PATCH, Arc::default()),
                 }
             };
             let workspace = WorkspaceDeps {
                 ops: Arc::new(Ops),
                 sessions: session_deps.clone(),
-                diff: DiffDeps::canned("", Arc::default()),
+                diff: DiffDeps::canned(crate::views::diff_view::canned::SAMPLE_PATCH, Arc::default()),
             };
             cx.new(|cx| {
                 ShelbiWindow::figma(
@@ -2628,6 +2628,65 @@ impl Run {
             self.cx.run_until_parked();
         }
         let _ = std::fs::remove_dir_all(&changelog);
+    }
+
+    /// What the Diff pane compares with (`diff-base-dropdown`; no Figma frame
+    /// draws it, so checked by eye): `diff-base` and `diff-base-open`, a
+    /// workspace's diff with the menu closed and open; `diff-base-picked`,
+    /// open again on another branch; `diff-base-typed`, a ref that isn't
+    /// listed; `diff-commits-open`, the file list's menu; and
+    /// `diff-base-narrow` and `-narrow-open`, beside a shell.
+    ///
+    /// `SHELBI_VISUAL_ONLY=diff-base` renders just these.
+    fn diff_base(&mut self) {
+        use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
+        let handle = self.open();
+        self.click(handle, View::Session("alpha".into()));
+        self.settle(handle);
+        let workspace = handle.update(&mut self.cx, |w, _, _| w.offscreen_workspace()).unwrap().expect("a workspace is up");
+        workspace.update(&mut self.cx, |v, cx| v.offscreen_show_diff(cx));
+        self.settle(handle);
+        let diff = workspace.read_with(&self.cx, |v, _| v.diff_on_show().cloned()).expect("its diff is up");
+        // The canned diff has no wake.
+        let settle = |run: &mut Self| {
+            for _ in 0..3 {
+                run.settle(handle);
+                diff.update(&mut run.cx, |d, cx| d.poll_now(cx));
+            }
+            run.settle(handle);
+        };
+        let keys = |run: &mut Self, keys: &str| {
+            run.cx.simulate_keystrokes(handle.into(), keys);
+            settle(run);
+        };
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
+        settle(self);
+        self.capture(handle, "diff-base");
+        keys(self, "g b");
+        self.capture(handle, "diff-base-open");
+        keys(self, "down enter");
+        keys(self, "g b");
+        self.capture(handle, "diff-base-picked");
+        keys(self, "v 1 . 2");
+        self.capture(handle, "diff-base-typed");
+        keys(self, "escape");
+        keys(self, "c");
+        self.capture(handle, "diff-commits-open");
+        keys(self, "escape");
+        let command = |run: &mut Self, cmd| {
+            handle.update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx)).unwrap();
+            settle(run);
+        };
+        command(self, PaneCommand::SplitRight);
+        handle.update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
+        settle(self);
+        for _ in 0..40 {
+            command(self, PaneCommand::Resize(Direction::Left));
+        }
+        command(self, PaneCommand::Focus(Direction::Left));
+        self.capture(handle, "diff-base-narrow");
+        keys(self, "g b");
+        self.save(handle, "diff-base-narrow-open");
     }
 
     /// A pane dragged by its header (`pane-header-drag`; no Figma frame draws
@@ -7439,6 +7498,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "diff-base") {
+            self.diff_base();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "pane-drag") {
             self.pane_drag(&orch);
             return;
@@ -7473,6 +7537,7 @@ impl Run {
         self.terminal_states(&orch);
         self.split_panes(&orch);
         self.pane_headers(&orch);
+        self.diff_base();
         self.rename(&orch);
         self.remote_shells();
         self.focus_backgrounds(&orch);

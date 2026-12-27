@@ -168,6 +168,11 @@ pub struct Canned {
     files: Files,
     /// While a test has this locked, image reads wait for it.
     image_reads: Hold,
+    /// While a test has this locked, the list of branches and a read against
+    /// any base but the default wait for it.
+    base_reads: Hold,
+    /// Why the branches can't be listed.
+    unlisted: Option<String>,
 }
 
 /// A lock a test takes to say when the reads behind it finish.
@@ -202,6 +207,8 @@ impl Canned {
             pr: None,
             files: Files::default(),
             image_reads: Hold::default(),
+            base_reads: Hold::default(),
+            unlisted: None,
         }
     }
 
@@ -209,6 +216,21 @@ impl Canned {
     #[cfg(test)]
     pub fn holding_images(mut self, hold: Hold) -> Self {
         self.image_reads = hold;
+        self
+    }
+
+    /// With a list of branches, and reads against another base, that wait while
+    /// `hold` is locked.
+    #[cfg(test)]
+    pub fn holding_bases(mut self, hold: Hold) -> Self {
+        self.base_reads = hold;
+        self
+    }
+
+    /// With branches that can't be listed, for `why`.
+    #[cfg(test)]
+    pub fn unlisted(mut self, why: &str) -> Self {
+        self.unlisted = Some(why.to_string());
         self
     }
 
@@ -227,6 +249,9 @@ impl Canned {
 impl DiffBackend for Canned {
     /// Any base reads the same patch, but one: [`MISSING_BASE`] isn't there.
     fn changeset(&self, scope: &CommitScope, base: &str) -> Result<RawChangeset, String> {
+        if base != DEFAULT_BASE {
+            drop(self.base_reads.lock());
+        }
         if base == MISSING_BASE {
             return Err(format!("There's no branch or commit `{base}` in this repository."));
         }
@@ -238,6 +263,10 @@ impl DiffBackend for Canned {
     }
 
     fn branches(&self) -> Result<BranchList, String> {
+        drop(self.base_reads.lock());
+        if let Some(why) = &self.unlisted {
+            return Err(why.clone());
+        }
         Ok(BranchList {
             local: vec!["main".to_string(), DEFAULT_BASE.to_string()],
             remote: vec!["origin/main".to_string()],

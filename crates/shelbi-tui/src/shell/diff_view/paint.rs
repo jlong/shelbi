@@ -254,7 +254,7 @@ fn paint_header(p: &Paint<'_>, buf: &mut Buffer, row: Rect) {
         x = x.saturating_add(text.width().min(room) as u16);
     };
     put("Compared with  ", muted);
-    put(&header.label(), Style::default().fg(p.colors.fg).add_modifier(Modifier::BOLD));
+    put(&format!("{} ▾", header.label()), Style::default().fg(p.colors.fg).add_modifier(Modifier::BOLD));
     if header.reading {
         put("  reading…", muted);
     } else if !header.note.is_empty() {

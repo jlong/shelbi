@@ -784,7 +784,7 @@ impl ReviewView {
     fn focus_off_hidden(&self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
         let r = self.review.as_ref().filter(|_| self.shown)?;
         let diff_up = self.diff_on_show().is_some();
-        let on_diff = !diff_up && r.diff.as_ref().is_some_and(|d| d.view.read(cx).contains_focus(window));
+        let on_diff = !diff_up && r.diff.as_ref().is_some_and(|d| d.view.read(cx).holds_focus(window, cx));
         let on_shell = !self.shell_on_show() && self.shell.read(cx).contains_focus(window, cx);
         // A pane that was dropped (detached, or its program exited) took its
         // handle with it: nothing has the keys.

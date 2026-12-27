@@ -1417,6 +1417,27 @@ mod base {
     }
 
     #[test]
+    fn a_client_with_its_own_dropdowns_takes_the_picker_out_of_the_palette() {
+        let mut d = subtask();
+        assert_eq!(d.press("g b"), [DiffEffect::ListBranches]);
+        assert_eq!(d.s.take_picker(), Some(PaletteMode::Bases));
+        assert!(matches!(d.s.mode(), Mode::Normal));
+        assert_eq!(d.s.list_branches(), [], "one read of the list at a time");
+        d.s.set_branches(Ok(branches()));
+        let items = d.s.base_items();
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["task/parent", "main", "task/sibling", "origin/main"]);
+        assert!(items[0].marked);
+
+        d.press("c");
+        assert_eq!(d.s.take_picker(), Some(PaletteMode::Commits));
+        assert_eq!(d.s.commit_items()[0].label, "All changes");
+        // The palettes that are palettes stay.
+        d.press(":");
+        assert_eq!(d.s.take_picker(), None);
+        assert!(matches!(d.s.mode(), Mode::Palette(_)));
+    }
+
+    #[test]
     fn a_typed_ref_that_fails_keeps_the_diff_and_says_why() {
         let mut d = subtask();
         let rows = d.s.table().len();

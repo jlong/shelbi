@@ -160,12 +160,7 @@ impl DiffPalette {
         // A note only says the list isn't all there yet.
         all.retain(|item| item.target != PaletteTarget::Nothing);
         // What's typed can be any ref, listed or not.
-        let typed = (self.mode == PaletteMode::Bases && !all.iter().any(|i| i.label == query)).then(|| PaletteItem {
-            label: format!("Compare with “{query}”"),
-            detail: "a branch, tag or commit".to_string(),
-            target: PaletteTarget::Base(query.to_string()),
-            marked: false,
-        });
+        let typed = (self.mode == PaletteMode::Bases && !all.iter().any(|i| i.label == query)).then(|| typed_base(query));
         let mut scorer = Scorer::new(query);
         let mut scored: Vec<(u16, usize)> = all
             .iter()
@@ -227,7 +222,7 @@ impl DiffPalette {
 }
 
 /// `All`, then uncommitted work where it can exist, then each commit.
-fn commit_items(changeset: &Changeset) -> Vec<PaletteItem> {
+pub(super) fn commit_items(changeset: &Changeset) -> Vec<PaletteItem> {
     let mut out = vec![PaletteItem {
         label: "All changes".to_string(),
         detail: String::new(),
@@ -251,7 +246,7 @@ fn commit_items(changeset: &Changeset) -> Vec<PaletteItem> {
 
 /// The default, the project's base, then each local and remote branch, once
 /// each. The one on show is marked.
-fn base_items(bases: &BaseChoices) -> Vec<PaletteItem> {
+pub(super) fn base_items(bases: &BaseChoices) -> Vec<PaletteItem> {
     let mut out: Vec<PaletteItem> = Vec::new();
     let add = |out: &mut Vec<PaletteItem>, name: &str, detail: String| {
         if name.is_empty() || out.iter().any(|i| i.label == name) {
@@ -290,6 +285,16 @@ fn base_items(bases: &BaseChoices) -> Vec<PaletteItem> {
         }
     }
     out
+}
+
+/// The row for a ref that's typed and isn't listed.
+pub fn typed_base(name: &str) -> PaletteItem {
+    PaletteItem {
+        label: format!("Compare with “{name}”"),
+        detail: "a branch, tag or commit".to_string(),
+        target: PaletteTarget::Base(name.to_string()),
+        marked: false,
+    }
 }
 
 fn note(label: String) -> PaletteItem {

@@ -27,7 +27,7 @@ use super::image::{
     self, ImageLayout, ImageMode, ImagePreview, ImageRequest, ImageSetup, ImageVersion, IMAGE_HEAD_ROWS, MAX_IMAGE_ROWS,
 };
 use super::model::{Changeset, CommitScope, DiffLine, FileDiff, LineKind, Side};
-use super::palette::{DiffPalette, PaletteMode, PaletteStep, PaletteTarget};
+use super::palette::{DiffPalette, PaletteItem, PaletteMode, PaletteStep, PaletteTarget};
 use super::pr::{place_threads, PrDetails, PrPart, PrSpan, PrThread, PrTone, PrView, PrWrite, ReviewEvent};
 use super::revert::{RevertPlan, RevertSpec};
 use super::rows::{build_rows, Folds, HunkFilter, NoticeKind, Row, RowInput, RowTable, ThreadPart, Threads, ViewMode};
@@ -1446,11 +1446,39 @@ impl DiffState {
         let mut palette = DiffPalette::new(PaletteMode::Bases);
         palette.bases = self.base_choices();
         self.mode = Mode::Palette(palette);
+        self.list_branches()
+    }
+
+    /// Read the branches a base picker lists, unless a read is out.
+    pub fn list_branches(&mut self) -> Vec<DiffEffect> {
         if self.base.listing {
             return Vec::new();
         }
         self.base.listing = true;
         vec![DiffEffect::ListBranches]
+    }
+
+    /// Take a base or commit picker that was just opened out of the palette, for
+    /// a client that has a dropdown for it ([`Self::base_items`],
+    /// [`Self::commit_items`]): which one, the mode back to normal.
+    pub fn take_picker(&mut self) -> Option<PaletteMode> {
+        let Mode::Palette(palette) = &self.mode else { return None };
+        let picker = palette.mode;
+        if !matches!(picker, PaletteMode::Bases | PaletteMode::Commits) {
+            return None;
+        }
+        self.mode = Mode::Normal;
+        Some(picker)
+    }
+
+    /// The rows of the base picker, the base on show marked.
+    pub fn base_items(&self) -> Vec<PaletteItem> {
+        super::palette::base_items(&self.base_choices())
+    }
+
+    /// The rows of the commit picker.
+    pub fn commit_items(&self) -> Vec<PaletteItem> {
+        super::palette::commit_items(&self.changeset)
     }
 
     /// Choose the palette's row `index`, as if it were selected and Enter

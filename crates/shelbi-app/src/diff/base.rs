@@ -217,7 +217,8 @@ pub struct BaseHeader {
     pub branch: String,
     /// It's the default.
     pub is_default: bool,
-    /// What goes beside it: `PR #12 base · default`, or `default: main`.
+    /// What the TUI says beside it: `PR #12 base · default`, or `default:
+    /// main`. The desktop's menu says which branch is the default.
     pub note: String,
     /// A read against `branch` is on its way.
     pub reading: bool,
@@ -249,12 +250,13 @@ impl BaseHeader {
         }
     }
 
-    /// The control's label: `main ▾`, or a placeholder before the first read.
+    /// The control's label: the branch, or a placeholder before the first
+    /// read. Each client adds its own arrow.
     pub fn label(&self) -> String {
         if self.branch.is_empty() {
-            "… ▾".to_string()
+            "…".to_string()
         } else {
-            format!("{} ▾", self.branch)
+            self.branch.clone()
         }
     }
 }
@@ -380,7 +382,7 @@ mod tests {
     fn the_header_names_the_base_and_marks_the_default() {
         let mut v = view("task/parent", BaseSource::Workflow);
         let h = BaseHeader::of(&v, "task/parent");
-        assert_eq!((h.label().as_str(), h.is_default, h.note.as_str()), ("task/parent ▾", true, "merge target · default"));
+        assert_eq!((h.label().as_str(), h.is_default, h.note.as_str()), ("task/parent", true, "merge target · default"));
         v.choose("main", "task/parent").unwrap();
         let h = BaseHeader::of(&v, "task/parent");
         assert_eq!((h.branch.as_str(), h.reading, h.note.as_str()), ("main", true, "default: task/parent"));
@@ -388,7 +390,7 @@ mod tests {
         let h = BaseHeader::of(&v, "task/parent");
         assert_eq!(h.branch, "task/parent");
         assert_eq!(h.error.as_deref(), Some("Couldn't compare with `main`: gone"));
-        assert_eq!(BaseHeader::of(&BaseView::default(), "").label(), "… ▾");
+        assert_eq!(BaseHeader::of(&BaseView::default(), "").label(), "…");
     }
 
     #[test]

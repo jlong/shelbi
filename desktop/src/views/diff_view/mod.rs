@@ -6,10 +6,10 @@
 //! The view holds a [`DiffSession`] and draws what it says:
 //!
 //! ```text
-//! │ Compared with [ task/parent ▾ ]  merge target · default                 │
+//! │ ⇄ Diff  Compared with  [ task/parent ⌄ ]                              ⋮ │
 //! ├ file list ──────────┬ the rows ([`body::DiffBody`]) ────────────────────┤
 //! │ Files 7 · +412 −37  │ ▾ M crates/shelbi-app/src/review.rs     +42 −3 ✓  │
-//! │ Commits: all ▾      │ ▾ @@ -120,6 +120,9 @@ impl ReviewDecisions        │
+//! │ [ Commits: all ⌄ ]  │ ▾ @@ -120,6 +120,9 @@ impl ReviewDecisions        │
 //! │ ✓ M review.rs +42 −3│  120  120 │     fn begin(&mut self, id: &str) {   │
 //! ├─────────────────────┴───────────────────────────────────────────────────┤
 //! │ NORMAL · unified · all lines · 1/7 · ? help                             │
@@ -31,9 +31,10 @@
 //! - **The pull request** is rows like any other: the description block above the
 //!   first file and GitHub's threads at their lines (`DiffState::pr_row`,
 //!   `thread_tag`), with the `i` panel over the view. `gh` is the session's.
-//! - **The header** names the branch the changes are compared with and marks
-//!   the default ([`DiffState::base_header`]); its button opens the base picker
-//!   (`g b`), whose branches the session lists on a worker.
+//! - **The header** names the branch the changes are compared with
+//!   ([`DiffState::base_header`]) in a dropdown (`g b`), whose menu says which
+//!   one is the default. The session lists the branches on a worker. `Commits:`
+//!   over the file list (`c`) is the other dropdown ([`menus`]).
 //! - **Changed images** are rows too: before and after, side by side or as an
 //!   onion skin, with a button that switches ([`images`]).
 //! - **Esc** lets go of what's held (a count, a selection, a search's marks);
@@ -43,6 +44,7 @@ mod body;
 #[cfg(any(test, feature = "visual-check"))]
 pub mod canned;
 mod images;
+mod menus;
 mod overlays;
 pub mod text;
 
@@ -79,9 +81,6 @@ const LIST_W: f32 = 280.0;
 const FILE_ROW_H: f32 = 28.0;
 /// The status bar's height.
 const STATUS_H: f32 = 26.0;
-/// The least of the base picker's button in a narrow pane: the start of its
-/// label.
-const BASE_MIN_W: f32 = 44.0;
 /// The pane's name in its header.
 pub const TITLE: &str = "Diff";
 
@@ -238,6 +237,8 @@ pub struct DiffView {
     pub(super) geometry: BodyGeometry,
     /// The changed images decoded for drawing.
     pictures: images::Pictures,
+    /// What the changes are compared with, and which commits show.
+    menus: menus::Menus,
     /// Take the keyboard at the next frame (the host swapped this in while
     /// its terminal had it).
     wants_focus: bool,
@@ -271,12 +272,14 @@ impl DiffView {
             }
         });
         cx.on_release(|this, cx| this.pictures.release(cx)).detach();
+        let focus_handle = cx.focus_handle();
+        let menus = menus::Menus::new(&focus_handle, cx);
         DiffView {
             target,
             place,
             session,
             open_file: deps.open_file.clone(),
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             list_focus: false,
             list_scroll: UniformListScrollHandle::new(),
             list_file: None,
@@ -284,6 +287,7 @@ impl DiffView {
             wheel_rows: 0.0,
             geometry: BodyGeometry::default(),
             pictures: images::Pictures::default(),
+            menus,
             wants_focus: false,
             _pump: pump,
         }
@@ -324,9 +328,16 @@ impl DiffView {
         self.session.set_visible(visible);
     }
 
-    /// Whether keyboard focus is here.
+    /// Whether keyboard focus is here, the diff's keys with it. An open menu's
+    /// search is a text field like any other, and isn't.
     pub fn contains_focus(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
+    }
+
+    /// Whether the keyboard is here or in one of the view's menus: it has to go
+    /// elsewhere when the view leaves the screen.
+    pub fn holds_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.contains_focus(window) || self.menus.have_keys(window, cx)
     }
 
     /// Whether this key is the view's, ahead of the window's own chords.
@@ -351,7 +362,11 @@ impl DiffView {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A menu's search types what it's given.
+        if !self.contains_focus(window) {
+            return;
+        }
         // What the keystroke types in a text mode, the key pressed otherwise.
         let chord = if self.state().takes_text() {
             overlay_chord(&event.keystroke)
@@ -369,6 +384,7 @@ impl DiffView {
         }
         cx.stop_propagation();
         self.key(chord, cx);
+        self.open_menu(window, cx);
         cx.notify();
     }
 
@@ -553,6 +569,7 @@ impl DiffView {
         let effects = self.session.carry_out(effects);
         self.client_effects(effects, cx);
         self.after_change();
+        self.open_menu(window, cx);
         cx.notify();
     }
 
@@ -645,22 +662,6 @@ impl DiffView {
     fn render_list(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let changeset = self.state().changeset().clone();
         let count = changeset.files.len();
-        let scope = format!("Commits: {}", self.state().scope_label());
-        let commits = style::content_button(
-            "diff-commits",
-            style::ButtonContent::label(scope).dropdown(),
-            ButtonKind::Secondary,
-            ButtonSize::Small,
-            false,
-            theme,
-        )
-        .debug_selector(|| "diff-commits".into())
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.take_focus(window, cx);
-            let effects = this.session.action(DiffAction::PickCommit);
-            this.client_effects(effects, cx);
-            cx.notify();
-        }));
         div()
             .debug_selector(|| "diff-file-list".into())
             .flex()
@@ -685,7 +686,7 @@ impl DiffView {
                             .text_color(theme.foreground)
                             .child(files_summary(count, changeset.additions, changeset.deletions)),
                     )
-                    .child(div().flex().flex_row().child(commits)),
+                    .child(div().flex().flex_row().child(self.menus.commits.select.clone())),
             )
             .child(
                 uniform_list(
@@ -704,33 +705,13 @@ impl DiffView {
             .into_any_element()
     }
 
-    /// The pane's header: what the changes are compared with, the picker's
-    /// button, and whether that's the default.
+    /// The pane's header: what the changes are compared with, in its dropdown,
+    /// and why the last pick couldn't be read.
     fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let base = self.state().base_header();
-        let button = style::content_button(
-            "diff-base",
-            style::ButtonContent::label(base.label()).dropdown(),
-            ButtonKind::Secondary,
-            ButtonSize::Small,
-            false,
-            theme,
-        )
-        .debug_selector(|| "diff-base".into())
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.take_focus(window, cx);
-            let effects = this.session.action(DiffAction::PickBase);
-            this.client_effects(effects, cx);
-            cx.notify();
-        }));
-        let text = if base.reading { "Reading…".to_string() } else { base.note.clone() };
-        let color = if base.is_default || base.reading { theme.muted } else { theme.warning };
         let mut head = PaneHeader::new(icons::ARROWS_RIGHT_LEFT, TITLE)
             .left_note(header::note("diff-compared", "Compared with", theme))
-            .left(header::gives_way(button, BASE_MIN_W).overflow_hidden().whitespace_nowrap());
-        if !text.is_empty() {
-            head = head.left_note(header::note("diff-base-note", text, theme).text_color(color));
-        }
+            .left(self.menus.bases.select.clone());
         if let Some(error) = base.error {
             head = head.left_note(header::note("diff-base-error", error, theme).text_color(theme.error));
         }
@@ -813,6 +794,9 @@ impl Render for DiffView {
         if std::mem::take(&mut self.wants_focus) {
             window.focus(&self.focus_handle, cx);
         }
+        // One opened with no window at hand.
+        self.open_menu(window, cx);
+        self.sync_menus(window, cx);
         let theme = Theme::of(cx);
         let panel_rows = overlays::pr_info_rows_fit(window);
         self.session.state_mut().set_pr_info_height(panel_rows);

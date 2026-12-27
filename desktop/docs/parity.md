@@ -238,16 +238,20 @@ paths on every `cargo test`.
   the diff takes `Ctrl-p` over Shelbi's palette, which stays on `Ctrl-Space`, and
   `Tab` is the hunk filter, not the panel's focus toggle. Its mouse places the
   cursor, scrolls, jumps from a file row, marks from its check, and opens
-  `Commits: all ▾`; palette rows, fold chevrons and clicking off an overlay stay
+  `Commits: all ▾` (a dropdown on the desktop, the palette in the TUI); palette rows, fold chevrons and clicking off an overlay stay
   desktop only. Below 70 columns the TUI's file list starts hidden. `Ctrl-g` hands
   its terminal to the editor at the line, or says the file is on another machine.
 - **The diff's base** (`diff-base-branch`): both clients draw
   `DiffState::base_header` along the top of the diff ("Compared with
-  `<branch> ▾`", the default marked, why a pick failed) and the same base
-  picker (`PaletteMode::Bases`, `g b`), whose branches the session lists on its
-  loader thread. The desktop's header is a dropdown button over the file list
-  and rows; the TUI's is a row above its frames, shown once a base is known,
-  and clicking it opens the picker. The default (the open PR's base, else the
+  `<branch>`", why a pick failed) and the same base picker
+  (`PaletteMode::Bases`, `g b`), whose branches the session lists on its loader
+  thread. The desktop's is a dropdown in the pane's header
+  (`diff-base-dropdown`): the picker's rows (`DiffState::base_items`) in a menu
+  under it, which says which one is the default, and a spinner in the control
+  while a pick is read. The TUI's is a row above its frames, shown once a base
+  is known, which says what the default is and "reading…" itself; clicking it
+  opens the picker in the palette. The desktop's search keeps the branches that
+  contain what's typed, the TUI's palette ranks a looser match. The default (the open PR's base, else the
   workflow's merge target, else the project's base) is worked out in
   `shelbi_app::diff::base`, so the two can't disagree.
 - **Changed images in the diff** (`image-diff-preview`): both clients draw
