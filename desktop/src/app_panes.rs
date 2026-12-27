@@ -1025,6 +1025,7 @@ impl ShelbiWindow {
         };
         set.layout.focus_pane(id);
         set.close_confirm = None;
+        self.docs_column_over = None;
         self.client.focus_main();
         self.focus_main_view(window, cx);
         cx.notify();
@@ -1071,6 +1072,19 @@ impl ShelbiWindow {
         }
         if let Some(target) = self.focused_pane_target(cx) {
             target.focus(window, cx);
+        }
+    }
+
+    /// Keep the keyboard on what the Documentation's content pane shows,
+    /// while the pane has it ([`DocsView::keep_content_keys`]).
+    pub(crate) fn keep_docs_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_docs_column(window, cx);
+        if self.column.target() != Occupant::Docs || !self.main_has_pane_focus() || !self.main_may_take_keys(window, cx) {
+            return;
+        }
+        let lost = window.focused(cx).is_none_or(|f| f == self.focus_handle);
+        if let Some(docs) = self.docs.clone() {
+            docs.update(cx, |docs, cx| docs.keep_content_keys(lost, window, cx));
         }
     }
 

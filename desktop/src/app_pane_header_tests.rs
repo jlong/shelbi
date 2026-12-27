@@ -85,9 +85,8 @@ fn every_page_and_its_split_panes_have_the_same_header(cx: &mut TestAppContext) 
     for page in pages {
         go(cx, h, &page);
         update(cx, h, |w, window, cx| w.focus_main(window, cx));
-        // The Documentation's keys start in its tree, a review's in its
-        // panel: both are in the sidebar's place.
-        let lone = if matches!(page, Page::Docs | Page::Review(_)) { vec![] } else { vec!["main"] };
+        // A review's keys start in its panel, in the sidebar's place.
+        let lone = if matches!(page, Page::Review(_)) { vec![] } else { vec!["main"] };
         assert_eq!(lined(cx, h, &["main".into()]), lone, "{page:?}: alone and focused");
         let area = bounds_in(cx, h, "main-area").unwrap();
         let alone = header(cx, h, "main");

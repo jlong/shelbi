@@ -595,6 +595,8 @@ pub struct ProjectViewState {
     pub docs_document: Option<String>,
     /// Which part of the Documentation had the keyboard last.
     pub docs_keys: DocsKeys,
+    /// Which part of its column did, Search or the tree.
+    pub docs_column_keys: DocsKeys,
 }
 
 /// The parts of the Documentation that take the keyboard.
@@ -1200,6 +1202,7 @@ mod tests {
             docs_expanded: vec!["Plans".into(), "Plans/Archive".into()],
             docs_document: Some("Plans/a.md".into()),
             docs_keys: DocsKeys::Document,
+            docs_column_keys: DocsKeys::Search,
         };
         write_json(&path, &view).unwrap();
         assert_eq!(load_json::<ProjectViewState>(&path), view);

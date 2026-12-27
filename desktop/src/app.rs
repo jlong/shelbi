@@ -1850,6 +1850,16 @@ struct HostTabs {
     opening: HostOpening,
 }
 
+/// Where a project's Documentation was left: its open folders and document,
+/// which part had the keyboard, and which part of its column did.
+#[derive(Default)]
+struct DocsLeft {
+    expanded: Vec<String>,
+    document: Option<String>,
+    keys: DocsKeys,
+    column_keys: DocsKeys,
+}
+
 /// A Shelbi window's root view.
 pub struct ShelbiWindow {
     /// The project the window shows (meaningless while [`Self::chooser`]).
@@ -2109,9 +2119,13 @@ pub struct ShelbiWindow {
     docs: Option<Entity<DocsView>>,
     /// The view the Documentation was opened over: its ‹ returns there.
     docs_return: Option<View>,
-    /// Where the project's Documentation was left (its open folders and document),
-    /// for the Documentation built next.
-    docs_saved: (Vec<String>, Option<String>, DocsKeys),
+    /// Where the project's Documentation was left, for the Documentation
+    /// built next.
+    docs_saved: DocsLeft,
+    /// The Documentation's column has the keyboard, over this pane: the one
+    /// the layout has focused, where Ctrl+L goes. What closes over the
+    /// window gives the keyboard back to the column while it still is.
+    docs_column_over: Option<shelbi_app::panes::PaneId>,
     /// The open overlay (palette or dialog), mirrored in `client.overlay()`.
     overlay: Option<ActiveOverlay>,
     palette_inputs: PaletteInputs,
@@ -3883,6 +3897,7 @@ impl ShelbiWindow {
             docs: None,
             docs_return: None,
             docs_saved: Default::default(),
+            docs_column_over: None,
             overlay: None,
             palette_inputs: PaletteInputs::default(),
             _palette_poll: None,
@@ -5141,15 +5156,19 @@ impl ShelbiWindow {
             collapsed_sections: self.collapsed_sections.iter().map(|s| s.key().to_string()).collect(),
             docs_expanded: match &self.docs {
                 Some(w) => w.read(cx).expanded(),
-                None => self.docs_saved.0.clone(),
+                None => self.docs_saved.expanded.clone(),
             },
             docs_document: match &self.docs {
                 Some(w) => w.read(cx).open_path().map(str::to_string),
-                None => self.docs_saved.1.clone(),
+                None => self.docs_saved.document.clone(),
             },
             docs_keys: match &self.docs {
                 Some(w) => w.read(cx).keys(),
-                None => self.docs_saved.2,
+                None => self.docs_saved.keys,
+            },
+            docs_column_keys: match &self.docs {
+                Some(w) => w.read(cx).column_keys(),
+                None => self.docs_saved.column_keys,
             },
         };
         Some((self.project_handle.key().clone(), state))
@@ -5192,7 +5211,12 @@ impl ShelbiWindow {
             self.client.focus_main();
         }
         self.workspace_return = saved.workspace_return.as_deref().map(View::from_view_id);
-        self.docs_saved = (saved.docs_expanded, saved.docs_document, saved.docs_keys);
+        self.docs_saved = DocsLeft {
+            expanded: saved.docs_expanded,
+            document: saved.docs_document,
+            keys: saved.docs_keys,
+            column_keys: saved.docs_column_keys,
+        };
         self.pending_workflow_filter = saved.workflow_filter;
         self.collapsed_sections = saved
             .collapsed_sections
@@ -7444,13 +7468,13 @@ impl ShelbiWindow {
             return docs.clone();
         }
         let project = self.project_handle.clone();
-        let (expanded, open, keys) = std::mem::take(&mut self.docs_saved);
+        let DocsLeft { expanded, document, keys, column_keys } = std::mem::take(&mut self.docs_saved);
         let (clock, reduce_motion) = (self.clock.clone(), self.reduce_motion.clone());
         let docs = cx.new(|cx| {
-            let mut docs = DocsView::new(&project, expanded, open, window, cx);
+            let mut docs = DocsView::new(&project, expanded, document, window, cx);
             // Its chip and folds run on the window's clock, as the sidebar's.
             docs.set_motion(clock, reduce_motion);
-            docs.set_keys(keys);
+            docs.set_keys(keys, column_keys);
             docs
         });
         let sub = cx.subscribe_in(&docs, window, |this, _, ev: &DocsEvent, window, cx| match ev {
@@ -7567,7 +7591,10 @@ impl ShelbiWindow {
             return;
         }
         if let Some(target) = self.focused_pane_target(cx) {
-            window.focus(&target, cx);
+            match self.docs.clone().filter(|_| self.docs_column_kept()) {
+                Some(docs) => docs.update(cx, |w, cx| w.take_keys(window, cx)),
+                None => window.focus(&target, cx),
+            }
             return;
         }
         if matches!(self.route, Route::Review) {
@@ -9780,11 +9807,18 @@ impl ShelbiWindow {
     }
 
     /// Whether the keyboard is in the sidebar's column: the sidebar, or the
-    /// review's, workspace's or Documentation's panel standing in it (with the
-    /// main pane focused in the layout: a split pane's keys are that pane's).
+    /// Documentation's column (its Search, tree or a name being edited), or
+    /// the review's or workspace's panel standing in it (with the main pane
+    /// focused in the layout: a split pane's keys are that pane's).
     fn focus_in_column(&self, window: &Window, cx: &App) -> bool {
         if self.client.focus() == Focus::Sidebar {
             return true;
+        }
+        // Its Search and its tree have the keyboard themselves, so whichever
+        // pane the layout has focused says nothing: a click in the column
+        // leaves that as it was.
+        if self.column.target() == Occupant::Docs {
+            return !self.collapsed && self.docs.as_ref().is_some_and(|d| d.read(cx).column_has_keys(window, cx));
         }
         if !self.shown_panes().is_none_or(|set| set.main_focused()) {
             return false;
@@ -9794,11 +9828,28 @@ impl ShelbiWindow {
         }
         match self.column.target() {
             Occupant::Workspace => self.workspace.as_ref().is_some_and(|w| w.read(cx).panel_focused(window)),
-            Occupant::Docs if !self.collapsed => {
-                self.docs.as_ref().is_some_and(|d| d.read(cx).focus_handle().is_focused(window))
-            }
             _ => false,
         }
+    }
+
+    /// Note, once a frame, whether the Documentation's column has the
+    /// keyboard ([`Self::docs_column_over`]). What floats over the regions
+    /// has it for a while and changes nothing.
+    fn note_docs_column(&mut self, window: &Window, cx: &App) {
+        if self.column.target() != Occupant::Docs || self.keys_in_use(window, cx) {
+            return;
+        }
+        let over = self.shown_panes().map(|set| set.layout.focused().clone());
+        self.docs_column_over = over.filter(|_| self.focus_in_column(window, cx));
+    }
+
+    /// Whether the Documentation's column had the keyboard last, over the
+    /// pane still focused in the layout.
+    fn docs_column_kept(&self) -> bool {
+        self.column.target() == Occupant::Docs
+            && !self.collapsed
+            && self.docs_column_over.is_some()
+            && self.docs_column_over.as_ref() == self.shown_panes().map(|set| set.layout.focused())
     }
 
     /// A focus key's move to pane `id`: a neighbor, or from the sidebar's
@@ -9819,6 +9870,7 @@ impl ShelbiWindow {
             set.layout.focus_pane(id);
             main = set.layout.main_pane() == Some(id);
         }
+        self.docs_column_over = None;
         self.client.focus_main();
         if main {
             let content = self.focus_main_content(window, cx);
@@ -9872,10 +9924,11 @@ impl ShelbiWindow {
                 ws.update(cx, |w, cx| w.focus_panel(window, cx));
             }
         } else if self.column.target() == Occupant::Docs && !self.collapsed {
-            // And the Documentation's tree.
-            if let Some(docs) = &self.docs {
+            // And the Documentation's Search or tree. The pane focused last
+            // stays the layout's, for Ctrl+L.
+            if let Some(docs) = self.docs.clone() {
                 self.client.focus_main();
-                window.focus(&docs.read(cx).focus_handle().clone(), cx);
+                docs.update(cx, |docs, cx| docs.focus_column(window, cx));
             }
         } else if !self.collapsed {
             self.client.focus_sidebar();
@@ -9892,9 +9945,14 @@ impl ShelbiWindow {
     fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename(window, cx);
         self.client.focus_main();
+        self.docs_column_over = None;
         match self.settings_page(cx) {
             // The page, whichever side had the keys.
             Some(view) => view.update(cx, |v, cx| v.focus_control(window, cx)),
+            // The Documentation's content, not its Search or tree.
+            None if self.column.target() == Occupant::Docs && self.main_has_pane_focus() => {
+                self.focus_main_content(window, cx);
+            }
             None => self.focus_main_view(window, cx),
         }
         cx.notify();
@@ -11286,6 +11344,7 @@ impl ShelbiWindow {
             }
             self.sync_pane_insets(cx);
             self.keep_pane_keys(window, cx);
+            self.keep_docs_keys(window, cx);
             let main = match self.main_pane_frame(&surfaces, cx) {
                 Some(pane) => surface::on_pane(&main_theme, pane, cx, |theme, cx| self.render_main(theme, &surfaces, cx)),
                 None => surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx)),

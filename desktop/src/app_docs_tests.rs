@@ -23,6 +23,10 @@ use crate::views::docs::tests::{ask_of, FakeHub};
 use crate::views::docs::DocsPorts;
 use crate::views::workspace::tests::fake_deps as fake_workspace_deps;
 
+/// The focus keys between the column and the content pane (`docs-ctrl-l`).
+#[path = "app_docs_focus_tests.rs"]
+mod focus_keys;
+
 struct W {
     h: Harness,
     now: Rc<Cell<Instant>>,
@@ -96,6 +100,11 @@ impl W {
     /// Whether the keyboard is in the Documentation's `part`, and it knows.
     fn has_keys(&mut self, part: DocsKeys) -> bool {
         self.update(|w, window, cx| docs_has_keys(w, part, window, cx))
+    }
+
+    /// Give the tree the keyboard, as a press on a row does.
+    fn focus_tree(&mut self) {
+        self.update(|w, window, cx| w.docs.clone().unwrap().update(cx, |v, cx| v.focus_tree(window, cx)));
     }
 
     /// Open the README and put the cursor in it.
@@ -216,7 +225,7 @@ fn what_opens_over_the_docs_gives_the_keyboard_back(cx: &mut TestAppContext) {
     for part in [DocsKeys::Search, DocsKeys::Tree, DocsKeys::Document] {
         match part {
             DocsKeys::Search => {}
-            DocsKeys::Tree => w.update(|w, window, cx| w.focus_sidebar(window, cx)),
+            DocsKeys::Tree => w.focus_tree(),
             DocsKeys::Document => w.write_in_the_readme(),
         }
         w.settle();
@@ -301,7 +310,11 @@ fn leaving_the_docs_stops_its_reads_and_its_state_is_remembered(cx: &mut TestApp
     // A Documentation built from a saved state opens where it was left.
     w.update(|w, _, _| {
         w.docs = None;
-        w.docs_saved = (vec!["Plans".into(), "Plans/Archive".into()], Some("Plans/Archive/old.md".into()), DocsKeys::Tree);
+        w.docs_saved = DocsLeft {
+            expanded: vec!["Plans".into(), "Plans/Archive".into()],
+            document: Some("Plans/Archive/old.md".into()),
+            ..DocsLeft::default()
+        };
     });
     w.show_docs();
     let open = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).open_path().map(str::to_string));
@@ -466,7 +479,7 @@ fn the_tree_is_dark_while_it_has_the_keys(cx: &mut TestAppContext) {
     let mut w = W::open(cx);
     w.update(|w, window, cx| w.perform(HostCall::ShowView(View::Docs), window, cx));
     w.settle();
-    w.update(|w, window, cx| w.focus_sidebar(window, cx));
+    w.focus_tree();
     w.settle();
     assert!(w.read(|w, _| w.nav_is_dark()), "the tree");
     // The docs' own find key, not an app chord (those are Ctrl+Shift on Linux).
@@ -499,7 +512,7 @@ fn renaming_the_tab_leaves_the_tree_dark_and_focused(cx: &mut TestAppContext) {
     let id = w.read(|w, _| w.shown_id());
     for menu in [false, true] {
         for close in ["enter", "escape"] {
-            w.update(|w, window, cx| w.focus_sidebar(window, cx));
+            w.focus_tree();
             w.settle();
             let tree = w.update(|w, window, cx| {
                 // As the bar's events say it.

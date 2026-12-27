@@ -99,6 +99,7 @@ pub mod connect_remote;
 pub mod host_setup;
 pub mod doc_editor;
 pub mod estimate_bar;
+pub mod scroll_keys;
 pub mod session_view;
 pub mod toast;
 pub mod workspace;

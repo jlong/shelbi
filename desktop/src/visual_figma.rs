@@ -2607,7 +2607,7 @@ impl Run {
                     .update(&mut self.cx, |_, window, cx| docs.update(cx, |v, cx| v.reveal("Plans/awareness-v2.md", window, cx)))
                     .unwrap();
                 self.settle(handle);
-                handle.update(&mut self.cx, |_, window, cx| docs.update(cx, |v, cx| v.focus_document(window, cx))).unwrap();
+                handle.update(&mut self.cx, |_, window, cx| docs.update(cx, |v, cx| v.focus_content(window, cx))).unwrap();
             } else {
                 handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
             }
