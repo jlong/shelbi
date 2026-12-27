@@ -12,6 +12,12 @@
 //!  │ Name                                          [ Shelbi                 ] │
 //!  │ Renaming keeps the project's ID.                                         │
 //!  │╶────────────────────────────────────────────────────────────────────────╴│
+//!  │ Icon                            [ ▣ site/public/… ] [ Choose… ] [ Remove ] │
+//!  │ Shows on the project's tab. A PNG, SVG, JPEG or ICO file.                │
+//!  │╶────────────────────────────────────────────────────────────────────────╴│
+//!  │ Dark icon                                  [ ▣ Same as Icon ] [ Choose… ] │
+//!  │ Used in dark mode.                                                       │
+//!  │╶────────────────────────────────────────────────────────────────────────╴│
 //!  │ Repository                                    [ git@github.com:jlong/sh… │
 //!  │╶────────────────────────────────────────────────────────────────────────╴│
 //!  │ Default branch                                [ main                   ] │
@@ -52,14 +58,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{
-    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseDownEvent, ScrollHandle, SharedString,
+    deferred, div, img, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseDownEvent, ScrollHandle, SharedString,
     Subscription, Task, Window,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use shelbi_app::project_icon::{self, IconReply, IconRequest};
 use shelbi_app::settings::orchestrator::SaveStatus;
 use shelbi_app::settings::properties::{
-    self as props, git_host_label, CodeHost, GitHostNote, PropertiesForm, Text, CHECK_AGAIN, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
-    DETAILS_SECTION, GIT_HOST_LABEL, POLLING_SECTION, SECONDS_UNIT, TITLE,
+    self as props, git_host_label, icon_help, icon_label, CodeHost, GitHostNote, PropertiesForm, Text, CHECK_AGAIN, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
+    DETAILS_SECTION, GIT_HOST_LABEL, NO_ICON, POLLING_SECTION, SAME_AS_ICON, SECONDS_UNIT, TITLE,
 };
 use shelbi_app::settings::tracker::UNREADABLE;
 use shelbi_app::source::{ProjectHandle, ProjectLink};
@@ -68,7 +75,10 @@ use shelbi_state::workflow_config::WorkflowConfig;
 use super::settings_ui::{self as ui, CalloutTone, SaveIndicator};
 use crate::elements::controls;
 use crate::elements::placed::placed;
-use crate::elements::select::{Select, SelectEvent, SelectGroup, SelectOption};
+use crate::elements::middle_truncate::middle_truncate;
+use crate::elements::select::{Search, Select, SelectEvent, SelectGroup, SelectOption, SelectWidth, TypedPick};
+use crate::platform::open_panel;
+use crate::project_icons::{self, PREVIEW_SIDE};
 use crate::theme::style::{self, Anchor, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -98,6 +108,24 @@ const WORKFLOW_SELECT: &str = "properties-default-workflow";
 /// its options `properties-git-host-option-{ix}` in
 /// [`PropertiesForm::git_host_choices`]' order.
 const GIT_HOST_SELECT: &str = "properties-git-host";
+
+/// An icon row's id. Its parts: `{id}-preview`, `{id}-path`, `{id}-choose`
+/// (on another machine's project `{id}-files-button`, a Select of the images
+/// there), `{id}-remove`.
+fn icon_selector(dark: bool) -> &'static str {
+    if dark { "properties-dark-icon" } else { "properties-icon" }
+}
+
+/// An icon row's control's width with an icon to show, and in a window
+/// narrower than [`ICON_NARROW_WINDOW`]. With none it's as wide as a field.
+const ICON_W: f32 = 380.0;
+const ICON_NARROW_W: f32 = 320.0;
+const ICON_NARROW_WINDOW: f32 = 1100.0;
+/// Its preview's, on a chip of its own when it's the other mode's.
+const PREVIEW_CHIP: f32 = PREVIEW_SIDE + 4.0;
+/// The Choose… Select's trigger's width, and its menu's.
+const FILES_W: f32 = 104.0;
+const FILES_MENU_W: f32 = 420.0;
 
 /// The project page header's ⋯ menu, shared by Properties and Orchestrator
 /// (both write the project YAML): "Open {file}", and the callout when the
@@ -283,6 +311,10 @@ pub struct PropertiesPage {
     git_host: Entity<Select>,
     /// A Code host pick is being written (the Select's spinner).
     git_host_pending: bool,
+    /// The light and the dark icon's choosers for a project on another
+    /// machine: a Select of the images there, and those, in its order.
+    files: [Entity<Select>; 2],
+    listed: [Vec<String>; 2],
     /// The look at the code host in flight: a later one replaces it.
     check: Option<Task<()>>,
     save: Entity<SaveIndicator>,
@@ -324,6 +356,30 @@ impl PropertiesPage {
                 }
             }
         }));
+        let files = [false, true].map(|dark| {
+            let select = cx.new(|cx| {
+                let mut select = Select::new(format!("{}-files", icon_selector(dark)), cx);
+                select.set_width(SelectWidth::Fixed(FILES_W), cx);
+                select.set_menu_width(FILES_MENU_W, cx);
+                select.set_search(Search::Always, "Search or type a path", cx);
+                select.set_empty("No images", cx);
+                select.set_typed(|path| SelectOption::new(path.to_string()), cx);
+                select
+            });
+            subscriptions.push(cx.subscribe_in(&select, window, move |this, _, event: &SelectEvent, window, cx| match event {
+                SelectEvent::OpenChanged(true) => this.list_icons(dark, cx),
+                SelectEvent::OpenChanged(false) => {}
+                SelectEvent::Picked(ix) => {
+                    if let Some(path) = this.listed[usize::from(dark)].get(*ix).cloned() {
+                        this.choose_icon(dark, path, window, cx);
+                    }
+                }
+            }));
+            subscriptions.push(cx.subscribe_in(&select, window, move |this, _, typed: &TypedPick, window, cx| {
+                this.choose_icon(dark, typed.0.clone(), window, cx);
+            }));
+            select
+        });
         let mut page = PropertiesPage {
             scroll: ScrollHandle::new(),
             form,
@@ -334,6 +390,8 @@ impl PropertiesPage {
             workflow_pending: false,
             git_host,
             git_host_pending: false,
+            files,
+            listed: Default::default(),
             check: None,
             save: cx.new(SaveIndicator::new),
             menu: FileMenu::default(),
@@ -434,6 +492,10 @@ impl PropertiesPage {
             s.set_enabled(enabled, cx);
             s.set_pending(pending, cx);
         });
+        for dark in [false, true] {
+            let enabled = self.form.takes_icon(dark);
+            self.files[usize::from(dark)].update(cx, |s, cx| s.set_enabled(enabled, cx));
+        }
     }
 
     /// The save indicator follows the form's status.
@@ -466,6 +528,12 @@ impl PropertiesPage {
         self.inputs[&t].clone()
     }
 
+    /// The light, or the `dark`, icon's list of its machine's images.
+    #[cfg(test)]
+    pub fn icon_files(&self, dark: bool) -> Entity<Select> {
+        self.files[usize::from(dark)].clone()
+    }
+
     /// Whether the header's ⋯ menu is open.
     #[cfg(test)]
     pub fn menu_open(&self) -> bool {
@@ -486,6 +554,17 @@ impl PropertiesPage {
     pub(crate) fn offscreen_code_host(&mut self, found: shelbi_state::git_host::Capabilities, cx: &mut Context<Self>) {
         self.check = None;
         self.code_host_checked(Some(CodeHost { setting: self.form.git_host(), found }), cx);
+    }
+
+    /// Show the project with the icons `light` and `dark`, unsaved (a visual
+    /// state). Its key, for their pictures.
+    #[cfg(feature = "visual-check")]
+    pub(crate) fn offscreen_icons(&mut self, light: &str, dark: &str, cx: &mut Context<Self>) -> shelbi_app::source::ProjectKey {
+        let _ = self.form.choose_icon(false, light);
+        let _ = self.form.choose_icon(true, dark);
+        self.sync_workflow(cx);
+        cx.notify();
+        self.handle.key().clone()
     }
 
     /// Show a failed write's callout and the ⋯ menu open (a visual state):
@@ -563,6 +642,7 @@ impl PropertiesPage {
     fn save(&mut self, config: WorkflowConfig, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.handle.clone();
         let label_before = self.form.config().and_then(|c| c.properties().label.clone());
+        let icon_before = self.form.config().and_then(|c| c.properties().icon.clone());
         let save = cx.background_executor().spawn(async move { props::save(&store, &config) });
         cx.spawn_in(window, async move |this, cx| {
             let done = save.await;
@@ -582,6 +662,10 @@ impl PropertiesPage {
                     if let Some(catalog) = cx.try_global::<crate::projects::Catalog>().cloned() {
                         catalog.refresh(|| {});
                     }
+                }
+                // And a new icon on the project's tab in every window.
+                if this.form.config().and_then(|c| c.properties().icon.clone()) != icon_before {
+                    project_icons::recheck(this.handle.key(), cx);
                 }
                 match next {
                     Some(next) => this.save(next, window, cx),
@@ -608,6 +692,104 @@ impl PropertiesPage {
     pub fn choose_git_host(&mut self, choice: Option<shelbi_core::GitHost>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(config) = self.form.choose_git_host(choice) {
             self.git_host_pending = true;
+            self.save(config, window, cx);
+        }
+        self.sync_workflow(cx);
+        self.sync_save(cx);
+        cx.notify();
+    }
+
+    /// Choose the light, or the `dark`, icon in the native panel, which starts
+    /// in the project's folder and takes only images. (A project on another
+    /// machine lists the images there instead, [`Self::list_icons`].)
+    fn browse_icon(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.handle.key().name.clone();
+        let folder = cx.background_executor().spawn(async move { project_icon::folder_of(&project) });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match folder.await {
+                Ok(folder) => {
+                    let message = "Choose an image in the project\u{2019}s folder.";
+                    let panel = this.update(cx, |_, _| open_panel::choose_file(&folder, message, open_panel::Kind::Icon));
+                    let Ok(panel) = panel else { return };
+                    panel.await.ok().flatten().map(Ok)
+                }
+                Err(why) => Some(Err(why)),
+            };
+            let Some(picked) = picked else { return };
+            this.update_in(cx, |this, window, cx| match picked {
+                Ok(path) => this.choose_icon(dark, path.to_string_lossy().into_owned(), window, cx),
+                Err(why) => this.refuse_icon(dark, why, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fill the light, or the `dark`, icon's list with the images in the
+    /// project's folder on its machine.
+    fn list_icons(&mut self, dark: bool, cx: &mut Context<Self>) {
+        let files = self.files[usize::from(dark)].clone();
+        files.update(cx, |s, cx| s.set_note(Some("Looking for images\u{2026}".into()), cx));
+        let link = self.handle.link.clone();
+        let read = cx.background_executor().spawn(async move { project_icon::ask(&link, IconRequest::Candidates) });
+        cx.spawn(async move |this, cx| {
+            let (found, note) = match read.await {
+                Ok(IconReply::Candidates(found)) => (found, None),
+                Ok(IconReply::Checked(_)) => return,
+                Err(why) => (Vec::new(), Some(SharedString::from(why))),
+            };
+            this.update(cx, |this, cx| {
+                let options = found.iter().map(|path| SelectOption::new(path.clone())).collect();
+                this.listed[usize::from(dark)] = found;
+                files.update(cx, |s, cx| {
+                    s.set_groups(vec![SelectGroup::new(options)], cx);
+                    s.set_note(note, cx);
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Make the file at `path` the light, or the `dark`, icon, once its
+    /// project's machine has checked it: it's saved, or the row says why it
+    /// can't be one.
+    pub fn choose_icon(&mut self, dark: bool, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.refuse_icon(dark, None);
+        cx.notify();
+        let link = self.handle.link.clone();
+        let check = cx.background_executor().spawn(async move { project_icon::ask(&link, IconRequest::Check { path }) });
+        cx.spawn_in(window, async move |this, cx| {
+            let checked = match check.await {
+                Ok(IconReply::Checked(checked)) => checked.map_err(|e| e.to_string()),
+                Ok(IconReply::Candidates(_)) => return,
+                Err(why) => Err(why),
+            };
+            this.update_in(cx, |this, window, cx| match checked {
+                Ok(path) => {
+                    let next = this.form.choose_icon(dark, &path);
+                    this.save_icon(next, window, cx);
+                }
+                Err(why) => this.refuse_icon(dark, why, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refuse_icon(&mut self, dark: bool, why: String, cx: &mut Context<Self>) {
+        self.form.refuse_icon(dark, Some(why));
+        cx.notify();
+    }
+
+    /// Take the light, or the `dark`, icon away.
+    fn remove_icon(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.form.remove_icon(dark);
+        self.save_icon(next, window, cx);
+    }
+
+    fn save_icon(&mut self, next: Option<WorkflowConfig>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(config) = next {
             self.save(config, window, cx);
         }
         self.sync_workflow(cx);
@@ -662,6 +844,71 @@ impl PropertiesPage {
             Some(help) => row.description(help).into_any_element(),
             None => row.into_any_element(),
         }
+    }
+
+    /// The Icon or the Dark icon row: its picture and path in a field, then
+    /// Choose… and, once it's set, Remove. Why it isn't on the tab goes under
+    /// the label.
+    fn icon_row(&self, dark: bool, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let id = icon_selector(dark);
+        let part = |name: &str| SharedString::from(format!("{id}-{name}"));
+        let selector = |name: SharedString| move || name.to_string();
+        let key = self.handle.key();
+        let path = self.form.icon_path(dark).map(|path| SharedString::from(path.to_string()));
+        let own = path.is_some();
+        let two = self.form.icon_path(true).is_some();
+        let picture = self.form.icon().and_then(|_| project_icons::preview(key, dark && own, window.scale_factor(), cx));
+        let preview = picture.map(|icon| {
+            div()
+                .debug_selector(selector(part("preview")))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(PREVIEW_CHIP))
+                .rounded(px(4.0))
+                // The other mode's icon may not show on this one's
+                // background.
+                .when(two && dark != theme.is_dark(), |d| d.bg(theme.text_loud))
+                .child(img(icon.whole).size(px(PREVIEW_SIDE)))
+        });
+        let said = if dark && self.form.icon().is_some() { SAME_AS_ICON } else { NO_ICON };
+        let text = match &path {
+            Some(path) => controls::mono(div()).flex().flex_1().min_w_0().child(middle_truncate(path.clone()).keep_file_name()),
+            None => div().flex_1().min_w_0().truncate().text_color(theme.muted).child(said),
+        };
+        let content = div().flex().flex_row().flex_1().min_w_0().items_center().gap(px(6.0)).children(preview).child(text);
+        let why = self.form.icon_refused(dark).map(str::to_string);
+        let why = why.or_else(|| project_icons::problem(key, dark, cx).filter(|_| own));
+        let field = if why.is_some() { controls::invalid_field(content, false, theme) } else { controls::field(content, false, theme) };
+        let field = field
+            .pl(px(6.0))
+            .flex_1()
+            .min_w_0()
+            .id(part("path"))
+            .debug_selector(selector(part("path")))
+            .when_some(path, |d, path| d.tooltip(style::tooltip(path)));
+        let button = |name, label| style::button(part(name), label, ButtonKind::Secondary, ButtonSize::Small, false, theme).whitespace_nowrap();
+        let choose = if self.handle.link.is_remote() {
+            self.files[usize::from(dark)].clone().into_any_element()
+        } else {
+            button("choose", "Choose\u{2026}")
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.browse_icon(dark, window, cx)))
+                .into_any_element()
+        };
+        let remove = own.then(|| {
+            button("remove", "Remove").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.remove_icon(dark, window, cx)))
+        });
+        // Room for the row's help beside it.
+        let narrow = window.viewport_size().width < px(ICON_NARROW_WINDOW);
+        let width = if !own { ui::control_w::TEXT } else if narrow { ICON_NARROW_W } else { ICON_W };
+        let control = div().flex().flex_row().items_center().gap(px(8.0)).w(px(width)).child(field).child(choose).children(remove);
+        ui::row_inline(id, icon_label(dark), theme)
+            .description(icon_help(dark))
+            .control(control)
+            .error(why)
+            .disabled(!self.form.takes_icon(dark))
+            .into_any_element()
     }
 
     /// The Default workflow row: the Select, 220 wide.
@@ -738,7 +985,9 @@ impl Render for PropertiesPage {
             page = page.callout(c);
         }
         let project = ui::card("properties-project-card", &theme)
-            .children([Text::Label, Text::Repository, Text::DefaultBranch].map(|t| self.text_row(t, &theme, window, cx)))
+            .child(self.text_row(Text::Label, &theme, window, cx))
+            .children([false, true].map(|dark| self.icon_row(dark, &theme, window, cx)))
+            .children([Text::Repository, Text::DefaultBranch].map(|t| self.text_row(t, &theme, window, cx)))
             .child(self.workflow_row(&theme))
             .child(self.git_host_row(&theme, cx));
         let polling = ui::card("properties-polling-card", &theme)

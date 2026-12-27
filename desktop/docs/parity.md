@@ -496,6 +496,10 @@ paths on every `cargo test`.
   focus leaving a field; the TUI types a field after Enter (Esc puts it
   back) and steps the Default workflow with ←/→. Leaving the TUI page mid-typing asks to save or discard, as
   General's command field does.
+- **Project icons** (`project-icons`) are the desktop's alone: the tab's icon
+  (`desktop/src/project_icons/`) and the `Icon` and `Dark icon` rows of
+  Settings ▸ Project. The TUI draws no images in its tabs or Settings, and a
+  save there keeps the project's `icon:` as the file has it.
 - **Settings ▸ Issues** (`settings-issues-page`): both clients draw the
   page over one form (`shelbi_app::settings::tracker::TrackerForm`): the
   three boards (Local board, GitHub Issues, Linear), the GitHub repo or the

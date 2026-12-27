@@ -472,6 +472,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_restarts(entry, &text, out);
         sniff_orchestrator_auto_mode_setup(entry, &text, out);
         sniff_orchestrator_first_boot_agent_files(entry, &text, out);
+        sniff_orchestrator_first_boot_icon(entry, &text, out);
         sniff_orchestrator_review_serve_setup(entry, &text, out);
         sniff_deprecated_task_command(entry, &text, out);
         sniff_zen_merge_reason_format(entry, &text, out);
@@ -3754,6 +3755,15 @@ workspace-provisioning interview below before you start dispatching — a projec
 with no workspaces can't do any work.
 ";
 
+/// The bootstrap pointer as it shipped with the agent-files step and before the
+/// project icon one, byte for byte. Swapped as [`LEGACY_FIRST_BOOT_POINTER`] is.
+pub(crate) const LEGACY_FIRST_BOOT_POINTER_NO_ICON: &str = "\
+If the Workspaces snapshot shows the pool is **empty**, this is first boot: run
+the first-boot agent instruction files step and then the workspace-provisioning
+interview below, in that order, before you start dispatching — a project with no
+workspaces can't do any work.
+";
+
 /// The shipped first-boot section for agent instruction files (heading and
 /// body), read out of the default orchestrator template so the inserted copy is
 /// always the current shipped wording.
@@ -3870,6 +3880,101 @@ fn sniff_orchestrator_first_boot_agent_files(entry: &InventoryEntry, text: &str,
          nothing. Never overwrite a file, symlink or broken symlink; declining moves on to \
          workspace provisioning; don't commit the new files. Mirror the shipped default \
          template.",
+        Location { line: line + 1, column: 1 },
+    ));
+}
+
+/// Heading of the first-boot step that looks for the project's icon.
+pub(crate) const ORCH_FIRST_BOOT_ICON_HEADING: &str = "## First-boot project icon";
+
+/// The command that step necessarily names. A copy that has it anywhere
+/// already knows about icons, in some form, so it's left alone.
+const ORCH_FIRST_BOOT_ICON_MARKER: &str = "shelbi project icon";
+
+/// The stable code for "the orchestrator's first boot predates the project
+/// icon step". An auto-heal, as [`ORCH_FIRST_BOOT_AGENT_FILES_CODE`] is.
+pub(crate) const ORCH_FIRST_BOOT_ICON_CODE: &str = "ORCH_FIRST_BOOT_ICON_MISSING";
+
+/// The same for a copy with no first-boot heading to insert before: needs
+/// judgment.
+pub(crate) const ORCH_FIRST_BOOT_ICON_EDITED_CODE: &str = "ORCH_FIRST_BOOT_ICON_EDITED";
+
+/// The shipped first-boot section for the project's icon (heading and body),
+/// read out of the default orchestrator template.
+pub(crate) fn shipped_first_boot_icon_section() -> String {
+    let template = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+    let body = markdown_section(template, ORCH_FIRST_BOOT_ICON_HEADING)
+        .expect("the shipped orchestrator template carries the first-boot icon section");
+    format!("{ORCH_FIRST_BOOT_ICON_HEADING}\n{}", body.trim_end())
+}
+
+/// The heading the icon step goes right before: the agent-files step's, or the
+/// workspace interview's in a copy without that one.
+fn first_boot_icon_anchor(text: &str) -> Option<&'static str> {
+    [ORCH_FIRST_BOOT_AGENT_FILES_HEADING, ORCH_FIRST_BOOT_WORKSPACES_HEADING]
+        .into_iter()
+        .find(|heading| heading_offset(text, heading).is_some())
+}
+
+/// Insert the shipped icon section before the other first-boot steps of an
+/// orchestrator `instructions.md` that lacks it, and refresh a bootstrap
+/// pointer that is still as shipped. Returns the text unchanged when the step
+/// is already there, or there is no heading to insert before.
+pub(crate) fn insert_first_boot_icon_section(text: &str) -> String {
+    if text.trim().is_empty() || text.contains(ORCH_FIRST_BOOT_ICON_MARKER) {
+        return text.to_string();
+    }
+    let Some(at) = first_boot_icon_anchor(text).and_then(|heading| heading_offset(text, heading)) else {
+        return text.to_string();
+    };
+    let section = shipped_first_boot_icon_section();
+    let out = format!("{}{section}\n\n{}", &text[..at], &text[at..]);
+    out.replacen(LEGACY_FIRST_BOOT_POINTER_NO_ICON, shipped_first_boot_pointer(), 1)
+}
+
+/// Sniff an orchestrator `instructions.md` whose first boot predates the step
+/// that looks for the project's icon and sets it. Classified as
+/// [`sniff_orchestrator_first_boot_agent_files`] is: inserted before a shipped
+/// first-boot heading, handed over when first boot was rewritten, and nothing
+/// for a copy with no first boot at all or one that names the command.
+fn sniff_orchestrator_first_boot_icon(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    const SUMMARY: &str = "orchestrator first boot never looks for the project's icon, so its tab in the desktop \
+                           app shows a dot and a request for an icon has no steps to follow";
+    if text.trim().is_empty() || text.contains(ORCH_FIRST_BOOT_ICON_MARKER) {
+        return;
+    }
+    if let Some(anchor) = first_boot_icon_anchor(text) {
+        out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            ORCH_FIRST_BOOT_ICON_CODE,
+            SUMMARY,
+            "Insert the shipped `## First-boot project icon` section before the other first-boot steps: look for a \
+             favicon, an app icon or a logo in the project folder, look at it, set it with `shelbi project icon \
+             set` and tell the user in one line. Never when one is set or was removed.",
+            locate_line(text, anchor),
+        ));
+        return;
+    }
+    let names_first_boot = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        l.contains("first-boot") || l.contains("first boot")
+    };
+    let Some(line) = text.lines().position(names_first_boot) else {
+        return;
+    };
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_FIRST_BOOT_ICON_EDITED_CODE,
+        SUMMARY,
+        "Before the other first-boot steps, add the shipped `## First-boot project icon` step: run `shelbi project \
+         icon` and stop if an icon is set or was removed; look for one in the hub machine's `work_dir`, best first (an \
+         SVG favicon; what a web manifest or an HTML icon link names; `favicon.*`, `icon.*`, `app-icon.*`, \
+         `apple-touch-icon.*`, `logo.*` in the usual folders; an `AppIcon.appiconset` or an `icons/` folder), \
+         skipping dependencies, build output, what Git ignores and wide wordmarks; take a light and dark pair when \
+         the names say so; look at the file, set it with `shelbi project icon set <path> [--dark <path>]`, and tell \
+         the user in one line. No question; when nothing fits, say nothing. Mirror the shipped default template.",
         Location { line: line + 1, column: 1 },
     ));
 }
@@ -5580,6 +5685,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "The first-boot section was renamed or rewritten, so there is no shipped heading to \
              insert the agent instruction files step before, and placing it is a judgment call; \
              the orchestrator adds the step to its own copy instead."
+        }
+        ORCH_FIRST_BOOT_ICON_EDITED_CODE => {
+            "The first-boot section was renamed or rewritten, so there is no shipped heading to \
+             insert the project icon step before, and placing it is a judgment call; the \
+             orchestrator adds the step to its own copy instead."
         }
         ORCH_RESTARTS_CODE => {
             "These are prose instructions a project may have forked and customized, so the \
@@ -8606,6 +8716,70 @@ My own rule: keep bodies short.
         let mut out = Vec::new();
         sniff_orchestrator_first_boot_agent_files(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
         assert!(out.is_empty(), "shipped default trips it: {:?}", codes(&out));
+    }
+
+    // ---- first-boot project icon ---------------------------------------------
+
+    #[test]
+    fn first_boot_without_the_icon_step_is_auto_healed_into_the_shipped_template() {
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let icon = format!("{}\n\n", shipped_first_boot_icon_section());
+        assert!(shipped.contains(&icon) && shipped.contains(shipped_first_boot_pointer()));
+        // As it shipped just before the icon step, and before the agent-files
+        // step too.
+        let before_icon =
+            shipped.replace(&icon, "").replace(shipped_first_boot_pointer(), LEGACY_FIRST_BOOT_POINTER_NO_ICON);
+        let before_both = template_before_agent_files().replace(&icon, "");
+        for (old, anchor) in
+            [(before_icon, ORCH_FIRST_BOOT_AGENT_FILES_HEADING), (before_both, ORCH_FIRST_BOOT_WORKSPACES_HEADING)]
+        {
+            let mut out = Vec::new();
+            sniff_orchestrator_first_boot_icon(&orch_entry(), &old, &mut out);
+            let f = find(&out, ORCH_FIRST_BOOT_ICON_CODE).expect("finding");
+            assert_eq!((f.classification, out.len()), (Classification::AutoHeal, 1));
+            assert_eq!(old.lines().nth(f.location.line - 1), Some(anchor));
+
+            // The healers' order: the agent files, then the icon.
+            let healed = insert_first_boot_icon_section(&insert_first_boot_agent_files_section(&old));
+            assert_eq!(healed, shipped, "an unedited copy heals into what a new project gets");
+            let mut out = Vec::new();
+            sniff_orchestrator_first_boot_icon(&orch_entry(), &healed, &mut out);
+            assert!(out.is_empty(), "{:?}", codes(&out));
+            assert_eq!(insert_first_boot_icon_section(&healed), healed);
+        }
+    }
+
+    #[test]
+    fn a_rewritten_first_boot_gets_the_icon_step_by_judgment_and_others_are_left_alone() {
+        let sniff = |text: &str| {
+            let mut out = Vec::new();
+            sniff_orchestrator_first_boot_icon(&orch_entry(), text, &mut out);
+            out
+        };
+        let text = "# Orchestrator\n\n## Getting started\n\nOn first boot, ask how many workspaces to make.\n";
+        let out = sniff(text);
+        let f = find(&out, ORCH_FIRST_BOOT_ICON_EDITED_CODE).expect("finding");
+        assert_eq!((f.classification, f.location.line, out.len()), (Classification::NeedsJudgment, 5, 1));
+        assert!(!f.rationale.is_empty() && !f.rationale.starts_with("This form is ambiguous"));
+        assert_eq!(insert_first_boot_icon_section(text), text, "nothing to insert before");
+
+        let edited = "On an empty pool, do first boot below.\n\n## First-boot workspace provisioning\n\nThree birds.\n";
+        assert_eq!(
+            insert_first_boot_icon_section(edited),
+            format!(
+                "On an empty pool, do first boot below.\n\n{}\n\n## First-boot workspace provisioning\n\nThree birds.\n",
+                shipped_first_boot_icon_section()
+            ),
+            "only the section is added"
+        );
+        for clean in [
+            "# Orchestrator\n\n## Reaction rules\n\nReact.\n",
+            "## First-boot workspace provisioning\n\nNever touch `shelbi project icon`.\n",
+            "",
+        ] {
+            assert!(sniff(clean).is_empty(), "{clean:?}");
+            assert_eq!(insert_first_boot_icon_section(clean), clean);
+        }
     }
 
     /// Drift guard: the shipped orchestrator template teaches job estimates

@@ -58,6 +58,7 @@ fn test_project() -> Project {
         releases: None,
         docs: None,
         changelog: None,
+        icon: None,
     }
 }
 

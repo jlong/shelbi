@@ -9657,6 +9657,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 
@@ -16210,6 +16211,7 @@ mod sync_worktree_git_tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 
@@ -17504,6 +17506,7 @@ mod sync_worktree_freshcut_tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 
@@ -18045,6 +18048,7 @@ mod sync_worktree_freshcut_tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 

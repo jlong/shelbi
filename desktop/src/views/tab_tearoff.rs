@@ -63,6 +63,7 @@ use super::project_menu;
 use super::tab_bar::{SLOT_PAD, TAB_GAP, TAB_MAX_W, TAB_PAD_LEFT, TAB_PAD_RIGHT};
 use super::tab_drag::BarRole;
 use crate::platform::screen::NativeWindow;
+use crate::project_icons::DrawnIcon;
 use crate::theme::motion;
 use crate::theme::style::{self, Type, Typography};
 use crate::theme::Theme;
@@ -184,6 +185,7 @@ pub struct DragState {
     pub project: String,
     pub label: SharedString,
     pub working: bool,
+    pub icon: Option<DrawnIcon>,
     /// The dragged tab's width and its slot's (the tab and its rule): the
     /// gap another bar opens for it.
     pub tab_w: f32,
@@ -223,7 +225,7 @@ pub struct DragState {
 }
 
 impl DragState {
-    /// The dragged tab's dot: a project's (open, working or not; the New
+    /// The dragged tab's dot, when it has no icon: a project's (open, working or not; the New
     /// tab never drags).
     pub fn indicator(&self) -> ProjectIndicator {
         super::tab_bar::indicator(self.working)
@@ -235,6 +237,7 @@ impl DragState {
             project,
             label,
             working,
+            icon: None,
             tab_w: 0.0,
             slot_w: 0.0,
             grab: Point::default(),
@@ -450,8 +453,15 @@ pub fn sync_float(display: Option<gpui::DisplayId>, cx: &mut App) {
 /// selected tab's look (the main area's fill, its type) lifted off with a
 /// dialog's shadow, growing from the pill in the tab's slot (`tab_w` ×
 /// [`TAB_H`]) into the [`CARD_W`] × [`CARD_H`] card with a dialog's corners,
-/// its name moving to the middle as the dot fades.
-pub fn ghost(label: SharedString, indicator: ProjectIndicator, morph: f32, tab_w: f32, theme: &Theme) -> Div {
+/// its name moving to the middle as the dot, or the icon, fades.
+pub fn ghost(
+    label: SharedString,
+    indicator: ProjectIndicator,
+    icon: Option<&DrawnIcon>,
+    morph: f32,
+    tab_w: f32,
+    theme: &Theme,
+) -> Div {
     let m = morph.clamp(0.0, 1.0);
     let tab_w = if tab_w > 0.0 { tab_w } else { TAB_MAX_W };
     let card = m > 0.0;
@@ -490,7 +500,7 @@ pub fn ghost(label: SharedString, indicator: ProjectIndicator, morph: f32, tab_w
                         .flex_none()
                         .justify_center()
                         .w(px(DOT_BOX))
-                        .child(project_menu::dot("tab-drag-ghost-dot", indicator, theme)),
+                        .child(project_menu::mark("tab-drag-ghost-dot", indicator, icon, theme)),
                 ),
         )
         .child(
@@ -528,7 +538,7 @@ impl Render for FloatingGhost {
                 .absolute()
                 .left(px(at.x))
                 .top(px(at.y))
-                .child(ghost(s.label.clone(), s.indicator(), s.morph.at(now), s.tab_w, &theme))
+                .child(ghost(s.label.clone(), s.indicator(), s.icon.as_ref(), s.morph.at(now), s.tab_w, &theme))
         });
         div()
             .debug_selector(|| "tab-drag-float".into())

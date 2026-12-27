@@ -122,6 +122,7 @@ pub fn answer_with(services: &FarServices, project: &str, request: Request) -> R
         Request::BoardRules(req) => Reply::BoardRules(crate::board_rules_settings::answer(project, req)),
         Request::Changelog(req) => Reply::Changelog(crate::changelog_sync::answer(project, req)),
         Request::Switch(req) => Reply::Switch(crate::switch::answer(project, req)),
+        Request::Icon(req) => Reply::Icon(shelbi_app::project_icon::answer(project, req)),
         Request::File(req) => {
             Reply::File(shelbi_app::far_files::answer(project, &req, &|doc| crate::docs::document(project, doc)))
         }

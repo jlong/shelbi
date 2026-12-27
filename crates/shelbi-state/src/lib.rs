@@ -4619,6 +4619,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 

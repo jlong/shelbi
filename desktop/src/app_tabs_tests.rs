@@ -22,7 +22,7 @@ const PROJECTS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
 
 /// The window on `alpha`, with `open` recorded open and `saved` the tab
 /// order its state kept.
-fn open(cx: &mut TestAppContext, open: &[&str], saved: &[&str]) -> Harness {
+pub(super) fn open(cx: &mut TestAppContext, open: &[&str], saved: &[&str]) -> Harness {
     let mut h = Harness::open(cx);
     let catalog = Catalog::with(
         PROJECTS
@@ -47,12 +47,12 @@ fn open(cx: &mut TestAppContext, open: &[&str], saved: &[&str]) -> Harness {
     h
 }
 
-fn bounds(h: &mut Harness, selector: &'static str) -> Bounds<Pixels> {
+pub(super) fn bounds(h: &mut Harness, selector: &'static str) -> Bounds<Pixels> {
     h.draw();
     h.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"))
 }
 
-fn drawn(h: &mut Harness, selector: &'static str) -> bool {
+pub(super) fn drawn(h: &mut Harness, selector: &'static str) -> bool {
     h.draw();
     h.cx.debug_bounds(selector).is_some()
 }
@@ -692,7 +692,7 @@ fn the_palettes_close_all_other_projects_keeps_the_shown_one_after_one_sheet(cx:
 
 /// Press on `from`'s tab, then drag to `to` with the button held (past the
 /// drag threshold first, as a hand would).
-fn drag_tab(h: &mut Harness, from: &'static str, to: gpui::Point<Pixels>) {
+pub(super) fn drag_tab(h: &mut Harness, from: &'static str, to: gpui::Point<Pixels>) {
     let start = bounds(h, from).center();
     h.cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
     h.cx.simulate_mouse_move(start + point(px(8.0), px(0.0)), Some(MouseButton::Left), Modifiers::none());
@@ -701,7 +701,7 @@ fn drag_tab(h: &mut Harness, from: &'static str, to: gpui::Point<Pixels>) {
     h.draw();
 }
 
-fn release(h: &mut Harness, at: gpui::Point<Pixels>) {
+pub(super) fn release(h: &mut Harness, at: gpui::Point<Pixels>) {
     h.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     h.cx.run_until_parked();
     h.draw();

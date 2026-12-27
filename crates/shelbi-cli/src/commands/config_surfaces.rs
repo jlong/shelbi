@@ -982,6 +982,7 @@ fn lint_project(
                         lint_releases(entry, text, &p, out);
                         lint_docs(entry, text, &p, out);
                         lint_changelog(entry, text, out);
+                        lint_icon(entry, text, &p, out);
                         match p.validate_workspaces() {
                             Ok(()) => Some(p),
                             Err(e) => {
@@ -1032,6 +1033,7 @@ fn lint_project(
                         lint_releases(shared_entry, shared, &p, out);
                         lint_docs(shared_entry, shared, &p, out);
                         lint_changelog(shared_entry, shared, out);
+                        lint_icon(shared_entry, shared, &p, out);
                         match p.validate_workspaces() {
                             Ok(()) => Some(p),
                             Err(e) => {
@@ -1938,6 +1940,59 @@ fn lint_changelog(entry: &InventoryEntry, text: &str, out: &mut Vec<Diagnostic>)
     ));
 }
 
+/// The project's `icon:` block: an error when it isn't one, and a warning for
+/// each of its files that's missing or can't be an icon, where the project has
+/// a folder on this machine to look in.
+fn lint_icon(entry: &InventoryEntry, text: &str, project: &Project, out: &mut Vec<Diagnostic>) {
+    use shelbi_core::IconSetting;
+    let Ok(tree) = yaml_serde::from_str::<yaml_serde::Value>(text) else {
+        return;
+    };
+    let Some(block) = tree.get("icon").filter(|v| !v.is_null()) else {
+        return;
+    };
+    let at = locate_top_level_key(text, "icon");
+    let icon = match yaml_serde::from_value::<IconSetting>(block.clone()) {
+        Ok(IconSetting::Icon(icon)) => icon,
+        Ok(IconSetting::Removed) => return,
+        Err(_) => {
+            out.push(diag(
+                entry,
+                Severity::Error,
+                "PROJECT_ICON_INVALID",
+                format!("icon: {}", shelbi_core::icon::EXPECTED),
+                Some("Set it with `shelbi project icon set <path>`, or take it away with `shelbi project icon clear`.".into()),
+                at,
+            ));
+            return;
+        }
+    };
+    let Ok(folder) = shelbi_app::project_icon::folder(project) else {
+        return;
+    };
+    for (key, path) in [("light", Some(&icon.light)), ("dark", icon.dark.as_ref())] {
+        let Some(path) = path else { continue };
+        let Err(why) = shelbi_app::project_icon::check(&folder, path) else { continue };
+        // Its own line in the block, when it has one.
+        let line = text.lines().enumerate().skip(at.line).take_while(|(_, l)| l.starts_with([' ', '\t', '#']) || l.is_empty());
+        let own = line
+            .filter_map(|(n, l)| Some((n, l, l.trim_start().strip_prefix(key)?)))
+            .find(|(_, _, tail)| tail.trim_start().starts_with(':'))
+            .map(|(n, l, _)| Location { line: n + 1, column: l.len() - l.trim_start().len() + 1 });
+        out.push(diag(
+            entry,
+            Severity::Warning,
+            "PROJECT_ICON_UNUSABLE",
+            format!("icon `{path}`: {why}"),
+            Some(format!(
+                "Use a {} file in the project's folder, with its path relative to that folder. Until then the desktop app shows the project without an icon.",
+                shelbi_app::project_icon::FORMATS
+            )),
+            own.unwrap_or(at),
+        ));
+    }
+}
+
 fn semantic(
     entry: &InventoryEntry,
     code: &str,
@@ -2151,6 +2206,47 @@ mod tests {
             d.location.line = d.location.line.saturating_sub(PROJECT.lines().count());
         }
         out
+    }
+
+    #[test]
+    fn the_icon_is_known_and_a_file_that_cant_be_one_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.svg"), "<svg/>").unwrap();
+        std::fs::write(dir.path().join("notes.png"), "hello").unwrap();
+        // The project's folder is this one: a second `machines:` would be a
+        // duplicate key, so the text's own is replaced.
+        let lint = |icon: &str| {
+            let entry = fake_entry("project.demo.registration", SurfaceFormat::Yaml);
+            let mut tree: yaml_serde::Value = yaml_serde::from_str(PROJECT).unwrap();
+            tree["machines"][0]["work_dir"] = dir.path().to_str().unwrap().into();
+            let project = yaml_serde::to_string(&tree).unwrap();
+            let above = project.lines().count();
+            let texts = HashMap::from([(entry.logical_id.clone(), format!("{project}{icon}"))]);
+            let mut out = Vec::new();
+            lint_project("demo", &[&entry], &texts, TrackerLint::Offline, &mut out);
+            out.retain(|d| d.code != "WORKFLOWS_MISSING");
+            for d in &mut out {
+                d.location.line = d.location.line.saturating_sub(above);
+            }
+            out
+        };
+        let clean = lint("");
+        for good in ["icon: a.svg\n", "icon: none\n", "icon:\n  light: a.svg\n  dark: a.svg\n", "icon:\n"] {
+            assert_eq!(places(&lint(good)), places(&clean), "{good}");
+        }
+        let new = |icon: &str| {
+            let mut found = lint(icon);
+            found.retain(|d| d.code.starts_with("PROJECT_ICON") || d.code.contains("UNKNOWN"));
+            found
+        };
+        assert_eq!(places(&new("icon: gone.svg\n")), [("PROJECT_ICON_UNUSABLE", Severity::Warning, 1, 1)]);
+        let both = new("icon:\n  light: ../a.svg\n  dark: notes.png\n");
+        assert_eq!(
+            places(&both),
+            [("PROJECT_ICON_UNUSABLE", Severity::Warning, 2, 3), ("PROJECT_ICON_UNUSABLE", Severity::Warning, 3, 3)]
+        );
+        assert!(both[0].message.contains("outside the project") && both[1].message.contains("PNG, SVG, JPEG or ICO"));
+        assert_eq!(places(&new("icon:\n  dark: a.svg\n")), [("PROJECT_ICON_INVALID", Severity::Error, 1, 1)]);
     }
 
     fn places(found: &[Diagnostic]) -> Vec<(&str, Severity, usize, usize)> {

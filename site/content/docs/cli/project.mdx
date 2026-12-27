@@ -1,7 +1,7 @@
 ---
 title: shelbi project
 order: 12
-summary: "Manage projects: add a new one through the four setup steps, or migrate an existing global-mode project into committed in-repo mode."
+summary: "Manage projects: add a new one through the four setup steps, set its icon, or migrate an existing global-mode project into committed in-repo mode."
 ---
 
 ```text
@@ -9,8 +9,8 @@ shelbi project <COMMAND> [OPTIONS]
 ```
 
 `shelbi project` groups the commands for managing which repos Shelbi knows
-about. Use it to onboard an additional project after your first, or to move an
-existing project from per-user global config into committed in-repo config.
+about. Use it to onboard an additional project after your first, to give one an
+icon, or to move an existing project from per-user global config into committed in-repo config.
 
 Every subcommand accepts the global `--root <PATH>` (override the Shelbi root
 directory, else `$SHELBI_ROOT`, else the install-time default),
@@ -26,6 +26,7 @@ subcommand) and renders the project flag's value name as `<NAME>`.
 | Command | Description |
 | --- | --- |
 | `add` | Run the same four setup steps as first-run Shelbi, then launch the new project's dashboard. |
+| `icon` | Show, set or remove the image the project's tab shows in the desktop app. |
 | `migrate-to-in-repo` | Migrate an existing global-mode project into in-repo mode. |
 
 ## add
@@ -46,6 +47,36 @@ writing anything.
 
 A global-mode project can later move its config into the repo with
 `migrate-to-in-repo`.
+
+## icon
+
+```text
+shelbi project icon
+shelbi project icon set <PATH> [--dark <PATH>]
+shelbi project icon clear
+```
+
+The image the project's tab shows in the [desktop app](/docs/configuration/project#icon).
+With no subcommand, it prints the icon and anything wrong with its file.
+
+`set` takes a PNG, SVG, JPEG or ICO file in the project's folder. The path can be
+relative to that folder or to the current directory. Shelbi checks the file
+first and saves nothing if it's outside the project, larger than 5 MB or 4096
+pixels a side, or can't be read as an image. It prints what it saved:
+
+```text
+Icon:       site/public/icon.png (PNG)
+Dark icon:  site/public/icon-dark.png (PNG)
+```
+
+`clear` removes the icon, both of them if there are two. The orchestrator won't
+look for another one.
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--dark <PATH>` | path | none | For `set`: a second image for dark mode. Without it the one icon is used in both modes, even if there was a dark one before. |
+
+Open desktop windows follow either change at once.
 
 ## migrate-to-in-repo
 
@@ -96,6 +127,12 @@ Onboard a second project from inside its repo:
 
 ```bash
 shelbi project add
+```
+
+Give the project an icon, with another for dark mode:
+
+```bash
+shelbi project icon set site/public/icon.png --dark site/public/icon-dark.png
 ```
 
 Preview an in-repo migration without writing anything:

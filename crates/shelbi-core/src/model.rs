@@ -219,6 +219,16 @@ pub struct Project {
         skip_serializing_if = "Option::is_none"
     )]
     pub changelog: Option<crate::changelog::ChangelogConfig>,
+    /// The image the project's tab shows in the desktop app, and an optional
+    /// one for dark mode. `None` means none was ever set; a removed one is
+    /// [`crate::IconSetting::Removed`]. A value that isn't an icon reads as
+    /// `None` (`shelbi config lint` reports it). See [`crate::icon`].
+    #[serde(
+        default,
+        deserialize_with = "crate::icon::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub icon: Option<crate::icon::IconSetting>,
 
     // --- user-local -------------------------------------------------------
     pub repo: String,
@@ -294,6 +304,7 @@ pub const SHARED_PROJECT_FIELDS: &[&str] = &[
     "releases",
     "docs",
     "changelog",
+    "icon",
     // The `docs:` block's legacy name, so a project YAML the config upgrade
     // hasn't renamed yet still routes it to the shared half.
     "wiki",
@@ -5113,6 +5124,7 @@ workspace_settings_template: /etc/shelbi/p.json
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         };
         assert!(project.validate_workspaces().is_ok());
 
@@ -5215,6 +5227,7 @@ workspaces:
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 
@@ -5522,6 +5535,7 @@ workspaces:
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 
@@ -7001,6 +7015,7 @@ git:
             releases: None,
             docs: None,
             changelog: None,
+            icon: Some(crate::IconSetting::Icon(crate::ProjectIcon::new("icon.svg"))),
         }
     }
 

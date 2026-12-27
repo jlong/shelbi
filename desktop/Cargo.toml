@@ -64,8 +64,14 @@ futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# `--visual-check` only (feature `visual-check`): save rendered frames.
-image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+# Project icons (`project_icons`): the raster formats, at the version and with
+# the features gpui already builds, so the lockfile only records the edge.
+# `--visual-check` saves its frames with it, and Linux scales the chosen app
+# icon to the hicolor theme's sizes (`platform::dock_icon`).
+image = { version = "0.25", default-features = false, features = ["bmp", "ico", "jpeg", "png"] }
+# And the SVG ones: gpui's own renderer opens files an SVG links to, so icons
+# are drawn with options of their own. The version and features gpui uses.
+resvg = { version = "0.46", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
 
 # `--bench-term` only (feature `bench`): the recorded Claude Code capture is
 # gzipped; CPU time and the feeder's terminal mode come from libc. Both are
@@ -167,9 +173,6 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", features = 
 # Motion and overlay scroll bars): the version and runtime gpui's Linux
 # backend already uses, so the lockfile only records the edge.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser", "settings"] }
-# The chosen app icon, scaled to the hicolor theme's sizes
-# (`platform::dock_icon`). Already in the tree (`--visual-check`'s).
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Windows: `platform::os` opens files and URLs through the shell's
 # associations (`ShellExecuteW`), Settings' Browse… is the common Open
@@ -199,7 +202,7 @@ windows-sys = { version = "0.59", features = [
 # permission needed), drive simulated keys and mouse into a fake session, and
 # save the frames. A developer tool, off by default: it builds gpui with its
 # `test-support` feature.
-visual-check = ["gpui_platform/test-support", "dep:image", "dep:libc", "shelbi-app/test-support"]
+visual-check = ["gpui_platform/test-support", "dep:libc", "shelbi-app/test-support"]
 # `cargo run --release --features bench -- --bench-term` (or
 # `scripts/bench-term.sh`): measure the terminal element under heavy output in
 # a real window over sandboxed sessions (`src/bench/`). A developer tool, off
@@ -219,9 +222,6 @@ libc = "0.2"
 gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 # Issue fixtures in the board tests carry timestamps.
 chrono = "0.4"
-# The Changelog's lightbox tests write real PNGs (gpui decodes with it, so
-# it's already in the tree).
-image = { version = "0.25", default-features = false, features = ["png"] }
 # Settings ▸ Workspaces' tests build their pools from the shared fixtures.
 shelbi-app = { path = "../crates/shelbi-app", features = ["test-support"] }
 # `test_support::write_executable` for stubs the tests execute.

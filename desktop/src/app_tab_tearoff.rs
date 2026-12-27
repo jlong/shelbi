@@ -68,13 +68,14 @@ impl ShelbiWindow {
     pub(super) fn tab_drag_started(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_reorder.start(&project);
         let me = window.window_handle().window_id();
-        let (label, working) = self
+        let (label, working, icon) = self
             .tab_props(cx)
             .into_iter()
             .find(|t| t.name == project)
-            .map(|t| (t.label, t.working))
-            .unwrap_or_else(|| (project.clone().into(), false));
+            .map(|t| (t.label, t.working, t.icon))
+            .unwrap_or_else(|| (project.clone().into(), false, None));
         let mut state = DragState::new(me, project.clone(), label, working);
+        state.icon = icon;
         {
             let layout = self.tab_reorder.layout.borrow();
             state.slot_w = layout.width(&project);

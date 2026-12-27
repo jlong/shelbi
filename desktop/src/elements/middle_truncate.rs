@@ -6,7 +6,8 @@
 //! keeps at least its first segment and its last two
 //! (`Plans/desktop-settings-redesign.md`, the path field and the table's
 //! `Path` cell). Only when even that doesn't fit is the line cut at its end.
-//! The caller shows the whole path in a tooltip.
+//! A file's path ([`MiddleTruncate::keep_file_name`]) goes on to drop all but
+//! the file's name first. The caller shows the whole path in a tooltip.
 //!
 //! [`candidates`] lists the cuts, longest first; [`fit`] picks the longest
 //! one a measure fits in a width. [`middle_truncate`] is the element: it
@@ -51,10 +52,24 @@ pub fn candidates(path: &str) -> Vec<String> {
     out
 }
 
+/// [`candidates`] of a file's path: past them, its folder goes, then all but
+/// its name.
+pub fn file_candidates(path: &str) -> Vec<String> {
+    let mut out = candidates(path);
+    let parts: Vec<&str> = path.split('/').collect();
+    for kept in (1..=TAIL).rev().filter(|kept| *kept < parts.len()) {
+        out.push(format!("{ELLIPSIS}/{}", parts[parts.len() - kept..].join("/")));
+    }
+    out
+}
+
 /// The longest of `path`'s [`candidates`] that `measure` says fits in
 /// `width`, or the shortest when none does.
-pub fn fit(path: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
-    let all = candidates(path);
+pub fn fit(path: &str, width: f32, measure: impl FnMut(&str) -> f32) -> String {
+    longest(candidates(path), width, measure)
+}
+
+fn longest(all: Vec<String>, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
     let last = all.len() - 1;
     all.into_iter()
         .enumerate()
@@ -66,11 +81,20 @@ pub fn fit(path: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Stri
 /// `path` on one line in the inherited text style, as wide as its parent
 /// lets it be, cut in the middle to fit.
 pub fn middle_truncate(path: impl Into<SharedString>) -> MiddleTruncate {
-    MiddleTruncate { path: path.into() }
+    MiddleTruncate { path: path.into(), file: false }
 }
 
 pub struct MiddleTruncate {
     path: SharedString,
+    file: bool,
+}
+
+impl MiddleTruncate {
+    /// Keep the file's name whole for as long as it fits alone.
+    pub fn keep_file_name(mut self) -> Self {
+        self.file = true;
+        self
+    }
 }
 
 impl IntoElement for MiddleTruncate {
@@ -135,7 +159,8 @@ impl Element for MiddleTruncate {
         // Half a point of slack: a shaped width a hair over a whole point
         // still fits the box laid out for it.
         let width = bounds.size.width.as_f32() + 0.5;
-        let text = fit(&self.path, width, |c| shape(c, window).width.as_f32());
+        let all = if self.file { file_candidates(&self.path) } else { candidates(&self.path) };
+        let text = longest(all, width, |c| shape(c, window).width.as_f32());
         Some((shape(&text, window), line_height))
     }
 
@@ -185,6 +210,16 @@ mod tests {
         assert_eq!(candidates("/opt/homebrew/bin"), ["/opt/homebrew/bin"]);
         assert_eq!(candidates("shelbi"), ["shelbi"]);
         assert_eq!(candidates(""), [""]);
+    }
+
+    #[test]
+    fn a_files_path_goes_down_to_its_name() {
+        assert_eq!(
+            file_candidates("site/public/images/icon.svg"),
+            ["site/public/images/icon.svg", "site/…/images/icon.svg", "…/images/icon.svg", "…/icon.svg"]
+        );
+        assert_eq!(file_candidates("public/icon.svg"), ["public/icon.svg", "…/icon.svg"]);
+        assert_eq!(file_candidates("icon.svg"), ["icon.svg"]);
     }
 
     #[test]

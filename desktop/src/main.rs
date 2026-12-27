@@ -51,6 +51,7 @@ mod panes;
 mod places;
 mod platform;
 mod project_tabs;
+mod project_icons;
 mod projects;
 mod refresh;
 #[cfg(test)]

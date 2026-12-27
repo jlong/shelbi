@@ -278,6 +278,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: GitConfig {
                 branch_prefix: prefix.map(str::to_string),
                 ..Default::default()

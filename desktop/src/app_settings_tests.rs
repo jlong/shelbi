@@ -7331,3 +7331,70 @@ fn the_settings_sidebar_is_dark_until_a_field_has_the_keys(cx: &mut TestAppConte
 
 #[path = "app_settings_focus_tests.rs"]
 mod focus;
+
+#[gpui::test]
+fn the_icon_rows_choose_check_and_remove(cx: &mut TestAppContext) {
+    let home = Home::with_project("props-icon", "alpha");
+    let root = home.root.join("checkout");
+    std::fs::create_dir_all(&root).unwrap();
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><rect width='8' height='8' fill='red'/></svg>";
+    for name in ["checkout/a.svg", "checkout/b.svg", "outside.svg"] {
+        std::fs::write(home.root.join(name), svg).unwrap();
+    }
+    let yaml = home.root.join("projects/alpha.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    let placed: Vec<String> = text
+        .lines()
+        .map(|line| match line.split_once("work_dir:") {
+            Some((before, _)) => format!("{before}work_dir: '{}'", root.display()),
+            None => line.to_string(),
+        })
+        .collect();
+    std::fs::write(&yaml, placed.join("\n") + "\n").unwrap();
+    let mut s = Settings::open_properties(cx);
+    s.h.cx.update(|window, cx| {
+        crate::project_icons::enable(cx);
+        let alpha = shelbi_app::source::ProjectKey::local("alpha");
+        crate::project_icons::want(window.window_handle().window_id(), vec![alpha], window.scale_factor(), cx);
+    });
+    let page = s.properties();
+    assert!(s.above("properties-name", "properties-icon") && s.above("properties-icon", "properties-dark-icon"));
+    assert!(s.above("properties-dark-icon", "properties-repository"));
+    assert!(s.drawn("properties-icon-choose") && !s.drawn("properties-icon-remove"), "nothing to remove");
+    let takes_dark = |s: &Settings| s.read(|_, cx| page.read(cx).form().takes_icon(true));
+    assert!(!takes_dark(&s), "no dark one alone");
+
+    let choose = |s: &mut Settings, dark: bool, path: std::path::PathBuf| {
+        s.update(|_, window, cx| page.update(cx, |p, cx| p.choose_icon(dark, path.display().to_string(), window, cx)));
+        s.saved();
+    };
+    let saved = || shelbi_state::load_project("alpha").unwrap().icon;
+    choose(&mut s, false, home.root.join("outside.svg"));
+    assert!(s.drawn("properties-icon-error"), "it says why");
+    assert_eq!(saved(), None, "and saves nothing");
+
+    choose(&mut s, false, root.join("a.svg"));
+    let icon = shelbi_core::ProjectIcon::new("a.svg");
+    assert_eq!(saved(), Some(shelbi_core::IconSetting::Icon(icon.clone())), "from the project's folder");
+    assert!(!s.drawn("properties-icon-error") && s.drawn("properties-icon-remove"));
+    assert!(s.drawn("properties-icon-preview") && s.drawn("properties-dark-icon-preview"), "Same as Icon shows it too");
+    assert!(takes_dark(&s) && !s.drawn("properties-dark-icon-remove"));
+
+    choose(&mut s, true, root.join("b.svg"));
+    let both = shelbi_core::ProjectIcon { dark: Some("b.svg".into()), ..icon.clone() };
+    assert_eq!(saved(), Some(shelbi_core::IconSetting::Icon(both)));
+
+    // The file goes: its row says so.
+    std::fs::remove_file(root.join("b.svg")).unwrap();
+    s.h.cx.executor().advance_clock(Duration::from_millis(1100));
+    s.saved();
+    assert!(s.drawn("properties-dark-icon-error") && !s.drawn("properties-icon-error"));
+
+    s.click("properties-dark-icon-remove");
+    s.saved();
+    assert_eq!(saved(), Some(shelbi_core::IconSetting::Icon(icon)));
+    s.click("properties-icon-remove");
+    s.saved();
+    assert_eq!(saved(), Some(shelbi_core::IconSetting::Removed), "nothing looks for one again");
+    assert!(!s.drawn("properties-icon-preview") && !takes_dark(&s));
+}

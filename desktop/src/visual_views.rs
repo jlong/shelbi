@@ -105,6 +105,11 @@ pub fn run(out: PathBuf) -> ! {
         }
     };
 
+    if std::env::var("SHELBI_VISUAL_ONLY").as_deref() == Ok("tab-icons") {
+        tab_icon_frames(&mut cx, &out);
+        drop(sandbox);
+        std::process::exit(0)
+    }
     if std::env::var("SHELBI_VISUAL_ONLY").as_deref() == Ok("tab-hotkeys") {
         tab_hotkey_frames(&mut cx, &out, &mut expect);
         drop(sandbox);
@@ -1128,6 +1133,7 @@ fn tab_hotkey_frames(cx: &mut VisualTestAppContext, out: &std::path::Path, expec
         let (view, window) = open_sized(cx, size(px(width), px(120.0)), |cx| {
             cx.new(|_| TabHotkeysView {
                 theme,
+                tabs: TabHotkeysView::tabs(),
                 held: false,
                 tab_menu_anchor: Default::default(),
                 slide: Default::default(),
@@ -1163,10 +1169,94 @@ fn tab_hotkey_frames(cx: &mut VisualTestAppContext, out: &std::path::Path, expec
     }
 }
 
+/// `tab-icons.png`, `-glass`: project icons in the tabs (`project-icons`): a
+/// selected one, a hovered one's `×`, a wide and a tall image cropped, a
+/// project with none, one with an icon for each mode, a working project with an
+/// icon and one without, and a shell. `SHELBI_VISUAL_ONLY=tab-icons` renders
+/// just these.
+fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) {
+    use crate::project_icons;
+    use crate::views::tab_bar::Tab;
+    use shelbi_app::source::ProjectKey;
+    let svg = |view: &str, inside: &str| {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='{view}'>{inside}</svg>").into_bytes()
+    };
+    let ring = "<circle cx='16' cy='16' r='13' fill='none' stroke='#f97316' stroke-width='6'/><circle cx='16' cy='16' r='4' fill='#f97316'/>";
+    let square = "<rect width='32' height='32' rx='7' fill='#6366f1'/><path d='M9 22 16 8l7 14z' fill='white'/>";
+    let mono = |color: &str| format!("<path d='M16 2 30 28H2z' fill='{color}'/>");
+    let wide = "<rect width='96' height='32' fill='#0ea5e9'/><rect x='32' width='32' height='32' fill='#fde047'/><circle cx='48' cy='16' r='11' fill='#be185d'/>";
+    let tall = "<rect width='32' height='96' fill='#0ea5e9'/><rect y='32' width='32' height='32' fill='#86efac'/><circle cx='16' cy='48' r='11' fill='#166534'/>";
+    let square_box = "0 0 32 32";
+    let icons = [
+        ("shelbi", svg(square_box, square), None),
+        (TabHotkeysView::HOVERED, svg(square_box, ring), None),
+        ("ring", svg(square_box, ring), None),
+        ("wide", svg("0 0 96 32", wide), None),
+        ("tall", svg("0 0 32 96", tall), None),
+        ("mono", svg(square_box, &mono("#18181b")), Some(svg(square_box, &mono("#fafafa")))),
+        ("busy", svg(square_box, square), None),
+        ("round", svg(square_box, ring), None),
+    ];
+    // Reduce Motion holds the working dots at their brightest.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let clearest = f32::from(*crate::theme::window::OPACITY_RANGE.start()) / 100.0;
+    for (suffix, opacity) in [("", 1.0), ("-glass", clearest)] {
+        let theme = cx.update(|cx| *cx.global::<crate::theme::Theme>()).with_opacity(opacity);
+        let (view, window) = open_sized(cx, size(px(1500.0), px(120.0)), |cx| {
+            cx.new(|_| TabHotkeysView {
+                theme,
+                tabs: Vec::new(),
+                held: false,
+                tab_menu_anchor: Default::default(),
+                slide: Default::default(),
+                layout: Default::default(),
+                track: Default::default(),
+            })
+        });
+        let scale = cx.update_window(window, |_, window, _| window.scale_factor()).unwrap();
+        let tabs = cx.update(|cx| {
+            for (name, light, dark) in &icons {
+                project_icons::stage(&ProjectKey::local(*name), Some(light), dark.as_deref(), scale, cx);
+            }
+            let tab = |(name, label): (&str, &'static str)| Tab {
+                name: name.into(),
+                label: label.into(),
+                selected: name == "shelbi",
+                working: ["busy", "round", "plain-busy"].contains(&name),
+                closing: false,
+                icon: project_icons::icon(&ProjectKey::local(name), theme.is_dark(), project_icons::TAB_SIDE, scale, cx),
+                shell: name == "shell",
+            };
+            [
+                ("shelbi", "Shelbi"),
+                (TabHotkeysView::HOVERED, "Hovered"),
+                ("ring", "Transparent"),
+                ("wide", "Wide"),
+                ("tall", "Tall"),
+                ("mono", "Light and dark"),
+                ("plain", "No icon"),
+                ("busy", "Working"),
+                ("round", "Working"),
+                ("plain-busy", "Working, no icon"),
+                ("shell", "zsh"),
+            ]
+            .map(tab)
+            .to_vec()
+        });
+        view.update(cx, |v, cx| {
+            v.tabs = tabs;
+            cx.notify();
+        });
+        wait(cx, window, Duration::from_millis(400), |_| false);
+        save(cx, window, out, &format!("tab-icons{suffix}.png"));
+    }
+}
+
 /// The real tab bar over a plain window body, on the window's background
 /// over a bright desktop (`tab-hotkeys-*.png`).
 struct TabHotkeysView {
     theme: crate::theme::Theme,
+    tabs: Vec<crate::views::tab_bar::Tab>,
     held: bool,
     tab_menu_anchor: crate::theme::style::Anchor,
     slide: crate::views::tab_drag::TabFrame,
@@ -1196,6 +1286,7 @@ impl TabHotkeysView {
             selected: name == "shelbi",
             working: false,
             closing: name == "quitting",
+            icon: None,
             shell: name == "shell",
         })
         .collect()
@@ -1211,7 +1302,7 @@ impl gpui::Render for TabHotkeysView {
         use crate::views::tab_bar::{self, TabBarProps};
         use gpui::{div, ParentElement, Styled};
         let theme = self.theme;
-        let tabs = Self::tabs();
+        let tabs = self.tabs.clone();
         let bar = tab_bar::render(
             TabBarProps {
                 tabs: &tabs,
@@ -1365,6 +1456,7 @@ impl gpui::Render for SwitcherView {
                 selected: ix == 0,
                 working: false,
                 closing: false,
+                icon: None,
                 shell: false,
             })
             .collect();

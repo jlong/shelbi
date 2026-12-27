@@ -6060,6 +6060,7 @@ transitions:
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         };
         shelbi_state::save_project(&project).unwrap();
 
@@ -8027,6 +8028,7 @@ transitions:
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         };
         shelbi_state::save_project(&project).unwrap();
         shelbi_state::scaffold_project_statuses("demo").unwrap();

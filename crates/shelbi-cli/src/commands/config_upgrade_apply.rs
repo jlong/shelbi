@@ -409,6 +409,12 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
         heal_first_boot_agent_files(entry, applied);
     }
 
+    // Insert the first-boot project icon step before the other first-boot
+    // steps, so after the one above. It re-reads the file.
+    if codes.contains(super::config_upgrade::ORCH_FIRST_BOOT_ICON_CODE) {
+        heal_first_boot_icon(entry, applied);
+    }
+
     // Append the shared preamble's `## Jobs` section. Additive like the
     // Changelog rule; it runs after a missing preamble was materialized above
     // (which already carries it) and re-reads the file.
@@ -1582,6 +1588,26 @@ fn heal_first_boot_agent_files(entry: &InventoryEntry, applied: &mut Vec<Applied
         path,
         "insert-first-boot-agent-files-section".into(),
     );
+}
+
+/// Insert the shipped first-boot project icon section into an orchestrator
+/// `instructions.md` that lacks it. A no-op for a file that gained the step (or
+/// lost its first-boot headings) between detection and apply.
+fn heal_first_boot_icon(entry: &InventoryEntry, applied: &mut Vec<AppliedChange>) {
+    use super::config_upgrade::{insert_first_boot_icon_section, ORCH_FIRST_BOOT_ICON_CODE};
+    let path = &entry.canonical_path;
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let out = insert_first_boot_icon_section(&text);
+    if out == text {
+        return;
+    }
+    if let Err(e) = write_atomic(path, &out) {
+        eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
+        return;
+    }
+    record(applied, entry, ORCH_FIRST_BOOT_ICON_CODE, path, "insert-first-boot-icon-section".into());
 }
 
 /// Append the shipped `## Docs` section (`append`, the orchestrator's or the
@@ -2985,6 +3011,43 @@ zen:
             report.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
         );
         assert!(!has_code(&report, ORCH_FIRST_BOOT_AGENT_FILES_CODE));
+        apply_auto_heal(&["demo".to_string()], &report);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), renamed);
+    }
+
+    /// The first-boot icon step reaches existing projects the same way, beside
+    /// the agent-files step in a copy from before both.
+    #[test]
+    fn first_boot_icon_step_is_inserted_on_start_or_handed_over_when_rewritten() {
+        use crate::commands::config_upgrade::{
+            shipped_first_boot_agent_files_section, shipped_first_boot_icon_section, shipped_first_boot_pointer,
+            LEGACY_FIRST_BOOT_POINTER, LEGACY_FIRST_BOOT_POINTER_NO_ICON, ORCH_FIRST_BOOT_ICON_CODE,
+            ORCH_FIRST_BOOT_ICON_EDITED_CODE,
+        };
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        let current = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let without_icon = current.replace(&format!("{}\n\n", shipped_first_boot_icon_section()), "");
+        let without_both = without_icon.replace(&format!("{}\n\n", shipped_first_boot_agent_files_section()), "");
+        for old in [
+            without_icon.replace(shipped_first_boot_pointer(), LEGACY_FIRST_BOOT_POINTER_NO_ICON),
+            without_both.replace(shipped_first_boot_pointer(), LEGACY_FIRST_BOOT_POINTER),
+        ] {
+            let (_home, path) = home_with_orchestrator_instructions(&guard, &old);
+            let report = detect(&["demo".to_string()]).unwrap();
+            assert!(has_code(&report, ORCH_FIRST_BOOT_ICON_CODE));
+            let applied = apply_auto_heal(&["demo".to_string()], &report);
+            assert!(applied.iter().any(|c| c.code == ORCH_FIRST_BOOT_ICON_CODE), "{applied:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), current, "it reads as a new project's");
+            let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap_or_default();
+            assert!(log.contains(ORCH_FIRST_BOOT_ICON_CODE), "no disclosure: {log}");
+            assert!(!has_code(&detect(&["demo".to_string()]).unwrap(), ORCH_FIRST_BOOT_ICON_CODE));
+        }
+
+        let renamed = without_both.replace("## First-boot workspace provisioning", "## Setting up a new project");
+        let (_home, path) = home_with_orchestrator_instructions(&guard, &renamed);
+        let report = detect(&["demo".to_string()]).unwrap();
+        assert!(has_code(&report, ORCH_FIRST_BOOT_ICON_EDITED_CODE));
         apply_auto_heal(&["demo".to_string()], &report);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), renamed);
     }
