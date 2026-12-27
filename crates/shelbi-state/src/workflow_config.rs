@@ -94,7 +94,7 @@ use std::sync::Arc;
 
 use yaml_serde::Value;
 use shelbi_core::{
-    default_project_statuses, AwarenessMode, ConfigMode, RunnerKind, default_workflow, validate_workflow_name, GitConfig, Owner,
+    default_project_statuses, AwarenessMode, ConfigMode, ProjectTreeKey, RunnerKind, default_workflow, validate_workflow_name, GitConfig, Owner,
     NavConfig, NavView, ProjectStatus, ProjectStatuses, Produces, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, ChangelogConfig, Workflow,
     WorkflowStatus,
 };
@@ -1485,13 +1485,14 @@ impl WorkflowConfig {
                 // Each key is written only when it changes, so a toggle
                 // never adds `nav_order:` and a move never adds `nav:`.
                 let keys = [
-                    ("nav", self.nav.shown_key(), disk.nav.shown_key()),
-                    ("nav_order", self.nav.order_key(), disk.nav.order_key()),
+                    (ProjectTreeKey::Nav, self.nav.shown_key(), disk.nav.shown_key()),
+                    (ProjectTreeKey::NavOrder, self.nav.order_key(), disk.nav.order_key()),
                 ];
                 for (key, views, was) in keys {
                     if views == was {
                         continue;
                     }
+                    let key = key.as_str();
                     match views {
                         Some(views) => {
                             let list = views.iter().map(|v| Value::from(v.as_str())).collect();

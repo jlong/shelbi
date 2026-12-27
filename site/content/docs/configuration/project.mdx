@@ -134,6 +134,8 @@ workspaces:
 | `review` | [Review](#review) | no | all defaults | Review-interface behavior. Today just `diff_command`, which makes **View Diff** run a command of your own, such as a tool that reviews a revision range. |
 | `issue_tracker` | [IssueTracker](#issue_tracker) | no | `file_system` | Which backend the board lives in: `file_system` (local markdown, the default), `github` (issues in a repo) or `linear` (issues in a Linear team). See [GitHub Issues backend](/docs/concepts/github-issues) and [Linear](/docs/concepts/linear). |
 | `releases` | [Releases](#releases) | no | none | What counts as a release on the [Changelog](/docs/concepts/changelog#releases-on-the-timeline) timeline: a git tag glob and an optional label. With none, the timeline shows no release markers. |
+| `nav` | list of views | no | `[orchestrator, issues, docs, changelog]` | The views the sidebar shows. See [nav](#nav). |
+| `nav_order` | list of views | no | the usual order | The order the sidebar draws its views in. See [nav](#nav). |
 | `session` | `{ raw_output_log }` | no | off | `raw_output_log: true` keeps a full raw output log of every session at `~/.shelbi/sessions/<id>/raw.log`. Opt-in, for debugging: the log is mostly repaint noise for full-screen agents and captures anything pasted into a session. |
 
 Settings ▸ Project edits `name`, `github_url`, `default_branch`,
@@ -602,6 +604,27 @@ other than `{tag}` or `{version}`, never stops the project from loading: the
 Changelog page says what's wrong above its entries, and
 [`shelbi config lint`](/docs/cli/config) reports it as
 `PROJECT_RELEASES_INVALID`.
+
+## nav
+
+Which of the project's views the sidebar shows, and in what order. Settings ▸
+Navigation writes both keys. A view you turn off is still in the command
+palette.
+
+```yaml
+nav: [orchestrator, issues, changelog]
+nav_order: [orchestrator, changelog, issues, docs, jobs]
+```
+
+The views are `orchestrator`, `issues`, `docs`, `changelog` and `jobs` (Jobs &
+Reminders). The order of `nav` doesn't matter: `nav_order` sets it, and lists
+hidden views too, so each comes back to its place. A view `nav_order` leaves
+out goes last.
+
+A mistake here never stops the project from loading.
+[`shelbi config lint`](/docs/cli/config) reports a name that isn't a view as
+`PROJECT_NAV_VIEW_UNKNOWN` (Shelbi skips it), and a value that isn't a list as
+`PROJECT_NAV_INVALID` (Shelbi ignores the key).
 
 ## issue_tracker
 
