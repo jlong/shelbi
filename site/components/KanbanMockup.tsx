@@ -97,8 +97,9 @@ const TASK_BOX_BG = "var(--tui-task-box-bg)"
 // selection gray), with contrasting text.
 const WORKFLOW_BADGE_BG = "var(--tui-workflow-badge-bg)" // neutral gray, same as SEL_BG
 const WORKFLOW_BADGE_FG = "var(--tui-workflow-badge-fg)"
-// The sidebar search box's fill, `theme.search` (#292929 dark / #ececec light),
-// the same two values as the task-body callout fill above.
+// The fill of the sidebar's search button and of the palette's panel
+// (`theme.search`, #292929 dark / #ececec light), the same two values as the
+// task-body callout fill above.
 const SEARCH_BG = TASK_BOX_BG
 
 /**
@@ -120,14 +121,14 @@ function halfFill(top: string | undefined, bottom: string | undefined): string |
 // Kanban columns are at least 22 monospace cells (20 for card text + a
 // 2-cell right gutter) — the same shape the TUI uses at 5-column
 // widths. A full five-column board = 1 leading pad + 5 × 22 = 111 cells.
-// The sidebar is 30 cells by default (the TUI's sidebar is user-resizable;
-// its 1-col inset on each side leaves 28 for content).
+// The sidebar is 27 cells by default, then its divider (the TUI's sidebar is
+// user-resizable; its 1-col inset on each side leaves 25 for content).
 const COL_W = 22
 // A collapsed column folds down to this narrow strip (the label spelled
 // vertically over the hidden-card count) so it sits as a thin gutter beside the
 // expanded columns instead of a full column.
-const COLLAPSED_W = 6
-const SIDEBAR_W = 30
+const COLLAPSED_W = 4
+const SIDEBAR_W = 27
 // The board width `AppMockup` lays a scenario out at: the canonical five-column
 // width. Like the TUI, expanded columns share what the collapsed strips leave, so
 // a board with folded columns still fills the pane instead of shrinking.
@@ -251,15 +252,15 @@ export type Machine = {
 /**
  * One entry in a sidebar review section, mirroring `SidebarRow::Review` in
  * the crate. Rendered as two lines: line 1 is the badge + title (Ready adds
- * the `machine:workspace` review slot right-aligned, when the title leaves
- * room for it); line 2 is `⎇ <branch>`, dim. `location` is set only for a
+ * the `machine:port` it's served at right-aligned, when the title leaves room
+ * for it); line 2 is `⎇ <branch>`, dim. `location` is set only for a
  * Ready (serving) entry — a Queued one has no slot yet.
  */
 export type ReviewEntry = {
   title: string
   /** Branch shown dim on line 2, e.g. `you/<id>`. */
   branch: string
-  /** `machine:workspace` review slot, e.g. `hub:review-0` — Ready only. */
+  /** Where it's served, `machine:port` (e.g. `hub:4101`) — Ready only. */
   location?: string
 }
 
@@ -273,28 +274,32 @@ export type ReviewEntry = {
 export type NavView = "chat" | "tasks" | "changelog" | "activity" | "workspace"
 
 /**
- * One row in the ⌃P command palette: a left icon, a command label the fuzzy
- * filter matches the typed query against, and a dim right-aligned description.
+ * One row in the ⌃P command palette: a left icon, a command label the filter
+ * matches the typed query against, and a dim description in a column of its own.
  */
 export type PaletteItem = {
-  /** Left icon — an emoji action/nav glyph (💬 📋 ⚡) or the `·` workspace bullet. */
+  /** Left icon — an emoji action/nav glyph (💬 📋 ⚡) or a workspace's `◉`. */
   glyph: string
-  /** Command label; the fuzzy filter matches the typed query against this. */
+  /** The icon's color, where it isn't the emoji's own. */
+  glyphColor?: "yellow" | "green"
+  /** Command label; the filter matches the typed query against this. */
   label: string
-  /** Dim, right-aligned description of what the command does. */
+  /** Dim description of what the command does (a workspace's current issue). */
   desc: string
+  /** Listed only once something is typed (every workspace). */
+  hiddenUntilQuery?: boolean
 }
 
 /**
  * The ⌃P command-palette overlay state. When present on an `AppState`,
- * `AppMockup` draws the centered palette modal over the active view: a `>`
- * prompt showing `query`, the `items` fuzzy-filtered by it (a case-insensitive
- * label subsequence match), and the top surviving match highlighted. The hero
- * animation types `query` from empty up to `alpha` to narrow the list, then
- * clears the palette as the alpha workspace activates.
+ * `AppMockup` draws the palette over the active view: a `❯` prompt showing
+ * `query`, the `items` filtered by it (a case-insensitive label subsequence
+ * match), and the top surviving match highlighted. The hero animation types
+ * `query` from empty up to `alpha` to narrow the list, then clears the palette
+ * as the alpha workspace activates.
  */
 export type PaletteState = {
-  /** Text typed after the `>` prompt; fuzzy-filters `items` by label. */
+  /** Text typed after the `❯` prompt; filters `items` by label. */
   query: string
   /** The full command list; the renderer filters it by `query`. */
   items: PaletteItem[]
@@ -305,6 +310,15 @@ export type PaletteState = {
  * `<AppMockup state={...} />`; start from a preset (`defaultAppState`,
  * `starterAppState`) and override only what your scenario changes.
  */
+/** One line of a shell's pane: with `cwd`, a prompt (`~/app ❯ npm test`). */
+export type ShellLine = { cwd?: string; text: string; tone?: "dim" | "green" | "red" }
+
+/**
+ * A shell split to the right of the page (Split Right in either client), and
+ * whether it has the keyboard.
+ */
+export type SplitPane = { lines: ShellLine[]; focused?: boolean }
+
 export type AppState = {
   /**
    * macOS window-chrome title, e.g. `you@hub — myapp`. Its `user@` also names
@@ -349,7 +363,7 @@ export type AppState = {
   machines: Machine[]
   /**
    * Sidebar "Ready for Review" entries — Review-status issues loaded on a
-   * `review`-tagged workspace and serving (cyan ✓, with a `machine:workspace`
+   * `review`-tagged workspace and serving (cyan ✓, with its `machine:port`
    * location). Empty hides the section.
    */
   readyReview: ReviewEntry[]
@@ -358,7 +372,7 @@ export type AppState = {
    * free review workspace (dim ·, no location yet). Empty hides the section.
    */
   queuedReview: ReviewEntry[]
-  /** Sidebar width in cells (default 30). The TUI's sidebar is resizable. */
+  /** Sidebar width in cells (default 27). The TUI's sidebar is resizable. */
   sidebarWidth?: number
   /**
    * Whether the sidebar shows the full-width green "ZEN MODE ON" band. Opt-in
@@ -385,6 +399,8 @@ export type AppState = {
    * as a capture of that agent's session.
    */
   workspaceLines?: ChatLine[]
+  /** A shell beside the open page, in a pane of its own. */
+  split?: SplitPane
   /**
    * The text currently sitting in the Claude-Code input box at the bottom of the
    * Chat / worker pane. Real Claude Code pins the prompt to the bottom of the
@@ -403,9 +419,8 @@ export type AppState = {
    */
   minBodyRows?: number
   /**
-   * When set, the ⌃P command palette renders as a centered box-drawing frame over
-   * the active view (the board stays put and undimmed underneath, the console
-   * background bleeding around the frame). Omitted (the default) shows no palette.
+   * When set, the ⌃P command palette renders as a box over the dimmed dashboard.
+   * Omitted (the default) shows no palette.
    * Only the hero animation's ending beats set it — opening the palette, typing to
    * filter the list down to `alpha`, then clearing
    * it as the alpha workspace activates.
@@ -425,9 +440,11 @@ const CATEGORY_COLOR: Record<Category, string> = {
 // Sidebar nav rows, in display order: `default_nav_items` in
 // `crates/shelbi-app/src/view.rs`, with the glyphs `nav_glyph` gives them.
 // Activity and Machines are palette-only, so they have no row here.
-const NAV_ITEMS: { view: NavView; glyph: string; label: string }[] = [
+// Documentation is drawn but opens nothing here (no mockup shows the docs).
+const NAV_ITEMS: { view?: NavView; glyph: string; label: string }[] = [
   { view: "chat", glyph: "💬", label: "Orchestrator" },
   { view: "tasks", glyph: "📋", label: "Issues" },
+  { glyph: "📖", label: "Documentation" },
   { view: "changelog", glyph: "🚀", label: "Changelog" },
 ]
 
@@ -698,8 +715,8 @@ function buildBoardRows(state: AppState): Segment[][] {
  * The Issues board's title row (`render_title` in kanban.rs):
  * `Issues · <project>   N total` on the left, the ` Workflow: All ▾` (only
  * while more than one workflow is loaded) and ` Workspace: All ▾` filter chips
- * flush right. A filtered chip reads its value in bold cyan. The chips drop
- * when the row is too narrow for them, as the TUI's do.
+ * and the ` + New issue ` button flush right. A filtered chip reads its value in
+ * bold cyan. They drop when the row is too narrow for them, as the TUI's do.
  */
 function titleRow(state: AppState): Segment[] {
   const { columns, project } = state
@@ -719,7 +736,8 @@ function titleRow(state: AppState): Segment[] {
         : { text: "All ▾", color: TUI_DARK_GRAY },
     )
   }
-  chips.push({ text: " Workspace: All ▾", color: TUI_DARK_GRAY })
+  chips.push({ text: " Workspace: All ▾ ", color: TUI_DARK_GRAY })
+  chips.push({ text: " + New issue ", color: SEL_FG, bg: SEL_BG })
   const leftW = rowW(left)
   const chipsW = rowW(chips)
   // One trailing cell mirrors the board's one leading cell.
@@ -745,6 +763,7 @@ function boardFooterRow(state: AppState, width: number): Segment[] {
     "f filter",
     "/ search",
     "r refresh",
+    "n new",
   ]
   const selected = state.columns.flatMap((c) => c.cards).find((c) => c.selected)
   if (selected?.workspace) hints.push("o workspace")
@@ -978,7 +997,7 @@ function quoted(title: string): string {
 
 // ── Changelog ─────────────────────────────────────────────────────────
 // The Changelog page (`crates/shelbi-tui/src/shell/changelog.rs`), the
-// sidebar's third nav row: the project's shipped work as a blog in a centered
+// sidebar's fourth nav row: the project's shipped work as a blog in a centered
 // reading column. The title row reads `Changelog` and the entry count beside
 // the half-block search box; each entry is its bold title with the date at the
 // right, a rule, the description, and a row of link chips (`⧉` an issue, `↗` a
@@ -1208,7 +1227,7 @@ function conversationRows(lines: ChatLine[], width: number): Segment[][] {
       }
       case "prose":
         // Assistant narration — indented two cells, wrapped, plain fg.
-        for (const wrapped of wrapText(line.text, CHAT_WRAP_W)) {
+        for (const wrapped of wrapText(line.text, Math.min(CHAT_WRAP_W, width - 4))) {
           rows.push(row([{ text: `  ${wrapped}`, color: TUI_FG }]))
         }
         break
@@ -1291,7 +1310,8 @@ function claudeChromeRows(state: AppState, lines: ChatLine[], width: number): Se
         color: TUI_DARK_GRAY,
       },
     ],
-    [{ text: `𖠰 ${badge}`, color: TUI_DARK_GRAY }],
+    // A split's half has no room for the badge beside the stats.
+    width < 70 ? [] : [{ text: `𖠰 ${badge}`, color: TUI_DARK_GRAY }],
     width,
   )
   const footerMode = bodyRow(
@@ -1375,7 +1395,7 @@ export function ClaudeCodePane({
 // ── Sidebar ───────────────────────────────────────────────────────────
 // Mirrors `crates/shelbi-tui/src/shell/sidebar.rs` over `SidebarModel::rows`
 // (`crates/shelbi-app/src/view.rs`): a header (the project title and the
-// filled `🔍 Search  ⌃P` box that opens the palette), the nav block, the
+// filled 🔍 square that opens the palette), the nav block, the
 // Workspaces section, the two review sections, and the footer toolbar (⚙
 // Settings, 📣 Send Feedback) with the `ZEN MODE ON` band under it while Zen
 // is on. Everything sits inside a 1-col inset on each side (`LIST_INDENT`).
@@ -1437,7 +1457,7 @@ type SidebarRow = Segment[] | { nav: NavItem; segs: Segment[] }
  * one); selected text is white-bold like the real selection, a hover-only fill
  * keeps the gray label so the active row stays distinguishable.
  */
-function navRowSegs(nav: NavItem, selected: boolean, fill: string | undefined, w: number): Segment[] {
+function navRowSegs(nav: Pick<NavItem, "glyph" | "label">, selected: boolean, fill: string | undefined, w: number): Segment[] {
   const color = selected ? SEL_FG : TUI_GRAY
   return insetRow(
     [
@@ -1450,24 +1470,33 @@ function navRowSegs(nav: NavItem, selected: boolean, fill: string | undefined, w
   )
 }
 
-/** The 3-row search box (`render_search_box`): `▄` caps, the label row, `▀` caps. */
-function searchBoxRows(w: number): Segment[][] {
-  const inner = w - 2
-  const chord = "⌃P"
-  const label: Segment[] = [
-    { text: " ", bg: SEARCH_BG },
-    { text: "🔍", cells: 2, bg: SEARCH_BG },
-    { text: " Search", color: TUI_GRAY, bg: SEARCH_BG },
-  ]
-  const pad = inner - rowW(label) - [...chord].length - 1
-  if (pad > 0) {
-    label.push({ text: " ".repeat(pad), bg: SEARCH_BG })
-    label.push({ text: chord, color: TUI_GRAY, bg: SEARCH_BG })
-  }
+/** A toolbar square's width (`BUTTON_W`): the header's 🔍 and the footer's ⚙ and 📣. */
+const SQUARE_W = 5
+
+/** A square's face: `glyph` centered on `bg`. */
+function squareFace(glyph: string, cells: number, bg: string): Segment[] {
+  const left = Math.ceil((SQUARE_W - cells) / 2)
   return [
-    insetRow([], w, halfFill(undefined, SEARCH_BG)),
-    insetRow(label, w, SEARCH_BG),
-    insetRow([], w, halfFill(SEARCH_BG, undefined)),
+    { text: " ".repeat(left), bg },
+    { text: glyph, color: TUI_GRAY, bg, cells },
+    { text: " ".repeat(SQUARE_W - left - cells), bg },
+  ]
+}
+
+/** The 3-row header: the project title in bold cyan, the 🔍 square (`▄` over it, `▀` under) at the right. */
+function headerRows(project: string, w: number): Segment[][] {
+  // One cell short of the inset's edge, as the title is one cell past it.
+  const lead = w - 2 - SQUARE_W - 1
+  const cap = (upper: string | undefined, lower: string | undefined): Segment[] =>
+    insetRow([{ text: " ".repeat(lead) }, { text: " ".repeat(SQUARE_W), bg: halfFill(upper, lower) }], w)
+  const title = truncate(project, lead - 2)
+  return [
+    cap(undefined, SEARCH_BG),
+    insetRow(
+      [{ text: " " }, { text: padTo(title, lead - 1), color: TUI_CYAN, bold: true }, ...squareFace("🔍", 2, SEARCH_BG)],
+      w,
+    ),
+    cap(SEARCH_BG, undefined),
   ]
 }
 
@@ -1481,7 +1510,6 @@ function toolbarRows(w: number): Segment[][] {
     { glyph: "⚙", cells: 1 },
     { glyph: "📣", cells: 2 },
   ]
-  const SQUARE_W = 5
   const caps = (upper: string | undefined, lower: string | undefined): Segment[] => {
     const segs: Segment[] = []
     squares.forEach((_, i) => {
@@ -1493,10 +1521,7 @@ function toolbarRows(w: number): Segment[][] {
   const faces: Segment[] = []
   squares.forEach((s, i) => {
     if (i > 0) faces.push({ text: " " })
-    const left = Math.ceil((SQUARE_W - s.cells) / 2)
-    faces.push({ text: " ".repeat(left), bg: SEL_BG })
-    faces.push({ text: s.glyph, color: TUI_GRAY, bg: SEL_BG, cells: s.cells })
-    faces.push({ text: " ".repeat(SQUARE_W - left - s.cells), bg: SEL_BG })
+    faces.push(...squareFace(s.glyph, s.cells, SEL_BG))
   })
   return [caps(undefined, SEL_BG), insetRow(faces, w), caps(SEL_BG, undefined)]
 }
@@ -1517,17 +1542,14 @@ function buildSidebarRows(
   const blank: Segment[] = [{ text: " ".repeat(w) }]
   const rows: SidebarRow[] = []
 
-  // Header — a blank row, the project title in bold cyan, a blank row, then
-  // the search box.
+  // Header — the project title and the search square, then a blank row.
+  rows.push(...headerRows(state.project, w))
   rows.push(blank)
-  rows.push(insetRow([{ text: truncate(state.project, w - 2), color: TUI_CYAN, bold: true }], w))
-  rows.push(blank)
-  rows.push(...searchBoxRows(w))
 
   // Nav block — the items with a separator row before, between and after
   // them; a filled item's separators carry the half-row bleed of its fill.
   const fillOf = (nav: NavItem | undefined): string | undefined =>
-    nav && (nav.view === state.activeView || nav.view === hover) ? SIDEBAR_SEL_BG : undefined
+    nav?.view && (nav.view === state.activeView || nav.view === hover) ? SIDEBAR_SEL_BG : undefined
   NAV_ITEMS.forEach((nav, i) => {
     rows.push(insetRow([], w, halfFill(fillOf(NAV_ITEMS[i - 1]), fillOf(nav))))
     rows.push({ nav, segs: navRowSegs(nav, nav.view === state.activeView, fillOf(nav), w) })
@@ -1596,6 +1618,72 @@ function buildSidebarRows(
 }
 
 /**
+ * The workspace panel (`crates/shelbi-tui/src/workspace_panel.rs`), which takes
+ * the sidebar's place while a workspace with a running issue is open: a square
+ * back button with the issue's status beside it, its title and the first lines
+ * of its body with `More`, the worktree's folder and the branch, then the views
+ * (the agent's session, View Diff, Edit in Vim). Null when the focused workspace
+ * has no card on the board, and the sidebar stays. Clicking the back button's
+ * row goes to the Issues board.
+ */
+function buildWorkspacePanelRows(state: AppState): SidebarRow[] | null {
+  if (state.activeView !== "workspace") return null
+  const column = state.columns.find((c) => c.cards.some((card) => card.workspace === state.focusedWorkspace))
+  const card = column?.cards.find((c) => c.workspace === state.focusedWorkspace)
+  if (!column || !card) return null
+  const w = state.sidebarWidth ?? SIDEBAR_W
+  const agent = state.machines.flatMap((m) => m.workspaces).find((ws) => ws.name === state.focusedWorkspace)?.agent
+  const textW = w - 4 // two columns clear on each side (`PAD`)
+  const line = (segs: Segment[]): Segment[] => insetRow([{ text: " " }, ...segs], w)
+  const cap = (upper: string | undefined, lower: string | undefined): Segment[] =>
+    line([{ text: " ".repeat(SQUARE_W), bg: halfFill(upper, lower) }])
+  const rows: SidebarRow[] = [
+    cap(undefined, SEL_BG),
+    {
+      nav: NAV_ITEMS[1],
+      segs: line([
+        ...squareFace("←", 1, SEL_BG),
+        { text: `  ${column.label}`, color: CATEGORY_COLOR[column.category], bold: true },
+      ]),
+    },
+    cap(SEL_BG, undefined),
+    line([]),
+    line([{ text: truncate(card.title, textW), color: SEL_FG, bold: true }]),
+  ]
+  if (card.summary) {
+    const lines = wrapText(card.summary, textW)
+    const shown = lines.slice(0, 3)
+    if (lines.length > 3) shown[2] = `${[...shown[2]].slice(0, textW - 3).join("").trimEnd()}...`
+    for (const text of shown) rows.push(line([{ text, color: TUI_FG }]))
+    rows.push(line([{ text: "More", color: TUI_CYAN }]))
+  }
+  // The folder keeps the end of its path, the branch the start of its name.
+  const path = `/${state.project}/.shelbi/wt/${state.focusedWorkspace}`
+  const room = textW - 3
+  const tail = [...path].length > room - 3 ? `...${[...path].slice(-(room - 3)).join("")}` : `...${path}`
+  rows.push(
+    line([]),
+    line([{ text: "📁", cells: 2 }, { text: ` ${tail}`, color: TUI_GRAY }]),
+    line([
+      { text: "⎇", color: TUI_GRAY, cells: 1 },
+      { text: `  ${truncate(`${branchUser(state)}/${card.id}`, room)}`, color: TUI_GRAY },
+    ]),
+    line([]),
+    insetRow([], w, halfFill(undefined, SEL_BG)),
+  )
+  const views = [
+    { glyph: "💬", label: titleCase(agent ?? "developer") },
+    { glyph: "🔀", label: "View Diff" },
+    { glyph: "✍️", label: "Edit in Vim" },
+  ]
+  views.forEach((v, i) => {
+    rows.push(navRowSegs(v, i === 0, i === 0 ? SEL_BG : undefined, w))
+    rows.push(insetRow([], w, i === 0 ? halfFill(SEL_BG, undefined) : undefined))
+  })
+  return rows
+}
+
+/**
  * The full-width "ZEN MODE ON" band, mirroring `render_zen_row` in
  * `sidebar.rs`: a single edge-to-edge green row with white-bold text, the
  * label left-aligned behind one leading space and the rest of the row filled
@@ -1618,8 +1706,8 @@ function zenBandRow(w: number): Segment[] {
 /**
  * The two rows for one review entry, mirroring `Row::Review` in `sidebar.rs`.
  * Line 1: the badge + title (truncated to the inset), with the
- * `machine:workspace` slot right-aligned when the task is Ready and the title
- * leaves room for it (otherwise the slot drops, as in the TUI). Line 2:
+ * `machine:port` it's served at right-aligned when the task is Ready and the
+ * title leaves room for it (otherwise it drops, as in the TUI). Line 2:
  * `⎇ <branch>`, dim. Ready uses a bold cyan `✓`; Queued a dim `·`.
  */
 function reviewEntryRows(entry: ReviewEntry, ready: boolean, w: number): Segment[][] {
@@ -1648,39 +1736,24 @@ function sidebarRowCount(state: AppState): number {
 }
 
 // ── Command palette ───────────────────────────────────────────────────
-// The centered ⌃P command palette overlay: a thin box-drawing-style frame
-// (`shelbi · <project>` title) with a `>` fuzzy-filter prompt over the command
-// list — the nav views, a Zen toggle, every workspace, and the project/session
-// actions. It's drawn as an absolutely-positioned box centered over the dashboard
-// (the board stays put and undimmed underneath, the console background bleeding
-// around the frame) rather than as a pane in the monospace grid, so the frame
-// width/height are untouched. The hero types the
-// prompt from empty to `alpha` to filter the list down before activating that
-// workspace. `AppState.palette` carries the query + item list; the renderer
-// fuzzy-filters and highlights the top match.
+// The ⌃P command palette (`crates/shelbi-palette`): a box 70% of the window
+// wide, two rows down, on a fill a step off the terminal's with the dashboard
+// dimmed behind it. In it, the `❯` prompt, the commands on a 2-row pitch (the
+// selected one a pill bleeding half a row up and down, each description in a
+// column of its own), and the key hints. Once something is typed, a filter row
+// (All, Issues, Documentation, Changelog Entries, Commands, each with its
+// count) and a heading come before the results, and workspaces join them.
+// `AppState.palette` carries the query + item list.
 
-const PAL_INNER = 52 // text columns of content between the box's 1-cell side margins
-// The palette reads as a box-drawing frame on the console, not a modal card: its
-// interior is the same background as the terminal body (`TUI_BG`) so the console
-// bleeds continuously under and around the border, and the frame + internal rules
-// are the console's muted divider gray (`TUI_DIVIDER`) — the same thin line the
-// sidebar/board rules use — not a bright card edge.
-const PAL_BG = TUI_BG // interior fill = terminal body, so no panel lifts off the board
-const PAL_BORDER = TUI_DIVIDER // thin muted console rule for the frame + internal rules
+const PAL_BG = SEARCH_BG
+const PAL_BORDER = TUI_DARK_GRAY
+/** A command's label column: the descriptions line up after it. */
+const PAL_LABEL_W = 23
 
-/**
- * Monospace cell width of `text`, counting the palette's emoji icons (💬 📋 ⚡,
- * and the ⏵/↑↓-range action glyphs) as the 2 cells a terminal renders them so
- * the right-aligned descriptions and the box's right border line up. `·` and
- * plain ASCII count as 1.
- */
-function palWidth(text: string): number {
-  let w = 0
-  for (const ch of text) {
-    const cp = ch.codePointAt(0) ?? 0
-    w += cp >= 0x1f000 || (cp >= 0x2600 && cp <= 0x27bf) ? 2 : 1
-  }
-  return w
+/** Cells a palette icon takes: emoji are two wide, `◉` one. */
+function palGlyphWidth(glyph: string): number {
+  const cp = glyph.codePointAt(0) ?? 0
+  return cp >= 0x1f000 || (cp >= 0x2600 && cp <= 0x27bf) || cp === 0x23f3 ? 2 : 1
 }
 
 /** Case-insensitive subsequence match: `query`'s chars appear in order in `text`. */
@@ -1697,140 +1770,82 @@ function paletteMatch(query: string, text: string): boolean {
   return false
 }
 
-/**
- * Pad one row's inner segments to `PAL_INNER` columns, with a one-cell margin on
- * each side, so every row is the same width and the description column and the
- * box's right edge stay aligned. The frame itself is a CSS border on the section
- * div (see `PaletteOverlay`), not a `│` glyph, so this row carries no border
- * characters. `fill` backs the whole row edge-to-edge — `PAL_BG` normally,
- * `SEL_BG` for the highlighted row.
- */
-function palRow(inner: Segment[], fill: string = PAL_BG): Segment[] {
-  const used = inner.reduce((a, s) => a + (s.cells ?? palWidth(s.text)), 0)
-  const pad = Math.max(0, PAL_INNER - used)
-  return [
-    { text: " ", bg: fill },
-    ...inner.map((s) => ({ ...s, bg: s.bg ?? fill })),
-    { text: " ".repeat(pad + 1), bg: fill },
+/** One row of the box, `inner` cells wide between its side borders, on the panel's fill. */
+function palRow(segs: Segment[], inner: number): Segment[] {
+  return clampRow([{ text: " " }, ...segs], inner).map((seg) => ({ ...seg, bg: seg.bg ?? PAL_BG }))
+}
+
+/** A `▄` or `▀` half row of the selected pill, one cell in from the box's sides. */
+function palCap(inner: number, upper: string, lower: string): Segment[] {
+  return palRow([{ text: " ".repeat(inner - 2), bg: halfFill(upper, lower) }], inner)
+}
+
+/** One command row: the icon, the label, the description in its column. */
+function palItemRow(item: PaletteItem, selected: boolean, inner: number): Segment[] {
+  const bg = selected ? SEL_BG : PAL_BG
+  const glyphW = palGlyphWidth(item.glyph)
+  const color = item.glyphColor === "yellow" ? TUI_YELLOW : item.glyphColor === "green" ? TUI_GREEN : TUI_DARK_GRAY
+  const segs: Segment[] = [
+    { text: " " },
+    { text: item.glyph, color, cells: glyphW },
+    { text: " ".repeat(3 - glyphW) },
+    { text: padTo(item.label, PAL_LABEL_W), color: selected ? SEL_FG : TUI_FG, bold: selected },
+    { text: item.desc, color: TUI_DARK_GRAY },
   ]
-}
-
-/** The title row `shelbi · <project>`, sitting above the `>` prompt. */
-function palTitleRow(project: string): Segment[] {
-  return palRow([
-    { text: "shelbi", color: TUI_FG, bold: true },
-    { text: " · ", color: TUI_DARK_GRAY },
-    { text: project, color: TUI_CYAN, bold: true },
-  ])
-}
-
-/** The `>` fuzzy-filter prompt row: the typed query + a block cursor. */
-function palPromptRow(query: string): Segment[] {
-  return palRow([
-    { text: "> ", color: TUI_CYAN, bold: true },
-    { text: query, color: TUI_FG },
-    { text: "▊", color: TUI_CYAN },
-  ])
-}
-
-/** One command row: `<icon>  <label>            <description>` (top match highlighted). */
-function palItemRow(item: PaletteItem, selected: boolean): Segment[] {
-  const fill = selected ? SEL_BG : PAL_BG
-  const glyphW = palWidth(item.glyph)
-  const gap = "  "
-  const leftW = glyphW + gap.length + [...item.label].length
-  // Right-align the description at the box edge, truncating (…-suffix) any that's
-  // too long to leave at least a one-column gap after the label — so a long
-  // action description can't collide with its label or push the right border out.
-  const desc = truncate(item.desc, Math.max(1, PAL_INNER - leftW - 1))
-  const pad = Math.max(1, PAL_INNER - leftW - [...desc].length)
-  const inner: Segment[] = [
-    // Pin the icon to its logical width so a double-width emoji can't shift the
-    // description column or the right border.
-    { text: item.glyph, color: item.glyph === "·" ? TUI_DARK_GRAY : undefined, cells: glyphW },
-    { text: gap },
-    { text: item.label, color: selected ? SEL_FG : TUI_FG, bold: selected },
-    { text: " ".repeat(pad) },
-    { text: desc, color: selected ? SEL_FG : TUI_DARK_GRAY },
-  ]
-  return palRow(inner, fill)
-}
-
-/** The footer keybinding hint row: keys in fg, connectors dim. */
-function palFooterRow(): Segment[] {
-  const dim = TUI_DARK_GRAY
-  return palRow([
-    { text: "↑↓", color: TUI_FG },
-    { text: " navigate · ", color: dim },
-    { text: "Enter", color: TUI_FG },
-    { text: " activate · ", color: dim },
-    { text: "Esc / Ctrl+P", color: TUI_FG },
-    { text: " close", color: dim },
-  ])
-}
-
-/**
- * Pin every non-ASCII glyph in each palette row to its logical cell width so the
- * modal renders as a strict monospace grid, keeping the description column and
- * the box's right edge aligned across rows.
- *
- * The mono font (Geist Mono) has no block (`▊`), arrow (`↑↓`) or middle-dot
- * glyphs, so the browser substitutes a fallback whose advance is a hair wider
- * than one cell. Left as natural text, a row carrying several of these drifts
- * wider than a plain-ASCII row, so their right edges no longer line up under the
- * CSS border. Pinning each substituted glyph to its `palWidth` (via the same
- * fixed-`cells` inline-block the emoji icons use) forces a true grid: the wider
- * glyph bleeds harmlessly past its cell but the column advance is exact, so
- * every row shares the same width. ASCII runs are left as natural text (they
- * already advance one cell) to keep the label/description columns and the
- * selected-row fill untouched.
- */
-function pinPaletteCells(rows: Segment[][]): Segment[][] {
-  return rows.map((row) =>
-    row.flatMap((seg) => {
-      if (seg.cells !== undefined) return [seg] // already pinned (emoji icon)
-      const out: Segment[] = []
-      let ascii = ""
-      const flush = () => {
-        if (ascii) out.push({ ...seg, text: ascii })
-        ascii = ""
-      }
-      for (const ch of seg.text) {
-        if ((ch.codePointAt(0) ?? 0) > 0x7f) {
-          flush()
-          out.push({ ...seg, text: ch, cells: palWidth(ch) })
-        } else {
-          ascii += ch
-        }
-      }
-      flush()
-      return out
-    }),
+  return palRow(
+    clampRow(segs, inner - 2).map((seg) => ({ ...seg, bg })),
+    inner,
   )
 }
 
-/**
- * Build the palette modal's rows, grouped into the three CSS-bordered sections
- * `PaletteOverlay` stacks: `header` (the title + `>` prompt), `list` (the
- * fuzzy-filtered command rows, top match highlighted), and `footer` (the
- * keybinding hints). The frame and the rules between these sections are CSS
- * borders on the section divs — not box-drawing rows — so there are no border,
- * divider, or corner glyphs here.
- */
-function buildPaletteSections(
-  palette: PaletteState,
-  project: string,
-): { header: Segment[][]; list: Segment[][]; footer: Segment[][] } {
-  const matches = palette.items.filter((it) => paletteMatch(palette.query, it.label))
-  const list =
-    matches.length === 0
-      ? [palRow([{ text: "no matching commands", color: TUI_DARK_GRAY }])]
-      : matches.map((it, i) => palItemRow(it, i === 0))
-  return {
-    header: pinPaletteCells([palTitleRow(project), palPromptRow(palette.query)]),
-    list: pinPaletteCells(list),
-    footer: pinPaletteCells([palFooterRow()]),
+/** The filter row over a query's results: `All` chosen, each filter with its count. */
+function palFilterRow(matches: number, inner: number): Segment[] {
+  const others: [string, number][] = [
+    ["Issues", 0],
+    ["Documentation", 0],
+    ["Changelog Entries", 0],
+    ["Commands", matches],
+  ]
+  return palRow(
+    [
+      { text: "  " },
+      { text: ` All ${matches} `, color: SEL_FG, bg: SEL_BG },
+      { text: others.map(([label, n]) => `   ${label} ${n}`).join(" "), color: TUI_GRAY },
+    ],
+    inner,
+  )
+}
+
+/** The palette's rows, `inner` cells wide between its side borders. */
+function buildPaletteRows(palette: PaletteState, inner: number): Segment[][] {
+  const { query } = palette
+  // The labels that start with the query rank first.
+  const starts = (it: PaletteItem) => Number(it.label.toLowerCase().startsWith(query.toLowerCase()))
+  const matches = palette.items
+    .filter((it) => (query ? paletteMatch(query, it.label) : !it.hiddenUntilQuery))
+    .sort((a, b) => starts(b) - starts(a))
+  // The cursor sits on the placeholder's first letter, or after the query.
+  const cursor = (text: string): Segment => ({ text, color: TUI_BG, bg: TUI_GREEN })
+  const prompt: Segment[] = query
+    ? [{ text: query, color: TUI_FG }, cursor(" ")]
+    : [cursor("T"), { text: "ype a command or search", color: TUI_DARK_GRAY }]
+  const blank = palRow([], inner)
+  const rows: Segment[][] = [palRow([{ text: "❯", color: TUI_FG, bold: true, cells: 1 }, { text: " " }, ...prompt], inner)]
+  if (query) {
+    rows.push(blank, palFilterRow(matches.length, inner), blank, palRow([{ text: " Commands", color: TUI_DARK_GRAY }], inner))
   }
+  if (matches.length === 0) rows.push(blank)
+  matches.forEach((it, i) => {
+    // The first match is selected: its pill's caps are the rows around it.
+    if (i === 0) rows.push(...(query ? [] : [blank]), palCap(inner, PAL_BG, SEL_BG))
+    rows.push(palItemRow(it, i === 0, inner))
+    rows.push(i === 0 ? palCap(inner, SEL_BG, PAL_BG) : blank)
+  })
+  const hints = query
+    ? "↑↓ navigate · Tab filter · Enter open · Esc / Ctrl+P close"
+    : "↑↓ navigate · Enter activate · Esc / Ctrl+P close"
+  rows.push(palRow([...hints].map((ch) => ({ text: ch, color: TUI_DARK_GRAY, cells: 1 })), inner))
+  return rows
 }
 
 // ── Panels ────────────────────────────────────────────────────────────
@@ -1850,7 +1865,8 @@ function SegSpans({ segs }: { segs: Segment[] }) {
           // search box) meet with no seam: an inline span's background only
           // covers the font's content box, a little shorter than the line.
           style.display = "inline-block"
-          style.height = LINE_H
+          // `1lh`: the row's own line height, which the desktop mockup scales.
+          style.height = "1lh"
           style.verticalAlign = "top"
         }
         if (seg.cells !== undefined) {
@@ -1900,6 +1916,8 @@ function NavRow({
   onSelect: (view: NavView) => void
   onHover: (view: NavView | undefined) => void
 }) {
+  const view = nav.view
+  if (!view) return <Row segs={segs} />
   return (
     <>
       <span
@@ -1908,16 +1926,16 @@ function NavRow({
         aria-label={`${nav.label} view`}
         aria-pressed={selected}
         style={{ cursor: "pointer" }}
-        onClick={() => onSelect(nav.view)}
+        onClick={() => onSelect(view)}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault()
-            onSelect(nav.view)
+            onSelect(view)
           }
         }}
-        onMouseEnter={() => onHover(nav.view)}
+        onMouseEnter={() => onHover(view)}
         onMouseLeave={() => onHover(undefined)}
-        onFocus={() => onHover(nav.view)}
+        onFocus={() => onHover(view)}
         onBlur={() => onHover(undefined)}
       >
         <SegSpans segs={segs} />
@@ -1927,7 +1945,7 @@ function NavRow({
   )
 }
 
-// One terminal row's height; filled runs size their boxes to it (`SegSpans`).
+// One terminal row's height.
 const LINE_H = "17px"
 
 const PRE_STYLE: React.CSSProperties = {
@@ -1963,55 +1981,82 @@ function contentFadeStyle(contentOpacity?: number): React.CSSProperties {
   }
 }
 
-function TerminalBody({ state, contentOpacity }: { state: AppState; contentOpacity?: number }) {
-  // The right pane swaps on the active view. Every view is padded to a common
-  // target height so the terminal frame stays a fixed size when switching views
-  // (and, for the hero animation, across every beat as content grows/shrinks):
-  // the natural board height, floored by any `minBodyRows` pin.
-  const width = contentWidth(state)
+/** The page's rows, `width` cells wide, and the split's beside them. */
+type Body = { width: number; page: Pane; side?: { width: number; rows: Segment[][] } }
+
+/**
+ * A split's rows (`crates/shelbi-tui/src/panes`): the shell's lines from the
+ * top of its pane, the cursor after the last prompt while it has the keyboard.
+ */
+function shellRows(split: SplitPane, width: number): Segment[][] {
+  return split.lines.map((line, i) => {
+    const segs: Segment[] = []
+    if (line.cwd) segs.push({ text: line.cwd, color: TUI_CYAN }, { text: " " }, { text: "❯", color: TUI_GREEN, cells: 1 }, { text: " " })
+    const tone = { dim: TUI_DARK_GRAY, green: TUI_GREEN, red: TUI_LIGHT_RED }
+    segs.push({ text: line.text, color: line.tone ? tone[line.tone] : TUI_FG })
+    if (i === split.lines.length - 1 && line.cwd) segs.push({ text: " ", bg: split.focused ? TUI_FG : undefined })
+    return clampRow(segs, width)
+  })
+}
+
+/**
+ * The right pane for a scenario, `width` cells wide in all. Every view is
+ * padded to a common height so the terminal frame stays a fixed size when
+ * switching views (and, for the hero animation, across every beat as content
+ * grows/shrinks): the natural board height, floored by any `minBodyRows` pin,
+ * and the board's four other rows: its title row above the column headers, one
+ * spare, and the key hints over the status line. Views fill the sidebar's
+ * height when that's taller, so a pane's own bottom chrome (the Claude Code
+ * input box, the key hints) sits on the frame's bottom edge.
+ *
+ * With a `split`, the page takes the left half, and a divider the column
+ * between the halves.
+ */
+function buildBody(state: AppState, width: number): Body {
   const boardRows = buildBoardRows(state)
   const target = Math.max(boardRows.length, state.minBodyRows ?? 0)
-  // The Issues board carries a two-row header (title + blank) and a two-row
-  // footer (blank + key hints) around its columns: `target + 4` rows in all.
-  // Every other view is a full pane laid out to the same height, so the frame
-  // never resizes as views swap — or to the sidebar's height when that's
-  // taller, so a pane's own bottom chrome (the Claude Code input box, the key
-  // hints) sits on the frame's bottom edge.
-  let bodyRows: Segment[][]
-  let footerRows: Segment[][]
   if (state.activeView === "tasks") {
-    bodyRows = [titleRow(state), blankRow(width), ...padBodyTo(boardRows, target, width)]
-    footerRows = [blankRow(width), boardFooterRow(state, width)]
-  } else {
-    const rows = Math.max(target + 4, sidebarRowCount(state))
-    const pane: Pane =
-      state.activeView === "activity"
-        ? buildActivityPane(state, width)
-        : state.activeView === "changelog"
-          ? buildChangelogPane(width, rows)
-          : {
-              // The Orchestrator and worker panes are full Claude Code
-              // sessions: no Shelbi header or hint bar, the session fills the
-              // pane flush the way the real CLI does.
-              top: buildClaudeCodeRows(
-                state,
-                (state.activeView === "chat" ? state.chatLines : state.workspaceLines) ?? CHAT_LINES,
-                rows,
-                width,
-              ),
-              footer: [],
-            }
-    const fitted = fitPane(pane, rows, width)
-    bodyRows = fitted.top
-    footerRows = fitted.footer
+    return {
+      width,
+      page: {
+        top: [titleRow(state), ...padBodyTo(boardRows, target + 1, width)],
+        footer: [boardFooterRow(state, width), blankRow(width)],
+      },
+    }
   }
+  const rows = Math.max(target + 4, sidebarRowCount(state))
+  const { split } = state
+  const pageW = split ? Math.ceil((width - 1) / 2) : width
+  const pane: Pane =
+    state.activeView === "activity"
+      ? buildActivityPane(state, pageW)
+      : state.activeView === "changelog"
+        ? buildChangelogPane(pageW, rows)
+        : {
+            // The Orchestrator and worker panes are full Claude Code
+            // sessions: no Shelbi header or hint bar, the session fills the
+            // pane flush the way the real CLI does.
+            top: buildClaudeCodeRows(
+              state,
+              (state.activeView === "chat" ? state.chatLines : state.workspaceLines) ?? CHAT_LINES,
+              rows,
+              pageW,
+            ),
+            footer: [],
+          }
+  const page = fitPane(pane, rows, pageW)
+  if (!split) return { width, page }
+  const sideW = width - pageW - 1
+  return { width: pageW, page, side: { width: sideW, rows: padBodyTo(shellRows(split, sideW), rows, sideW) } }
+}
 
+/**
+ * One pane's grid: its rows, and those pinned to its bottom edge (`mt-auto`), so
+ * a hint bar stays at the bottom when a taller sibling stretches the pane.
+ */
+function PanePre({ pane, width, contentOpacity }: { pane: Pane; width: number; contentOpacity?: number }) {
   return (
     <pre
-      // `flex flex-col` so the footer group can be pinned to the bottom edge
-      // (`mt-auto` below), the same way `Sidebar` pins its toolbar — the hint
-      // bar stays at the bottom of the pane rather than floating right under
-      // the content when the pane is taller than its content.
       className="m-0 flex flex-col whitespace-pre font-mono"
       // Pin the pane to exactly `width` cells (`ch` == the monospace advance) so
       // the frame width is identical across every view. `minWidth: max-content`
@@ -2031,18 +2076,34 @@ function TerminalBody({ state, contentOpacity }: { state: AppState; contentOpaci
       }}
     >
       <div>
-        {bodyRows.map((row, i) => (
+        {pane.top.map((row, i) => (
           <Row key={i} segs={row} />
         ))}
       </div>
-      {/* Pinned to the bottom of the pane; the auto top margin absorbs the
-          slack when a taller sibling stretches this `<pre>` past its content. */}
       <div className="mt-auto">
-        {footerRows.map((row, i) => (
+        {pane.footer.map((row, i) => (
           <Row key={i} segs={row} />
         ))}
       </div>
     </pre>
+  )
+}
+
+function TerminalBody({ state, contentOpacity }: { state: AppState; contentOpacity?: number }) {
+  const { width, page, side } = buildBody(state, contentWidth(state))
+  const pane = <PanePre pane={page} width={width} contentOpacity={contentOpacity} />
+  if (!side) return pane
+  return (
+    <>
+      {pane}
+      {/* The divider: a line down its cell, cyan as either pane of a pair has
+          the keyboard. A box of its own, since a row's fallback glyphs would
+          nudge a `│` in the grid. */}
+      <pre className="m-0 font-mono" aria-hidden="true" style={{ ...PRE_STYLE, position: "relative", width: "1ch", minWidth: "1ch" }}>
+        <span style={{ position: "absolute", top: 0, bottom: 0, left: "calc(0.5ch - 0.5px)", width: 1, background: TUI_CYAN }} />
+      </pre>
+      <PanePre pane={{ top: side.rows, footer: [] }} width={side.width} contentOpacity={contentOpacity} />
+    </>
   )
 }
 
@@ -2056,7 +2117,8 @@ function Sidebar({
   contentOpacity?: number
 }) {
   const [hover, setHover] = useState<NavView | undefined>(undefined)
-  const { body, footer } = buildSidebarRows(state, hover)
+  const panel = buildWorkspacePanelRows(state)
+  const { body, footer } = panel ? { body: panel, footer: [] } : buildSidebarRows(state, hover)
   const w = state.sidebarWidth ?? SIDEBAR_W
   const renderRow = (row: SidebarRow, i: number) =>
     Array.isArray(row) ? (
@@ -2123,77 +2185,50 @@ function TrafficLight({ color }: { color: string }) {
   )
 }
 
-/**
- * One CSS-bordered section of the palette modal: its monospace rows rendered as
- * a `<pre>`, each row a block `<span>` so they stack without a trailing blank
- * line (the frame is drawn by the parent div's border, so an extra newline would
- * show as a gap inside the box). `borderTop` draws the internal rule that
- * separates this section from the one above it.
- */
-function PaletteSection({ rows, borderTop }: { rows: Segment[][]; borderTop?: boolean }) {
-  return (
-    <pre
-      className="m-0 whitespace-pre font-mono"
-      style={{
-        ...PRE_STYLE,
-        // Inherit the box's PAL_BG (segments still paint their own SEL_BG fill).
-        background: "transparent",
-        borderTop: borderTop ? `1px solid ${PAL_BORDER}` : undefined,
-      }}
-    >
-      {rows.map((row, i) => (
-        <span key={i} style={{ display: "block" }}>
-          <SegSpans segs={row} />
-        </span>
-      ))}
-    </pre>
-  )
-}
+/** Rows from the window's top to the palette's (`crates/shelbi-palette`). */
+const PAL_TOP_ROWS = 2
 
 /**
- * The centered ⌃P command-palette, drawn over the terminal body so it reads like
- * a box-drawing frame on the console — not a modal card floating above it.
- * Non-interactive — the hero drives its query via keyframes.
- *
- * There's no scrim, fill lift, or drop shadow: the box's interior is the same
- * `TUI_BG` as the terminal body and the board underneath is left undimmed, so the
- * console background is continuous under and around the thin `TUI_DIVIDER` border
- * — the way a box-drawing glyph is just a stroke inside a cell that otherwise
- * shows the same background. The frame is a CSS `border` (clean corners, no `│ ─`
- * junction jank); the internal rules between the query header, the command list,
- * and the footer hints are `border-top`s on the sections. The rows keep the
- * monospace grid for their content (icon + label + description).
+ * The ⌃P command palette over the dashboard, `width` cells wide with its
+ * borders. Non-interactive — the hero drives its query via keyframes. The scrim
+ * is the terminal's own background at half strength, which dims the dashboard's
+ * text and leaves its surface as it is, the way the TUI dims it. The frame is a
+ * CSS border half a cell in from the box's edge cells (the mono font has no
+ * box-drawing glyphs). Too narrow a viewport crops it from the right, so the
+ * prompt and the labels stay in view.
  */
-function PaletteOverlay({ palette, project }: { palette: PaletteState; project: string }) {
-  const { header, list, footer } = buildPaletteSections(palette, project)
+function PaletteOverlay({ palette, width }: { palette: PaletteState; width: number }) {
+  const inner = width - 2
   return (
     <div
-      className="absolute inset-0 flex justify-center"
-      // Top-anchored so the box's top edge stays put while the list shrinks from
-      // the bottom as the query narrows it — the way a real fuzzy picker filters.
-      // No scrim: the board stays at full console brightness on both sides of the
-      // border so the terminal background bleeds continuously around the frame.
-      style={{ alignItems: "flex-start", background: "transparent", pointerEvents: "none" }}
+      className="absolute inset-0 flex items-start"
+      style={{
+        justifyContent: "safe center",
+        background: `color-mix(in srgb, ${TUI_BG} 50%, transparent)`,
+        pointerEvents: "none",
+      }}
     >
-      <div
+      <pre
+        className="m-0 whitespace-pre font-mono"
         style={{
-          marginTop: 48,
-          // Interior = terminal body, so the same background reads on both sides
-          // of the thin border and the box doesn't lift off the console as a card.
+          ...PRE_STYLE,
+          position: "relative",
           background: PAL_BG,
-          border: `1px solid ${PAL_BORDER}`,
-          // A tight radius keeps the corners clean (like a rounded box-drawing
-          // junction) without the card-like softness of a large modal radius.
-          borderRadius: 3,
-          // Clip the section fills (and the internal rules) to the rounded corners.
-          overflow: "hidden",
-          minWidth: "max-content",
+          color: TUI_FG,
+          marginTop: `calc(${PAL_TOP_ROWS} * ${LINE_H})`,
+          padding: `${LINE_H} 1ch`,
+          width: `${width}ch`,
+          minWidth: `${width}ch`,
+          boxSizing: "border-box",
         }}
       >
-        <PaletteSection rows={header} />
-        <PaletteSection rows={list} borderTop />
-        <PaletteSection rows={footer} borderTop />
-      </div>
+        <span aria-hidden="true" style={{ position: "absolute", inset: `calc(${LINE_H} / 2) 0.5ch`, border: `1px solid ${PAL_BORDER}` }} />
+        {buildPaletteRows(palette, inner).map((row, i) => (
+          <span key={i} style={{ display: "block", height: LINE_H, overflow: "hidden" }}>
+            <SegSpans segs={row} />
+          </span>
+        ))}
+      </pre>
     </div>
   )
 }
@@ -2343,7 +2378,11 @@ function DashboardFrame({
       <Sidebar state={resolved} onSelectView={setActiveView} contentOpacity={contentOpacity} />
       <TerminalBody state={resolved} contentOpacity={contentOpacity} />
       {resolved.palette ? (
-        <PaletteOverlay palette={resolved.palette} project={resolved.project} />
+        <PaletteOverlay
+          palette={resolved.palette}
+          // 70% of the window, sidebar, divider and all.
+          width={Math.round(0.7 * ((resolved.sidebarWidth ?? SIDEBAR_W) + 1 + contentWidth(resolved)))}
+        />
       ) : null}
     </TerminalFrame>
   )
@@ -2493,7 +2532,7 @@ export const defaultAppState: AppState = {
   // Queued = the two Review cards still waiting, because all three review
   // workspaces are busy.
   readyReview: [
-    { title: "Cold-start cache", branch: "you/t-011", location: "hub:review-0" },
+    { title: "Cold-start cache", branch: "you/t-011", location: "hub:4101" },
     { title: "CSV import fix", branch: "you/t-018", location: "devbox:review-1" },
     { title: "Nightly report", branch: "you/t-024", location: "devbox:review-2" },
   ],
@@ -3098,7 +3137,7 @@ function VimWindow({
   const mono: React.CSSProperties = { fontSize: 13, lineHeight: `${VIM_LINE_PX}px`, height: VIM_LINE_PX }
   return (
     <div className="w-full">
-      <TerminalFrame title={`jlong@hub — nvim ${filename}`}>
+      <TerminalFrame title={`you@hub — nvim ${filename}`}>
         <div className="flex flex-col" style={{ height: VIM_TOTAL_PX - VIM_TITLE_PX }}>
           <div className="flex flex-1 overflow-hidden">
             {sidebar}

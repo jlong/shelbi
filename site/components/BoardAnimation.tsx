@@ -193,7 +193,7 @@ export function boardStateAt(b: number): AppState {
   const p = pipelineAt(b)
   const traveler = p.inprog.length ? at(p.inprog[0]).worker : null
   return {
-    terminalTitle: "jlong@hub — my-project",
+    terminalTitle: "you@hub — my-project",
     project: "my-project",
     activeView: "tasks",
     // Pin the body height to the same row count the hero uses so this board and

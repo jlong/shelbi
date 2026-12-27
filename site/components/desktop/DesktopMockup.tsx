@@ -7,9 +7,12 @@ import {
   BoltSlashIcon,
   ChatBubbleOvalLeftEllipsisIcon,
   CheckIcon,
+  ChevronUpDownIcon,
   Cog6ToothIcon,
   CommandLineIcon,
+  EllipsisVerticalIcon,
   FolderIcon,
+  FunnelIcon,
   MagnifyingGlassIcon,
   MegaphoneIcon,
   PencilSquareIcon,
@@ -17,6 +20,7 @@ import {
   RectangleStackIcon,
   RocketLaunchIcon,
   ServerStackIcon,
+  UserIcon,
   XMarkIcon,
 } from "@heroicons/react/24/outline"
 import {
@@ -27,7 +31,9 @@ import {
   type Category,
   type ChatLine,
   type Column,
+  type ShellLine,
 } from "../KanbanMockup"
+import { Sliding, type Rect } from "./slide"
 import { FigmaIcon, SmallGlyph, StatusGlyph, type FigmaIconKind, type StatusKind } from "./DesktopIcons"
 
 /**
@@ -38,22 +44,30 @@ import { FigmaIcon, SmallGlyph, StatusGlyph, type FigmaIconKind, type StatusKind
  * color here comes from `desktop/src` (and was checked against its
  * `--visual-figma` reference frames):
  *
- * - the window's tab bar (`views/tab_bar.rs`): 52pt across the top, the
- *   traffic lights at its left, a tab per open project (its green dot and
- *   name between 1pt rules, the shown one filled with the main area's
- *   color), a shell's tab (the terminal mark for its dot), then the `+`;
+ * - the window (`theme/card.rs`): one color, the sidebar's, from edge to
+ *   edge, and the pane that has the keyboard lifted off it as a rounded card
+ *   in the canvas color, 8pt in from the window's sides and bottom;
+ * - its tab bar (`views/tab_bar.rs`), 52pt with no fill or rule of its own:
+ *   the traffic lights, the machine switcher (`views/machine_switcher.rs`,
+ *   once a remote machine is connected), a fully rounded pill per open
+ *   project (its green dot and name, the shown one on the canvas color), a
+ *   shell's tab (the terminal mark for its dot), then the `+`;
  * - the sidebar (`views/sidebar.rs`) under it: the 58pt header row (the
  *   project's name, then the Search / Toggle sidebar buttons), the nav
  *   (Orchestrator ⌘O, Issues ⌘I, Documentation ⌘D, Changelog ⌘L),
  *   Workspaces (grouped by machine when there are several), Ready for
  *   review / Queued for review (each numbered row ⌃1 to ⌃9), and the
  *   footer's Settings and Send Feedback buttons over the Zen pill;
- * - the Issues board (`views/issues.rs`): the Header band (`Filter:` and the
- *   workflow and workspace chips, the freshness banner, Search, New issue),
- *   272pt columns under status headings, cards with a title, the first
- *   paragraph, the workflow badge and branch, and the key-hint footer;
+ * - the panes (`panes/`): each with the same 52pt header (icon, title,
+ *   details, buttons, ⋮), 8pt apart when a page is split, the one with the
+ *   keyboard on the card ({@link DesktopPanes});
+ * - the Issues board (`views/issues.rs`): `Filter:` and the workflow and
+ *   workspace chips, Search and New issue in its header, 272pt columns under
+ *   status headings, cards with a title, the first paragraph, the workflow
+ *   badge and branch, and the key-hint footer;
  * - the Orchestrator and Workspace terminals (`views/session_view.rs`): the
- *   Claude Code session inset 16 / 12pt, in the desktop terminal's colors;
+ *   Claude Code session inset 16 / 12pt under the runner's name (the
+ *   provider switcher), in the desktop terminal's colors;
  * - the Workspace task panel in the sidebar's place (`views/task_panel.rs`);
  * - the command palette (`views/palette.rs`).
  *
@@ -153,7 +167,7 @@ const QUIET = "color-mix(in srgb, var(--dt-icon) 60%, transparent)"
 /** `shadow/raised card` (cards; the light nav chip). */
 const RAISED_SHADOW =
   "0 4px 2px var(--dt-shadow), 0 11px 0 -8px var(--dt-shadow), 0 3px 0 -1px var(--dt-shadow), 0 0 0 1px var(--dt-shadow-ring)"
-/** The keyboard's card: the 1pt focus ring and its 4pt glow. */
+/** The keyboard's board card: the 1pt focus ring and its 4pt glow. */
 const FOCUS_SHADOW = `0 0 0 ${u(1)} ${C.focusRing}, 0 0 0 ${u(4)} ${C.focusGlow}`
 
 const SANS = "var(--font-sans)"
@@ -203,14 +217,20 @@ const TRAFFIC = ["#ff5f57", "#febc2e", "#28c840"]
  */
 export type WindowTab = { label: string; shell?: boolean }
 
-/** The bar's height, its 1pt rule included (`TAB_BAR_H`); the traffic lights center on it. */
-const TAB_BAR_H = 52
-/**
- * Where the first tab's rule starts: `LIGHTS_GAP` (17pt) past the traffic
- * lights' right edge, as `LEAD_X` puts it past the native lights. The
- * lights here end at 72 (three 12pt lights from 20, 8pt apart).
- */
-const TAB_LEAD = 20 + 3 * 12 + 2 * 8 + 17
+/** The bar's height (`TITLEBAR_H`); the traffic lights and pills center 28pt down. */
+const TITLEBAR_H = 52
+/** Where the bar's contents start, past the traffic lights (`LEAD_X`). */
+const LEAD_X = 101
+/** The panes' room from the window's edges and from each other (`theme/card.rs` `EDGE`, `GAP`). */
+export const EDGE = 8
+/** The panes' top: the bar, then 4pt (`card.rs` `TOP`). */
+export const PANE_TOP = TITLEBAR_H + 4
+/** The sidebar's (or a task panel's) width. */
+export const SIDEBAR_W = 280
+/** The main area's left edge: the window's edge, the sidebar, the gap. */
+export const MAIN_X = EDGE + SIDEBAR_W + EDGE
+/** Every pane's header (`panes/header.rs`). */
+export const PANE_HEADER_H = 52
 
 /** `desktop/assets/icons/menu/circle-solid.svg`: a project tab's 16pt dot. */
 function TabDot() {
@@ -239,62 +259,92 @@ function TabShellMark() {
   )
 }
 
-/** The 1pt full-height rule between tabs (`divider`). */
-function TabRule() {
-  return <span style={{ flex: "none", width: u(1), height: u(TAB_BAR_H), background: C.divider }} />
-}
-
 /**
- * The window's tab bar (`tab_bar.rs` `render`): the overlay fill over the
- * main area's color, a 1pt rule under it; the traffic lights' room, then a
- * rule and each tab with the rule after it, then the 52pt `+` slot and its
- * rule. A tab is 16pt in, its 16pt dot, 8pt, its name (Base Medium, in
- * `foreground`), 20pt out, at most 240pt; the selected one fills with the
- * canvas and runs over the bar's rule, so it reads as joined to the content.
+ * The machine switcher's button (`machine_switcher.rs`): 28pt, the machine's
+ * status dot, its name, `chevron-up-down`; filled only while `open`.
  */
-function TabBar({ tabs, selected }: { tabs: WindowTab[]; selected: number }) {
+export function MachineSwitcher({ name, open }: { name: string; open?: boolean }) {
   return (
-    <div
-      aria-hidden="true"
+    <span
       style={{
         display: "flex",
         flex: "none",
-        alignItems: "flex-start",
-        height: u(TAB_BAR_H),
-        background: `linear-gradient(${C.fill}, ${C.fill}), ${C.canvas}`,
-        borderBottom: `${u(1)} solid ${C.divider}`,
-        boxSizing: "border-box",
+        alignItems: "center",
+        gap: u(4),
+        height: u(28),
+        marginTop: u(10),
+        padding: `0 ${u(4)}`,
+        borderRadius: u(6),
+        background: open ? "var(--dt-depth-20)" : undefined,
+        ...type("baseMedium"),
+        color: C.fg,
       }}
     >
-      <span style={{ flex: "none", width: u(TAB_LEAD) }} />
-      <TabRule />
+      <span style={{ display: "flex", justifyContent: "center", width: u(20) }}>
+        <TabDot />
+      </span>
+      {name}
+      <Hi icon={ChevronUpDownIcon} color={C.icon} />
+    </span>
+  )
+}
+
+/**
+ * The window's tab bar (`tab_bar.rs` `render`): on the window's own color,
+ * past the traffic lights' room, the machine switcher (with `machine`), then
+ * each tab's 40pt pill 8pt from the next (12pt in, its 16pt dot, 8pt, its
+ * name in Base Medium, 16pt out), the selected one on the canvas color, then
+ * the `+`.
+ */
+export function TabBar({
+  tabs,
+  selected,
+  machine,
+  switcherOpen,
+}: {
+  tabs: WindowTab[]
+  selected: number
+  machine?: string
+  switcherOpen?: boolean
+}) {
+  return (
+    <div
+      aria-hidden="true"
+      style={{ display: "flex", flex: "none", alignItems: "flex-start", height: u(TITLEBAR_H), paddingLeft: u(LEAD_X), boxSizing: "border-box" }}
+    >
+      {machine ? (
+        <span style={{ display: "flex", flex: "none", marginRight: u(4) }}>
+          <MachineSwitcher name={machine} open={switcherOpen} />
+        </span>
+      ) : null}
       {tabs.map((tab, i) => (
-        <span key={tab.label} style={{ display: "flex", flex: "0 1 auto", minWidth: 0 }}>
-          <span
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: u(8),
-              height: u(TAB_BAR_H),
-              minWidth: 0,
-              maxWidth: u(240),
-              padding: `0 ${u(20)} 0 ${u(16)}`,
-              boxSizing: "border-box",
-              background: i === selected ? C.canvas : undefined,
-              ...type("baseMedium"),
-              color: C.fg,
-            }}
-          >
-            {tab.shell ? <TabShellMark /> : <TabDot />}
-            <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{tab.label}</span>
-          </span>
-          <TabRule />
+        <span
+          key={tab.label}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            flex: "0 1 auto",
+            gap: u(8),
+            height: u(40),
+            minWidth: 0,
+            maxWidth: u(240),
+            margin: `${u(8)} ${u(4)} 0`,
+            padding: `0 ${u(16)} 0 ${u(12)}`,
+            boxSizing: "border-box",
+            borderRadius: u(20),
+            background: i === selected ? C.canvas : undefined,
+            boxShadow: i === selected ? "var(--dt-chip-shadow)" : undefined,
+            ...type("baseMedium"),
+            color: i === selected ? C.loud : C.fg,
+          }}
+        >
+          {tab.shell ? <TabShellMark /> : <TabDot />}
+          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{tab.label}</span>
         </span>
       ))}
-      <span style={{ display: "flex", flex: "none", alignItems: "center", justifyContent: "center", width: u(TAB_BAR_H), height: u(TAB_BAR_H) }}>
+      <span style={{ display: "flex", flex: "none", alignItems: "center", justifyContent: "center", width: u(48), height: u(48), marginTop: u(4) }}>
         <Hi icon={PlusIcon} color={C.icon} />
       </span>
-      <TabRule />
     </div>
   )
 }
@@ -305,44 +355,47 @@ function TabBar({ tabs, selected }: { tabs: WindowTab[]; selected: number }) {
  * tab (`zsh`, which the New tab's Open Shell opens).
  */
 export function windowTabs(project: string): WindowTab[] {
-  return [{ label: project }, { label: "Crown & Keep" }, { label: "zsh", shell: true }]
+  return [{ label: project }, { label: "website" }, { label: "zsh", shell: true }]
+}
+
+/** The macOS traffic lights: 14pt each, 9pt apart, centered 28pt down. */
+export function TrafficLights() {
+  return (
+    <div aria-hidden="true" style={{ position: "absolute", top: u(21), left: u(21), display: "flex", gap: u(9) }}>
+      {TRAFFIC.map((c) => (
+        <span
+          key={c}
+          style={{ width: u(14), height: u(14), borderRadius: "50%", background: c, boxShadow: "inset 0 0 0 0.5px rgba(0,0,0,0.25)" }}
+        />
+      ))}
+    </div>
+  )
 }
 
 /**
- * The window: rounded corners, the macOS traffic lights (centered 26pt
- * down, 20pt apart), then either, with `tabs`, the tab bar across the top
- * over the leading column (the sidebar or a task panel) and the main area,
- * or, without (the editors, which take the whole window and hide the bar),
- * the leading column and the main area alone. `width` omitted fills the
- * slot (the editor mockups are fluid, as the app's layouts are).
+ * The window: rounded corners, one color, the `titlebar` across its top (a
+ * {@link TabBar}, or an editor's own header, which takes the bar's place),
+ * then the leading column (the sidebar or a task panel) and the main area,
+ * 8pt in from the window's sides and bottom and 8pt apart. `width` omitted
+ * fills the slot (the editor mockups are fluid, as the app's layouts are).
  */
 export function DesktopWindow({
   width,
   height,
+  titlebar,
   leading,
   children,
   overlay,
   label,
-  tabs,
-  selectedTab = 0,
 }: {
   width?: number
   height: number
+  titlebar: ReactNode
   leading?: ReactNode
   children: ReactNode
   overlay?: ReactNode
   label: string
-  tabs?: WindowTab[]
-  selectedTab?: number
 }) {
-  const body = (
-    <>
-      {leading}
-      <div style={{ position: "relative", display: "flex", flexDirection: "column", flex: 1, minWidth: 0 }}>
-        {children}
-      </div>
-    </>
-  )
   return (
     <div
       role="img"
@@ -350,12 +403,12 @@ export function DesktopWindow({
       style={{
         position: "relative",
         display: "flex",
-        flexDirection: tabs ? "column" : "row",
+        flexDirection: "column",
         width: width === undefined ? "100%" : u(width),
         height: u(height),
-        borderRadius: u(12),
+        borderRadius: u(16),
         overflow: "hidden",
-        background: C.canvas,
+        background: C.sidebar,
         color: C.fg,
         fontFamily: SANS,
         ...type("base"),
@@ -363,23 +416,100 @@ export function DesktopWindow({
         WebkitFontSmoothing: "antialiased",
       }}
     >
-      {tabs ? (
-        <>
-          <TabBar tabs={tabs} selected={selectedTab} />
-          <div style={{ display: "flex", flex: 1, minHeight: 0 }}>{body}</div>
-        </>
-      ) : (
-        body
-      )}
-      {overlay}
-      <div aria-hidden="true" style={{ position: "absolute", top: u(20), left: u(20), display: "flex", gap: u(8) }}>
-        {TRAFFIC.map((c) => (
-          <span
-            key={c}
-            style={{ width: u(12), height: u(12), borderRadius: "50%", background: c, boxShadow: "inset 0 0 0 0.5px rgba(0,0,0,0.25)" }}
-          />
-        ))}
+      {titlebar}
+      <div style={{ display: "flex", flex: 1, minHeight: 0, gap: u(EDGE), padding: `${u(PANE_TOP - TITLEBAR_H)} ${u(EDGE)} ${u(EDGE)}` }}>
+        {leading}
+        <div style={{ position: "relative", display: "flex", flexDirection: "column", flex: 1, minWidth: 0 }}>{children}</div>
       </div>
+      {overlay}
+      <TrafficLights />
+    </div>
+  )
+}
+
+// ── Panes ─────────────────────────────────────────────────────────────
+
+/** The card the keyboard's pane is (`theme/card.rs`): the canvas, 12pt corners, the raised drops. */
+export const CARD: CSSProperties = { borderRadius: u(12), background: C.canvas, boxShadow: "var(--dt-chip-shadow)" }
+
+/** A pane's ⋮ (Split Right, Split Down, Zoom, Equalize, Close). */
+export function PaneMenuButton() {
+  return (
+    <span style={{ display: "flex", flex: "none", alignItems: "center", justifyContent: "center", width: u(28), height: u(28) }}>
+      <Hi icon={EllipsisVerticalIcon} color={C.buttonIcon} />
+    </span>
+  )
+}
+
+/**
+ * The header every pane has (`panes/header.rs`): 52pt, the view's icon and
+ * title from 16pt in, its details, then its buttons and the ⋮. An agent's
+ * pane leads with `runner` instead, the provider switcher.
+ */
+export function PaneHeader({
+  icon,
+  title,
+  runner,
+  details,
+  buttons,
+}: {
+  icon?: HeroIcon
+  title?: string
+  runner?: string
+  details?: ReactNode
+  buttons?: ReactNode
+}) {
+  return (
+    <div style={{ display: "flex", flex: "none", alignItems: "center", gap: u(8), height: u(PANE_HEADER_H), padding: `0 ${u(12)} 0 ${u(runner ? 20 : 16)}`, boxSizing: "border-box", whiteSpace: "nowrap" }}>
+      {icon ? <Hi icon={icon} color={C.icon} /> : null}
+      {title ? <span style={{ ...type("baseSemibold"), color: C.loud }}>{title}</span> : null}
+      {runner ? (
+        <span style={{ display: "flex", alignItems: "center", gap: u(7), ...type("baseMedium"), color: C.loud }}>
+          {runner}
+          <Hi icon={ChevronUpDownIcon} color={C.icon} />
+        </span>
+      ) : null}
+      {details}
+      <span style={{ flex: 1 }} />
+      {buttons}
+      <PaneMenuButton />
+    </div>
+  )
+}
+
+/** One pane in the main area: where it is (in points, from the area's corner), its header and its body. */
+export type DesktopPane = { key: string; rect: Rect; header: ReactNode; body: ReactNode }
+
+/** `width` × `height` split right in two, 8pt apart, as Split Right lays a page out. */
+export function splitRight(width: number, height: number): [Rect, Rect] {
+  const w = (width - EDGE) / 2
+  return [
+    { x: 0, y: 0, w, h: height },
+    { x: w + EDGE, y: 0, w, h: height },
+  ]
+}
+
+/**
+ * The main area's panes. One card stands behind the pane at `focused` (the
+ * one with the keyboard) and slides there when the focus moves, in half a
+ * selection's time (`card.rs` `SLIDE_SHARE`); the others lie flat on the
+ * window's color. The line under the header is on the card alone.
+ */
+export function DesktopPanes({ panes, focused = 0 }: { panes: DesktopPane[]; focused?: number }) {
+  return (
+    <div style={{ position: "relative", flex: 1, minHeight: 0 }}>
+      <Sliding rect={panes[focused].rect} share={0.5} style={CARD}>
+        <div style={{ position: "absolute", left: 0, right: 0, top: u(PANE_HEADER_H - 1), height: u(1), background: C.sidebar }} />
+      </Sliding>
+      {panes.map((pane) => (
+        <div
+          key={pane.key}
+          style={{ position: "absolute", left: u(pane.rect.x), top: u(pane.rect.y), width: u(pane.rect.w), height: u(pane.rect.h), display: "flex", flexDirection: "column", overflow: "hidden", borderRadius: u(12) }}
+        >
+          {pane.header}
+          {pane.body}
+        </div>
+      ))}
     </div>
   )
 }
@@ -391,7 +521,7 @@ function fadeStyle(opacity?: number): CSSProperties {
 
 // ── Sidebar ───────────────────────────────────────────────────────────
 
-/** A 32pt toolbar button (the titlebar's and the footer's). */
+/** A 32pt toolbar button (the header row's and the footer's). */
 function ToolbarButton({ children }: { children: ReactNode }) {
   return (
     <span
@@ -403,9 +533,9 @@ function ToolbarButton({ children }: { children: ReactNode }) {
 }
 
 /**
- * A leading column's 58pt header row under the tab bar (`sidebar.rs`
- * `header_row`): `lead` from `padLeft`, then Search (where the column has
- * it) and Toggle sidebar, 4pt apart, 8pt from the right edge.
+ * A leading column's 58pt header row (`sidebar.rs` `header_row`): `lead` from
+ * `padLeft`, then Search (where the column has it) and Toggle sidebar, 4pt
+ * apart, 8pt from the right edge.
  */
 function HeaderRow({ lead, padLeft, search = true }: { lead: ReactNode; padLeft: number; search?: boolean }) {
   return (
@@ -453,30 +583,36 @@ function SidebarFooter({ zen }: { zen: boolean }) {
   )
 }
 
-/** The Navigation component's nav item: 34pt, the icon, the label, the hotkey; `current` wears the chip. */
+/**
+ * The Navigation component's nav item: a fully rounded 34pt row, the icon,
+ * the label, the hotkey; `current` wears the chip (`chip: false` leaves it to
+ * a sliding one, {@link NavList}).
+ */
 export function NavItem({
   icon,
   label,
   chord,
   current,
+  chip = true,
 }: {
   icon: ReactNode
   label: string
   chord?: string
   current?: boolean
+  chip?: boolean
 }) {
   return (
     <div
       style={{
+        position: "relative",
         display: "flex",
         flex: "none",
         alignItems: "center",
         gap: u(6),
-        padding: `0 ${u(6)}`,
-        height: u(34),
-        borderRadius: u(6),
-        background: current ? C.canvas : undefined,
-        boxShadow: current ? "var(--dt-chip-shadow)" : undefined,
+        padding: `0 ${u(8)}`,
+        height: u(NAV_ROW),
+        borderRadius: u(NAV_ROW / 2),
+        ...(current && chip ? CHIP : undefined),
         color: current ? C.loud : C.fg,
         fontWeight: current ? 500 : 400,
       }}
@@ -488,8 +624,37 @@ export function NavItem({
   )
 }
 
+/** A nav row's height, and the room between two. */
+const NAV_ROW = 34
+const NAV_GAP = 4
+/** The selected row's chip (`style::nav_chip`). */
+const CHIP: CSSProperties = { background: C.canvas, boxShadow: "var(--dt-chip-shadow)" }
+
+type NavEntry = { icon: HeroIcon; label: string; chord: string }
+
+/** Nav rows with the one chip that slides to the `current` row (-1: none). */
+function NavList({ entries, current, width }: { entries: NavEntry[]; current: number; width: number }) {
+  const chip = current < 0 ? null : { x: 0, y: current * (NAV_ROW + NAV_GAP), w: width, h: NAV_ROW }
+  return (
+    <div style={{ position: "relative", display: "flex", flexDirection: "column", flex: "none", gap: u(NAV_GAP) }}>
+      <Sliding rect={chip} style={{ borderRadius: u(NAV_ROW / 2), ...CHIP }} />
+      {entries.map((e, i) => (
+        <NavItem key={e.label} icon={<Hi icon={e.icon} color={i === current ? C.accent : C.icon} />} label={e.label} chord={e.chord} current={i === current} chip={false} />
+      ))}
+    </div>
+  )
+}
+
+/** The sidebar's pages, in their default order (`shelbi_core::nav`). */
+const NAV: NavEntry[] = [
+  { icon: ChatBubbleOvalLeftEllipsisIcon, label: "Orchestrator", chord: "⌘O" },
+  { icon: RectangleStackIcon, label: "Issues", chord: "⌘I" },
+  { icon: BookOpenIcon, label: "Documentation", chord: "⌘D" },
+  { icon: RocketLaunchIcon, label: "Changelog", chord: "⌘L" },
+]
+
 /** A section header: the label, its count badge (review sections), the chevron. */
-function SectionHead({ label, count }: { label: string; count?: number }) {
+export function SectionHead({ label, count }: { label: string; count?: number }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: u(4), padding: `${u(8)} ${u(8)} ${u(4)}` }}>
       <span style={{ ...type("smallMedium"), color: C.muted }}>{label}</span>
@@ -505,22 +670,28 @@ function SectionHead({ label, count }: { label: string; count?: number }) {
   )
 }
 
-function WorkspaceRow({ name, agent, chord, indent }: { name: string; agent?: string; chord?: number; indent: boolean }) {
+export function WorkspaceRow({ name, agent, chord, pulse }: { name: string; agent?: string; chord?: number; pulse?: boolean }) {
   const busy = agent !== undefined
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: u(8), padding: `${u(4)} ${u(8)}`, paddingLeft: indent ? u(28) : u(8) }}>
-      {busy ? <SmallGlyph kind="play" size={u(12)} color={C.green} /> : <SmallGlyph kind="dot" size={u(12)} color={QUIET} />}
+    <div style={{ display: "flex", alignItems: "center", gap: u(8), padding: `${u(4)} ${u(12)}` }}>
+      <span className={pulse && busy ? "motion-safe:animate-pulse" : undefined} style={{ display: "flex", flex: "none" }}>
+        {busy ? <SmallGlyph kind="play" size={u(12)} color={C.green} /> : <SmallGlyph kind="dot" size={u(12)} color={QUIET} />}
+      </span>
       <span style={{ ...type(busy ? "smallMedium" : "small"), color: busy ? C.loud : C.fg, whiteSpace: "nowrap" }}>{name}</span>
       <span style={{ flex: 1 }} />
       <span style={{ ...type(busy ? "xsmallSemibold" : "xsmall"), color: busy ? C.fg : C.muted }}>{busy ? agent : "Idle"}</span>
-      {chord !== undefined && <Hotkey chord={`⌃${chord}`} />}
+      {chord !== undefined && (
+        <span style={{ display: "flex", marginRight: u(-4) }}>
+          <Hotkey chord={`⌃${chord}`} />
+        </span>
+      )}
     </div>
   )
 }
 
 function ReviewRow({ title, second, ready, chord }: { title: string; second: string; ready: boolean; chord: number }) {
   return (
-    <div style={{ display: "flex", alignItems: "flex-start", gap: u(4), padding: `${u(4)} ${u(8)}` }}>
+    <div style={{ display: "flex", alignItems: "flex-start", gap: u(4), padding: `${u(4)} ${u(12)}` }}>
       <span style={{ display: "flex", alignItems: "center", height: u(16), flex: "none" }}>
         {ready ? <SmallGlyph kind="check" size={u(12)} color={C.cyan} /> : <SmallGlyph kind="dot" size={u(12)} color={QUIET} />}
       </span>
@@ -529,10 +700,22 @@ function ReviewRow({ title, second, ready, chord }: { title: string; second: str
           <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", ...type("xsmallMedium"), color: C.fg }}>
             {title}
           </span>
-          <Hotkey chord={`⌃${chord}`} />
+          <span style={{ display: "flex", marginRight: u(-4) }}>
+            <Hotkey chord={`⌃${chord}`} />
+          </span>
         </div>
         <span style={{ ...type("xsmall"), color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{second}</span>
       </div>
+    </div>
+  )
+}
+
+/** A machine's heading over its workspaces, when the project has several machines. */
+export function MachineHead({ name }: { name: string }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: u(4), padding: `${u(4)} ${u(8)}` }}>
+      <span style={{ ...type("smallMedium"), color: C.muted }}>{name}</span>
+      <SmallGlyph kind="chevron-down" size={u(12)} color={QUIET} />
     </div>
   )
 }
@@ -550,16 +733,13 @@ function SidebarSections({ state }: { state: AppState }) {
   for (const m of state.machines) {
     if (multi) {
       workspaceRows.push(
-        <div key={`m-${m.name}`} style={{ display: "flex", alignItems: "center", gap: u(4), padding: `${u(4)} ${u(8)}` }}>
-          <span style={{ ...type("smallMedium"), color: C.muted }}>{m.name}</span>
-          <SmallGlyph kind="chevron-down" size={u(12)} color={QUIET} />
-        </div>,
+        <MachineHead key={`m-${m.name}`} name={m.name} />,
       )
     }
     for (const w of m.workspaces) {
       const working = w.state === "working"
       workspaceRows.push(
-        <WorkspaceRow key={w.name} name={w.name} agent={working ? titleCase(w.agent ?? "developer") : undefined} chord={working ? chord++ : undefined} indent={multi} />,
+        <WorkspaceRow key={w.name} name={w.name} agent={working ? titleCase(w.agent ?? "developer") : undefined} chord={working ? chord++ : undefined} />,
       )
     }
   }
@@ -574,7 +754,7 @@ function SidebarSections({ state }: { state: AppState }) {
       </div>
     )
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden", padding: `0 ${u(12)} ${u(8)}` }}>
+    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden", padding: `0 ${u(8)} ${u(8)}` }}>
       <div style={{ height: u(8) }} />
       <SectionHead label="Workspaces" />
       {workspaceRows}
@@ -594,12 +774,11 @@ export function DesktopSidebar({
   current: "orchestrator" | "issues" | null
   contentOpacity?: number
 }) {
-  const navIcon = (icon: HeroIcon, on: boolean) => <Hi icon={icon} color={on ? C.accent : C.icon} />
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: "none", width: u(280), height: "100%", background: C.sidebar, color: C.fg }}>
+    <div style={{ display: "flex", flexDirection: "column", flex: "none", width: u(SIDEBAR_W), height: "100%", color: C.fg }}>
       {/* The header row: the shown project's name, as its tab says it (Large Semibold in a 28pt row, 8pt in). */}
       <HeaderRow
-        padLeft={12}
+        padLeft={8}
         lead={
           <span
             style={{ display: "flex", alignItems: "center", height: u(28), padding: `0 ${u(8)}`, minWidth: 0, fontSize: u(16), lineHeight: u(24), fontWeight: 600, color: C.fg, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
@@ -609,11 +788,8 @@ export function DesktopSidebar({
         }
       />
       <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, ...fadeStyle(contentOpacity) }}>
-        <div style={{ display: "flex", flexDirection: "column", flex: "none", gap: u(4), padding: `${u(8)} ${u(12)}` }}>
-          <NavItem icon={navIcon(ChatBubbleOvalLeftEllipsisIcon, current === "orchestrator")} label="Orchestrator" chord="⌘O" current={current === "orchestrator"} />
-          <NavItem icon={navIcon(RectangleStackIcon, current === "issues")} label="Issues" chord="⌘I" current={current === "issues"} />
-          <NavItem icon={navIcon(BookOpenIcon, false)} label="Documentation" chord="⌘D" />
-          <NavItem icon={navIcon(RocketLaunchIcon, false)} label="Changelog" chord="⌘L" />
+        <div style={{ flex: "none", padding: u(8) }}>
+          <NavList entries={NAV} current={current === "orchestrator" ? 0 : current === "issues" ? 1 : -1} width={SIDEBAR_W - 16} />
         </div>
         <SidebarSections state={state} />
       </div>
@@ -666,28 +842,34 @@ function FilterChip({ label, set }: { label: string; set?: boolean }) {
   )
 }
 
-/** The Issues Header: `Filter:`, the chips, the freshness banner, Search, New issue. */
-function BoardHeader({ banner }: { banner?: string }) {
+/** The Issues pane's header: its icon and title, `Filter:` and the chips, then Search and New issue. */
+function BoardHeader() {
   return (
-    <div
-      style={{ display: "flex", flex: "none", alignItems: "center", gap: u(8), height: u(52), paddingLeft: u(12), paddingRight: u(16), background: C.toolbar, borderLeft: `${u(1)} solid ${C.canvas}` }}
-    >
-      <span style={{ ...type("smallMedium"), color: C.muted, flex: "none" }}>Filter:</span>
-      <FilterChip label="Workflows" />
-      <FilterChip label="Workspaces" />
-      {banner ? <span style={{ ...type("xsmall"), color: C.muted, whiteSpace: "nowrap" }}>{banner}</span> : null}
-      <span style={{ flex: 1 }} />
-      <span
-        style={{ display: "flex", flex: "none", alignItems: "center", gap: u(6), width: u(180), height: u(28), padding: `0 ${u(6)}`, borderRadius: u(6), background: C.fill }}
-      >
-        <Hi icon={MagnifyingGlassIcon} color={C.icon} />
-        <span style={{ ...type("small"), color: C.muted }}>Search</span>
-      </span>
-      <SmallButton style={{ paddingLeft: u(8) }}>
-        <Hi icon={PlusIcon} size={18} color={C.buttonIcon} />
-        New issue
-      </SmallButton>
-    </div>
+    <PaneHeader
+      icon={RectangleStackIcon}
+      title="Issues"
+      details={
+        <>
+          <span style={{ ...type("smallMedium"), color: C.muted, flex: "none" }}>Filter:</span>
+          <FilterChip label="Workflows" />
+          <FilterChip label="Workspaces" />
+        </>
+      }
+      buttons={
+        <>
+          <span
+            style={{ display: "flex", flex: "none", alignItems: "center", gap: u(6), width: u(180), height: u(28), padding: `0 ${u(6)}`, boxSizing: "border-box", borderRadius: u(6), background: C.fill }}
+          >
+            <Hi icon={MagnifyingGlassIcon} color={C.icon} />
+            <span style={{ ...type("small"), color: C.muted }}>Search</span>
+          </span>
+          <SmallButton style={{ paddingLeft: u(4) }}>
+            <Hi icon={PlusIcon} color={C.buttonIcon} />
+            New issue
+          </SmallButton>
+        </>
+      }
+    />
   )
 }
 
@@ -730,7 +912,7 @@ export function BoardCard({
       </div>
       {card.summary ? (
         <div
-          style={{ ...type("xsmall"), lineHeight: u(18), color: C.fg, display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}
+          style={{ ...type("xsmall"), lineHeight: u(18), color: C.fg, display: "-webkit-box", WebkitLineClamp: 4, WebkitBoxOrient: "vertical", overflow: "hidden" }}
         >
           {card.summary}
         </div>
@@ -795,7 +977,7 @@ function BoardColumn({ column, workflow, current, user }: { column: Column; work
 const BOARD_HINTS =
   "h/l column   k/j card   ↵ open   ⇧h/⇧l move   ⇧k/⇧j reorder   drag to move or reorder   s start   a assign   e edit   E editor   n new"
 
-/** The Issues view: the Header band, the columns, the key-hint footer. */
+/** The Issues page under its header: the columns, then the key-hint footer. */
 export function DesktopBoard({ state, contentOpacity }: { state: AppState; contentOpacity?: number }) {
   // The keyboard's column: the one holding the selected card, else TO DO.
   const currentIndex = Math.max(
@@ -804,7 +986,6 @@ export function DesktopBoard({ state, contentOpacity }: { state: AppState; conte
   )
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <BoardHeader banner="board 2s" />
       <div style={{ display: "flex", flex: 1, minHeight: 0, gap: u(12), padding: `0 ${u(12)}`, overflow: "hidden", ...fadeStyle(contentOpacity) }}>
         {state.columns.map((column, i) => (
           <BoardColumn key={column.label} column={column} workflow={state.workflow} current={i === currentIndex} user={branchUser(state)} />
@@ -839,34 +1020,32 @@ const activityLines = (user: string): ActivityLine[] => [
 ]
 
 /** The footer's key hints at the default activity keymap (`render_footer`). */
-const ACTIVITY_HINTS = "j/k select   enter open   Page Up/Page Down page   g top   G bottom   r refresh   a/z/w filter"
+const ACTIVITY_HINTS = "j/k select   enter open   ⇞/⇟ page   g top   ⇧g bottom   r refresh   a/z/w filter"
 
 /**
- * The Activity view (`views/activity.rs`): the `Activity` title over the kind
- * filter (All · Tasks · Zen · Workspaces · System) and the project and
- * workspace pickers, the day-bucketed feed, and the key hints.
+ * The Activity page under its header (`views/activity.rs`): the kind filter
+ * (All · Tasks · Zen · Workspaces · System) and the project and workspace
+ * pickers, the day-bucketed feed, and the key hints.
  */
 export function DesktopActivity({ state }: { state: AppState }) {
   const segment = (label: string, on: boolean) => (
-    <span key={label} style={{ display: "flex", alignItems: "center", height: u(24), padding: `0 ${u(10)}`, borderRadius: u(6), background: on ? C.card : "transparent", ...type("smallMedium"), color: on ? C.loud : C.muted }}>
+    <span key={label} style={{ display: "flex", alignItems: "center", height: u(24), padding: `0 ${u(8)}`, borderRadius: u(6), background: on ? C.selection : "transparent", ...type("xsmall"), color: on ? C.loud : C.fg }}>
+      {label}
+    </span>
+  )
+  const picker = (icon: HeroIcon, label: string) => (
+    <span style={{ display: "flex", alignItems: "center", gap: u(8), height: u(24), padding: `0 ${u(8)}`, borderRadius: u(6), background: C.fillActive, ...type("xsmall"), color: C.muted }}>
+      <Hi icon={icon} size={14} color={C.icon} />
       {label}
     </span>
   )
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <div style={{ display: "flex", flexDirection: "column", flex: "none", gap: u(8), padding: `${u(8)} ${u(16)}`, borderBottom: `${u(1)} solid ${C.divider}` }}>
-        <div style={{ display: "flex", alignItems: "center", gap: u(8) }}>
-          <span style={{ ...type("baseMedium"), color: C.loud }}>Activity</span>
-          <span style={{ ...type("xsmall"), color: C.muted }}>{state.project}</span>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: u(4) }}>
-          <span style={{ display: "flex", gap: u(2), padding: u(2), borderRadius: u(8), background: C.fill }}>
-            {["All", "Tasks", "Zen", "Workspaces", "System"].map((label) => segment(label, label === "All"))}
-          </span>
-          <span style={{ width: u(8) }} />
-          <FilterChip label={state.project} />
-          <FilterChip label="All workspaces" />
-        </div>
+      <div style={{ display: "flex", flex: "none", alignItems: "center", gap: u(4), height: u(41), padding: `0 ${u(16)}`, borderBottom: `${u(1)} solid ${C.divider}`, boxSizing: "border-box" }}>
+        {["All", "Tasks", "Zen", "Workspaces", "System"].map((label) => segment(label, label === "All"))}
+        <span style={{ width: u(9) }} />
+        {picker(FunnelIcon, "All projects")}
+        {picker(UserIcon, "All workspaces")}
       </div>
       <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden", padding: `0 ${u(16)}` }}>
         <div style={{ display: "flex", alignItems: "center", gap: u(8), height: u(40), flex: "none", ...type("xsmall"), color: C.muted }}>
@@ -875,8 +1054,8 @@ export function DesktopActivity({ state }: { state: AppState }) {
           <span style={{ flex: 1, height: u(1), background: C.divider }} />
         </div>
         {activityLines(branchUser(state)).map((line, i) => (
-          <div key={i} style={{ display: "flex", alignItems: "flex-start", flex: "none", padding: `${u(4)} ${u(8)}`, borderRadius: u(6), background: i === 0 ? C.selection : "transparent" }}>
-            <span style={{ flex: "none", minWidth: u(88), paddingRight: u(8), color: line.color }}>{line.actor}</span>
+          <div key={i} style={{ display: "flex", alignItems: "flex-start", flex: "none", padding: `${u(4)} ${u(8)}`, borderRadius: u(6), }}>
+            <span style={{ flex: "none", minWidth: u(84), paddingRight: u(8), color: line.color }}>{line.actor}</span>
             <span style={{ flex: "none", paddingRight: u(8), color: C.muted }}>{line.verb}</span>
             <span style={{ display: "flex", flexDirection: "column", flex: 1, minWidth: 0, gap: u(2) }}>
               <span style={{ color: C.fg }}>{line.title}</span>
@@ -901,11 +1080,11 @@ export function DesktopActivity({ state }: { state: AppState }) {
 /**
  * The desktop terminal's colors over the shared Claude Code engine: the
  * `--tui-*` names it paints with, redefined to the desktop terminal palette
- * (the canvas background, the composited foreground and dim text, the ANSI
- * slots). See `theme/mod.rs` `TerminalPalette`.
+ * (no fill of its own: the pane's shows, the composited foreground and dim
+ * text, the ANSI slots). See `theme/mod.rs` `TerminalPalette`.
  */
 const TERMINAL_VARS = {
-  "--tui-bg": "var(--dt-canvas)",
+  "--tui-bg": "transparent",
   "--tui-fg": "var(--dt-term-fg)",
   "--tui-gray": "var(--dt-term-fg)",
   "--tui-dark-gray": "var(--dt-term-dim)",
@@ -935,29 +1114,18 @@ export function DesktopTerminal({
   lines,
   width,
   height,
-  topRule,
   contentOpacity,
 }: {
   state: AppState
   lines: ChatLine[]
   width: number
   height: number
-  topRule?: boolean
   contentOpacity?: number
 }) {
   const rows = Math.floor((height - 24) / TERM_LINE)
   const cells = Math.floor((width - 32) / TERM_CELL)
   return (
-    <div
-      style={{
-        flex: 1,
-        minHeight: 0,
-        padding: `${u(12)} ${u(16)}`,
-        overflow: "hidden",
-        borderTop: topRule ? `${u(1)} solid ${C.divider}` : undefined,
-        ...TERMINAL_VARS,
-      }}
-    >
+    <div style={{ flex: 1, minHeight: 0, padding: `${u(12)} ${u(16)}`, overflow: "hidden", ...TERMINAL_VARS }}>
       <div className="dt-terminal" style={fadeStyle(contentOpacity)}>
         <ClaudeCodePane
           state={state}
@@ -967,6 +1135,25 @@ export function DesktopTerminal({
           style={{ background: "transparent", fontSize: u(TERM_SIZE), lineHeight: u(TERM_LINE), fontFamily: "var(--font-mono)" }}
         />
       </div>
+    </div>
+  )
+}
+
+const SHELL_TONE = { dim: "var(--dt-term-dim)", green: "var(--dt-term-green)", red: "var(--dt-term-red)" } as const
+
+/** A shell in a pane: each prompt its folder and `❯` in green, the cursor on the last line. */
+export function DesktopShell({ lines, contentOpacity }: { lines: ShellLine[]; contentOpacity?: number }) {
+  return (
+    <div style={{ flex: 1, minHeight: 0, padding: `${u(12)} ${u(16)}`, overflow: "hidden", fontFamily: "var(--font-mono)", fontSize: u(TERM_SIZE), lineHeight: u(TERM_LINE), color: "var(--dt-term-fg)", whiteSpace: "pre", ...fadeStyle(contentOpacity) }}>
+      {lines.map((line, i) => (
+        <div key={i} style={{ height: u(TERM_LINE), color: line.tone ? SHELL_TONE[line.tone] : undefined }}>
+          {line.cwd ? <span style={{ color: SHELL_TONE.green }}>{line.cwd} ❯ </span> : null}
+          {line.text}
+          {i === lines.length - 1 && line.cwd ? (
+            <span style={{ display: "inline-block", width: u(TERM_CELL), height: u(16), verticalAlign: "top", marginTop: u(1), background: "var(--dt-term-fg)" }} />
+          ) : null}
+        </div>
+      ))}
     </div>
   )
 }
@@ -984,10 +1171,17 @@ function PanelStatus({ category }: { category: Category }) {
   )
 }
 
+/** A workspace's views after its agent's session. */
+const WORKSPACE_VIEWS: NavEntry[] = [
+  { icon: ArrowsRightLeftIcon, label: "View Diff", chord: "⌃2" },
+  { icon: PencilSquareIcon, label: "Edit in Vi", chord: "⌃3" },
+  { icon: CommandLineIcon, label: "Shell", chord: "⌃4" },
+]
+
 /**
  * The Workspace view's leading column (the Navigation component's
  * State=Workspace): back, the task's status, title and summary with More,
- * the worktree folder with Open, then the views (the agent ⌃1, View Diff ⌃2,
+ * the worktree folder with Open, the branch, then the views (the agent ⌃1, View Diff ⌃2,
  * Edit in Vi ⌃3, Shell ⌃4) over the sidebar's footer.
  */
 export function WorkspacePanel({
@@ -1007,7 +1201,7 @@ export function WorkspacePanel({
   const agent =
     titleCase(state.machines.flatMap((m) => m.workspaces).find((w) => w.name === workspace)?.agent ?? "developer")
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: "none", width: u(280), height: "100%", background: C.sidebar, color: C.fg }}>
+    <div style={{ display: "flex", flexDirection: "column", flex: "none", width: u(SIDEBAR_W), height: "100%", color: C.fg }}>
       {/* The header row (`task_panel.rs` `status_row`): back, the status 12pt past it, 16pt in; Toggle sidebar (the Workspace frame hides Search). */}
       <HeaderRow
         padLeft={16}
@@ -1026,9 +1220,9 @@ export function WorkspacePanel({
         }
       />
       <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, ...fadeStyle(contentOpacity) }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: u(10), padding: `0 ${u(16)}` }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: u(12), padding: `${u(8)} ${u(18)} 0` }}>
           {task ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: u(6) }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: u(8) }}>
               <span style={{ ...type("baseMedium"), color: C.loud }}>{task.card.title}</span>
               {task.card.summary ? (
                 <span style={{ ...type("xsmall"), lineHeight: u(18), color: C.fg, display: "-webkit-box", WebkitLineClamp: 5, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
@@ -1038,7 +1232,7 @@ export function WorkspacePanel({
               <span style={{ ...type("xsmallMedium"), color: C.link }}>More</span>
             </div>
           ) : null}
-          <div style={{ display: "flex", alignItems: "center", gap: u(8), marginTop: u(10) }}>
+          <div style={{ display: "flex", alignItems: "center", gap: u(8), height: u(24), marginTop: u(8) }}>
             <Hi icon={FolderIcon} color={C.icon} />
             <span style={{ flex: 1, minWidth: 0, ...type("xsmall"), color: C.fg, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               …/{state.project}/.shelbi/wt/{workspace}
@@ -1047,12 +1241,17 @@ export function WorkspacePanel({
               Open
             </span>
           </div>
+          {task ? (
+            <div style={{ display: "flex", alignItems: "center", gap: u(8), height: u(24) }}>
+              <FigmaIcon kind="git-branch" size={u(20)} color={C.icon} />
+              <span style={{ minWidth: 0, ...type("xsmall"), color: C.fg, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {branchUser(state)}/{task.card.id}
+              </span>
+            </div>
+          ) : null}
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: u(4), padding: `${u(24)} ${u(12)} ${u(8)}` }}>
-          <NavItem icon={<Hi icon={ChatBubbleOvalLeftEllipsisIcon} color={C.accent} />} label={agent} chord="⌃1" current />
-          <NavItem icon={<Hi icon={ArrowsRightLeftIcon} color={C.icon} />} label="View Diff" chord="⌃2" />
-          <NavItem icon={<Hi icon={PencilSquareIcon} color={C.icon} />} label="Edit in Vi" chord="⌃3" />
-          <NavItem icon={<Hi icon={CommandLineIcon} color={C.icon} />} label="Shell" chord="⌃4" />
+        <div style={{ padding: `${u(36)} ${u(12)} ${u(8)}` }}>
+          <NavList entries={[{ icon: ChatBubbleOvalLeftEllipsisIcon, label: agent, chord: "⌃1" }, ...WORKSPACE_VIEWS]} current={0} width={SIDEBAR_W - 24} />
         </div>
       </div>
       <SidebarFooter zen={state.zenMode ?? false} />
@@ -1110,16 +1309,18 @@ function PaletteResult({ row, selected }: { row: PaletteRow; selected: boolean }
 }
 
 /**
- * The command palette (⌃P) over the window's scrim: the `❯` query line,
+ * The command palette (⌘K) over the window's scrim: the `❯` query line,
  * then on an empty query the frame's commands beside the Projects column,
  * or, once something is typed, the result filter tabs (All, Issues,
- * Changelog Entries, Commands, each with its count) over the matching
+ * Documentation, Changelog Entries, Commands, each with its count) over the matching
  * commands, workspaces included (`command.rs` lists every workspace,
  * waiting for a query, with its current task as the detail).
  */
-export function DesktopPalette({ state, top = 160 }: { state: AppState; top?: number }) {
+export function DesktopPalette({ state, windowHeight }: { state: AppState; windowHeight: number }) {
   const palette = state.palette
   if (!palette) return null
+  // `palette_top`: a fifth of the way down the window.
+  const top = Math.round(Math.min(200, Math.max(40, windowHeight * 0.2)))
   const query = palette.query
   const workspaces: PaletteRow[] = state.machines.flatMap((m) =>
     m.workspaces.map((w) => {
@@ -1135,11 +1336,12 @@ export function DesktopPalette({ state, top = 160 }: { state: AppState; top?: nu
     ? [...defaultCommands(state.zenMode ?? false), ...workspaces].filter((r) => fuzzy(query, r.name))
     : defaultCommands(state.zenMode ?? false)
   const footer = query
-    ? "↑↓ navigate · Tab filter · Enter open · Esc / ⌃P close"
-    : "↑↓ navigate · Enter activate · Tab projects · Esc / ⌃P close"
+    ? "↑↓ navigate · Tab filter · Enter open · Esc / ⌘K close"
+    : "↑↓ navigate · Enter activate · Tab projects · Esc / ⌘K close"
   const tabs: [string, number][] = [
     ["All", commands.length],
     ["Issues", 0],
+    ["Documentation", 0],
     ["Changelog Entries", 0],
     ["Commands", commands.length],
   ]
@@ -1160,20 +1362,21 @@ export function DesktopPalette({ state, top = 160 }: { state: AppState; top?: nu
         <div style={{ display: "flex", alignItems: "center", gap: u(8), height: u(44), padding: `0 ${u(16)}`, ...type("base") }}>
           <span style={{ color: C.loud, fontWeight: 600 }}>❯</span>
           <span style={{ display: "flex", alignItems: "center", color: query ? C.loud : C.muted }}>
-            {query || "Type a command or search"}
-            <span style={{ width: u(1.5), height: u(18), background: C.focusRing, marginLeft: u(1) }} />
+            {query}
+            <span style={{ width: u(2), height: u(18), background: C.link }} />
+            {query ? null : "Type a command or search"}
           </span>
         </div>
         {query ? (
           <div style={{ padding: `0 ${u(16)} ${u(8)}` }}>
-            <div style={{ display: "inline-flex", gap: u(4), padding: u(3), borderRadius: u(8), background: C.search }}>
+            <div style={{ display: "inline-flex", gap: u(2), padding: u(4), borderRadius: u(10), background: C.search }}>
               {tabs.map(([label, count], i) => (
                 <span
                   key={label}
-                  style={{ display: "flex", alignItems: "center", gap: u(6), height: u(26), padding: `0 ${u(12)}`, borderRadius: u(6), background: i === 0 ? C.canvas : undefined, ...type("baseMedium"), color: i === 0 ? C.loud : C.fg }}
+                  style={{ display: "flex", alignItems: "center", gap: u(6), height: u(24), padding: `0 ${u(12)}`, borderRadius: u(6), background: i === 0 ? C.canvas : undefined, ...type(i === 0 ? "baseMedium" : "base"), color: i === 0 ? C.loud : C.fg }}
                 >
                   {label}
-                  <span style={{ fontWeight: 400, color: C.muted }}>{count}</span>
+                  <span style={{ ...type("small"), color: C.muted }}>{count}</span>
                 </span>
               ))}
             </div>
@@ -1217,10 +1420,11 @@ export function DesktopPalette({ state, top = 160 }: { state: AppState; top?: nu
 /**
  * One `AppState` scenario as the desktop app shows it: the Orchestrator
  * (`chat`), the Issues board (`tasks`), the Activity view (`activity`, which
- * the desktop keeps off the sidebar), or the Workspace view (`workspace`: the task panel in the
- * sidebar's place, the agent's terminal beside it), with the command palette
- * over it while `palette` is set. `contentOpacity` fades the contents (not
- * the surfaces) for the hero's loop.
+ * the desktop keeps off the sidebar), or the Workspace view (`workspace`: the
+ * task panel in the sidebar's place, the agent's terminal beside it, and the
+ * page's `split` pane beside that), with the command palette over it while
+ * `palette` is set. `contentOpacity` fades the contents (not the surfaces)
+ * for the hero's loop.
  */
 export function DesktopAppMockup({
   state,
@@ -1236,38 +1440,50 @@ export function DesktopAppMockup({
   label?: string
 }) {
   const view = state.activeView
-  const mainW = width - 280
-  if (view === "workspace" && state.focusedWorkspace) {
-    return (
-      <DesktopWindow
-        width={width}
-        height={height}
-        label={label}
-        tabs={windowTabs(state.project)}
-        leading={<WorkspacePanel state={state} workspace={state.focusedWorkspace} contentOpacity={contentOpacity} />}
-        overlay={<DesktopPalette state={state} />}
-      >
-        <DesktopTerminal state={state} lines={state.workspaceLines ?? []} width={mainW} height={height} topRule contentOpacity={contentOpacity} />
-      </DesktopWindow>
-    )
+  const workspace = view === "workspace" ? state.focusedWorkspace : undefined
+  const mainW = width - MAIN_X - EDGE
+  const mainH = height - PANE_TOP - EDGE
+  const split = state.split
+  const [main, side] = split ? splitRight(mainW, mainH) : [{ x: 0, y: 0, w: mainW, h: mainH }]
+  const session = (lines: ChatLine[]) => ({
+    header: <PaneHeader runner="Claude Code" />,
+    body: <DesktopTerminal state={state} lines={lines} width={main.w} height={main.h - PANE_HEADER_H} contentOpacity={contentOpacity} />,
+  })
+  const page = workspace
+    ? session(state.workspaceLines ?? [])
+    : view === "chat"
+      ? session(state.chatLines ?? [])
+      : view === "activity"
+        ? {
+            header: <PaneHeader icon={BoltIcon} title="Activity" details={<span style={{ ...type("xsmall"), color: C.muted }}>{state.project}</span>} />,
+            body: <DesktopActivity state={state} />,
+          }
+        : { header: <BoardHeader />, body: <DesktopBoard state={state} contentOpacity={contentOpacity} /> }
+  const panes: DesktopPane[] = [{ key: "page", rect: main, ...page }]
+  if (split && side) {
+    panes.push({
+      key: "split",
+      rect: side,
+      header: <PaneHeader icon={CommandLineIcon} title="Shell" />,
+      body: <DesktopShell lines={split.lines} contentOpacity={contentOpacity} />,
+    })
   }
-  const chat = view === "chat"
   return (
     <DesktopWindow
       width={width}
       height={height}
       label={label}
-      tabs={windowTabs(state.project)}
-      leading={<DesktopSidebar state={state} current={chat ? "orchestrator" : "issues"} contentOpacity={contentOpacity} />}
-      overlay={<DesktopPalette state={state} />}
+      titlebar={<TabBar tabs={windowTabs(state.project)} selected={0} />}
+      leading={
+        workspace ? (
+          <WorkspacePanel state={state} workspace={workspace} contentOpacity={contentOpacity} />
+        ) : (
+          <DesktopSidebar state={state} current={view === "chat" ? "orchestrator" : view === "activity" ? null : "issues"} contentOpacity={contentOpacity} />
+        )
+      }
+      overlay={<DesktopPalette state={state} windowHeight={height} />}
     >
-      {chat ? (
-        <DesktopTerminal state={state} lines={state.chatLines ?? []} width={mainW} height={height} contentOpacity={contentOpacity} />
-      ) : view === "activity" ? (
-        <DesktopActivity state={state} />
-      ) : (
-        <DesktopBoard state={state} contentOpacity={contentOpacity} />
-      )}
+      <DesktopPanes panes={panes} focused={split?.focused ? 1 : 0} />
     </DesktopWindow>
   )
 }

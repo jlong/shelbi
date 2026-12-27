@@ -1,16 +1,18 @@
+import Link from "next/link"
 import type { CSSProperties, ReactNode } from "react"
 import { ClientVariant } from "./ClientVariant"
 import {
-  DesktopAttachVignette,
   DesktopKanbanVignette,
   DesktopMachinesVignette,
+  DesktopPanesVignette,
+  DesktopRemoteVignette,
   DesktopReviewVignette,
   DesktopTaskFileVignette,
 } from "./desktop/DesktopVignettes"
 
 /**
  * The home page's closing features area: a Clerk-style masonry of bordered
- * cards, each pairing one of the six Shelbi features with a small UI vignette
+ * cards, each pairing one of the Shelbi features with a small UI vignette
  * built entirely from HTML/CSS primitives (no images). The masonry is CSS-only
  * — `columns-1 sm:columns-2 lg:columns-3` with `break-inside-avoid` on each
  * card — so the cards flow top-to-bottom in FEATURES order (the mobile
@@ -21,7 +23,7 @@ import {
  *
  * Most vignettes share the site's mockup design language (see
  * `KanbanMockup.tsx`): a compact macOS-Terminal frame — traffic-light dots, a
- * `shelbi · <view>` / `jlong@hub — <cmd>` title bar, and a `--tui-bg` canvas —
+ * `shelbi · <view>` / `you@hub — <cmd>` title bar, and a `--tui-bg` canvas —
  * wrapping a full-color slice of the real Shelbi TUI. Color comes from the same
  * theme-aware `--tui-*` ANSI palette the big mockups use, so the category
  * columns read blue / yellow / magenta / green (TO DO / IN PROGRESS / REVIEW /
@@ -31,14 +33,14 @@ import {
  * terminal chrome for a plain centered frame holding a single open-source mark
  * (see `OpenSourceVignette`). Details stay grounded in `crates/shelbi-tui` and
  * the CLI: the real board columns, the sidebar's `— Workspaces —` section with
- * `▾ hub` / `▾ devbox` groups and `⏵`/`·` badges, an attached session with a
- * `❯` prompt and the one-line `Ctrl+]` detach hint, the `⎇ shelbi/<id>` branch
+ * `▾ hub` / `▾ devbox` groups and `⏵`/`·` badges, a split's cyan divider,
+ * another machine's dashboard under `shelbi remote connect`, the `⎇ <branch>`
  * meta, real `shelbi` commands, and `tasks/*.md` + `workflows/*.yaml` paths.
  *
  * Motion is entirely CSS: the card lifts on hover (`hover:` on the `group`
  * card) and each vignette does one tasteful, feature-appropriate thing via
- * `group-hover:` — a card slides one column right, a worker's task types in, a
- * new line of agent output prints, the review panel's Approve button presses
+ * `group-hover:` — a shell's test run finishes, an agent's next line prints, a
+ * card slides one column right, an idle worker picks up a task, the review panel's Approve button presses
  * and the PR merges, the file cursor steps down, the open-source mark
  * brightens. Ambient
  * life (the working dot,
@@ -71,7 +73,6 @@ const TUI_SEL_BG = "var(--tui-sel-bg)" // selection / focus fill
 // `--tui-sel-fg` (text on the selection fill) is used directly as an arbitrary
 // Tailwind class (`text-[color:var(--tui-sel-fg)]`) in the review nav block.
 const TUI_RED = "var(--tui-light-red)" // Reject action (ANSI red)
-const TUI_TASK_BOX_BG = "var(--tui-task-box-bg)" // quiet callout block (kanban cards)
 const CHROME_BAR_BG = "var(--tui-chrome-bar-bg)"
 const CHROME_BAR_BORDER = "var(--tui-chrome-bar-border)"
 const CHROME_TITLE = "var(--tui-chrome-title)"
@@ -88,6 +89,8 @@ type Feature = {
   /** Desktop wording, where the TUI copy names the terminal. */
   desktopLabel?: string
   desktopBody?: string
+  /** The feature's docs page; the label links to it. */
+  href?: string
   /** Where the vignette sits relative to the copy — staggers the masonry. */
   place: "top" | "bottom"
 }
@@ -147,190 +150,278 @@ function MiniTerminal({
 // Each is a self-contained, decorative CSS mockup echoing a real Shelbi TUI
 // surface, in the shared terminal frame and full `--tui-*` color.
 
+/** The terminal's block cursor, blinking where the keyboard is. */
+function BlockCursor() {
+  return (
+    <span
+      className="inline-block h-[1.1em] w-[0.6em] translate-y-[0.15em] align-baseline motion-safe:animate-pulse"
+      style={{ background: TUI_FG }}
+    />
+  )
+}
+
+/** One line of a mini terminal; it clips rather than wraps. */
+function Line({ color = TUI_FG, className = "", children }: { color?: string; className?: string; children?: ReactNode }) {
+  return (
+    <div className={`h-[1.5em] overflow-hidden whitespace-pre ${className}`} style={{ color }}>
+      {children}
+    </div>
+  )
+}
+
+/** A line of agent output that prints on hover; its room is kept, so nothing moves. */
+const PRINTS = "opacity-0 transition-opacity duration-300 ease-out motion-safe:group-hover:opacity-100"
+
+/** A Claude Code tool call. */
+function Call({ name, args }: { name: string; args: string }) {
+  return (
+    <Line>
+      <span style={{ color: TUI_GREEN }}>⏺ </span>
+      <span className="font-semibold">{name}</span>({args})
+    </Line>
+  )
+}
+
 /**
- * Kanban TUI: a four-column board (TO DO / IN PROGRESS / REVIEW / DONE — the
- * real category labels, each in its `category_color()` accent) with a few task
- * cards, TO DO visibly the fullest. On hover the top TO DO card slides one
- * column right, the way a task is pulled into IN PROGRESS.
+ * Panes: a page split right in the TUI (`crates/shelbi-tui/src/panes`), an
+ * agent's session with a shell beside it. The TUI's panes have no headers: a
+ * divider separates them, cyan beside the pane with the keyboard. On hover the
+ * shell's test run prints its result.
  */
-function KanbanVignette() {
-  const columns = [
-    { label: "TO DO", color: TUI_BLUE, cards: ["API ratelimit", "Mobile nav", "Search paging"] },
-    { label: "IN PROGRESS", color: TUI_YELLOW, cards: ["Deploy staging"], branch: "shelbi/deploy-staging-env" },
-    { label: "REVIEW", color: TUI_MAGENTA, cards: ["OAuth flow"], branch: "shelbi/wire-up-oauth" },
-    { label: "DONE", color: TUI_GREEN, cards: ["Dark mode"] },
+function PanesVignette() {
+  return (
+    <MiniTerminal title="shelbi · alpha" bodyClassName="text-[9px]">
+      <div className="flex h-[136px]">
+        <div className="min-w-0 flex-1 p-[6px]">
+          <Line>
+            <span className="font-semibold">❯ Deploy staging</span>
+          </Line>
+          <Line />
+          <Call name="Edit" args="deploy.yml" />
+          <Line color={TUI_DARK_GRAY}>{"  ⎿ +18 -4"}</Line>
+          <Call name="Bash" args="migrate.sh" />
+          <Line color={TUI_DARK_GRAY}>{"  ⎿ 4 applied"}</Line>
+        </div>
+        <div className="w-px flex-none" style={{ background: TUI_CYAN }} />
+        <div className="min-w-0 flex-1 p-[6px]">
+          <Line>
+            <span style={{ color: TUI_CYAN }}>alpha</span> <span style={{ color: TUI_GREEN }}>❯</span> npm test
+          </Line>
+          <div className="grid">
+            <div className="transition-opacity duration-300 ease-out [grid-area:1/1] motion-safe:group-hover:opacity-0">
+              <Line color={TUI_DARK_GRAY}>running 48…</Line>
+              <Line>
+                <BlockCursor />
+              </Line>
+            </div>
+            <div className={`[grid-area:1/1] ${PRINTS}`}>
+              <Line color={TUI_GREEN}>✓ 48 passed</Line>
+              <Line>
+                <span style={{ color: TUI_CYAN }}>alpha</span> <span style={{ color: TUI_GREEN }}>❯</span> <BlockCursor />
+              </Line>
+            </div>
+          </div>
+        </div>
+      </div>
+    </MiniTerminal>
+  )
+}
+
+/**
+ * Remote sessions: `shelbi remote connect devbox` gives this terminal to the
+ * other machine's Shelbi, so the picture is that machine's own dashboard (its
+ * project, pages and workspaces beside its orchestrator) in a terminal titled
+ * with the command. On hover the orchestrator's next line prints.
+ */
+function RemoteVignette() {
+  const nav = [
+    { glyph: "💬", label: "Orchestrator" },
+    { glyph: "📋", label: "Issues" },
+    { glyph: "📖", label: "Documentation" },
+    { glyph: "🚀", label: "Changelog" },
   ]
   return (
-    <MiniTerminal title="shelbi · board">
-      <div className="flex gap-1.5 text-[9px] leading-tight">
+    <MiniTerminal title="shelbi remote connect devbox" bodyClassName="text-[9px]">
+      <div className="flex">
+        <div className="w-[44%] flex-none py-[6px]" style={{ borderRight: `1px solid ${TUI_DIVIDER}` }}>
+          <Line color={TUI_CYAN} className="mb-[4px] px-[7px] font-semibold">
+            api
+          </Line>
+          {nav.map((item, i) => (
+            <Line
+              key={item.label}
+              color={i === 0 ? "var(--tui-sel-fg)" : TUI_GRAY}
+              className={`mx-[3px] px-[4px] ${i === 0 ? "bg-[var(--tui-sel-bg)] font-semibold" : ""}`}
+            >
+              {item.glyph} {item.label}
+            </Line>
+          ))}
+          <Line color={TUI_DARK_GRAY} className="mt-[8px] px-[7px]">
+            — Workspaces —
+          </Line>
+          {["alpha", "bravo"].map((name) => (
+            <Line key={name} color={TUI_GRAY} className="flex gap-[1ch] px-[7px]">
+              <span className="motion-safe:animate-pulse" style={{ color: TUI_GREEN }}>
+                ⏵
+              </span>
+              {name}
+              <span className="ml-auto" style={{ color: TUI_DARK_GRAY }}>
+                Developer
+              </span>
+            </Line>
+          ))}
+        </div>
+        <div className="flex min-w-0 flex-1 flex-col justify-end p-[6px]">
+          <Line>
+            <span className="font-semibold">❯ How is it going?</span>
+          </Line>
+          <Line />
+          <Line>
+            <span style={{ color: TUI_GREEN }}>⏺ </span>Two agents are on it:
+          </Line>
+          <Line>{"  alpha: rate limits"}</Line>
+          <Line>{"  bravo: audit log"}</Line>
+          <Line color={TUI_GREEN} className={PRINTS}>
+            {"  ✓ alpha is ready"}
+          </Line>
+          <Line />
+          <Line>
+            <span style={{ color: TUI_CYAN }}>❯ </span>
+            <BlockCursor />
+          </Line>
+        </div>
+      </div>
+    </MiniTerminal>
+  )
+}
+
+/**
+ * Kanban TUI: the board (TO DO / IN PROGRESS / REVIEW, and DONE folded to a
+ * strip — the real category labels, each in its `category_color()` accent) with
+ * a few cards, TO DO visibly the fullest: a bold title over the workflow badge and,
+ * once dispatched, the branch. On hover the top TO DO card, selected, slides
+ * one column right, the way a task is pulled into IN PROGRESS.
+ */
+function KanbanVignette() {
+  const columns: { label: string; color: string; cards: { title: string; branch?: string }[] }[] = [
+    { label: "TO DO", color: TUI_BLUE, cards: [{ title: "API ratelimit" }, { title: "Mobile nav" }, { title: "Search paging" }] },
+    { label: "IN PROGRESS", color: TUI_YELLOW, cards: [{ title: "Deploy staging", branch: "you/deploy-staging" }] },
+    { label: "REVIEW", color: TUI_MAGENTA, cards: [{ title: "OAuth flow", branch: "you/oauth-flow" }] },
+  ]
+  return (
+    <MiniTerminal title="shelbi · issues" bodyClassName="p-[8px]">
+      <div className="flex gap-[6px] text-[8px] leading-tight">
         {columns.map((col, ci) => (
           <div key={col.label} className="min-w-0 flex-1">
-            <div
-              className="mb-1 truncate font-semibold uppercase tracking-tight"
-              style={{ color: col.color }}
-            >
-              {col.label} <span style={{ color: TUI_DARK_GRAY }}>{col.cards.length}</span>
+            <div className="truncate font-semibold tracking-tight" style={{ color: col.color }}>
+              {col.label} <span className="font-normal" style={{ color: TUI_DARK_GRAY }}>({col.cards.length})</span>
             </div>
-            <div className="flex flex-col gap-1">
-              {col.cards.map((title, i) => {
-                const sliding = ci === 0 && i === 0
+            <div className="flex flex-col gap-[8px]">
+              {col.cards.map((card, i) => {
+                const selected = ci === 0 && i === 0
                 return (
                   <div
-                    key={title}
-                    className={`overflow-hidden rounded-sm border px-1 py-1 ${
-                      sliding
-                        ? "relative z-10 transition-transform duration-300 ease-out motion-safe:group-hover:translate-x-full"
+                    key={card.title}
+                    className={`overflow-hidden ${
+                      selected
+                        ? "relative z-10 transition-transform duration-300 ease-out motion-safe:group-hover:translate-x-[calc(100%_+_6px)]"
                         : ""
                     }`}
-                    style={{ borderColor: TUI_DIVIDER, background: TUI_TASK_BOX_BG }}
+                    style={{ background: selected ? TUI_SEL_BG : undefined }}
                   >
-                    <div className="truncate" style={{ color: TUI_FG }}>
-                      {title}
+                    <div className="truncate font-semibold" style={{ color: selected ? "var(--tui-sel-fg)" : TUI_FG }}>
+                      {card.title}
                     </div>
-                    {col.branch && i === 0 && (
-                      <div className="truncate" style={{ color: TUI_DARK_GRAY }}>
-                        ⎇ {col.branch}
-                      </div>
-                    )}
+                    <div className="truncate" style={{ color: TUI_DARK_GRAY }}>
+                      <span className="px-[0.6em]" style={{ background: "var(--tui-workflow-badge-bg)", color: "var(--tui-workflow-badge-fg)" }}>
+                        app
+                      </span>
+                      {card.branch ? ` ⎇ ${card.branch}` : null}
+                    </div>
                   </div>
                 )
               })}
             </div>
           </div>
         ))}
+        <div className="w-[3ch] flex-none text-center font-semibold" style={{ color: TUI_GREEN }}>
+          {[..."DONE"].map((letter) => (
+            <div key={letter}>{letter}</div>
+          ))}
+          <div className="mt-[1.25em] font-normal" style={{ color: TUI_DARK_GRAY }}>
+            (6)
+          </div>
+        </div>
       </div>
     </MiniTerminal>
+  )
+}
+
+/** A sidebar workspace row: `⏵` and its agent while it works, `·` and `idle` while it doesn't. */
+function WorkspaceLine({ name, agent, className = "" }: { name: string; agent?: string; className?: string }) {
+  return (
+    <div className={`flex items-center gap-1.5 pl-2 ${className}`}>
+      {agent ? (
+        <span className="w-[1ch] motion-safe:animate-pulse" style={{ color: TUI_GREEN }}>
+          ⏵
+        </span>
+      ) : (
+        <span className="w-[1ch] text-center" style={{ color: TUI_DARK_GRAY }}>
+          ·
+        </span>
+      )}
+      <span style={{ color: TUI_GRAY }}>{name}</span>
+      <span className="ml-auto" style={{ color: TUI_DARK_GRAY }}>
+        {agent ?? "idle"}
+      </span>
+    </div>
   )
 }
 
 /**
  * Workers on any machine: the sidebar's `— Workspaces —` section with `▾ hub`
  * / `▾ devbox` groups, each holding workspace rows with the real `⏵` (working,
- * green) / `·` (idle) badge. The working worker's dot pulses; on hover its
- * current task types in beneath it.
+ * green) / `·` (idle) badge. A working worker's badge pulses; on hover bravo
+ * picks up a task, idle to Developer.
  */
 function MachinesVignette() {
-  const machines = [
-    {
-      name: "hub",
-      workspaces: [
-        { name: "alpha", agent: "Developer", working: true, task: "Deploy staging env" },
-        { name: "bravo", agent: "idle", working: false },
-      ],
-    },
-    {
-      name: "devbox",
-      workspaces: [{ name: "charlie", agent: "Reviewer", working: true }],
-    },
-  ]
+  const layer = "transition-opacity duration-300 ease-out [grid-area:1/1]"
   return (
     <MiniTerminal title="shelbi · workspaces">
       <div className="text-[11px] leading-tight">
         <div className="mb-1.5" style={{ color: TUI_DARK_GRAY }}>
           — Workspaces —
         </div>
-        <div className="flex flex-col gap-1.5">
-          {machines.map((m) => (
-            <div key={m.name}>
-              <div style={{ color: TUI_GRAY }}>▾ {m.name}</div>
-              {m.workspaces.map((w) => (
-                <div key={w.name}>
-                  <div className="flex items-center gap-1.5 pl-2">
-                    {w.working ? (
-                      <span className="motion-safe:animate-pulse" style={{ color: TUI_GREEN }}>
-                        ⏵
-                      </span>
-                    ) : (
-                      <span style={{ color: TUI_DARK_GRAY }}>·</span>
-                    )}
-                    <span style={{ color: w.working ? TUI_FG : TUI_GRAY }}>{w.name}</span>
-                    <span className="ml-auto" style={{ color: TUI_DARK_GRAY }}>
-                      {w.agent}
-                    </span>
-                  </div>
-                  {w.task && (
-                    <div
-                      className="max-h-0 overflow-hidden whitespace-nowrap pl-4 opacity-0 transition-all duration-300 ease-out motion-safe:group-hover:max-h-4 motion-safe:group-hover:opacity-100"
-                      style={{ color: TUI_DARK_GRAY }}
-                    >
-                      ⎿ {w.task}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          ))}
+        <div style={{ color: TUI_GRAY }}>▾ hub</div>
+        <WorkspaceLine name="alpha" agent="Developer" />
+        <div className="grid">
+          <WorkspaceLine name="bravo" className={`${layer} motion-safe:group-hover:opacity-0`} />
+          <WorkspaceLine name="bravo" agent="Developer" className={`${layer} opacity-0 motion-safe:group-hover:opacity-100`} />
         </div>
+        <div style={{ color: TUI_GRAY }}>▾ devbox</div>
+        <WorkspaceLine name="charlie" agent="Reviewer" />
+        <WorkspaceLine name="delta" />
       </div>
     </MiniTerminal>
   )
 }
 
 /**
- * Attach from anywhere: `shelbi attach <workspace>` wiring a plain terminal to
- * a worker's Shelbi session, rendered full-screen — a muted "attached" line, a
- * slice of the agent's live output, a `❯` prompt with a blinking block cursor,
- * and the one-line detach hint Shelbi renders along the bottom (`Ctrl+]`). On
- * hover a fresh line of agent output prints above the prompt.
- */
-function AttachVignette() {
-  return (
-    <MiniTerminal title="jlong@laptop — shelbi attach" bodyClassName="text-[10px] leading-relaxed">
-      <div className="p-2.5 pb-2">
-        <div className="overflow-hidden whitespace-nowrap" style={{ color: TUI_FG }}>
-          <span style={{ color: TUI_GREEN }}>❯ </span>shelbi attach alpha
-        </div>
-        <div className="overflow-hidden whitespace-nowrap" style={{ color: TUI_DARK_GRAY }}>
-          attached to alpha · Developer
-        </div>
-        <div className="overflow-hidden whitespace-nowrap" style={{ color: TUI_FG }}>
-          ● Deploy staging env
-        </div>
-        <div
-          className="max-h-0 overflow-hidden whitespace-nowrap opacity-0 transition-all duration-300 ease-out motion-safe:group-hover:max-h-4 motion-safe:group-hover:opacity-100"
-          style={{ color: TUI_GREEN }}
-        >
-          ✓ ran migrations · 12 files changed
-        </div>
-        <div className="overflow-hidden whitespace-nowrap" style={{ color: TUI_FG }}>
-          <span style={{ color: TUI_GREEN }}>❯ </span>
-          <span
-            className="ml-px inline-block h-[1.1em] w-[0.55em] translate-y-[0.15em] align-middle motion-safe:animate-pulse"
-            style={{ background: TUI_FG }}
-          />
-        </div>
-      </div>
-      {/* The one-line detach hint Shelbi renders along the bottom of an
-          attached session: a plain hint bar, not a multiplexer status bar. */}
-      <div
-        className="flex items-center gap-2 px-2 py-1 text-[9px]"
-        style={{ background: CHROME_BAR_BG, borderTop: `1px solid ${CHROME_BAR_BORDER}`, color: TUI_DARK_GRAY }}
-      >
-        <span className="font-semibold" style={{ color: TUI_GRAY }}>
-          alpha
-        </span>
-        <span className="ml-auto">Ctrl+] detach</span>
-      </div>
-    </MiniTerminal>
-  )
-}
-
-/**
- * Review flow: the left column of the real review window
- * (`crates/shelbi-tui/src/review_panel.rs`) — a square back button, the
- * `Ready for review` status (cyan) over the review worktree folder, the
- * view-switcher nav block (🤓 Reviewer active, 🔀 View Diff, ✍️ Edit
- * in Vim, 🌐 Open Browser), then the `— Actions —` group with green Approve /
- * red Reject. At rest Chat holds the nav selection (white on the selection
- * fill). On hover the selection moves to Approve, which fills green
- * (reverse-video, the panel's pressed-button look) and then flips to the yellow
- * `⠋ merging PR…` spinner state the panel shows while the gated PR merge runs —
- * only states the real panel has. Every animated layer is `motion-safe:` gated,
- * so `prefers-reduced-motion` gets the still resting panel.
+ * Review flow: the review panel that takes the sidebar's place
+ * (`crates/shelbi-tui/src/review_panel.rs`) — a square back button with the
+ * `Ready for review` status (cyan) beside it, the task, its worktree folder and
+ * branch, the views (🤓 Reviewer active, 🔀 View Diff, ✍️ Edit in Vim, 🌐 Open
+ * Browser), then green Approve and red Reject on one line. At rest Reviewer
+ * holds the nav selection (white on the selection fill). On hover the selection
+ * moves to Approve, which fills green (reverse-video, the panel's selected
+ * action) and then the line flips to the yellow `⠋ merging PR…` spinner the
+ * panel shows while the gated PR merge runs — only states the real panel has.
+ * Every animated layer is `motion-safe:` gated, so `prefers-reduced-motion` gets
+ * the still resting panel.
  */
 function ReviewVignette() {
-  // The view-switcher entries, in the real panel's order. Chat is the active
-  // (and initially selected) view; the rest are the other middle-pane views.
+  // The view-switcher entries, in the real panel's order. The reviewer's session
+  // is the active (and initially selected) view.
   const nav = [
     { glyph: "🤓", label: "Reviewer" },
     { glyph: "🔀", label: "View Diff" },
@@ -340,34 +431,38 @@ function ReviewVignette() {
   return (
     <MiniTerminal title="shelbi · review">
       <div className="text-[11px] leading-tight">
-        {/* Square back button — arrow only, no label. */}
-        <span
-          className="mb-2 inline-flex h-4 w-6 items-center justify-center rounded-[3px] text-[10px]"
-          style={{ background: TUI_SEL_BG, color: TUI_GRAY }}
-        >
-          ←
-        </span>
-        {/* Status + worktree folder (left-truncated). */}
-        <div className="font-semibold" style={{ color: TUI_CYAN }}>
-          Ready for review
+        <div className="mb-[10px] flex items-center gap-[2ch]">
+          {/* Square back button — arrow only, no label. */}
+          <span className="inline-flex h-[24px] w-[5ch] items-center justify-center" style={{ background: TUI_SEL_BG, color: TUI_GRAY }}>
+            ←
+          </span>
+          <span className="font-semibold" style={{ color: TUI_CYAN }}>
+            Ready for review
+          </span>
+        </div>
+        <div className="truncate font-semibold" style={{ color: "var(--tui-sel-fg)" }}>
+          Wire up OAuth
+        </div>
+        <div className="mt-1.5 truncate" style={{ color: TUI_GRAY }}>
+          📁 .../.shelbi/wt/review
         </div>
         <div className="mb-2 truncate" style={{ color: TUI_GRAY }}>
-          📂 …/wt/review
+          <span className="inline-block w-[2ch]">⎇</span> you/oauth-flow
         </div>
-        {/* View-switcher nav block: full-bleed selection fill on the active row,
-            mirroring the panel's edge-to-edge nav. */}
-        <div className="-mx-2.5 flex flex-col">
+        {/* View-switcher nav block: the selection fill on the active row, one
+            cell in from the panel's edges. */}
+        <div className="-mx-1.5 flex flex-col">
           {nav.map((item, i) => {
-            const isChat = i === 0
+            const active = i === 0
             return (
-              <div key={item.label} className="relative px-2.5 py-0.5">
-                {isChat && (
+              <div key={item.label} className="relative px-1.5 py-0.5">
+                {active && (
                   <span
                     className="absolute inset-0 transition-opacity duration-300 ease-out motion-safe:group-hover:opacity-0"
                     style={{ background: TUI_SEL_BG }}
                   />
                 )}
-                {isChat ? (
+                {active ? (
                   <span className="relative whitespace-nowrap font-semibold text-[color:var(--tui-sel-fg)] transition-colors duration-300 ease-out motion-safe:group-hover:text-[color:var(--tui-cyan)]">
                     {item.glyph} {item.label}
                   </span>
@@ -380,32 +475,27 @@ function ReviewVignette() {
             )
           })}
         </div>
-        {/* Actions. */}
-        <div className="mb-1 mt-2" style={{ color: TUI_DARK_GRAY }}>
-          — Actions —
-        </div>
-        {/* Approve: rest (flat green) → pressed (green reverse-video) → the
-            yellow "merging PR…" spinner, layered and crossfaded on hover. Each
-            overlay is opaque so it fully covers the beat beneath it. */}
-        <div className="relative">
-          <div className="whitespace-nowrap" style={{ background: TUI_BG, color: TUI_GREEN }}>
-            [ ✅ Approve ]
-          </div>
-          <div
-            className="absolute inset-0 whitespace-nowrap opacity-0 motion-safe:group-hover:[animation:reviewApprovePress_2.4s_ease-in-out_forwards]"
-            style={{ background: TUI_GREEN, color: TUI_BG }}
-          >
-            [ ✅ Approve ]
-          </div>
-          <div
-            className="absolute inset-0 whitespace-nowrap font-semibold opacity-0 motion-safe:group-hover:[animation:reviewMerging_2.4s_ease-in-out_forwards]"
+        {/* The actions, one line. Approve: rest (flat green) → selected (green
+            reverse-video) → the yellow "merging PR…" spinner in the whole
+            line's place, layered and crossfaded on hover. Each overlay is
+            opaque so it fully covers the beat beneath it. */}
+        <div className="relative mt-2.5 flex gap-[4ch] whitespace-nowrap">
+          <span className="relative" style={{ color: TUI_GREEN }}>
+            ✅ Approve
+            <span
+              className="absolute inset-0 font-semibold opacity-0 motion-safe:group-hover:[animation:reviewApprovePress_2.4s_ease-in-out_forwards]"
+              style={{ background: TUI_GREEN, color: TUI_BG }}
+            >
+              ✅ Approve
+            </span>
+          </span>
+          <span style={{ color: TUI_RED }}>❌ Reject</span>
+          <span
+            className="absolute inset-0 font-semibold opacity-0 motion-safe:group-hover:[animation:reviewMerging_2.4s_ease-in-out_forwards]"
             style={{ background: TUI_BG, color: TUI_YELLOW }}
           >
-            [ ⠋ merging PR… ]
-          </div>
-        </div>
-        <div className="whitespace-nowrap" style={{ color: TUI_RED }}>
-          [ ❌ Reject ]
+            ⠋ merging PR…
+          </span>
         </div>
       </div>
     </MiniTerminal>
@@ -430,7 +520,7 @@ function FileTreeVignette() {
     { text: "  └ app.yaml", dir: false },
   ]
   return (
-    <MiniTerminal title="jlong@hub — .shelbi">
+    <MiniTerminal title="you@hub — .shelbi">
       <div className="relative text-[11px]">
         <div
           className="absolute inset-x-0 rounded-[3px] transition-transform duration-300 ease-out motion-safe:group-hover:translate-y-[16px]"
@@ -481,28 +571,27 @@ function OpenSourceVignette() {
   )
 }
 
+// The section leads with the two headline features. "Attach from anywhere" had a
+// card of its own until they said the same: a worker's session from any page, and
+// from any machine. The rest are in the order that keeps two and three columns
+// about the same height.
 const FEATURES: Feature[] = [
   {
-    label: "Kanban TUI",
-    body: "Every task is a card on a board in your terminal, so status is on screen instead of in your head.",
-    vignette: <KanbanVignette />,
-    desktop: <DesktopKanbanVignette />,
-    desktopLabel: "Kanban board",
-    desktopBody: "Every task is a card on a board, so status is on screen instead of in your head.",
+    label: "Panes",
+    body: "Split any page right or down and put a shell, your editor, a coding CLI or another agent beside it. Each page keeps its own splits, and they come back still running after a restart.",
+    href: "/docs/concepts/panes",
+    vignette: <PanesVignette />,
+    desktop: <DesktopPanesVignette />,
     place: "top",
   },
   {
-    label: "Workers on any machine",
-    body: "Any box you can SSH into can take tasks. If it has git and an agent CLI, it's a worker.",
-    vignette: <MachinesVignette />,
-    desktop: <DesktopMachinesVignette />,
-    place: "bottom",
-  },
-  {
-    label: "Attach from anywhere",
-    body: "Every worker runs in its own Shelbi session. Attach from any terminal to watch an agent work or type to it directly. No terminal multiplexer required.",
-    vignette: <AttachVignette />,
-    desktop: <DesktopAttachVignette />,
+    label: "Remote sessions",
+    body: "Open a project on another machine over SSH and work in it from this terminal. Its agents keep running when the connection drops, and you land back where you were. Tailscale can find the machine for you.",
+    desktopBody:
+      "Connect to another machine over SSH and its projects open as tabs, as if they were here. Shells open there too and survive a dropped connection. The app can install Shelbi for you, and Tailscale can find the machine.",
+    href: "/docs/concepts/remote-sessions",
+    vignette: <RemoteVignette />,
+    desktop: <DesktopRemoteVignette />,
     place: "top",
   },
   {
@@ -518,6 +607,22 @@ const FEATURES: Feature[] = [
     vignette: <FileTreeVignette />,
     desktop: <DesktopTaskFileVignette />,
     place: "top",
+  },
+  {
+    label: "Kanban TUI",
+    body: "Every task is a card on a board in your terminal, so status is on screen instead of in your head.",
+    vignette: <KanbanVignette />,
+    desktop: <DesktopKanbanVignette />,
+    desktopLabel: "Kanban board",
+    desktopBody: "Every task is a card on a board, so status is on screen instead of in your head.",
+    place: "top",
+  },
+  {
+    label: "Workers on any machine",
+    body: "Any box you can SSH into can take tasks. If it has git and an agent CLI, it's a worker.",
+    vignette: <MachinesVignette />,
+    desktop: <DesktopMachinesVignette />,
+    place: "bottom",
   },
   {
     label: "Open source",
@@ -543,9 +648,18 @@ export function FeatureGrid() {
             // clients share renders once.
             const pick = (tui: ReactNode, desktop: ReactNode | undefined) =>
               desktop === undefined ? tui : <ClientVariant tui={tui} desktop={desktop} />
+            const label = pick(feature.label, feature.desktopLabel)
             const copy = (
               <>
-                <dt className="font-semibold text-fg">{pick(feature.label, feature.desktopLabel)}</dt>
+                <dt className="font-semibold text-fg">
+                  {feature.href ? (
+                    <Link href={feature.href} className="hover:underline">
+                      {label}
+                    </Link>
+                  ) : (
+                    label
+                  )}
+                </dt>
                 <dd className="mt-1 leading-relaxed text-gray-7">{pick(feature.body, feature.desktopBody)}</dd>
               </>
             )
