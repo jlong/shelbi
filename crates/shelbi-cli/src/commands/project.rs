@@ -2,6 +2,8 @@
 //!
 //! * `add` — run the same detected preflight, one-card confirmation, and
 //!   dashboard launch as initial onboarding.
+//! * `icon` — show, set or remove the image the project's tab shows in the
+//!   desktop app ([`super::project_icon`]).
 //! * `migrate-to-in-repo` — one-way migration of a project's config
 //!   from `~/.shelbi/projects/<name>.yaml` into
 //!   `<repo>/.shelbi/project.yaml` + `~/.shelbi/projects/<name>/local.yaml`.
@@ -21,6 +23,20 @@ pub enum ProjectCmd {
     /// onboarding. Writes `~/.shelbi/projects/<name>.yaml` after confirmation
     /// and launches the dashboard.
     Add,
+
+    /// Show, set or remove the project's icon: the image its tab shows in the
+    /// desktop app.
+    ///
+    /// With no subcommand, prints the icon. `set` takes any PNG, SVG, JPEG or
+    /// ICO file in the project's folder.
+    Icon {
+        /// The project. Defaults to the one resolved from `$SHELBI_PROJECT`
+        /// or by walking up from the current directory.
+        #[arg(long, short = 'p', value_name = "NAME", global = true)]
+        project: Option<String>,
+        #[command(subcommand)]
+        cmd: Option<super::project_icon::IconCmd>,
+    },
 
     /// Migrate an existing global-mode project into in-repo mode.
     ///
@@ -71,6 +87,9 @@ pub enum ProjectCmd {
 pub fn run(cli_project: Option<String>, cmd: ProjectCmd) -> Result<()> {
     match cmd {
         ProjectCmd::Add => super::wizard::run_one_project_and_launch(),
+        ProjectCmd::Icon { project, cmd } => {
+            super::project_icon::run(&super::require_project(project.or(cli_project))?, cmd)
+        }
         ProjectCmd::MigrateToInRepo {
             project,
             dry_run,

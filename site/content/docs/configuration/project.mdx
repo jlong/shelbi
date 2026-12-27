@@ -133,12 +133,13 @@ workspaces:
 | `git` | [Git](#git) | no | all defaults | Base branch, generated task branch prefix, and merge strategy for the review merge and Zen's auto-merge. |
 | `review` | [Review](#review) | no | all defaults | Review-interface behavior. Today just `diff_command`, which makes **View Diff** run a command of your own, such as a tool that reviews a revision range. |
 | `issue_tracker` | [IssueTracker](#issue_tracker) | no | `file_system` | Which backend the board lives in: `file_system` (local markdown, the default), `github` (issues in a repo) or `linear` (issues in a Linear team). See [GitHub Issues backend](/docs/concepts/github-issues) and [Linear](/docs/concepts/linear). |
+| `icon` | path, or `{ light, dark }` | no | none | The image the project's tab shows in the desktop app. See [icon](#icon). |
 | `releases` | [Releases](#releases) | no | none | What counts as a release on the [Changelog](/docs/concepts/changelog#releases-on-the-timeline) timeline: a git tag glob and an optional label. With none, the timeline shows no release markers. |
 | `nav` | list of views | no | `[orchestrator, issues, docs, changelog]` | The views the sidebar shows. See [nav](#nav). |
 | `nav_order` | list of views | no | the usual order | The order the sidebar draws its views in. See [nav](#nav). |
 | `session` | `{ raw_output_log }` | no | off | `raw_output_log: true` keeps a full raw output log of every session at `~/.shelbi/sessions/<id>/raw.log`. Opt-in, for debugging: the log is mostly repaint noise for full-screen agents and captures anything pasted into a session. |
 
-Settings ▸ Project edits `name`, `github_url`, `default_branch`,
+Settings ▸ Project edits `name`, `icon` (in the desktop app), `github_url`, `default_branch`,
 `default_workflow` and the two intervals in the desktop app and the TUI.
 Settings ▸ Issues connects, switches or disconnects the `issue_tracker`
 backend, saving only when you press Connect or Save (see
@@ -604,6 +605,52 @@ other than `{tag}` or `{version}`, never stops the project from loading: the
 Changelog page says what's wrong above its entries, and
 [`shelbi config lint`](/docs/cli/config) reports it as
 `PROJECT_RELEASES_INVALID`.
+
+## icon
+
+An image from the project's own folder, shown in its tab in the desktop app in
+place of the green dot. While an agent works, a small breathing dot sits on the
+icon's corner.
+
+```yaml
+icon: site/public/favicon.svg
+```
+
+One icon serves light and dark mode. To use a second one in dark mode, name
+both:
+
+```yaml
+icon:
+  light: site/public/icon.png
+  dark: site/public/icon-dark.png
+```
+
+Paths are relative to the project's folder (its machine's `work_dir`). Set them
+in the desktop app under Settings ▸ Project, or with
+[`shelbi project icon`](/docs/cli/project#icon). In [in-repo
+mode](/docs/concepts/config-modes) the key is in the committed file, so everyone
+who works on the project gets the icon.
+
+**What can be an icon.** A PNG, SVG, JPEG or ICO file of at most 5 MB and 4096
+pixels a side. Transparency is kept. An image that isn't square is cropped to
+its center, and an SVG by its `viewBox`. An ICO uses its best size. The file has
+to be inside the project's folder: a path or a link that leads out of it is
+refused. An SVG can't load other files or addresses.
+
+**When it changes.** Open tabs follow a new setting or an edited file within a
+second or two. A project on another machine uses that machine's copy of the file,
+checked about every 15 seconds, and keeps showing it while the connection is
+down. The other machine needs a version of Shelbi that knows about icons; until
+then the tab shows the dot.
+
+**When it can't be used.** The tab shows the dot, and Settings ▸ Project says
+why. [`shelbi config lint`](/docs/cli/config) reports a missing or unusable file
+as `PROJECT_ICON_UNUSABLE`, and a value it can't read as `PROJECT_ICON_INVALID`.
+Neither stops the project from loading.
+
+**On a new project** the orchestrator looks for a favicon, app icon or logo the
+first time it starts, sets it, and tells you which file it chose. Removing the
+icon writes `icon: none`, which tells the orchestrator not to look again.
 
 ## nav
 

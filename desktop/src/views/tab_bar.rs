@@ -132,6 +132,7 @@ use crate::elements::spinner;
 use crate::project_tabs::NEW_TAB;
 use crate::elements::window_drag;
 use crate::keys::tab_hotkey;
+use crate::project_icons::DrawnIcon;
 use crate::theme::motion::{self, SharedTrack};
 use crate::theme::style::{self, Anchor, Type, Typography, NAV_RADIUS};
 use crate::theme::Theme;
@@ -219,7 +220,7 @@ pub const CLOSING_LABEL: &str = "Closing…";
 /// The closing spinner's size, centered in the `×`'s box.
 const CLOSING_SPINNER: f32 = 14.0;
 
-/// A project tab's dot: green, breathing while it works (a tab's project is
+/// A project tab's dot, for one with no icon: green, breathing while it works (a tab's project is
 /// always loaded). The New tab has none: its `+` slot shows its `×`.
 pub fn indicator(working: bool) -> ProjectIndicator {
     project_indicator(true, working)
@@ -242,6 +243,8 @@ pub struct Tab {
     /// Its project is quitting: a spinner in the `×`'s slot, "Closing…"
     /// over its name.
     pub closing: bool,
+    /// Its project's icon, in the dot's place (`crate::project_icons`).
+    pub icon: Option<DrawnIcon>,
     /// A shell's tab, no project's: the terminal mark in its dot's place,
     /// Rename Tab alone in its context menu, no drag.
     pub shell: bool,
@@ -295,6 +298,7 @@ pub struct TabDrag {
     pub project: String,
     label: SharedString,
     working: bool,
+    icon: Option<DrawnIcon>,
 }
 
 /// The tab that follows the pointer during a drag: the tab as the selected
@@ -305,6 +309,7 @@ pub struct TabDrag {
 pub struct TabGhost {
     label: SharedString,
     indicator: ProjectIndicator,
+    icon: Option<DrawnIcon>,
     /// The dragged tab's width.
     tab_w: f32,
 }
@@ -314,7 +319,8 @@ impl Render for TabGhost {
         let theme = Theme::of(cx).opaque();
         let now = Instant::now();
         let Some(drag) = tab_tearoff::session(cx) else {
-            return tab_tearoff::ghost(self.label.clone(), self.indicator, 0.0, self.tab_w, &theme).into_any_element();
+            let icon = self.icon.as_ref();
+            return tab_tearoff::ghost(self.label.clone(), self.indicator, icon, 0.0, self.tab_w, &theme).into_any_element();
         };
         if drag.floats() {
             return div().into_any_element();
@@ -332,6 +338,7 @@ impl Render for TabGhost {
             .child(tab_tearoff::ghost(
                 self.label.clone(),
                 self.indicator,
+                self.icon.as_ref(),
                 drag.morph.at(now),
                 self.tab_w,
                 &theme,
@@ -1030,6 +1037,7 @@ fn render_tab<H: SidebarHost>(
         project: tab.name.clone(),
         label: tab.label.clone(),
         working: tab.working,
+        icon: tab.icon.clone(),
     };
     let host = cx.entity().downgrade();
     let layout = layout.clone();
@@ -1104,7 +1112,7 @@ fn render_tab<H: SidebarHost>(
             .items_center()
             .justify_center()
             .size(ICON_SIZE_MENU)
-            .child(project_menu::dot(SharedString::from(dot), indicator(tab.working), theme))
+            .child(project_menu::mark(SharedString::from(dot), indicator(tab.working), tab.icon.as_ref(), theme))
             .into_any_element()
     };
     let shell = tab.shell;
@@ -1175,9 +1183,9 @@ fn render_tab<H: SidebarHost>(
         // shell's stays put, and so does one being renamed (a drag in its
         // field selects text).
         .when(!shell && !editing, |d| d.on_drag(drag, move |drag: &TabDrag, offset, window, cx: &mut App| {
-            let (label, indicator) = (drag.label.clone(), indicator(drag.working));
+            let (label, indicator, icon) = (drag.label.clone(), indicator(drag.working), drag.icon.clone());
             let tab_w = layout.borrow().width(&drag.project);
-            let ghost = cx.new(|_| TabGhost { label, indicator, tab_w });
+            let ghost = cx.new(|_| TabGhost { label, indicator, icon, tab_w });
             {
                 let mut layout = layout.borrow_mut();
                 layout.grab_x = offset.x.as_f32();

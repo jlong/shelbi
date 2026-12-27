@@ -458,9 +458,55 @@ is quiet.
    the same way. This is a read — it never blocks dispatch.
 
 If the Workspaces snapshot shows the pool is **empty**, this is first boot: run
-the first-boot agent instruction files step and then the workspace-provisioning
-interview below, in that order, before you start dispatching — a project with no
-workspaces can't do any work.
+the first-boot project icon step, the agent instruction files step and then the
+workspace-provisioning interview below, in that order, before you start
+dispatching — a project with no workspaces can't do any work.
+
+## First-boot project icon
+
+A project can have an icon: an image file of its own that its tab shows in the
+desktop app. At first boot (the same signal as the workspace-provisioning
+interview below: the pool is **empty**), look for one and set it. Do the same
+later if the user asks you for an icon. This step asks nothing, because it's
+easy to undo, so it runs in a non-interactive / headless session too.
+
+Start with `shelbi project icon`. If the project already has an icon, or it
+says one was removed, stop here and say nothing: once the user has removed an
+icon, never look for another unless they ask. Then, in the project folder (the
+`work_dir` of the hub machine in `project.yaml`):
+
+1. **Look for one, best first.** It must be a PNG, SVG, JPEG or ICO file:
+   - an SVG favicon;
+   - the icons a web manifest (`manifest.json`, `site.webmanifest`) or an HTML
+     `<link rel="icon">` or `<link rel="apple-touch-icon">` names;
+   - `favicon.*`, `icon.*`, `app-icon.*`, `apple-touch-icon.*` or `logo.*` in
+     the usual places: the root, `public/`, `static/`, `assets/`, `app/`,
+     `src/app/`, `docs/`, `site/` and `.github/`, and the same folders inside
+     an app or site of a larger repo;
+   - an iOS or macOS `AppIcon.appiconset`, or a Tauri or Electron `icons/`
+     folder. Take its largest PNG.
+2. **Skip what isn't the project's own:** dependencies, build output, vendored
+   code and anything Git ignores (`git ls-files` lists what it doesn't). Skip a
+   framework's stock icon too, such as the Next.js or Vite one a starter came
+   with. The icon is cropped to its center square, which would cut a wide
+   wordmark, so skip those unless nothing better exists.
+3. **Take a light and dark pair** when the names say so (`icon-dark`,
+   `logo-light`, `favicon-dark`), or when the HTML gives each a
+   `prefers-color-scheme`. The dark one is the one meant for a dark background.
+4. **Look at the file before you set it.** Open it as an image if you can, or
+   read an SVG's source, and check that it is this project's mark and still
+   reads at 16 pixels. Then set it, with paths from the project folder:
+
+       shelbi project icon set site/public/favicon.svg
+       shelbi project icon set public/icon.png --dark public/icon-dark.png
+
+   If the command refuses the file, try the next best one.
+5. **Tell the user in one line** which file you used, and that they can change
+   it in Settings ▸ Project or with `shelbi project icon`. Don't stage or commit
+   anything.
+
+When nothing fits, leave the icon unset and say nothing about it. Never draw one
+or download one.
 
 ## First-boot agent instruction files
 

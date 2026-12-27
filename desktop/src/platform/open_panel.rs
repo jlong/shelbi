@@ -5,6 +5,9 @@
 //! chooser) and `C:\Program Files` on Windows (the common Open dialog;
 //! `platform::os::BROWSE_START`).
 //!
+//! Settings ▸ Project chooses a project's icon with it too, starting in the
+//! project's folder and taking only images ([`Kind::Icon`]).
+//!
 //! It chooses files only. An `.app` is a package, which the panel treats as
 //! a file, so apps and executables are both choosable; what a pick becomes
 //! is the shared model's call (`shelbi_state::tools::choice_from_path`).
@@ -12,17 +15,27 @@
 use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
+use shelbi_app::project_icon::EXTENSIONS;
+
+/// What a panel lets the user choose.
+#[derive(Debug, Clone, Copy)]
+pub enum Kind {
+    /// An app or a program: any file.
+    Program,
+    /// A project's icon: the image formats one can be in.
+    Icon,
+}
 
 /// Show the panel in `start`, titled with `message`; the receiver gets the
 /// chosen file, or `None` when the user cancels. Call on the main thread.
 #[cfg(target_os = "macos")]
-pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<PathBuf>> {
+pub fn choose_file(start: &Path, message: &str, kind: Kind) -> oneshot::Receiver<Option<PathBuf>> {
     use std::cell::Cell;
 
     use block2::RcBlock;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel};
-    use objc2_foundation::{NSString, NSURL};
+    use objc2_foundation::{NSArray, NSString, NSURL};
 
     let (tx, rx) = oneshot::channel();
     let Some(mtm) = MainThreadMarker::new() else {
@@ -37,6 +50,12 @@ pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<Path
     panel.setResolvesAliases(true);
     panel.setDirectoryURL(NSURL::from_directory_path(start).as_deref());
     panel.setMessage(Some(&NSString::from_str(message)));
+    if let Kind::Icon = kind {
+        let types: Vec<_> = EXTENSIONS.iter().map(|ext| NSString::from_str(ext)).collect();
+        // Its replacement takes types from a framework of its own.
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&types)));
+    }
     panel.setPrompt(Some(&NSString::from_str("Choose")));
     let tx = Cell::new(Some(tx));
     let handler = RcBlock::new({
@@ -60,13 +79,13 @@ pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<Path
 /// is no portal (which is logged). The request runs on a thread of its own:
 /// the portal answers when the user does.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<PathBuf>> {
+pub fn choose_file(start: &Path, message: &str, kind: Kind) -> oneshot::Receiver<Option<PathBuf>> {
     let (tx, rx) = oneshot::channel();
     let (start, message) = (start.to_path_buf(), message.to_string());
     let spawned = std::thread::Builder::new()
         .name("shelbi-desktop-file-chooser".into())
         .spawn(move || {
-            let picked = futures::executor::block_on(portal_choose_file(&start, &message));
+            let picked = futures::executor::block_on(portal_choose_file(&start, &message, kind));
             let _ = tx.send(picked.unwrap_or_else(|e| {
                 tracing::warn!(%e, "the file chooser portal didn't answer");
                 None
@@ -79,14 +98,18 @@ pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<Path
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn portal_choose_file(start: &Path, message: &str) -> Result<Option<PathBuf>, ashpd::Error> {
-    use ashpd::desktop::file_chooser::OpenFileRequest;
+async fn portal_choose_file(start: &Path, message: &str, kind: Kind) -> Result<Option<PathBuf>, ashpd::Error> {
+    use ashpd::desktop::file_chooser::{FileFilter, OpenFileRequest};
+    let icons = EXTENSIONS.iter().fold(FileFilter::new("Images"), |filter, ext| {
+        filter.glob(&format!("*.{ext}")).glob(&format!("*.{}", ext.to_uppercase()))
+    });
     let request = OpenFileRequest::default()
         .title(message)
         .accept_label("Choose")
         .modal(true)
         .multiple(false)
         .directory(false)
+        .filters(matches!(kind, Kind::Icon).then_some(icons))
         .current_folder(start)?
         .send()
         .await?;
@@ -99,17 +122,17 @@ async fn portal_choose_file(start: &Path, message: &str) -> Result<Option<PathBu
 }
 
 /// Show the common Open dialog (`GetOpenFileNameW`) in `start`, titled with
-/// `message` and listing programs first; the receiver gets the chosen file,
+/// `message` and listing what `kind` names first; the receiver gets the chosen file,
 /// or `None` when the user cancels. The dialog is modal to nothing and runs
 /// on a thread of its own, so the app keeps drawing while it is up.
 #[cfg(windows)]
-pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<PathBuf>> {
+pub fn choose_file(start: &Path, message: &str, kind: Kind) -> oneshot::Receiver<Option<PathBuf>> {
     let (tx, rx) = oneshot::channel();
     let (start, message) = (start.to_path_buf(), message.to_string());
     let spawned = std::thread::Builder::new()
         .name("shelbi-desktop-file-chooser".into())
         .spawn(move || {
-            let _ = tx.send(open_file_dialog(&start, &message));
+            let _ = tx.send(open_file_dialog(&start, &message, kind));
         });
     if let Err(e) = spawned {
         tracing::warn!(%e, "couldn't start the file chooser");
@@ -118,7 +141,7 @@ pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<Path
 }
 
 #[cfg(windows)]
-fn open_file_dialog(start: &Path, message: &str) -> Option<PathBuf> {
+fn open_file_dialog(start: &Path, message: &str, kind: Kind) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -129,7 +152,11 @@ fn open_file_dialog(start: &Path, message: &str) -> Option<PathBuf> {
     let title = wide(std::ffi::OsStr::new(message));
     // Pairs of label and pattern, each NUL-ended, the list ended by a second
     // NUL.
-    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let filter = match kind {
+        Kind::Program => "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0".to_string(),
+        Kind::Icon => format!("Images\0*.{}\0\0", EXTENSIONS.join(";*.")),
+    };
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let mut file = vec![0u16; 32 * 1024];
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;

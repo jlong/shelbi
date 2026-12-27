@@ -31,6 +31,7 @@ pub mod open;
 pub mod orchestrate;
 pub mod orchestrator;
 pub mod project;
+pub mod project_icon;
 pub mod question;
 pub mod quit;
 pub mod reload;
@@ -606,6 +607,7 @@ pub(crate) mod test_support {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         };

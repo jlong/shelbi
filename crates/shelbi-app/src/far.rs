@@ -139,6 +139,9 @@ pub enum Request {
     /// A piece of a file the project's changelog or docs refer to: an image,
     /// or a changelog attachment ([`crate::far_files`]).
     File(crate::far_files::FileRequest),
+    /// What Settings asks about the project's icon ([`crate::project_icon`]):
+    /// the images there to choose from, and whether one can be it.
+    Icon(crate::project_icon::IconRequest),
 }
 
 /// The far daemon's answer to a [`Request`].
@@ -167,6 +170,7 @@ pub enum Reply {
     Changelog(crate::changelog_storage::StorageReply),
     Switch(crate::orchestrator_switch::SwitchReply),
     File(crate::far_files::FileReply),
+    Icon(crate::project_icon::IconReply),
 }
 
 /// The far paths a path Cmd+clicked in a far terminal may name: as

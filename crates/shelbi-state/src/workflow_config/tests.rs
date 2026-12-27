@@ -1471,6 +1471,7 @@ fn the_properties_save_to_the_project_yaml_keeping_its_comments() {
 
     let edited = cfg
         .set_properties(Properties {
+            icon: None,
             label: Some("Workflow Config".into()),
             github_url: Some("git@github.com:a/wfc.git".into()),
             default_branch: "trunk".into(),

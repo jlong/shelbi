@@ -2465,7 +2465,38 @@ After green, run `shelbi zen pr-merge <pr-number> --match-head-commit <head_sha>
         // It runs before the workspace interview, and the bootstrap pointer
         // names both steps in that order.
         assert!(start < t.find("## First-boot workspace provisioning").unwrap());
-        assert!(t.contains("run\nthe first-boot agent instruction files step and then the workspace-provisioning\ninterview below, in that order"));
+        assert!(t.contains("run\nthe first-boot project icon step, the agent instruction files step and then the\nworkspace-provisioning interview below, in that order"));
+    }
+
+    /// First boot looks for the project's icon and sets it with the CLI, before
+    /// the steps that ask, and never again once the user removed one.
+    #[test]
+    fn orchestrator_template_first_boot_looks_for_the_projects_icon() {
+        let t = DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let start = t.find("## First-boot project icon").unwrap();
+        let end = t.find("## First-boot agent instruction files").unwrap();
+        let section = &t[start..end];
+        for needle in [
+            "headless session too",
+            "Start with `shelbi project icon`",
+            "never look for another unless they ask",
+            "an SVG favicon",
+            "web manifest",
+            "`<link rel=\"icon\">`",
+            "`app-icon.*`",
+            "`.github/`",
+            "`AppIcon.appiconset`",
+            "anything Git ignores",
+            "wide\n   wordmark",
+            "`prefers-color-scheme`",
+            "**Look at the file before you set it.**",
+            "shelbi project icon set public/icon.png --dark public/icon-dark.png",
+            "**Tell the user in one line**",
+            "leave the icon unset and say nothing",
+            "Never draw one\nor download one",
+        ] {
+            assert!(section.contains(needle), "icon section lacks {needle:?}");
+        }
     }
 
     /// Phase 5 (review-workspaces §8/§9/§15/§16): the orchestrator prompt must

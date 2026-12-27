@@ -39,7 +39,7 @@ pub const IMAGE_HEAD_ROWS: u16 = 2;
 pub const ONION_OPACITY: f32 = 0.5;
 
 /// The first line of a Git LFS pointer, which stands in for a file.
-const LFS_POINTER: &str = "version https://git-lfs.github.com/spec/";
+pub(crate) const LFS_POINTER: &str = "version https://git-lfs.github.com/spec/";
 
 /// How a changed image shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,7 +88,7 @@ impl ImageFormat {
         }
     }
 
-    fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
+    pub(crate) fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
         match bytes {
             [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some(ImageFormat::Png),
             [0xff, 0xd8, 0xff, ..] => Some(ImageFormat::Jpeg),
@@ -255,7 +255,7 @@ pub(super) fn too_large(size: usize) -> String {
 }
 
 /// A picture's size in pixels, from its header.
-fn dimensions(format: ImageFormat, b: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn dimensions(format: ImageFormat, b: &[u8]) -> Option<(u32, u32)> {
     let be16 = |at: usize| Some(u32::from(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?)));
     let le16 = |at: usize| Some(u32::from(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?)));
     let be32 = |at: usize| Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?));

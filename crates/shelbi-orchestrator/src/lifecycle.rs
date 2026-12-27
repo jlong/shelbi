@@ -539,6 +539,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: GitConfig {
                 base_branch: base_branch.map(String::from),
                 branch_prefix: Some("shelbi".into()),

@@ -1,6 +1,6 @@
 //! The project YAML's own settings, as Settings ▸ Project edits them: the
-//! human label (`name:`), the repository (`github_url:`), the default branch,
-//! where the repository is hosted (`git.host:`) and the two poll intervals.
+//! human label (`name:`), the icon (`icon:`), the repository (`github_url:`),
+//! the default branch, where the repository is hosted (`git.host:`) and the two poll intervals.
 //!
 //! The values travel inside [`WorkflowConfig`](crate::workflow_config::WorkflowConfig),
 //! which already reads and writes the project YAML (`default_workflow:`,
@@ -30,11 +30,14 @@
 //!   `display_name:`, so the file ends on the current spelling.
 //! - An empty label or repository removes the key: the label falls back to
 //!   the id.
+//! - Removing the icon writes `icon: none`, not no key: the orchestrator looks
+//!   for an icon in a project that never had one, and must not bring back one
+//!   the user took away ([`shelbi_core::icon`]).
 //! - Only keys whose value changed are written, so a project that leans on a
 //!   default (no `workspace_poll_interval_secs:`) doesn't grow the key when
 //!   something else is saved.
 
-use shelbi_core::{GitHost, IssueTrackerBackend, IssueTrackerConfig};
+use shelbi_core::{GitHost, IconSetting, IssueTrackerBackend, IssueTrackerConfig};
 use yaml_serde::{Mapping, Value};
 
 /// The default `default_branch:` ([`shelbi_core::Project`]'s).
@@ -58,6 +61,8 @@ pub const MAX_RECONCILE_SECS: u64 = 86_400;
 pub struct Properties {
     /// `name:` (or the legacy `display_name:`); `None` shows the id.
     pub label: Option<String>,
+    /// `icon:`; `None` when it was never set, or isn't an icon.
+    pub icon: Option<IconSetting>,
     /// `github_url:`.
     pub github_url: Option<String>,
     pub default_branch: String,
@@ -72,6 +77,7 @@ impl Default for Properties {
     fn default() -> Self {
         Properties {
             label: None,
+            icon: None,
             github_url: None,
             default_branch: DEFAULT_BRANCH.into(),
             git_host: None,
@@ -137,6 +143,7 @@ pub fn read(shared: &Value, local: Option<&Value>) -> Properties {
     let secs = |key: &str, default: u64| shared.get(key).and_then(Value::as_u64).unwrap_or(default);
     Properties {
         label: text("display_name").or_else(|| text("name")),
+        icon: shared.get("icon").and_then(|v| yaml_serde::from_value(v.clone()).ok()),
         github_url: text("github_url"),
         default_branch: text("default_branch").unwrap_or_else(|| DEFAULT_BRANCH.into()),
         git_host: git_host(shared).or_else(|| git_host(local?)),
@@ -266,6 +273,11 @@ pub fn apply(shared: &mut Mapping, before: &Properties, after: &Properties) -> b
         set(shared, "name", after.label.clone().map(Value::from));
         shared_changed = true;
     }
+    if before.icon != after.icon {
+        // Its own paths and nothing else: it always writes.
+        set(shared, "icon", after.icon.as_ref().and_then(|icon| yaml_serde::to_value(icon).ok()));
+        shared_changed = true;
+    }
     if before.github_url != after.github_url {
         set(shared, "github_url", after.github_url.clone().map(Value::from));
         shared_changed = true;
@@ -385,6 +397,7 @@ mod tests {
         assert!(check(&Properties::default()).is_empty());
         let bad = Properties {
             label: Some("a\nb".into()),
+            icon: None,
             github_url: Some("git@x .git".into()),
             default_branch: "feature..x".into(),
             git_host: None,
@@ -429,6 +442,23 @@ mod tests {
             yaml("editor: vim\nname: New\n"),
             "display_name gives way to name; editor: is left alone"
         );
+
+        // An icon is written as it's spelled by hand, and removing one says so.
+        use shelbi_core::{IconSetting, ProjectIcon};
+        let pair = ProjectIcon { light: "a.png".into(), dark: Some("b.png".into()) };
+        let mut shared = yaml("editor: vim\n").as_mapping().unwrap().clone();
+        let mut now = read(&Value::Mapping(shared.clone()), None);
+        for (icon, written) in [
+            (IconSetting::Icon(ProjectIcon::new("a.png")), "editor: vim\nicon: a.png\n"),
+            (IconSetting::Icon(pair), "editor: vim\nicon:\n  light: a.png\n  dark: b.png\n"),
+            (IconSetting::Removed, "editor: vim\nicon: none\n"),
+        ] {
+            let after = Properties { icon: Some(icon), ..now.clone() };
+            assert!(apply(&mut shared, &now, &after));
+            assert_eq!(Value::Mapping(shared.clone()), yaml(written));
+            now = read(&Value::Mapping(shared.clone()), None);
+            assert_eq!(now, after);
+        }
 
         // The host goes in the `git:` block beside its other keys, and
         // automatic removes it (and a block left empty).

@@ -199,6 +199,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         }

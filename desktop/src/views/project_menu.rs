@@ -12,10 +12,11 @@
 //! isn't loaded. The dot never marks the current project: that one wears
 //! the check ([`ProjectEntry::current`]).
 
-use gpui::{div, prelude::*, px, Animation, AnimationExt, AnyElement, Div, ElementId, Hsla, SharedString, Stateful};
+use gpui::{div, img, prelude::*, px, Animation, AnimationExt, AnyElement, Div, ElementId, Hsla, SharedString, Stateful};
 use shelbi_app::overlay::palette::{ProjectEntry, ProjectIndicator};
 
 use crate::assets::{heroicon, icons, Icon, ICON_SIZE_MENU};
+use crate::project_icons::{self, DrawnIcon};
 use crate::theme::motion::fill_layer;
 use crate::theme::style::{Type, Typography};
 use crate::theme::Theme;
@@ -57,6 +58,51 @@ pub fn dot(id: impl Into<ElementId>, indicator: ProjectIndicator, theme: &Theme)
         move |d, t| d.text_color(pulse_color(&theme, t)),
     )
     .into_any_element()
+}
+
+/// What marks a project's tab: its icon, or its [`dot`] when it has none.
+/// While it works, a small dot breathes on the icon's corner, in room cut from
+/// the icon. The same 16pt box either way. Its parts are `{id}-icon` and
+/// `{id}-badge`.
+pub fn mark(id: impl Into<SharedString>, indicator: ProjectIndicator, icon: Option<&DrawnIcon>, theme: &Theme) -> AnyElement {
+    let id: SharedString = id.into();
+    let Some(icon) = icon else {
+        return dot(id, indicator, theme);
+    };
+    let working = indicator.pulses();
+    let image = if working { &icon.notched } else { &icon.whole };
+    let side = project_icons::TAB_SIDE;
+    let badge = side * project_icons::BADGE_SIDE;
+    let at = side * project_icons::BADGE_CENTER - badge / 2.0;
+    let theme = *theme;
+    let part = |name: &str| {
+        let part = format!("{id}-{name}");
+        move || part
+    };
+    div()
+        .debug_selector(part("icon"))
+        .relative()
+        .flex_none()
+        .size(px(side))
+        .child(img(image.clone()).size(px(side)))
+        .when(working, |d| {
+            d.child(
+                div()
+                    .debug_selector(part("badge"))
+                    .absolute()
+                    .left(px(at))
+                    .top(px(at))
+                    .size(px(badge))
+                    .rounded_full()
+                    .bg(theme.icon_green)
+                    .with_animation(
+                        id.clone(),
+                        Animation::new(shelbi_app::theme::PROJECT_PULSE_PERIOD).repeat(),
+                        move |d, t| d.bg(pulse_color(&theme, t)),
+                    ),
+            )
+        })
+        .into_any_element()
 }
 
 /// The working dot's color `t` (0..1) of the way through its animation.

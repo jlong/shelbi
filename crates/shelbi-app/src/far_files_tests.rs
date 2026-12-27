@@ -399,3 +399,38 @@ fn a_copy_is_marked_as_downloaded() {
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }
 }
+
+/// Set `icon:` in the project's settings, and its folder to `folder`.
+fn set_icon(folder: &Path, yaml: &str) {
+    let path = shelbi_state::projects_dir().unwrap().join(format!("{P}.yaml"));
+    let text = fs::read_to_string(&path).unwrap();
+    let kept = text.split("icon:").next().unwrap().replace("work_dir: /tmp\n", &format!("work_dir: '{}'\n", folder.display()));
+    fs::write(&path, format!("{kept}icon:{yaml}\n")).unwrap();
+}
+
+#[test]
+fn a_projects_icon_is_what_its_own_settings_name() {
+    let (home, _) = far("ff-icon");
+    let icon = |dark| fetch(&FileRef::ProjectIcon { dark }, &no_docs);
+    let folder = home.root.join("checkout");
+    let set_icon = |yaml| set_icon(&folder, yaml);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.png"), b"light").unwrap();
+    fs::write(folder.join("b.png"), b"dark").unwrap();
+
+    assert_eq!(icon(false), Err(FileRefusal::NotReferred), "none is set");
+    set_icon(" a.png");
+    assert_eq!(icon(false).unwrap(), b"light");
+    assert_eq!(icon(true), Err(FileRefusal::NotReferred), "no dark one: the window shows the light one");
+    set_icon("\n  light: a.png\n  dark: b.png");
+    assert_eq!((icon(false).unwrap(), icon(true).unwrap()), (b"light".to_vec(), b"dark".to_vec()));
+    set_icon(" none");
+    assert_eq!(icon(false), Err(FileRefusal::NotReferred), "it was removed");
+
+    // Its settings can't name a file elsewhere either.
+    fs::write(folder.join("../out.png"), b"secret").unwrap();
+    set_icon(" ../out.png");
+    assert_eq!(icon(false), Err(FileRefusal::Outside));
+    set_icon(" gone.png");
+    assert_eq!(icon(false), Err(FileRefusal::Missing));
+}

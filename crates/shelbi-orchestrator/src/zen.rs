@@ -3489,6 +3489,7 @@ esac
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             // The stub `gh` stands in for GitHub; the origin is a path.
             git: GitConfig {
                 host: Some(shelbi_core::GitHost::Github),
@@ -13195,6 +13196,7 @@ mod probe_tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         }

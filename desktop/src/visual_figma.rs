@@ -4219,8 +4219,9 @@ impl Run {
 
     /// Settings ▸ Project (`settings-redesign-c08`) on the Settings
     /// scaffold: the fixture project's YAML as the page first draws it
-    /// (`settings-project`), then a refused interval's error line, a
-    /// failed write's callout and the header's ⋯ menu open
+    /// (`settings-project`) and with icons (`settings-project-icons`,
+    /// `state-project-icon-missing`, `state-settings-narrow-project-icons`),
+    /// then a refused interval's error line, a failed write's callout and the header's ⋯ menu open
     /// (`state-project-errors`), and a code host that can't be used
     /// (`state-project-code-host`).
     fn settings_project(&mut self) {
@@ -4228,13 +4229,16 @@ impl Run {
         use shelbi_app::settings::orchestrator::SaveStatus;
         use shelbi_app::settings::properties::Text;
         use shelbi_state::git_host::{Capabilities, Cause, Problem};
-        let open = |run: &mut Self| {
-            let handle = run.open();
+        let show = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
             handle
                 .update(&mut run.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Properties, window, cx))
                 .unwrap();
             run.settle(handle);
             handle
+        };
+        let open = |run: &mut Self| {
+            let handle = run.open();
+            show(run, handle)
         };
         let page = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
             handle
@@ -4254,6 +4258,49 @@ impl Run {
         let loaded = page(self, handle).read_with(&self.cx, |p, _| p.form().editable());
         self.expect("settings-project: the project's YAML reads", loaded);
         self.save(handle, "settings-project");
+
+        // Its icons (`project-icons`): one for each mode, then one for both and
+        // a dark one whose file has gone.
+        let screens = [
+            ("settings-project-icons", false, false),
+            ("state-project-icon-missing", true, false),
+            ("state-settings-narrow-project-icons", false, true),
+        ];
+        for (screen, gone, narrow) in screens {
+            let handle = if narrow {
+                let root = self.root();
+                let sized = size(px(SETTINGS_NARROW_W), px(self.height as f32));
+                let handle = self.cx.open_offscreen_window(sized, root).expect("open the offscreen window");
+                show(self, handle)
+            } else {
+                open(self)
+            };
+            code_host(self, handle, Capabilities::Github);
+            let properties = page(self, handle);
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    let logo = |color: &str| {
+                        format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M16 2 30 28H2z' fill='{color}'/></svg>")
+                    };
+                    let (light, dark) = (logo("#18181b"), logo("#fafafa"));
+                    let key = properties.update(cx, |p, cx| {
+                        p.offscreen_icons("site/public/images/icon.svg", "site/public/images/icon-dark.svg", cx)
+                    });
+                    let dark = (!gone).then_some(dark.as_bytes());
+                    crate::project_icons::stage(&key, Some(light.as_bytes()), dark, window.scale_factor(), cx);
+                    if gone {
+                        crate::project_icons::stage_problem(&key, true, "The file is missing.", cx);
+                    }
+                })
+                .unwrap();
+            if narrow {
+                self.settle(handle);
+                self.write_capture_at(handle.into(), screen, SETTINGS_NARROW_W as u32);
+                self.cx.update_window(handle.into(), |_, window, _| window.remove_window()).unwrap();
+            } else {
+                self.save(handle, screen);
+            }
+        }
 
         let handle = open(self);
         let problem = Problem { cause: Cause::NotSignedIn, folder: "/work/my-project".into(), on_github: true };

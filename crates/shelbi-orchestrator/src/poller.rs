@@ -10058,6 +10058,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
         }
     }
 

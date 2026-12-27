@@ -2126,7 +2126,7 @@ impl SettingsView {
             ToolSetting::Editor => "Choose an editor: an app, or a program to run in a pane.",
             ToolSetting::DiffTool => "Choose a diff tool: an app, or a program to run in a pane.",
         };
-        let picked = crate::platform::open_panel::choose_file(Path::new(crate::platform::os::BROWSE_START), message);
+        let picked = crate::platform::open_panel::choose_file(Path::new(crate::platform::os::BROWSE_START), message, crate::platform::open_panel::Kind::Program);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Some(path)) = picked.await else {
                 return;

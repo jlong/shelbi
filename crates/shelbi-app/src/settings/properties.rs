@@ -9,6 +9,9 @@
 //!  Details
 //!    Name                                         [ Shelbi                ]
 //!    Renaming keeps the project's ID.
+//!    Icon                 [▣] site/public/favicon.svg  [Choose…] [Remove]
+//!    Shows on the project's tab.
+//!    Dark icon            [▣] Same as Icon             [Choose…]
 //!    Repository                                   [ git@github.com:jlong… ]
 //!    Default branch                               [ main                  ]
 //!    Where workspace branches start, unless a workflow sets its own.
@@ -25,6 +28,8 @@
 //!    Check GitHub for merged pull requests every              [ 900   sec ]
 //!    0 turns it off.
 //! ```
+//!
+//! The icons are the desktop's, which is where a project's tab is.
 //!
 //! The desktop draws both groups as sections. The TUI keeps Polling under
 //! an Advanced disclosure ([`ADVANCED_LABEL`], [`PropertiesForm::advanced_open`])
@@ -63,7 +68,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use shelbi_core::GitHost;
+use shelbi_core::{GitHost, IconSetting, ProjectIcon};
 use shelbi_state::git_host::{self, Capabilities};
 use shelbi_state::project_properties::{self, Field, Properties};
 use shelbi_state::workflow_config::WorkflowConfig;
@@ -193,6 +198,21 @@ pub const DEFAULT_WORKFLOW_LABEL: &str = "Default workflow";
 /// Its help line.
 pub const DEFAULT_WORKFLOW_HELP: &str = "For new issues that don’t name one.";
 
+/// The icon rows' labels.
+pub fn icon_label(dark: bool) -> &'static str {
+    if dark { "Dark icon" } else { "Icon" }
+}
+
+/// Their help lines.
+pub fn icon_help(dark: bool) -> &'static str {
+    if dark { "Used in dark mode." } else { "Shows on the project’s tab. A PNG, SVG, JPEG or ICO file." }
+}
+
+/// What the Icon row says with no icon.
+pub const NO_ICON: &str = "None";
+/// What the Dark icon row says with none of its own.
+pub const SAME_AS_ICON: &str = "Same as Icon";
+
 /// The Code host picker's label: where the repository lives (`git.host:`).
 pub const GIT_HOST_LABEL: &str = "Code host";
 /// Its help line.
@@ -260,6 +280,10 @@ pub struct PropertiesForm {
     workflow: Option<String>,
     /// The Code host as picked, until it's saved.
     git_host: Option<Option<GitHost>>,
+    /// The icon as picked, until it's saved.
+    icon: Option<Option<IconSetting>>,
+    /// Why the file last chosen can't be the light, or the dark, icon.
+    icon_refused: [Option<String>; 2],
     /// What the last look at the code host found.
     code_host: Option<CodeHost>,
     errors: HashMap<Text, String>,
@@ -290,6 +314,7 @@ impl PropertiesForm {
                     self.workflow = None;
                 }
                 self.take_git_host(&config);
+                self.take_icon(&config);
                 self.config = Some(config);
                 self.unreadable = None;
             }
@@ -305,6 +330,13 @@ impl PropertiesForm {
         let host = config.properties().git_host;
         if self.git_host == Some(host) {
             self.git_host = None;
+        }
+    }
+
+    /// The same for the icon.
+    fn take_icon(&mut self, config: &WorkflowConfig) {
+        if self.icon.as_ref() == Some(&config.properties().icon) {
+            self.icon = None;
         }
     }
 
@@ -397,7 +429,7 @@ impl PropertiesForm {
 
     /// Whether anything differs from the file.
     pub fn any_dirty(&self) -> bool {
-        TEXTS.into_iter().any(|t| self.dirty(t)) || self.workflow.is_some() || self.git_host.is_some()
+        TEXTS.into_iter().any(|t| self.dirty(t)) || self.workflow.is_some() || self.git_host.is_some() || self.icon.is_some()
     }
 
     /// `t`'s last error.
@@ -419,6 +451,72 @@ impl PropertiesForm {
             .as_deref()
             .or(self.config.as_ref().map(WorkflowConfig::default_workflow))
             .unwrap_or("")
+    }
+
+    /// The icon shown: the one being saved, else the file's.
+    pub fn icon(&self) -> Option<&ProjectIcon> {
+        let setting = match &self.icon {
+            Some(picked) => picked.as_ref(),
+            None => self.config.as_ref().and_then(|c| c.properties().icon.as_ref()),
+        };
+        setting.and_then(IconSetting::icon)
+    }
+
+    /// The path the light, or the `dark`, icon row shows; `None` with none of
+    /// its own.
+    pub fn icon_path(&self, dark: bool) -> Option<&str> {
+        let icon = self.icon()?;
+        if dark { icon.dark.as_deref() } else { Some(&icon.light) }
+    }
+
+    /// Whether the light, or the `dark`, icon can be chosen: a dark one goes
+    /// with a light one.
+    pub fn takes_icon(&self, dark: bool) -> bool {
+        self.editable() && (!dark || self.icon().is_some())
+    }
+
+    /// Make the project's file at `path` the light, or the `dark`, icon: saves
+    /// it. It was checked where the project is
+    /// (`crate::project_icon::IconRequest::Check`).
+    pub fn choose_icon(&mut self, dark: bool, path: &str) -> Option<WorkflowConfig> {
+        if !self.takes_icon(dark) {
+            return None;
+        }
+        let mut icon = self.icon().cloned().unwrap_or_else(|| ProjectIcon::new(path));
+        if dark {
+            icon.dark = Some(path.to_string());
+        } else {
+            icon.light = path.to_string();
+        }
+        self.pick_icon(IconSetting::Icon(icon))
+    }
+
+    /// Take the light, or the `dark`, icon away: saves it. With no light one
+    /// there's no dark one either.
+    pub fn remove_icon(&mut self, dark: bool) -> Option<WorkflowConfig> {
+        let light = self.icon()?.light.clone();
+        self.pick_icon(if dark { IconSetting::Icon(ProjectIcon::new(light)) } else { IconSetting::Removed })
+    }
+
+    fn pick_icon(&mut self, icon: IconSetting) -> Option<WorkflowConfig> {
+        if !self.editable() {
+            return None;
+        }
+        self.icon_refused = Default::default();
+        self.icon = Some(Some(icon));
+        self.commit()
+    }
+
+    /// The file chosen for the light, or the `dark`, icon can't be one, and
+    /// why. `None` as another is being chosen.
+    pub fn refuse_icon(&mut self, dark: bool, why: Option<String>) {
+        self.icon_refused[usize::from(dark)] = why;
+    }
+
+    /// Why the file last chosen for the light, or the `dark`, icon can't be
+    /// one.
+    pub fn icon_refused(&self, dark: bool) -> Option<&str> {
+        self.icon_refused[usize::from(dark)].as_deref()
     }
 
     /// The Code host shown: the one being saved, else the file's (`None`
@@ -541,6 +639,9 @@ impl PropertiesForm {
         if let Some(host) = self.git_host {
             next.git_host = host;
         }
+        if let Some(icon) = &self.icon {
+            next.icon = icon.clone();
+        }
         let mut out = config.clone();
         if let Some(workflow) = self.workflow.clone() {
             if workflow != config.default_workflow() {
@@ -566,6 +667,7 @@ impl PropertiesForm {
         if !out.is_dirty() {
             self.workflow = None;
             self.git_host = None;
+            self.icon = None;
             return None;
         }
         self.saving = true;
@@ -595,12 +697,14 @@ impl PropertiesForm {
                     self.workflow = None;
                 }
                 self.take_git_host(&config);
+                self.take_icon(&config);
                 self.config = Some(config);
                 self.status = SaveStatus::Saved;
             }
             Err(e) => {
                 self.workflow = None;
                 self.git_host = None;
+                self.icon = None;
                 self.status = SaveStatus::Failed(e);
                 self.queued = false;
                 return None;
@@ -644,8 +748,10 @@ impl PropertiesForm {
         }
     }
 
-    /// Forget the save line (a new visit to the page).
+    /// Forget the save line (a new visit to the page), and why a file was
+    /// refused.
     pub fn clear_status(&mut self) {
+        self.icon_refused = Default::default();
         if !self.saving {
             self.status = SaveStatus::Idle;
         }
@@ -890,6 +996,45 @@ mod tests {
         assert_eq!(form.status_message().as_deref(), Some("Changed since it was loaded"));
         assert_eq!(form.text(Text::Label), "Mine");
         assert!(form.dirty(Text::Label));
+        drop(home);
+    }
+
+    #[test]
+    fn an_icon_is_chosen_changed_and_removed() {
+        let (home, store) = home("props-icon");
+        let mut form = PropertiesForm::default();
+        assert!(form.choose_icon(false, "a.svg").is_none(), "nothing before the config reads");
+        form.load(store.workflows());
+        assert_eq!((form.icon(), form.takes_icon(false), form.takes_icon(true)), (None, true, false));
+        assert!(form.choose_icon(true, "b.svg").is_none(), "never only a dark one");
+        assert!(form.remove_icon(false).is_none(), "nothing to remove");
+        let saved = || shelbi_state::load_project("props-icon").unwrap().icon;
+
+        form.refuse_icon(false, Some("no".into()));
+        let next = form.choose_icon(false, "a.svg").unwrap();
+        assert_eq!((form.icon_path(false), form.icon_refused(false)), (Some("a.svg"), None), "it shows while it saves");
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(saved(), Some(IconSetting::Icon(ProjectIcon::new("a.svg"))));
+        assert_eq!((form.any_dirty(), form.icon_path(true)), (false, None));
+        assert!(form.choose_icon(false, "a.svg").is_none(), "the same one is no change");
+
+        let next = form.choose_icon(true, "b.svg").unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        let next = form.choose_icon(false, "c.svg").unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        let both = ProjectIcon { light: "c.svg".into(), dark: Some("b.svg".into()) };
+        assert_eq!(saved(), Some(IconSetting::Icon(both)), "the dark one stays");
+        let next = form.remove_icon(true).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(saved(), Some(IconSetting::Icon(ProjectIcon::new("c.svg"))));
+
+        // A write that fails leaves the file's.
+        form.remove_icon(false).unwrap();
+        form.saved_result(Err("no".into()));
+        assert_eq!(form.icon_path(false), Some("c.svg"));
+        let next = form.remove_icon(false).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!((saved(), form.icon()), (Some(IconSetting::Removed), None), "removed, not just unset");
         drop(home);
     }
 

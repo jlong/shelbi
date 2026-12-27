@@ -2501,6 +2501,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: shelbi_core::GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         }
@@ -2577,6 +2578,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: shelbi_core::GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         };
@@ -2671,6 +2673,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: shelbi_core::GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         }
@@ -2769,6 +2772,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: shelbi_core::GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         };
@@ -3085,6 +3089,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             git: shelbi_core::GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         };
@@ -3575,6 +3580,7 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            icon: None,
             // These fixtures stand a bare repository on disk in for GitHub
             // (with `gh` stubbed), so they say so: auto-detection would call
             // a path origin local. `local_routing` covers auto.

@@ -1720,7 +1720,7 @@ impl RemoteWindow {
 
     /// A link for `project` on the host, without making it the shown one
     /// (closing a tab that isn't selected quits through it).
-    fn link_for(&self, project: &str) -> shelbi_app::source::ProjectLink {
+    pub(crate) fn link_for(&self, project: &str) -> shelbi_app::source::ProjectLink {
         self.other_handle(project).link
     }
 
@@ -2015,6 +2015,8 @@ pub struct ShelbiWindow {
     /// Where the strip started as of the last frame: the tabs moved when it
     /// changes, and the pill with them.
     tab_strip_x: f32,
+    /// The window's scale, which the tabs' icons are drawn for.
+    icon_scale: f32,
     /// The project tabs of the window's machine, in order (saved in
     /// [`Self::window_state`]).
     tabs: ProjectTabs,
@@ -3852,6 +3854,7 @@ impl ShelbiWindow {
             tab_track: SlideTrack::shared(),
             place_tab_pill: false,
             tab_strip_x: 0.0,
+            icon_scale: 1.0,
             tabs,
             hovered_tab: None,
             closing_tabs: HashSet::new(),
@@ -7793,6 +7796,16 @@ impl ShelbiWindow {
         }
     }
 
+    /// Have the open projects' icons read, at this window's scale.
+    fn want_icons(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.icon_scale = window.scale_factor();
+        if self.offline() {
+            return;
+        }
+        let projects = self.tabs.projects().iter().map(|id| tab_key(id)).collect();
+        crate::project_icons::want(window.window_handle().window_id(), projects, self.icon_scale, cx);
+    }
+
     /// The tabs as the bar draws them (all on the window's machine).
     fn tab_props(&self, cx: &App) -> Vec<tab_bar::Tab> {
         self.tabs
@@ -7808,6 +7821,13 @@ impl ShelbiWindow {
                     working: key.is_local()
                         && crate::project_tabs::is_project_tab(id)
                         && cx.try_global::<Catalog>().is_some_and(|c| c.is_working(id)),
+                    icon: crate::project_icons::icon(
+                        &key,
+                        Theme::of(cx).is_dark(),
+                        crate::project_icons::TAB_SIDE,
+                        self.icon_scale,
+                        cx,
+                    ),
                     shell: is_shell_tab(id),
                 }
             })
@@ -11182,6 +11202,7 @@ impl ShelbiWindow {
         if tab_chip.is_some() {
             window.request_animation_frame();
         }
+        self.want_icons(window, cx);
         let tab_bar = bar_shown.then(|| {
             let tabs = self.tab_props(cx);
             let switcher = (switcher_phase > 0.0).then(|| {
@@ -12112,6 +12133,9 @@ mod machine_scope_tests;
 #[cfg(test)]
 #[path = "app_machine_screen_tests.rs"]
 mod machine_screen_tests;
+#[cfg(test)]
+#[path = "app_project_icon_tests.rs"]
+mod project_icon_tests;
 #[cfg(test)]
 #[path = "app_window_gap_tests.rs"]
 mod window_gap_tests;

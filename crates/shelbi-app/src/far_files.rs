@@ -1,5 +1,6 @@
 //! Files a remote project's changelog and docs refer to, copied here to show:
-//! the images in an entry or a document, and an entry's attachments.
+//! the images in an entry or a document, and an entry's attachments. And the
+//! project's icon, which its settings name ([`crate::project_icon`]).
 //!
 //! - **The request** ([`FileRequest`]) names what refers to the file and how
 //!   it's written there ([`FileRef`]), never a path to read. It's one of the
@@ -57,6 +58,8 @@ pub enum FileRef {
     ChangelogAttachment { entry: String, path: String },
     /// An image in the docs' document `doc`, as written there.
     DocsImage { doc: String, url: String },
+    /// The project's icon, or the one it has for dark mode.
+    ProjectIcon { dark: bool },
 }
 
 impl FileRef {
@@ -65,6 +68,7 @@ impl FileRef {
         match self {
             FileRef::ChangelogImage { .. } | FileRef::DocsImage { .. } => MAX_IMAGE_BYTES as u64,
             FileRef::ChangelogAttachment { .. } => MAX_ATTACHMENT_BYTES,
+            FileRef::ProjectIcon { .. } => crate::project_icon::MAX_BYTES,
         }
     }
 
@@ -74,6 +78,7 @@ impl FileRef {
         match self {
             FileRef::ChangelogImage { url, .. } | FileRef::DocsImage { url, .. } => local_name(&file_name(url)),
             FileRef::ChangelogAttachment { path, .. } => local_name(path),
+            FileRef::ProjectIcon { .. } => "icon".to_string(),
         }
     }
 
@@ -81,7 +86,7 @@ impl FileRef {
     /// image is only ever drawn, so a link to one of another name will do.
     fn is_named(&self, sent: &str) -> bool {
         match self {
-            FileRef::ChangelogImage { .. } | FileRef::DocsImage { .. } => true,
+            FileRef::ChangelogImage { .. } | FileRef::DocsImage { .. } | FileRef::ProjectIcon { .. } => true,
             FileRef::ChangelogAttachment { .. } => self.name().eq_ignore_ascii_case(&local_name(sent)),
         }
     }
@@ -132,9 +137,11 @@ pub enum FileRefusal {
     /// It isn't there.
     Missing,
     TooLarge { size: u64, max: u64 },
-    /// It's outside the changelog's or the docs' folder.
+    /// It's outside the changelog's or the docs' folder, or for an icon the
+    /// project's.
     Outside,
-    /// The entry or the document, as it's saved there, doesn't refer to it.
+    /// The entry or the document, as it's saved there, doesn't refer to it. Or
+    /// the project's settings name no icon.
     NotReferred,
     /// It couldn't be read, and why.
     Failed(String),
@@ -178,6 +185,12 @@ fn locate(project: &str, file: &FileRef, doc: &ReadDoc<'_>) -> Result<PathBuf, F
             }
             let base = ImageBase { root: Some(root.clone()), doc: path.clone(), far: None };
             inside(&root, base.source(url))
+        }
+        FileRef::ProjectIcon { dark } => {
+            let failed = |e: crate::project_icon::IconProblem| FileRefusal::Failed(e.to_string());
+            let (root, path) =
+                crate::project_icon::setting_path(project, *dark).map_err(failed)?.ok_or(FileRefusal::NotReferred)?;
+            within(&root, &root.join(path))
         }
     }
 }
@@ -399,7 +412,7 @@ impl Store {
             let mut dirs = self.dirs.lock().unwrap_or_else(|p| p.into_inner());
             let dir = match file {
                 FileRef::ChangelogAttachment { .. } => &mut dirs.1,
-                FileRef::ChangelogImage { .. } | FileRef::DocsImage { .. } => &mut dirs.0,
+                FileRef::ChangelogImage { .. } | FileRef::DocsImage { .. } | FileRef::ProjectIcon { .. } => &mut dirs.0,
             };
             match dir {
                 Some(dir) if dir.is_dir() => dir.clone(),
@@ -552,6 +565,19 @@ impl FarFiles {
             Shown::Failed(why) => Some(why),
             Shown::Loading | Shown::File(_) => None,
         }
+    }
+
+    /// Why `file` isn't here, as its machine said it.
+    pub fn refusal(&self, file: &FarFile) -> Option<&FileRefusal> {
+        match self.files.get(file)?.error.as_ref()? {
+            FetchError::Refused(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// Whether a dropped connection kept `file` from arriving.
+    pub fn is_dropped(&self, file: &FarFile) -> bool {
+        self.files.get(file).is_some_and(|held| held.error == Some(FetchError::Dropped))
     }
 
     /// `job` ended.

@@ -112,6 +112,7 @@ pub(super) fn project() -> Project {
         releases: None,
         docs: None,
         changelog: None,
+        icon: None,
     }
 }
 
