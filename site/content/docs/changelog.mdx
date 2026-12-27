@@ -9,6 +9,306 @@ on `main`, newest first. This page is hand-curated: it tracks capabilities, not
 every commit, so small copy edits and cosmetic tweaks are folded away. Entries
 are prose with `code` and links where they earn their place.
 
+### December 27, 2026
+
+**v0.18.0. Split panes, other machines in the same window, agents that come back to their conversation, and projects without Git or GitHub.**
+
+**When you upgrade.** Most projects need nothing. Check these:
+
+- **Other machines.** Update Shelbi on them too: the full remote window needs
+  the same version on both ends, and `shelbi machine setup <name>` updates a
+  machine that runs workers. A worker already running there needs
+  `shelbi issue resume <issue>` before its `shelbi docs` and `shelbi job`
+  commands work again.
+- **Commands on accept and cancel.** Moving a card into a done or canceled
+  status by hand now runs everything its workflow lists for that move, so
+  canceling can close the pull request and delete the branch. That includes
+  `run:` commands that never ran on such a move before. The orchestrator points
+  those out, so check them first.
+- **Zen and review workspaces.** Zen now merges finished work in a project that
+  has a review workspace. An existing project keeps its old rule until you
+  agree to the change, which the orchestrator brings up.
+- **A shared Linear project file.** Shelbi 0.17 can't read the new board rules.
+  Update everyone who shares the file before you edit them.
+- **GitHub Enterprise.** If Shelbi can't tell that a server is GitHub, the
+  first merge stops and asks you to choose under Settings ▸ Project ▸ Code
+  host.
+- **Keys in the TUI.** Pane commands use Alt with `\`, `-`, `=`, `h`, `j`, `k`,
+  `l`, `m`, `o` and `w`, so those no longer reach the program in a pane. You
+  can rebind them.
+- **The TUI's Auto theme** now follows your terminal's background. It used to
+  be always dark.
+
+**Split panes.** Split a page to the right or down, in the desktop app and the
+TUI, and open a shell, your editor, a coding CLI or one of the project's agents
+beside it. Every page keeps its own splits, and they come back still running
+after you quit and reopen. In the desktop app all panes share one header. Drag
+a pane by it to rearrange, and an edge you drag follows the pointer all the
+way. Ctrl+H, J, K and L move between panes, with the sidebar as the leftmost.
+**Shell** on a workspace's page opens a split in its worktree, and a review's
+Shell is a full-size view. See [Split panes](/docs/concepts/panes)
+([#2758](https://github.com/jlong/shelbi/pull/2758),
+[#2835](https://github.com/jlong/shelbi/pull/2835),
+[#3014](https://github.com/jlong/shelbi/pull/3014),
+[#3022](https://github.com/jlong/shelbi/pull/3022),
+[#3032](https://github.com/jlong/shelbi/pull/3032),
+[#3033](https://github.com/jlong/shelbi/pull/3033),
+[#3034](https://github.com/jlong/shelbi/pull/3034),
+[#3068](https://github.com/jlong/shelbi/pull/3068),
+[#2767](https://github.com/jlong/shelbi/pull/2767)).
+
+**Other machines in the same window.** The desktop app has a machine switcher
+at the left of the tab bar: ⇧⌘M, or tap ⌘ twice, opens it, and ⌘` goes back to
+your last window or machine. **Connect to remote** is one dialog, which can
+install or start Shelbi there, and then opens that machine's projects as tabs
+in their own order. Shells open on the machine you're looking at and survive a
+dropped connection, and changelog and docs images load. See
+[Remote sessions](/docs/concepts/remote-sessions)
+([#2755](https://github.com/jlong/shelbi/pull/2755),
+[#2762](https://github.com/jlong/shelbi/pull/2762),
+[#2946](https://github.com/jlong/shelbi/pull/2946),
+[#3052](https://github.com/jlong/shelbi/pull/3052),
+[#3013](https://github.com/jlong/shelbi/pull/3013),
+[#2942](https://github.com/jlong/shelbi/pull/2942),
+[#2984](https://github.com/jlong/shelbi/pull/2984),
+[#2995](https://github.com/jlong/shelbi/pull/2995)).
+
+**Steadier remote workers.** Jobs and docs commands from a worker on another
+machine now go to the hub, in that worker's own project, and a finished job
+reports back to it. A worker starts under its own machine's shell, and a
+resumed one keeps reporting after the connection drops. A stuck connection no
+longer stops the hub from checking that machine's workspaces, and an
+unreachable machine says why. On a Mac you start over SSH, Shelbi runs in the
+login session, so signing and the keychain work
+([#2799](https://github.com/jlong/shelbi/pull/2799),
+[#2800](https://github.com/jlong/shelbi/pull/2800),
+[#3050](https://github.com/jlong/shelbi/pull/3050),
+[#2815](https://github.com/jlong/shelbi/pull/2815),
+[#2814](https://github.com/jlong/shelbi/pull/2814),
+[#2878](https://github.com/jlong/shelbi/pull/2878),
+[#2791](https://github.com/jlong/shelbi/pull/2791),
+[#2965](https://github.com/jlong/shelbi/pull/2965),
+[#2976](https://github.com/jlong/shelbi/pull/2976)).
+
+**Tailscale.** If your machines are on a tailnet, pick one from a list instead
+of typing its host. An offline machine says so, with when it was last seen, and
+nothing is dispatched to it. **Set Up** installs Shelbi on any SSH host. Shelbi
+can also sign in with Tailscale SSH instead of keys. That is off until you turn
+it on, and an approval link opens only on Tailscale's own site or your
+tailnet's control server. Without Tailscale, nothing changes. See
+[With Tailscale](/docs/concepts/remote-sessions#with-tailscale)
+([#2810](https://github.com/jlong/shelbi/pull/2810),
+[#3060](https://github.com/jlong/shelbi/pull/3060)).
+
+**Agents come back to their conversation.** After a crash, a quit or a reboot,
+a Claude, Codex, Grok or OpenCode worker continues where it was instead of
+starting the issue over. A Claude orchestrator does the same, also after
+`shelbi reload`. The issue pane and `shelbi status` show which conversation an
+agent is in. A worker that died on another machine still needs
+`shelbi issue resume`, and `--fresh` starts a new conversation. See
+[Restarts and the conversation](/docs/concepts/orchestrator#restarts-and-the-conversation)
+([#2979](https://github.com/jlong/shelbi/pull/2979),
+[#2990](https://github.com/jlong/shelbi/pull/2990),
+[#2989](https://github.com/jlong/shelbi/pull/2989),
+[#2971](https://github.com/jlong/shelbi/pull/2971),
+[#2988](https://github.com/jlong/shelbi/pull/2988),
+[#2987](https://github.com/jlong/shelbi/pull/2987)).
+
+**Switch providers when usage has run out.** The new provider now reads the old
+session's conversation, so the old agent doesn't have to write a handoff. That
+works mid-turn or out of usage, from Claude Code, Codex and OpenCode. The
+conversation goes to the provider you switch to, without tool output. When it
+can't be read, **Switch without handoff** carries on from the branch and files.
+`shelbi session history` prints an agent's earlier conversations. See
+[Switching a session's provider](/docs/concepts/workspaces#switching-a-sessions-provider)
+([#2994](https://github.com/jlong/shelbi/pull/2994),
+[#2967](https://github.com/jlong/shelbi/pull/2967),
+[#2973](https://github.com/jlong/shelbi/pull/2973)).
+
+**Projects without Git or GitHub.** Use Shelbi on a plain folder: agents work
+right in it, one issue changes files at a time, and the review lists the files
+that changed. Choose it when you create a project, or with
+`shelbi init --no-git`. If you initialize Git instead, Shelbi commits the files
+already there, after showing you anything that looks like a secret. A
+repository with no remote, or one that isn't on GitHub, merges with plain Git,
+and Zen merges only the commit it checked. Git and `gh` are asked for only when
+a project needs them. The same workflow runs in every kind of project and skips
+the steps it can't do. See [Without Git](/docs/cli/init#without-git)
+([#2929](https://github.com/jlong/shelbi/pull/2929),
+[#2919](https://github.com/jlong/shelbi/pull/2919),
+[#2928](https://github.com/jlong/shelbi/pull/2928),
+[#2939](https://github.com/jlong/shelbi/pull/2939),
+[#2907](https://github.com/jlong/shelbi/pull/2907),
+[#2901](https://github.com/jlong/shelbi/pull/2901),
+[#2862](https://github.com/jlong/shelbi/pull/2862),
+[#3055](https://github.com/jlong/shelbi/pull/3055),
+[#2905](https://github.com/jlong/shelbi/pull/2905),
+[#3058](https://github.com/jlong/shelbi/pull/3058),
+[#2933](https://github.com/jlong/shelbi/pull/2933),
+[#2915](https://github.com/jlong/shelbi/pull/2915)).
+
+**Issues that end in a result.** A workflow with `produces: result` hands off a
+written result instead of a branch. The review shows it where the diff would
+be, and accepting it merges nothing but can run commands, such as a deploy. Zen
+can accept research and planning results. The hub checks a result or a pull
+request description before saving it, and tells the worker what to fix. New
+projects come with a `research` workflow, and there are guides for
+[research](/docs/guides/understanding-workflows/research) and
+[deployment](/docs/guides/understanding-workflows/deployment)
+([#2899](https://github.com/jlong/shelbi/pull/2899),
+[#2906](https://github.com/jlong/shelbi/pull/2906),
+[#2913](https://github.com/jlong/shelbi/pull/2913),
+[#2914](https://github.com/jlong/shelbi/pull/2914),
+[#2911](https://github.com/jlong/shelbi/pull/2911),
+[#2920](https://github.com/jlong/shelbi/pull/2920),
+[#2903](https://github.com/jlong/shelbi/pull/2903),
+[#3053](https://github.com/jlong/shelbi/pull/3053)).
+
+**Choose what's on the board.** Board rules pick which GitHub or Linear issues
+a project shows, such as "assigned to me and not labeled wontfix". A rule can
+also set the workflow, or require a review before an agent starts. Edit them in
+Settings ▸ Issues with a live preview, or with
+[`shelbi tracker rules`](/docs/cli/tracker-rules). `shelbi issue why <id>`
+explains why an issue is there or not. Older Linear filters keep working as
+written. A GitHub issue's Shelbi id now comes only from its `shelbi:id/` label,
+so leave that label on. The Done column keeps its history when the tracker
+can't be read, and a column that mixes local and tracked issues keeps its order
+([#2881](https://github.com/jlong/shelbi/pull/2881),
+[#3057](https://github.com/jlong/shelbi/pull/3057),
+[#3051](https://github.com/jlong/shelbi/pull/3051),
+[#2806](https://github.com/jlong/shelbi/pull/2806),
+[#2757](https://github.com/jlong/shelbi/pull/2757),
+[#2908](https://github.com/jlong/shelbi/pull/2908)).
+
+**The diff and reviews.** A diff now compares with the branch the work will
+merge into, so a subtask no longer shows its siblings' changes. Pick another
+branch, tag or commit from the dropdown in the header, or with `g b`. Changed
+images show side by side or as an onion skin, and a selection stays put when
+new data arrives. You can put a queued issue on a busy review workspace, which
+swaps when its agent finishes its turn. The orchestrator offers to serve a web
+project's site there, and an issue can name the page the browser opens on. See
+[Diff view](/docs/concepts/diff-view)
+([#2841](https://github.com/jlong/shelbi/pull/2841),
+[#3073](https://github.com/jlong/shelbi/pull/3073),
+[#2866](https://github.com/jlong/shelbi/pull/2866),
+[#2932](https://github.com/jlong/shelbi/pull/2932),
+[#2847](https://github.com/jlong/shelbi/pull/2847),
+[#2872](https://github.com/jlong/shelbi/pull/2872),
+[#2754](https://github.com/jlong/shelbi/pull/2754)).
+
+**Zen owns the review.** With Zen on, the orchestrator reviews and merges
+finished work even in a project with a review workspace. You can still open the
+running app there, and if you tell it you want to review an issue yourself, it
+holds that one. Failed checks, conflicts and danger paths still stop a merge.
+Merge checks also work on a machine that can't sign commits
+([#2944](https://github.com/jlong/shelbi/pull/2944),
+[#2882](https://github.com/jlong/shelbi/pull/2882)).
+
+**A new look for the desktop app.** Tabs are rounded and larger, and panes are
+inset with rounded corners. Whatever has the keyboard has the dark background,
+Settings included, and that background slides along when the focus moves. The
+selected tab slides too, and a longer way takes a little longer. Running agents
+switch between light and dark with the app
+([#2952](https://github.com/jlong/shelbi/pull/2952),
+[#3009](https://github.com/jlong/shelbi/pull/3009),
+[#2807](https://github.com/jlong/shelbi/pull/2807),
+[#3004](https://github.com/jlong/shelbi/pull/3004),
+[#3024](https://github.com/jlong/shelbi/pull/3024),
+[#3031](https://github.com/jlong/shelbi/pull/3031),
+[#3012](https://github.com/jlong/shelbi/pull/3012),
+[#3023](https://github.com/jlong/shelbi/pull/3023),
+[#3001](https://github.com/jlong/shelbi/pull/3001)).
+
+**Tabs and windows.** Double-click a shell tab or a project's name to rename
+it. ⇧⌘] and ⇧⌘[ go to the next and previous tab, and holding ⌘ shows each tab's
+shortcut without moving anything. After a restart the app brings back your
+windows, tabs and shells, each shell in its last folder. Turn that off under
+Settings ▸ General. If one saved tab can't be read, the rest still come back
+([#2808](https://github.com/jlong/shelbi/pull/2808),
+[#2845](https://github.com/jlong/shelbi/pull/2845),
+[#2977](https://github.com/jlong/shelbi/pull/2977),
+[#2836](https://github.com/jlong/shelbi/pull/2836),
+[#3059](https://github.com/jlong/shelbi/pull/3059)).
+
+**Documentation and Changelog.** In the desktop app, Documentation opens with
+the cursor in Search: type, use ↑ and ↓, and press Return. Ctrl+L goes to the
+document and Ctrl+H back. A document's file is named after its title and
+renamed with it, links included. Existing files keep their names until their
+title changes. Setting up docs shows each step and no longer hangs. A changelog
+can live on a branch, in a repo folder or in Shelbi's folder, and a project
+with no entries yet sets it up first. Entries can hold videos, which play in
+place on macOS. An attachment opens the file its button names, and a program is
+shown in its folder instead of started. See [Docs](/docs/concepts/docs) and
+[Changelog](/docs/concepts/changelog)
+([#3003](https://github.com/jlong/shelbi/pull/3003),
+[#3074](https://github.com/jlong/shelbi/pull/3074),
+[#2880](https://github.com/jlong/shelbi/pull/2880),
+[#2879](https://github.com/jlong/shelbi/pull/2879),
+[#2874](https://github.com/jlong/shelbi/pull/2874),
+[#2839](https://github.com/jlong/shelbi/pull/2839),
+[#3026](https://github.com/jlong/shelbi/pull/3026),
+[#3054](https://github.com/jlong/shelbi/pull/3054)).
+
+**Windows.** The CLI, the TUI and the desktop app now run on Windows 10 version
+1803 or later, for projects and workspaces on that computer. A Windows hub
+can't use SSH machines yet. There is no Windows download: build from source as
+the [README](https://github.com/jlong/shelbi#windows) describes, with Git for
+Windows installed. Settings ▸ Tools picks the shell that new terminals run
+([#2551](https://github.com/jlong/shelbi/pull/2551),
+[#2992](https://github.com/jlong/shelbi/pull/2992)).
+
+**Installing.** [shelbi.dev/install](/install) shows the commands for your
+system and client, with a prompt you can hand to an agent, and
+[`llms.txt`](/llms.txt) tells an agent the same. Releases now include the CLI
+for 64-bit ARM Linux (glibc 2.30 or later). On Omarchy, the desktop install
+script makes Super+C and Super+V work in Shelbi. On a Mac it notarizes the app
+when it finds your credentials
+([#2716](https://github.com/jlong/shelbi/pull/2716),
+[#2715](https://github.com/jlong/shelbi/pull/2715),
+[#2718](https://github.com/jlong/shelbi/pull/2718),
+[#2792](https://github.com/jlong/shelbi/pull/2792),
+[#2760](https://github.com/jlong/shelbi/pull/2760),
+[#2720](https://github.com/jlong/shelbi/pull/2720)).
+
+**Around the apps.** Jobs & Reminders shows how many jobs are running, and is
+last in the sidebar unless you ordered it yourself. A new project's
+orchestrator offers to set up `AGENTS.md` and `CLAUDE.md`. A Grok orchestrator
+gets events as they happen instead of on a heartbeat. `shelbi session key`
+presses a key in any worker's session, and a pull request is named after the
+work, not its newest commit
+([#2834](https://github.com/jlong/shelbi/pull/2834),
+[#2997](https://github.com/jlong/shelbi/pull/2997),
+[#2830](https://github.com/jlong/shelbi/pull/2830),
+[#2765](https://github.com/jlong/shelbi/pull/2765),
+[#2797](https://github.com/jlong/shelbi/pull/2797),
+[#2980](https://github.com/jlong/shelbi/pull/2980)).
+
+**Fixed.** Shelbi no longer closes a worker that is still working, stops at
+Claude Code's new folder-trust question, or loses a message sent while Claude
+Code has a prompt open. `shelbi workspace stop` never reopens a finished issue,
+and reopening right after a quit starts a fresh orchestrator. Codex workers
+keep to their own project; `shelbi doctor` finds a leftover Codex server that
+needs a restart. Checking pull requests uses far less of your GitHub limit, and
+the desktop app finds `gh` when opened from Finder or the Dock. An SSH question
+closes when the app that asked it quits. `shelbi config lint` accepts the
+sidebar's settings. The TUI no longer crashes on a fast resize or a tab
+character, quits when a terminal is slow to answer, or misses a changelog
+change
+([#2981](https://github.com/jlong/shelbi/pull/2981),
+[#2764](https://github.com/jlong/shelbi/pull/2764),
+[#2910](https://github.com/jlong/shelbi/pull/2910),
+[#2828](https://github.com/jlong/shelbi/pull/2828),
+[#2924](https://github.com/jlong/shelbi/pull/2924),
+[#2949](https://github.com/jlong/shelbi/pull/2949),
+[#2819](https://github.com/jlong/shelbi/pull/2819),
+[#2802](https://github.com/jlong/shelbi/pull/2802),
+[#3070](https://github.com/jlong/shelbi/pull/3070),
+[#3072](https://github.com/jlong/shelbi/pull/3072),
+[#2738](https://github.com/jlong/shelbi/pull/2738),
+[#2737](https://github.com/jlong/shelbi/pull/2737),
+[#2739](https://github.com/jlong/shelbi/pull/2739),
+[#2710](https://github.com/jlong/shelbi/pull/2710)).
+
 ### December 10, 2026
 
 **v0.17.0. Switch any session's provider and model, Grok, Antigravity and Pi, a theme per mode, and a sidebar nav you choose.**
