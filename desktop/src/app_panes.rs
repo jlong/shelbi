@@ -37,7 +37,7 @@ use shelbi_app::toast::Toast;
 use super::*;
 use shelbi_app::panes::PaneCommand;
 use crate::panes::header::HEADER_H;
-use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession, WaitingSplit};
+use crate::panes::set::{Ended, PaneMachine, PaneSession, WaitingSplit};
 use crate::panes::{self, PaneHome, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
 use crate::views::session_view::{OnDeath, PaneExit, SessionDeps, MAIN_AREA_SURFACE};
 
@@ -1121,7 +1121,7 @@ impl ShelbiWindow {
 
     /// A press on a divider's grab area: start dragging it, or equalize its
     /// split on a double-click.
-    pub(crate) fn pane_divider_pressed(&mut self, at: &PaneHome, path: DividerPath, axis: Axis, clicks: usize, cx: &mut Context<Self>) {
+    pub(crate) fn pane_divider_pressed(&mut self, at: &PaneHome, path: DividerPath, axis: Axis, pos: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         let Some(set) = self.panes_of(at) else {
             return;
         };
@@ -1134,36 +1134,37 @@ impl ShelbiWindow {
             set.drag = None;
         } else {
             set.divider_press = Some((path.clone(), now));
-            set.drag = Some(DividerDrag { path, axis });
+            set.drag = set.hold_divider(path, axis, pos);
         }
         cx.notify();
     }
 
-    /// The mouse moved while a divider is held: it follows.
-    pub(crate) fn pane_divider_moved(&mut self, at: &PaneHome, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(set) = self.panes_of(at) else {
-            return;
-        };
-        let (Some(drag), Some(bounds), Some(area)) = (set.drag.clone(), set.area, set.area_rect()) else {
-            return;
-        };
-        let at = match drag.axis {
-            Axis::Row => (pos.x - bounds.origin.x).as_f32(),
-            Axis::Column => (pos.y - bounds.origin.y).as_f32(),
-        };
-        let metrics = set.metrics;
-        if set.layout.drag(&drag.path, at, area, &metrics) {
-            cx.notify();
-        }
-    }
-
-    /// The divider was let go: the terminals take their new sizes.
-    pub(crate) fn pane_divider_released(&mut self, at: &PaneHome, cx: &mut Context<Self>) {
-        if let Some(set) = self.panes_of(at) {
-            if set.drag.take().is_some() {
+    /// Follows a drag of the shown page's divider. The terminals take their
+    /// new sizes once it is let go.
+    pub(crate) fn pane_divider_edge(&self, cx: &Context<Self>) -> impl IntoElement {
+        let axis = self.shown_panes().and_then(|set| set.drag.as_ref()).map(|drag| drag.axis);
+        edge_drag::follow(
+            "pane-divider-edge",
+            axis.map(|axis| match axis {
+                Axis::Row => CursorStyle::ResizeLeftRight,
+                Axis::Column => CursorStyle::ResizeUpDown,
+            }),
+            |this: &mut Self| this.panes_dragging(),
+            |this, to, _, cx| {
+                let at = this.pane_home();
+                if at.and_then(|at| this.panes_of(&at)).is_some_and(|set| set.drag_divider(to)) {
+                    cx.notify();
+                }
+            },
+            |this, cx| {
+                let at = this.pane_home();
+                if let Some(set) = at.and_then(|at| this.panes_of(&at)) {
+                    set.drag = None;
+                }
                 cx.notify();
-            }
-        }
+            },
+            cx,
+        )
     }
 }
 

@@ -85,7 +85,7 @@ use std::time::Instant;
 use futures::StreamExt;
 use gpui::{
     actions, div, prelude::*, px, AnyWindowHandle, App, Bounds, Context, CursorStyle, Entity,
-    FocusHandle, Global, KeyDownEvent, MouseButton, MouseMoveEvent, PromptLevel, ScrollHandle,
+    FocusHandle, Global, KeyDownEvent, MouseButton, MouseDownEvent, PromptLevel, ScrollHandle,
     SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
     WindowId, WindowOptions,
 };
@@ -141,6 +141,7 @@ use shelbi_app::launch::remote::{RemoteConnector, RemoteError, RemoteSession};
 use shelbi_app::launch::{HostLink, RemoteListing};
 use shelbi_app::session::remote::RemoteSessionConnector;
 use shelbi_app::source::{ProjectHandle, ProjectKey, ProjectSource};
+use crate::elements::edge_drag;
 use crate::elements::terminal::{ResizeHold, TerminalSettings};
 use crate::elements::window_controls;
 use crate::keys::{
@@ -1915,7 +1916,9 @@ pub struct ShelbiWindow {
     /// (`dt-sidebar-toggle-animation`); any other change to `collapsed`
     /// lands at once.
     reveal: SidebarReveal,
-    dragging: bool,
+    /// The gap beside the column while the mouse holds it: how far right of
+    /// its middle it was pressed, in points.
+    sidebar_drag: Option<f32>,
     /// The New tab's launch screen, while the New tab is selected (the
     /// window shows no project then: [`Self::chooser`] is set too).
     new_tab: Option<Entity<LaunchView>>,
@@ -3803,7 +3806,7 @@ impl ShelbiWindow {
             link: None,
             collapsed: window_state.sidebar_collapsed,
             reveal: SidebarReveal::new(!window_state.sidebar_collapsed),
-            dragging: false,
+            sidebar_drag: None,
             new_tab: None,
             _new_tab_shell: None,
             shell: None,
@@ -8597,6 +8600,28 @@ impl ShelbiWindow {
         }
     }
 
+    /// Follows a drag of the gap beside the column.
+    fn sidebar_edge(&self, cx: &Context<Self>) -> impl IntoElement {
+        edge_drag::follow(
+            "sidebar-edge",
+            self.sidebar_drag.is_some().then_some(CursorStyle::ResizeLeftRight),
+            |this: &mut Self| this.sidebar_drag.is_some(),
+            |this, to, window, cx| {
+                if let Some(grab) = this.sidebar_drag {
+                    let window_width = window.viewport_size().width.as_f32();
+                    this.drag_column(sidebar::drag_width_cols(to.x.as_f32() - grab, window_width), cx);
+                }
+            },
+            |this, cx| {
+                this.sidebar_drag = None;
+                this.window_state.sidebar_width = this.client.sidebar_width();
+                this.schedule_save(cx);
+                cx.notify();
+            },
+            cx,
+        )
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.collapsed = !self.collapsed;
         self.reveal.set(!self.collapsed, (self.clock)(), (self.reduce_motion)());
@@ -10879,7 +10904,7 @@ impl ShelbiWindow {
             self.run_waiting_split(window, cx);
         }
         let surfaces = self.sync_surfaces(nav_shown, window, cx);
-        let regions_moving = frame.animating || reveal.animating || self.dragging || self.panes_dragging();
+        let regions_moving = frame.animating || reveal.animating || self.sidebar_drag.is_some() || self.panes_dragging();
         let (surfaces, card_at) = self.slide_card(surfaces, nav_shown, regions_moving || reduce_motion, now, window, cx);
         if card_at.is_some() {
             window.request_animation_frame();
@@ -11019,7 +11044,7 @@ impl ShelbiWindow {
                     .flex()
                     .justify_center()
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .when(self.dragging, |d| {
+                    .when(self.sidebar_drag.is_some(), |d| {
                         d.child(
                             div()
                                 .debug_selector(|| "sidebar-resize-lit".into())
@@ -11031,8 +11056,11 @@ impl ShelbiWindow {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dragging = true;
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            // Where the gap is once the column is at its
+                            // width, which it may still be sliding to.
+                            let middle = placement.map_or(0.0, |place| sidebar::gap_middle(place.content));
+                            this.sidebar_drag = Some(ev.position.x.as_f32() - middle);
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -11153,27 +11181,9 @@ impl ShelbiWindow {
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, cx| {
                 this.modifiers_changed(e.modifiers, cx)
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if this.dragging {
-                    let window_width = window.viewport_size().width.as_f32();
-                    let width = sidebar::drag_width_cols(event.position.x.as_f32(), window_width);
-                    this.drag_column(width, cx);
-                }
-            }))
             .when(self.settings_page(cx).is_some(), |d| {
                 d.on_any_mouse_down(cx.listener(|this, _, window, cx| this.pressed_beside_settings(window, cx)))
             })
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.dragging {
-                        this.dragging = false;
-                        this.window_state.sidebar_width = this.client.sidebar_width();
-                        this.schedule_save(cx);
-                        cx.notify();
-                    }
-                }),
-            )
             .flex()
             .flex_row()
             .w_full()
@@ -11423,6 +11433,8 @@ impl ShelbiWindow {
             .children(image_menu)
             .children(probe)
             .children(self.render_pane_drag(reduce_motion, &theme, window))
+            .child(self.sidebar_edge(cx))
+            .child(self.pane_divider_edge(cx))
             .child(self.pane_drag_mouse(cx))
             .into_any_element()
     }

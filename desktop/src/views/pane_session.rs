@@ -61,7 +61,9 @@ pub struct PaneSession {
     pub(super) split: PaneSplit,
     /// The details | session column as last laid out (the drag's math).
     pub(super) bounds: Option<Bounds<Pixels>>,
-    pub(super) dragging: bool,
+    /// The resize handle while the mouse holds it: how far under its middle it
+    /// was pressed.
+    pub(super) drag: Option<f32>,
     /// The resize handle, focusable for its keyboard resize.
     pub(super) handle_focus: FocusHandle,
     _subscription: Subscription,
@@ -97,7 +99,7 @@ impl PaneSession {
             main_shows: MainShows::default(),
             split: PaneSplit::default(),
             bounds: None,
-            dragging: false,
+            drag: None,
             handle_focus: cx.focus_handle(),
             _subscription: sub,
         }

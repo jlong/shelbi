@@ -12,6 +12,10 @@ use crate::panes::header::{PaneSpot, HEADER_H};
 #[path = "app_pane_drag_tests.rs"]
 mod drag;
 
+/// The edges between panes and beside the sidebar, dragged (`pane-edge-drag`).
+#[path = "app_pane_edge_tests.rs"]
+mod edges;
+
 /// [`pages`], the highlight where the focus is at once.
 fn steady(cx: &mut TestAppContext) -> (Fixture, Win, Arc<State>, Scratch) {
     let (f, h, state, scratch) = pages(cx);

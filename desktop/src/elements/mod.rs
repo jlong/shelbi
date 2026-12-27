@@ -49,6 +49,7 @@
 pub mod clamped_text;
 pub mod clocked_animation;
 pub mod controls;
+pub mod edge_drag;
 pub mod exact_text;
 pub mod fading_text;
 pub mod fitted_label;

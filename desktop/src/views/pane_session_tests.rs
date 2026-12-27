@@ -455,6 +455,32 @@ fn the_split_drags_and_steps_from_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(p.fake.attached(), vec![name("alpha")]);
 }
 
+/// The handle stays under the pointer at the spot it was pressed, past the
+/// pane and its limits and back, until the button is up.
+#[gpui::test]
+fn the_split_follows_the_pointer_out_of_the_pane(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.open_task("A");
+    let from = p.bounds("pane-split-handle").origin + point(px(5.0), px(2.0));
+    let left = Some(MouseButton::Left);
+    p.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    p.cx.simulate_mouse_move(from, left, Modifiers::none());
+    p.draw();
+    assert_eq!(p.session_h(), SESSION_H, "no jump");
+    for (x, dy) in [(-400.0, -30.0), (0.0, -5000.0), (3000.0, -60.0), (-400.0, 10.0)] {
+        p.cx.simulate_mouse_move(from + point(px(x), px(dy)), left, Modifiers::none());
+        p.draw();
+        if dy > -1000.0 {
+            assert_eq!(p.session_h(), SESSION_H - dy);
+        }
+    }
+    // Let go where the window couldn't hear it.
+    p.cx.simulate_mouse_move(from, None, Modifiers::none());
+    p.cx.simulate_mouse_move(from + point(px(0.0), px(-90.0)), left, Modifiers::none());
+    p.draw();
+    assert_eq!(p.session_h(), SESSION_H - 10.0);
+}
+
 #[gpui::test]
 fn a_small_window_keeps_both_sides_usable(cx: &mut TestAppContext) {
     let mut p = open_sized(cx, GpuiSize { width: px(600.0), height: px(500.0) });

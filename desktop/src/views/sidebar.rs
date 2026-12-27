@@ -156,11 +156,15 @@ pub fn width_px(width_cols: u16, window_px: f32) -> f32 {
     f32::from(clamp_sidebar_width(width_cols, window_cols)) * COLUMN_PX
 }
 
-/// The width, in columns, a drag of the gap after the sidebar to `pointer_x`
-/// asks for (the gap's middle follows the pointer), clamped to the window by
-/// the same rule.
-pub fn drag_width_cols(pointer_x: f32, window_px: f32) -> u16 {
-    let desired = ((pointer_x - EDGE - GAP / 2.0) / COLUMN_PX).round().clamp(0.0, f32::from(u16::MAX)) as u16;
+/// The middle of the gap after a sidebar `width` points wide, in the window.
+pub fn gap_middle(width: f32) -> f32 {
+    EDGE + width + GAP / 2.0
+}
+
+/// The width, in columns, that puts the middle of the gap after the sidebar
+/// at `x`, clamped to the window by the same rule.
+pub fn drag_width_cols(x: f32, window_px: f32) -> u16 {
+    let desired = ((x - gap_middle(0.0)) / COLUMN_PX).round().clamp(0.0, f32::from(u16::MAX)) as u16;
     clamp_sidebar_width(desired, (window_px / COLUMN_PX).max(0.0) as u16)
 }
 
