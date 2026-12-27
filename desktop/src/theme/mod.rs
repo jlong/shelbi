@@ -375,18 +375,15 @@ impl Theme {
         Hsla { a: tint.a * self.opacity, ..tint }
     }
 
-    /// The line under the focused pane's header, once the highlight is at
-    /// rest there. In Light it is what a pane without the focus shows, the
-    /// window's background (`sidebar`), whatever the theme or contrast;
-    /// `divider_strong` is darker than that on a light canvas. On glass it is
-    /// the tint that makes the canvas that color ([`Theme::fill_on`]): a
-    /// second coat of the background would let less of the desktop through.
+    /// The line under the focused pane's header: what a pane without the
+    /// focus shows, the window's background (`sidebar`), whatever the theme or
+    /// contrast. On glass it is the tint that makes the canvas that color
+    /// ([`Theme::fill_on`]): a second coat of the background would let less of
+    /// the desktop through. So it goes on the window's card and nowhere else
+    /// ([`card::line`]), and is the app's own theme's, which the card is
+    /// painted with ([`surface::Surfaces::header_line`]).
     pub fn header_line(&self) -> Hsla {
-        if self.is_dark() {
-            self.divider_strong
-        } else {
-            self.fill_on(self.sidebar, self.canvas)
-        }
+        self.fill_on(self.sidebar, self.canvas)
     }
 
     /// The window opacity the surfaces carry (1 is opaque).

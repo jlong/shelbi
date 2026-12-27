@@ -225,12 +225,8 @@ mod tests {
     /// The line under a focused pane's header: the background's color, on
     /// glass too, where a desktop of the canvas's color shows it exactly.
     #[test]
-    fn a_light_header_line_is_the_backgrounds_color_on_glass() {
+    fn a_header_line_is_the_backgrounds_color_on_glass() {
         for solid in themes() {
-            if solid.is_dark() {
-                assert_eq!(solid.with_opacity(0.5).header_line(), solid.divider_strong);
-                continue;
-            }
             assert_eq!(solid.header_line(), solid.sidebar);
             for opacity in [0.85, 0.3] {
                 let glass = solid.with_opacity(opacity);

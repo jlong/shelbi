@@ -15,9 +15,9 @@ impl ShelbiWindow {
     /// pane (Settings).
     pub(crate) fn main_pane_frame(&self, surfaces: &Surfaces, cx: &mut Context<Self>) -> Option<PaneFrame> {
         let spot = PaneSpot { at: self.pane_home()?, id: None };
-        let lit = surfaces.lit(card::MAIN, self.main_has_pane_focus());
+        let line = surfaces.header_line(card::MAIN, self.main_has_pane_focus());
         let model = self.pane_model().map(|model| PaneModel { focused_is_session: false, ..model });
-        Some(PaneFrame::new(spot, lit, model, &self.pane_menu, cx.entity().downgrade()))
+        Some(PaneFrame::new(spot, line, model, &self.pane_menu, cx.entity().downgrade()))
     }
 
     /// A press on the header of the pane at `spot`: the pane takes the

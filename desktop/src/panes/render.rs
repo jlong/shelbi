@@ -281,7 +281,7 @@ fn pane_element(
     let content = set.layout.pane(id);
     let spot = PaneSpot { at: at.clone(), id: (!content.is_some_and(PaneContent::is_main)).then(|| id.clone()) };
     let model = PaneModel { focused_is_session: content.is_some_and(PaneContent::is_session), ..set.layout.pane_model() };
-    let frame = PaneFrame::new(spot, surfaces.lit(&key, focused), Some(model), menu, cx.entity().downgrade());
+    let frame = PaneFrame::new(spot, surfaces.header_line(&key, focused), Some(model), menu, cx.entity().downgrade());
     let content = surface::on_pane(&surfaces.pane(&key, focused), frame, cx, |theme, cx| {
         pane_content(set, at, id, main, focused, theme, now, cx)
     });

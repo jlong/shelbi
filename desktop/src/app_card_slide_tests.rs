@@ -639,3 +639,121 @@ fn every_frame_shows_one_whole_card_and_nothing_else_changing(cx: &mut TestAppCo
         }
     }
 }
+
+/// The themes the header line is looked at in: dark, light and imported ones,
+/// opaque and on glass.
+fn line_themes() -> Vec<Theme> {
+    use shelbi_app::theme::{Appearance, ThemeChoice};
+    let imported = |id| ThemeChoice::parse(id).expect("a palette");
+    let dark = ClientTheme::roadster(ThemePreference::Dark);
+    let light = ClientTheme::roadster(ThemePreference::Light);
+    let settings = [
+        (dark, WindowAppearance::Dark),
+        (light, WindowAppearance::Light),
+        (dark.with_slot(Appearance::Dark, imported("tokyo-night")), WindowAppearance::Dark),
+        (light.with_slot(Appearance::Light, imported("catppuccin-latte")), WindowAppearance::Light),
+    ];
+    let opaque = settings.map(|(setting, window)| Theme::resolve_in(None, setting, 0, window));
+    opaque.into_iter().flat_map(|t| [t, t.with_opacity(0.7)]).collect()
+}
+
+/// Look at the lines of `headers` in the frame last drawn: where the card is,
+/// a line is painted on it in the color of the background; anywhere else there
+/// is only the background, as there is beside it. How many points were on the
+/// card, and how many weren't.
+#[track_caller]
+fn lines_are_only_on_the_card(r: &mut Rig, theme: &Theme, headers: &[&'static str], what: &str) -> [usize; 2] {
+    let card = r.card();
+    let mut seen = [0, 0];
+    for name in headers {
+        let bar = r.at(name);
+        let y = bar.bottom() - px(0.5);
+        // All along it, and close by the card's edges.
+        let along = (0..=(bar.size.width.as_f32() / 8.0) as usize).map(|i| bar.left() + px(8.0 * i as f32 + 0.5));
+        let edges = [card.left(), card.right()].into_iter().flat_map(|x| [-14.0, -3.0, 3.0, 14.0].map(|d| x + px(d)));
+        for x in along.chain(edges).filter(|x| *x > bar.left() && *x < bar.right()) {
+            let at = point(x, y);
+            let Some(on) = on_card(card, at) else {
+                continue;
+            };
+            let coats = update(r.cx, r.h, |_, window, _| painted::coats(window, at));
+            let what = format!("{what}, {name} at {at:?}, on the card: {on}, card {card:?}: {coats:?}");
+            let surface = if on { theme.canvas } else { theme.sidebar };
+            if theme.translucent() {
+                // One coat of the glass, and on the card the line's over it.
+                assert!(painted::same(coats[0], surface), "{what}");
+                assert_eq!(coats.len(), 1 + usize::from(on), "{what}");
+                assert!(!on || painted::same(coats[1], theme.header_line()), "{what}");
+            } else {
+                let last = *coats.last().expect("painted");
+                assert!(last.a >= 1.0 && painted::same(last, theme.sidebar), "{what}");
+                assert!(coats.iter().all(|c| c.a >= 1.0), "nothing half there: {what}");
+            }
+            seen[usize::from(!on)] += 1;
+        }
+    }
+    seen
+}
+
+/// The line under a header is only where the card is, in every frame of a
+/// slide: there is none left where the card was, and none waiting where it is
+/// going.
+#[gpui::test]
+fn a_headers_line_is_only_on_the_card(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx);
+    for (split, there, back) in [
+        (PaneCommand::SplitRight, Direction::Left, Direction::Right),
+        (PaneCommand::SplitDown, Direction::Up, Direction::Down),
+    ] {
+        let pane = split_with(r.cx, r.h, split, LaunchKind::Shell);
+        let headers = ["pane-header-main", leak(format!("pane-header-pane-{pane}"))];
+        r.land();
+        for theme in line_themes() {
+            r.cx.update(|cx| crate::theme::install(theme, cx));
+            r.draw();
+            for to in [there, back] {
+                let what = format!("{:?} at {}, {to:?}", theme.choice, theme.opacity());
+                lines_are_only_on_the_card(&mut r, &theme, &headers, &format!("{what}, before"));
+                r.command(PaneCommand::Focus(to));
+                let mut both = 0;
+                while r.sliding() {
+                    let [on, off] = lines_are_only_on_the_card(&mut r, &theme, &headers, &what);
+                    both += usize::from(on > 0 && off > 0);
+                    r.frame();
+                }
+                assert!(both >= 5, "{what}: {both} frames with some of a line on the card and some off it");
+                let [on, off] = lines_are_only_on_the_card(&mut r, &theme, &headers, &format!("{what}, after"));
+                assert!(on > 0 && off > 0, "{what}: at rest the line is under one header");
+            }
+        }
+        r.command(PaneCommand::Close);
+        r.land();
+    }
+}
+
+/// With Reduce Motion the line is under the other header in the next frame,
+/// all of it, with the card.
+#[gpui::test]
+fn with_reduce_motion_the_line_goes_at_once(cx: &mut TestAppContext) {
+    let (mut r, shell) = Rig::split(cx);
+    let id = shell.strip_prefix("pane-").expect("a pane's region");
+    let headers = ["pane-header-main", leak(format!("pane-header-pane-{id}"))];
+    update(r.cx, r.h, |w, _, _| w.reduce_motion = Rc::new(|| true));
+    for theme in line_themes() {
+        r.cx.update(|cx| crate::theme::install(theme, cx));
+        r.draw();
+        for (to, region, [lined, bare]) in [
+            (Direction::Left, "pane-main", headers),
+            (Direction::Right, shell, [headers[1], headers[0]]),
+        ] {
+            r.command(PaneCommand::Focus(to));
+            assert!(!r.sliding());
+            assert_eq!(r.card(), r.at(region));
+            let what = format!("{:?} at {}, {to:?}", theme.choice, theme.opacity());
+            let [on, off] = lines_are_only_on_the_card(&mut r, &theme, &[lined], &what);
+            assert!(on > 0 && off == 0, "{what}: all along it");
+            let [on, off] = lines_are_only_on_the_card(&mut r, &theme, &[bare], &what);
+            assert!(on == 0 && off > 0, "{what}: none left");
+        }
+    }
+}

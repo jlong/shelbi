@@ -33,6 +33,8 @@
 //!   covers it ([`covered`]);
 //! - what has to hide something under it, and so can't let the card show
 //!   through, paints the card itself ([`ground`]);
+//! - what is only on the card, the line under a pane's header, is cut to it
+//!   ([`line`]);
 //! - it is the regions' corners that are cleaned up, not the card's, which
 //!   is passing under them ([`region_corners`]).
 
@@ -178,6 +180,28 @@ pub fn ground(theme: &Theme) -> Option<impl IntoElement> {
         .left_0()
         .size_full()
     })
+}
+
+/// The part of the window's card in this element's parent, in `color`: a line
+/// that is on the card and nowhere else, wherever the card is. It is the card
+/// itself painted again, cut to the parent, so it ends where the card does,
+/// round corners included. The parent must be `relative` or `absolute`.
+pub fn line(color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |all, _, window, cx| {
+            let Some(card) = bounds(window, cx) else {
+                return;
+            };
+            window.with_content_mask(Some(ContentMask { bounds: all }), |window| {
+                window.paint_quad(gpui::fill(card, color).corner_radii(Corners::all(px(RADIUS))));
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// How much of each region in `track` a card at `card` covers, 0 to 1.

@@ -108,8 +108,8 @@ fn every_page_and_its_split_panes_have_the_same_header(cx: &mut TestAppContext) 
     }
 }
 
-/// While the highlight slides, the line fades out of one header and into the
-/// other.
+/// While the highlight slides, each header has the line for as long as some of
+/// the highlight is on its pane. (Where on it: `app_card_slide_tests.rs`.)
 #[gpui::test]
 fn the_line_goes_in_step_with_the_highlight(cx: &mut TestAppContext) {
     let (_f, h, _, _s) = steady(cx);
@@ -134,10 +134,10 @@ fn the_line_goes_in_step_with_the_highlight(cx: &mut TestAppContext) {
     assert_eq!(lined(cx, h, &both), ["main"]);
 }
 
-/// The line's color, as the screen gets it: in a light theme the color of a
-/// pane without the focus, in a dark one `divider_strong` over the canvas.
+/// The line's color, as the screen gets it: in every theme the color of a
+/// pane without the focus.
 #[gpui::test]
-fn the_line_is_an_unselected_panes_color_in_light(cx: &mut TestAppContext) {
+fn the_line_is_an_unselected_panes_color(cx: &mut TestAppContext) {
     use shelbi_app::theme::{Appearance, ClientTheme, ThemeChoice, ThemePreference};
     let (_f, h, _, _s) = steady(cx);
     go(cx, h, &Page::Changelog);
@@ -163,12 +163,9 @@ fn the_line_is_an_unselected_panes_color_in_light(cx: &mut TestAppContext) {
             assert_eq!((line.size.height, line.bottom()), (px(1.0), bar.bottom()), "{what}");
             let coats = update(cx, h, |_, window, _| painted::coats(window, line.center()));
             let top = *coats.last().expect("painted");
-            if theme.is_dark() {
-                assert_eq!(top, theme.divider_strong, "{what}");
-            } else {
-                let unselected = painted_in(cx, h, if off == "main" { "pane-main".into() } else { off.clone() });
-                assert!(top.a >= 1.0 && painted::same(top, unselected), "{what}: {top:?}, not {unselected:?}");
-            }
+            let unselected = painted_in(cx, h, if off == "main" { "pane-main".into() } else { off.clone() });
+            assert!(top.a >= 1.0 && painted::same(top, unselected), "{what}: {top:?}, not {unselected:?}");
+            assert!(!painted::same(top, theme.canvas), "{what}: it shows on the highlight");
         }
     }
 }
