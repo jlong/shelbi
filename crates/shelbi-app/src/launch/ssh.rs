@@ -1368,16 +1368,17 @@ mod tests {
             Some("/Users/jlong/.shelbi/ssh/r-%C"),
         );
         assert_eq!(
-            &argv[..5],
+            &argv[..6],
             [
                 "env",
                 "SSH_ASKPASS=/Applications/Shelbi.app/Contents/MacOS/shelbi-desktop",
                 "SSH_ASKPASS_REQUIRE=force",
                 "SHELBI_ASKPASS_HELPER=1",
+                &format!("SHELBI_ASKPASS_APP={}", std::process::id()),
                 "SHELBI_ASKPASS_HOST=jlong@devbox",
             ]
         );
-        assert_eq!(&argv[5..7], ["ssh", "-t"]);
+        assert_eq!(&argv[6..8], ["ssh", "-t"]);
         assert!(has(&argv, ["-o", "BatchMode=no"]), "{argv:?}");
         assert!(!argv.iter().any(|a| a == "BatchMode=yes"));
         assert!(has(&argv, ["-o", "ControlMaster=auto"]));

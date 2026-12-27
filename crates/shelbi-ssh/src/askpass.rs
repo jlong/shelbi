@@ -13,7 +13,9 @@
 //!   `main`; it takes exactly that shape, with `SSH_ASKPASS_REQUIRE` set too,
 //!   so a `shelbi` that merely inherited the variable runs as itself);
 //! - [`HOST_ENV`], the host as the user typed it, so the dialog says who is
-//!   asking.
+//!   asking;
+//! - [`APP_ENV`], the process id of the Shelbi that started `ssh`, so the
+//!   helper can tell when nobody is left to use an answer.
 //!
 //! The helper shows ssh's own prompt text in a native macOS dialog
 //! (`osascript`'s `display dialog`): a hidden text field for a password,
@@ -26,6 +28,11 @@
 //! answer goes from `osascript`'s stdout straight to ssh: Shelbi never reads,
 //! logs or stores it, and it is never on a command line. Cancel (or No)
 //! exits non-zero, which ssh reads as a refusal.
+//!
+//! The dialog never outlives who asked for it. `ssh` is a process of its own
+//! and doesn't notice Shelbi quitting (or crashing), so the helper does: it
+//! ends its dialog and the `ssh` that asked. Only that one: a connection that
+//! is already up has no helper waiting.
 //!
 //! The dialog is shown only where one can be: macOS, `osascript` present,
 //! and a GUI login session (`launchctl managername` is `Aqua`, not an SSH
@@ -60,6 +67,10 @@ pub const HELPER_ENV: &str = "SHELBI_ASKPASS_HELPER";
 /// The host the user is signing in to, as they typed it: the dialog names
 /// it so the remote's prompt reads as the remote's.
 pub const HOST_ENV: &str = "SHELBI_ASKPASS_HOST";
+
+/// The process id of the Shelbi that started the `ssh`: once it's gone, the
+/// helper ends the sign-in rather than ask for nobody.
+pub const APP_ENV: &str = "SHELBI_ASKPASS_APP";
 
 /// The [`PromptWatch`] socket the helper reports an open dialog to.
 pub const NOTIFY_ENV: &str = "SHELBI_ASKPASS_NOTIFY";
@@ -167,6 +178,7 @@ impl Askpass {
             ("SSH_ASKPASS", self.helper.clone().into_os_string()),
             ("SSH_ASKPASS_REQUIRE", "force".into()),
             (HELPER_ENV, "1".into()),
+            (APP_ENV, std::process::id().to_string().into()),
         ];
         if let Some(host) = &self.host {
             env.push((HOST_ENV, host.into()));
@@ -320,24 +332,56 @@ pub fn run_helper(prompt: &str) -> i32 {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
+    ask(&mut cmd, asking_app())
+}
+
+/// The Shelbi that started the `ssh` this helper answers ([`APP_ENV`]).
+/// `None` when the helper is run by hand.
+fn asking_app() -> Option<u32> {
+    std::env::var(APP_ENV).ok()?.trim().parse().ok()
+}
+
+/// Run `dialog` until the user answers it, and return its exit code. When
+/// `ssh` ends first, so does the dialog; when `app` does, so do both.
+fn ask(dialog: &mut Command, app: Option<u32>) -> i32 {
+    let ssh = parent_pid();
+    let app_gone = || app.is_some_and(|pid| !shelbi_core::platform::pid_alive(pid));
+    // Shelbi quit while ssh was still connecting.
+    if app_gone() {
+        end_ssh(ssh);
+        return 1;
+    }
+    let Ok(mut child) = dialog.spawn() else {
         return 1;
     };
-    let parent = parent_pid();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.code().unwrap_or(1),
             Ok(None) => {}
             Err(_) => return 1,
         }
-        // ssh gave up on us (killed, or its caller abandoned the step): take
-        // the dialog down rather than leave it orphaned on screen.
-        if parent_pid() != parent {
+        // ssh gave up on us (killed, or its caller abandoned the step), or
+        // Shelbi quit: take the dialog down rather than leave it on screen.
+        let app_gone = app_gone();
+        if app_gone || parent_pid() != ssh {
             let _ = child.kill();
             let _ = child.wait();
+            if app_gone {
+                end_ssh(ssh);
+            }
             return 1;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// End `ssh`, the parent this helper started with, unless it already ended.
+/// A refusal alone wouldn't: ssh would go on to its next key or password try.
+/// SIGKILL, since an `ssh` the desktop app started may have SIGTERM blocked
+/// ([`shelbi_core::platform::unblock_signals`]).
+fn end_ssh(ssh: u32) {
+    if ssh > 1 && parent_pid() == ssh {
+        let _ = shelbi_core::platform::send_signal(ssh, shelbi_core::platform::signal::SIGKILL);
     }
 }
 
@@ -738,11 +782,12 @@ mod tests {
                 ),
                 ("SSH_ASKPASS_REQUIRE", OsString::from("force")),
                 (HELPER_ENV, OsString::from("1")),
+                (APP_ENV, OsString::from(std::process::id().to_string())),
             ]
         );
         let mut cmd = Command::new("ssh");
         askpass.apply(&mut cmd);
-        assert_eq!(cmd.get_envs().count(), 3);
+        assert_eq!(cmd.get_envs().count(), 4);
         assert_eq!(cmd.get_args().count(), 0, "nothing on the command line");
 
         let for_devbox = askpass.with_host("jlong@devbox");
@@ -963,5 +1008,177 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    // The app going away while ssh is asking, with every process real but the
+    // `ssh` and the dialog: this test starts itself as the app
+    // (`as_the_app`), whose stand-in `ssh` runs this binary once more as the
+    // helper (`as_the_helper`). Each writes its pid in a shared folder.
+    #[cfg(unix)]
+    mod the_app_goes_away {
+        use super::*;
+        use shelbi_state::test_support::write_executable;
+
+        const DIR: &str = "SHELBI_TEST_ASKPASS_DIR";
+        const MODULE: &str = "askpass::tests::the_app_goes_away";
+
+        /// The folder, when this process is one of the test's own.
+        fn dir() -> Option<PathBuf> {
+            std::env::var_os(DIR).map(PathBuf::from)
+        }
+
+        /// Starts the helper itself (no subshell between them) and takes its
+        /// output, as ssh does. Asks once `may-ask` is there. Like ssh after a
+        /// refusal, it doesn't end because the helper did.
+        const SSH: &str = "echo $$ > \"$0/ssh\"
+            until [ -e \"$0/may-ask\" ]; do sleep 0.05; done
+            \"$SSH_ASKPASS\" 'Enter passphrase for key: ' > \"$0/answer\"
+            sleep 60; :";
+
+        #[test]
+        fn as_the_app() {
+            let Some(dir) = dir() else { return };
+            // A connection that's up already.
+            let mut up = Command::new("sleep").arg("60").spawn().unwrap();
+            std::fs::write(dir.join("connection"), up.id().to_string()).unwrap();
+            let askpass = Askpass::new(dir.join("helper.sh"));
+            let quit = dir.join("quit");
+            std::thread::spawn(move || {
+                let mut ssh = Command::new("sh");
+                ssh.args(["-c", SSH]).arg(&dir);
+                let _ = run_until(&mut ssh, Some(&askpass), Duration::from_secs(60));
+            });
+            while !quit.exists() && up.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::process::exit(0);
+        }
+
+        #[test]
+        fn as_the_helper() {
+            let Some(dir) = dir() else { return };
+            std::fs::write(dir.join("helper"), std::process::id().to_string()).unwrap();
+            let mut dialog = Command::new("sh");
+            dialog.args(["-c", "echo $$ > \"$0/dialog\"; exec sleep 60"]).arg(&dir);
+            std::process::exit(ask(&mut dialog, asking_app()));
+        }
+
+        struct App {
+            dir: PathBuf,
+            process: std::process::Child,
+        }
+
+        impl App {
+            fn start(name: &str) -> App {
+                let dir = std::env::temp_dir().join(format!("shelbi-askpass-{name}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let exe = std::env::current_exe().unwrap();
+                write_executable(
+                    dir.join("helper.sh"),
+                    format!("#!/bin/sh\nexec '{}' --exact {MODULE}::as_the_helper\n", exe.display()),
+                );
+                let process = Command::new(&exe)
+                    .args(["--exact", &format!("{MODULE}::as_the_app")])
+                    .env(DIR, &dir)
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                App { dir, process }
+            }
+
+            fn touch(&self, name: &str) {
+                std::fs::write(self.dir.join(name), "").unwrap();
+            }
+
+            /// The pid `name` wrote, once it has.
+            fn pid(&self, name: &str) -> u32 {
+                let mut pid = None;
+                wait_until(&format!("{name} to start"), || {
+                    pid = std::fs::read_to_string(self.dir.join(name)).ok().and_then(|t| t.trim().parse().ok());
+                    pid.is_some()
+                });
+                pid.unwrap()
+            }
+
+            fn quit(&mut self) {
+                self.touch("quit");
+                self.process.wait().unwrap();
+            }
+        }
+
+        impl Drop for App {
+            fn drop(&mut self) {
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                for name in ["connection", "ssh", "helper", "dialog"] {
+                    let pid = std::fs::read_to_string(self.dir.join(name)).ok().and_then(|t| t.trim().parse().ok());
+                    if let Some(pid) = pid.filter(|pid| running(*pid)) {
+                        let _ = shelbi_core::platform::send_signal(pid, libc::SIGKILL);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        /// Whether `pid` runs. One that ended but that nobody collected (an
+        /// orphan in a container with no init) doesn't.
+        fn running(pid: u32) -> bool {
+            let ps = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+            let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+
+        fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+            // Less than the stand-ins last, so none passes by ending on its own.
+            let until = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < until, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn ends_the_sign_in(name: &str, leave: impl FnOnce(&mut App)) {
+            let mut app = App::start(name);
+            app.touch("may-ask");
+            let asking = ["ssh", "helper", "dialog"].map(|name| (name, app.pid(name)));
+            let connection = app.pid("connection");
+            // Several of the helper's looks: an app that's there is left alone.
+            std::thread::sleep(Duration::from_millis(500));
+            for (name, pid) in asking {
+                assert!(running(pid), "{name} waits for the answer");
+            }
+
+            leave(&mut app);
+            for (name, pid) in asking {
+                wait_until(&format!("{name} to end"), || !running(pid));
+            }
+            assert!(running(connection), "a connection that's up stays");
+        }
+
+        #[test]
+        fn quitting_ends_the_ssh_that_asks_and_its_dialog() {
+            ends_the_sign_in("quit", App::quit);
+        }
+
+        #[test]
+        fn so_does_a_crash() {
+            ends_the_sign_in("crash", |app| {
+                app.process.kill().unwrap();
+                app.process.wait().unwrap();
+            });
+        }
+
+        #[test]
+        fn an_ssh_that_asks_after_the_app_quit_shows_no_dialog() {
+            let mut app = App::start("late");
+            let ssh = app.pid("ssh");
+            app.quit();
+            assert!(running(ssh), "still connecting");
+            app.touch("may-ask");
+            wait_until("ssh to end", || !running(ssh));
+            assert!(app.dir.join("helper").exists(), "it asked");
+            assert!(!app.dir.join("dialog").exists(), "nobody was there to answer");
+        }
     }
 }
