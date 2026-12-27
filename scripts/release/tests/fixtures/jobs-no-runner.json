@@ -1,0 +1,103 @@
+{
+  "total_count": 14,
+  "jobs": [
+    {
+      "id": 161155069011,
+      "name": "Validate release",
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 1000011700
+    },
+    {
+      "id": 161164049141,
+      "name": "Smoke x86_64-unknown-linux-gnu",
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 1000011701
+    },
+    {
+      "id": 161164049156,
+      "name": "Smoke aarch64-unknown-linux-gnu",
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 1000011702
+    },
+    {
+      "id": 161167044836,
+      "name": "Build release artifacts",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "runner_id": 0
+    },
+    {
+      "id": 161172907652,
+      "name": "Check release artifacts on ARM Linux",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172907780,
+      "name": "Prepare downstream publication",
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 1000011706
+    },
+    {
+      "id": 161172908091,
+      "name": "Publish GitHub release",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172908617,
+      "name": "Open Homebrew tap PR",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172908852,
+      "name": "Verify APT install",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172908941,
+      "name": "Desktop app (Shelbi.app)",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172908966,
+      "name": "Publish APT repository",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172909070,
+      "name": "Desktop app (Linux archive)",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172909098,
+      "name": "Publish AUR packages",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    },
+    {
+      "id": 161172909322,
+      "name": "Verify desktop cask install",
+      "status": "completed",
+      "conclusion": "skipped",
+      "runner_id": null
+    }
+  ]
+}

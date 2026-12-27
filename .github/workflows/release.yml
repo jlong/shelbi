@@ -660,7 +660,19 @@ jobs:
           if [ "$CASK_UPDATED" = "true" ]; then
             git add Casks/shelbi-desktop.rb
           fi
+          # A re-run after the tap already took this version (desktop-release
+          # was run again without a notarized app, or someone merged by hand).
+          if git diff --cached --quiet; then
+            echo "::notice::The tap already has shelbi ${version}; nothing to open or merge."
+            exit 0
+          fi
           git commit -m "shelbi ${version}"
+          # A re-run finds the branch of the attempt before it. The checkout
+          # doesn't know that branch, and --force-with-lease refuses to replace
+          # one it has never seen.
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            git fetch --depth 1 origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+          fi
           git push --force-with-lease origin "$branch"
           # Create the PR, or reuse the open one if this tag is being re-run.
           if pr_url="$(gh pr create \
@@ -685,41 +697,15 @@ jobs:
           fi
           echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
 
+      # Merges only when the tap's `test` concluded with success, and starts it
+      # again when GitHub had no macOS runner for it.
       - name: Merge tap PR once green
+        if: steps.tap_pr.outputs.pr_url != ''
         working-directory: homebrew-tap
         env:
           GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
           PR_URL: ${{ steps.tap_pr.outputs.pr_url }}
-        run: |
-          # Wait for the tap's `test` check to finish, then squash-merge so the
-          # formula lands on the tap's main with no manual step. Fail the job
-          # loudly (rather than leaving the PR open) if the check goes red, the
-          # merge is blocked, or CI never registers a check.
-          attempts=20
-          status=0
-          for attempt in $(seq 1 "$attempts"); do
-            status=0
-            # Capture output so we can recognise the "checks haven't registered
-            # yet" state, then echo it to the log for the run record.
-            output=$(gh pr checks "$PR_URL" --watch --fail-fast 2>&1) || status=$?
-            printf '%s\n' "$output"
-            if [ "$status" -eq 0 ]; then
-              break
-            fi
-            # "No checks reported yet" is signalled inconsistently by gh: exit 8
-            # in some versions, but exit 1 + a "no checks reported" message in
-            # others (observed on v0.8.0). Treat either as "CI hasn't registered
-            # a run yet" and keep polling. Any other non-zero is a real failure.
-            if { [ "$status" -eq 8 ] || printf '%s' "$output" | grep -qi "no checks reported"; } \
-              && [ "$attempt" -lt "$attempts" ]; then
-              echo "No checks reported on the tap PR yet (attempt ${attempt}/${attempts}); waiting for CI to start..."
-              sleep 15
-              continue
-            fi
-            echo "::error::Tap PR checks did not pass (exit ${status}): $PR_URL"
-            exit 1
-          done
-          gh pr merge "$PR_URL" --squash --delete-branch
+        run: ../shelbi/scripts/release/merge-tap-pr.sh "$PR_URL"
 
   apt-publish:
     name: Publish APT repository
@@ -941,12 +927,17 @@ jobs:
     steps:
       - name: Downstream release state
         env:
+          RELEASE_RESULT: ${{ needs.release.result }}
           HOMEBREW_RESULT: ${{ needs.homebrew-pr.result }}
           APT_RESULT: ${{ needs.apt-publish.result }}
           DESKTOP_RESULT: ${{ needs.desktop-release.result }}
           DESKTOP_NOTARIZED: ${{ needs.desktop-release.outputs.notarized }}
           AUR_RESULT: ${{ needs.aur-publish.result }}
         run: |
+          if [ "$RELEASE_RESULT" != "success" ]; then
+            echo "::warning title=Nothing published::The GitHub release was not created (result: $RELEASE_RESULT), so nothing downstream ran either. See \"No free macOS runner\" in docs/release.md if a job was cancelled before its first step."
+            exit 0
+          fi
           cat <<EOF
           GitHub Release artifacts, checksums, .deb package, and attestations are published.
 

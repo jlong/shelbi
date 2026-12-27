@@ -1,0 +1,33 @@
+{
+  "data": {
+    "resource": {
+      "state": "MERGED",
+      "headRefOid": "14b92fbcd9e98a0513c399cf8990ee67f4e042b9",
+      "headRefName": "dependabot/github_actions/github-actions-7cb92c41ce",
+      "commits": {
+        "nodes": [
+          {
+            "commit": {
+              "oid": "14b92fbcd9e98a0513c399cf8990ee67f4e042b9",
+              "statusCheckRollup": {
+                "contexts": {
+                  "nodes": [
+                    {
+                      "name": "test",
+                      "status": "COMPLETED",
+                      "conclusion": "SKIPPED",
+                      "detailsUrl": "https://github.com/Homebrew/brew/actions/runs/51752851870/job/159989549498",
+                      "annotations": {
+                        "nodes": []
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

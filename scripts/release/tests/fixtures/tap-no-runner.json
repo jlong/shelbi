@@ -1,0 +1,40 @@
+{
+  "data": {
+    "resource": {
+      "state": "MERGED",
+      "headRefOid": "8eb70ec6756b35d039b62b36a7dc7de899011408",
+      "headRefName": "shelbi-0.18.0",
+      "commits": {
+        "nodes": [
+          {
+            "commit": {
+              "oid": "8eb70ec6756b35d039b62b36a7dc7de899011408",
+              "statusCheckRollup": {
+                "contexts": {
+                  "nodes": [
+                    {
+                      "name": "test",
+                      "status": "COMPLETED",
+                      "conclusion": "CANCELLED",
+                      "detailsUrl": "https://github.com/jlong/homebrew-shelbi/actions/runs/52131521500/job/161199275794",
+                      "annotations": {
+                        "nodes": [
+                          {
+                            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+                          },
+                          {
+                            "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

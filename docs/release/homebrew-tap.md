@@ -34,10 +34,18 @@ Set these values in `jlong/shelbi`:
 ## Automatic Merge
 
 The `homebrew-pr` job does not stop at opening the PR. It waits for the tap's
-`test` check with `gh pr checks --watch`, then squash-merges the PR (deleting the
-branch) so the new formula lands on the tap's `main` without a human merge. The
-job fails loudly if the check goes red, the merge is blocked, or CI never
-reports a check, so a broken formula never lands and never sits silently open.
+`test` check, then squash-merges the PR (deleting the branch) so the new formula
+lands on the tap's `main` without a human merge. `scripts/release/merge-tap-pr.sh`
+does this. It reads the check's conclusion itself and merges only on success, and
+only the commit that was tested. It does not use the exit code of
+`gh pr checks`, which is 0 for a cancelled check: that merged v0.17.0 and v0.18.0
+before their tests had run. If the check fails, is skipped or cancelled, or never
+starts, or the merge is blocked, the job fails and the PR stays open.
+
+When GitHub had no macOS runner for `test`, the job starts it again up to three
+times, by pushing an empty commit to the PR's branch (squashed away by the
+merge). After that it fails and says how to go on. See
+[No free macOS runner](../release.md#no-free-macos-runner).
 
 This requires the tap to run a PR check named `test` (the tap CI that runs
 `brew audit --strict` and installs the formula). If tap `main` is branch
@@ -131,7 +139,10 @@ installed app with `open -W --stdout <file> -a /Applications/Shelbi.app --args
 
 **Tap CI.** The tap's `tap-ci.yml` only triggers on `Formula/**` and only
 audits the formula. A release PR that bumps both still runs it (the formula
-changed), but the cask itself goes unaudited. To cover it, add `Casks/**` to
+changed), but the cask itself goes unaudited. A PR that changes only the cask,
+which happens when `desktop-release` had to be run again after the formula was
+merged, starts no `test` at all, so `homebrew-pr` refuses to merge it. To cover
+both, add `Casks/**` to
 both `paths` filters and these steps to the `test` job:
 
 ```yaml

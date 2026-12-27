@@ -1,0 +1,19 @@
+{
+  "data": {
+    "resource": {
+      "state": "MERGED",
+      "headRefOid": "66ddfeb0379cdd2ec1a5786083dcb9d986985d3a",
+      "headRefName": "shelbi-0.13.2",
+      "commits": {
+        "nodes": [
+          {
+            "commit": {
+              "oid": "66ddfeb0379cdd2ec1a5786083dcb9d986985d3a",
+              "statusCheckRollup": null
+            }
+          }
+        ]
+      }
+    }
+  }
+}

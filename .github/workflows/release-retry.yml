@@ -1,0 +1,36 @@
+name: release-retry
+
+# GitHub cancels a job that waits 15 minutes for a runner, which the release's
+# macOS jobs do when runners are short. This runs the rest of that release
+# again, up to three times, when a missing runner is all that went wrong. It has
+# to be a workflow of its own: a run can't be started again while it is running.
+#
+# Only for a tag's release run, never for a dry run. No job here uses macOS.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  retry:
+    name: Retry jobs that never got a runner
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Starts the run's unfinished jobs again.
+      actions: write
+      # Reads why GitHub cancelled a job.
+      checks: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run them again if only runners were missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/release/retry-without-runner.sh "$RUN_ID"
