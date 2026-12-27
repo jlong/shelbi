@@ -1865,7 +1865,8 @@ function SegSpans({ segs }: { segs: Segment[] }) {
           // search box) meet with no seam: an inline span's background only
           // covers the font's content box, a little shorter than the line.
           style.display = "inline-block"
-          style.height = LINE_H
+          // `1lh`: the row's own line height, which the desktop mockup scales.
+          style.height = "1lh"
           style.verticalAlign = "top"
         }
         if (seg.cells !== undefined) {
@@ -1944,7 +1945,7 @@ function NavRow({
   )
 }
 
-// One terminal row's height; filled runs size their boxes to it (`SegSpans`).
+// One terminal row's height.
 const LINE_H = "17px"
 
 const PRE_STYLE: React.CSSProperties = {
