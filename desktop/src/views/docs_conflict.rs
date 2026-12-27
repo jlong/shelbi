@@ -49,7 +49,7 @@ pub(super) struct ConflictPane {
     pub(super) applying: bool,
     /// Why the last Apply was refused.
     pub(super) error: Option<String>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
 }
 
 impl DocsView {
@@ -201,6 +201,12 @@ impl DocsView {
     #[cfg(test)]
     pub fn inspector(&self) -> Option<&Inspector> {
         self.conflict.as_ref().and_then(|c| c.inspector.as_ref()).and_then(|r| r.as_ref().ok())
+    }
+
+    /// The inspector's scroll, while it shows.
+    #[cfg(test)]
+    pub fn conflict_scroll(&self) -> &ScrollHandle {
+        &self.conflict.as_ref().expect("the inspector shows").scroll
     }
 
     #[cfg(test)]

@@ -9,15 +9,12 @@
 //! it and Tab goes to its first control. From a control, Tab goes on to the
 //! next one and Esc back to the page, unless the control uses the key.
 
-use gpui::{px, App, Context, FocusHandle, Focusable, ScrollHandle, WeakFocusHandle, Window};
+use gpui::{App, Context, FocusHandle, Focusable, ScrollHandle, WeakFocusHandle, Window};
 use shelbi_state::keymap::{Key, KeyChord};
 
 use super::{SettingsPage, SettingsView};
+use crate::views::scroll_keys;
 
-/// How far ↑ and ↓ scroll, as the Changelog's.
-const LINE_STEP: f32 = 40.0;
-/// How much of the page a Page Up or Page Down keeps in view.
-const PAGE_OVERLAP: f32 = 48.0;
 /// More controls than a page has: Tab's search for the next one ends.
 const MAX_TAB_STOPS: usize = 500;
 
@@ -142,20 +139,9 @@ impl SettingsView {
 
     /// Scroll the page for `key`. Whether it is a scrolling key.
     fn scroll_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
-        let scroll = self.page_scroll(cx);
-        let max = scroll.max_offset().y;
-        let screen = (scroll.bounds().size.height - px(PAGE_OVERLAP)).max(px(LINE_STEP));
-        let at = -scroll.offset().y;
-        let to = match key {
-            Key::Up => at - px(LINE_STEP),
-            Key::Down => at + px(LINE_STEP),
-            Key::PageUp => at - screen,
-            Key::PageDown => at + screen,
-            Key::Home => px(0.0),
-            Key::End => max,
-            _ => return false,
-        };
-        scroll.set_offset(gpui::point(scroll.offset().x, -to.clamp(px(0.0), max)));
+        if !scroll_keys::scroll(&self.page_scroll(cx), key) {
+            return false;
+        }
         // Each page is a view of its own, drawn again with this one.
         cx.notify();
         true

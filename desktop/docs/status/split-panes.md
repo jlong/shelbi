@@ -1393,6 +1393,11 @@ leftmost place. The decision is shared, `shelbi_app::panes::focus_keys::step`:
   The desktop review and workspace views gained `focus_content` (Tab from
   the panel uses it too), so desktop Ctrl+L now leaves the panel for the
   content as the TUI's did.
+- **Documentation** (`docs-ctrl-l`): its column is Search, the tree and a name
+  being edited, by who has the keyboard, not by the pane the layout has
+  focused. A click in the column over a focused shell leaves the shell the
+  pane Ctrl+L goes to, and what closes over the window gives the keyboard back
+  to the column (`ShelbiWindow::docs_column_over`).
 - **keys.yaml**: the two new defaults *yield*. A chord `keys.yaml` binds to
   another action, in any mode, is dropped from them unless `keys.yaml` names
   them too, so an existing file loads with no new collision or shadow.

@@ -41,9 +41,9 @@ impl ShelbiWindow {
     /// Give the main pane's view the keyboard unless something in it has it.
     fn give_main_pane_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The document's, not the tree's in the leading column.
-        if let Some(docs) = self.docs.clone().filter(|_| self.column.target() == Occupant::Docs) {
+        if self.column.target() == Occupant::Docs {
             self.client.focus_main();
-            docs.update(cx, |docs, cx| docs.focus_document(window, cx));
+            self.focus_main_content(window, cx);
             return;
         }
         let elsewhere = window.focused(cx).is_none_or(|f| f == self.focus_handle)
@@ -68,6 +68,11 @@ impl ShelbiWindow {
         }
         match self.column.target() {
             Occupant::Workspace => self.workspace.clone().map(|w| w.update(cx, |w, cx| w.focus_content(window, cx))),
+            Occupant::Docs => self.docs.clone().map(|docs| {
+                self.docs_column_over = None;
+                docs.update(cx, |docs, cx| docs.focus_content(window, cx));
+                true
+            }),
             _ => None,
         }
     }

@@ -40,6 +40,16 @@ Part of the Documentation (`Plans/docs.md` in the Shelbi ContextStore space).
   selects the first row that matches. Coming back (the palette, a dialog or
   Settings closed, a tab switched) gives the keyboard to whichever of Search,
   the tree and the document had it (`docs_keys` in `ProjectViewState`).
+- **The focus keys** (`docs-ctrl-l`): Ctrl+L from Search, the tree or a name
+  being edited goes to the content pane (`DocsView::focus_content`), and
+  Ctrl+H goes back to Search or the tree, whichever had the keyboard last
+  (`DocsView::focus_column`, `docs_column_keys` in `ProjectViewState`). The
+  pane has a focus of its own for when no document's editor shows: while one
+  is being read, with none open, on an error, a conflict and the set-up
+  screen. There ↑ ↓, Page Up, Page Down, Home and End scroll, and Esc goes to
+  the tree; on the set-up screen Return presses the step's button and ↑ ↓
+  choose a card. A document that comes in takes the keyboard from the pane
+  (`DocsView::keep_content_keys`).
 - **Keys** (the tree has focus; a field takes its own): ↑ ↓, Home / End
   (⌘↑ / ⌘↓), ← closes a folder or steps out, → opens or steps in, Enter
   opens (a folder opens or closes; Enter on the document already open
@@ -129,5 +139,6 @@ folder emoji, the set-up screen. `views::docs::doc_tests`: the document's
 scale tracks `TerminalSettings` (and its height with it), the main area's
 surface is the terminals' in light and dark, at a contrast and on glass. `app::docs_tests`: the nav row's place and
 icon, the push and ‹ / Esc back, the state kept per project, the one-click
-set-up writing the `docs:` block. `SHELBI_VISUAL_ONLY=docs --visual-figma`
+set-up writing the `docs:` block. `app::docs_tests::focus_keys` and
+`app::pane_tests::pages::docs_focus`: the focus keys, unsplit and split. `SHELBI_VISUAL_ONLY=docs --visual-figma`
 renders `docs`, `docs-menu`, `docs-rename`, `docs-undo` and `docs-setup`.

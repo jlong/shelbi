@@ -36,7 +36,9 @@
 //! Documentation.
 //!
 //! A click on a card (its field included) chooses it; Return in a field
-//! presses Set up docs, Esc goes back to the intro. The config's read and
+//! presses Set up docs, ↑ ↓ choose a card, Esc goes back to the intro. With
+//! the keyboard on the pane itself (Ctrl+L) Return presses the step's button
+//! ([`DocsSetupView::key`]). The config's read and
 //! the setup run off the UI thread; once the hub has the docs set up the
 //! view emits [`DocsSetupEvent::SetUp`], and the Documentation reads them
 //! and shows the tree with the README open.
@@ -44,9 +46,10 @@
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, Focusable, Subscription, Window,
+    div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    ScrollHandle, Subscription, Window,
 };
-use gpui_kit::component::input::{Escape, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, InputEvent, InputState, MoveDown, MoveUp};
 use shelbi_app::docs_onboarding::{
     self as model, DocsOnboarding, DocsSetupStep, CHOOSE_BODY, CHOOSE_TITLE, GET_STARTED, INTRO_BODY, INTRO_TITLE,
     LOADING, SET_UP, SOURCES,
@@ -56,8 +59,9 @@ use shelbi_app::settings::docs::Ask;
 use shelbi_app::settings::machine_check::StageState;
 use shelbi_app::settings::store::Store;
 use shelbi_core::DocsSource;
+use shelbi_state::keymap::Key;
 
-use super::host_setup;
+use super::{host_setup, scroll_keys};
 use super::properties::input_field;
 use super::workflow_editor::error_line;
 use crate::assets::{heroicon, icons};
@@ -108,6 +112,9 @@ pub struct DocsSetupView {
     fields: [Entity<InputState>; 2],
     store: Store,
     ask: Ask,
+    /// The pane's own focus, which has the keyboard while no field does.
+    pane: FocusHandle,
+    scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -115,8 +122,8 @@ impl EventEmitter<DocsSetupEvent> for DocsSetupView {}
 
 impl DocsSetupView {
     /// The first run, its config read through `store` at once; the setup
-    /// asks `ask`.
-    pub fn new(store: Store, ask: Ask, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// asks `ask`. `pane` is the focus of the content pane it shows in.
+    pub fn new(store: Store, ask: Ask, pane: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = DocsOnboarding::new();
         let mut subscriptions = Vec::new();
         let fields = [DocsSource::Branch, DocsSource::Folder].map(|source| {
@@ -140,7 +147,15 @@ impl DocsSetupView {
             }));
             input
         });
-        let mut view = DocsSetupView { state, fields, store, ask, _subscriptions: subscriptions };
+        let mut view = DocsSetupView {
+            state,
+            fields,
+            store,
+            ask,
+            pane,
+            scroll: ScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
         view.run(window, cx);
         view
     }
@@ -181,10 +196,50 @@ impl DocsSetupView {
     pub fn get_started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.get_started();
         // The chosen field takes the keys, so Return sets up at once.
-        if let Some(focus) = self.input(self.state.source()).map(|i| i.read(cx).focus_handle(cx)) {
-            window.focus(&focus, cx);
-        }
+        self.focus_choice(window, cx);
         cx.notify();
+    }
+
+    /// The chosen source's field, while it shows.
+    pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let input = self.input(self.state.source()).filter(|_| self.state.step() == DocsSetupStep::Choose)?;
+        Some(input.read(cx).focus_handle(cx))
+    }
+
+    /// Whether the keyboard is in a field that doesn't show any more (Esc
+    /// went back to the intro, or the setup started).
+    pub fn hidden_field_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.state.step() != DocsSetupStep::Choose
+            && self.fields.iter().any(|f| f.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Give the keyboard to the chosen source's field, or to the pane for one
+    /// without a field.
+    fn focus_choice(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.field_focus(cx).unwrap_or_else(|| self.pane.clone()), cx);
+    }
+
+    /// Choose the source `steps` cards down.
+    fn step_choice(&mut self, steps: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.step_source(steps);
+        self.focus_choice(window, cx);
+        cx.notify();
+    }
+
+    /// A key while the pane itself has the keyboard. Return presses the
+    /// step's button, ↑ ↓ choose a card, Esc goes back to the intro, and the
+    /// scrolling keys scroll what doesn't fit. Whether it was one of them.
+    pub fn key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let choosing = self.state.step() == DocsSetupStep::Choose;
+        match key {
+            Key::Enter if self.state.step() == DocsSetupStep::Intro => self.get_started(window, cx),
+            Key::Enter => self.set_up(window, cx),
+            Key::Up if choosing => self.step_choice(-1, window, cx),
+            Key::Down if choosing => self.step_choice(1, window, cx),
+            Key::Esc if choosing => self.back(cx),
+            _ => return scroll_keys::scroll(&self.scroll, key),
+        }
+        true
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
@@ -319,6 +374,15 @@ impl DocsSetupView {
                     cx.stop_propagation();
                 }
             }))
+            // ↑ ↓ in a field, which has one line, choose a card.
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                this.step_choice(-1, window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                this.step_choice(1, window, cx);
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .id("docs-setup-pane")
@@ -329,6 +393,7 @@ impl DocsSetupView {
                     .items_center()
                     .justify_center()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .child(step),
             )
             .into_any_element()

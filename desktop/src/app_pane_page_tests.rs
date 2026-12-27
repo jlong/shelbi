@@ -28,6 +28,10 @@ mod headers;
 #[path = "app_pane_close_tests.rs"]
 mod close_focus;
 
+/// The focus keys on a split Documentation page (`docs-ctrl-l`).
+#[path = "app_docs_pane_tests.rs"]
+mod docs_focus;
+
 type Win = WindowHandle<ShelbiWindow>;
 
 /// A window on alpha whose commands run (the window tests' tap only records

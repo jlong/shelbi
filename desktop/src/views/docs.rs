@@ -39,6 +39,13 @@
 //! back to a Documentation that was showing gives the keyboard to whichever
 //! part had it ([`DocsView::take_keys`]).
 //!
+//! The focus keys step between the column and the content pane. Ctrl+L goes
+//! to the open document, or to the pane itself while none shows
+//! ([`DocsView::focus_content`]), where ↑ ↓, Page Up, Page Down, Home and
+//! End scroll a conflict, the set-up screen has its own keys and Esc goes to
+//! the tree. Ctrl+H goes back to Search or the tree, whichever had it last
+//! ([`DocsView::focus_column`]).
+//!
 //! Every read and write goes to the hub's docs service through the window's
 //! link ([`shelbi_app::docs::ask`]): this machine's hub, or the far one for a
 //! remote project tab. While the Documentation shows, its pushed changes
@@ -81,8 +88,9 @@ use shelbi_app::docs::{Author, DocsFailure, DocsReply, DocsRequest, DocsStatus, 
 use shelbi_app::docs_sub::{DocsMove, DocsWake, SyncWatch};
 use shelbi_app::docs_tree::{TreeRow, DocsTree};
 use shelbi_app::docs_tree_edit::{self as edit, DropAt};
+use shelbi_state::keymap::Key;
 
-use super::{sidebar, task_panel};
+use super::{scroll_keys, sidebar, task_panel};
 use crate::assets::{heroicon, icons, Icon};
 use crate::elements::placed::placed;
 use crate::elements::terminal::settings::TerminalSettings;
@@ -91,6 +99,7 @@ use crate::theme::fold::{self, Folds};
 use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, ROW_RADIUS};
 use crate::theme::Theme;
+use crate::keys::chord_from_keystroke;
 use crate::window_state::DocsKeys;
 
 #[path = "docs_document.rs"]
@@ -206,10 +215,16 @@ impl Render for DocsDragGhost {
 /// set-up form, for one project.
 pub struct DocsView {
     focus: FocusHandle,
+    /// The content pane's own focus: it has the keyboard there while no
+    /// document's editor shows to take it.
+    content: FocusHandle,
     /// Which part had the keyboard last: where it goes back to.
     keys: DocsKeys,
-    /// The part in `keys` isn't there yet (the docs or the document are
-    /// still being read): the tree holds the keyboard for it.
+    /// Which part of the column had it last, Search or the tree: where
+    /// Ctrl+H goes.
+    column_keys: DocsKeys,
+    /// Search isn't there yet (the docs are still being read): the tree
+    /// holds the keyboard for it.
     keys_wait: bool,
     /// The tree's scroll.
     scroll: ScrollHandle,
@@ -359,12 +374,17 @@ impl DocsView {
                 this.took_keys(DocsKeys::Tree);
             }
         }));
+        // On itself or on a control in it (the set-up screen's fields).
+        let content = cx.focus_handle();
+        subs.push(cx.on_focus_in(&content, window, |this, _, _| this.took_keys(DocsKeys::Document)));
         // ⌘+ ⌘− ⌘0 and Settings' terminal font size resize the open
         // document as they do the terminals.
         subs.push(cx.observe_global::<TerminalSettings>(|this, cx| this.apply_body_size(cx)));
         DocsView {
             focus,
+            content,
             keys: DocsKeys::default(),
+            column_keys: DocsKeys::default(),
             keys_wait: false,
             scroll: ScrollHandle::new(),
             ask,
@@ -509,28 +529,40 @@ impl DocsView {
         self.filter.read(cx).focus_handle(cx)
     }
 
+    /// The content pane's own focus.
+    #[cfg(test)]
+    pub fn content_handle(&self) -> &FocusHandle {
+        &self.content
+    }
+
     /// Which part had the keyboard last.
     pub fn keys(&self) -> DocsKeys {
         self.keys
     }
 
+    /// Which part of the column had the keyboard last.
+    pub fn column_keys(&self) -> DocsKeys {
+        self.column_keys
+    }
+
     /// The part the keyboard goes to when the window hands it over
-    /// ([`Self::take_keys`]): where the project was left.
-    pub fn set_keys(&mut self, keys: DocsKeys) {
+    /// ([`Self::take_keys`]), and the one Ctrl+H goes to: where the project
+    /// was left.
+    pub fn set_keys(&mut self, keys: DocsKeys, column: DocsKeys) {
+        self.note_keys(column);
+        self.note_keys(keys);
+    }
+
+    fn note_keys(&mut self, keys: DocsKeys) {
         self.keys = keys;
+        if keys != DocsKeys::Document {
+            self.column_keys = keys;
+        }
     }
 
     fn took_keys(&mut self, keys: DocsKeys) {
-        self.keys = keys;
+        self.note_keys(keys);
         self.keys_wait = false;
-    }
-
-    /// The tree is used while it holds the keyboard for the document the
-    /// project was left in: it keeps it.
-    fn keep_keys_in_tree(&mut self) {
-        if self.keys_wait && self.keys == DocsKeys::Document {
-            self.took_keys(DocsKeys::Tree);
-        }
     }
 
     fn is_set_up(&self) -> bool {
@@ -542,7 +574,7 @@ impl DocsView {
     /// (the tree keeps the keyboard), and one whose docs are still being
     /// read gets it once they're in.
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.keys = DocsKeys::Search;
+        self.note_keys(DocsKeys::Search);
         self.keys_wait = !self.is_set_up();
         if self.keys_wait {
             self.focus.focus(window, cx);
@@ -566,54 +598,131 @@ impl DocsView {
     /// closed, a tab was switched to): the part that had it takes it, as it
     /// was left.
     pub fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A field over a row or in the document already has it.
-        let renaming = self.rename.as_ref().is_some_and(|r| r.input.read(cx).focus_handle(cx).is_focused(window));
-        if renaming || self.document_focus(cx).is_some_and(|f| f.contains_focused(window, cx)) {
-            return;
+        // A field over a row or in the content pane already has it.
+        if !self.renaming_has_keys(window, cx) && !self.content_has_keys(window, cx) {
+            self.give_keys(window, cx);
         }
+    }
+
+    /// Focus the part in `keys`, or what holds the keyboard for it.
+    fn give_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_wait = self.keys == DocsKeys::Search && !self.is_set_up();
         let part = match self.keys {
-            DocsKeys::Search => self.is_set_up().then(|| self.filter.read(cx).focus_handle(cx)),
-            DocsKeys::Tree => Some(self.focus.clone()),
-            DocsKeys::Document => self.document_focus(cx),
+            DocsKeys::Search if !self.keys_wait => self.filter.read(cx).focus_handle(cx),
+            DocsKeys::Search | DocsKeys::Tree => self.focus.clone(),
+            DocsKeys::Document => self.content_focus(cx),
         };
-        self.keys_wait = part.is_none();
-        window.focus(&part.unwrap_or_else(|| self.focus.clone()), cx);
+        window.focus(&part, cx);
         self.settle_keys(window, cx);
     }
 
-    /// Give the open document the keyboard, unless something in it has it.
-    pub fn focus_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(document) = self.document_focus(cx).filter(|f| !f.contains_focused(window, cx)) else {
+    /// Give the column the keyboard (Ctrl+H): the part of it that had it
+    /// last, as it was left. One that has it keeps it.
+    pub fn focus_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column_has_keys(window, cx) {
             return;
-        };
-        self.took_keys(DocsKeys::Document);
-        window.focus(&document, cx);
+        }
+        // A name that couldn't be used is still being edited.
+        if let Some(rename) = &self.rename {
+            window.focus(&rename.input.read(cx).focus_handle(cx), cx);
+            return;
+        }
+        self.keys = self.column_keys;
+        self.give_keys(window, cx);
         cx.notify();
+    }
+
+    /// Give the content pane the keyboard (Ctrl+L, a press on its header),
+    /// unless something in it has it: the open document's editor, or the
+    /// pane itself while none shows. A document still being read has it once
+    /// it's in ([`Self::keep_content_keys`]).
+    pub fn focus_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.took_keys(DocsKeys::Document);
+        self.menu = None;
+        if !self.content_has_keys(window, cx) {
+            window.focus(&self.content_focus(cx), cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether the keyboard is in the column: Search, the tree or a row's
+    /// name being edited.
+    pub fn column_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self.filter.read(cx).focus_handle(cx).is_focused(window)
+            || self.renaming_has_keys(window, cx)
+    }
+
+    fn renaming_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.rename.as_ref().is_some_and(|r| r.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn content_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.content.contains_focused(window, cx)
+            || self.document_focus(cx).is_some_and(|f| f.contains_focused(window, cx))
+    }
+
+    /// What has the keyboard while the content pane does: the document's
+    /// editor, the set-up's field, or the pane itself.
+    fn content_focus(&self, cx: &App) -> FocusHandle {
+        self.document_focus(cx)
+            .or_else(|| self.setup().and_then(|setup| setup.read(cx).field_focus(cx)))
+            .unwrap_or_else(|| self.content.clone())
     }
 
     /// The open document's editor, while it shows.
     fn document_focus(&self, cx: &App) -> Option<FocusHandle> {
-        let pane = self.pane.as_ref().filter(|_| self.conflict.is_none() && self.is_set_up())?;
+        let shows = self.conflict.is_none() && self.is_set_up() && matches!(self.doc, Some(Ok(())));
+        let pane = self.pane.as_ref().filter(|p| shows && self.open.as_ref() == Some(&p.path))?;
         Some(pane.editor.read(cx).focus_handle(cx))
     }
 
-    /// Something was read: the part the tree holds the keyboard for takes it
-    /// if it's there now, unless the keyboard went elsewhere meanwhile. One
-    /// that isn't coming leaves it with the tree.
+    /// The set-up screen, while it shows.
+    fn setup(&self) -> Option<&Entity<super::docs_onboarding::DocsSetupView>> {
+        let shows = matches!(&self.status, Some(Ok(s)) if !s.set_up);
+        self.onboarding.as_ref().filter(|_| shows).map(|(view, _)| view)
+    }
+
+    /// What the content pane shows changed while it has the keyboard: a
+    /// document that came in takes it from the pane, and the pane takes it
+    /// from an editor or a field that went away. `lost`: nothing has it (what
+    /// had it is gone, or a press on something in the pane left it on the
+    /// window). The window asks before each frame, unless something else may
+    /// have the keyboard.
+    pub fn keep_content_keys(&mut self, lost: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keys != DocsKeys::Document {
+            return;
+        }
+        let target = match window.focused(cx) {
+            _ if lost => self.content_focus(cx),
+            None => return,
+            Some(f) if f == self.content => match self.document_focus(cx) {
+                Some(editor) => editor,
+                None => return,
+            },
+            Some(_) => {
+                let editor = self.pane.as_ref().map(|p| p.editor.read(cx).focus_handle(cx));
+                let behind = self.document_focus(cx).is_none()
+                    && editor.is_some_and(|f| f.contains_focused(window, cx));
+                let gone = self.onboarding.as_ref().is_some_and(|(v, _)| v.read(cx).hidden_field_has_keys(window, cx));
+                if !behind && !gone {
+                    return;
+                }
+                self.content.clone()
+            }
+        };
+        window.focus(&target, cx);
+    }
+
+    /// The docs were read: Search takes the keyboard the tree holds for it,
+    /// unless it went elsewhere meanwhile. Without docs there is no Search,
+    /// and the tree keeps it.
     fn settle_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.keys_wait || !matches!(self.status, Some(Ok(_))) {
             return;
         }
-        let coming = self.is_set_up()
-            && match self.keys {
-                DocsKeys::Document => self.conflict.is_none() && self.open.is_some() && !matches!(self.doc, Some(Err(_))),
-                DocsKeys::Search | DocsKeys::Tree => true,
-            };
-        if !coming {
+        if !self.is_set_up() {
             return self.took_keys(DocsKeys::Tree);
-        }
-        if self.keys == DocsKeys::Document && self.pane.is_none() {
-            return;
         }
         self.keys_wait = false;
         if self.focus.is_focused(window) {
@@ -887,7 +996,6 @@ impl DocsView {
         if let Some(path) = self.open.clone().filter(|p| self.tree.node(p).is_none()) {
             self.find_open(path, first, window, cx);
         }
-        self.settle_keys(window, cx);
         cx.notify();
     }
 
@@ -964,7 +1072,6 @@ impl DocsView {
                 DocsReply::Failed(f) => this.doc = Some(Err(f.message)),
                 other => this.doc = Some(Err(format!("the hub answered {other:?}"))),
             }
-            this.settle_keys(window, cx);
         });
     }
 
@@ -1029,7 +1136,6 @@ impl DocsView {
     pub fn open_doc(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Picking a document leaves the inspector.
         self.conflict = None;
-        self.keep_keys_in_tree();
         if self.open.as_deref() != Some(path) {
             // What's typed in the one open now saves first.
             self.flush_save(window, cx);
@@ -1443,7 +1549,8 @@ impl DocsView {
     /// Show the first run (the project has no docs).
     fn start_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (store, ask) = (self.store(), self.ask.clone());
-        let view = cx.new(|cx| super::docs_onboarding::DocsSetupView::new(store, ask, window, cx));
+        let content = self.content.clone();
+        let view = cx.new(|cx| super::docs_onboarding::DocsSetupView::new(store, ask, content, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, event: &super::docs_onboarding::DocsSetupEvent, window, cx| {
             match event {
                 super::docs_onboarding::DocsSetupEvent::SetUp => {
@@ -1676,11 +1783,34 @@ impl DocsView {
             if in_search && !matches!(key, TreeKey::Rename | TreeKey::NewFolder) {
                 return;
             }
-            self.keep_keys_in_tree();
             if self.key(key, window, cx) {
                 cx.stop_propagation();
             }
         }
+    }
+
+    /// A key while the content pane itself has the keyboard: the set-up
+    /// screen's, a scrolling one, or Esc, which hands the keyboard to the
+    /// tree as the editor's does.
+    fn on_content_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.content.is_focused(window) {
+            return;
+        }
+        let Some(chord) = chord_from_keystroke(&event.keystroke).filter(|c| c.mods.is_empty()) else {
+            return;
+        };
+        let setup = self.setup().cloned();
+        let taken = match &setup {
+            Some(setup) => setup.update(cx, |v, cx| v.key(chord.code, window, cx)),
+            None => self.conflict.as_ref().is_some_and(|c| scroll_keys::scroll(&c.scroll, chord.code)),
+        };
+        if !taken && chord.code == Key::Esc {
+            self.focus_tree(window, cx);
+        } else if !taken {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     // --- rendering ---------------------------------------------------------
@@ -1723,6 +1853,11 @@ impl DocsView {
             // Its region's canvas, as the Issues board and the
             // Orchestrator's chat paint.
             .bg(theme.nested(theme.canvas))
+            // The editor has a focus of its own: a press beside it isn't to
+            // take the keyboard from it.
+            .when(self.document_focus(cx).is_none(), |d| {
+                d.track_focus(&self.content).on_key_down(cx.listener(Self::on_content_key_down))
+            })
             .children(header)
             .child(div().flex().flex_col().flex_1().min_h_0().child(body))
             .into_any_element()
