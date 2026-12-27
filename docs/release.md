@@ -123,6 +123,10 @@ A tag push runs these jobs in `release.yml`:
 13. **`downstream-publication`** — always runs after the above and records the
     downstream result in the job log.
 
+The jobs on macOS (`build`, `desktop-release`, `desktop-verify-install`, and the
+tap's `test`) depend on GitHub having a free macOS runner. See
+[No free macOS runner](#no-free-macos-runner) for what happens when it has none.
+
 The `workflow_dispatch` path (a manual run with a synthetic `ref_name` such as
 `v0.9.0`) is the **dry-run path**. It runs `validate`, `smoke`, `build` (as a
 snapshot, `goreleaser release --snapshot --clean`) and `check-artifacts`, which
@@ -326,6 +330,65 @@ squash-merged pull request, not a direct push.
 6. Watch the run. No environment approval is configured, so the jobs proceed
    without a manual gate (unless you have added a required-reviewer rule as
    described under [Permissions and environments](#permissions-and-environments)).
+   If a macOS job is cancelled after 15 minutes without a step, see
+   [No free macOS runner](#no-free-macos-runner).
+
+## No free macOS runner
+
+GitHub cancels a job that no runner picked up within 15 minutes. The run page
+says "The job was not acquired by Runner of type hosted even after multiple
+attempts", and the job has no steps. Such a job has done nothing, so starting it
+again can't publish anything twice. During v0.18.0 this happened three times.
+
+**What happens by itself.** When a tag's release run ends unfinished,
+[`release-retry.yml`](../.github/workflows/release-retry.yml) runs
+`scripts/release/retry-without-runner.sh` on it. If missing runners are all that
+went wrong, it starts the unfinished jobs again, until the run is on its fourth
+attempt. If any job failed, or a person cancelled one, it starts nothing. Dry
+runs are never retried. The tap's `test` is retried inside `homebrew-pr`
+instead, up to three times.
+
+To see which kind of failure a run has, without starting anything:
+
+```bash
+scripts/release/retry-without-runner.sh --dry-run <run>
+```
+
+It lists each unsuccessful job as `never got a runner`, `failure` or
+`cancelled`.
+
+**What to run when the retries are used up.** The same command at every stage,
+once runners are free again
+([githubstatus.com](https://www.githubstatus.com) may say when):
+
+```bash
+gh run rerun <run> --repo jlong/shelbi --failed
+```
+
+It runs the unsuccessful jobs and the jobs that depend on them; the others keep
+their results. Don't use a plain `gh run rerun <run>`, which also runs `release`
+again and fails because the release exists. Don't delete the release or move the
+tag either.
+
+| Job without a runner | Published by then | What the rerun does |
+| --- | --- | --- |
+| `build` | Nothing. Everything after it was skipped. | Builds, then runs the rest of the release for the first time. |
+| `desktop-release` | The GitHub release without `Shelbi.app`, APT, the AUR packages, and the Homebrew formula. The cask still has the previous version. | Builds and attaches the app, then runs `homebrew-pr` again for the cask. See the note below. |
+| The tap's `test` (in `homebrew-pr`) | Everything except Homebrew. The tap's pull request is open and not merged, so `brew` still installs the previous version. | Pushes the pull request's branch again, which starts a new `test`, and merges when it passes. |
+| `desktop-verify-install` | Everything. Only the check of the installed cask is missing. | Installs the cask on a clean Mac and checks it. It publishes nothing. |
+
+After `desktop-release` is retried, the tap's pull request changes only
+`Casks/shelbi-desktop.rb`, because the formula is already merged. The tap's CI
+starts only for `Formula/**`, so no `test` appears and `homebrew-pr` fails
+without merging. Until the tap's CI covers `Casks/**`
+([how](release/homebrew-tap.md#desktop-app-cask)), check that the pull request
+has this release's version and the `sha256` from `Shelbi-<version>-arm64.zip.sha256`,
+merge it by hand, and use the rerun command above. `homebrew-pr` then finds
+nothing left to change, and `desktop-verify-install` checks the installed cask.
+
+The tap also runs `test` on its `main` after each merge. No release job waits
+for that one. If it got no runner, run it again in the tap with
+`gh run rerun <run> --repo jlong/homebrew-shelbi --failed`.
 
 ## Verifying a published release
 
@@ -403,9 +466,12 @@ are provisioned:
 - **Homebrew:** the `homebrew-pr` job runs when the `HOMEBREW_TAP_REPOSITORY`
   variable is set (`jlong/homebrew-shelbi`; users run `brew tap jlong/shelbi`).
   It bumps `Formula/shelbi.rb` with `scripts/release/update-homebrew-formula.rb`,
-  opens a PR on the tap, waits for the tap's `test` check with `gh pr checks
-  --watch`, and squash-merges it (deleting the branch). If the check goes red,
-  the PR conflicts, or the merge is blocked, the job fails loudly. The tap must
+  opens a PR on the tap, and squash-merges it (deleting the branch) once the
+  tap's `test` check has concluded with success
+  (`scripts/release/merge-tap-pr.sh`). If the check fails, is skipped or
+  cancelled, or never starts, or the merge is blocked, the job fails and leaves
+  the PR open. A `test` that never got a runner is started again first (see
+  [No free macOS runner](#no-free-macos-runner)). The tap must
   run a check named `test` on PRs and `TAP_GITHUB_TOKEN` must be allowed to
   merge. See [docs/release/homebrew-tap.md](release/homebrew-tap.md).
 - **APT:** the `apt-publish` job runs when the `APT_REPO` variable names the

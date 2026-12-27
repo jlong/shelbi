@@ -1,0 +1,50 @@
+{
+  "data": {
+    "resource": {
+      "state": "MERGED",
+      "headRefOid": "c5255c406178f3f43575183dbbf35182292a986d",
+      "headRefName": "type-rspec-matchers",
+      "commits": {
+        "nodes": [
+          {
+            "commit": {
+              "oid": "c5255c406178f3f43575183dbbf35182292a986d",
+              "statusCheckRollup": {
+                "contexts": {
+                  "nodes": [
+                    {
+                      "name": "syntax",
+                      "status": "COMPLETED",
+                      "conclusion": "CANCELLED",
+                      "detailsUrl": "https://github.com/Homebrew/brew/actions/runs/52050174178/job/160939097061",
+                      "annotations": {
+                        "nodes": [
+                          {
+                            "message": "Canceling since a higher priority waiting request for refs/pull/25188/merge exists"
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "name": "syntax",
+                      "status": "COMPLETED",
+                      "conclusion": "SUCCESS",
+                      "detailsUrl": "https://github.com/Homebrew/brew/actions/runs/52050174963/job/160939104842",
+                      "annotations": {
+                        "nodes": [
+                          {
+                            "message": "Landlock ABI 10 or later is required to deny all network access; found ABI 8. Applying the network restrictions supported by this kernel."
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

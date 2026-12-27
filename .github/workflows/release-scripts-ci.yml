@@ -1,0 +1,25 @@
+name: release-scripts-ci
+
+# The release scripts' own tests, on Linux: a release is a bad time to find out.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/release/**'
+      - '.github/workflows/release-scripts-ci.yml'
+  pull_request:
+    paths:
+      - 'scripts/release/**'
+      - '.github/workflows/release-scripts-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner shortages and the tap merge
+        run: scripts/release/tests/runner-shortage.sh
