@@ -8,6 +8,7 @@ import {
   type Column,
   type Machine,
   type PaletteItem,
+  type SplitPane,
 } from "./KanbanMockup"
 import { useAutoplay } from "./useAutoplay"
 
@@ -21,8 +22,8 @@ import { useAutoplay } from "./useAutoplay"
  * orchestrator in the Chat pane; it breaks a plan into tasks that stream in;
  * you switch to the board; the backlog fills; tasks promote and dispatch to
  * workers; you open the ⌃P command palette and type to filter it down to the
- * alpha workspace, then activate it to watch alpha's Claude-Code session; then
- * its contents fade and the loop wraps.
+ * alpha workspace, then activate it to watch alpha's Claude-Code session, split a
+ * shell beside it to check the work; then its contents fade and the loop wraps.
  *
  * The timeline is one flat list of keyframes (`{ state, hold, opacity }`) so
  * durations and content are all tweakable in one place. A single `setTimeout`
@@ -197,27 +198,34 @@ function machinesFor(working: Record<string, string>): Machine[] {
 }
 
 // ── Command palette ───────────────────────────────────────────────────
-// The ⌃P palette's command list for the ending beats: the three nav views, the
-// Zen toggle, then every workspace across both machines (generated from
+// The ⌃P palette's command list for the ending beats, in the palette's own order:
+// the pages, the Zen toggle, every workspace across both machines (generated from
 // `MACHINES` so the hub/devbox split matches the sidebar exactly), then the
-// project/session actions. Only labels are fuzzy-matched, so typing `alpha`
+// actions. Only labels are matched, so typing `alpha`
 // narrows this to the single alpha row (no other label is a subsequence of
 // `alpha`), which is then activated.
 const PALETTE_ITEMS: PaletteItem[] = [
-  { glyph: "💬", label: "Chat", desc: "the claude pane you talk to" },
-  { glyph: "📋", label: "Tasks", desc: "live `shelbi list`" },
-  { glyph: "⚡", label: "Activity", desc: "human-readable events feed" },
-  { glyph: "⚡", label: "Turn Zen Mode on", desc: "currently off" },
+  { glyph: "💬", label: "Orchestrator", desc: "Talk with the Orchestrator to manage Shelbi" },
+  { glyph: "📋", label: "Issues", desc: "Queue up and manage work for Shelbi" },
+  { glyph: "📖", label: "Documentation", desc: "Read and write the project's docs" },
+  { glyph: "🚀", label: "Changelog", desc: "See what has shipped" },
+  { glyph: "⚡", label: "Activity", desc: "See what's happened recently" },
+  { glyph: "🖥", label: "Machines", desc: "See the machines running your agents" },
+  { glyph: "⏳", label: "Jobs", desc: "See the jobs Shelbi is watching" },
+  { glyph: "⚡", glyphColor: "yellow", label: "Turn Zen Mode on", desc: "Shelbi does the human parts of your workflow" },
+  // Every workspace, listed once something is typed, with its current issue.
   ...MACHINES.flatMap((m) =>
     m.workspaces.map((name) => ({
-      glyph: "·",
+      glyph: "◉",
+      glyphColor: "green" as const,
       label: name,
-      desc: `workspace · ${m.name}`,
+      desc: TASKS.find((t) => t.worker === name)?.id ?? RESIDENT_PROGRESS.find((c) => c.workspace === name)?.id ?? "",
+      hiddenUntilQuery: true,
     })),
   ),
-  { glyph: "⚡", label: "Switch Project", desc: "fuzzy-pick another project and swap the dashboard" },
-  { glyph: "⚡", label: "Quit Project", desc: "close every pane and switch to the next project" },
-  { glyph: "⚡", label: "Quit Shelbi", desc: "close every Shelbi session on this host" },
+  { glyph: "📝", label: "New Issue", desc: "Add work for your Orchestrator and agents" },
+  { glyph: "📜", label: "Open error log", desc: "Review recent errors and warnings" },
+  { glyph: "⚙️", label: "Settings", desc: "Change how Shelbi looks and works" },
 ]
 
 // The query the palette is typed to at the end — narrows the list to the alpha
@@ -237,7 +245,7 @@ const PALETTE_QUERY = "alpha"
 // extra headroom over the old 26-row pin gives the Chat and worker transcripts
 // more room to read as fuller, established sessions.
 const BASE: AppState = {
-  terminalTitle: "jlong@hub — my-project",
+  terminalTitle: "you@hub — my-project",
   project: "my-project",
   activeView: "chat",
   minBodyRows: 32,
@@ -317,19 +325,19 @@ const PRIOR_EXCHANGE: ChatLine[] = [
 ]
 
 // What the orchestrator streams after the user's message: a line of narration
-// then three `shelbi task add` calls, each with its `⎿ ✓ … created` result.
+// then three `shelbi issue add` calls, each with its `⎿ ✓ … created` result.
 const STREAM_TAIL: ChatLine[] = [
   { kind: "blank" },
   { kind: "prose", text: "Reading dashboard.md and breaking it into tasks." },
   { kind: "blank" },
-  { kind: "tool", name: "Bash", args: 'shelbi task add "Metrics API endpoint"' },
-  { kind: "result", text: "✓ metrics-api-endpoint created" },
+  { kind: "tool", name: "Bash", args: 'shelbi issue add "Metrics API endpoint"' },
+  { kind: "result", text: "✓ metrics-api-endpoint created in backlog (priority 2)" },
   { kind: "blank" },
-  { kind: "tool", name: "Bash", args: 'shelbi task add "Chart components (line + bar)"' },
-  { kind: "result", text: "✓ chart-components created" },
+  { kind: "tool", name: "Bash", args: 'shelbi issue add "Chart components (line + bar)" --id chart-components' },
+  { kind: "result", text: "✓ chart-components created in backlog (priority 3)" },
   { kind: "blank" },
-  { kind: "tool", name: "Bash", args: 'shelbi task add "Date-range filter"' },
-  { kind: "result", text: "✓ date-range-filter created" },
+  { kind: "tool", name: "Bash", args: 'shelbi issue add "Date-range filter"' },
+  { kind: "result", text: "✓ date-range-filter created in backlog (priority 4)" },
 ]
 
 // The user's message, once sent, sits in the conversation just below the prior
@@ -412,6 +420,18 @@ const WORKER_BASE: ChatLine[] = [
   { kind: "tool", name: "Edit", args: "api/metrics.test.ts" },
   { kind: "tool", name: "Bash", args: "npm test -- metrics" },
 ]
+// The shell split beside alpha's session, in the same worktree: the diff so far,
+// then the finished endpoint answering. Its stat adds up the edits above.
+const SHELL = { cwd: "alpha" }
+const DIFF_STAT: SplitPane["lines"] = [
+  { ...SHELL, text: "git diff --stat" },
+  { text: " api/metrics.ts   | 42 +++++++++++++++++----" },
+  { text: " db/queries.ts    | 31 ++++++++++++++++--" },
+  { text: " types/metrics.ts | 11 +++++++" },
+  { text: " 3 files changed, 78 insertions(+), 6 deletions(-)" },
+]
+const CURL = "curl -s localhost:3000/api/metrics"
+
 const WORKER_DONE: ChatLine[] = [
   ...WORKER_BASE,
   { kind: "result", text: "✓ 12 passed" },
@@ -472,7 +492,7 @@ function buildKeyframes(): Keyframe[] {
 
   // Beat 3 — the orchestrator streams task creations one at a time into the
   // conversation area above the (now empty) input box. Reveal the narration,
-  // then each `Bash(shelbi task add …)` + `✓ … created` in turn.
+  // then each `Bash(shelbi issue add …)` + `✓ … created` in turn.
   k.push(frame(chat(streamUpTo(2), ""), 700)) // narration
   k.push(frame(chat(streamUpTo(5), ""), 750)) // metrics-api-endpoint
   k.push(frame(chat(streamUpTo(8), ""), 750)) // chart-components
@@ -552,7 +572,7 @@ function buildKeyframes(): Keyframe[] {
   k.push(frame(DISPATCHED, 950)) // sixth task promoted — both remaining wait in TO DO
 
   // Beat 7 — open the ⌃P command palette over the dashboard: the centered modal
-  // appears with an empty `>` prompt and the full command list, its top row
+  // appears with an empty `❯` prompt and the full command list, its top row
   // highlighted (the board stays put underneath, dimmed by the scrim).
   const paletteFrame = (query: string, hold: number): Keyframe =>
     frame({ ...DISPATCHED, palette: { query, items: PALETTE_ITEMS } }, hold)
@@ -577,12 +597,17 @@ function buildKeyframes(): Keyframe[] {
   // sustained ~5s of scrolling before it lands green with the session footer. The
   // pane wears the same Claude-Code chrome as the orchestrator Chat — transcript
   // above, an idle input box + footer below, titled with the worker's name.
-  const worker = (lines: ChatLine[]): Partial<AppState> => ({
+  //
+  // Halfway through, the page splits right and a shell opens beside the session,
+  // with the keyboard: we check the diff while alpha keeps working, then call the
+  // endpoint once it's green.
+  const worker = (lines: ChatLine[], split?: SplitPane["lines"]): Partial<AppState> => ({
     ...DISPATCHED,
     activeView: "workspace",
     focusedWorkspace: "alpha",
     workspaceLines: lines,
     chatInput: "",
+    split: split && { lines: split, focused: true },
   })
   // A mid-work frame: the first `n` transcript lines with a live `Working…`
   // spinner pinned at the end (its elapsed time + token count climbing), so every
@@ -591,30 +616,37 @@ function buildKeyframes(): Keyframe[] {
     ...WORKER_BASE.slice(0, n),
     { kind: "working", text: `Working… (${secs}s · ↓ ${tokens} tokens)` },
   ]
-  // [linesRevealed, hold] per streaming frame — each step lands on a clean beat
+  // [linesRevealed, hold, the split's shell] per streaming frame — each step lands on a clean beat
   // of the work (a finished read, an edit + its diffstat, a passing check). The
   // final step (n = 25) is the full transcript with the suite running; holds sum
   // to ~5s of continuous scrolling.
-  const STREAM_STEPS: [number, number][] = [
+  const prompt = { ...SHELL, text: "" }
+  const STREAM_STEPS: [number, number, SplitPane["lines"]?][] = [
     [3, 600],
     [6, 550],
     [9, 550],
     [11, 500],
-    [15, 550],
-    [17, 500],
-    [21, 550],
-    [24, 550],
-    [25, 650],
+    [15, 550, [prompt]],
+    [17, 500, DIFF_STAT.slice(0, 1)],
+    [21, 550, [...DIFF_STAT, prompt]],
+    [24, 550, [...DIFF_STAT, prompt]],
+    [25, 650, [...DIFF_STAT, { ...SHELL, text: CURL }]],
   ]
-  STREAM_STEPS.forEach(([n, hold], i) => {
-    k.push(frame(worker(streaming(n, i + 1, 128 + i * 112)), hold))
+  STREAM_STEPS.forEach(([n, hold, shell], i) => {
+    k.push(frame(worker(streaming(n, i + 1, 128 + i * 112), shell), hold))
   })
-  k.push(frame(worker(WORKER_DONE), 1400)) // lands green with the session footer
+  const done = worker(WORKER_DONE, [
+    ...DIFF_STAT,
+    { ...SHELL, text: CURL },
+    { text: '{"signups":128,"activeUsers":942,"revenue":18240}' },
+    prompt,
+  ])
+  k.push(frame(done, 1400)) // lands green with the session footer
 
   // Beat 10 — fade the pane CONTENTS out (the window chrome stays static);
   // wrapping to beat 1 (opacity 1) cross-fades the contents back in on a fresh
   // Chat view, so the window sits still and its contents dissolve/reappear.
-  k.push(frame(worker(WORKER_DONE), 650, 0))
+  k.push(frame(done, 650, 0))
 
   return k
 }

@@ -258,12 +258,12 @@ opens its result card straight from the row (see
 
 ```text
  — Ready for Review —
- ✓ Polish dark-mode toggle              hub:review-0
-   ⎇ jlong/dark-mode-toggle-polish
+ ✓ Polish dark-mode toggle              hub:3000
+   ⎇ you/dark-mode-toggle-polish
 
  — Queued for Review —
  · Fix cookie domain bug
-   ⎇ jlong/fix-cookie-domain-bug
+   ⎇ you/fix-cookie-domain-bug
 ```
 
 - **Ready for Review**: the issue's `assigned_to` names a `review`-tagged
@@ -271,8 +271,8 @@ opens its result card straight from the row (see
   is the branch (`⎇ <branch>`, dim). The badge shows how far the load got:
   - **`✓`** (cyan): assigned to a review slot **and** confirmed serving (the
     `ready:` probe passed, or a review with no URL has its agent session up).
-    Line 1 carries a right-aligned **location badge**, the `machine:workspace`
-    it's loaded on (e.g. `hub:review-0`).
+    Line 1 carries a right-aligned **location badge**, the `machine:port`
+    it's serving on (e.g. `hub:3000`).
   - **`▶`** (muted): loaded on a review slot but the server isn't confirmed
     up yet. No location badge.
 - **Queued for Review** (`·`, dim): every other Review-status issue

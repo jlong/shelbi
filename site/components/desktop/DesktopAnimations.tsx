@@ -3,7 +3,7 @@
 import { BOARD_BEATS, boardHold, boardStateAt } from "../BoardAnimation"
 import { HERO_KEYFRAMES, HERO_STATIC_STATE, heroHold } from "../HeroAnimation"
 import { useAutoplay } from "../useAutoplay"
-import { DesktopAppMockup, desktopScale } from "./DesktopMockup"
+import { DesktopAppMockup, desktopScale, EDGE, MAIN_X } from "./DesktopMockup"
 
 /**
  * The Desktop variants of the home page's two animations. Each plays the TUI
@@ -46,7 +46,7 @@ export function DesktopHeroAnimation() {
 
 // The flow board: sidebar + the collapsed BACKLOG strip + four columns, at
 // its full natural width (the value-prop row lets it bleed off the page).
-const BOARD_W = 280 + 12 + 24 + 12 + 4 * 272 + 3 * 12 + 12
+const BOARD_W = MAIN_X + 12 + 24 + 12 + 4 * 272 + 3 * 12 + 12 + EDGE
 const BOARD_H = 900
 
 /** Work flowing one card at a time through the desktop app's Issues board. */

@@ -156,19 +156,20 @@ app's pane chords are fixed for now, like its other app chords.
 - Click a pane to focus it. In the desktop app the click focuses the pane and
   stops there, so focusing a pane running vim doesn't move its cursor. The
   wheel scrolls whichever pane is under the pointer.
-- Drag a divider to resize the panes on either side of it. Double-click a
+- Drag a divider (in the desktop app, the gap between two panes) to resize the panes on either side of it. Double-click a
   divider to give that split's panes equal shares. In the desktop app the
   terminals take their new size once, when you let go.
 - A text selection stays inside its pane.
 
-Unfocused panes are dimmed slightly in the desktop app; in the TUI, the
-focused pane's edges are drawn in the accent color. A pane that rings the bell
+In the desktop app the focused pane stands on a darker background (a white one
+in light mode) and the others lie flat on the window; in the TUI, the focused
+pane's edges are drawn in the accent color. A pane that rings the bell
 while unfocused flashes its edge.
 
 ## Zoom and small windows
 
 **Zoom Pane** fills the page with the focused pane and hides the others. In the
-desktop app a chip at the pane's top right says "Zoomed · 3 panes"; click it,
+desktop app a chip in the pane's header says "Zoomed · 3 panes"; click it,
 or zoom again, to put the layout back. The TUI marks a zoomed tab with `[Z 3]`
 on its bottom row.
 

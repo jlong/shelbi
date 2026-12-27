@@ -243,8 +243,8 @@
    sync with the `.dark` block below.
    ============================================================ */
 :root {
-  --dt-canvas: #FFFFFF; /* surface/background */
-  --dt-sidebar: #F9F9FC; /* the Navigation fill */
+  --dt-canvas: #FFFFFF; /* surface/background: the pane with the keyboard */
+  --dt-sidebar: #F3F4F8; /* the window: the tab bar, the sidebar, a pane at rest */
   --dt-card: #FFFFFF; /* surface/depth-0: board cards, text wells */
   --dt-raised: #F9F9FC; /* the palette and menus */
   --dt-toolbar: rgba(172, 180, 207, 0.08); /* surface/depth-10: the Issues header band */
@@ -253,6 +253,7 @@
   --dt-fill-active: rgba(172, 180, 207, 0.32);
   --dt-selection: rgba(172, 180, 207, 0.40); /* surface/selection */
   --dt-search: rgba(172, 180, 207, 0.16); /* surface/depth-30 */
+  --dt-depth-20: rgba(172, 180, 207, 0.20); /* surface/depth-20: the open machine switcher */
   --dt-divider: rgba(172, 180, 207, 0.10); /* stroke/light */
   --dt-divider-strong: rgba(172, 180, 207, 0.20); /* stroke/medium */
   --dt-input-border: rgba(172, 180, 207, 0.50); /* stroke/dark */
@@ -267,7 +268,8 @@
   --dt-icon-yellow: #FFCA0D;
   --dt-icon-purple: #B247E7;
   --dt-success: #00753D; /* text/green: the Zen pill's label */
-  --dt-zen: rgba(90, 195, 81, 0.12); /* button/success/background */
+  --dt-zen: #EBF8EA; /* the Zen pill's green over the canvas */
+  --dt-success-fill: rgba(90, 195, 81, 0.12); /* button/success/background */
   --dt-success-label: #00753D;
   --dt-danger-fill: rgba(242, 20, 120, 0.12);
   --dt-danger-label: #B40041;
@@ -285,10 +287,10 @@
   --dt-ring: rgba(10, 30, 81, 0.03);
   --dt-scrim: rgba(68, 76, 101, 0.65); /* surface/overlay */
   --dt-window-edge: rgba(0, 0, 0, 0.16);
-  /* The selected nav row: the canvas, lifted with shadow/raised card in Light
-     (the dark chip is flat). */
+  /* The selected nav row or tab, and the pane with the keyboard: the canvas,
+     lifted with shadow/raised card's three drops (barely there, by design). */
   --dt-chip-shadow: 0 4px 2px var(--dt-shadow), 0 11px 0 -8px var(--dt-shadow),
-    0 3px 0 -1px var(--dt-shadow), 0 0 0 1px var(--dt-shadow-ring);
+    0 3px 0 -1px var(--dt-shadow);
 
   --dt-term-fg: #4E4F4F; /* text/foreground over white */
   --dt-term-dim: #A1A5B2; /* text/muted over white */
@@ -417,7 +419,7 @@
 
   /* Desktop mockup palette — dark (the app's Dark mode). */
   --dt-canvas: #1E2330;
-  --dt-sidebar: #2C3140;
+  --dt-sidebar: #333948;
   --dt-card: #020303;
   --dt-raised: #2C3140;
   --dt-toolbar: rgba(172, 180, 207, 0.10);
@@ -440,7 +442,8 @@
   --dt-icon-yellow: #FFDD64;
   --dt-icon-purple: #E374FF;
   --dt-success: #31D924;
-  --dt-zen: rgba(90, 195, 81, 0.18);
+  --dt-zen: #335B3C;
+  --dt-success-fill: rgba(90, 195, 81, 0.18);
   --dt-success-label: #86D580;
   --dt-danger-fill: rgba(242, 20, 120, 0.18);
   --dt-danger-label: #FF66AB;
@@ -456,7 +459,6 @@
   --dt-ring: rgba(172, 180, 207, 0.10);
   --dt-scrim: rgba(2, 3, 3, 0.35);
   --dt-window-edge: rgba(0, 0, 0, 0.5);
-  --dt-chip-shadow: none;
 
   --dt-term-fg: #D2D4D9;
   --dt-term-dim: #92959D;
@@ -576,4 +578,11 @@ html:not(.dark) pre.shiki span {
   display: inline-block;
   height: calc(18 * var(--u));
   vertical-align: top;
+}
+
+/* A selection that slides to its new place (`desktop/slide.ts`). */
+@media (prefers-reduced-motion: reduce) {
+  .dt-slide {
+    transition: none !important;
+  }
 }

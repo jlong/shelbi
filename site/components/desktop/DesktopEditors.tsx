@@ -1,10 +1,10 @@
 "use client"
 
 import type { CSSProperties, ReactNode } from "react"
-import { ArrowLeftIcon, ChevronRightIcon, EllipsisVerticalIcon, PlusIcon, XMarkIcon } from "@heroicons/react/24/outline"
+import { ArrowLeftIcon, ChevronRightIcon, ChevronUpDownIcon, DocumentTextIcon, EllipsisVerticalIcon, PlusIcon, XMarkIcon } from "@heroicons/react/24/outline"
 import { REVIEW_INSTRUCTIONS_SOURCE } from "../KanbanMockup"
 import { FigmaIcon, StatusGlyph, type StatusKind } from "./DesktopIcons"
-import { C, DesktopWindow, SmallButton, type, u } from "./DesktopMockup"
+import { C, CARD, DesktopWindow, SmallButton, type, u } from "./DesktopMockup"
 
 /**
  * The Desktop variants of the value-prop editors: where the TUI shows an
@@ -16,8 +16,8 @@ import { C, DesktopWindow, SmallButton, type, u } from "./DesktopMockup"
  *
  * Both editors take the whole window (the app hides the sidebar column and
  * the tab bar while one is open, `app.rs` `editing_workflow`, so the
- * header's back button sits beside the traffic lights)
- * and are fluid, as the app's layouts are: the window fills its slot, and
+ * header's back button sits beside the traffic lights and the page is one
+ * card under it) and are fluid, as the app's layouts are: the window fills its slot, and
  * one point scales with the slot's width through a container query unit, so
  * the edge-bleeding value-prop panels stay proportioned at any viewport.
  */
@@ -26,140 +26,164 @@ import { C, DesktopWindow, SmallButton, type, u } from "./DesktopMockup"
 const EDITOR_SCALE = { ["--u" as string]: "clamp(0.3px, calc(100cqw / 900), 0.8px)" } as CSSProperties
 const EDITOR_H = 860
 
-/** The editor's header band: back (beside the traffic lights), the name and its badge, `center`, Save changes and ⋮. */
+/** The editor's titlebar, on the window's own color: back (beside the traffic lights), the name and its badge, `center`, Save changes and ⋮. */
 function EditorHeader({ name, badge, center }: { name: string; badge?: string; center?: ReactNode }) {
   return (
-    <div style={{ position: "relative", display: "flex", flex: "none", alignItems: "center", height: u(52), padding: `0 ${u(12)} 0 ${u(91)}`, background: C.toolbar, gap: u(8) }}>
+    <div style={{ position: "relative", display: "flex", flex: "none", alignItems: "center", height: u(52), padding: `${u(4)} ${u(12)} 0 ${u(93)}`, boxSizing: "border-box", gap: u(8) }}>
       <span style={{ display: "flex", alignItems: "center", justifyContent: "center", width: u(32), height: u(32), color: C.buttonIcon }}>
         <ArrowLeftIcon aria-hidden="true" style={{ width: u(20), height: u(20) }} />
       </span>
       <span style={{ ...type("baseSemibold"), color: C.loud }}>{name}</span>
-      {badge ? <span style={{ padding: `0 ${u(4)}`, borderRadius: u(2), background: C.fill, ...type("xsmallMedium"), color: C.fg }}>{badge}</span> : null}
-      {center ? <div style={{ position: "absolute", left: "50%", transform: "translateX(-50%)" }}>{center}</div> : null}
+      {badge ? <span style={{ padding: `${u(2)} ${u(6)}`, borderRadius: u(6), background: C.fill, ...type("xsmallMedium"), color: C.fg }}>{badge}</span> : null}
+      {center ? <div style={{ position: "absolute", left: "50%", top: u(12), transform: "translateX(-50%)" }}>{center}</div> : null}
       <span style={{ flex: 1 }} />
       <SmallButton select style={{ opacity: 0.4 }}>
         Save changes
       </SmallButton>
-      <EllipsisVerticalIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon, flex: "none" }} />
+      <span style={{ display: "flex", flex: "none", justifyContent: "center", width: u(28) }}>
+        <EllipsisVerticalIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon }} />
+      </span>
     </div>
   )
 }
 
-function Field({ label, children, style }: { label: string; children: ReactNode; style?: CSSProperties }) {
+/** The page under an editor's titlebar: the window's one card. */
+function EditorCard({ children, style }: { children: ReactNode; style?: CSSProperties }) {
+  return <div style={{ ...CARD, display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden", ...style }}>{children}</div>
+}
+
+/** A text field's fill and edge (`surface/depth-10`, `stroke/dark`). */
+const WELL: CSSProperties = { background: C.toolbar, border: `${u(1)} solid ${C.inputBorder}`, boxSizing: "border-box" }
+
+function Field({ label, value, style }: { label: string; value: string; style?: CSSProperties }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: u(8), ...style }}>
-      <span style={{ ...type("base"), color: C.fg }}>{label}</span>
-      {children}
+      <span style={{ ...type("baseMedium"), color: C.loud }}>{label}</span>
+      <div style={{ ...WELL, display: "flex", alignItems: "center", height: u(32), padding: `0 ${u(8)}`, borderRadius: u(6), ...type("base"), color: C.fg, whiteSpace: "nowrap", overflow: "hidden" }}>
+        {value}
+      </div>
     </div>
   )
 }
 
-/** A text field: the textbox well (`surface/depth-0`) with its `stroke/dark` edge. */
-function TextBox({ value }: { value: string }) {
+const footnote = (text: ReactNode) => <span style={{ ...type("small"), color: C.muted }}>{text}</span>
+const link = (text: string) => <span style={{ color: C.link }}>{text}</span>
+
+/** A settings section (`settings_ui::section`): the title (with `action` at its right) and what it's for, then its content. */
+function Section({ title, description, action, children, note }: { title: string; description?: string; action?: ReactNode; children: ReactNode; note?: ReactNode }) {
   return (
-    <div style={{ display: "flex", alignItems: "center", height: u(32), padding: `0 ${u(8)}`, borderRadius: u(6), background: C.card, border: `${u(1)} solid ${C.inputBorder}`, ...type("base"), color: C.loud, whiteSpace: "nowrap", overflow: "hidden" }}>
-      {value}
+    <div style={{ display: "flex", flexDirection: "column", gap: u(12) }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: u(2) }}>
+        <div style={{ display: "flex", alignItems: "center", gap: u(8) }}>
+          <span style={{ ...type("baseSemibold"), color: C.loud }}>{title}</span>
+          {action}
+        </div>
+        {description ? footnote(description) : null}
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: u(8) }}>
+        {children}
+        {note ? footnote(note) : null}
+      </div>
     </div>
   )
 }
 
-/** A dropdown: the overlay fill, the value, the chevron. */
-function Select({ value }: { value: string }) {
+/** A settings card (`settings_ui::card`): 10pt corners and a hairline edge, its rows ruled 16pt in. */
+const SETTINGS_CARD: CSSProperties = { display: "flex", flexDirection: "column", borderRadius: u(10), border: `${u(1)} solid ${C.divider}`, boxSizing: "border-box" }
+const rowRule = <div style={{ flex: "none", height: u(1), margin: `0 ${u(16)}`, background: C.divider }} />
+
+/** A row of the Runner card: its label, and a 180pt Select. */
+function SelectRow({ label, value }: { label: string; value: string }) {
   return (
-    <div style={{ display: "flex", alignItems: "center", height: u(32), padding: `0 ${u(8)} 0 ${u(12)}`, borderRadius: u(6), background: C.fill, ...type("smallMedium"), color: C.loud }}>
-      <span style={{ flex: 1 }}>{value}</span>
-      <FigmaIcon kind="chevron-down-small" size={u(20)} color={C.buttonIcon} />
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: u(56), padding: `0 ${u(16)}` }}>
+      <span style={{ ...type("baseMedium"), color: C.loud }}>{label}</span>
+      <span style={{ display: "flex", alignItems: "center", width: u(180), height: u(32), padding: `0 ${u(6)} 0 ${u(12)}`, boxSizing: "border-box", borderRadius: u(6), background: C.fill, ...type("base"), color: C.fg }}>
+        <span style={{ flex: 1 }}>{value}</span>
+        <ChevronUpDownIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon }} />
+      </span>
     </div>
   )
 }
-
-const sectionTitle = (text: string) => <span style={{ ...type("baseSemibold"), color: C.loud }}>{text}</span>
-const footnote = (text: string) => <span style={{ ...type("small"), color: C.muted }}>{text}</span>
 
 /** "Agents provide specialization": the Adversarial Review agent open in Settings ▸ Agents. */
 export function DesktopAgentEditorMockup() {
+  const addSkill = (
+    <SmallButton style={{ paddingLeft: u(4) }}>
+      <PlusIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon }} />
+      Add skill
+    </SmallButton>
+  )
   return (
     <div style={{ containerType: "inline-size" }}>
       <div style={EDITOR_SCALE}>
-        <DesktopWindow height={EDITOR_H} label="The Shelbi desktop app's agent editor, showing the adversarial review agent's instructions">
-          <EditorHeader name="adversarial" badge="Default" />
-          <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, gap: u(32), padding: `${u(32)} ${u(32)} 0`, overflow: "hidden" }}>
-            <div style={{ display: "flex", gap: u(16) }}>
-              <Field label="Name" style={{ width: u(240), flex: "none" }}>
-                <TextBox value="adversarial" />
-              </Field>
-              <Field label="Description" style={{ flex: 1, minWidth: 0 }}>
-                <TextBox value="Adversarial code review before a human sees the branch" />
-              </Field>
+        <DesktopWindow
+          height={EDITOR_H}
+          label="The Shelbi desktop app's agent editor, showing the adversarial review agent's instructions"
+          titlebar={<EditorHeader name="adversarial" badge="Default" />}
+        >
+          <EditorCard style={{ gap: u(40), padding: `${u(40)} ${u(40)} 0` }}>
+            <div style={{ display: "flex", flex: "none", gap: u(24) }}>
+              <Field label="Name" value="adversarial" style={{ width: u(240), flex: "none" }} />
+              <Field label="Description" value="Adversarial code review before a human sees the branch" style={{ flex: 1, minWidth: 0 }} />
             </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: u(32), flex: 1, minHeight: 0 }}>
-              <div style={{ display: "flex", flexDirection: "column", gap: u(12), flex: `1 1 ${u(360)}`, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "baseline" }}>
-                  {sectionTitle("Instructions")}
-                  <span style={{ flex: 1 }} />
-                  <span style={{ ...type("small"), color: C.muted }}>Markdown</span>
-                </div>
-                {footnote("Define how this agent approaches a task and when its work is complete.")}
-                <div
-                  style={{
-                    height: u(330),
-                    padding: u(16),
-                    borderRadius: u(8),
-                    background: C.card,
-                    border: `${u(1)} solid ${C.inputBorder}`,
-                    overflow: "hidden",
-                    fontFamily: "var(--font-mono)",
-                    fontSize: u(14),
-                    lineHeight: u(18),
-                    color: C.fg,
-                    whiteSpace: "pre-wrap",
-                  }}
+            <div style={{ display: "flex", flex: "none", alignItems: "flex-start", gap: u(40) }}>
+              <div style={{ display: "flex", flexDirection: "column", flex: 1, minWidth: 0, gap: u(40) }}>
+                <Section
+                  title="Instructions"
+                  description="How this agent approaches a task and when it’s done."
+                  action={<span style={{ marginLeft: "auto", ...type("small"), color: C.muted }}>Markdown</span>}
+                  note={<>{link("Shared instructions")} come first.</>}
                 >
-                  {REVIEW_INSTRUCTIONS_SOURCE.join("\n")}
-                </div>
-                {footnote("Shared project instructions are included before these instructions.")}
-                <div style={{ display: "flex", alignItems: "center", gap: u(8), marginTop: u(16) }}>
-                  {sectionTitle("Skills")}
-                  <span style={{ ...type("small"), color: C.muted }}>0</span>
-                  <span style={{ flex: 1 }} />
-                  <SmallButton style={{ paddingLeft: u(8) }}>
-                    <PlusIcon aria-hidden="true" style={{ width: u(18), height: u(18), color: C.buttonIcon }} />
-                    Add skill
-                  </SmallButton>
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: u(8), padding: u(16), borderRadius: u(8), border: `${u(1)} solid ${C.inputBorder}` }}>
-                  <span style={{ ...type("baseMedium"), color: C.fg }}>No skills added</span>
-                  {footnote("Add reusable instructions for tasks this agent performs often.")}
-                </div>
+                  <div
+                    style={{ ...WELL, height: u(410), padding: `${u(20)} ${u(17)}`, borderRadius: u(6), overflow: "hidden", fontFamily: "var(--font-mono)", fontSize: u(13), lineHeight: u(18), color: C.fg, whiteSpace: "pre-wrap" }}
+                  >
+                    {REVIEW_INSTRUCTIONS_SOURCE.join("\n")}
+                  </div>
+                </Section>
+                <Section
+                  title="Skills"
+                  action={
+                    <>
+                      <span style={{ ...type("small"), color: C.muted }}>0</span>
+                      <span style={{ flex: 1 }} />
+                      {addSkill}
+                    </>
+                  }
+                >
+                  <div style={{ ...SETTINGS_CARD, alignItems: "center", height: u(180), paddingTop: u(32), textAlign: "center" }}>
+                    <DocumentTextIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.icon }} />
+                    <span style={{ ...type("baseMedium"), color: C.loud, marginTop: u(12) }}>No skills</span>
+                    {footnote("Skills are reusable instructions for tasks this agent does often.")}
+                  </div>
+                </Section>
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: u(12), flex: `0 1 ${u(380)}`, minWidth: 0 }}>
-                {sectionTitle("Runner preferences")}
-                {footnote("Choose the runner and defaults recommended for this role.")}
-                <Field label="Preferred runner">
-                  <Select value="Claude Code" />
-                </Field>
-                <Field label="Model">
-                  <Select value="Use runner default" />
-                </Field>
-                <Field label="Reasoning effort">
-                  <Select value="Use runner default" />
-                </Field>
-                <Field label="Permissions">
-                  <Select value="Use project settings" />
-                </Field>
-                {footnote("Model and effort apply to Claude Code. Project settings can override these preferences.")}
-                <div style={{ height: u(1), background: C.divider, margin: `${u(12)} 0` }} />
-                {sectionTitle("Workflow assignments")}
-                {footnote("This agent runs when a task enters the assigned status.")}
-                <div style={{ display: "flex", alignItems: "center", gap: u(6), height: u(32), padding: `0 ${u(8)} 0 ${u(6)}`, borderRadius: u(6), background: C.fill, ...type("smallMedium"), color: C.loud }}>
-                  <StatusGlyph kind="in-progress" size={u(20)} color={C.accent} />
-                  <span style={{ flex: 1 }}>feature / Agent Review</span>
-                  <ChevronRightIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon }} />
-                </div>
-                {footnote("Manage assignments in Workflows.")}
+              <div style={{ display: "flex", flexDirection: "column", flex: "none", width: u(360), gap: u(40) }}>
+                <Section title="Runner" note="Model and effort apply to Claude Code. A project’s settings can override them.">
+                  <div style={SETTINGS_CARD}>
+                    <SelectRow label="Runner" value="Claude Code" />
+                    {rowRule}
+                    <SelectRow label="Model" value="Use runner default" />
+                    {rowRule}
+                    <SelectRow label="Effort" value="Use runner default" />
+                    {rowRule}
+                    <SelectRow label="Permissions" value="Use project settings" />
+                  </div>
+                </Section>
+                <Section title="Assignments" description="Runs when a task enters one of these statuses." note={<>Manage in {link("Workflows")}.</>}>
+                  <div style={SETTINGS_CARD}>
+                    <span style={{ display: "flex", alignItems: "center", height: u(32), padding: `0 ${u(16)}`, borderBottom: `${u(1)} solid ${C.divider}`, ...type("xsmallMedium"), color: C.muted }}>
+                      Workflow / status
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: u(8), height: u(44), padding: `0 ${u(16)}`, ...type("base"), color: C.fg }}>
+                      <StatusGlyph kind="in-progress" size={u(16)} color={C.accent} />
+                      <span style={{ flex: 1 }}>feature / Agent Review</span>
+                      <ChevronRightIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon }} />
+                    </div>
+                  </div>
+                </Section>
               </div>
             </div>
-          </div>
+          </EditorCard>
         </DesktopWindow>
       </div>
     </div>
@@ -357,32 +381,13 @@ function Graph({ z, selected }: { z: number; selected: string }) {
   )
 }
 
-/** A Button (`style::content_button`) at Small or Base: the overlay fill, an optional 20pt left icon hanging into its slot. */
-function Button({ children, icon, size = "small", tone = "secondary", style }: { children: ReactNode; icon?: ReactNode; size?: "small" | "base"; tone?: "secondary" | "danger"; style?: CSSProperties }) {
-  const base = size === "base"
-  // The slot (14pt at Base, 12pt at Small) is narrower than the 20pt glyph, which hangs past its outer edge.
-  const slot = base ? 14 : 12
+/** A Small button (`style::content_button`): the overlay fill, an optional 20pt left icon hanging into its slot. */
+function Button({ children, icon, tone = "secondary", style }: { children: ReactNode; icon?: ReactNode; tone?: "secondary" | "danger"; style?: CSSProperties }) {
   return (
-    <span
-      style={{
-        display: "inline-flex",
-        flex: "none",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: u(base ? 6 : 4),
-        height: u(base ? 32 : 28),
-        padding: `0 ${u(12)} 0 ${u(icon ? 12 + slot - 20 : 12)}`,
-        borderRadius: u(6),
-        background: tone === "danger" ? C.dangerFill : C.fill,
-        color: tone === "danger" ? C.dangerLabel : C.loud,
-        whiteSpace: "nowrap",
-        ...type(base ? "baseMedium" : "smallMedium"),
-        ...style,
-      }}
-    >
+    <SmallButton style={{ paddingLeft: u(icon ? 4 : 12), ...(tone === "danger" ? { background: C.dangerFill, color: C.dangerLabel } : undefined), ...style }}>
       {icon}
       {children}
-    </span>
+    </SmallButton>
   )
 }
 
@@ -403,7 +408,7 @@ function Picker({ value, category }: { value: string; category?: Category }) {
 function Labeled({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: u(6) }}>
-      <span style={{ ...type("base"), color: C.loud }}>{label}</span>
+      <span style={{ ...type("baseMedium"), color: C.loud }}>{label}</span>
       {children}
       {help ? <span style={{ ...type("xsmall"), color: C.muted }}>{help}</span> : null}
     </div>
@@ -447,7 +452,7 @@ function StatusInspector({ id }: { id: string }) {
         <Picker value={node.agent ?? "None"} />
       </Labeled>
       <Labeled label="Workspace tags" help="Only workspaces with these tags.">
-        <div style={{ display: "flex", alignItems: "center", height: u(32), padding: `0 ${u(8)}`, borderRadius: u(6), background: C.card, border: `${u(1)} solid ${C.inputBorder}`, ...type("base"), color: C.muted }}>
+        <div style={{ display: "flex", alignItems: "center", height: u(32), padding: `0 ${u(8)}`, borderRadius: u(6), ...WELL, ...type("base"), color: C.muted }}>
           Any workspace
         </div>
       </Labeled>
@@ -479,9 +484,9 @@ function StatusInspector({ id }: { id: string }) {
 /** The Builder | Form segmented control (`controls::segmented_track`), Builder chosen. */
 function ModeSwitch() {
   return (
-    <div style={{ display: "flex", gap: u(2), padding: u(3), borderRadius: u(8), background: C.search }}>
+    <div style={{ display: "flex", gap: u(2), padding: u(4), borderRadius: u(10), background: C.search }}>
       {["Builder", "Form"].map((m, i) => (
-        <span key={m} style={{ display: "flex", alignItems: "center", height: u(26), padding: `0 ${u(12)}`, borderRadius: u(6), background: i === 0 ? C.canvas : undefined, ...type("baseMedium"), color: i === 0 ? C.loud : C.fg }}>
+        <span key={m} style={{ display: "flex", alignItems: "center", height: u(24), padding: `0 ${u(12)}`, borderRadius: u(6), background: i === 0 ? C.canvas : undefined, ...type(i === 0 ? "baseMedium" : "base"), color: i === 0 ? C.loud : C.fg }}>
           {m}
         </span>
       ))}
@@ -489,21 +494,22 @@ function ModeSwitch() {
   )
 }
 
-const HINT = "Hover over a status, then drag a handle to add a transition."
+const HINT = "Drag from a status’s handle to add a transition."
 /**
- * The canvas after Fit (`Viewport::fit`): the canvas is 710pt tall inside
- * its edge (the 860pt window less the 52pt titlebar, the 24pt insets, the
- * 32pt toolbar and its 16pt gap), so the 1144pt graph fits at 62%, its top
+ * The canvas after Fit (`Viewport::fit`): the canvas is 702pt tall inside
+ * its edge (the 860pt window less the 56pt over the card and 8pt under it,
+ * the 24pt insets, the 28pt toolbar and its 16pt gap), so the 1144pt graph
+ * fits at 61%, its top
  * at the canvas's (the pan centers what's left over, none here).
  */
-const ZOOM = 710 / GRAPH_H
+const ZOOM = 702 / GRAPH_H
 /** The status the inspector shows: the adversarial agent's stage, which the agent editor assigns. */
 const SELECTED = "agent-review"
 
 /**
  * "Workflows provide boundaries": the `feature` workflow open in the Workflow
- * Builder (`workflow_builder.rs` `render_builder`): the titlebar, then 24pt
- * in, the toolbar (Add status, Add transition, the hint; Fit and the zoom
+ * Builder (`workflow_builder.rs` `render_builder`): the titlebar, then, 24pt
+ * into the card, the toolbar (Add status, Add transition, the hint; Fit and the zoom
  * picker) over the canvas and, with a status selected, the 320pt inspector
  * beside it, 16pt apart.
  */
@@ -511,15 +517,18 @@ export function DesktopWorkflowBuilderMockup() {
   return (
     <div style={{ containerType: "inline-size" }}>
       <div style={EDITOR_SCALE}>
-        <DesktopWindow height={EDITOR_H} label="The Shelbi desktop app's workflow builder, showing the feature workflow's statuses and transitions">
-          <EditorHeader name="feature" center={<ModeSwitch />} />
-          <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, gap: u(16), padding: u(24) }}>
-            <div style={{ display: "flex", alignItems: "center", flex: "none", gap: u(12), height: u(32), minWidth: 0 }}>
+        <DesktopWindow
+          height={EDITOR_H}
+          label="The Shelbi desktop app's workflow builder, showing the feature workflow's statuses and transitions"
+          titlebar={<EditorHeader name="feature" center={<ModeSwitch />} />}
+        >
+          <EditorCard style={{ gap: u(16), padding: u(24) }}>
+            <div style={{ display: "flex", alignItems: "center", flex: "none", gap: u(12), height: u(28), minWidth: 0 }}>
               <div style={{ display: "flex", flex: "none", gap: u(8) }}>
-                <Button size="base" icon={plus}>
+                <Button icon={plus}>
                   Add status
                 </Button>
-                <Button size="base" icon={plus}>
+                <Button icon={plus}>
                   Add transition
                 </Button>
               </div>
@@ -541,7 +550,7 @@ export function DesktopWorkflowBuilderMockup() {
               </div>
               <StatusInspector id={SELECTED} />
             </div>
-          </div>
+          </EditorCard>
         </DesktopWindow>
       </div>
     </div>
