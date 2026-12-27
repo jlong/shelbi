@@ -13,12 +13,12 @@
 //! menu) and draws it at its top. What a header needs to know about the pane
 //! it is in comes from the window, not the view: the window builds and draws
 //! each pane inside a [`PaneFrame`]
-//! ([`crate::theme::surface::on_pane`]), which says which pane it is, how
-//! much of the focus highlight is on it and whether its menu is open.
+//! ([`crate::theme::surface::on_pane`]), which says which pane it is,
+//! whether the focus highlight is on it and whether its menu is open.
 //!
 //! - It has no fill of its own: the pane's background shows, so the highlight
-//!   slides under it. The bottom line goes with the highlight, fading in and
-//!   out by how much of it is there.
+//!   slides under it. The bottom line is on the highlight and nowhere else: as
+//!   it slides, the line is only where it is.
 //! - A press on it focuses the pane, and one on its empty area, its name or a
 //!   note in it may go on to drag the pane elsewhere ([`super::drag`]). A
 //!   control's never does: a view adds what can be pressed with
@@ -37,7 +37,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    deferred, div, prelude::*, px, AnyElement, App, Bounds, Context, Div, Element, ElementId, GlobalElementId,
+    deferred, div, prelude::*, px, AnyElement, App, Bounds, Context, Div, Element, ElementId, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Role, SharedString, Stateful, WeakEntity, Window,
 };
 use shelbi_app::nav::View;
@@ -95,8 +95,9 @@ pub struct PaneFrame(Rc<Frame>);
 
 struct Frame {
     spot: PaneSpot,
-    /// How much of the focus highlight is on the pane, 0 to 1.
-    lit: f32,
+    /// The bottom line's color while some of the focus highlight is on the
+    /// pane.
+    line: Option<Hsla>,
     /// How many panes the tab has, on the one that is zoomed over them.
     zoomed: Option<usize>,
     /// What the pane commands are listed by, for this pane. `None` where
@@ -112,12 +113,12 @@ struct Frame {
 }
 
 impl PaneFrame {
-    /// The frame of the pane at `spot`, `lit` by the highlight, its commands
-    /// listed by `model`.
-    pub fn new(spot: PaneSpot, lit: f32, model: Option<PaneModel>, menu: &PaneMenu, window: WeakEntity<ShelbiWindow>) -> Self {
+    /// The frame of the pane at `spot`, its header's line in `line`
+    /// ([`surface::Surfaces::header_line`]), its commands listed by `model`.
+    pub fn new(spot: PaneSpot, line: Option<Hsla>, model: Option<PaneModel>, menu: &PaneMenu, window: WeakEntity<ShelbiWindow>) -> Self {
         let zoomed = model.filter(|m| m.zoomed).map(|m| m.count);
         PaneFrame(Rc::new(Frame {
-            lit,
+            line,
             zoomed,
             model,
             menu: (menu.open.as_ref() == Some(&spot)).then_some(menu.lit),
@@ -636,7 +637,7 @@ impl PaneHeader {
             return header.into_any_element();
         };
         let (grip, controls) = (self.grip, self.controls);
-        let line = (frame.0.lit > 0.0).then(|| {
+        let line = frame.0.line.map(|color| {
             div()
                 .debug_selector(move || format!("pane-line-{region}"))
                 .absolute()
@@ -644,7 +645,7 @@ impl PaneHeader {
                 .right_0()
                 .bottom_0()
                 .h(px(1.0))
-                .bg(theme.header_line().opacity(frame.0.lit))
+                .child(card::line(color))
         });
         header
             .children(line)

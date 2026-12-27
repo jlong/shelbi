@@ -37,8 +37,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 
 use gpui::{
-    canvas, prelude::*, AnyElement, App, Bounds, Element, ElementId, Global, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, SharedString, Window, WindowId,
+    canvas, prelude::*, AnyElement, App, Bounds, Element, ElementId, Global, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    LayoutId, Pixels, SharedString, Window, WindowId,
 };
 use shelbi_app::theme::{Appearance, Rgb};
 
@@ -138,15 +138,15 @@ impl Surfaces {
         self.region(key, self.pane_is_card(focused), &self.main_resting, &self.app)
     }
 
-    /// How much of the card is on the main area, or on one pane, region
-    /// `key` (0 to 1): what goes with the highlight is drawn by it.
-    /// `focused` as for [`Self::pane`].
-    pub fn lit(&self, key: &str, focused: bool) -> f32 {
-        match &self.covered {
-            Some(covered) => covered.get(key).copied().unwrap_or(0.0),
-            None if self.pane_is_card(focused) => 1.0,
-            None => 0.0,
-        }
+    /// The color of the line under the header of the main area, or of one
+    /// pane, region `key`, for [`card::line`]. `None` while no part of the
+    /// card is on it. `focused` as for [`Self::pane`].
+    pub fn header_line(&self, key: &str, focused: bool) -> Option<Hsla> {
+        let on_card = match &self.covered {
+            Some(covered) => covered.get(key).is_some_and(|share| *share > 0.0),
+            None => self.pane_is_card(focused),
+        };
+        on_card.then(|| self.app.header_line())
     }
 
     /// The theme of what is drawn on the window's background, in the main
