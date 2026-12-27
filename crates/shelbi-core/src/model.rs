@@ -297,12 +297,52 @@ pub const SHARED_PROJECT_FIELDS: &[&str] = &[
     // The `docs:` block's legacy name, so a project YAML the config upgrade
     // hasn't renamed yet still routes it to the shared half.
     "wiki",
-    // The sidebar's project nav (Settings ▸ Navigation, [`crate::NavView`]).
-    // Read off the YAML tree, not a `Project` field. `nav_order:` is the
-    // order its views draw in.
-    "nav",
-    "nav_order",
+    // The sidebar's project nav (Settings ▸ Navigation, [`crate::NavView`]),
+    // and the order its views draw in.
+    ProjectTreeKey::Nav.as_str(),
+    ProjectTreeKey::NavOrder.as_str(),
 ];
+
+/// A top-level project-YAML key that isn't a [`Project`] field: whoever needs
+/// it reads it off the file's YAML tree ([`ProjectTreeKey::get`]).
+///
+/// This is the one list of such keys. The code that reads and saves them and
+/// `shelbi config lint` all go by it, since a parse into [`Project`] calls
+/// every one of them unknown. A new key goes here, in its half of the split
+/// ([`SHARED_PROJECT_FIELDS`] or [`LOCAL_PROJECT_FIELDS`]), and in the
+/// linter's match over these, which checks its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectTreeKey {
+    /// `nav:`, the views the sidebar shows ([`crate::NavConfig`]).
+    Nav,
+    /// `nav_order:`, the order it draws them in.
+    NavOrder,
+}
+
+impl ProjectTreeKey {
+    /// Every key.
+    pub const ALL: [ProjectTreeKey; 2] = [ProjectTreeKey::Nav, ProjectTreeKey::NavOrder];
+
+    /// The YAML spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProjectTreeKey::Nav => "nav",
+            ProjectTreeKey::NavOrder => "nav_order",
+        }
+    }
+
+    /// The key a YAML name names; `None` for anything else.
+    pub fn parse(name: &str) -> Option<ProjectTreeKey> {
+        ProjectTreeKey::ALL.into_iter().find(|key| key.as_str() == name)
+    }
+
+    /// The key's value in a project YAML's tree; `None` when the key is
+    /// missing or null, which both mean unset.
+    pub fn get(self, tree: &yaml_serde::Value) -> Option<&yaml_serde::Value> {
+        debug_assert!(ProjectTreeKey::ALL.contains(&self), "{self:?} isn't in ProjectTreeKey::ALL");
+        tree.get(self.as_str()).filter(|value| !value.is_null())
+    }
+}
 
 /// YAML keys that belong in the *user-local* half of a split project
 /// config. Includes the legacy `workers` alias so a misplaced legacy key
@@ -7033,6 +7073,53 @@ agent_runners:
                 !(in_shared && in_local),
                 "field `{key}` is in BOTH bucket lists — pick one"
             );
+        }
+    }
+
+    /// The YAML names `Project` deserializes (aliases included), as its
+    /// `Deserialize` impl asks for them.
+    fn project_field_names() -> &'static [&'static str] {
+        struct AskedFor<'a>(&'a mut &'static [&'static str]);
+        impl<'de> serde::Deserializer<'de> for AskedFor<'_> {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+                Err(serde::de::Error::custom("not a struct"))
+            }
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                *self.0 = fields;
+                Err(serde::de::Error::custom("only the names are wanted"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf option unit
+                unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+            }
+        }
+        let mut names: &'static [&'static str] = &[];
+        Project::deserialize(AskedFor(&mut names)).unwrap_err();
+        names
+    }
+
+    #[test]
+    fn every_listed_key_is_a_project_field_or_a_tree_key_and_never_both() {
+        // A key only the tree readers know must be a `ProjectTreeKey`, or
+        // `shelbi config lint` calls it unknown.
+        let fields = project_field_names();
+        assert!(fields.contains(&"repo") && fields.contains(&"wiki"), "{fields:?}");
+        let listed = || SHARED_PROJECT_FIELDS.iter().chain(LOCAL_PROJECT_FIELDS).copied();
+        for key in listed() {
+            assert_ne!(
+                fields.contains(&key),
+                ProjectTreeKey::parse(key).is_some(),
+                "`{key}` must be a `Project` field or a `ProjectTreeKey`, and not both"
+            );
+        }
+        for key in fields.iter().copied().chain(ProjectTreeKey::ALL.map(ProjectTreeKey::as_str)) {
+            assert_eq!(listed().filter(|k| *k == key).count(), 1, "`{key}` must be in one half of the split");
         }
     }
 

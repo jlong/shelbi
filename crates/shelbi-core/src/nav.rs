@@ -19,8 +19,10 @@
 //!
 //! A name this binary doesn't know is skipped in either list, and a name
 //! listed twice counts once, so a file written by a newer Shelbi still
-//! loads. A view left off the nav stays in the command palette.
+//! loads (`shelbi config lint` warns of the skipped name). A view left off the nav stays in the command palette.
 //! [`NavConfig`] reads and orders the two.
+
+use crate::ProjectTreeKey;
 
 /// A view the sidebar's project nav can list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -99,8 +101,8 @@ pub struct NavConfig {
 
 /// The known views a YAML list names, each once, in its order; `None` when
 /// `key` is missing, null, or not a list.
-fn list_in(tree: &yaml_serde::Value, key: &str) -> Option<Vec<NavView>> {
-    let list = tree.get(key)?.as_sequence()?;
+fn list_in(tree: &yaml_serde::Value, key: ProjectTreeKey) -> Option<Vec<NavView>> {
+    let list = key.get(tree)?.as_sequence()?;
     let mut out = Vec::new();
     for v in list.iter().filter_map(|v| v.as_str()).filter_map(NavView::parse) {
         if !out.contains(&v) {
@@ -122,7 +124,7 @@ impl NavConfig {
     /// The nav's keys in a project YAML's tree. A `nav:` or `nav_order:`
     /// that isn't a list reads as unset.
     pub fn from_project_tree(tree: &yaml_serde::Value) -> Self {
-        NavConfig::new(list_in(tree, "nav"), list_in(tree, "nav_order"))
+        NavConfig::new(list_in(tree, ProjectTreeKey::Nav), list_in(tree, ProjectTreeKey::NavOrder))
     }
 
     /// `views` in this nav's order, each once.

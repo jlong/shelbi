@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use shelbi_core::{
-    validate_project_name, ConfigMode, MachineKind, Project, ProjectStatuses, Workflow,
+    validate_project_name, ConfigMode, MachineKind, NavView, Project, ProjectStatuses, ProjectTreeKey, Workflow,
     LOCAL_PROJECT_FIELDS, SHARED_PROJECT_FIELDS,
 };
 use shelbi_state::keymap::{
@@ -960,7 +960,8 @@ fn lint_project(
     let registration = if let Some(entry) = find_entry(entries, &global_id) {
         match texts.get(&global_id) {
             Some(text) => {
-                lint_unknown_yaml::<Project>(entry, text, out);
+                lint_unknown_yaml_except::<Project>(entry, text, is_tree_key, out);
+                lint_tree_keys(entry, text, out);
                 match Project::from_yaml_str(text) {
                     Ok(mut p) => {
                         p.name = project.to_string();
@@ -1013,6 +1014,7 @@ fn lint_project(
                 lint_split_unknown(local_entry, local, LOCAL_PROJECT_FIELDS, out);
                 lint_split_unknown(shared_entry, shared, SHARED_PROJECT_FIELDS, out);
                 lint_split_nested_unknown(shared_entry, local_entry, shared, local, out);
+                lint_tree_keys(shared_entry, shared, out);
                 match Project::from_split_yaml_str(shared, local) {
                     Ok(mut p) => {
                         p.name = project.to_string();
@@ -1301,6 +1303,17 @@ fn lint_unknown_yaml<T: DeserializeOwned>(
     text: &str,
     out: &mut Vec<Diagnostic>,
 ) {
+    lint_unknown_yaml_except::<T>(entry, text, |_| false, out);
+}
+
+/// [`lint_unknown_yaml`], but a field `known` says yes to (by its whole path)
+/// is one something other than `T` reads.
+fn lint_unknown_yaml_except<T: DeserializeOwned>(
+    entry: &InventoryEntry,
+    text: &str,
+    known: impl Fn(&str) -> bool,
+    out: &mut Vec<Diagnostic>,
+) {
     let deserializer = yaml_serde::Deserializer::from_str(text);
     let mut unknown = Vec::new();
     let result: std::result::Result<T, _> =
@@ -1308,7 +1321,7 @@ fn lint_unknown_yaml<T: DeserializeOwned>(
     if result.is_err() {
         return;
     }
-    for path in unknown {
+    for path in unknown.into_iter().filter(|path| !known(path)) {
         let leaf = path.rsplit('.').next().unwrap_or(&path);
         out.push(diag(
             entry,
@@ -1668,6 +1681,86 @@ pub(crate) fn locate_key(text: &str, key: &str) -> Location {
     Location { line: 1, column: 1 }
 }
 
+/// [`locate_key`] for a key at the top of the file, passing over a nested key
+/// of the same name.
+fn locate_top_level_key(text: &str, key: &str) -> Location {
+    text.lines()
+        .position(|line| line.strip_prefix(key).is_some_and(|tail| tail.trim_start().starts_with(':')))
+        .map_or_else(|| locate_key(text, key), |line| Location { line: line + 1, column: 1 })
+}
+
+/// Where item `index` of the top-level list `key` is, however the list is
+/// written. The YAML parser says: it is made to refuse that item, and its
+/// error carries the item's place.
+fn locate_list_item(text: &str, key: &str, index: usize) -> Option<Location> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    /// The file: every key but `key` is passed over.
+    struct File<'a>(&'a str, usize);
+    /// The list: the items before the one wanted are passed over.
+    struct List(usize);
+    /// The item wanted. It takes no kind of value, so any is refused.
+    struct Refuse;
+
+    impl<'de> DeserializeSeed<'de> for File<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for File<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a mapping")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(name) = map.next_key::<yaml_serde::Value>()? {
+                if name.as_str() == Some(self.0) {
+                    map.next_value_seed(List(self.1))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for List {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> Visitor<'de> for List {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a list")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            for _ in 0..self.0 {
+                seq.next_element::<IgnoredAny>()?;
+            }
+            seq.next_element_seed(Refuse).map(|_| ())
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for Refuse {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl Visitor<'_> for Refuse {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("nothing")
+        }
+    }
+
+    let refused = File(key, index).deserialize(yaml_serde::Deserializer::from_str(text)).err()?;
+    let at = refused.location()?;
+    Some(Location { line: at.line(), column: at.column() })
+}
+
 fn push_yaml_error(
     entry: &InventoryEntry,
     code: &str,
@@ -1740,6 +1833,76 @@ fn lint_docs(entry: &InventoryEntry, text: &str, project: &Project, out: &mut Ve
                     .into(),
             ),
             locate_key(text, "docs"),
+        ));
+    }
+}
+
+/// Whether `path` is a top-level project key read off the YAML tree rather
+/// than into [`Project`]. [`lint_tree_keys`] checks its value.
+fn is_tree_key(path: &str) -> bool {
+    ProjectTreeKey::parse(path).is_some()
+}
+
+/// The values of the project keys that aren't [`Project`] fields. The match
+/// has no wildcard arm, so a new key can't go without a check.
+fn lint_tree_keys(entry: &InventoryEntry, text: &str, out: &mut Vec<Diagnostic>) {
+    let Ok(tree) = yaml_serde::from_str::<yaml_serde::Value>(text) else {
+        return; // the parse into `Project` says why
+    };
+    for key in ProjectTreeKey::ALL {
+        let Some(value) = key.get(&tree) else {
+            continue;
+        };
+        match key {
+            ProjectTreeKey::Nav => {
+                lint_nav_list(entry, text, key, value, "the sidebar shows its default views", out)
+            }
+            ProjectTreeKey::NavOrder => {
+                lint_nav_list(entry, text, key, value, "the sidebar keeps its usual order", out)
+            }
+        }
+    }
+}
+
+/// A `nav:` or `nav_order:` that isn't a list (an error: the whole setting is
+/// ignored, and `instead` happens), or a name in it that is no view's (a
+/// warning: a newer Shelbi may have written it, and only it is skipped).
+fn lint_nav_list(
+    entry: &InventoryEntry,
+    text: &str,
+    key: ProjectTreeKey,
+    value: &yaml_serde::Value,
+    instead: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    let key = key.as_str();
+    let views = NavView::ALL.map(NavView::as_str).join(", ");
+    let Some(list) = value.as_sequence() else {
+        out.push(diag(
+            entry,
+            Severity::Error,
+            "PROJECT_NAV_INVALID",
+            format!("`{key}:` isn't a list of views, so {instead}"),
+            Some(format!(
+                "Write it as a list, such as `{key}: [orchestrator, issues]`, or remove it. The views are: {views}."
+            )),
+            locate_top_level_key(text, key),
+        ));
+        return;
+    };
+    for (index, item) in list.iter().enumerate() {
+        let message = match item.as_str() {
+            Some(name) if NavView::parse(name).is_some() => continue,
+            Some(name) => format!("`{key}:` lists `{name}`, which isn't a view this Shelbi has, so it's skipped"),
+            None => format!("`{key}:` lists something that isn't a view's name, so it's skipped"),
+        };
+        out.push(diag(
+            entry,
+            Severity::Warning,
+            "PROJECT_NAV_VIEW_UNKNOWN",
+            message,
+            Some(format!("Use one of these views, or take it out of the list: {views}.")),
+            locate_list_item(text, key, index).unwrap_or_else(|| locate_top_level_key(text, key)),
         ));
     }
 }
@@ -1971,6 +2134,90 @@ mod tests {
         assert!(unknown.iter().any(|d| d.code == "CONFIG_UNKNOWN_FIELD"), "{unknown:?}");
         let wrong = lint("tailscale:\n  enabled: sometimes\n");
         assert!(wrong.iter().any(|d| d.code == "CONFIG_YAML_SYNTAX"), "{wrong:?}");
+    }
+
+    const PROJECT: &str = "name: Demo\nrepo: /tmp/demo\nmachines:\n  - { name: hub, kind: local, work_dir: /tmp }\n\
+                           orchestrator: { runner: claude }\nagent_runners:\n  claude: { command: claude, flags: [] }\n";
+
+    /// Every finding of a flat project file, `PROJECT` followed by `more`,
+    /// with its line counted from the first of `more`.
+    fn lint_flat_project(more: &str) -> Vec<Diagnostic> {
+        let entry = fake_entry("project.demo.registration", SurfaceFormat::Yaml);
+        let text = format!("{PROJECT}{more}");
+        let texts = HashMap::from([(entry.logical_id.clone(), text)]);
+        let mut out = Vec::new();
+        lint_project("demo", &[&entry], &texts, TrackerLint::Offline, &mut out);
+        for d in &mut out {
+            d.location.line = d.location.line.saturating_sub(PROJECT.lines().count());
+        }
+        out
+    }
+
+    fn places(found: &[Diagnostic]) -> Vec<(&str, Severity, usize, usize)> {
+        found.iter().map(|d| (d.code.as_str(), d.severity, d.location.line, d.location.column)).collect()
+    }
+
+    /// A value Shelbi writes for `key`, and one it can't use. A new key is a
+    /// compile error here until it has both.
+    fn tree_key_values(key: ProjectTreeKey) -> (&'static str, &'static str) {
+        match key {
+            ProjectTreeKey::Nav => ("[orchestrator, jobs]", "issues"),
+            ProjectTreeKey::NavOrder => ("[changelog, orchestrator, issues, docs, jobs]", "{ issues: 1 }"),
+        }
+    }
+
+    #[test]
+    fn every_key_read_off_the_tree_is_known_and_its_value_is_checked() {
+        for key in ProjectTreeKey::ALL {
+            let (fine, wrong) = tree_key_values(key);
+            let name = key.as_str();
+            for text in [format!("{name}: {fine}\n"), format!("{name}:\n")] {
+                let found = lint_flat_project(&text);
+                assert!(found.is_empty(), "{text}: {found:?}");
+            }
+            let found = lint_flat_project(&format!("{name}: {wrong}\n"));
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert_ne!(found[0].code, "CONFIG_UNKNOWN_FIELD");
+            assert_eq!(found[0].location.line, 1);
+            assert!(found[0].message.contains(&format!("`{name}:`")), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_nav_that_is_not_a_list_is_an_error_on_its_line() {
+        // A nested key of the same name first: the finding isn't on it.
+        let found = lint_flat_project("git:\n  nav_order: 1\nnav: issues\nnav_order: 3\n");
+        let [nested, nav, order] = &found[..] else {
+            panic!("{found:?}");
+        };
+        assert!(nested.message.contains("`git.nav_order`"), "only the top-level key is known: {nested:?}");
+        assert_eq!(nested.code, "CONFIG_UNKNOWN_FIELD");
+        assert_eq!((nav.code.as_str(), nav.severity, nav.location.line), ("PROJECT_NAV_INVALID", Severity::Error, 3));
+        assert_eq!(nav.message, "`nav:` isn't a list of views, so the sidebar shows its default views");
+        assert!(nav.remediation.as_deref().unwrap().contains("orchestrator, issues, docs, changelog, jobs"));
+        assert_eq!((order.code.as_str(), order.location.line), ("PROJECT_NAV_INVALID", 4));
+        assert_eq!(order.message, "`nav_order:` isn't a list of views, so the sidebar keeps its usual order");
+    }
+
+    #[test]
+    fn an_unknown_nav_view_is_a_warning_at_its_place_in_the_list() {
+        let unknown = |line, column| ("PROJECT_NAV_VIEW_UNKNOWN", Severity::Warning, line, column);
+        // As Settings writes a list, with a quoted name and a comment that
+        // names the view first.
+        let found = lint_flat_project("nav:\n# not boards\n- issues\n- docs # boards\n- 'boards'\nnav_order: []\n");
+        assert_eq!(places(&found), [unknown(5, 3)], "{found:?}");
+        assert_eq!(found[0].message, "`nav:` lists `boards`, which isn't a view this Shelbi has, so it's skipped");
+        // On one line, and over several; each is its own finding.
+        let found = lint_flat_project("nav: [issues, Issues]\nnav_order: [docs,\n  documents,\n  7]\n");
+        assert_eq!(places(&found), [unknown(1, 15), unknown(3, 3), unknown(4, 3)], "{found:?}");
+        assert_eq!(found[2].message, "`nav_order:` lists something that isn't a view's name, so it's skipped");
+    }
+
+    #[test]
+    fn a_field_nothing_reads_is_still_an_error_beside_the_nav() {
+        let found = lint_flat_project("nav: [issues]\nnavs: [issues]\n");
+        assert_eq!(places(&found), [("CONFIG_UNKNOWN_FIELD", Severity::Error, 2, 1)], "{found:?}");
+        assert!(found[0].message.contains("`navs`"), "{found:?}");
     }
 
     #[test]

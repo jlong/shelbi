@@ -294,6 +294,42 @@ fn in_repo_staged_invalid_workflow_reports_contract_and_exits_nonzero() {
     }));
 }
 
+/// The sidebar's nav, as Settings ▸ Navigation writes it, lints clean in both
+/// layouts, and a mistake in it is reported on its line of the file it's in.
+#[test]
+fn the_sidebar_nav_lints_in_both_layouts() {
+    for in_repo in [false, true] {
+        let (fixture, root) = scaffold_root(in_repo);
+        let file = if in_repo {
+            fixture.path().join("repo/.shelbi/project.yaml")
+        } else {
+            root.join("projects/demo.yaml")
+        };
+        let before = fs::read_to_string(&file).unwrap();
+        let lint = |nav: &str| {
+            write(&file, &format!("{before}{nav}"));
+            let output = shelbi(&root, &["config", "lint", "--project", "demo", "--format", "json"]);
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            (output.status.success(), report["diagnostics"].as_array().unwrap().clone())
+        };
+
+        let order = "nav_order:\n- changelog\n- orchestrator\n- issues\n- docs\n- jobs\n";
+        let (clean, found) = lint(&format!("nav:\n- changelog\n- issues\n{order}"));
+        assert!(clean && found.is_empty(), "in_repo={in_repo}: {found:?}");
+
+        let (clean, found) = lint(&format!("nav:\n- changelog\n- boards\n{order}"));
+        assert!(!clean);
+        assert_eq!(found.len(), 1, "in_repo={in_repo}: {found:?}");
+        assert_eq!(found[0]["code"], "PROJECT_NAV_VIEW_UNKNOWN");
+        assert_eq!(found[0]["location"]["line"], before.lines().count() + 3);
+        // Both through `canonicalize`: macOS's temp folder is a symlink.
+        assert_eq!(
+            fs::canonicalize(found[0]["file"].as_str().unwrap()).unwrap(),
+            fs::canonicalize(&file).unwrap()
+        );
+    }
+}
+
 #[test]
 fn warnings_alone_exit_nonzero() {
     let (_fixture, root) = scaffold_root(false);
