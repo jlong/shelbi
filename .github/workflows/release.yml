@@ -58,17 +58,24 @@ jobs:
           IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "shelbi") | .version')"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$RELEASE_REF_NAME" >> "$GITHUB_OUTPUT"
-          echo "dry_run=$IS_DRY_RUN" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "tag=$RELEASE_REF_NAME"
+            echo "dry_run=$IS_DRY_RUN"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Configure git identity
         run: |
           git config --global user.email "ci@shelbi.local"
           git config --global user.name "shelbi CI"
 
+      # As in app-ci.yml: compiled in a step of its own, so the limit covers
+      # running the tests and nothing else, with one retry for a timing flake.
+      - name: Build the tests
+        run: cargo test --workspace --no-run
+
       - name: Core release tests
-        run: cargo test --workspace
+        run: scripts/ci/test-with-limit.sh cargo test --workspace
 
       - name: Check GoReleaser config
         uses: goreleaser/goreleaser-action@v6
@@ -85,7 +92,7 @@ jobs:
         include:
           # Linux only: macOS runners (especially the Intel macos-13 pool)
           # queue for tens of minutes and shouldn't gate releases. The
-          # shipped darwin binaries are cross-compiled in the publish job;
+          # shipped darwin binaries are cross-compiled in the build job;
           # real-hardware verification happens on the maintainer's mac.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
@@ -114,76 +121,20 @@ jobs:
       - name: Smoke test version
         run: ${{ matrix.binary }} --version
 
-  goreleaser-dry-run:
-    name: GoReleaser dry run
+  build:
+    name: Build release artifacts
+    # Builds what `release` publishes, and publishes nothing itself, so the
+    # artifacts can be checked in between. A workflow_dispatch dry run builds a
+    # snapshot instead: its tag doesn't exist, so GoReleaser can't release it.
     needs:
       - validate
       - smoke
-    if: needs.validate.outputs.dry_run == 'true'
     # macos-15: darwin targets need a real macOS SDK for framework linking
     # (zig cross-compilation from Linux fails on -framework CoreFoundation).
     # The Linux targets cross-compile fine from macOS via cargo-zigbuild.
     runs-on: macos-15
     permissions:
       contents: read
-    env:
-      GORELEASER_CURRENT_TAG: ${{ needs.validate.outputs.tag }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Zig
-        uses: goto-bus-stop/setup-zig@v2
-
-      - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@cargo-zigbuild
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build snapshot artifacts
-        uses: goreleaser/goreleaser-action@v6
-        with:
-          version: latest
-          args: release --snapshot --clean
-
-      - name: Verify checksums file
-        run: test -s dist/checksums.txt
-
-      - name: Verify the Linux ARM archive is in the checksums
-        run: grep -q ' shelbi_Linux_arm64.tar.gz$' dist/checksums.txt
-
-      - name: Verify .deb packages exist
-        run: |
-          for arch in amd64 arm64; do
-            test -n "$(find dist -maxdepth 1 -name "shelbi_*_$arch.deb" -print -quit)"
-          done
-
-      - name: Verify system plugin package layouts
-        run: scripts/release/verify-system-plugin-packages.sh dist
-
-  release:
-    name: Publish GitHub release
-    needs:
-      - validate
-      - smoke
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    # macos-15: darwin targets need a real macOS SDK for framework linking
-    # (zig cross-compilation from Linux fails on -framework CoreFoundation).
-    # The Linux targets cross-compile fine from macOS via cargo-zigbuild.
-    runs-on: macos-15
-    environment: release
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -191,6 +142,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify tag points at checked out commit
+        if: needs.validate.outputs.dry_run != 'true'
         run: |
           test "$(git rev-list -n 1 "$GITHUB_REF_NAME")" = "$GITHUB_SHA"
 
@@ -205,11 +157,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run GoReleaser
+      - name: Build artifacts
         uses: goreleaser/goreleaser-action@v6
         with:
           version: latest
-          args: release --clean
+          args: release --clean ${{ needs.validate.outputs.dry_run == 'true' && '--snapshot' || '--skip=publish' }}
+        env:
+          GORELEASER_CURRENT_TAG: ${{ needs.validate.outputs.tag }}
+          # Reads the commits for the changelog.
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Verify checksums file
         run: test -s dist/checksums.txt
@@ -226,10 +182,90 @@ jobs:
       - name: Verify system plugin package layouts
         run: scripts/release/verify-system-plugin-packages.sh dist
 
+      # CHANGELOG.md holds the release notes; a snapshot build has none.
+      - name: Hand the artifacts to the next jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: shelbi-cli-${{ needs.validate.outputs.version }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/checksums.txt
+            dist/CHANGELOG.md
+          if-no-files-found: error
+          compression-level: 0
+
+  check-artifacts:
+    name: Check release artifacts on ARM Linux
+    needs:
+      - validate
+      - build
+    # The ARM program is cross-built on macOS; `smoke` runs one built natively.
+    # Here the one that ships runs, on GitHub's native ARM runner.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download the artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: shelbi-cli-${{ needs.validate.outputs.version }}
+          path: dist
+
+      - name: Run the ARM Linux program
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: scripts/release/check-linux-arm.sh dist "$VERSION"
+
+      - name: Show what would be published
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: scripts/release/publish-github-release.sh --dry-run dist "$RELEASE_TAG"
+
+  release:
+    name: Publish GitHub release
+    needs:
+      - validate
+      - check-artifacts
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag points at checked out commit
+        run: |
+          test "$(git rev-list -n 1 "$GITHUB_REF_NAME")" = "$GITHUB_SHA"
+
+      # The files `check-artifacts` ran, not a second build.
+      - name: Download the checked artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: shelbi-cli-${{ needs.validate.outputs.version }}
+          path: dist
+
+      # Before publishing: attesting again on a re-run is harmless, while a
+      # release that is already out can't be created twice.
       - name: Attest release artifacts
         uses: actions/attest@v4
         with:
           subject-checksums: dist/checksums.txt
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release/publish-github-release.sh dist "$GITHUB_REF_NAME"
 
   desktop-release:
     name: Desktop app (Shelbi.app)

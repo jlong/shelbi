@@ -27,25 +27,38 @@ echo "$VERSION"   # e.g. 0.9.0
 A tag push runs these jobs in `release.yml`:
 
 1. **`validate`** — checks out the repo, validates the tag against the Cargo
-   version (`scripts/release/check-version.sh`), captures release metadata, runs
-   `cargo test --workspace`, and runs `goreleaser check`.
-2. **`smoke`**: builds and runs `shelbi --version` for
+   version (`scripts/release/check-version.sh`), captures release metadata, builds
+   the tests, runs them with `scripts/ci/test-with-limit.sh cargo test
+   --workspace` (a limit per attempt and one retry, as `app-ci.yml` does), and
+   runs `goreleaser check`.
+2. **`smoke`**: natively builds and runs `shelbi --version` for
    `x86_64-unknown-linux-gnu` and, on GitHub's native ARM runner
    (`ubuntu-24.04-arm`), `aarch64-unknown-linux-gnu`. (macOS runners queue too
    long to gate releases;
-   the shipped darwin binaries are cross-compiled in the publish job and the
+   the shipped darwin binaries are cross-compiled in the build job and the
    maintainer verifies them on real hardware.)
-3. **`release`** — runs in the **`release`** environment on `macos-15`
-   (darwin targets need a real macOS SDK; Linux cross-compiles from macOS via
-   `cargo-zigbuild`). It runs `goreleaser release --clean`, verifies
-   `checksums.txt` (with the Linux ARM archive in it) and both `.deb`s exist,
-   runs
-   `scripts/release/verify-system-plugin-packages.sh`, and attests the artifacts
-   with `actions/attest@v4` over `checksums.txt`.
-4. **`homebrew-pr`** and **`apt-publish`** — run in the
+3. **`build`**: on `macos-15` (darwin targets need a real macOS SDK; Linux
+   cross-compiles from macOS via `cargo-zigbuild`). It runs `goreleaser release
+   --clean --skip=publish`, verifies `checksums.txt` (with the Linux ARM archive
+   in it) and both `.deb`s exist, runs
+   `scripts/release/verify-system-plugin-packages.sh`, and keeps the archives,
+   `.deb`s, checksums and changelog as a workflow artifact. It publishes nothing.
+4. **`check-artifacts`**: on `ubuntu-24.04-arm`, takes that artifact and starts
+   the ARM Linux program in it (`scripts/release/check-linux-arm.sh`): the
+   archive and `.deb` match `checksums.txt`, both carry the same program, and
+   `shelbi --version` reports the release's version. Then it prints the files and
+   notes `release` would publish.
+5. **`release`**: runs in the **`release`** environment, only once
+   `check-artifacts` has passed. It takes the same artifact (nothing is built
+   again), attests the files with `actions/attest@v4` over `checksums.txt`, and
+   creates the GitHub release with
+   `scripts/release/publish-github-release.sh`. The notes are `release.header`
+   from `.goreleaser.yaml`, then GoReleaser's changelog; the rest of the
+   `release:` block there has no effect in CI.
+6. **`homebrew-pr`** and **`apt-publish`** — run in the
    **`release-downstream`** environment, each gated on a repository variable (see
    [Downstream publication](#downstream-publication)).
-5. **`apt-verify-install`** — waits for the hosted APT repository to settle,
+7. **`apt-verify-install`** — waits for the hosted APT repository to settle,
    then installs Shelbi from it and asserts the binary and the three
    system-plugin files are present. Because `apt.shelbi.dev` is served by Vercel,
    the edge can briefly serve a new `InRelease` alongside a stale `Packages.gz`
@@ -62,7 +75,7 @@ A tag push runs these jobs in `release.yml`:
    A release that never appears fails the job with the expected version and
    the newest one `Packages` lists. After installing, the job asserts that
    `shelbi --version` reports the release's version.
-6. **`desktop-release`**: after `release`, on `macos-15` in the **`release`**
+8. **`desktop-release`**: after `release`, on `macos-15` in the **`release`**
    environment: runs `desktop/scripts/bundle.sh` to build `Shelbi.app`, sign it
    with the Developer ID certificate (imported into a temporary keychain),
    notarize and staple it, then zip it as `Shelbi-<version>-arm64.zip` plus a
@@ -79,23 +92,23 @@ A tag push runs these jobs in `release.yml`:
    `~/share/shelbi/plugins` (`desktop/src/platform/install.rs`). Renaming the
    archive, its checksum file, or the plugin's path inside it breaks that
    install.
-7. **`homebrew-pr`** also writes `Casks/shelbi-desktop.rb`
+9. **`homebrew-pr`** also writes `Casks/shelbi-desktop.rb`
    (`scripts/release/update-homebrew-cask.rb`) into the same tap PR when
    `desktop-release` notarized the app; a failed or unsigned desktop build never
    holds back the formula.
-8. **`desktop-verify-install`**: on a clean `macos-15` runner after the tap PR
-   merges (notarized builds only): taps, installs the `shelbi` formula and the
-   `shelbi-desktop` cask (both named, for Homebrew's tap trust), checks
-   Gatekeeper accepts the app, and launches it through LaunchServices with
-   `open -W ... --args --print-version`, asserting the app's version and that
-   it found a matching `shelbi`.
-9. **`desktop-linux-release`**: after `release`, on `ubuntu-24.04` (gpui's
-   Linux backend can't be cross-built from the macOS goreleaser job): runs
-   `desktop/scripts/linux-archive.sh` to build
-   `shelbi-desktop_Linux_x86_64.tar.gz` (the app binary, its desktop entry and
-   hicolor icons) plus a `.sha256`, keeps both as a workflow artifact, and
-   attaches them to the GitHub release.
-10. **`aur-publish`**: after both, in an `archlinux:base-devel` container in
+10. **`desktop-verify-install`**: on a clean `macos-15` runner after the tap PR
+    merges (notarized builds only): taps, installs the `shelbi` formula and the
+    `shelbi-desktop` cask (both named, for Homebrew's tap trust), checks
+    Gatekeeper accepts the app, and launches it through LaunchServices with
+    `open -W ... --args --print-version`, asserting the app's version and that
+    it found a matching `shelbi`.
+11. **`desktop-linux-release`**: after `release`, on `ubuntu-24.04` (gpui's
+    Linux backend can't be cross-built from the macOS goreleaser job): runs
+    `desktop/scripts/linux-archive.sh` to build
+    `shelbi-desktop_Linux_x86_64.tar.gz` (the app binary, its desktop entry and
+    hicolor icons) plus a `.sha256`, keeps both as a workflow artifact, and
+    attaches them to the GitHub release.
+12. **`aur-publish`**: after both, in an `archlinux:base-devel` container in
     the **`release-downstream`** environment: renders the `shelbi-bin` and
     `shelbi-desktop-bin` packages (`packaging/aur/`,
     `scripts/release/render-aur-package.sh`) from the release's
@@ -107,16 +120,28 @@ A tag push runs these jobs in `release.yml`:
     first, when `AUR_SSH_PRIVATE_KEY` is set (otherwise a warning). It runs
     only when the Linux archive was built: the app pins `shelbi-bin` to its own
     version, so publishing the CLI alone would block `yay -Syu` for app users.
-11. **`downstream-publication`** — always runs after the above and records the
+13. **`downstream-publication`** — always runs after the above and records the
     downstream result in the job log.
 
 The `workflow_dispatch` path (a manual run with a synthetic `ref_name` such as
-`v0.9.0`) is the **dry-run path**: it runs `validate` and `smoke`, then a
-`goreleaser-dry-run` job that builds snapshot artifacts on `macos-15` without
-publishing a GitHub Release, `desktop-release`, which bundles the app (signed
-and notarized when the secrets are present) and reports what it would attach
-without touching any release, and `desktop-linux-release`, which builds the Linux
-archive and keeps it as a workflow artifact. `aur-publish` runs only on a tag.
+`v0.9.0`) is the **dry-run path**. It runs `validate`, `smoke`, `build` (as a
+snapshot, `goreleaser release --snapshot --clean`) and `check-artifacts`, which
+starts the snapshot's ARM Linux program and prints the files that would be
+published. Then come `desktop-release`, which bundles the app (signed and
+notarized when the secrets are present) and reports what it would attach without
+touching any release, and `desktop-linux-release`, which builds the Linux archive
+and keeps it as a workflow artifact.
+
+A dry run does not cover:
+
+- `release` (the attestation and creating the GitHub release), or anything
+  downstream of it: Homebrew, APT, the AUR and their install checks.
+- The changelog part of the release notes, which a snapshot doesn't have.
+- The files of the later tag run, which builds again from the same commit.
+  `check-artifacts` starts that build's ARM program too, before it is published.
+- Starting the macOS command-line programs, or the x86_64 Linux one that ships
+  (`smoke` starts a native build of it).
+- ARM Linux with a glibc older than the runner's (Ubuntu 24.04, glibc 2.39).
 
 ## Permissions and environments
 

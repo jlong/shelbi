@@ -4,9 +4,9 @@
 # Usage:
 #   scripts/ci/test-with-limit.sh cargo test --workspace
 #
-# app-ci.yml and arch-ci.yml run the root suite through this. Compile the tests
-# in a step before it (`cargo test --no-run`), so the limit covers running them
-# and nothing else.
+# app-ci.yml, arch-ci.yml and release.yml run the root suite through this.
+# Compile the tests in a step before it (`cargo test --no-run`), so the limit
+# covers running them and nothing else.
 #
 # The retry guards against timing flakiness under CI load (several test binaries
 # hammer the machine at once). A broken test fails both attempts and still
