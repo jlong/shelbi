@@ -809,8 +809,6 @@ $BT/apksigner sign --ks out/k.jks --ks-pass pass:spikespike --out out/pad.apk ou
 
 ## Found while building the pane (`sim-pane`)
 
-## Found while building the pane (`sim-pane`)
-
 Measured on mac2 (M2, 16 GB, macOS 26.4, Xcode 26.2, iOS 26.3, idb_companion
 1.8.0) with a device made for the test, through the pane's own link, model and
 decoder (`desktop/src/platform/sim_video.rs`, the `live_simulator` test, which
