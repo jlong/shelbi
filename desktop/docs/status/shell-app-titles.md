@@ -39,9 +39,11 @@ run a shell, are as they were.
   by the name a program was run as, then by its executable's (`vi`, where that
   is Vim), either without its version (`python3.12`). A program not in it shows
   its own name as it is spelled.
-- **The marks** are glyphs of the bundled Symbols Nerd Font Mono v3.4.0
-  (`elements/pane_icon.rs`), drawn at 85% of the box a Heroicon has there, since
-  a glyph has no margin of its own.
+- **The marks** are glyphs of the bundled Symbols Nerd Font Mono v3.4.0. Their
+  outlines are cut from the bundled file and served as SVGs
+  (`elements/pane_icon.rs`), each centered on its own ink. They can't be drawn as
+  text: gpui loads no font without an `m`, and a font of symbols has none, so
+  naming the family draws `?` boxes. The terminal can use it only as a fallback.
 - Whether the user named a shell tab is now saved with it
   (`SavedShellTab::named`). A file from before doesn't say: a label that isn't a
   shell's name is taken as theirs.
@@ -60,6 +62,6 @@ run a shell, are as they were.
 `foreground.rs` and `procinfo.rs` (naming and the two looks), `protocol_e2e.rs`
 (a real shell, a pipeline, a late client, an old client), `relay_e2e.rs` (through
 the relay), `program.rs` (the table), `pane_icon.rs` (each glyph against the
-bundled font), and `app_shell_tab_tests.rs` (header, tab, focus, renames,
+bundled font, and its drawing), and `app_shell_tab_tests.rs` (header, tab, focus, renames,
 relaunch). By eye: `SHELBI_VISUAL_ONLY=shell-program` with `--visual-figma`, and
 `program-marks.png` from `SHELBI_VISUAL_ONLY=tab-icons` with `--visual-views`.

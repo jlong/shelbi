@@ -7,7 +7,7 @@ shell prompts and agents print (Powerline, Devicons, Codicons, Font Awesome,
 Material Design, Octicons, and the rest), which no macOS system font covers.
 
 Shell panes' headers and shell tabs draw the marks of common programs from it
-too (`src/elements/pane_icon.rs`), by family name. The table is
+too: `src/elements/pane_icon.rs` cuts their outlines from this file. The table is
 `shelbi_app::panes::program::KNOWN`; that file's tests check each codepoint and
 its glyph name against this font, so run them when you replace it.
 

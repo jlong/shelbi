@@ -84,7 +84,8 @@ libc = { version = "0.2", optional = true }
 # Already in gpui's tree.
 async-channel = "2"
 # The board's collapsed columns draw their rotated label from glyph
-# outlines (gpui can't rotate text): ttf-parser reads the bundled faces',
+# outlines (gpui can't rotate text), and the marks of the programs shells run
+# are cut from the symbols font: ttf-parser reads the bundled faces',
 # fontdb finds a system face for a character they lack. Both already in
 # gpui's tree (resvg's).
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
