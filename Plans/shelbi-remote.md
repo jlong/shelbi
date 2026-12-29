@@ -1,0 +1,260 @@
+# Shelbi Remote
+
+Status: plan for John's review (2026-12-29). Nothing is built and no issues are filed.
+
+## Summary
+
+Shelbi Remote is Shelbi for iPhone, iPad and Android. It connects to Shelbi on your own machines over SSH. It never runs agents, projects or a hub on the phone, so to the phone every machine is a remote, including the Mac on your desk.
+
+It is for the moments away from the desk: see what needs you, answer an agent, accept or send back a review, file an issue, start work. It is not a small copy of the desktop app.
+
+The recommendation in short:
+
+- **A shared Rust core with native screens**: SwiftUI on iOS, Jetpack Compose on Android. iOS ships first, Android follows on the same core.
+- **SSH only.** No new ports, no account, no server in the middle of your code. The hub's existing `shelbi relay` carries everything.
+- **A small, versioned remote API on the hub.** Today a native remote window needs exactly the same Shelbi version on both sides. A phone updates from a store on its own schedule, so that rule can't work here. This is the most important design change in the plan.
+- **Notifications need one small service** that passes on encrypted messages it can't read. It is the only thing we would host.
+
+## Scope
+
+| In the first release | Later | Not planned |
+|---|---|---|
+| Machines and projects, with connection state | Docs: read, then edit | Running a hub, a project or an agent on the phone |
+| "Needs you" list across projects | Changelog and Activity | Settings, workflow and agent editing |
+| Orchestrator, workspace and shell sessions | Full diff review with comments | Setting up a new machine from the phone |
+| Issues board, issue detail, new issue | Widgets, Live Activities, Siri and Shortcuts | Split panes on a phone |
+| Accept, send back, move, start | Watching a simulator (see `Plans/simulator-panes.md`) | Editing code |
+| Running jobs and Zen Mode | iPad split layout with keyboard shortcuts | |
+| Push notifications | | |
+
+## What exists today
+
+Checked against `main` at `c4251466`.
+
+| Piece | State | Use for the phone |
+|---|---|---|
+| `shelbi relay` | One SSH channel carries sessions, reads, commands, change notices and file uploads (relay v3) | The transport, as it is |
+| Session protocol | Has a frozen core. Old sessions stay readable by newer clients | Terminals, as it is |
+| `shelbi-proto` | No I/O, only serde | Reused |
+| `shelbi-term` | Emulator, selection, search and input encoding with no UI toolkit | Reused, drawn natively |
+| `shelbi-client` | Blocking, no async runtime, takes any transport | Reused, after a split: it depends on `shelbi-session`, which starts processes and owns PTYs |
+| `shelbi-app` | View models, but it depends on local state, processes and `ssh` | Not on the phone. The hub runs it and sends results |
+| Reads and commands (`query`, `control`) | Rich, but tied to an exact version match (`CONTROL_PROTOCOL_VERSION` is 16 and changes often) | Behind the new API |
+| `desktop/src/notify.rs` | Pure rules for when an agent needs you | Moves to shared code so the hub can use it |
+
+## Architecture
+
+```
+ iPhone / Android                                your machine (sshd)
++---------------------------+                  +------------------------------+
+| SwiftUI   /   Compose     |                  |  shelbi relay                |
+|---------------------------|       SSH        |   |- session  -> sessions    |
+| shelbi-mobile-core (Rust) |  one channel     |   `- remote   -> API v1      |
+|  SSH, relay client,       |<---------------->|        |  reads: shelbi-app   |
+|  terminal, API client     |                  |        `- writes: daemon     |
++---------------------------+                  +------------------------------+
+          ^                                                   |
+          |   APNs / FCM      +------------------+  encrypted  |
+          +-------------------| push service     |<-----------+
+                              +------------------+
+```
+
+### How the app is built
+
+| Option | For | Against |
+|---|---|---|
+| **Rust core, SwiftUI and Compose (recommended)** | Reuses the protocol and the terminal emulator. Native text input, accessibility, system features | Two UIs to build |
+| Rust core with Flutter or React Native | One UI | A third language and toolchain, and terminal drawing and keyboard handling still need native work |
+| gpui on mobile | Shares the desktop's code | Only an early community crate exists. The desktop's layouts don't fit a phone |
+| Web app | One UI, no store | The hub would have to serve HTTP, which opens a port. Weaker notifications and key storage |
+
+The core is bound with UniFFI. Two limits to plan around: its generated Swift is only partly ready for Swift 6 strict concurrency, so the bindings get their own Swift module, and high-volume terminal output should cross as whole screen updates, not one call per cell.
+
+SSH comes from `russh`, a Rust library. Its documentation shows the four things we need: signing with an outside key, signing in with no key (Tailscale SSH), checking the host key ourselves, and showing a server's message. It needs an async runtime, which stays inside the mobile core.
+
+The code goes in `mobile/` (`core/`, `ios/`, `android/`) with its own Cargo workspace, as `desktop/` has, so the CLI's dependencies and lockfile don't change.
+
+### The remote API
+
+A new relay service, `remote`, with its own small set of types in a new crate, `shelbi-remote-api`.
+
+- **Additive.** Fields and methods are added, never changed or removed, within a version. Each side announces what it supports, and the app hides what the hub doesn't have.
+- **Two-way tolerance.** A newer app works with an older hub and the reverse. CI runs the current app core against recorded answers from each earlier release.
+- **Reads** cover what a screen shows, already shaped for it: machine summary, projects, "needs you", board, issue, sessions, jobs.
+- **Writes** are a short list that maps to today's daemon mutations: move, accept, send back, add, edit, start, Zen on or off. Each names the state it expects, so a stale screen can't overwrite newer work.
+- **Changes** push a "this changed" note and the app reads again.
+- **Terminals** don't go through it. They use the session protocol, which is already stable.
+
+A hub too old to have the service says so: "Shelbi on devbox needs 0.19 or later", with the update command to copy.
+
+## Connecting
+
+### Adding a machine
+
+On the machine, choose **Settings ▸ Phones ▸ Add Phone**, or run `shelbi remote pair`. Scan the code.
+
+```
++--------------------------------------+     +--------------------------+
+| Add Phone                            |     | <  Add Machine           |
+|                                      |     |                          |
+|   ##### # ####    Scan this with     |     |  [ camera view        ]  |
+|   # ### # # ##    Shelbi Remote.     |     |  [   point at the     ]  |
+|   ### # #### #                       |     |  [   code             ]  |
+|                   Works for 10 min   |     |                          |
+|  you@devbox · port 22                |     |  Enter details instead   |
+|  This lets the phone control Shelbi  |     |  On Tailscale SSH        |
+|  and its shells on this machine.     |     |                          |
+|                          [ Cancel ]  |     |                          |
++--------------------------------------+     +--------------------------+
+```
+
+1. The code holds the address, user, port, the machine's host key fingerprints, and a one-time key that expires after 10 minutes and can only run the pairing command.
+2. The phone makes its own key in the Secure Enclave or Android Keystore. The private half never leaves the phone.
+3. The phone signs in once with the one-time key and hands over its public key. The machine adds it to `authorized_keys` and removes the one-time key.
+4. The host key comes from the code, so there is no "trust this fingerprint?" question.
+
+The phone's line in `authorized_keys` allows only `shelbi relay`: no port forwarding, no agent forwarding, no other command. Shelbi changes that file only when you ask for a phone to be added or removed, and shows the line it writes.
+
+**Be clear about what this protects.** A paired phone can type into your shells, so it has the same power as you do on that machine. The limits above reduce accidents. They don't contain someone holding an unlocked phone. So:
+
+- Face ID, Touch ID or the device passcode is asked for when the app opens (on by default).
+- **Settings ▸ Phones** and `shelbi remote phones` list each phone with its last use. **Remove** deletes its key and ends its connections at once.
+- Nothing from a project is kept on the phone except the last summary, in protected storage.
+
+### Reaching the machine
+
+- **Tailscale** is the recommended way when you are away. The Tailscale app provides the network and Shelbi Remote uses normal addresses. We don't embed Tailscale: a phone has one VPN slot, and that app already does this well.
+- **Tailscale SSH** ignores `authorized_keys`, so pairing doesn't apply there. The app signs in by your tailnet identity, still checks the host key, and opens the approval link when Tailscale asks for one. The relay-only limit does not apply on these machines.
+- **The same Wi-Fi, or a public SSH host**, works with the paired key.
+- **A Mac** needs Remote Login turned on and has to be awake. Pairing checks Remote Login and links to the setting. It does not turn it on.
+- Windows machines come later: OpenSSH keeps administrators' keys in another file.
+
+### In the background
+
+iOS suspends apps shortly after they leave the screen. Termius, a mature SSH client, reports 20 to 30 seconds. So the app doesn't try to stay connected. Sessions keep running on the machine, and reopening the app reconnects and catches up from the last screen it had. Android gets the same behavior, with no permanent background service.
+
+## Notifications
+
+They are what makes the app worth having, and a suspended app can't produce them itself. The hub has to send them.
+
+1. The phone registers with a small push service and gets an address for itself. It gives that address and a secret key to the hub over SSH.
+2. When an agent needs you, a review is ready or a job fails, the hub encrypts the message and posts it to the service.
+3. The service forwards it to Apple or Google. It sees the address, the time and the size, and can't read the text.
+4. The phone decrypts it before showing it. Tapping it opens that session or issue.
+
+The rules for what is worth a notification are the desktop's own, moved to shared code. A notice is held back while you are looking at the same thing on the desktop.
+
+Sending needs our Apple and Google credentials, which is why a hosted service is needed. It would be one stateless function beside the website, in the open repository, and could be pointed at your own. The hub's daemon has to be running, which it is while a project is open.
+
+## Screens
+
+```
++--------------------------+   +--------------------------+   +--------------------------+
+| Needs You            (o) |   | <  Shelbi · Issues    +  |   | <  alpha              ...|
+|--------------------------|   |--------------------------|   | dt-find-field            |
+| SHELBI · mac1            |   | [In Progress 4]  Review 2|   |--------------------------|
+|  ? Orchestrator          |   |--------------------------|   | > cargo test             |
+|    "Merge the icons?"    |   | desktop-idle-cpu         |   |   2419 passed            |
+|  ! dt-find-field         |   |   juliet · 1h 5m         |   |                          |
+|    Ready for review      |   | remote-clipboard         |   | The heading lands under  |
+|                          |   |   delta · 2h             |   | the find field. Fixed in |
+| WEBSITE · devbox         |   | remote-drop-access       |   | 9c478b7. Ship it?        |
+|  x Site build failed     |   |   echo · 1h 40m          |   |                          |
+|                          |   |                          |   |--------------------------|
+| All quiet elsewhere      |   |                          |   | [esc][tab][^C][up][dn]   |
+|--------------------------|   |--------------------------|   | +----------------------+ |
+| Needs You  Projects  You |   | Chat  Issues  Agents  ...|   | | Message alpha…    (^)| |
++--------------------------+   +--------------------------+   +--------------------------+
+```
+
+- **Needs You** is the home screen: every question, dialog, review and failure across your machines.
+- **A project** has Chat (the orchestrator), Issues, Agents (workspaces and shells) and Jobs.
+- **A review** shows the summary, checks and changed files, then **Accept** and **Send Back**. Accepting merges, so it asks once and says so. The first release shows a plain read-only diff.
+- **A session** is the real terminal with a proper text box under it. Dictation, autocorrect and multi-line editing work, and the message goes in as one paste. A key row covers Esc, Tab, Ctrl and arrows. A permission dialog's choices can be tapped.
+
+### Terminal size
+
+Today a session takes the size of whoever typed last. Typing one line from a phone would squeeze the agent on your desktop to 45 columns. So:
+
+- The phone follows the session's size while someone else has it open, and you can zoom and pan.
+- **Fit to Phone** takes the size over, and gives it back when you leave.
+- With nobody else attached, it fits the phone by itself.
+
+This needs one additive session capability: input that doesn't claim the size.
+
+## Phases
+
+Each phase ends with something usable. Issues are filed once this plan is approved.
+
+### 0. Prove it
+
+- [ ] `rm-spike-core`: build `shelbi-proto`, `shelbi-term` and the client for iOS and Android, sign in to a real `sshd` with a Secure Enclave key and to a Tailscale SSH machine, and draw a live Claude Code session on an iPhone. Measure typing delay, battery and reconnect time.
+- [ ] `rm-design`: designs for the main screens in light and dark, for review.
+
+**Go or no-go here.** If UniFFI, `russh` or terminal drawing falls short, the plan changes before the larger work starts.
+
+### 1. The hub
+
+- [ ] `rm-client-split`: the parts of `shelbi-client` a phone needs, without `shelbi-session`
+- [ ] `rm-api`: `shelbi-remote-api`, the `remote` relay service, compatibility tests
+- [ ] `rm-pairing`: `shelbi remote pair` and `phones`, Settings ▸ Phones, removal
+- [ ] `rm-session-size`: input that doesn't claim the size
+
+### 2. iPhone, watch and answer
+
+- [ ] `rm-ios-shell`: the app, machines, pairing, connection states, app lock
+- [ ] `rm-ios-sessions`: terminal, message box, key row, reconnect
+- [ ] `rm-ios-home`: Needs You, projects, agents, jobs
+- [ ] A private TestFlight build for John
+
+### 3. iPhone, act
+
+- [ ] `rm-ios-issues`: board, detail, new issue, move, start
+- [ ] `rm-ios-review`: checks, diff, Accept, Send Back
+- [ ] `rm-push`: shared rules, the push service, encrypted notifications
+- [ ] `rm-ios-release`: demo mode, privacy details, help page, App Store
+
+### 4. Android
+
+- [ ] `rm-android-shell`, `rm-android-sessions`, `rm-android-work`, `rm-android-release`: the same app in Compose
+
+### 5. After release
+
+- [ ] iPad layout and keyboard shortcuts
+- [ ] Docs, Changelog, Activity
+- [ ] A readable conversation view in place of the terminal, from the saved sessions Shelbi can already read
+- [ ] Widgets and Live Activities
+
+## Testing
+
+- The core has unit tests, and an end-to-end test against a real `sshd` and relay in an isolated `SHELBI_ROOT`, never the live hub.
+- Android builds and tests run on Linux in CI. iOS builds and tests run on our Macs, since we don't use macOS on GitHub Actions.
+- The simulator panes plan helps here: workers could see and use the app they are building, and so could you.
+- Always tested on real phones: Secure Enclave, notifications, background and network changes, and a one-hour battery run.
+
+## Risks
+
+| Risk | Answer |
+|---|---|
+| App and hub versions drift apart | The versioned API and its recorded tests, before any screen is built |
+| App Store review | SSH clients are an established category. Apple asks for a working demo account or an approved demo mode, so the app has a demo machine built in. The remote desktop rule (4.2.7) limits some apps to the local network. We read it as not covering SSH, and will ask Apple before phase 3 |
+| Terminal apps are hard to use at 45 columns | Fit to Phone, a good text box, and the conversation view later |
+| Two UIs double the work | Logic lives in the core. Android starts after the iPhone app settles |
+| A lost phone | App lock, removal from any desktop, keys that can't be copied |
+| The hub is asleep | Say so plainly and show when it last answered. A machine that is always on works best |
+
+## Decisions for John
+
+1. **iPhone first, then Android** (recommended), or both at once?
+2. **Native screens over a Rust core** (recommended), or one cross-platform UI?
+3. **A hosted push service that can't read the messages** (recommended), or no notifications in the first release?
+4. **Pairing may add a line to `authorized_keys`** when you ask for it (recommended), or show the line for you to add?
+5. **Free app** (recommended while it needs Shelbi anyway), or paid?
+6. **Where it is built**: in this repository (recommended, one protocol and one release), or a separate one?
+
+## Sources
+
+- [russh client](https://docs.rs/russh/latest/russh/client/struct.Handle.html), [UniFFI Swift](https://mozilla.github.io/uniffi-rs/latest/swift/overview.html) and its [changelog](https://raw.githubusercontent.com/mozilla/uniffi-rs/main/CHANGELOG.md), [gpui-mobile](https://docs.rs/crate/gpui-mobile/0.1.0)
+- [App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) (4.2.7 was read in summary, not word for word), [Termius on iOS background limits](https://docs.termius.com/help-center/faq/how-can-i-keep-termius-sessions-alive-in-the-background-on-ios-ipados)
+- [sshd `authorized_keys` options](https://man.openbsd.org/sshd.8), [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh)
+- Related plans: `Plans/remote-session-window.md`, `Plans/tailnet-machines.md`, `Plans/read-past-sessions.md`, `Plans/simulator-panes.md`
