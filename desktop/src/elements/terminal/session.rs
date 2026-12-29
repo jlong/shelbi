@@ -23,7 +23,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
-use shelbi_client::{ClientError, Connection, DiscoveredSession, SessionEvent, SessionEvents};
+use shelbi_app::session::{Connected as Attached, GridSize};
+use shelbi_client::{ClientError, Connection, DiscoveredSession, SessionEvent};
+use shelbi_core::RunnerKind;
 use shelbi_proto::capability;
 use shelbi_term::Size;
 
@@ -169,6 +171,8 @@ pub struct Connected {
     /// The program's working directory (where a clicked relative path
     /// resolves), when the attach knew it.
     pub cwd: Option<std::path::PathBuf>,
+    /// The agent runner it runs ([`shelbi_app::session::Connected::runner`]).
+    pub runner: Option<RunnerKind>,
 }
 
 /// How long [`connect`] keeps retrying a session that is still starting.
@@ -229,15 +233,8 @@ fn attempt(selector: &str) -> Result<Connected, Failure> {
     })?;
     let fatal =
         |what: &str, e: ClientError| Failure::Fatal(format!("{what} {}: {e}", session.meta.name));
-    let info = conn.info().map_err(|e| fatal("querying", e))?;
-    conn.attach(None).map_err(|e| fatal("attaching to", e))?;
-    let connected = wire(
-        conn,
-        events,
-        Size::new(info.cols.max(1), info.rows.max(1)),
-        session.meta.name.clone(),
-    )
-    .map_err(Failure::Fatal)?;
+    let attached = Attached::attach(conn, events, GridSize::new(80, 24)).map_err(|e| fatal("attaching to", e))?;
+    let connected = wire(attached, session.meta.name.clone()).map_err(Failure::Fatal)?;
     Ok(Connected {
         cwd: Some(session.meta.cwd.clone()),
         ..connected
@@ -249,12 +246,8 @@ fn attempt(selector: &str) -> Result<Connected, Failure> {
 /// owns the connection. Used by [`connect`] and by views that attach through
 /// `shelbi_app::session` (the Chat view), so every pane talks to its session
 /// the same way.
-pub fn wire(
-    conn: Connection,
-    events: SessionEvents,
-    size: Size,
-    name: String,
-) -> Result<Connected, String> {
+pub fn wire(attached: Attached, name: String) -> Result<Connected, String> {
+    let Attached { conn, events, size, runner } = attached;
     // Forward the reader's std channel onto an async one the UI awaits.
     let (event_tx, event_rx) = unbounded();
     let std_rx = events.into_inner();
@@ -303,9 +296,10 @@ pub fn wire(
     Ok(Connected {
         link: Box::new(SessionLink { tx }),
         events: event_rx,
-        size,
+        size: Size::new(size.cols, size.rows),
         name,
         cwd: None,
+        runner,
     })
 }
 

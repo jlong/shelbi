@@ -458,6 +458,7 @@ impl TerminalPane {
             size,
             name,
             cwd,
+            runner: _,
         } = connected;
         let mut pane = Self::new(name.clone(), window, cx);
         pane.cwd = cwd;

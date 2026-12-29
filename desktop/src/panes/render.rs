@@ -39,14 +39,15 @@ use gpui::{
 };
 use shelbi_app::orchestrator_switch::agent_title;
 use shelbi_app::panes::launch::{describe, program_label, spoken, SpokenState};
-use shelbi_app::panes::{Axis, LaunchKind, PaneContent, PaneId, PaneModel, Rect};
+use shelbi_app::panes::{Axis, LaunchKind, PaneContent, PaneId, PaneModel, Rect, RunnerKey};
+use shelbi_core::RunnerKind;
 
 use super::drag::DIMMED;
 use super::header::{PaneFrame, PaneHeader, PaneMenu, PaneSpot};
 use super::set::PaneSet;
 use super::{PaneHome, CANT_ATTACH_TEXT, CHOOSING_TEXT, NEW_PANE, REATTACHING_TEXT};
 use crate::app::ShelbiWindow;
-use crate::assets::icons;
+use crate::assets::{icons, PaneIcon};
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::card::{self, Rounded};
 use crate::theme::motion::{self, SharedTrack};
@@ -371,7 +372,7 @@ fn pane_content(
                 .into_any_element()
         }
         Some(PaneContent::Session(launch)) => {
-            let header = session_header(&launch.kind).render(theme, cx);
+            let header = session_header(&launch.kind, set.sessions.get(id).and_then(|s| s.view.read(cx).runner())).render(theme, cx);
             let Some(session) = set.sessions.get(id) else {
                 // A restored pane whose session is being looked for.
                 let looking = set.restoring.contains(id);
@@ -459,13 +460,20 @@ fn pane_content(
 }
 
 /// A session pane's header: a shell's icon and name; an editor's the same way;
-/// an agent, whose provider nothing here switches, as a plain heading.
-fn session_header(kind: &LaunchKind) -> PaneHeader {
+/// an agent's, whose provider nothing here switches, with the mark of what it
+/// runs on. `runner` is what the attached session turned out to run.
+fn session_header(kind: &LaunchKind, runner: Option<RunnerKind>) -> PaneHeader {
     match kind {
         LaunchKind::Shell | LaunchKind::WorkspaceShell(_) => PaneHeader::new(icons::COMMAND_LINE, program_label(kind)),
         LaunchKind::Editor => PaneHeader::new(icons::PENCIL_SQUARE, program_label(kind)),
-        LaunchKind::Runner(_) => PaneHeader::plain(program_label(kind)),
-        LaunchKind::Agent(agent) => PaneHeader::plain(agent_title(agent)),
+        LaunchKind::Runner(key) => {
+            let asked = match key {
+                RunnerKey::Cli(kind) => Some(*kind),
+                RunnerKey::Generic(_) => None,
+            };
+            PaneHeader::new(PaneIcon::agent(runner.or(asked)), program_label(kind))
+        }
+        LaunchKind::Agent(agent) => PaneHeader::new(PaneIcon::agent(runner), agent_title(agent)),
     }
 }
 

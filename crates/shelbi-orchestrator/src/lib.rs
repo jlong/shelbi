@@ -1518,7 +1518,8 @@ fn stage_orchestrator_event_plugin(
 
 fn codex_bridge_cmd(shelbi_bin: &str, project_name: &str, first_launch: bool) -> String {
     let mut command = format!(
-        "{bin} __codex-orchestrator {project}",
+        "{bin} {run} {project}",
+        run = shelbi_agent::CODEX_ORCHESTRATOR_COMMAND,
         bin = shelbi_agent::shell_escape(shelbi_bin),
         project = shelbi_agent::shell_escape(project_name),
     );

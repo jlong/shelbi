@@ -18,6 +18,7 @@ use shelbi_app::panes::launch::Availability;
 use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, WorkspacePlace, WorkspaceShell, MAX_PANES};
 use shelbi_app::session::{ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_client::SessionEvent;
+use shelbi_core::RunnerKind;
 use shelbi_term::Size;
 
 use super::surface_host::painted;
@@ -73,6 +74,9 @@ pub(super) struct State {
     looked_on: Mutex<Vec<(PaneId, Option<String>)>>,
     /// The panes whose sessions can't be attached to.
     refuse: Mutex<std::collections::HashSet<PaneId>>,
+    /// The agent runner a session runs, by its pane's launch token (none
+    /// listed: none known).
+    runs: Mutex<std::collections::HashMap<String, RunnerKind>>,
 }
 
 impl State {
@@ -108,6 +112,15 @@ impl State {
     /// What was typed since the last call: the pane and the bytes, in order.
     pub(super) fn take_typed(&self) -> Vec<(PaneId, Vec<u8>)> {
         std::mem::take(&mut *self.typed.lock().unwrap())
+    }
+
+    /// Sessions of `kind`, from the next attach on, run `runner`.
+    pub(super) fn runs(&self, kind: &LaunchKind, runner: Option<RunnerKind>) {
+        let mut runs = self.runs.lock().unwrap();
+        match runner {
+            Some(runner) => runs.insert(kind.token(), runner),
+            None => runs.remove(&kind.token()),
+        };
     }
 
     pub(super) fn ended(&self) -> Vec<PaneId> {
@@ -172,7 +185,7 @@ impl PaneEnv for FakePanes {
         self.0.spawns.lock().unwrap().push((id.clone(), spawn));
         let (state, ender, pane) = (self.0.clone(), self.0.clone(), id.clone());
         PaneLink {
-            connector: Arc::new(FakePane { state, id: id.clone() }),
+            connector: Arc::new(FakePane { state, id: id.clone(), kind: launch.kind.token() }),
             end: Arc::new(move || {
                 ender.ended.lock().unwrap().push(pane.clone());
                 Ok(())
@@ -201,6 +214,8 @@ impl PaneEnv for FakePanes {
 struct FakePane {
     state: Arc<State>,
     id: PaneId,
+    /// Its launch token.
+    kind: String,
 }
 
 impl SessionConnector for FakePane {
@@ -219,6 +234,7 @@ impl SessionConnector for FakePane {
             size: Size::new(80, 24),
             name: format!("alpha/pane/{}", self.id),
             cwd: None,
+            runner: self.state.runs.lock().unwrap().get(&self.kind).copied(),
         })
     }
 }

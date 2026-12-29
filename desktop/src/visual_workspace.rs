@@ -103,6 +103,7 @@ impl SessionConnector for Sessions {
             size: Size::new(120, 40),
             name,
             cwd: None,
+            runner: None,
         })
     }
 }

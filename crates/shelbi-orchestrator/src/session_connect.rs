@@ -168,6 +168,7 @@ fn classify_remote(
             conn: a.conn,
             events: a.events,
             size: GridSize::new(a.cols, a.rows),
+            runner: a.runner,
         }),
         Err(RemoteAttachError::Unreachable(m)) => Err(ConnectFailure::Unreachable(m)),
         // The machine answered: no session ever ran under this name. For the

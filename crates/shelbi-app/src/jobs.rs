@@ -688,12 +688,8 @@ pub fn attach_live(session: &str) -> Result<crate::session::Connected, String> {
         };
         match shelbi_client::Connection::open(&found.sock, None, shelbi_proto::capability::ALL) {
             Ok((conn, events)) => {
-                let size = conn
-                    .info()
-                    .map(|i| crate::session::GridSize::new(i.cols.max(1), i.rows.max(1)))
-                    .unwrap_or(crate::session::GridSize::new(80, 24));
-                conn.attach(None).map_err(|e| e.to_string())?;
-                return Ok(crate::session::Connected { conn, events, size });
+                let size = crate::session::GridSize::new(80, 24);
+                return crate::session::Connected::attach(conn, events, size).map_err(|e| e.to_string());
             }
             Err(e) => last = e.to_string(),
         }

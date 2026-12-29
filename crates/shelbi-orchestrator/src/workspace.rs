@@ -13519,6 +13519,48 @@ statuses:
         assert!(spec.child_argv[2].ends_with(" exec /opt/homebrew/bin/fish -lc claude"), "{:?}", spec.child_argv);
     }
 
+    /// A client attached to a session tells which runner it is on from the
+    /// command it was started with, wherever Shelbi started it.
+    #[test]
+    fn a_launch_line_says_which_runner_it_is() {
+        let _g = crate::test_lock::isolated_home();
+        let wt = PathBuf::from("/tmp/it's here/codex");
+        let target = SessionTarget::slot("shelbi-demo", "alpha");
+        for (launch, kind) in [
+            ("claude --resume x \"$(cat .shelbi/startup-prompt.md)\"", RunnerKind::Claude),
+            ("codex $(codex --help | head -n 1) 'then run claude'", RunnerKind::Codex),
+            ("env A='{\"b\":1}' opencode --standalone", RunnerKind::OpenCode),
+        ] {
+            let local = LocalDispatchArgs {
+                target: &target,
+                workspace: "alpha",
+                worktree: &wt,
+                scratch: Some(&wt),
+                launch,
+                task_id: "t-7",
+                agent: Some("developer"),
+                project: "demo",
+                hub_sock: "/tmp/hub.sock",
+                port: Some(4000),
+                review_pgid_file: Some("/tmp/a b"),
+                hub_identity: Some(Path::new("/tmp/a b")),
+            }
+            .to_session_spawn_spec();
+            assert_eq!(shelbi_agent::runner_in_argv(&local.child_argv), Some(kind), "{:?}", local.child_argv);
+
+            let host = Host::Ssh { host: "devbox".into() };
+            let line = remote_cd_launch(&host, None, &TEST_IDENTITY, &wt, launch, Some(4000));
+            let far = crate::remote_session::remote_launch_spec("demo/ws/alpha".into(), wt.clone(), None, line);
+            assert_eq!(shelbi_agent::runner_in_argv(&far.child_argv), Some(kind), "{:?}", far.child_argv);
+
+            let orch = crate::orchestrator_session_spec("demo", "shelbi-demo", &wt, launch);
+            assert_eq!(shelbi_agent::runner_in_argv(&orch.child_argv), Some(kind), "{:?}", orch.child_argv);
+        }
+        let bridge = crate::codex_bridge_cmd("/opt/my apps/shelbi", "demo", true);
+        let orch = crate::orchestrator_session_spec("demo", "shelbi-demo", &wt, &bridge);
+        assert_eq!(shelbi_agent::runner_in_argv(&orch.child_argv), Some(RunnerKind::Codex), "{:?}", orch.child_argv);
+    }
+
     /// A machine nobody can look at, which takes every launch.
     #[derive(Default)]
     struct LaunchSeam(std::sync::Mutex<Vec<Vec<String>>>);

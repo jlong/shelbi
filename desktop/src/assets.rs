@@ -76,10 +76,19 @@
 //! box draws the Figma file's `Icon / check` (node 2169:675), the Heroicons
 //! check at 12pt with a 1.5pt stroke, vendored as Figma exports it under
 //! `assets/icons/checkbox/` in `currentColor`.
+//!
+//! What isn't Shelbi's to draw is a **runner's mark** ([`RunnerMark`]): the
+//! coding agents' own, under `assets/icons/runners/` as their makers publish
+//! them, in the makers' colors rather than the theme's. A pane's header draws
+//! one through [`PaneIcon`], which falls back to `icons::ROBOT` for a runner
+//! that has none.
 
 use std::borrow::Cow;
 
-use gpui::{px, svg, AssetSource, Pixels, Result, SharedString, Styled, Svg};
+use gpui::{div, px, rgb, svg, AssetSource, Div, ParentElement, Pixels, Result, SharedString, Styled, Svg};
+use shelbi_core::RunnerKind;
+
+use crate::theme::Theme;
 
 /// The width and height an icon renders at, unless it is a small one.
 pub const ICON_SIZE: Pixels = px(20.0);
@@ -110,7 +119,6 @@ pub struct Icon {
 
 impl Icon {
     /// The Heroicons name, e.g. `x-mark`.
-    #[cfg(test)]
     pub const fn name(self) -> &'static str {
         self.name
     }
@@ -225,6 +233,132 @@ const CHECK_MARK: (&str, &[u8]) = (
 /// `text_color`.
 pub fn check_mark() -> Svg {
     svg().path(CHECK_MARK.0).size(CHECK_MARK_SIZE).flex_none()
+}
+
+/// A coding agent's own mark, as its maker publishes it, for the header of a
+/// pane that runs it. The files are the makers', unmodified
+/// (`assets/icons/runners/README.md` has their sources and rules).
+///
+/// A mark keeps its maker's colors: [`RunnerMark::ink`] is the color of the
+/// file for the theme, never one of Shelbi's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunnerMark {
+    name: &'static str,
+    /// The drawing on a light theme, and on a dark one.
+    path: [&'static str; 2],
+    /// Its color on a light theme, and on a dark one.
+    ink: [u32; 2],
+    /// The size the whole drawing is drawn at. One with clear space built in
+    /// is larger than the slot it is centered in, so its mark isn't small.
+    size: (f32, f32),
+}
+
+macro_rules! runner_marks {
+    ($($const:ident = $name:literal [$light:literal, $dark:literal] ink [$on_light:literal, $on_dark:literal] at $size:expr;)*) => {
+        impl RunnerMark {
+            $(const $const: RunnerMark = RunnerMark {
+                name: $name,
+                path: [concat!("icons/runners/", $light, ".svg"), concat!("icons/runners/", $dark, ".svg")],
+                ink: [$on_light, $on_dark],
+                size: $size,
+            };)*
+
+            /// Every mark.
+            #[cfg(test)]
+            pub const ALL: &'static [RunnerMark] = &[$(RunnerMark::$const),*];
+        }
+    };
+}
+
+runner_marks! {
+    CLAUDE = "claude" ["claude", "claude"] ink [0xD97757, 0xD97757] at (18.0, 18.0);
+    // The mark is the middle 352 of the file's 716.
+    CODEX = "codex" ["openai-blossom", "openai-blossom"] ink [0x000000, 0xFFFFFF] at (38.0, 38.0);
+    OPENCODE = "opencode" ["opencode-light", "opencode-dark"] ink [0x1F1F1F, 0xEEEEEE] at (16.0, 20.0);
+    ANTIGRAVITY = "antigravity" ["antigravity", "antigravity"] ink [0x121317, 0xFFFFFF] at (20.0, 20.0);
+    PI = "pi" ["pi", "pi"] ink [0x111111, 0xF6F6F6] at (16.0, 16.0);
+}
+
+macro_rules! runner_mark_files {
+    ($($file:literal),*) => {
+        /// The marks' drawings, by asset path.
+        const RUNNER_MARKS: &[(&str, &[u8])] = &[$(
+            (
+                concat!("icons/runners/", $file, ".svg"),
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/runners/", $file, ".svg")) as &[u8],
+            ),
+        )*];
+    };
+}
+
+runner_mark_files!("claude", "openai-blossom", "opencode-light", "opencode-dark", "antigravity", "pi");
+
+impl RunnerMark {
+    /// `kind`'s mark. `None` for a custom runner, and for one whose maker
+    /// publishes none Shelbi can use (Grok).
+    pub const fn of(kind: RunnerKind) -> Option<RunnerMark> {
+        match kind {
+            RunnerKind::Claude => Some(RunnerMark::CLAUDE),
+            RunnerKind::Codex => Some(RunnerMark::CODEX),
+            RunnerKind::OpenCode => Some(RunnerMark::OPENCODE),
+            RunnerKind::Antigravity => Some(RunnerMark::ANTIGRAVITY),
+            RunnerKind::Pi => Some(RunnerMark::PI),
+            RunnerKind::Grok | RunnerKind::Generic => None,
+        }
+    }
+}
+
+/// The icon a pane goes by, in its header and on the chip that drags it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PaneIcon {
+    Icon(Icon),
+    Runner(RunnerMark),
+}
+
+impl From<Icon> for PaneIcon {
+    fn from(icon: Icon) -> Self {
+        PaneIcon::Icon(icon)
+    }
+}
+
+impl PaneIcon {
+    /// The icon of a pane running an agent on `runner`: its mark, else the
+    /// one any agent has.
+    pub fn agent(runner: Option<RunnerKind>) -> Self {
+        runner.and_then(RunnerMark::of).map_or(PaneIcon::Icon(icons::ROBOT), PaneIcon::Runner)
+    }
+
+    /// The icon's name, or the mark's (its runner's).
+    pub const fn name(self) -> &'static str {
+        match self {
+            PaneIcon::Icon(icon) => icon.name(),
+            PaneIcon::Runner(mark) => mark.name,
+        }
+    }
+
+    /// It in its [`ICON_SIZE`] slot: an icon in the theme's icon color, a
+    /// mark in its maker's.
+    pub fn draw(self, theme: &Theme) -> Div {
+        let slot = div().relative().flex_none().size(ICON_SIZE);
+        match self {
+            PaneIcon::Icon(icon) => slot.child(heroicon(icon).text_color(theme.icon)),
+            PaneIcon::Runner(mark) => {
+                let on = usize::from(theme.is_dark());
+                let (w, h) = (px(mark.size.0), px(mark.size.1));
+                slot.child(
+                    svg()
+                        .path(mark.path[on])
+                        .absolute()
+                        .left((ICON_SIZE - w) / 2.0)
+                        .top((ICON_SIZE - h) / 2.0)
+                        .w(w)
+                        .h(h)
+                        .flex_none()
+                        .text_color(rgb(mark.ink[on])),
+                )
+            }
+        }
+    }
 }
 
 macro_rules! heroicons {
@@ -761,6 +895,7 @@ impl AssetSource for Assets {
             .chain(STATUS_GLYPHS)
             .chain([&CHECK_MARK])
             .chain(GLYPHS)
+            .chain(RUNNER_MARKS)
             .find(|(p, _)| *p == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));
@@ -774,6 +909,7 @@ impl AssetSource for Assets {
             .chain(STATUS_GLYPHS)
             .chain([&CHECK_MARK])
             .chain(GLYPHS)
+            .chain(RUNNER_MARKS)
             .filter(|(p, _)| p.starts_with(path))
             .map(|(p, _)| SharedString::from(*p))
             .collect();
@@ -889,6 +1025,51 @@ mod tests {
         }
     }
 
+    /// The makers' files are used as they are: what Shelbi says of each (its
+    /// colors, its proportions) is what the file says.
+    #[test]
+    fn every_runners_mark_is_its_makers_file() {
+        assert_eq!(Assets.list("icons/runners/").unwrap().len(), RUNNER_MARKS.len());
+        let hex = |ink: u32| match ink {
+            0x000000 => "black".to_string(),
+            ink => format!("#{ink:06X}"),
+        };
+        for mark in RunnerMark::ALL {
+            let [light, dark] = mark.path.map(|path| {
+                let bytes = Assets.load(path).unwrap().expect(path);
+                std::str::from_utf8(&bytes).unwrap().to_string()
+            });
+            let (w, h) = mark.size;
+            for svg in [&light, &dark] {
+                let grid = svg.split_once("viewBox=\"0 0 ").unwrap().1.split_once('"').unwrap().0;
+                let (gw, gh) = grid.split_once(' ').unwrap();
+                let (gw, gh): (f32, f32) = (gw.parse().unwrap(), gh.parse().unwrap());
+                assert!((w / h - gw / gh).abs() < 0.001, "{} keeps its proportions", mark.name);
+            }
+            let fills = |svg: &str, ink: u32| {
+                let fills = svg.split("fill=\"").skip(1).map(|s| s.split('"').next().unwrap()).filter(|f| *f != "none");
+                assert!(fills.clone().count() > 0 && fills.clone().all(|f| f == hex(ink)), "{}: {svg}", mark.name);
+            };
+            fills(&light, mark.ink[0]);
+            if mark.path[0] != mark.path[1] {
+                fills(&dark, mark.ink[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_runner_without_a_mark_has_the_agents_icon() {
+        let name = |kind| PaneIcon::agent(kind).name();
+        assert_eq!(name(Some(RunnerKind::Claude)), "claude");
+        assert_eq!(name(Some(RunnerKind::Codex)), "codex");
+        assert_eq!(name(Some(RunnerKind::OpenCode)), "opencode");
+        assert_eq!(name(Some(RunnerKind::Antigravity)), "antigravity");
+        assert_eq!(name(Some(RunnerKind::Pi)), "pi");
+        for unknown in [None, Some(RunnerKind::Generic), Some(RunnerKind::Grok)] {
+            assert_eq!(PaneIcon::agent(unknown), PaneIcon::Icon(icons::ROBOT), "{unknown:?}");
+        }
+    }
+
     #[test]
     fn heroicons_are_listed() {
         let listed = Assets.list("icons/heroicons/").unwrap().len()
@@ -947,7 +1128,7 @@ mod tests {
             }
             let text = std::fs::read_to_string(&path).unwrap();
             for (n, line) in text.lines().enumerate() {
-                if line.contains("svg()") || line.contains("icons/heroicons") || line.contains("icons/glyphs/") {
+                if ["svg()", "icons/heroicons", "icons/glyphs/", "icons/runners/"].iter().any(|s| line.contains(s)) {
                     offenders.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
                 }
             }

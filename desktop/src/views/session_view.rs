@@ -62,7 +62,7 @@ use shelbi_app::session::{
     ReconnectController, ReconnectPolicy, Relauncher, RestartController, RetryPolicy, SessionRef,
 };
 use shelbi_app::launch::ssh::{exit_meaning, TerminalExit};
-use shelbi_term::Size;
+use shelbi_core::RunnerKind;
 
 use crate::elements::terminal::session::{self as pane_session, Connected};
 use crate::elements::terminal::{scrollbar, PaneEvent, TerminalPane};
@@ -147,13 +147,7 @@ impl SessionConnector for LiveConnector {
         retry: RetryPolicy,
     ) -> Result<Connected, ConnectFailure> {
         let c = app_session::retry_connect(self.sessions.as_ref(), project, target, retry)?;
-        pane_session::wire(
-            c.conn,
-            c.events,
-            Size::new(c.size.cols, c.size.rows),
-            app_session::discovery_name(project, target),
-        )
-        .map_err(ConnectFailure::Message)
+        pane_session::wire(c, app_session::discovery_name(project, target)).map_err(ConnectFailure::Message)
     }
 }
 
@@ -342,6 +336,11 @@ pub struct SessionView {
     /// How the live pane's program just ended, for [`OnDeath::Pane`]'s
     /// report: taken while its screen is still there.
     pane_exit: Option<PaneExit>,
+    /// What the session runs, as it said when the view last attached. It
+    /// outlasts the pane (a lost link, the view hidden, the program's end), and
+    /// goes with the session: once it is over, or the view is another's, the
+    /// next attach says.
+    runner: Option<RunnerKind>,
     focus_handle: FocusHandle,
     _connect: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -390,6 +389,7 @@ impl SessionView {
             sink,
             dead_pane_focus: None,
             pane_exit: None,
+            runner: None,
             focus_handle: cx.focus_handle(),
             _connect: None,
             _tick: None,
@@ -574,6 +574,12 @@ impl SessionView {
         }
     }
 
+    /// The agent runner the session runs, once attached: `None` before that,
+    /// and for one that runs none Shelbi knows by name.
+    pub fn runner(&self) -> Option<RunnerKind> {
+        self.runner
+    }
+
     /// Show the view: attach (with replay) unless already connecting or live.
     /// Showing it again while it is failed, given up or mid-restart re-opens it:
     /// the restart budget resets and the daemon's budget is reset too (a
@@ -605,6 +611,7 @@ impl SessionView {
     pub fn show_target(&mut self, target: SessionRef, cx: &mut Context<Self>) {
         if target != self.target {
             self.target = target;
+            self.runner = None;
             self.shown = false;
             self.reopen_on_show = false;
             self.restart = RestartController::default();
@@ -781,6 +788,7 @@ impl SessionView {
         self.reconnect.connected();
         match result {
             Ok(connected) => {
+                self.runner = connected.runner;
                 // Take focus if the view held it, or if the pane this one
                 // replaces did and nothing else has taken it since (the user
                 // may have moved to the sidebar during the restart).
@@ -821,7 +829,10 @@ impl SessionView {
             Err(ConnectFailure::Idle(_)) if was_reconnecting => {
                 self.died(app_session::exit_line(None), cx);
             }
-            Err(ConnectFailure::Idle(info)) => self.slot = Slot::Idle(info),
+            Err(ConnectFailure::Idle(info)) => {
+                self.runner = None;
+                self.slot = Slot::Idle(info)
+            }
             // `retry_connect` only ever returns a terminal outcome; a transient
             // one here is treated as a plain failure rather than dropped.
             Err(
@@ -991,6 +1002,7 @@ impl SessionView {
 
     /// Ask the restart controller what to do about the dead pane and do it.
     fn act_on_death(&mut self, last_line: String, cx: &mut Context<Self>) {
+        self.runner = None;
         match self.restart.dead((self.deps.clock)()) {
             DeathAction::Restart { attempt } => {
                 tracing::info!(
@@ -1192,7 +1204,46 @@ mod tests {
     use shelbi_client::SessionEvent;
     use shelbi_app::theme::ThemePreference;
 
+    use shelbi_term::Size;
+
     use crate::elements::terminal::session::SessionIo;
+
+    /// What the session runs is what its newest attach said: kept while the
+    /// view is hidden, forgotten with the session.
+    #[gpui::test]
+    fn the_runner_is_the_attached_sessions(cx: &mut TestAppContext) {
+        let live = || Outcome::Live(Size::new(80, 24));
+        let mut h = open(cx, vec![live(), live(), live(), live(), Outcome::Fail("gone")]);
+        let runner = |h: &mut Harness| h.chat.read_with(&h.cx, |c, _| c.runner());
+        let says = |h: &Harness, kind| *h.session.runner.lock().unwrap() = kind;
+        says(&h, Some(RunnerKind::Claude));
+        assert_eq!(runner(&mut h), None, "not attached yet");
+        h.update(|c, cx| c.show(cx));
+        assert_eq!(runner(&mut h), Some(RunnerKind::Claude));
+
+        h.update(|c, cx| c.hide(cx));
+        assert_eq!(runner(&mut h), Some(RunnerKind::Claude), "hidden");
+        says(&h, Some(RunnerKind::Codex));
+        h.update(|c, cx| c.show(cx));
+        assert_eq!(runner(&mut h), Some(RunnerKind::Codex), "it came back as another session");
+
+        h.update(|c, cx| {
+            c.show_target(SessionRef::Workspace("beta".into()), cx);
+            assert_eq!(c.runner(), None, "another session's isn't this one's");
+        });
+        assert_eq!(runner(&mut h), Some(RunnerKind::Codex));
+
+        // Its program ended, and it was started again on another runner.
+        says(&h, Some(RunnerKind::Claude));
+        h.session.exit(1);
+        h.settle();
+        h.wait_out_backoff();
+        assert_eq!((h.phase(), runner(&mut h)), (SessionPhase::Live, Some(RunnerKind::Claude)));
+        // Ended again, with none after it.
+        h.session.exit(1);
+        h.settle();
+        assert_eq!(runner(&mut h), None);
+    }
 
     #[test]
     fn a_remote_windows_panes_send_their_files_to_the_far_machine() {
@@ -1252,6 +1303,8 @@ mod tests {
         wire: Arc<Mutex<Wire>>,
         /// `reopen` flag of every relaunch step.
         relaunches: Mutex<Vec<bool>>,
+        /// What the session runs, as each attach says.
+        runner: Mutex<Option<RunnerKind>>,
         /// The remote window's host its sessions live on, if any.
         host: Option<&'static str>,
     }
@@ -1321,6 +1374,7 @@ mod tests {
                         size,
                         name: app_session::discovery_name(project, target),
                         cwd: None,
+                        runner: *self.runner.lock().unwrap(),
                     })
                 }
                 Outcome::Fail(m) => Err(ConnectFailure::Message(m.into())),

@@ -75,7 +75,7 @@ use shelbi_app::toast::Toast;
 use shelbi_app::view::{WorkspaceBadge, WorkspaceDetailsInfo, WorkspaceHeader, WorkspaceRow};
 use shelbi_app::workspace_panel::{WorkspacePanelState, WsEffect, WsPanelShape, WsRow};
 use shelbi_app::{ReviewRole, WorkspaceSessionOp};
-use shelbi_core::{Column, StatusCategory};
+use shelbi_core::{Column, RunnerKind, StatusCategory};
 
 use super::diff_view::{self, DiffDeps, DiffView, DiffViewEvent, FilePlace};
 use super::orchestrator_switch::{agent_header, SwitchPanel};
@@ -1012,6 +1012,12 @@ impl WorkspaceView {
         self.content.read(cx).notice()
     }
 
+    /// The runner the shown agent's session runs ([`SessionView::runner`]).
+    pub fn agent_runner(&self, cx: &gpui::App) -> Option<RunnerKind> {
+        let content = self.content.read(cx);
+        content.runner().filter(|_| matches!(content.target(), SessionRef::Workspace(_)))
+    }
+
     /// Detach the pane (leaving the view or the workspace).
     fn close_panes(&mut self, cx: &mut Context<Self>) {
         self.content.update(cx, |c, cx| c.hide(cx));
@@ -1514,6 +1520,8 @@ pub(crate) mod tests {
         unreachable: Mutex<Vec<String>>,
         /// Every attach: the session name and its event sender.
         attaches: Mutex<Vec<(String, UnboundedSender<SessionEvent>)>>,
+        /// The agent runner each session runs, by name (none listed: none known).
+        pub(crate) runs: Mutex<std::collections::HashMap<String, RunnerKind>>,
     }
 
     impl FakeSessions {
@@ -1562,6 +1570,7 @@ pub(crate) mod tests {
                 link: Box::new(NullIo),
                 events: rx,
                 size: Size::new(80, 24),
+                runner: self.runs.lock().unwrap().get(&name).copied(),
                 name,
                 cwd: None,
             })

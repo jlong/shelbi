@@ -27,7 +27,10 @@
 //! orchestrator, the kind of the runner `orchestrator.runner` names; for a
 //! worker, the project's pin for its agent, else the agent's preferred
 //! runner), on the model its launch uses (the project's `runners.<kind>.model`,
-//! else the agent's). The pickers are the onboarding's ([`HarnessPicker`]),
+//! else the agent's). The client says which runner the session it is attached
+//! to turned out to run ([`SwitchState::set_attached`]), and that one wins: an
+//! issue may launch on another, and settings change under a running session.
+//! The pickers are the onboarding's ([`HarnessPicker`]),
 //! with only the harnesses the agent's `requires.runner_kinds` allows.
 //!
 //! Switch & reload sends one [`StateWrite::SwitchSession`] to the project's
@@ -317,6 +320,8 @@ pub struct SwitchState {
     target: Target,
     config: Option<AgentsConfig>,
     load_error: Option<String>,
+    /// The runner of the session a client is attached to.
+    attached: Option<RunnerKind>,
     open: bool,
     picker: HarnessPicker,
     scope: SwitchScope,
@@ -356,6 +361,7 @@ impl SwitchState {
             target,
             config: None,
             load_error: None,
+            attached: None,
             open: false,
             picker: HarnessPicker::default(),
             scope: SwitchScope::Session,
@@ -408,9 +414,43 @@ impl SwitchState {
         self.config.is_some()
     }
 
-    /// The runner and model the session launches on now, once read: its own
-    /// override when one speaks for it, else its agent's default.
+    /// The client's terminal attached to the session, which runs `runner`
+    /// ([`crate::session::Connected::runner`]), or it has none to go by. A
+    /// closed panel's pickers follow. Whether it was news.
+    pub fn set_attached(&mut self, runner: Option<RunnerKind>) -> bool {
+        if self.attached == runner {
+            return false;
+        }
+        self.attached = runner;
+        if !self.open && !self.busy() {
+            self.reset_picker();
+        }
+        true
+    }
+
+    /// The runner the session is on: what the attached one runs, else what
+    /// its settings say, once read. ([`Self::runner`] is the one chosen in
+    /// the panel.)
+    pub fn session_runner(&self) -> Option<RunnerKind> {
+        self.attached.or_else(|| self.configured().map(|(runner, _)| runner))
+    }
+
+    /// The runner and model the session is on, once read: what its settings
+    /// say, or if it turned out to run another runner, that one on the model
+    /// its agent uses there.
     pub fn current(&self) -> Option<(RunnerKind, Option<String>)> {
+        let configured = self.configured()?;
+        match self.attached {
+            Some(runner) if runner != configured.0 => {
+                Some((runner, effective_model(self.config.as_ref()?, runner, self.target.agent())))
+            }
+            _ => Some(configured),
+        }
+    }
+
+    /// The runner and model the session launches on, once read: its own
+    /// override when one speaks for it, else its agent's default.
+    fn configured(&self) -> Option<(RunnerKind, Option<String>)> {
         let config = self.config.as_ref()?;
         let sessions = config.session_runners();
         let over = match &self.target {

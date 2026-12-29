@@ -255,13 +255,7 @@ impl Connector for TerminalConnector {
                 Err(e) => return Err(ConnectFailure::Message(e.to_string())),
             }
         };
-        let size = match conn.info() {
-            Ok(info) => GridSize::new(info.cols.max(1), info.rows.max(1)),
-            Err(_) => self.size,
-        };
-        conn.attach(None)
-            .map_err(|e| ConnectFailure::Message(e.to_string()))?;
-        Ok(Connected { conn, events, size })
+        Connected::attach(conn, events, self.size).map_err(|e| ConnectFailure::Message(e.to_string()))
     }
 }
 

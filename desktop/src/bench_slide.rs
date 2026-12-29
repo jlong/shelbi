@@ -105,6 +105,7 @@ impl SessionConnector for Shells {
             size: Size::new(80, 60),
             name: "bench/pane".into(),
             cwd: None,
+            runner: None,
         })
     }
 }

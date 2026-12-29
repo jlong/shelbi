@@ -22,7 +22,6 @@ use shelbi_app::panes::{PaneId, PaneLaunch, WorkspacePlace};
 use shelbi_app::session::remote::{RemotePaneConnector, RemotePaneError, RemoteSessionConnector};
 use shelbi_app::session::{self as app_session, ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_app::source::{ProjectLink, ProjectSource};
-use shelbi_term::Size;
 
 use super::far_ends::{FarEnd, FarEnds};
 use super::store::Found;
@@ -173,7 +172,7 @@ impl SessionConnector for FarPane {
 
     fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
         let c = app_session::retry_connect(self.conn.as_ref(), project, target, retry)?;
-        pane_session::wire(c.conn, c.events, Size::new(c.size.cols, c.size.rows), self.name.clone())
+        pane_session::wire(c, self.name.clone())
             .map_err(ConnectFailure::Message)
     }
 }

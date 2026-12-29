@@ -940,6 +940,9 @@ pub struct RemoteAttach {
     /// The session's grid size at attach time.
     pub cols: u16,
     pub rows: u16,
+    /// The agent runner it runs, by its own command line
+    /// ([`shelbi_agent::runner_in_argv`]).
+    pub runner: Option<shelbi_core::RunnerKind>,
 }
 
 /// Why [`attach`] didn't yield a live remote session.
@@ -1034,12 +1037,12 @@ pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, Remo
     with_channel(host, &bin, |ch| {
         let stream = ch.open(&session.short_id)?;
         let (conn, events) = Connection::connect(Box::new(stream), None, capability::ALL)?;
-        let (cols, rows) = match conn.info() {
-            Ok(info) => (info.cols.max(1), info.rows.max(1)),
-            Err(_) => (80, 24),
+        let (cols, rows, runner) = match conn.info() {
+            Ok(info) => (info.cols.max(1), info.rows.max(1), shelbi_agent::runner_in_argv(&info.argv)),
+            Err(_) => (80, 24, None),
         };
         conn.attach(None)?;
-        Ok(RemoteAttach { conn, events, cols, rows })
+        Ok(RemoteAttach { conn, events, cols, rows, runner })
     })
     .map_err(|e| match e {
         OpError::Offline(_) | OpError::Unreachable(_) => unreachable(host, e),

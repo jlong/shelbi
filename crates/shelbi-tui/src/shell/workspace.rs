@@ -798,7 +798,7 @@ mod tests {
             let (conn, events) = Connection::open(&self.sock, None, shelbi_proto::capability::ALL)
                 .map_err(|e| ConnectFailure::Message(e.to_string()))?;
             conn.attach(None).map_err(|e| ConnectFailure::Message(e.to_string()))?;
-            Ok(Connected { conn, events, size: shelbi_app::session::GridSize::new(80, 24) })
+            Ok(Connected { conn, events, size: shelbi_app::session::GridSize::new(80, 24), runner: None })
         }
     }
 

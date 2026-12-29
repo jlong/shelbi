@@ -141,6 +141,7 @@ fn open(cx: &mut TestAppContext, session: Size) -> Harness {
                     size: session,
                     name: "demo/orch".into(),
                     cwd: None,
+                    runner: None,
                 };
                 TerminalPane::attached_to(connected, window, cx)
             });

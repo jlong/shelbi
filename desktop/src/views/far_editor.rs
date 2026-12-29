@@ -21,7 +21,6 @@ use shelbi_app::session::{
     self as app_session, ConnectFailure, NoopRelauncher, ReconnectPolicy, RetryPolicy, SessionRef,
 };
 use shelbi_app::source::ProjectLink;
-use shelbi_term::Size;
 
 use crate::app::CloseWindow;
 use crate::elements::terminal::session::{self as pane_session, Connected};
@@ -108,7 +107,7 @@ impl app_session::Connector for FarSession {
 impl SessionConnector for FarSession {
     fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
         let c = app_session::retry_connect(self, project, target, retry)?;
-        pane_session::wire(c.conn, c.events, Size::new(c.size.cols, c.size.rows), self.name.clone())
+        pane_session::wire(c, self.name.clone())
             .map_err(ConnectFailure::Message)
     }
 

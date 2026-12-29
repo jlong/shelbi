@@ -31,7 +31,7 @@ use shelbi_app::panes::{Landing, PaneId};
 
 use super::header::PaneSpot;
 use super::set::PaneSet;
-use crate::assets::{heroicon, Icon};
+use crate::assets::PaneIcon;
 use crate::theme::motion::SlideTrack;
 use crate::theme::style::{self, Type, Typography};
 use crate::theme::{card, Theme};
@@ -51,7 +51,7 @@ pub const DIMMED: f32 = 0.4;
 /// What a header says its pane is: the chip's icon and name.
 #[derive(Debug, Clone)]
 pub struct Grip {
-    pub icon: Option<Icon>,
+    pub icon: Option<PaneIcon>,
     pub name: SharedString,
 }
 
@@ -115,7 +115,7 @@ impl PaneDrag {
     /// The chip's icon and name.
     #[cfg(test)]
     pub fn says(&self) -> (Option<&'static str>, String) {
-        (self.grip.icon.map(Icon::name), self.grip.name.to_string())
+        (self.grip.icon.map(PaneIcon::name), self.grip.name.to_string())
     }
 
     /// Where it would go now.
@@ -183,7 +183,7 @@ fn chip(grip: &Grip, theme: &Theme) -> AnyElement {
         .max_w(px(CHIP_MAX_W))
         .px(px(10.0))
         .type_style(Type::Base)
-        .children(grip.icon.map(|icon| heroicon(icon).flex_none().text_color(theme.icon)))
+        .children(grip.icon.map(|icon| icon.draw(&theme)))
         .child(div().min_w_0().truncate().child(grip.name.clone()))
         .into_any_element()
 }
