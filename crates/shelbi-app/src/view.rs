@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::{Column, IssuePr, Machine, MachineKind, NavView, Reachability, StatusCategory, WorkspaceSpec};
 use shelbi_palette::{Decoration, DecorationColor};
+use shelbi_state::awareness::{JobPlace, JobStarter};
 use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::tailnet::Offline;
 use shelbi_state::{
@@ -104,11 +105,18 @@ pub struct SidebarModel {
     pub orchestrator_status: Option<String>,
     /// How many jobs are running in the project: the ones `shelbi job list`
     /// (without `--all`) shows, which are the Jobs screen's running rows
-    /// ([`crate::jobs::active_job_count`]). The Jobs & Reminders nav row shows
+    /// ([`crate::jobs::running_jobs`]). The Jobs & Reminders nav row shows
     /// it while it is above zero ([`SidebarModel::nav_count`]). Read with the
     /// rest of the sidebar, off the UI thread; `0` from a far machine too old
     /// to send it.
     pub active_jobs: usize,
+    /// Those jobs, oldest first, each with what started it: a client shows
+    /// them on the pane they belong to ([`crate::panes::pages::Page::jobs`],
+    /// [`crate::panes::pages::pane_jobs`]). Read together with
+    /// [`SidebarModel::active_jobs`]; empty from a far machine too old to
+    /// send them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub running_jobs: Vec<RunningJob>,
     /// The project's pending review bumps (`bump-queued-review`): a queued
     /// issue waiting for a review workspace's agent to finish its turn before
     /// it swaps in, or a bump that failed. Each shows on its issue's Queued
@@ -116,6 +124,35 @@ pub struct SidebarModel {
     /// too old to send them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub review_bumps: Vec<ReviewBumpNote>,
+}
+
+/// A running job, as the pane it belongs to shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunningJob {
+    /// The store id (`j<N>`), which the Jobs screen opens it by.
+    pub id: String,
+    /// Its `--label`, or a short description of what it runs or watches, on
+    /// one line.
+    pub label: String,
+    /// The worker that started it: its workspace, and the task it served then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<JobStarter>,
+    /// Where one no worker started comes from: the orchestrator or a split
+    /// pane. With neither, the job is nobody's and no pane shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_in: Option<JobPlace>,
+}
+
+impl RunningJob {
+    pub fn from_job(job: &shelbi_state::awareness::Job) -> Self {
+        RunningJob {
+            id: job.id.clone(),
+            label: crate::jobs::one_line(&job.display_label()),
+            started_by: job.started_by.clone(),
+            started_in: job.started_in.clone(),
+        }
+    }
 }
 
 /// A pending review bump, as the sidebar shows it on the bumped issue's
@@ -848,6 +885,7 @@ impl SidebarModel {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            running_jobs: Vec::new(),
             review_bumps: Vec::new(),
         }
     }
@@ -1086,6 +1124,7 @@ impl SidebarModel {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            running_jobs: Vec::new(),
             review_bumps: Vec::new(),
         }
     }

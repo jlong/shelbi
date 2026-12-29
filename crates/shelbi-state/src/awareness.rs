@@ -199,6 +199,12 @@ pub struct Job {
     /// they go to the orchestrator's feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<JobStarter>,
+    /// Where a job no worker started was started from. `None` with
+    /// [`Self::started_by`] set, and when nothing says: the user's own shell, a
+    /// caller whose environment is another worker's, a job from before this was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_in: Option<JobPlace>,
     /// Set when the job runs on another machine: a `command` or `pid` job a
     /// worker there started. Its runner streams its output and its result to
     /// this store ([`JobResult`]), so no pid of this machine is its own. A
@@ -241,7 +247,25 @@ pub struct JobStarter {
     pub task: Option<String>,
 }
 
+/// Where a job no worker started was started from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPlace {
+    /// The project's orchestrator session.
+    Orchestrator,
+    /// A pane split beside a page, by its id: its shell, or the agent or
+    /// runner opened in it.
+    Pane(String),
+}
+
 impl JobStarter {
+    /// Whether this is `workspace`'s worker on `task`, the one it serves now. A
+    /// workspace on another task, or on none, isn't the worker that started
+    /// this. One that recorded no task is taken at its workspace's name.
+    pub fn serves(&self, workspace: &str, task: Option<&str>) -> bool {
+        self.workspace == workspace && self.task.as_deref().is_none_or(|own| task == Some(own))
+    }
+
     /// `alpha (developer, task-7)`, as the listings show it.
     pub fn describe(&self) -> String {
         let extra: Vec<&str> = [self.agent.as_deref(), self.task.as_deref()]
@@ -437,6 +461,8 @@ pub struct NewJob {
     pub estimate: Option<Duration>,
     /// The worker starting it (see [`Job::started_by`]).
     pub started_by: Option<JobStarter>,
+    /// Where else it is started from (see [`Job::started_in`]).
+    pub started_in: Option<JobPlace>,
 }
 
 /// Register a job and return it with its minted id.
@@ -458,6 +484,7 @@ pub fn add_job_at(project: &str, job: NewJob, remote: Option<JobRemote>) -> Resu
             estimate: None,
             next_alert_at: None,
             started_by: job.started_by,
+            started_in: job.started_in,
             remote,
         };
         if let Some(estimate) = job.estimate {
@@ -789,6 +816,9 @@ pub struct JobRecord {
     /// The worker that started it (see [`Job::started_by`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<JobStarter>,
+    /// Where else it was started from (see [`Job::started_in`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_in: Option<JobPlace>,
 }
 
 impl JobRecord {
@@ -807,6 +837,7 @@ impl JobRecord {
             log: None,
             estimate: job.estimate,
             started_by: job.started_by.clone(),
+            started_in: job.started_in.clone(),
         }
     }
 
@@ -1158,7 +1189,7 @@ mod tests {
         let due = Utc::now();
         let err = add_reminder("typo", due, "lost", None).unwrap_err().to_string();
         assert!(err.contains("project `typo` has no state directory"), "{err}");
-        let pid = NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: None, started_by: None };
+        let pid = NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: None, started_by: None, started_in: None };
         assert!(add_job("typo", pid).is_err());
         assert!(set_estimate("typo", "t1", mins(30), due, None).is_err());
         let result = JobResult {
@@ -1183,7 +1214,7 @@ mod tests {
         let a = add_reminder("demo", due, "a", None).unwrap();
         let j = add_job(
             "demo",
-            NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: None, started_by: None },
+            NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: None, started_by: None, started_in: None },
         )
         .unwrap();
         assert_eq!((a.id.as_str(), j.id.as_str()), ("r1", "j2"));
@@ -1231,7 +1262,7 @@ mod tests {
         let _home = Home::new("job-estimate");
         let job = add_job(
             "demo",
-            NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: Some(mins(30)), started_by: None },
+            NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: Some(mins(30)), started_by: None, started_in: None },
         )
         .unwrap();
         assert_eq!(job.next_alert_at, Some(job.started_at + chrono::Duration::minutes(30)));
@@ -1240,7 +1271,7 @@ mod tests {
         let revised = set_job_estimate("demo", &job.id, mins(90)).unwrap().unwrap();
         assert_eq!(revised.next_alert_at, Some(job.started_at + chrono::Duration::minutes(90)));
         assert!(set_job_estimate("demo", "j99", mins(5)).unwrap().is_none());
-        let zero = NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: Some(Duration::ZERO), started_by: None };
+        let zero = NewJob { kind: JobKind::Pid, target: "1".into(), label: None, estimate: Some(Duration::ZERO), started_by: None, started_in: None };
         assert!(add_job("demo", zero).is_err());
         // A job from before estimates reads as having none.
         let old: Job = serde_json::from_str(
@@ -1385,6 +1416,7 @@ mod tests {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            started_in: None,
             remote: None,
         };
         JobRecord { exit_code: Some(0), ..JobRecord::finished(&job, JobStatus::Ok, finished_at) }

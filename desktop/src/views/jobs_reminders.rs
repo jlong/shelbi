@@ -224,6 +224,14 @@ impl JobsRemindersView {
         }
     }
 
+    /// Open job `id` on the Jobs segment, which shows
+    /// ([`JobsView::open_job`]).
+    pub fn open_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(jobs) = &self.jobs {
+            jobs.update(cx, |v, cx| v.open_job(id, cx));
+        }
+    }
+
     /// The window is dropping the screen (a project switch): stop both
     /// segments' reads without waiting on one in flight.
     pub fn stop_workers(&mut self, cx: &mut Context<Self>) {

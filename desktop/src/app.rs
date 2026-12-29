@@ -10424,6 +10424,7 @@ impl ShelbiWindow {
                     .into_any_element()
             }
         };
+        let body = self.over_job_pills(body, theme, cx);
         // A split tab lays the main pane's view out among its others; a tab
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
@@ -10432,6 +10433,7 @@ impl ShelbiWindow {
                     set,
                     &at,
                     body,
+                    &self.model,
                     surfaces,
                     &self.pane_menu,
                     &self.surface.track,
@@ -11331,7 +11333,7 @@ impl ShelbiWindow {
                 .get(&tab)
                 .map(|set| {
                     let now = cx.background_executor().now();
-                    crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, &self.pane_menu, &card_track, self.lifted_pane().as_ref(), now, cx)
+                    crate::panes::render::render(set, &tab, div().into_any_element(), &self.model, &surfaces, &self.pane_menu, &card_track, self.lifted_pane().as_ref(), now, cx)
                 });
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             let main = div()
@@ -12017,6 +12019,9 @@ pub(crate) mod surface_host;
 
 #[path = "app_pane_menu.rs"]
 mod pane_menu_host;
+
+#[path = "app_job_pills.rs"]
+pub(crate) mod job_pills;
 
 #[path = "app_pane_drag.rs"]
 mod pane_drag_host;
