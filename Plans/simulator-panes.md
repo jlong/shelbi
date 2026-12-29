@@ -1,6 +1,6 @@
 # Simulator panes
 
-Status: plan for John's review (2026-12-29). Nothing is built and no issues are filed.
+Status: approved by John (2026-12-29). The parent issue is `simulator-panes`; `sim-spike` runs first.
 
 ## Summary
 
@@ -43,6 +43,10 @@ This also prepares the ground for `Plans/shelbi-remote.md`: workers building tha
 - **Closing the pane doesn't stop the simulator.** The pill stays, and clicking it brings the pane back. A simulator with no pill gets one on the pane it was opened from.
 - It splits, moves, zooms and is restored after a restart like any other pane.
 
+### Setting it up
+
+The first time you open or start a simulator, a short setup runs: it says what it found (Xcode, Android tools), offers to install `idb_companion`, and asks how many simulators may run at once on this machine, suggesting 2. Settings has the same choices afterward. An agent that starts one before setup gets a message saying to ask you, and doesn't pick the limit itself.
+
 ### Opening one yourself
 
 The split menu gets a **Simulator ›** entry beside Shell, Editor, Runner and Agent. It lists this machine's iOS and Android devices, with those already running first. With no Xcode or Android tools installed, the entry is greyed out and says what is missing.
@@ -66,7 +70,7 @@ Workers are told about these in their instructions, as they are about jobs. An a
 - **One owner at a time.** Two workers must not install over each other. `start` picks a device nobody is using, or makes a copy of it for this owner.
 - **Shelbi only stops what it started.** A simulator you booted yourself is listed and can be viewed, but it is never shut down, erased or changed by cleanup.
 - **It ends with its work.** When an issue leaves its workspace, simulators its worker started stop, and copies Shelbi made are deleted. Quitting a project stops that project's simulators. While an issue is in review its simulator stays, so you can look at it.
-- **A limit per machine**, 2 by default. Each one uses gigabytes of memory, and our 16 GB and 7 GB machines are already tight. Past the limit, `start` refuses and says what is running.
+- **A limit per machine**, asked for when simulators are set up (2 is suggested). Each one uses gigabytes of memory, and our 16 GB and 7 GB machines are already tight. Past the limit, `start` refuses and says what is running.
 - **No cost when nobody looks.** Screen capture stops when no pane shows it.
 
 ## What exists today
@@ -146,8 +150,9 @@ Issues are filed once this plan is approved.
 
 ### 1. Simulators without a picture
 
-- [ ] `sim-host`: `shelbi-sim`, its store, owners, limits, cleanup
+- [ ] `simulator-panes` (the parent issue): `shelbi-sim`, its store, owners, limits, cleanup
 - [ ] `sim-cli`: `shelbi sim …` and the worker instructions
+- [ ] `sim-setup`: first-use setup and the Settings choices
 
 Useful alone: agents can already run and check an app.
 
@@ -187,13 +192,13 @@ Useful alone: agents can already run and check an app.
 | Something stops a simulator you were using | Only devices Shelbi started are ever stopped, with a test for it |
 | Copies of devices fill the disk | Made only when needed, deleted with the issue, counted in `shelbi sim list` |
 
-## Decisions for John
+## Decisions (John, 2026-12-29)
 
-1. **Order against Shelbi Remote.** Recommended: do phases 0 to 2 here first, so the phone app is built with them.
-2. **`idb_companion`**: may Shelbi offer to install it when first needed (recommended), or should it be something you install yourself?
-3. **When an issue goes to review**, keep its simulator running until you accept or send it back (recommended), or stop it at once?
-4. **Limit of 2 per machine** by default. Does that fit?
-5. **Clicking a pill whose simulator is already open**: focus its pane (recommended), or close it like a toggle?
+1. **Simulators come before Shelbi Remote.**
+2. **Shelbi may offer to install `idb_companion`** when it is first needed.
+3. **An issue in review keeps its simulator running** until it is accepted or sent back.
+4. **The limit is asked for when the user sets the feature up**, with 2 suggested. It can be changed later in Settings.
+5. **Clicking a pill whose simulator is already open focuses its pane.**
 
 ## Sources
 
