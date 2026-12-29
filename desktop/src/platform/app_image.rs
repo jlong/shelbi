@@ -146,6 +146,16 @@ mod tests {
         let image = AppImage::capture(&exe);
         let next = dir.join("shelbi-desktop.new");
         std::fs::write(&next, b"build two").unwrap();
+        // Off Unix the identity is only the length and the modified time, and
+        // two writes this close can land in one tick of Windows' clock. Real
+        // builds are never that close, so date this one clearly later.
+        #[cfg(not(unix))]
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&next)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+            .unwrap();
         std::fs::rename(&next, &exe).unwrap();
         assert!(matches!(image.check(), ImageCheck::Replaced { .. }), "{:?}", image.check());
         let _ = std::fs::remove_dir_all(&dir);

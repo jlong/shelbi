@@ -76,7 +76,9 @@ a yellow bar over the shell with a Relaunch button. Its sentence says which:
 | `Updated` | the daemon's hello reports another version | "Shelbi was updated to X. Relaunch to keep working: ..." |
 | `Incompatible` | the daemon's hello reports another control protocol | "The Shelbi hub restarted on a build this app can't talk to (...). Relaunch to reconnect: ..." |
 | `AppReplaced` | after a reload push, the app on disk is another build (same version or not) | "A new build of the Shelbi app is installed. Relaunch to run it: ..." |
-| `Unverified` | after a reload push, the app couldn't read its own executable at launch | "Shelbi reloaded, and the app can't tell whether it is still the installed build (...). Relaunch to keep working: ..." | While it shows,
+| `Unverified` | after a reload push, the app couldn't read its own executable at launch | "Shelbi reloaded, and the app can't tell whether it is still the installed build (...). Relaunch to keep working: ..." |
+
+While it shows,
 `ShelbiWindow::run` refuses every command `commands::sends_to_daemon` marks
 (no wildcard arm; issue mutations, review loads, project switch and quit, Zen,
 focusing a workspace that may launch an agent) with a banner. Views,
