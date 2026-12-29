@@ -94,7 +94,7 @@ Checked in the code, with the pane and pill parts from the batch in review (#311
 +-----------------+              +--------------------------------------------+
 | Simulator pane  |  H.264 video | shelbi-sim host (one per simulator)        |
 |  decode, draw   |<-------------|   |- iOS:     idb_companion -> CoreSimulator|
-|  mouse, keys    |------------->|   `- Android: emulator, screen over adb    |
+|  mouse, keys    |------------->|   `- Android: the emulator, over gRPC      |
 +-----------------+  input       +--------------------------------------------+
      local socket, or the relay          ^ started and tracked by the hub
 ```
@@ -118,19 +118,21 @@ Apple has no public way to embed a simulator. Every tool that does it uses Apple
 
 ### Android
 
-The emulator runs with no window. For the screen and input there are two candidates, and the first phase picks one:
+The emulator runs with no window. `shelbi-sim` reads its screen and sends input through the emulator's own gRPC interface, and makes the H.264 itself with the Mac's hardware encoder. In our measurements that used under half the CPU of scrcpy's server, which can only encode in software inside Android.
 
-- **scrcpy's server over `adb`** (Apache 2.0). Sends H.264 and takes touch and keys. It would also work for a real phone on a cable. Expected choice.
-- **The emulator's own gRPC interface.** Nothing extra to install, but Google marks it experimental, it sends images rather than video, and its fast path has a reported crash on Apple Silicon.
+- Google marks this interface experimental, so it sits behind the same small backend interface as iOS.
+- Shelbi always starts the emulator with a password on that interface. Without one, it is open to the whole network.
+- It needs emulator 37.2.12 or later. Earlier ones can crash on Apple Silicon.
+- scrcpy's server stays the likely choice for real phones, and maybe for Linux.
 
-Google now calls the `emulator` command deprecated in favor of `android emulator`, so Shelbi looks for both. On Linux it needs `/dev/kvm` and a machine that isn't itself a VM.
+On Linux it needs `/dev/kvm` and a machine that isn't itself a VM. How to make the video there isn't settled, so Linux gets its own short measurement.
 
 ### Where it works
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | Run an iOS simulator | Yes, with Xcode | No | No |
-| Run an Android emulator | Yes | Yes, with KVM | Later |
+| Run an Android emulator | Yes, on Apple Silicon | Later, with KVM | Later |
 | Show it in the desktop app | Yes | Screenshots first, video later | Screenshots first, video later |
 | Show it in the terminal app | Listed with its state, can be stopped, not drawn | Same | Same |
 
@@ -163,7 +165,9 @@ Useful alone: agents can already run and check an app.
 
 ### 3. Android
 
-- [ ] `sim-android`: the same through the emulator, on macOS and Linux
+- [x] `sim-android-spike`: measure both ways of showing an Android emulator on a Mac
+- [ ] `sim-android`: the same through the emulator, on macOS
+- [ ] Android on Linux: measure first, then build
 
 ### 4. Other machines
 
@@ -202,7 +206,10 @@ Useful alone: agents can already run and check an app.
 - Some strong colors are slightly off on Xcode 27.2 until `idb` is fixed.
 - Supported on Apple Silicon with macOS 15 and Xcode 26 or later. Screenshots elsewhere.
 - One simulator used 3 to 5 GB, so setup suggests 1 on a Mac with 16 GB or less and 2 above that.
-- Android was not measured. `sim-android` starts with its own go or no-go.
+- Android is a **go** on macOS, through the emulator's gRPC interface. A tap took about 50 ms.
+- Android can paste anything, including emoji, and can pinch live.
+- One Android emulator needs about 4 GB of memory and 2.3 GB of disk, so the suggested limits hold. It uses a little CPU even when idle.
+- Shelbi keeps the Android devices it makes in its own folder, away from yours.
 
 ## Decisions (John, 2026-12-29)
 
