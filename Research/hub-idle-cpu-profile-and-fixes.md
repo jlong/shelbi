@@ -60,7 +60,7 @@ Same scenarios, this branch:
 
 | Scenario | CPU before | CPU after | Launches/min before | after | Mostly, after |
 |---|---|---|---|---|---|
-| A: 1 local project | 1.5% | 0.5% | 166 | 2 | `git` 2 |
+| A: 1 local project | 1.5% | 0.5% | 166 | 0 | nothing |
 | B: 4 local projects | 4.6% | 1.7% | 584 | 8 | `git` 8 |
 | C: 1 project on a reachable remote | 1.0% | 0.6% | 123.5 | 25 | `ssh` 22 (marker looks 21) |
 | F: 3 projects on a reachable remote | 2.6% | 1.3% | 353.5 | 71 | `ssh` 64 (marker looks 63) |
@@ -69,7 +69,7 @@ Same scenarios, this branch:
 
 - **Idle projects no longer duplicate the expensive probes.** In E, three projects on one down machine make the same 1.5 relay starts a minute as one project does in D.
 - **What remains on a reachable remote** is one marker look per remote workspace per tick: the floor without a push signal from the far side.
-- **The `git` launches that remain** (2 per project per minute in these runs) are the first reads of each checkout's origin and other callers outside the CI poll.
+- **The `git` launches in rows B to F** (2 per project per minute) come from the harness, not the hub. The logging shim for `git` failed when the hub ran it, and a checkout git can't read is never cached, so the CI poll read it again each time. Row A was re-run with a plain wrapper for `git`: one `git remote` during warmup, then none in the window. Without the shim, every row would lose its `git` count.
 
 ## Latency
 
