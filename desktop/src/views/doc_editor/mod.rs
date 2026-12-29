@@ -33,9 +33,12 @@
 //! A GFM table reads as a grid the same way: its cells' Markdown formatted,
 //! its columns aligned and sized to their content, long cells wrapping in
 //! their column and a table too wide for the editor scrolling sideways in its
-//! own box (`shelbi_app::markdown_edit::table`). Clicking a cell (or moving
-//! the caret in) shows the table's source lines to be edited, the caret in
-//! that cell's text; moving out draws the grid again.
+//! own box (`shelbi_app::markdown_edit::table`). It's edited there: a click
+//! on a cell (or a caret moved in) puts the caret in the cell's text, Tab and
+//! the arrows go from cell to cell, and a bar under the table adds and
+//! removes rows and columns round the cell ([`table_bar`]). Its Markdown
+//! button shows the table's source lines to be edited instead, until the
+//! caret leaves them.
 //!
 //! A document's images (`![alt](src)`, the Docs view's, once it hands the
 //! editor where to read them from: [`DocEditor::set_image_base`]) draw in
@@ -47,6 +50,7 @@
 
 mod element;
 pub mod layout;
+mod table_bar;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -60,7 +64,7 @@ use gpui::{
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use shelbi_app::diff::highlight::SyntaxSpan;
 use shelbi_app::docs_document::ImageBase;
-use shelbi_app::markdown_edit::{word_left, word_right, BlockKind, CodeHighlights, Editor, MarkKind, RowKind};
+use shelbi_app::markdown_edit::{BlockKind, CodeHighlights, Editor, MarkKind, RowKind};
 
 use self::element::DocElement;
 use self::layout::{DocLayout, Field};
@@ -171,6 +175,11 @@ pub struct DocEditor {
     /// Where the body's images are read from, when it draws them
     /// ([`Self::set_image_base`]).
     images: Option<ImageBase>,
+    /// What the table control under the pointer is about: the cell's row, or
+    /// (true) its column, tinted while it's there.
+    table_hint: Option<bool>,
+    /// Where the table controls were last put ([`table_bar`]).
+    table_bar_at: Option<Point<Pixels>>,
     _subs: Vec<Subscription>,
     _blink: Task<()>,
 }
@@ -209,6 +218,7 @@ impl DocEditor {
                 this.focused = false;
                 this.link = None;
                 this.heading_menu = None;
+                this.table_hint = None;
                 this.dragging = false;
                 cx.emit(DocEvent::Blurred);
                 cx.notify();
@@ -260,6 +270,8 @@ impl DocEditor {
             headings: Headings::Compact,
             heading_menu: None,
             images: None,
+            table_hint: None,
+            table_bar_at: None,
             _subs: subs,
             _blink: blink,
         }
@@ -321,7 +333,7 @@ impl DocEditor {
             return Rc::new(Vec::new());
         }
         let doc = self.model.doc();
-        Rc::new(doc.image_rows(selection.then(|| self.model.selection())))
+        Rc::new(doc.image_rows(self.model.revealing().filter(|_| selection)))
     }
 
     /// What [`Self::set_headings`] set.
@@ -368,11 +380,11 @@ impl DocEditor {
     /// selection is in the block; a grid's delimiter line), each row's syntax
     /// spans (read again only when the text changes, and then only the blocks
     /// that changed), and the rows drawn as a table's grid (every table's,
-    /// but the one the selection is in while the editor has the keys).
+    /// but one shown as its source while the editor has the keys).
     #[allow(clippy::type_complexity)]
     fn code_view(&mut self, focused: bool) -> (Rc<Vec<bool>>, Rc<Vec<Vec<SyntaxSpan>>>, Rc<Vec<bool>>) {
         let doc = self.model.doc();
-        let selection = focused.then(|| self.model.selection());
+        let selection = self.model.revealing().filter(|_| focused);
         let hidden = Rc::new(doc.hidden_rows(selection.clone()));
         let grid = Rc::new(if self.model.is_plain() { Vec::new() } else { doc.grid_rows(selection) });
         let rev = self.model.revision();
@@ -709,6 +721,24 @@ impl DocEditor {
     /// Where the caret's visual line starts (or ends).
     fn line_edge(&self, end: bool) -> usize {
         let doc = self.model.doc();
+        if let Some(cell) = self.model.cell().and_then(|at| doc.cell(at)) {
+            let d = cell.display_of(self.model.head());
+            let line = self.cell_layout().map(|c| {
+                let visuals = c.visuals();
+                visuals[c.visual_of(&visuals, d)]
+            });
+            let to = match line {
+                Some(v) if !end => v.start,
+                // Before the space the line wraps at.
+                Some(v) if v.wraps && v.end > v.start => {
+                    shelbi_app::markdown_edit::prev_boundary(&cell.display, v.end)
+                }
+                Some(v) => v.end,
+                None if end => cell.display.len(),
+                None => 0,
+            };
+            return cell.source_of(to);
+        }
         let (row, d) = doc.locate(self.model.head());
         let r = &doc.rows[row];
         let Some(p) = &self.painted else {
@@ -736,7 +766,22 @@ impl DocEditor {
         let visuals = p.layout.visuals();
         let (row, d) = doc.locate(self.model.head());
         let v = p.layout.visual_of(&visuals, row, d);
-        let x = self.goal_x.unwrap_or_else(|| p.layout.x_at(&v, d));
+        let cell = self.model.cell();
+        let x = self
+            .goal_x
+            .unwrap_or_else(|| p.layout.caret_at(doc, self.model.head(), cell).origin.x);
+        // A line at a time through a cell's own lines first.
+        let in_cell = cell.filter(|_| lines.abs() == 1).and_then(|at| {
+            let (c, text) = (p.layout.cell(at)?, doc.cell(at)?);
+            let own = c.visuals();
+            let to = c.visual_of(&own, text.display_of(self.model.head())).checked_add_signed(lines as isize)?;
+            Some(text.source_of(c.offset_at_x(own.get(to)?, x, &text.display)))
+        });
+        if let Some(src) = in_cell {
+            self.edit(cx, |e| e.move_to(src, extend));
+            self.goal_x = Some(x);
+            return;
+        }
         let at = visuals
             .iter()
             .position(|o| o.row == v.row && o.line == v.line && o.sub == v.sub)
@@ -745,11 +790,17 @@ impl DocEditor {
         let to = if target < 0 {
             None
         } else {
-            visuals.get(target as usize).map(|t| p.layout.source_at(doc, t, point(x, t.top)))
+            visuals.get(target as usize).map(|t| {
+                // Up into a grid row: its cell's last line.
+                let y = if lines < 0 { t.top + t.height - px(1.0) } else { t.top };
+                let y = if p.layout.table_of(t.row).is_some() { y } else { t.top };
+                let at = point(x, y);
+                (p.layout.source_at(doc, t, at), p.layout.cell_near(t.row, at))
+            })
         };
         let goal = Some(x);
         self.edit(cx, |e| match to {
-            Some(src) => e.move_to(src, extend),
+            Some((src, cell)) => e.place(src, cell, extend),
             None => e.move_to_edge(lines > 0, extend),
         });
         self.goal_x = goal;
@@ -771,6 +822,7 @@ impl DocEditor {
             }
         }
         let src = p.layout.hit(self.model.doc(), rel);
+        let cell = p.layout.cell_near(p.layout.visual_at_y(&p.layout.visuals(), rel.y).row, rel);
         if crate::keys::link_mod(&e.modifiers) {
             if let Some(url) = self.model.link_at(src) {
                 // A `docs:` link opens the document in the Documentation.
@@ -782,23 +834,9 @@ impl DocEditor {
         self.goal_x = None;
         self.dragging = true;
         match e.click_count {
-            2 => {
-                let doc = self.model.doc();
-                let (row, d) = doc.locate(src);
-                let r = &doc.rows[row];
-                let end = word_right(&r.display, d);
-                let start = word_left(&r.display, end);
-                let (a, b) = (r.source_of(start), r.source_of(end));
-                self.model.select(a, b);
-            }
-            n if n >= 3 => {
-                let doc = self.model.doc();
-                let r = &doc.rows[doc.row_of(src)];
-                let (a, b) = (r.source_of(0), r.source_of(r.display.len()));
-                self.model.select(a, b);
-            }
-            _ if e.modifiers.shift => self.model.move_to(src, true),
-            _ => self.model.select(src, src),
+            2 => self.model.select_word(src),
+            n if n >= 3 => self.model.select_row(src),
+            _ => self.model.place(src, cell, e.modifiers.shift),
         }
         self.caret_on = true;
         cx.notify();
@@ -828,16 +866,15 @@ impl DocEditor {
 
     /// Keep the caret inside the scroll it sits in (after a keyboard move
     /// or an edit).
-    fn reveal_caret(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn reveal_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.reveal) || !(self.focused || self.find.is_some()) {
             return;
         }
+        self.reveal_cell(cx);
         let (Some(scroll), Some(p)) = (&self.scroll, &self.painted) else {
             return;
         };
-        let visuals = p.layout.visuals();
-        let (row, d) = self.model.doc().locate(self.model.head());
-        let c = p.layout.caret(&visuals, row, d);
+        let c = p.layout.caret_at(self.model.doc(), self.model.head(), self.model.cell());
         let top = p.bounds.origin.y + c.origin.y;
         let bottom = top + c.size.height;
         let view = scroll.bounds();
@@ -1032,9 +1069,7 @@ impl DocEditor {
     /// The caret's (or the selection start's) box in window coordinates.
     fn anchor_box(&self) -> Option<Bounds<Pixels>> {
         let p = self.painted.as_ref()?;
-        let visuals = p.layout.visuals();
-        let (row, d) = self.model.doc().locate(self.model.selection().start);
-        let c = p.layout.caret(&visuals, row, d);
+        let c = p.layout.caret_at(self.model.doc(), self.model.selection().start, self.model.cell());
         Some(Bounds {
             origin: p.bounds.origin + c.origin,
             size: c.size,
@@ -1149,8 +1184,12 @@ impl DocEditor {
                         cx.stop_propagation();
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_link(window, cx))),
-            )
-            .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(theme.divider))
+            );
+        // A table's cell holds text, no blocks.
+        let bar = if self.model.cell().is_some() {
+            bar
+        } else {
+            bar.child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(theme.divider))
             .child(
                 div()
                     .id("fmt-heading")
@@ -1198,7 +1237,8 @@ impl DocEditor {
                 task,
                 Type::Base,
                 |e| e.set_block(BlockKind::Task),
-            ));
+            ))
+        };
         let bar = style::popover(bar, theme);
         Some(
             deferred(
@@ -1422,9 +1462,7 @@ impl DocEditor {
     /// coordinates.
     pub fn point_of(&self, src: usize) -> Option<Point<Pixels>> {
         let p = self.painted.as_ref()?;
-        let visuals = p.layout.visuals();
-        let (row, d) = self.model.doc().locate(src);
-        let c = p.layout.caret(&visuals, row, d);
+        let c = p.layout.caret_at(self.model.doc(), src, None);
         Some(p.bounds.origin + c.center())
     }
 
@@ -1521,6 +1559,7 @@ impl Render for DocEditor {
         let focused = self.focus.is_focused(window);
         let toolbar = self.toolbar(focused, &theme, cx);
         let menu = self.heading_menu(focused, &theme, cx);
+        let table = self.table_bar(focused, &theme, window, cx);
         let prompt = self.link_prompt(&theme, cx);
         let find = self.find_bar(&theme, cx);
         let selector: &'static str = if self.field == Field::Title {
@@ -1550,6 +1589,7 @@ impl Render for DocEditor {
             .child(DocElement::new(cx.entity()))
             .children(toolbar)
             .children(menu)
+            .children(table)
             .children(prompt)
             .children(find)
     }
@@ -1644,9 +1684,7 @@ impl EntityInputHandler for DocEditor {
     ) -> Option<Bounds<Pixels>> {
         let p = self.painted.as_ref()?;
         let src = self.model.from_utf16(range_utf16.start);
-        let visuals = p.layout.visuals();
-        let (row, d) = self.model.doc().locate(src);
-        let c = p.layout.caret(&visuals, row, d);
+        let c = p.layout.caret_at(self.model.doc(), src, self.model.cell());
         Some(Bounds {
             origin: element_bounds.origin + c.origin,
             size: gpui::size(px(2.0), c.size.height),

@@ -3703,6 +3703,34 @@ impl Run {
             .unwrap();
         self.settle(handle);
         self.save(handle, "docs-blocks");
+        // The caret in a cell of its table: the cell's ring and the table's
+        // bar, then the table as Markdown.
+        for (markdown, name) in [(false, "docs-table-cell"), (true, "docs-table-markdown")] {
+            let (handle, docs, _) = open_docs(self, &h);
+            handle
+                .update(&mut self.cx, |_, window, cx| docs.update(cx, |v, cx| v.reveal("Plans/blocks.md", window, cx)))
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    let editor = docs.read(cx).doc_editor().expect("the document is open");
+                    editor.update(cx, |e, cx| {
+                        let doc = e.model.doc();
+                        let row = *doc.tables()[0].end();
+                        let at = doc.rows[row].table().expect("a table's row").cells[0].lines.end;
+                        e.focus_at(false, window, cx);
+                        e.model.select(at, at);
+                        if markdown {
+                            e.model.show_table_source();
+                        }
+                        cx.notify();
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            self.settle(handle);
+            self.save(handle, name);
+        }
 
         // A document's images: a screenshot beside it wider than the column,
         // two small ones side by side, and a missing one as its alt text.

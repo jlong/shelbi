@@ -146,8 +146,9 @@ impl Element for DocElement {
                 }
             }
         }
-        self.editor.update(cx, |e, _| {
+        self.editor.update(cx, |e, cx| {
             e.painted = laid.map(|layout| super::Painted { bounds, layout });
+            e.settle_table_bar(window, cx);
         });
         Prepainted { hitbox, checks }
     }
@@ -209,6 +210,23 @@ impl Element for DocElement {
                 window.paint_quad(fill(at(thumb), theme.divider_strong).corner_radii(px(1.5)));
             }
         }
+        // The cell being edited, and the row or column a table control under
+        // the pointer is about.
+        let cell = editor.model.cell().filter(|_| focused);
+        if let Some((at_cell, c, t)) = cell.and_then(|a| Some((a, l.cell(a)?, l.table_of(a.row)?))) {
+            window.with_content_mask(Some(ContentMask { bounds: at(t.bounds) }), |window| {
+                if let Some(column) = editor.table_hint {
+                    let b = l.track(at_cell, column).unwrap_or(c.cell);
+                    window.paint_quad(fill(at(b), theme.background_active));
+                }
+                window.paint_quad(
+                    fill(at(c.cell.dilate(px(1.0))), transparent_black())
+                        .corner_radii(px(2.0))
+                        .border_widths(px(1.5))
+                        .border_color(theme.focus_ring),
+                );
+            });
+        }
         // A find's match shows while the find field has the keys.
         if focused || editor.find.is_some() {
             for b in l.selection(&doc, sel.clone()) {
@@ -261,10 +279,12 @@ impl Element for DocElement {
             }
         }
         if show_caret && sel.is_empty() {
-            let visuals = l.visuals();
-            let (row, d) = doc.locate(head);
-            let c = l.caret(&visuals, row, d);
-            window.paint_quad(fill(at(c), theme.text_loud));
+            let c = l.caret_at(&doc, head, cell);
+            // (Not where its table is scrolled away from.)
+            let table = cell.and_then(|a| l.table_of(a.row));
+            if table.is_none_or(|t| t.bounds.contains(&c.origin)) {
+                window.paint_quad(fill(at(c), theme.text_loud));
+            }
         }
 
         // Pointer.

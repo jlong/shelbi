@@ -15,7 +15,12 @@ use std::time::Instant;
 use super::blocks::{Doc, Marker, Row, RowKind};
 use super::history::{History, Kind, Step};
 use super::inline::{Mark, MarkKind, Style};
+use super::table::CellAt;
 use crate::issue_edit::Splice;
+
+mod grid;
+
+use grid::Spot;
 
 /// A block a row can be turned into (the block formatting commands).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +63,13 @@ pub struct Editor {
     pending: Vec<MarkKind>,
     /// Bumped on every change of the text.
     revision: u64,
+    /// The table ([`Doc::tables`]) being edited as its source rather than in
+    /// its grid.
+    source: Option<usize>,
+    /// The caret's cell, when its line leaves the cell out ([`Self::cell`]).
+    unwritten: Option<CellAt>,
+    /// The doc reads the caret's cell with the spaces typed at its end.
+    stretched: bool,
 }
 
 impl Editor {
@@ -88,8 +100,11 @@ impl Editor {
             history: History::default(),
             pending: Vec::new(),
             revision: 0,
+            source: None,
+            unwritten: None,
+            stretched: false,
         };
-        let start = e.doc.rows[0].source_of(0);
+        let start = e.snap(e.doc.rows[0].source_of(0));
         e.anchor = start;
         e.head = start;
         e
@@ -145,8 +160,7 @@ impl Editor {
     /// included, for a toolbar's pressed states.
     pub fn style_at_caret(&self) -> Style {
         let at = self.selection().start;
-        let (r, d) = self.doc.locate(at);
-        let row = &self.doc.rows[r];
+        let (row, d) = self.leaf(at);
         // The character before the caret, unless it's at the start.
         let mut s = if self.has_selection() || d == 0 {
             row.style_at(d)
@@ -175,23 +189,38 @@ impl Editor {
     /// Put the selection at source offsets (a click, a drag, a vertical
     /// move the view worked out). Each end snaps out of hidden syntax.
     pub fn select(&mut self, anchor: usize, head: usize) {
-        let len = self.text.len();
-        self.anchor = self.doc.snap(anchor.min(len));
-        self.head = self.doc.snap(head.min(len));
+        self.put(anchor, head);
         self.moved();
     }
 
-    /// Move the caret (or, `extend`, the selection's head) to `src`.
+    /// Move the caret (or, `extend`, the selection's head) to `src`. A
+    /// selection made in a table's cell stays in the cell.
     pub fn move_to(&mut self, src: usize, extend: bool) {
-        let src = self.doc.snap(src.min(self.text.len()));
-        self.head = src;
-        if !extend {
-            self.anchor = src;
+        let src = src.min(self.text.len());
+        if extend {
+            self.head = match self.cell() {
+                Some(at) => self.within(at, src),
+                None => self.doc.snap(src),
+            };
+        } else {
+            self.head = self.snap(src);
+            self.anchor = self.head;
         }
         self.moved();
     }
 
+    /// Select everything: in a table's cell its text first, then the whole
+    /// document.
     pub fn select_all(&mut self) {
+        if let Some(at) = self.cell() {
+            let text = self.doc.cell(at).map_or(0..0, |c| c.lines.clone());
+            if !text.is_empty() && self.selection() != text {
+                self.anchor = text.start;
+                self.head = text.end;
+                self.moved();
+                return;
+            }
+        }
         let first = &self.doc.rows[0];
         let last = self.doc.rows.last().expect("a doc has a row");
         self.anchor = first.source_of(0);
@@ -202,6 +231,29 @@ impl Editor {
     fn moved(&mut self) {
         self.pending.clear();
         self.history.seal();
+        self.unwritten = None;
+        self.leave_source();
+        if self.stretched {
+            // The spaces at the cell's end are padding again.
+            self.read();
+            self.put(self.anchor, self.head);
+        }
+    }
+
+    /// Select the word at `src` (a double click).
+    pub fn select_word(&mut self, src: usize) {
+        let (row, d) = self.leaf(src);
+        let end = word_right(&row.display, d);
+        let start = word_left(&row.display, end);
+        let (a, b) = (row.source_of(start), row.source_of(end));
+        self.select(a, b);
+    }
+
+    /// Select the row, or the table's cell, `src` is in (a triple click).
+    pub fn select_row(&mut self, src: usize) {
+        let (row, _) = self.leaf(src);
+        let (a, b) = (row.source_of(0), row.source_of(row.display.len()));
+        self.select(a, b);
     }
 
     /// Left by a character (or `word`), across rows.
@@ -209,6 +261,9 @@ impl Editor {
         if !extend && self.has_selection() {
             let at = self.selection().start;
             self.move_to(at, false);
+            return;
+        }
+        if self.step_in_table(true, word, extend) {
             return;
         }
         let target = self.left_of(self.head, word);
@@ -220,6 +275,9 @@ impl Editor {
         if !extend && self.has_selection() {
             let at = self.selection().end;
             self.move_to(at, false);
+            return;
+        }
+        if self.step_in_table(false, word, extend) {
             return;
         }
         let target = self.right_of(self.head, word);
@@ -283,17 +341,45 @@ impl Editor {
             self.head = sel.1;
             return;
         }
+        let in_grid = self.cell().is_some();
         let step = Step {
             at: range.start,
             old,
             new: new.to_string(),
             before: (self.anchor, self.head),
+            after: None,
         };
         self.text.replace_range(range, new);
         self.history.record(step, kind, Instant::now());
         self.reparse();
         self.anchor = floor_char(&self.text, sel.0.min(self.text.len()));
         self.head = floor_char(&self.text, sel.1.min(self.text.len()));
+        // Text edited as source that is a table's by now (one typed out line
+        // by line, a delimiter being changed) stays source until the caret
+        // leaves it.
+        self.source = if in_grid {
+            None
+        } else {
+            self.doc.table_index(self.doc.row_of(self.head))
+        };
+    }
+
+    /// What `edits` (sorted here, disjoint) come to as one: the range they
+    /// span and its new text. `None` when they change nothing.
+    fn compose(&self, edits: &mut Vec<(Range<usize>, String)>) -> Option<(Range<usize>, String)> {
+        edits.retain(|(r, s)| !(r.is_empty() && s.is_empty()));
+        edits.sort_by_key(|(r, _)| (r.start, r.end));
+        let start = edits.first()?.0.start;
+        let end = edits.iter().map(|(r, _)| r.end).max().unwrap_or(start);
+        let mut out = String::new();
+        let mut at = start;
+        for (r, s) in edits.iter() {
+            out.push_str(&self.text[at..r.start.max(at)]);
+            out.push_str(s);
+            at = at.max(r.end);
+        }
+        out.push_str(&self.text[at..end]);
+        Some((start..end, out))
     }
 
     /// Several disjoint edits as one step; the selection's ends are carried
@@ -304,34 +390,29 @@ impl Editor {
         sel: (usize, usize),
         kind: Kind,
     ) {
-        edits.retain(|(r, s)| !(r.is_empty() && s.is_empty()));
-        if edits.is_empty() {
+        let Some((range, out)) = self.compose(&mut edits) else {
             return;
-        }
-        edits.sort_by_key(|(r, _)| (r.start, r.end));
-        let start = edits[0].0.start;
-        let end = edits.iter().map(|(r, _)| r.end).max().unwrap_or(start);
-        let mut out = String::new();
-        let mut at = start;
-        for (r, s) in &edits {
-            out.push_str(&self.text[at..r.start.max(at)]);
-            out.push_str(s);
-            at = at.max(r.end);
-        }
-        out.push_str(&self.text[at..end]);
+        };
         let map = |p: usize, after: bool| map_through(&edits, p, after);
         let sel = (map(sel.0, true), map(sel.1, false));
         let sel = if sel.0 > sel.1 { (sel.1, sel.1) } else { sel };
-        self.apply(start..end, &out, sel, kind);
+        self.write(range, &out, sel, kind);
     }
 
+    /// The text changed: read it again.
     fn reparse(&mut self) {
+        self.read();
+        self.unwritten = None;
+        self.revision += 1;
+    }
+
+    fn read(&mut self) {
         self.doc = if self.plain {
             Doc::plain(&self.text)
         } else {
             Doc::parse(&self.text)
         };
-        self.revision += 1;
+        self.stretched = false;
     }
 
     // ---- typing ---------------------------------------------------------------
@@ -343,13 +424,18 @@ impl Editor {
             self.commit(None, text);
             return;
         }
-        let text = self.clean(text);
+        let mut text = self.clean(text);
+        if self.cell().is_some() && text != "\n" {
+            // What's copied as lines has no line break to put in a cell.
+            text = text.trim_matches('\n').to_string();
+        }
         if text.is_empty() && !self.has_selection() {
             return;
         }
         if self.type_trigger(&text) {
             return;
         }
+        let in_table = self.in_table();
         let typing = !self.has_selection() && !text.contains('\n') && text.chars().count() <= 2;
         let (range, mut new, mut caret) = self.deletion(self.selection());
         let (open, close) = self.pending_markers();
@@ -363,7 +449,11 @@ impl Editor {
         } else {
             Kind::Other
         };
-        self.apply(range, &new, (caret, caret), kind);
+        self.write(range, &new, (caret, caret), kind);
+        if text.contains('\n') && !in_table && self.in_table() {
+            // A table pasted whole is its grid at once.
+            self.rest(self.head);
+        }
     }
 
     /// Typing one character that completes a Markdown trigger
@@ -374,9 +464,10 @@ impl Editor {
         let (Some(c), None) = (chars.next(), chars.next()) else {
             return false;
         };
-        if self.plain || self.has_selection() || !self.pending.is_empty() {
+        if self.plain || self.has_selection() || !self.pending.is_empty() || self.cell().is_some() {
             return false;
         }
+        let in_table = self.in_table();
         let at = self.head;
         let Some(t) = super::rules::find(&self.doc, &self.text, at, c) else {
             return false;
@@ -418,6 +509,10 @@ impl Editor {
         self.anchor = to;
         self.head = to;
         self.history.seal();
+        if !in_table && self.in_table() {
+            // `|3x4| ` made a table: the caret is in its grid.
+            self.rest(to);
+        }
         true
     }
 
@@ -447,6 +542,11 @@ impl Editor {
         if self.plain {
             return;
         }
+        if self.cell().is_some() {
+            // A `<br>`: a cell is one line of the source.
+            self.insert("\n");
+            return;
+        }
         let (r, _) = self.doc.locate(self.head);
         let code = matches!(
             self.doc.rows[r].kind,
@@ -469,8 +569,9 @@ impl Editor {
             self.delete_selection();
             return;
         }
-        let (r, d) = self.doc.locate(self.head);
-        let row = self.doc.rows[r].clone();
+        let r = self.doc.row_of(self.head);
+        let (row, d) = self.leaf(self.head);
+        let row = row.clone();
         if d > 0 {
             let from = row.source_of(if word {
                 word_left(&row.display, d)
@@ -478,7 +579,11 @@ impl Editor {
                 prev_boundary(&row.display, d)
             });
             let (range, new, caret) = self.deletion(from..self.head);
-            self.apply(range, &new, (caret, caret), Kind::Deleting);
+            self.write(range, &new, (caret, caret), Kind::Deleting);
+            return;
+        }
+        if self.cell().is_some() {
+            // A cell's text ends at its edge.
             return;
         }
         match &row.kind {
@@ -490,16 +595,24 @@ impl Editor {
             RowKind::Empty if r > 0 => {
                 let prev = &self.doc.rows[r - 1];
                 let caret = prev.source_of(prev.display.len());
+                let into_table = prev.table().is_some();
                 self.apply(
                     prev.lines.end..row.lines.start,
                     "",
                     (caret, caret),
                     Kind::Deleting,
                 );
+                if into_table {
+                    self.rest(caret);
+                }
             }
             _ if r > 0 => {
                 let prev = self.doc.rows[r - 1].clone();
-                if prev.kind == RowKind::Empty {
+                if prev.table().is_some() && row.table().is_none() {
+                    // Joined to a table's last line it would be out of its
+                    // columns: the caret goes into the table instead.
+                    self.move_to(prev.lines.end, false);
+                } else if prev.kind == RowKind::Empty {
                     // Drop the empty row above, keeping one blank line.
                     let caret = self.head - (row.lines.start - prev.lines.start);
                     self.apply(
@@ -535,8 +648,9 @@ impl Editor {
             self.delete_selection();
             return;
         }
-        let (r, d) = self.doc.locate(self.head);
-        let row = self.doc.rows[r].clone();
+        let r = self.doc.row_of(self.head);
+        let (row, d) = self.leaf(self.head);
+        let row = row.clone();
         if d < row.display.len() {
             let to = row.source_of(if word {
                 word_right(&row.display, d)
@@ -544,7 +658,10 @@ impl Editor {
                 next_boundary(&row.display, d)
             });
             let (range, new, caret) = self.deletion(self.head..to);
-            self.apply(range, &new, (caret, caret), Kind::Deleting);
+            self.write(range, &new, (caret, caret), Kind::Deleting);
+            return;
+        }
+        if self.cell().is_some() {
             return;
         }
         let Some(next) = self.doc.rows.get(r + 1).cloned() else {
@@ -567,9 +684,9 @@ impl Editor {
                 (caret, caret),
                 Kind::Deleting,
             );
-            let snapped = self.doc.snap(caret);
-            self.anchor = snapped;
-            self.head = snapped;
+            self.rest(caret);
+        } else if next.table().is_some() && row.table().is_none() {
+            // Text joined to a table's header would break it up.
         } else {
             let caret = caret.min(row.lines.end);
             self.apply(
@@ -587,7 +704,7 @@ impl Editor {
             return;
         }
         let (range, new, caret) = self.deletion(self.selection());
-        self.apply(range, &new, (caret, caret), Kind::Other);
+        self.write(range, &new, (caret, caret), Kind::Other);
     }
 
     /// Delete from the caret back to `src` (Cmd+Backspace to the start of
@@ -602,7 +719,7 @@ impl Editor {
             return;
         }
         let (range, new, caret) = self.deletion(src..self.head);
-        self.apply(range, &new, (caret, caret), Kind::Deleting);
+        self.write(range, &new, (caret, caret), Kind::Deleting);
     }
 
     /// What deleting the text shown in `sel` does to the source: the range
@@ -618,23 +735,21 @@ impl Editor {
             return (sel.clone(), String::new(), sel.start);
         }
         let (a, b) = (sel.start, sel.end);
-        let ra = self.doc.row_of(a);
-        let rb = self.doc.row_of(b);
+        let rows = self.leaves(a..b);
         let mut gone: Vec<Range<usize>> = Vec::new();
-        for r in ra..=rb {
-            let row = &self.doc.rows[r];
+        for (i, row) in rows.iter().enumerate() {
             for v in row.visible() {
                 let (s, e) = (v.start.max(a), v.end.min(b));
                 if s < e {
                     gone.push(s..e);
                 }
             }
-            if r < rb {
-                gone.push(row.lines.end..self.doc.rows[r + 1].content_start);
+            if let Some(next) = rows.get(i + 1) {
+                gone.push(row.lines.end..next.content_start);
             }
         }
         // Marks whose visible text all goes take their delimiters along.
-        for row in &self.doc.rows[ra..=rb] {
+        for row in &rows {
             for m in &row.marks {
                 let c = m.content();
                 let shown: Vec<Range<usize>> = row
@@ -687,6 +802,11 @@ impl Editor {
             return false;
         }
         if self.marked.is_some() {
+            return true;
+        }
+        if self.cell().is_some() || (self.in_table() && !self.has_selection()) {
+            // Out of the table, a cell's text selected (Tab does) or not.
+            self.leave_table();
             return true;
         }
         if self.has_selection() {
@@ -936,9 +1056,10 @@ impl Editor {
         }
         self.history.seal();
         if !self.has_selection() {
-            let (r, _) = self.doc.locate(self.head);
             let head = self.head;
-            let inside = self.doc.rows[r]
+            let inside = self
+                .leaf(head)
+                .0
                 .marks
                 .iter()
                 .find(|m| m.kind == kind && m.content().start <= head && head <= m.content().end)
@@ -963,9 +1084,7 @@ impl Editor {
         let sel = self.selection();
         let m = marker(kind);
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-        let (ra, rb) = (self.doc.row_of(sel.start), self.doc.row_of(sel.end));
-        for r in ra..=rb {
-            let row = &self.doc.rows[r];
+        for row in self.leaves(sel.clone()) {
             if !row.is_text() {
                 continue;
             }
@@ -1029,7 +1148,10 @@ impl Editor {
         let (a, b) = (sel.start, sel.end);
         self.apply_all(edits, (a, b), Kind::Other);
         let sel = self.selection();
-        let (a, b) = (self.doc.snap(sel.start), self.doc.snap(sel.end));
+        let (a, b) = match self.cell() {
+            Some(at) => (self.within(at, sel.start), self.within(at, sel.end)),
+            None => (self.doc.snap(sel.start), self.doc.snap(sel.end)),
+        };
         if anchor_first {
             self.anchor = a;
             self.head = b;
@@ -1044,7 +1166,8 @@ impl Editor {
     /// Turn the rows the selection touches into `kind`; rows already all
     /// `kind` go back to paragraphs.
     pub fn set_block(&mut self, kind: BlockKind) {
-        if self.plain {
+        // (A table's cell holds text, no blocks.)
+        if self.plain || self.cell().is_some() {
             return;
         }
         self.history.seal();
@@ -1334,10 +1457,16 @@ impl Editor {
     /// text selected. False outside a table; at its last (first) cell the
     /// caret stays.
     pub fn step_cell(&mut self, back: bool) -> bool {
+        if let Some(at) = self.cell() {
+            if let Some(next) = self.doc.next_cell(at, back) {
+                self.enter_cell(next, Spot::All);
+            }
+            return true;
+        }
         let Some(rows) = self.table_rows() else {
             return false;
         };
-        // Every cell's source range, in reading order.
+        // In its source: every cell's source range, in reading order.
         let cells: Vec<Range<usize>> = rows
             .iter()
             .filter_map(|&r| self.doc.rows[r].table())
@@ -1420,8 +1549,8 @@ impl Editor {
             return None;
         }
         let sel = self.selection();
-        let r = self.doc.row_of(sel.start);
-        let row = &self.doc.rows[r];
+        let leaves = self.leaves(sel.clone());
+        let row = leaves[0];
         let existing = row.marks.iter().find(|m| {
             m.kind == MarkKind::Link
                 && m.open.len() == 1
@@ -1437,7 +1566,7 @@ impl Editor {
                 existing: true,
             });
         }
-        if sel.is_empty() || self.doc.row_of(sel.end) != r || !row.is_text() {
+        if sel.is_empty() || leaves.len() > 1 || !row.is_text() {
             return None;
         }
         Some(LinkTarget {
@@ -1464,16 +1593,16 @@ impl Editor {
         if t.existing {
             if url.is_empty() {
                 let caret = t.range.start + t.text.len();
-                self.apply(t.range.clone(), &t.text, (caret, caret), Kind::Other);
+                self.write(t.range.clone(), &t.text, (caret, caret), Kind::Other);
             } else {
                 let new = format!("[{}]({dest})", t.text);
                 let caret = t.range.start + 1 + t.text.len();
-                self.apply(t.range.clone(), &new, (caret, caret), Kind::Other);
+                self.write(t.range.clone(), &new, (caret, caret), Kind::Other);
             }
         } else if !url.is_empty() {
             let new = format!("[{}]({dest})", t.text);
             let caret = t.range.start + 1 + t.text.len();
-            self.apply(
+            self.write(
                 t.range.clone(),
                 &new,
                 (t.range.start + 1, caret),
@@ -1487,8 +1616,7 @@ impl Editor {
     /// The URL of the link at source offset `src` (a written link, an
     /// autolink or a bare URL), to open.
     pub fn link_at(&self, src: usize) -> Option<String> {
-        let r = self.doc.row_of(src);
-        let row = &self.doc.rows[r];
+        let (row, d) = self.leaf(src);
         if let Some(m) = row
             .marks
             .iter()
@@ -1496,7 +1624,6 @@ impl Editor {
         {
             return Some(m.url.clone());
         }
-        let d = row.display_of(src);
         row.styles
             .iter()
             .find(|(range, s)| s.link && range.start <= d && d < range.end)
@@ -1521,10 +1648,10 @@ impl Editor {
             return self.text[sel].to_string();
         }
         let (mut a, mut b) = (sel.start, sel.end);
-        let (ra, rb) = (self.doc.row_of(a), self.doc.row_of(b));
+        let rows = self.leaves(a..b);
         loop {
             let mut grew = false;
-            for row in &self.doc.rows[ra..=rb] {
+            for row in &rows {
                 for m in &row.marks {
                     let c = m.content();
                     if a <= c.start
@@ -1576,12 +1703,10 @@ impl Editor {
         let len = self.text.len();
         let (a, h) = step.before;
         if a <= len && h <= len {
-            self.anchor = self.doc.snap(a);
-            self.head = self.doc.snap(h);
+            self.land(a, h);
         } else {
-            let at = self.doc.snap(step.at + step.old.len());
-            self.anchor = at;
-            self.head = at;
+            let at = step.at + step.old.len();
+            self.land(at, at);
         }
         self.pending.clear();
         true
@@ -1597,9 +1722,9 @@ impl Editor {
         let end = (step.at + step.old.len()).min(self.text.len());
         self.text.replace_range(step.at..end, &step.new);
         self.reparse();
-        let at = self.doc.snap(step.at + step.new.len());
-        self.anchor = at;
-        self.head = at;
+        let at = step.at + step.new.len();
+        let (a, h) = step.after.unwrap_or((at, at));
+        self.land(a, h);
         self.pending.clear();
         true
     }
@@ -1629,8 +1754,7 @@ impl Editor {
             .map(|m| splice.map(m.start)..splice.map(m.end));
         self.text = new.to_string();
         self.reparse();
-        self.anchor = self.doc.snap(a.min(self.text.len()));
-        self.head = self.doc.snap(h.min(self.text.len()));
+        self.land(a, h);
         true
     }
 
@@ -1645,11 +1769,17 @@ impl Editor {
         text: &str,
         selected: Option<Range<usize>>,
     ) {
-        let text = self.clean(text);
-        let range = range
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selection());
-        let range = clamp_range(&self.text, range);
+        let mut text = self.clean(text);
+        let shift = match self.composing {
+            None => self.write_out().unwrap_or(0),
+            Some(_) => 0,
+        };
+        let range = range.map(|r| r.start.saturating_add_signed(shift)..r.end.saturating_add_signed(shift));
+        let range = self.composed_range(range);
+        let cell = self.cell();
+        if cell.is_some() {
+            text = self.composed_text(range.start, &text);
+        }
         if self.composing.is_none() {
             self.composing = Some((range.start, self.text[range.clone()].to_string()));
         }
@@ -1660,11 +1790,22 @@ impl Editor {
             range.start + s.end.min(text.len())
         });
         let anchor = selected.map_or(caret, |s| range.start + s.start.min(text.len()));
-        self.anchor = anchor;
-        self.head = caret;
+        self.anchor = floor_char(&self.text, anchor);
+        self.head = floor_char(&self.text, caret);
         if self.marked.is_none() {
             self.finish_composition();
         }
+        self.stretch(cell);
+    }
+
+    /// What a composition replaces: `range`, else the marked text, else the
+    /// selection. In a table's cell, no more than the cell.
+    fn composed_range(&self, range: Option<Range<usize>>) -> Range<usize> {
+        let range = range.filter(|r| self.cell().is_none_or(|at| self.room(at).is_some_and(|room| holds(&room, r))));
+        let range = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selection());
+        clamp_range(&self.text, range)
     }
 
     /// The input method committed `text` over `range` (or the marked text):
@@ -1678,9 +1819,9 @@ impl Editor {
                     self.insert(&text);
                 }
                 Some(r) => {
-                    let r = clamp_range(&self.text, r);
+                    let r = self.composed_range(Some(r));
                     let caret = r.start + text.len();
-                    self.apply(r, &text, (caret, caret), Kind::Other);
+                    self.write(r, &text, (caret, caret), Kind::Other);
                 }
                 None => {
                     self.insert(&text);
@@ -1688,10 +1829,13 @@ impl Editor {
             }
             return;
         }
-        let range = range
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selection());
-        let range = clamp_range(&self.text, range);
+        let range = self.composed_range(range);
+        let cell = self.cell();
+        let text = if cell.is_some() {
+            self.composed_text(range.start, &text)
+        } else {
+            text
+        };
         self.text.replace_range(range.clone(), &text);
         let caret = range.start + text.len();
         self.marked = None;
@@ -1699,6 +1843,7 @@ impl Editor {
         self.anchor = caret;
         self.head = caret;
         self.finish_composition();
+        self.stretch(cell);
     }
 
     /// The input method let go of its marked text as it stands.
@@ -1721,6 +1866,7 @@ impl Editor {
                 old,
                 new,
                 before: (at, at),
+                after: None,
             };
             self.history.record(step, Kind::Other, Instant::now());
             self.history.seal();
@@ -1877,6 +2023,11 @@ fn map_through(edits: &[(Range<usize>, String)], p: usize, after: bool) -> usize
         }
     }
     (p as isize + shift) as usize
+}
+
+/// Whether `r` is all in `room`.
+fn holds(room: &Range<usize>, r: &Range<usize>) -> bool {
+    room.start <= r.start && r.end <= room.end
 }
 
 fn clamp_range(text: &str, r: Range<usize>) -> Range<usize> {

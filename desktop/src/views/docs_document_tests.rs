@@ -1040,3 +1040,42 @@ fn cmd_f_finds_in_the_document(cx: &mut TestAppContext) {
     assert_eq!(t.picked(), "Plan");
     assert_eq!(t.text(), "One plan, two **Plans**, no PLAN.\n", "finding changes nothing");
 }
+
+/// A table edited in its grid saves as Markdown, and reads back as the same
+/// table: pipes, formatting, alignment, and the text round it.
+#[gpui::test]
+fn an_edited_table_saves_and_reopens_as_it_was_edited(cx: &mut TestAppContext) {
+    let src = "# Sizes\n\nIntro.\n\n| Name | Size |\n| :-- | --: |\n| **a** \\| b | 1 |\n\n| Other |\n|-|\n| x |\n";
+    let mut t = T::open(cx, FakeHub::sample());
+    t.open_doc_with(src);
+    let grid = |t: &mut T| {
+        t.frame();
+        let editor = t.editor();
+        editor.read_with(&t.cx, |e, _| e.grid_cells())
+    };
+    let was = grid(&mut t);
+    assert_eq!(was, [vec!["Name", "Size"], vec!["a | b", "1"], vec!["Other"], vec!["x"]]);
+
+    let editor = t.editor();
+    let (cell, _) = editor.read_with(&t.cx, |e, _| e.cell_box(4, 1)).expect("the 1 cell");
+    t.cx.simulate_click(cell.center(), gpui::Modifiers::none());
+    t.frame();
+    t.keys("end");
+    t.cx.simulate_input("|`2`");
+    t.click_drawn("table-row-below");
+    t.cx.simulate_input("new");
+    t.click_drawn("table-column-right");
+    t.pause();
+    let want = "# Sizes\n\nIntro.\n\n| Name | Size |  |\n| :-- | --: | --- |\n| **a** \\| b | 1\\|`2` |  |\n|  | new |  |\n\n| Other |\n|-|\n| x |\n";
+    assert_eq!(t.hub_text(DOC), want);
+
+    // Opened again.
+    t.update(|v, window, cx| v.open_doc("Plans/docs.md", window, cx));
+    t.asked();
+    t.open_doc();
+    assert_eq!(t.text(), want);
+    assert_eq!(
+        grid(&mut t),
+        [vec!["Name", "Size", ""], vec!["a | b", "1|2", ""], vec!["", "new", ""], vec!["Other"], vec!["x"]]
+    );
+}

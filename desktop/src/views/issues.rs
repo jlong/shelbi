@@ -4481,7 +4481,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_table_reads_as_a_grid_and_shows_its_source_only_to_edit(cx: &mut gpui::TestAppContext) {
+    fn a_table_is_a_grid_to_read_and_to_edit(cx: &mut gpui::TestAppContext) {
         use crate::views::board_state::tests::issue;
         cx.update(|cx| cx.set_reduce_motion(true));
         let src = "Intro.\n\n| Element | Shelbi |\n| --- | :---: |\n| **Use case** | Shipping `code` with [agents](https://x.dev) |\n| Tool | Tabs<br>one each |\n\nAfter.";
@@ -4518,24 +4518,59 @@ mod tests {
         assert_eq!(head.origin.x, shelbi.origin.x);
         assert_eq!(head.size.width, shelbi.size.width);
 
-        // A click in a cell puts the caret in that cell's source, and the
-        // table shows as its lines.
+        // A click in a cell puts the caret in that cell's text, the table
+        // still a grid, and typing changes that cell alone.
         cx.simulate_click(tool.center(), gpui::Modifiers::none());
         assert!(body.read_with(&cx, |b, _| b.is_focused()));
-        let head = body.read_with(&cx, |b, _| b.model.head());
-        let at = src.find("Tool").unwrap();
-        assert!((at..=at + 4).contains(&head), "{head} in {src:?}");
-        assert!(grid(&mut cx).is_empty());
-        assert!(body.read_with(&cx, |b, _| b.shown_rows()).contains(&delimiter));
-
-        // The source is edited as text.
+        let at = |cx: &gpui::VisualTestContext| body.read_with(cx, |b, _| b.model.cell().map(|c| (c.row, c.col)));
+        let text = |cx: &gpui::VisualTestContext| body.read_with(cx, |b, _| b.text().to_string());
+        assert_eq!(at(&cx), Some((4, 0)));
+        assert_eq!(grid(&mut cx), cells);
         cx.simulate_keystrokes("end");
-        cx.simulate_input("x");
-        assert_eq!(body.read_with(&cx, |b, _| b.text().to_string()), src.replace("one each |", "one each |x"));
-        cx.simulate_keystrokes("backspace");
-        assert_eq!(body.read_with(&cx, |b, _| b.text().to_string()), src);
+        cx.simulate_input("s|x");
+        assert_eq!(text(&cx), src.replace("Tool", "Tools\\|x"));
+        assert_eq!(grid(&mut cx)[2][0], "Tools|x");
+        // Its undo and redo.
+        let undo = crate::keys::test_keys::text_spec("cmd-z");
+        let redo = crate::keys::test_keys::text_spec("shift-cmd-z");
+        cx.simulate_keystrokes(&undo);
+        while text(&cx) != src {
+            cx.simulate_keystrokes(&undo);
+        }
+        assert_eq!(grid(&mut cx), cells);
+        cx.simulate_keystrokes(&redo);
+        assert_ne!(text(&cx), src);
+        cx.simulate_keystrokes(&undo);
+        assert_eq!(text(&cx), src);
 
-        // Down and out: the grid again.
+        // Tab and Shift+Tab go from cell to cell, its text selected.
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(at(&cx), Some((3, 1)));
+        cx.simulate_keystrokes("shift-tab shift-tab");
+        assert_eq!(at(&cx), Some((1, 1)), "past the delimiter line");
+        cx.simulate_input("Us");
+        assert_eq!(grid(&mut cx)[0], ["Element", "Us"]);
+        cx.simulate_keystrokes("tab");
+        assert_eq!(at(&cx), Some((3, 0)));
+        while text(&cx) != src {
+            cx.simulate_keystrokes(&undo);
+        }
+        assert_eq!(grid(&mut cx), cells);
+
+        // Up and Down go through a cell's own lines, then to the next row.
+        let (tabs, _) = body.read_with(&cx, |b, _| b.cell_box(4, 1)).unwrap();
+        cx.simulate_click(gpui::point(tabs.center().x, tabs.top() + px(12.0)), gpui::Modifiers::none());
+        let first = body.read_with(&cx, |b, _| b.model.head());
+        assert!(first <= src.find("<br>").unwrap(), "{first}");
+        cx.simulate_keystrokes("down");
+        assert_eq!(at(&cx), Some((4, 1)));
+        assert!(body.read_with(&cx, |b, _| b.model.head()) >= src.find("one each").unwrap());
+        cx.simulate_keystrokes("up up");
+        assert_eq!(at(&cx), Some((3, 1)));
+        cx.simulate_keystrokes("down down");
+        assert_eq!(at(&cx), Some((4, 1)));
+
+        // Down and out.
         cx.simulate_keystrokes("down down");
         assert!(body.read_with(&cx, |b, _| b.model.head()) >= src.find("After").unwrap());
         assert_eq!(grid(&mut cx), cells);
@@ -4547,6 +4582,96 @@ mod tests {
         assert_eq!(body.read_with(&cx, |b, _| b.text().to_string()), src);
         let draft = view.read_with(&cx, |v, _| v.state.draft_text("A", Field::Body));
         assert!(draft.as_deref().is_none_or(|d| d == src), "{draft:?}");
+    }
+
+    /// The bar under a table being edited: rows and columns in and out round
+    /// the cell, what can't be done dim, and the table as Markdown.
+    #[gpui::test]
+    fn a_tables_bar_adds_and_removes_rows_and_columns(cx: &mut gpui::TestAppContext) {
+        use crate::views::board_state::tests::issue;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let src = "Intro.\n\n| Name | Size |\n| :-- | --: |\n| **a** \\| b | 1 |\n| c | 2 |\n\nAfter.\n\n| Other |\n|-|";
+        let mut a = issue("A", "todo");
+        a.body = src.into();
+        let (view, mut cx) = open_board_sized(cx, vec![a], Some(gpui::size(px(1160.0), px(1024.0))));
+        view.update(&mut cx, |v, cx| v.open_task("A", cx));
+        let (_, body) = editors(&view, &mut cx);
+        let text = |cx: &gpui::VisualTestContext| body.read_with(cx, |b, _| b.text().to_string());
+        let at = |cx: &gpui::VisualTestContext| body.read_with(cx, |b, _| b.model.cell().map(|c| (c.row, c.col)));
+        let go = |cx: &mut gpui::VisualTestContext, row, col| {
+            assert!(drawn(cx, "pane-body-editor"));
+            let (cell, _) = body.read_with(cx, |b, _| b.cell_box(row, col)).unwrap();
+            cx.simulate_click(cell.center(), gpui::Modifiers::none());
+            // (The bar is placed by the frame before.)
+            assert!(drawn(cx, "pane-body-editor"));
+        };
+        let undo = crate::keys::test_keys::text_spec("cmd-z");
+        assert!(!drawn(&mut cx, "table-bar"), "none while it's only read");
+
+        // Under the table, clear of the cell.
+        go(&mut cx, 3, 0);
+        assert!(drawn(&mut cx, "table-bar"));
+        let bar = cx.debug_bounds("table-bar").unwrap();
+        let table = body.read_with(&cx, |b, _| b.table_boxes())[0].0;
+        assert!(bar.top() >= table.bottom(), "{bar:?} under {table:?}");
+
+        for (button, want, cell) in [
+            ("table-row-above", src.replace("| **a**", "|  |  |\n| **a**"), (3, 0)),
+            ("table-row-below", src.replace("| 1 |\n", "| 1 |\n|  |  |\n"), (4, 0)),
+            ("table-row-delete", src.replace("| **a** \\| b | 1 |\n", ""), (3, 0)),
+            (
+                "table-column-left",
+                src.replace("| Name", "|  | Name").replace("| :--", "| --- | :--").replace("| **a**", "|  | **a**").replace("| c", "|  | c"),
+                (3, 0),
+            ),
+            (
+                "table-column-right",
+                src.replace("| Size", "|  | Size").replace("| --:", "| --- | --:").replace("| 1", "|  | 1").replace("| 2", "|  | 2"),
+                (3, 1),
+            ),
+            (
+                "table-column-delete",
+                src.replace("| Name ", "").replace("| :-- ", "").replace("| **a** \\| b ", "").replace("| c ", ""),
+                (3, 0),
+            ),
+        ] {
+            go(&mut cx, 3, 0);
+            click(&mut cx, button);
+            assert_eq!(text(&cx), want, "{button}");
+            assert_eq!(at(&cx), Some(cell), "{button}");
+            assert!(body.read_with(&cx, |b, _| b.is_focused()), "{button} leaves the keys in the table");
+            cx.simulate_keystrokes(&undo);
+            assert_eq!(text(&cx), src, "{button} is one undo step");
+        }
+
+        // The header stays, and so does the last column.
+        go(&mut cx, 1, 1);
+        for button in ["table-row-above", "table-row-delete"] {
+            click(&mut cx, button);
+            assert_eq!(text(&cx), src, "{button}");
+        }
+        go(&mut cx, 6, 0);
+        click(&mut cx, "table-column-delete");
+        assert_eq!(text(&cx), src);
+
+        // As Markdown, and back.
+        go(&mut cx, 4, 1);
+        click(&mut cx, "table-markdown");
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            assert!(drawn(cx, "pane-body-editor"));
+            body.read_with(cx, |b, _| b.shown_rows())
+        };
+        assert!(shown(&mut cx).contains(&"| :-- | --: |".to_string()));
+        assert!(!drawn(&mut cx, "table-row-above"));
+        click(&mut cx, "table-grid");
+        assert!(!shown(&mut cx).contains(&"| :-- | --: |".to_string()));
+        assert_eq!(at(&cx), Some((4, 1)));
+        // Without the keys: a grid, no bar.
+        click(&mut cx, "table-markdown");
+        cx.simulate_keystrokes("escape");
+        assert!(!shown(&mut cx).contains(&"| :-- | --: |".to_string()));
+        assert!(!drawn(&mut cx, "table-bar"));
+        assert_eq!(text(&cx), src);
     }
 
     #[gpui::test]
@@ -4624,6 +4749,25 @@ mod tests {
         let head = body.read_with(&cx, |b, _| b.model.head());
         let at = src.find("Supercalifragilistic13").unwrap();
         assert!((at..=at + "Supercalifragilistic13".len()).contains(&head), "{head}");
+
+        // Tab brings the cell it goes to into the table's box, both ways.
+        let shows = |cx: &mut gpui::VisualTestContext, col: usize| {
+            for _ in 0..3 {
+                assert!(drawn(cx, "pane-body-editor"));
+            }
+            let table = body.read_with(cx, |b, _| b.table_boxes())[1].0;
+            let (cell, _) = body.read_with(cx, |b, _| b.cell_box(row, col)).unwrap();
+            cell.left() >= table.left() - px(1.0) && cell.right() <= table.right() + px(1.0)
+        };
+        for col in (0..13).rev() {
+            cx.simulate_keystrokes("shift-tab");
+            assert!(shows(&mut cx, col), "column {col}");
+        }
+        for col in 1..14 {
+            cx.simulate_keystrokes("tab");
+            assert!(shows(&mut cx, col), "column {col}");
+        }
+        assert_eq!(body.read_with(&cx, |b, _| b.text().to_string()), src);
     }
 
     #[gpui::test]

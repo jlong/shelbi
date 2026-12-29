@@ -178,12 +178,17 @@ paths on every `cargo test`.
   (and ⇧⌘X), ⌘K, ⌘F (a find field: Return / ⇧Return step through the
   matches, Esc closes), ⌥⌘0 to ⌥⌘6, ⇧⌘B, ⌥⌘C, ⌥⌘7 / ⌥⌘8 (and ⇧⌘7/8/9),
   ⇧Return, Tab / ⌘] and ⇧Tab / ⌘[ (list nesting, or the next and previous
-  table cell), Return or ⌘Return in a table to leave it, Backspace at a
+  table cell, its text selected), Return or ⌘Return in a table to leave it, Backspace at a
   heading's start one level down, ⌘Z ⇧⌘Z ⌘Y. On Linux ⌘ is plain Ctrl in
   each (Ctrl+B, Ctrl+Alt+X, Ctrl+Shift+7, Ctrl+Y), as in GTK's text fields.
   While the editor has the keys it keeps ⌘K (the palette's elsewhere), ⌘I
   (Issues) and ⌘F (the tree's filter); on Linux, Ctrl+Shift+7 to 9 (the
-  tab chords there) too. The TUI has no in-place editor: `e` hands the document to
+  tab chords there) too. A table is edited in its grid
+  (`docs-editable-tables`): a click or an arrow key puts the caret in a cell,
+  ⇧Return is a line break in it (`<br>`), and a pipe typed there is escaped.
+  The bar under the table adds a row above or below the cell or a column to
+  its left or right, deletes its row or column, and shows the table as
+  Markdown to edit instead. The TUI has no in-place editor: `e` hands the document to
   `$EDITOR`, whose keys apply there.
 - **Orchestrator onboarding** (`orch-onboarding`): the same three steps,
   copy and saves in both clients (`shelbi_app::onboarding`). Default model
