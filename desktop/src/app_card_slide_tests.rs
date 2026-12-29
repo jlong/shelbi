@@ -757,3 +757,101 @@ fn with_reduce_motion_the_line_goes_at_once(cx: &mut TestAppContext) {
         }
     }
 }
+
+// ----- the selected row's chip ------------------------------------------------------
+
+/// The chip in the frame last drawn at `x` along `row`, near its top (clear
+/// of its label): the last coat there, which on glass is the chip's tint.
+fn chip_at(r: &mut Rig, row: Bounds<Pixels>, x: Pixels) -> Hsla {
+    let at = point(x, row.top() + px(3.0));
+    update(r.cx, r.h, move |_, window, _| painted::coats(window, at)).last().copied().expect("painted")
+}
+
+/// The selected row's chip is the color of the surface it doesn't sit on, so
+/// it changes with the card: each part of it as the card's edge reaches it,
+/// the focused nav's chip where the card is and the resting nav's elsewhere,
+/// in every frame of a slide either way and of one turned back half way. It
+/// never passes through the color of what is under it.
+#[gpui::test]
+fn the_selected_rows_chip_is_cut_where_the_cards_edge_is(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx);
+    r.show(View::Issues);
+    r.land();
+    let latte = shelbi_app::theme::ThemeChoice::parse("catppuccin-latte").unwrap();
+    let light = ClientTheme::roadster(ThemePreference::Light).with_slot(shelbi_app::theme::Appearance::Light, latte);
+    let dark = ClientTheme::roadster(ThemePreference::Dark);
+    let themes = [
+        ("dark", Theme::resolve_in(None, dark, 50, WindowAppearance::Dark)),
+        ("light", Theme::resolve_in(None, ClientTheme::roadster(ThemePreference::Light), 0, WindowAppearance::Light)),
+        ("latte", Theme::resolve_in(None, light, 50, WindowAppearance::Light)),
+        ("glass", Theme::resolve_in(None, dark, 0, WindowAppearance::Dark).with_opacity(0.7)),
+    ];
+    for (name, theme) in themes {
+        r.cx.update(|cx| crate::theme::install(theme, cx));
+        r.focus(false);
+        r.land();
+        let now = r.now.get();
+        let app = *read(r.cx, r.h, move |w, _| w.drawn_surfaces(now)).app();
+        let (resting, focused) = (app.nav_selected, app.placed(crate::theme::Place::NavFocused).nav_selected);
+        assert!(!painted::same(resting, focused), "{name}: the chip trades colors");
+        let row = r.at("sidebar-nav-Issues");
+        // Clear of the pill's round ends.
+        let xs = [0.15, 0.3, 0.5, 0.7, 0.85].map(|f| row.left() + row.size.width * f);
+        let moves: [Move; 3] = [
+            ("to the sidebar", |r| r.focus(true)),
+            ("away", |r| r.focus(false)),
+            ("to the sidebar, turned back half way", |r| {
+                r.focus(true);
+                r.frames(4);
+                r.focus(false);
+            }),
+        ];
+        for (why, go) in moves {
+            go(&mut r);
+            let (mut frames, mut cut) = (0, 0);
+            while r.sliding() {
+                let card = r.card();
+                let mut sides = (false, false);
+                for x in xs {
+                    // Within a point of the edge a pixel decides.
+                    if (x - card.left()).abs() < px(1.0) || (x - card.right()).abs() < px(1.0) {
+                        continue;
+                    }
+                    let on = card.left() < x && x < card.right();
+                    let (got, want) = (chip_at(&mut r, row, x), if on { focused } else { resting });
+                    assert!(painted::same(got, want), "{name}, {why}, frame {frames}: at {x:?}, card {card:?}: {got:?}, not {want:?}");
+                    if on { sides.1 = true } else { sides.0 = true }
+                }
+                cut += usize::from(sides.0 && sides.1);
+                r.frame();
+                frames += 1;
+                assert!(frames < 60, "{name}, {why}: it lands");
+            }
+            assert!(cut >= 3, "{name}, {why}: the edge crosses the chip ({cut} frames)");
+            let rest = if read(r.cx, r.h, |w, _| w.nav_is_dark()) { focused } else { resting };
+            for x in xs {
+                assert!(painted::same(chip_at(&mut r, row, x), rest), "{name}, {why}: landed at {x:?}");
+            }
+        }
+    }
+}
+
+/// With Reduce Motion the chip changes at once, with the card.
+#[gpui::test]
+fn reduce_motion_changes_the_chip_with_the_card(cx: &mut TestAppContext) {
+    let mut r = Rig::open(cx);
+    r.show(View::Issues);
+    r.land();
+    update(r.cx, r.h, |w, _, _| w.reduce_motion = Rc::new(|| true));
+    let now = r.now.get();
+        let app = *read(r.cx, r.h, move |w, _| w.drawn_surfaces(now)).app();
+    let (resting, focused) = (app.nav_selected, app.placed(crate::theme::Place::NavFocused).nav_selected);
+    let row = r.at("sidebar-nav-Issues");
+    for (nav, want) in [(true, focused), (false, resting), (true, focused)] {
+        r.focus(nav);
+        assert!(!r.sliding());
+        let on = if nav { "leading-column" } else { "main-area" };
+        assert_eq!(r.card(), r.at(on));
+        assert!(painted::same(chip_at(&mut r, row, row.center().x), want), "nav {nav}");
+    }
+}
