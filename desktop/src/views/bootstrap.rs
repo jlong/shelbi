@@ -16,6 +16,7 @@ use crate::assets::{heroicon, icons, Icon};
 use crate::platform::discovery::{config_path_label, CliNotFound};
 use crate::platform::install::{InstallError, InstallErrorKind};
 use crate::platform::version::{ProtocolCheck, VersionCheck};
+use crate::platform::control::{RelaunchKind, ReloadStatus};
 use crate::platform::{BootstrapState, Failure, RelaunchNotice};
 use crate::theme::card::{self, Rounded};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
@@ -370,17 +371,43 @@ fn protocol_screen(cli: &Path, check: &ProtocolCheck) -> Screen {
     }
 }
 
-/// The relaunch bar's sentence.
+/// The relaunch bar's sentence: what changed, so a reload, an update, a new
+/// build of the app and a hub the app can't talk to read differently.
 pub fn relaunch_message(notice: &RelaunchNotice) -> String {
-    let to = notice
-        .daemon_version
-        .as_deref()
-        .filter(|v| *v != notice.app_version)
-        .map(|v| format!(" to {v}"))
-        .unwrap_or_default();
-    format!(
-        "Shelbi was updated{to}. Relaunch to keep working: changes are paused until then; open sessions keep streaming."
-    )
+    const PAUSED: &str = "changes are paused until then; open sessions keep streaming.";
+    match notice.kind {
+        RelaunchKind::Updated => {
+            let to = notice
+                .daemon_version
+                .as_deref()
+                .filter(|v| *v != notice.app_version)
+                .map(|v| format!(" to {v}"))
+                .unwrap_or_default();
+            format!("Shelbi was updated{to}. Relaunch to keep working: {PAUSED}")
+        }
+        RelaunchKind::Incompatible => format!(
+            "The Shelbi hub restarted on a build this app can't talk to ({}). Relaunch to reconnect: {PAUSED}",
+            notice.reason
+        ),
+        RelaunchKind::AppReplaced => {
+            format!("A new build of the Shelbi app is installed. Relaunch to run it: {PAUSED}")
+        }
+        RelaunchKind::Unverified => format!(
+            "Shelbi reloaded, and the app can't tell whether it is still the installed build ({}). Relaunch to keep working: {PAUSED}",
+            notice.reason
+        ),
+    }
+}
+
+/// The reloading bar's sentence: the hub is on its way back, or (when it is
+/// slow to) why it isn't yet. Never an update: nothing says there is one.
+pub fn reloading_message(status: &ReloadStatus) -> String {
+    match (&status.last_error, status.is_slow()) {
+        (Some(error), true) => format!(
+            "Shelbi reloaded, but the hub hasn't come back yet ({error}). Still trying: changes are paused until it reconnects; open sessions keep streaming."
+        ),
+        _ => "Reloading Shelbi: reconnecting to the hub. Changes are paused until it is back; open sessions keep streaming.".to_string(),
+    }
 }
 
 /// `path` for a shell, single-quoted when it needs it.
@@ -1230,6 +1257,33 @@ pub fn render_relaunch_bar(
     render_action_bar("relaunch", relaunch_message(notice), label, theme, on_relaunch)
 }
 
+/// The bar along the foot of the window while the hub reloads: the
+/// relaunch bar's place and look, with no button (there's nothing to do but
+/// wait; it goes when the hub is back).
+pub fn render_reloading_bar(status: &ReloadStatus, theme: &Theme) -> AnyElement {
+    let icon = if status.is_slow() {
+        heroicon(icons::EXCLAMATION_TRIANGLE).text_color(theme.warning)
+    } else {
+        heroicon(icons::ARROW_PATH).text_color(theme.muted)
+    };
+    style::notice_band(theme.opaque().notice, theme)
+        .lone()
+        .mx(px(card::EDGE))
+        .mb(px(card::EDGE))
+        .debug_selector(|| "reloading-bar".to_string())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(icon)
+                .child(reloading_message(status)),
+        )
+        .into_any_element()
+}
+
 /// A bar like the relaunch bar: `message` and one button, `label`, along
 /// the foot of the window. A remote window's "Shelbi isn't running on
 /// devbox." with Start Shelbi draws it.
@@ -1500,6 +1554,7 @@ mod tests {
     #[test]
     fn the_relaunch_message_names_the_new_version_when_known() {
         let notice = RelaunchNotice {
+            kind: RelaunchKind::Updated,
             app_version: "0.10.0".into(),
             daemon_version: Some("0.11.0".into()),
             reason: "x".into(),
@@ -1510,6 +1565,42 @@ mod tests {
             ..notice
         };
         assert!(relaunch_message(&reload).starts_with("Shelbi was updated."));
+    }
+
+    #[test]
+    fn each_relaunch_reads_as_what_happened() {
+        let notice = |kind| RelaunchNotice {
+            kind,
+            app_version: "0.10.0".into(),
+            daemon_version: None,
+            reason: "the hub speaks control protocol 9; this app speaks 8".into(),
+        };
+        assert!(relaunch_message(&notice(RelaunchKind::AppReplaced))
+            .starts_with("A new build of the Shelbi app is installed."));
+        let incompatible = relaunch_message(&notice(RelaunchKind::Incompatible));
+        assert!(incompatible.contains("can't talk to"), "{incompatible}");
+        assert!(incompatible.contains("control protocol 9"), "{incompatible}");
+        for kind in [RelaunchKind::AppReplaced, RelaunchKind::Incompatible, RelaunchKind::Unverified] {
+            assert!(!relaunch_message(&notice(kind)).contains("updated"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_reload_reads_as_a_reload_until_it_is_slow_then_names_the_error() {
+        let mut status = ReloadStatus {
+            reason: "shelbi reload".into(),
+            since: std::time::Instant::now(),
+            attempts: 2,
+            last_error: Some("connection refused".into()),
+            announced_error: None,
+        };
+        let reloading = reloading_message(&status);
+        assert!(reloading.starts_with("Reloading Shelbi"), "{reloading}");
+        assert!(!reloading.contains("updated"));
+        status.since -= crate::platform::control::RELOAD_SLOW;
+        let slow = reloading_message(&status);
+        assert!(slow.contains("hasn't come back yet (connection refused)"), "{slow}");
+        assert!(!slow.contains("updated"));
     }
 
     mod machine_screens {

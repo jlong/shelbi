@@ -37,7 +37,7 @@ pub use crate::job_route::JobNotice;
 use crate::session_process_backend::SessionProcessBackend;
 use shelbi_state::awareness::{
     self, overdue_interval, next_slot_after, AwarenessStore, FiredReminder, Job, JobKind, JobRecord, JobResult,
-    JobRemote, JobStarter, JobStatus,
+    JobPlace, JobRemote, JobStarter, JobStatus,
 };
 
 /// How often a `ci` / `pr` job samples GitHub.
@@ -872,13 +872,16 @@ fn verdict_of(snapshot: &crate::zen::CiSnapshot, settled: bool) -> Option<WatchV
 /// this CLI and any daemon restart, has a terminal a client can watch, and
 /// leads the process group `job cancel` signals. The runner records its own
 /// pid once it is up. `started_by` is the worker to report back to (see
-/// [`crate::job_route::starter_from_env`]). Returns the job at once.
+/// [`crate::job_route::starter_from_env`]), and `started_in` where a job with
+/// none comes from ([`crate::job_route::place_from_env`]). Returns the job at
+/// once.
 pub fn spawn_command_job(
     project: &str,
     argv: &[String],
     label: Option<String>,
     estimate: Option<Duration>,
     started_by: Option<JobStarter>,
+    started_in: Option<JobPlace>,
 ) -> Result<Job> {
     if argv.is_empty() {
         return Err(Error::Other("no command given after `--`".into()));
@@ -896,6 +899,7 @@ pub fn spawn_command_job(
             label,
             estimate,
             started_by,
+            started_in,
         },
     )?;
     let started = (|| -> Result<()> {

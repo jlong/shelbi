@@ -89,6 +89,7 @@ const CAP_EVENT_BELL: u16 = 1 << 2;
 const CAP_EVENT_RESIZED: u16 = 1 << 3;
 const CAP_RESYNC: u16 = 1 << 4;
 const CAP_KEEPALIVE: u16 = 1 << 5;
+const CAP_EVENT_FOREGROUND: u16 = 1 << 6;
 
 fn caps_from_list(list: &[String]) -> u16 {
     use shelbi_proto::capability as cap;
@@ -101,6 +102,7 @@ fn caps_from_list(list: &[String]) -> u16 {
             cap::EVENT_RESIZED => CAP_EVENT_RESIZED,
             cap::RESYNC => CAP_RESYNC,
             cap::KEEPALIVE => CAP_KEEPALIVE,
+            cap::EVENT_FOREGROUND => CAP_EVENT_FOREGROUND,
             _ => 0,
         };
     }
@@ -129,6 +131,8 @@ pub struct ClientChannel {
     caps: AtomicU16,
     /// Whether this client is subscribed to the output stream (`attach`).
     attached: std::sync::atomic::AtomicBool,
+    /// It is still to be told which program is in front.
+    foreground_due: std::sync::atomic::AtomicBool,
     out: Mutex<Outbox>,
     cv: Condvar,
 }
@@ -139,6 +143,7 @@ impl ClientChannel {
             id,
             caps: AtomicU16::new(0),
             attached: std::sync::atomic::AtomicBool::new(false),
+            foreground_due: std::sync::atomic::AtomicBool::new(false),
             out: Mutex::new(Outbox::default()),
             cv: Condvar::new(),
         }
@@ -160,6 +165,27 @@ impl ClientChannel {
 
     fn is_attached(&self) -> bool {
         self.attached.load(Ordering::Relaxed)
+    }
+
+    /// Whether this client negotiated `event-foreground`.
+    fn wants_foreground(&self) -> bool {
+        self.has(CAP_EVENT_FOREGROUND)
+    }
+
+    /// Have the watcher tell this client which program is in front, changed or
+    /// not: it just attached, or may have missed what it was told. Only a note,
+    /// since the look itself can block on a stuck process.
+    pub(crate) fn want_foreground_told(&self) {
+        self.foreground_due.store(true, Ordering::Relaxed);
+    }
+
+    /// Tell this client which program is in front. Past the backpressure gate:
+    /// it is rare, and a client that missed it would keep showing the last one.
+    fn send_foreground(&self, program: Option<&shelbi_proto::ForegroundProgram>) {
+        let event = shelbi_proto::EventForeground { program: program.cloned() };
+        if let Ok(bytes) = ExtFrame::EventForeground(event).encode() {
+            self.enqueue_priority(&bytes);
+        }
     }
 
     /// Enqueue an output-stream frame, honoring backpressure. On overflow the
@@ -307,6 +333,27 @@ impl ClientRegistry {
         }
     }
 
+    /// Whether an attached client wants to know which program is in front.
+    pub fn wants_foreground(&self) -> bool {
+        self.clients.lock().unwrap().iter().any(|c| c.is_attached() && c.wants_foreground())
+    }
+
+    /// Whether one of those is still to be told, whatever it is.
+    pub fn foreground_due(&self) -> bool {
+        let clients = self.clients.lock().unwrap();
+        clients.iter().any(|c| c.is_attached() && c.wants_foreground() && c.foreground_due.load(Ordering::Relaxed))
+    }
+
+    /// Pushed event: the program in front (`None`: the shell itself), to every
+    /// client if it `changed`, else to those still to be told.
+    pub fn push_event_foreground(&self, program: Option<&shelbi_proto::ForegroundProgram>, changed: bool) {
+        for c in self.clients.lock().unwrap().iter() {
+            if c.is_attached() && c.wants_foreground() && (c.foreground_due.swap(false, Ordering::Relaxed) || changed) {
+                c.send_foreground(program);
+            }
+        }
+    }
+
     /// Broadcast the frozen-core [`Exited`](shelbi_proto::Exited) event to every
     /// connected client (attached or not), as a priority frame so a lagging
     /// client still learns the session ended.
@@ -359,7 +406,13 @@ pub fn serve_client(stream: UnixStream, shared: Arc<Shared>) {
         let ch = ch.clone();
         let shared = shared.clone();
         std::thread::spawn(move || {
-            client_writer(ch, write_half, || shared.resync_base(), shutdown_half)
+            let refresh = || {
+                let base = shared.resync_base();
+                // What it was told of the foreground may have been dropped too.
+                ch.want_foreground_told();
+                base
+            };
+            client_writer(ch.clone(), write_half, refresh, shutdown_half)
         })
     };
 

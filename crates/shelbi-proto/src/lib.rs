@@ -52,8 +52,8 @@ pub mod sim;
 
 pub use error::ProtoError;
 pub use ext::{
-    decode_any, AnyFrame, Cwd, CwdData, CwdSource, EventResized, EventTitle, ExtFrame, ExtType,
-    Info, InfoData, Paste, Resized, Resync, SetMeta,
+    decode_any, AnyFrame, Cwd, CwdData, CwdSource, EventForeground, EventResized, EventTitle, ExtFrame,
+    ExtType, ForegroundProgram, Info, InfoData, Paste, Resized, Resync, SetMeta,
 };
 pub use frame::{frame_boundary, Frame, FrameType, MAX_FRAME_LEN};
 pub use relay::{

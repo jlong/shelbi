@@ -177,6 +177,10 @@ pub struct SavedShellTab {
     /// What its tab says (`zsh`, `zsh · alpha`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// Whether the user gave it that label ([`Self::is_named`]). A file from
+    /// before this was kept doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<bool>,
     /// The machine whose tab set it is in, where its sessions run: `None`
     /// is this Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +196,21 @@ pub struct SavedShellTab {
     /// It was the selected tab: the window comes back showing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub selected: bool,
+}
+
+impl SavedShellTab {
+    /// The user gave it its label. Where the file doesn't say, one that isn't
+    /// how a shell's tab names itself (`zsh`, `zsh · alpha`) is theirs.
+    pub fn is_named(&self) -> bool {
+        self.named.unwrap_or_else(|| {
+            const SHELLS: [&str; 16] = [
+                "", "Shell", "zsh", "bash", "sh", "fish", "nu", "dash", "ksh", "tcsh", "csh", "elvish", "xonsh", "pwsh",
+                "powershell", "cmd",
+            ];
+            let shell = self.label.split(" · ").next().unwrap_or_default();
+            !SHELLS.contains(&shell.strip_suffix(".exe").unwrap_or(shell))
+        })
+    }
 }
 
 /// `state` with every tab on its machine's set, the window on `machine`
@@ -715,6 +734,7 @@ mod tests {
             shell_tabs: vec![SavedShellTab {
                 index: 1,
                 label: "zsh · api".into(),
+                named: Some(false),
                 set: None,
                 layout: shelbi_app::panes::Layout::shell_tab(shelbi_app::panes::PaneContent::Session(
                     shelbi_app::panes::PaneLaunch {
@@ -950,6 +970,7 @@ mod tests {
         SavedShellTab {
             index,
             label: "zsh".into(),
+            named: Some(false),
             set: None,
             layout: layout.save(),
             cwds: BTreeMap::from([(pane, PathBuf::from("/Users/me/Workspaces/shelbi"))]),
@@ -1068,6 +1089,22 @@ mod tests {
 
     /// The other machines' shell tabs are apart from this Mac's, so a build
     /// from before them opens none of them here.
+    #[test]
+    fn a_shell_tabs_label_from_before_it_said_whose_is_told_by_its_words() {
+        let named = |label: &str, named| SavedShellTab { label: label.into(), named, ..shell_tab(0, false) }.is_named();
+        for automatic in ["zsh", "zsh · alpha", "Shell", "", "powershell.exe"] {
+            assert!(!named(automatic, None), "{automatic}");
+        }
+        for given in ["dev 1", "servers · alpha"] {
+            assert!(named(given, None), "{given}");
+        }
+        assert!(named("zsh", Some(true)));
+        assert!(!named("xyzsh", Some(false)));
+        let old = serde_json::to_value(SavedShellTab { named: None, ..shell_tab(0, false) }).unwrap();
+        assert!(old.get("named").is_none(), "{old}");
+        assert_eq!(serde_json::from_value::<SavedShellTab>(old).unwrap().named, None);
+    }
+
     #[test]
     fn a_remotes_shell_tabs_are_saved_where_an_older_build_ignores_them() {
         let far = SavedShellTab { set: Some("devbox".into()), ..shell_tab(1, true) };

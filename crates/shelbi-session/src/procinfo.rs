@@ -1,5 +1,6 @@
-//! Best-effort lookups of other processes: a command, for forensics, and a
-//! working directory, for the session's live `cwd` answer.
+//! Best-effort lookups of other processes: a command, for forensics, a
+//! working directory, for the session's live `cwd` answer, and a program's
+//! name, for the one in the terminal's foreground.
 //!
 //! A session host records who signalled it in `exit.json` (see
 //! [`crate::session`]). The kernel hands the handler only a pid; this resolves
@@ -104,6 +105,136 @@ pub fn foreground_pgrp(fd: crate::cwd::MasterFd) -> Option<i32> {
     (pgrp > 0).then_some(pgrp)
 }
 
+/// What process `pid` was run as: its `argv[0]`. `None` when the process is
+/// gone, unreadable (another user's, on macOS), or the platform has no lookup.
+pub fn process_argv0(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    argv0_lookup(pid).filter(|a| !a.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn argv0_lookup(pid: i32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv0 = raw.split(|b| *b == 0).next()?;
+    Some(String::from_utf8_lossy(argv0).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn argv0_lookup(pid: i32) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut sysctl = |buf: *mut libc::c_void, len: &mut libc::size_t| {
+        // SAFETY: `mib` holds three ints; the kernel writes at most `*len`
+        // bytes to `buf` (none when it is null, where it only says how many
+        // there are) and puts what it wrote in `*len`.
+        unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf, len, std::ptr::null_mut(), 0) == 0 }
+    };
+    let mut len: libc::size_t = 0;
+    if !sysctl(std::ptr::null_mut(), &mut len) || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if !sysctl(buf.as_mut_ptr().cast(), &mut len) {
+        return None;
+    }
+    buf.truncate(len);
+    argv0_in(&buf)
+}
+
+/// The `argv[0]` in a `KERN_PROCARGS2` answer: a native-endian `argc`, the
+/// path that was executed, NULs up to a word boundary, then the arguments.
+#[cfg(target_os = "macos")]
+fn argv0_in(answer: &[u8]) -> Option<String> {
+    let (argc, rest) = answer.split_first_chunk::<4>()?;
+    if i32::from_ne_bytes(*argc) < 1 {
+        return None;
+    }
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let args = &rest[rest.iter().position(|b| *b != 0)?..];
+    let argv0 = args.split(|b| *b == 0).next()?;
+    Some(String::from_utf8_lossy(argv0).into_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn argv0_lookup(_pid: i32) -> Option<String> {
+    None
+}
+
+/// The executable file of process `pid`, links followed. `None` when the
+/// process is gone, unreadable (another user's, on Linux), or the platform
+/// has no lookup.
+pub fn process_exe(pid: i32) -> Option<std::path::PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    exe_lookup(pid).filter(|p| !p.as_os_str().is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn exe_lookup(pid: i32) -> Option<std::path::PathBuf> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // How the kernel marks a file that was replaced under its program (an
+    // update).
+    match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(path) => Some(path.into()),
+        None => Some(exe),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exe_lookup(pid: i32) -> Option<std::path::PathBuf> {
+    lookup(pid).map(Into::into)
+}
+
+/// The processes in group `pgrp`, in no order. Empty when it has none, or the
+/// platform has no lookup.
+pub fn group_members(pgrp: i32) -> Vec<i32> {
+    if pgrp <= 0 {
+        return Vec::new();
+    }
+    members_lookup(pgrp)
+}
+
+#[cfg(target_os = "linux")]
+fn members_lookup(pgrp: i32) -> Vec<i32> {
+    let Ok(all) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    all.flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            group_in_stat(&stat) == Some(pgrp)
+        })
+        .collect()
+}
+
+/// The process group in a `/proc/<pid>/stat` line: `pid (comm) state ppid
+/// pgrp ...`, where the command may have spaces and parentheses of its own.
+#[cfg(target_os = "linux")]
+fn group_in_stat(stat: &str) -> Option<i32> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(2)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn members_lookup(pgrp: i32) -> Vec<i32> {
+    let mut pids = vec![0i32; 64];
+    let size = std::mem::size_of_val(&pids[..]) as libc::c_int;
+    // SAFETY: `proc_listpgrppids` writes at most `size` bytes of pids into a
+    // buffer we own; the slots it leaves stay 0.
+    if unsafe { libc::proc_listpgrppids(pgrp, pids.as_mut_ptr().cast(), size) } <= 0 {
+        return Vec::new();
+    }
+    pids.retain(|pid| *pid > 0);
+    pids
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn members_lookup(_pgrp: i32) -> Vec<i32> {
+    Vec::new()
+}
+
 /// The current working directory of process `pid`: `/proc/<pid>/cwd` on
 /// Linux, `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS. `None` when the
 /// process is gone, unreadable, or the platform has no lookup.
@@ -201,6 +332,40 @@ mod tests {
         );
         assert_eq!(process_cwd(0), None);
         assert_eq!(process_cwd(-1), None);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))] // the only platforms with a lookup
+    fn resolves_our_own_program_and_group() {
+        let us = std::process::id() as i32;
+        assert_eq!(process_argv0(us), std::env::args().next());
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(process_exe(us).and_then(|p| p.canonicalize().ok()), exe.canonicalize().ok());
+        // SAFETY: reads this process's own group.
+        assert!(group_members(unsafe { libc::getpgrp() }).contains(&us));
+        for nobody in [0, -1] {
+            assert_eq!(process_argv0(nobody), None);
+            assert_eq!(process_exe(nobody), None);
+            assert!(group_members(nobody).is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn argv0_is_read_past_the_executed_path() {
+        let answer = |argc: i32, rest: &[u8]| [&argc.to_ne_bytes()[..], rest].concat();
+        assert_eq!(argv0_in(&answer(2, b"/usr/bin/vim\0\0\0\0vi\0notes.md\0HOME=/me\0")), Some("vi".into()));
+        assert_eq!(argv0_in(&answer(0, b"/usr/bin/vim\0\0HOME=/me\0")), None);
+        assert_eq!(argv0_in(b"\x01"), None);
+        assert_eq!(argv0_in(&answer(1, b"/usr/bin/vim")), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_group_is_read_past_any_command() {
+        assert_eq!(group_in_stat("42 (less) S 40 41 40 34816 41 4194304"), Some(41));
+        assert_eq!(group_in_stat("42 (a) b (c)) R 40 41 40"), Some(41));
+        assert_eq!(group_in_stat(""), None);
     }
 
     #[test]

@@ -724,6 +724,14 @@ fn run_workspace_poll_loop(
             sleep_interruptible(interval, &shutdown, &job);
             continue;
         }
+        if machine.is_some_and(|m| crate::remote_session::cannot_connect_for_now(&m.host())) {
+            // Its relay just failed to connect and waits before trying again
+            // (`remote_session::get_relay`). Every read below would wait out
+            // the same SSH timeout, so this tick asks nothing; still trying, as
+            // far as the poll watch is concerned.
+            sleep_interruptible(interval, &shutdown, &job);
+            continue;
+        }
         if let Some(machine) = machine {
             keep_forward_healthy(&workspace_name, machine, reach, &mut next_forward_check);
         }
@@ -1929,6 +1937,18 @@ fn poll_one(
     // Claude has overwritten its title) so nothing the agent's UI does can
     // hide the signal. `addr` is threaded in so a dev workspace whose task we
     // just handed off can close its own session immediately (spec §16).
+    //
+    // On a remote machine, one `ssh` first says which of the four marker files
+    // (ready and transition, each at its current and legacy path) exist, so
+    // the reads below start a `cat` only for those: four `ssh` per idle remote
+    // workspace per tick become one. Scoped to these two passes.
+    let markers = [
+        crate::workspace::workspace_ready_marker(machine, workspace),
+        crate::workspace::legacy_workspace_ready_marker(machine, workspace),
+        crate::workspace::workspace_transition_marker(machine, workspace),
+        crate::workspace::legacy_workspace_transition_marker(machine, workspace),
+    ];
+    let looked = crate::workspace::look_for_markers(&host, &markers);
     let asked = maybe_apply_ready_handoff(project, workspace, machine, &host, &addr);
 
     // Agent-initiated status transition (bounce / send-back). A reviewer or
@@ -1938,6 +1958,7 @@ fn poll_one(
     // independently of the pane title, for the same reason: nothing the agent's
     // UI does can hide a file-based signal.
     maybe_apply_transition(project, workspace, machine, &host, &addr);
+    drop(looked);
 
     // Review-slot serving detection. A `review`-tagged slot runs the workflow's
     // serve recipe (e.g. `npm run dev`), so its pane title is the dev server's,

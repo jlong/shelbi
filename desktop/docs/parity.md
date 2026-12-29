@@ -175,15 +175,21 @@ paths on every `cargo test`.
   for a table; inline, closed `*` `_` `**` `__` `` ` `` `~` `~~` and image
   Markdown. Each is two undo steps: ⌘Z takes back the conversion and leaves
   the characters as typed (`markdown_edit::rules`). Chords: ⌘B ⌘I ⌘E, ⌥⌘X
-  (and ⇧⌘X), ⌘K, ⌘F (a find field: Return / ⇧Return step through the
-  matches, Esc closes), ⌥⌘0 to ⌥⌘6, ⇧⌘B, ⌥⌘C, ⌥⌘7 / ⌥⌘8 (and ⇧⌘7/8/9),
+  (and ⇧⌘X), ⌘K, ⌘F (a find field over the text: every match highlighted,
+  the current one and the count, Return / ⇧Return or its arrows step through
+  them, Esc or its ✕ closes), ⌥⌘0 to ⌥⌘6, ⇧⌘B, ⌥⌘C, ⌥⌘7 / ⌥⌘8 (and ⇧⌘7/8/9),
   ⇧Return, Tab / ⌘] and ⇧Tab / ⌘[ (list nesting, or the next and previous
-  table cell), Return or ⌘Return in a table to leave it, Backspace at a
+  table cell, its text selected), Return or ⌘Return in a table to leave it, Backspace at a
   heading's start one level down, ⌘Z ⇧⌘Z ⌘Y. On Linux ⌘ is plain Ctrl in
   each (Ctrl+B, Ctrl+Alt+X, Ctrl+Shift+7, Ctrl+Y), as in GTK's text fields.
   While the editor has the keys it keeps ⌘K (the palette's elsewhere), ⌘I
   (Issues) and ⌘F (the tree's filter); on Linux, Ctrl+Shift+7 to 9 (the
-  tab chords there) too. The TUI has no in-place editor: `e` hands the document to
+  tab chords there) too. A table is edited in its grid
+  (`docs-editable-tables`): a click or an arrow key puts the caret in a cell,
+  ⇧Return is a line break in it (`<br>`), and a pipe typed there is escaped.
+  The bar under the table adds a row above or below the cell or a column to
+  its left or right, deletes its row or column, and shows the table as
+  Markdown to edit instead. The TUI has no in-place editor: `e` hands the document to
   `$EDITOR`, whose keys apply there.
 - **Orchestrator onboarding** (`orch-onboarding`): the same three steps,
   copy and saves in both clients (`shelbi_app::onboarding`). Default model
@@ -318,6 +324,12 @@ paths on every `cargo test`.
   window: it moves to another open project or the empty-state chooser. A
   bare "Switch Project" opens each client's switcher (the TUI's palette
   Projects column, the desktop's New tab and its launch screen).
+- **A shell's foreground program** (`shell-app-titles`): the session pushes
+  which program its shell has in front (`event-foreground`), and
+  `shelbi_app::panes::program` turns it into a name and a mark. The desktop
+  shows both in the shell pane's header and on the shell tab. The TUI has
+  neither pane headers nor shell tabs, so it has nowhere to show them and
+  ignores the event. No registry command or view model field is added.
 - **Project tabs** (`project-tabs`, desktop only): a desktop window draws
   a tab per open project across its top (`views/tab_bar.rs`, over
   `crate::project_tabs`), in the order they were opened, saved with the
@@ -827,7 +839,16 @@ GitHub, an error), with why.
 | `session_lost` | full-width red top banner in every view (`shell/mod.rs` `render_session_lost_banner`) | red notice at the top of the main column (`app.rs` render, `notice`) | not exercised: no session lost |
 | `orchestrator_status` | the supervisor's relaunch failure, else an event-delivery stall (`event delivery stalled: N batch(es) waiting since HH:MM...`, `sidebar_model.rs`), as a red `Orchestrator: <status>` footer status row, 3 rows reserved so it wraps, taking the row over `status_line` (`shell/sidebar.rs` `render_footer`, text from `SidebarModel::footer_status`); Orchestrator view placeholder "Orchestrator is down. <status>. Select Orchestrator again to relaunch it." while its session is not live (`shell/mod.rs` `orchestrator_down_notice`) | the same two sources, as a red `Orchestrator: <status>` first of the footer notes, above the buttons (`views/sidebar.rs` `render_footer`, `footer_status`); the same placeholder in the Chat view while the orchestrator is not live (`views/session_view.rs` `notice`, fed by `app.rs` `update_chat_supervisor_status`) | not exercised: the orchestrator never failed |
 | `active_jobs` | the running-job count, right-aligned and muted on the Jobs & Reminders nav row while above zero, the label cut first so it stays (`shell/sidebar.rs` `nav_item_line`, count from `SidebarModel::nav_count`) | the same count in the section headers' count badge at the right of the Jobs & Reminders nav row while above zero, read by a screen reader with the name (`views/sidebar.rs` `render_nav_row`, `count_badge`, `nav_accessible_label`) | not exercised: no jobs running |
+| `running_jobs` | not shown on the panes: the Jobs page lists them (`jobs.rs`), and the palette names what a Waiting workspace waits on (`waiting_on`) | pills along the bottom of the pane each belongs to, by `shelbi_app::panes::pages` (`Page::jobs`, `pane_jobs`): the orchestrator's on the Orchestrator, a worker's on its workspace's page, or on the review its slot has loaded, while that is still on the task it started the job for, and a split pane's on that pane; one that is nobody's now is on the Jobs screen alone; a click opens the job's sheet on the Jobs screen (`app_job_pills.rs`) | not exercised: added after the walk (`pane-job-pills`) |
 | `review_bumps` | a pending bump's Queued for Review row: its second line becomes a spinner and `Waiting for review…` in yellow (`Couldn't load onto review` in red once failed); Enter on it opens the wait (or failure) dialog (`shell/sidebar.rs` `render_row`, `shell/mod.rs` `begin_review`, via `SidebarModel::bump_for`) | the same row: a spinning arc in place of the dot (a still one under Reduce Motion, a red mark once failed) and the note on the second line, the whole sentence in the tooltip; a click opens the wait (or failure) dialog (`views/sidebar.rs` `render_row`, `review_bump_glyph`; `app.rs` `load_review`) | not exercised: needs a busy review agent |
+
+### `RunningJob`
+| Field | TUI | Desktop | Omarchy |
+|---|---|---|---|
+| `id` | not shown: see `running_jobs` | the pill's tooltip, `j7 · Desktop build`, and the job a click opens (`app_job_pills.rs`) | not exercised: added after the walk |
+| `label` | not shown: see `running_jobs` | the pill's text, cut to its width, whole in its tooltip (`app_job_pills.rs`) | not exercised: added after the walk |
+| `started_by` | not shown: see `running_jobs` | not shown as text: its workspace and task pick the page the pill is on (`Page::jobs`) | not exercised: added after the walk |
+| `started_in` | not shown: see `running_jobs` | not shown as text: the orchestrator, or the split pane the pill is on (`Page::jobs`, `pane_jobs`) | not exercised: added after the walk |
 
 ### `NavItem`
 | Field | TUI | Desktop | Omarchy |

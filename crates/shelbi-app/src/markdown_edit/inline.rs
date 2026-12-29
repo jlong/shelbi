@@ -152,6 +152,26 @@ impl Inline {
         }
         out
     }
+
+    /// Hide the backslash of each `\|` in a code span of `text`, a table
+    /// cell's: there it's the pipe it escapes.
+    pub(super) fn unescape_code_pipes(&mut self, text: &str) {
+        let mut found = Vec::new();
+        for m in self.marks.iter().filter(|m| m.kind == MarkKind::Code) {
+            let c = m.content();
+            found.extend(text[c.clone()].match_indices("\\|").map(|(i, _)| c.start + i));
+        }
+        for i in found {
+            self.hidden.push(i..i + 1);
+            self.marks.push(Mark {
+                kind: MarkKind::Escape,
+                open: i..i + 1,
+                close: i + 2..i + 2,
+                url: String::new(),
+            });
+        }
+        self.hidden.sort_by_key(|r| r.start);
+    }
 }
 
 /// Parse `text` (one row's content, `\n` between its lines).

@@ -894,6 +894,98 @@ fn cwd_follows_cd_in_a_shell_without_osc7() {
     sess.kill_and_join();
 }
 
+/// Wait for the session to say `want` is in front, returning what it said
+/// meanwhile.
+#[cfg(unix)]
+fn wait_for_front(events: &shelbi_client::SessionEvents, want: Option<&str>) -> Vec<Option<String>> {
+    let mut said = Vec::new();
+    let hit = wait_for(DEADLINE, || {
+        while let Some(ev) = events.try_recv() {
+            if let SessionEvent::Foreground(program) = ev {
+                said.push(program.map(|p| p.name));
+            }
+        }
+        (said.last().map(Option::as_deref) == Some(want)).then_some(())
+    });
+    assert!(hit.is_some(), "expected {want:?} in front, heard {said:?}");
+    said
+}
+
+/// What the program below runs: a while of nothing. No test of its own.
+#[test]
+#[ignore = "run by the_program_in_front_is_pushed_as_it_changes"]
+fn idles_as_a_program_in_front() {
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// The session names the program in front of its shell, by its own name, as
+/// it starts and ends, and to a client that attaches while it runs.
+#[test]
+#[cfg(unix)] // A ConPTY has no foreground process group.
+fn the_program_in_front_is_pushed_as_it_changes() {
+    let _g = serial();
+    // An executable of an unknown name, with a path and arguments: this one,
+    // since macOS runs no copy of its own.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("MyTool");
+    std::fs::copy(std::env::current_exe().unwrap(), &tool).unwrap();
+    let mut sess = Session::start("demo/pane/front", 100, 30, plain_shell());
+    let (conn, events) = sess.client();
+    assert!(conn.supports(capability::EVENT_FOREGROUND));
+    conn.attach(None).unwrap();
+    assert_eq!(wait_for_front(&events, None), [None], "the shell is in front as it attaches");
+
+    let line = format!("'{}' --ignored --exact idles_as_a_program_in_front\n", tool.display());
+    conn.input(line.as_bytes()).unwrap();
+    assert_eq!(wait_for_front(&events, Some("MyTool")), [Some("MyTool".to_string())]);
+
+    // Another client hears of it as it attaches.
+    let (second, second_events) = sess.client();
+    second.attach(None).unwrap();
+    assert_eq!(wait_for_front(&second_events, Some("MyTool")), [Some("MyTool".to_string())]);
+
+    conn.input(b"\x03").unwrap();
+    assert_eq!(wait_for_front(&events, None), [None], "the shell is back");
+    wait_for_front(&second_events, None);
+    sess.kill_and_join();
+}
+
+/// A pipeline's leader may be gone while the rest of it runs (`ls | less`):
+/// the rest names it.
+#[test]
+#[cfg(unix)]
+fn a_pipeline_is_named_after_its_leader_is_gone() {
+    let _g = serial();
+    let mut sess = Session::start("demo/pane/pipe", 100, 30, plain_shell());
+    let (conn, events) = sess.client();
+    conn.attach(None).unwrap();
+    wait_for_front(&events, None);
+    conn.input(b"true | tail -f /dev/null\n").unwrap();
+    wait_for_front(&events, Some("tail"));
+    conn.input(b"\x03").unwrap();
+    wait_for_front(&events, None);
+    sess.kill_and_join();
+}
+
+/// A client from before the event is never sent one.
+#[test]
+#[cfg(unix)]
+fn a_client_without_the_capability_hears_nothing_of_the_foreground() {
+    let _g = serial();
+    let mut sess = Session::start("demo/pane/front-old", 100, 30, plain_shell());
+    let caps: Vec<&str> = capability::ALL.iter().copied().filter(|c| *c != capability::EVENT_FOREGROUND).collect();
+    let (old, old_events) = Connection::open(&sess.sock(), None, &caps).unwrap();
+    let (new, new_events) = sess.client();
+    old.attach(None).unwrap();
+    new.attach(None).unwrap();
+    new.input(b"sleep 30\n").unwrap();
+    wait_for_front(&new_events, Some("sleep"));
+    while let Some(ev) = old_events.try_recv() {
+        assert!(!matches!(ev, SessionEvent::Foreground(_)), "{ev:?}");
+    }
+    sess.kill_and_join();
+}
+
 /// `info` tells a shell at its prompt from one with a command in front: the
 /// clients end a shell with its page only when it is known to be idle.
 #[test]

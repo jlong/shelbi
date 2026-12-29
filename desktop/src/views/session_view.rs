@@ -48,6 +48,7 @@
 //! injected, so the attach state machine is tested in a gpui test context with
 //! a fake session (below).
 
+use shelbi_app::panes::program::Program;
 use shelbi_app::source::{ProjectHandle, ProjectLink};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -237,6 +238,9 @@ pub enum SessionViewEvent {
     PaneFailed(String),
     /// The program rang the bell.
     Bell,
+    /// Another program is in front of the shell, or the shell is again
+    /// ([`SessionView::program`]).
+    Program,
 }
 
 /// The view's binding to its session.
@@ -874,6 +878,7 @@ impl SessionView {
             }
             PaneEvent::Note(note) => self.note(note.clone(), cx),
             PaneEvent::Bell => cx.emit(SessionViewEvent::Bell),
+            PaneEvent::Foreground => cx.emit(SessionViewEvent::Program),
         }
     }
 
@@ -889,6 +894,24 @@ impl SessionView {
         };
         if self.pane_exit.is_none() {
             self.pane_exit = Some(PaneExit { exited, lines });
+        }
+    }
+
+    /// Have the live session say `name` is in front of its shell.
+    #[cfg(feature = "visual-check")]
+    pub fn stage_program(&self, name: &str, cx: &mut Context<Self>) {
+        let Slot::Live(pane) = &self.slot else { panic!("no session to stage a program in") };
+        let program = shelbi_proto::ForegroundProgram { name: name.into(), executable: None };
+        pane.clone().update(cx, |pane, cx| pane.stage_foreground(Some(program), cx));
+    }
+
+    /// The program in front of the live session's shell, as its pane's header
+    /// and its tab show it. `None` while the shell itself is, and while nobody
+    /// can tell.
+    pub fn program(&self, cx: &gpui::App) -> Option<Program> {
+        match &self.slot {
+            Slot::Live(pane) => pane.read(cx).foreground().and_then(Program::shown),
+            _ => None,
         }
     }
 

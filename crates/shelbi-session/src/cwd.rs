@@ -171,6 +171,12 @@ impl LiveDir {
         procinfo::foreground_pgrp(self.master_fd).map(|pgrp| pgrp == self.child_pid)
     }
 
+    /// The process group a shell has put in front of itself. `None` while the
+    /// child itself holds the terminal, and when the platform can't say.
+    pub fn group_in_front(&self) -> Option<i32> {
+        procinfo::foreground_pgrp(self.master_fd).filter(|pgrp| *pgrp != self.child_pid)
+    }
+
     /// The session's best answer for its live directory.
     pub fn current(&self) -> CwdData {
         let reported = self.reported.lock().unwrap().clone();

@@ -21,7 +21,7 @@
 //! [`crate::ext`]. A **request** capability ([`INFO`], [`PASTE`], [`SET_META`],
 //! [`DETACH`], [`CWD`], [`COLORS`]) is used by a client only when the *session*
 //! announced it, falling back to the frozen core otherwise. A **pushed** capability ([`EVENT_TITLE`],
-//! [`EVENT_BELL`], [`EVENT_RESIZED`], [`OUTPUT_RESIZED`], [`RESYNC`]) is sent by
+//! [`EVENT_BELL`], [`EVENT_RESIZED`], [`EVENT_FOREGROUND`], [`OUTPUT_RESIZED`], [`RESYNC`]) is sent by
 //! the session only to clients that announced understanding it, so an unknown
 //! frame never lands on a peer that would reject it. [`KEEPALIVE`] is symmetric:
 //! either end may `ping` and the other answers `pong`.
@@ -35,6 +35,8 @@
 //!   detach on disconnect).
 //! - [`EVENT_TITLE`], [`EVENT_BELL`], [`EVENT_RESIZED`]: pushed events for a
 //!   title change, a bell, and a size change.
+//! - [`EVENT_FOREGROUND`]: pushed event for the program in the terminal's
+//!   foreground, sent on attach and whenever it changes.
 //! - [`OUTPUT_RESIZED`]: the in-band `resized(seq, cols, rows)` marker that
 //!   rides the output stream so every emulator reflows at the same byte offset;
 //!   [`EVENT_RESIZED`] is the out-of-band form for clients that watch size
@@ -71,6 +73,11 @@ pub const EVENT_BELL: &str = "event-bell";
 /// Pushed event: the session's size changed (out-of-band).
 pub const EVENT_RESIZED: &str = "event-resized";
 
+/// Pushed event: which program the session's shell has in the foreground, on
+/// attach and on every change. A session that can't tell (a ConPTY) announces
+/// it all the same and says there is none.
+pub const EVENT_FOREGROUND: &str = "event-foreground";
+
 /// In-band `resized` markers riding the output stream (sequenced), so client
 /// emulators reflow at the same point in the byte stream.
 pub const OUTPUT_RESIZED: &str = "output-resized";
@@ -102,6 +109,7 @@ pub const ALL: &[&str] = &[
     EVENT_TITLE,
     EVENT_BELL,
     EVENT_RESIZED,
+    EVENT_FOREGROUND,
     OUTPUT_RESIZED,
     RESYNC,
     KEEPALIVE,

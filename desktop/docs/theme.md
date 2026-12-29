@@ -197,6 +197,16 @@ at once, and no content moves and no terminal is resized.
   how much of the region the card covers (`Theme::between`), so text and
   tints change with the card's passing. A terminal's own change once, half
   way, so its rows are shaped again once and not every frame.
+- **The selected row's chip** is the color of the surface it doesn't sit on
+  (`nav_selected`: the canvas on a resting nav, the window's background on a
+  focused one), so mixed it would lose its contrast half way and come back
+  inverted, ahead of the card. Instead it is cut where the card's edge
+  crosses it (`card::split_fill`, from `style::region_chip`): the focused
+  nav's chip where the card is, the resting nav's elsewhere, each part
+  changing as the card reaches it, either way and on a slide turned back. Its
+  label, icon and shadow are mixed as the rest are. The same goes for a count
+  badge on the chip and the Zen pill, and for the chip of every column that
+  draws one (the sidebar, Settings' sidebar, the docs' tree, a task's panels).
 - `--bench-slide` times its frames between two busy terminals.
 
 ### The focused region

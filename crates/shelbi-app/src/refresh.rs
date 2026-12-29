@@ -403,6 +403,7 @@ mod tests {
                 session_lost: None,
                 orchestrator_status: None,
                 active_jobs: 0,
+                running_jobs: Vec::new(),
                 review_bumps: Vec::new(),
             }),
             ..Default::default()

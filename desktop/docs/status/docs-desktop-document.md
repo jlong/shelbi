@@ -41,6 +41,14 @@ on `docs-desktop-tree` ([`docs-desktop-tree.md`](docs-desktop-tree.md)).
   dimmed for a project on another machine), **Copy Path** (the docs path
   `shelbi docs` takes) and **Show History** (its last 30 commits: subject,
   who, when, short sha).
+- **Table of contents** (`docs-table-of-contents`,
+  `views/docs_contents.rs`). A panel at the document's right lists its
+  headings under the title, nested, read from the editor's own rows
+  (`shelbi_app::docs_outline`). A click goes to the heading: the caret there,
+  its line at the top. The header's list button shows or hides it. Until it is
+  pressed, a document with eight or more headings shows it. The choice is kept
+  per `ProjectKey` and path in a global (`contents::Shown`), follows renames
+  and an undone delete, and is never saved, so it ends with the app.
 - **Palette.** Typing searches the docs too: a Documentation group (and chip,
   between Issues and Changelog Entries) of documents whose title or file
   name fuzzy-matches, then those whose text holds the query (the hub's

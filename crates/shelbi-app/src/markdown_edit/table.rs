@@ -2,18 +2,47 @@
 //! (`| --- | :---: | ---: |`) and body rows, each line a
 //! [`RowKind::Table`] row holding its cells and the table's alignments.
 //!
-//! As with a fenced code block's fences ([`super::code`]), the table's own
-//! syntax comes back to be edited: [`Doc::grid_rows`] says a view draws a
-//! table's lines as a grid unless the selection touches the table (from its
-//! header's first byte to its last line's end), and a view without the keys
-//! draws the grid always. The grid leaves the delimiter line out
-//! ([`Doc::hidden_rows`]); a move into the table (a click on a cell, an
-//! arrow) puts the selection in it, and its lines show as the source they
-//! are. Drawing either way never touches the source.
+//! A view draws a table's lines as a grid, its delimiter line left out
+//! ([`Doc::hidden_rows`]), and it's edited there: the caret sits in a cell
+//! ([`CellAt`]), and [`super::Editor`] keeps what's typed in it on the cell's
+//! line and inside its pipes ([`cell_text`]). [`TableEdit`] is what can be
+//! done to the rows and columns round it.
+//!
+//! As with a fenced code block's fences ([`super::code`]), the source comes
+//! back when it's what is being edited: [`Doc::grid_rows`] draws a table as
+//! its lines while the selection it's given touches it, and the editor
+//! gives it one ([`super::Editor::revealing`]) that runs in from outside
+//! the table, or is in a table asked for as Markdown or still being typed
+//! as it. Drawing either way never touches the source.
 
 use std::ops::{Range, RangeInclusive};
 
-use super::blocks::{Doc, RowKind, TablePart};
+use super::blocks::{cell, cell_rooms, escaped, Doc, Row, RowKind, TablePart};
+
+/// A table's cell: its row in the [`Doc`], and its column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellAt {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// What can be done to a table's rows and columns, from a cell in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableEdit {
+    RowAbove,
+    RowBelow,
+    DeleteRow,
+    ColumnLeft,
+    ColumnRight,
+    DeleteColumn,
+}
+
+impl TableEdit {
+    /// Whether it's the cell's column it's about, not its row.
+    pub fn is_column(self) -> bool {
+        matches!(self, TableEdit::ColumnLeft | TableEdit::ColumnRight | TableEdit::DeleteColumn)
+    }
+}
 
 impl Doc {
     /// Each table's rows: the first and last row index (inclusive).
@@ -29,6 +58,74 @@ impl Doc {
             }
         }
         out.into_iter().map(|(_, rows)| rows).collect()
+    }
+
+    /// Which of [`Self::tables`] row `row` is in.
+    pub(super) fn table_index(&self, row: usize) -> Option<usize> {
+        self.rows.get(row)?.table()?;
+        self.tables().iter().position(|t| t.contains(&row))
+    }
+
+    /// The cell at `at`.
+    pub fn cell(&self, at: CellAt) -> Option<&Row> {
+        self.rows.get(at.row)?.table()?.cells.get(at.col)
+    }
+
+    /// The cell source offset `src` is in: the last one whose room starts at
+    /// or before it. `None` outside a table and on its delimiter line.
+    pub fn cell_at(&self, src: usize) -> Option<CellAt> {
+        let row = self.row_of(src);
+        let t = self.rows[row].table()?;
+        if t.cells.is_empty() {
+            return None;
+        }
+        let col = t.rooms.iter().rposition(|r| r.start <= src).unwrap_or(0);
+        Some(CellAt { row, col })
+    }
+
+    /// Whether the line of the cell at `at` leaves it out (it's shorter than
+    /// the header): there's no place in the source that is that cell's.
+    pub(super) fn is_unwritten(&self, at: CellAt) -> bool {
+        self.rows[at.row].table().is_some_and(|t| at.col >= t.rooms.len())
+    }
+
+    /// The cell after `at` in reading order (before it, `back`), if the
+    /// table has one.
+    pub(super) fn next_cell(&self, at: CellAt, back: bool) -> Option<CellAt> {
+        let row = self.rows.get(at.row)?;
+        let n = row.table()?.cells.len();
+        if back && at.col > 0 {
+            return Some(CellAt { col: at.col - 1, ..at });
+        }
+        if !back && at.col + 1 < n {
+            return Some(CellAt { col: at.col + 1, ..at });
+        }
+        let row = self.cell_row(at.row, back)?;
+        Some(CellAt { row, col: if back { n - 1 } else { 0 } })
+    }
+
+    /// The row holding cells after table row `row` (before it, `back`) in
+    /// its table.
+    pub(super) fn cell_row(&self, row: usize, back: bool) -> Option<usize> {
+        let block = self.rows.get(row)?.block;
+        let mut at = row;
+        loop {
+            at = if back { at.checked_sub(1)? } else { at + 1 };
+            let r = self.rows.get(at).filter(|r| r.block == block)?;
+            if !r.table()?.cells.is_empty() {
+                return Some(at);
+            }
+        }
+    }
+
+    /// Read the cell at `at` as `range` of `src`: its text and the spaces
+    /// just typed around it, which its trimmed text leaves out.
+    pub(super) fn stretch_cell(&mut self, src: &str, at: CellAt, range: Range<usize>) {
+        if let Some(RowKind::Table(t)) = self.rows.get_mut(at.row).map(|r| &mut r.kind) {
+            if let Some(c) = t.cells.get_mut(at.col) {
+                *c = cell(src, range.start, range.end);
+            }
+        }
     }
 
     /// Which rows a view draws as a table's grid: every table's lines,
@@ -61,6 +158,96 @@ impl Doc {
             }
         }
     }
+}
+
+/// A table line taken apart at its pipes, to put back together with others.
+pub(super) struct Line<'a> {
+    indent: &'a str,
+    /// What's between the pipes, padding and all.
+    pub cells: Vec<String>,
+    /// Whether it was written with a pipe at its start, and at its end.
+    pub open: bool,
+    close: bool,
+    /// What's after its last pipe (spaces, a `\r`).
+    pub tail: &'a str,
+}
+
+impl<'a> Line<'a> {
+    /// `line`, with a pipe at each end: without them an empty cell at its
+    /// edge, or text that reads as another block's start, would change what
+    /// the line is.
+    pub fn read(line: &'a str) -> Self {
+        let rooms = cell_rooms(line);
+        let end = line.trim_end().len();
+        let (first, last) = (rooms[0].start, rooms[rooms.len() - 1].end);
+        let indent = line.len() - line.trim_start().len();
+        let (open, close) = (first > indent, last < end);
+        let mut cells: Vec<String> = rooms.into_iter().map(|r| line[r].to_string()).collect();
+        if !open {
+            cells[0].insert(0, ' ');
+        }
+        if !close {
+            cells.last_mut().expect("a line has a cell").push(' ');
+        }
+        Line {
+            indent: &line[..indent],
+            cells,
+            open,
+            close,
+            tail: &line[end..],
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.open && self.close
+    }
+
+    /// Where cell `col` starts in [`Self::write`]'s line.
+    pub fn start_of(&self, col: usize) -> usize {
+        self.indent.len() + 1 + self.cells[..col].iter().map(|c| c.len() + 1).sum::<usize>()
+    }
+
+    pub fn write(&self) -> String {
+        format!("{}|{}|{}", self.indent, self.cells.join("|"), self.tail)
+    }
+
+    /// An empty row for the table this line is in, `n` columns wide.
+    pub fn blank(&self, n: usize) -> String {
+        let end = if self.tail.ends_with('\r') { "\r" } else { "" };
+        format!("{}|{}{end}", self.indent, "  |".repeat(n))
+    }
+}
+
+/// `text` as what a cell can hold between its pipes, and where the offsets
+/// `at` into it end up: a line break is a `<br>`, a pipe that isn't escaped
+/// is, and a backslash at the end is kept off the closing pipe by a space.
+pub(super) fn cell_text(text: &str, at: [usize; 2]) -> (String, [usize; 2]) {
+    let mut out = String::with_capacity(text.len());
+    let mut to = [None; 2];
+    for (i, c) in text.char_indices() {
+        for (at, to) in at.iter().zip(&mut to) {
+            if to.is_none() && *at <= i {
+                *to = Some(out.len());
+            }
+        }
+        let escaped = escaped(out.as_bytes(), out.len());
+        match c {
+            '\n' => {
+                // A hard break's backslash is the `<br>`'s job.
+                if escaped {
+                    out.pop();
+                }
+                out.push_str("<br>");
+            }
+            '|' if !escaped => out.push_str("\\|"),
+            c => out.push(c),
+        }
+    }
+    let to = to.map(|t| t.unwrap_or(out.len()));
+    if escaped(out.as_bytes(), out.len()) {
+        out.push(' ');
+    }
+    (out, to)
 }
 
 /// The widths of a table's columns, its cells' padding included, in a room
@@ -105,7 +292,7 @@ pub fn column_widths(want: &[f32], least: &[f32], room: f32) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::blocks::{Align, Row, TableRow};
+    use super::super::blocks::{Align, TableRow};
     use super::super::inline::MarkKind;
     use super::super::Editor;
     use super::*;

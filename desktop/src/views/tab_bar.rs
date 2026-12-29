@@ -127,6 +127,7 @@ use super::tab_tearoff;
 pub use super::tab_drag::TabReorder;
 use crate::assets::{heroicon, icons, ICON_SIZE_MENU};
 use crate::elements::fading_text::{fading_text, FadeEdge};
+use crate::elements::pane_icon::PaneIcon;
 use crate::elements::placed::placed;
 use crate::elements::spinner;
 use crate::project_tabs::NEW_TAB;
@@ -248,6 +249,9 @@ pub struct Tab {
     /// A shell's tab, no project's: the terminal mark in its dot's place,
     /// Rename Tab alone in its context menu, no drag.
     pub shell: bool,
+    /// The mark of the program in front of the shell, in the terminal mark's
+    /// place ([`shelbi_app::panes::program`]).
+    pub program: Option<char>,
 }
 
 /// Everything one bar frame draws.
@@ -1098,7 +1102,7 @@ fn render_tab<H: SidebarHost>(
             .items_center()
             .justify_center()
             .size(ICON_SIZE_MENU)
-            .child(heroicon(icons::COMMAND_LINE_MENU).text_color(theme.gray))
+            .child(PaneIcon::of(tab.program, icons::COMMAND_LINE_MENU).draw(ICON_SIZE_MENU, theme.gray))
             .into_any_element()
     } else {
         let dot = format!("tab-dot-{key}");

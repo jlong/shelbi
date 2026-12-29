@@ -105,6 +105,7 @@ use shelbi_proto::control::DetachSelector;
 use shelbi_state::DesktopNotifications;
 
 use crate::platform::version::APP_VERSION;
+use crate::platform::control::{self, LinkState};
 use crate::platform::{
     relaunch, Bootstrap, BootstrapEvent, BootstrapState, Failure, Ready, SystemPlatform,
 };
@@ -1937,6 +1938,8 @@ pub struct ShelbiWindow {
     /// The shell tab selected (`desktop-open-shell`), by tab id: its
     /// terminal shows, no project ([`Self::chooser`] is set too).
     shell: Option<String>,
+    /// What the window is titled for its shell tab, and which that is.
+    shell_title: Option<(String, String)>,
     /// The window's shell tabs, by tab id: what each one's tab says. Their
     /// panes are in [`Self::panes`], attached while the tab is open.
     shells: HashMap<String, ShellTab>,
@@ -3826,6 +3829,7 @@ impl ShelbiWindow {
             new_tab: None,
             _new_tab_shell: None,
             shell: None,
+            shell_title: None,
             shells: HashMap::new(),
             far_ends: crate::panes::far_ends::of(cx),
             panes: HashMap::new(),
@@ -4398,10 +4402,18 @@ impl ShelbiWindow {
                 self.boot = Boot::Failed(failure);
             }
             BootstrapEvent::State(state) => self.boot = Boot::InFlight(state),
-            // Every window reads the shared handle's relaunch state: repaint
-            // them all so each shows the relaunch bar.
+            // Every window reads the shared handle's link state: repaint
+            // them all so each shows (or drops) the reloading or relaunch bar.
+            BootstrapEvent::Reloading(status) => {
+                tracing::info!(reason = %status.reason, error = ?status.last_error, "hub reloading");
+                cx.refresh_windows();
+            }
+            BootstrapEvent::Reconnected => {
+                tracing::info!("hub back after reload");
+                cx.refresh_windows();
+            }
             BootstrapEvent::RelaunchRequired(notice) => {
-                tracing::info!(reason = %notice.reason, "relaunch required");
+                tracing::info!(kind = ?notice.kind, reason = %notice.reason, "relaunch required");
                 cx.refresh_windows();
             }
             // Leave, keeping every session and agent running.
@@ -4427,9 +4439,14 @@ impl ShelbiWindow {
         }
     }
 
-    fn relaunch_required(&self) -> bool {
-        self.ready()
-            .is_some_and(|r| r.control.relaunch_required().is_some())
+    /// Why commands that reach the daemon are held right now: a relaunch is
+    /// required, or the hub is reloading. `None` when they go through.
+    fn daemon_paused(&self) -> Option<&'static str> {
+        match self.ready()?.control.link() {
+            LinkState::Connected => None,
+            LinkState::Reloading(_) => Some(control::RELOADING_PAUSED),
+            LinkState::RelaunchRequired(notice) => Some(control::paused_message(&notice)),
+        }
     }
 
     fn screen_action(&mut self, action: ScreenAction, cx: &mut Context<Self>) {
@@ -4930,9 +4947,9 @@ impl ShelbiWindow {
     /// session stays attached whichever tab shows.
     fn show_shell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_menu.close((self.clock)());
-        let Some(label) = self.shells.get(id).map(|tab| tab.label().to_string()) else {
+        if !self.shells.contains_key(id) {
             return;
-        };
+        }
         if !self.chooser {
             self.remember_view_state(cx);
             self.teardown_project(window, cx);
@@ -4950,7 +4967,7 @@ impl ShelbiWindow {
         // The keyboard goes to its focused pane.
         self.client.focus_main();
         self.focus_main_view(window, cx);
-        window.set_window_title(&label);
+        self.title_shell_tab(window, cx);
         // A remote's that waits for its machine: connected now unless it is
         // on its way (its machine screen shows meanwhile).
         if let Some(host) = self.waiting_shell_host().map(str::to_string) {
@@ -5715,7 +5732,8 @@ impl ShelbiWindow {
     }
 
     /// Run a registry command. While a relaunch is required (the CLI was
-    /// upgraded under the app), commands that reach the daemon are refused.
+    /// upgraded under the app) or the hub is reloading, commands that reach
+    /// the daemon are refused.
     fn run(&mut self, kind: CommandKind, window: &mut Window, cx: &mut Context<Self>) {
         // What a remote window can't run yet: refused with the reason the
         // menus and the palette show it with (never dispatched).
@@ -5735,8 +5753,8 @@ impl ShelbiWindow {
             commands::dispatch_command(&kind, &mut *tap.borrow_mut());
             return;
         }
-        if self.relaunch_required() && commands::sends_to_daemon(&kind) {
-            self.banner = Some("Shelbi was updated: relaunch before making changes.".into());
+        if let Some(paused) = self.daemon_paused().filter(|_| commands::sends_to_daemon(&kind)) {
+            self.banner = Some(paused.into());
             cx.notify();
             return;
         }
@@ -6415,8 +6433,13 @@ impl ShelbiWindow {
                 cx.notify();
             }
             // Only a close-on-exit pane (the user shell) ends; the chat
-            // restarts instead. A split pane's end and bell are its own.
-            ChatEvent::Ended | ChatEvent::PaneEnded(_) | ChatEvent::PaneFailed(_) | ChatEvent::Bell => {}
+            // restarts instead. A split pane's end, bell and program are its
+            // own.
+            ChatEvent::Ended
+            | ChatEvent::PaneEnded(_)
+            | ChatEvent::PaneFailed(_)
+            | ChatEvent::Bell
+            | ChatEvent::Program => {}
         });
         self._view_subscriptions.push(sub);
         self.chat = Some(chat.clone());
@@ -7484,6 +7507,12 @@ impl ShelbiWindow {
             DocsEvent::Back => this.leave_docs(window, cx),
             DocsEvent::Collapse => this.toggle_sidebar(cx),
             DocsEvent::Remember => this.remember_view_state(cx),
+            DocsEvent::ToContent => {
+                this.focus_main_pane();
+                this.client.focus_main();
+                this.docs_column_over = None;
+                cx.notify();
+            }
         });
         self._view_subscriptions.push(sub);
         self.docs = Some(docs.clone());
@@ -7790,9 +7819,45 @@ impl ShelbiWindow {
         if id == NEW_TAB {
             tab_bar::NEW_TAB_LABEL.to_string()
         } else if let Some(shell) = self.shells.get(id) {
-            shell.label().to_string()
+            self.shell_face(id, shell, cx).0
         } else {
             self.project_label(id, cx)
+        }
+    }
+
+    /// What shell tab `id` says, and the mark of the program it leads with
+    /// (`None`: the terminal's): the focused pane's, as its header has them.
+    /// With its shell at the prompt, or no pane yet, the tab's own name. A
+    /// name the user gave the tab stays, whatever runs in it.
+    fn shell_face(&self, id: &str, tab: &ShellTab, cx: &App) -> (String, Option<char>) {
+        let own = || tab.label().to_string();
+        let Some(set) = self.panes.get(&crate::panes::PaneHome::shell(id)) else {
+            return (own(), None);
+        };
+        let focused = set.layout.focused();
+        let program = set.program(focused, cx);
+        let glyph = program.as_ref().and_then(|p| p.glyph);
+        let name = match (program, set.layout.pane(focused)) {
+            _ if tab.is_named() => own(),
+            (Some(program), _) => program.name,
+            (None, Some(shelbi_app::panes::PaneContent::Session(launch))) if !launch.kind.is_shell() => {
+                crate::panes::render::session_name(&launch.kind)
+            }
+            _ => own(),
+        };
+        (name, glyph)
+    }
+
+    /// Title the window after its shell tab, when that shows and says
+    /// something new.
+    fn title_shell_tab(&mut self, window: &mut Window, cx: &App) {
+        let shown = self.shell.clone().filter(|_| self.on_shell_tab());
+        let title = shown.map(|id| (self.tab_label(&id, cx), id));
+        if title != self.shell_title {
+            if let Some((label, _)) = &title {
+                window.set_window_title(label);
+            }
+            self.shell_title = title;
         }
     }
 
@@ -7829,6 +7894,7 @@ impl ShelbiWindow {
                         cx,
                     ),
                     shell: is_shell_tab(id),
+                    program: self.shells.get(id).and_then(|tab| self.shell_face(id, tab, cx).1),
                 }
             })
             .collect()
@@ -10403,6 +10469,7 @@ impl ShelbiWindow {
                     .into_any_element()
             }
         };
+        let body = self.over_job_pills(body, theme, cx);
         // A split tab lays the main pane's view out among its others; a tab
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
@@ -10411,6 +10478,7 @@ impl ShelbiWindow {
                     set,
                     &at,
                     body,
+                    &self.model,
                     surfaces,
                     &self.pane_menu,
                     &self.surface.track,
@@ -10841,6 +10909,7 @@ impl ShelbiWindow {
         #[cfg(feature = "visual-check")]
         let render_start = Instant::now();
         let theme = *theme;
+        self.title_shell_tab(window, cx);
         // The selected tab's host changed: its views stay closed (only
         // Reopen shows), so nothing below builds or attaches one.
         let host_changed = !self.chooser && self.remote_changed(cx).is_some();
@@ -11310,7 +11379,7 @@ impl ShelbiWindow {
                 .get(&tab)
                 .map(|set| {
                     let now = cx.background_executor().now();
-                    crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, &self.pane_menu, &card_track, self.lifted_pane().as_ref(), now, cx)
+                    crate::panes::render::render(set, &tab, div().into_any_element(), &self.model, &surfaces, &self.pane_menu, &card_track, self.lifted_pane().as_ref(), now, cx)
                 });
             let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             let main = div()
@@ -11412,7 +11481,15 @@ impl ShelbiWindow {
         let new_task = self.new_task.as_ref().map(|(dialog, _, _)| dialog.clone());
         // Connect to Remote Session, over the whole window.
         let connect = self.connect.as_ref().map(|(dialog, _, _)| dialog.clone());
-        let relaunch = self.ready().and_then(|r| r.control.relaunch_required());
+        let link = self.ready().map(|r| r.control.link());
+        let relaunch = match &link {
+            Some(LinkState::RelaunchRequired(notice)) => Some(notice.clone()),
+            _ => None,
+        };
+        let reloading = match link {
+            Some(LinkState::Reloading(status)) => Some(status),
+            _ => None,
+        };
         let weak = cx.entity().downgrade();
         let image_menu = self.image_menu.as_ref().map(|menu| {
             crate::views::image_menu::render(
@@ -11503,6 +11580,11 @@ impl ShelbiWindow {
                                 this.screen_action(ScreenAction::Relaunch, cx)
                             });
                         }))
+                    })
+                    // In its place while the hub reloads: no button, it goes
+                    // when the hub is back.
+                    .when_some(reloading, |col, status| {
+                        col.child(boot_view::render_reloading_bar(&status, &theme))
                     })
                     // An editor's own, under the dialogs it draws.
                     .when(!editing_workflow, |d| d.child(card::region_corners(&theme, &card_track, card_at.is_some()))),
@@ -11666,6 +11748,12 @@ impl ShelbiWindow {
     pub(crate) fn offscreen_close_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_new_tab(false, window, cx);
         cx.notify();
+    }
+
+    /// The shown tab's focused shell runs `name` (the `shell-program` scenes).
+    pub(crate) fn offscreen_run_in_focused_pane(&mut self, name: &str, cx: &mut Context<Self>) {
+        let set = self.shown_panes().expect("a tab of panes");
+        set.sessions[set.layout.focused()].view.clone().update(cx, |v, cx| v.stage_program(name, cx));
     }
 
     /// A remote's shell tab as it is once open (the `remote-shell` scenes):
@@ -11983,6 +12071,9 @@ pub(crate) mod surface_host;
 
 #[path = "app_pane_menu.rs"]
 mod pane_menu_host;
+
+#[path = "app_job_pills.rs"]
+pub(crate) mod job_pills;
 
 #[path = "app_pane_drag.rs"]
 mod pane_drag_host;

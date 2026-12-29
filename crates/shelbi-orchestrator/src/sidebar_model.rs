@@ -30,6 +30,9 @@ use shelbi_state::{
 /// pool and the review sections; the store-build result gates config-error
 /// classification exactly as before.
 pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
+    // Read on this refresh like the rest, so a job starting or finishing
+    // shows on the next tick whichever view is open.
+    let running_jobs = shelbi_app::jobs::running_jobs(project);
     let mut model = SidebarModel {
         project_label: project.to_string(),
         // Settings ▸ Navigation's choice, read each refresh so a save shows
@@ -60,10 +63,9 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
         // orchestrator is the more urgent of the two, so it wins the row.
         orchestrator_status: shelbi_state::read_orchestrator_supervision_status(project)
             .or_else(|| shelbi_state::read_orchestrator_event_stall(project)),
-        // The Jobs & Reminders row's count: the running jobs, read on this
-        // refresh like the rest, so a job starting or finishing shows on the
-        // next tick whichever view is open.
-        active_jobs: shelbi_app::jobs::active_job_count(project),
+        // The Jobs & Reminders row's count.
+        active_jobs: running_jobs.len(),
+        running_jobs,
         review_bumps: review_bump_notes(project),
     };
 
@@ -193,8 +195,9 @@ pub fn read_config_skeleton(project: &str) -> Option<SidebarModel> {
         unread_errors: 0,
         session_lost: None,
         orchestrator_status: None,
-        // Painted before the first full read, which brings the count.
+        // Painted before the first full read, which brings the jobs.
         active_jobs: 0,
+        running_jobs: Vec::new(),
         review_bumps: Vec::new(),
     })
 }
@@ -699,6 +702,7 @@ mod tests {
                 agent: Some("developer".into()),
                 task: Some(task.into()),
             }),
+            started_in: None,
         };
         let nothing = waiting_on("demo", "alpha", Some("t1"));
         add_job("demo", job(None, "orchestrator checks")).unwrap();
@@ -722,7 +726,7 @@ mod tests {
     /// finishes. Another project's jobs never count.
     #[test]
     fn the_sidebar_counts_the_projects_running_jobs() {
-        use shelbi_state::awareness::{add_job, remove_job, JobKind, JobStarter, NewJob};
+        use shelbi_state::awareness::{add_job, remove_job, JobKind, JobPlace, JobStarter, NewJob};
         let _g = crate::test_lock::acquire();
         let home = std::env::temp_dir().join(format!(
             "shelbi-sidebar-active-jobs-{}-{}",
@@ -745,15 +749,23 @@ mod tests {
                 agent: Some("developer".into()),
                 task: Some("t1".into()),
             }),
+            started_in: by.is_none().then_some(JobPlace::Orchestrator),
         };
         let count = |project: &str| read_sidebar_model(project).map(|m| m.active_jobs);
+        let listed = |project: &str| {
+            let jobs = read_sidebar_model(project).unwrap().running_jobs;
+            jobs.into_iter().map(|j| (j.id, j.label, j.started_by, j.started_in)).collect::<Vec<_>>()
+        };
         let none = count("demo");
         let first = add_job("demo", job(JobKind::Pid, None)).unwrap();
         let one = count("demo");
         add_job("demo", job(JobKind::Command, Some("alpha"))).unwrap();
         add_job("demo", job(JobKind::Pid, Some("beta"))).unwrap();
-        add_job("other", job(JobKind::Pid, None)).unwrap();
+        // The same workspace name in another project.
+        let theirs = NewJob { label: Some("their\nbuild".into()), ..job(JobKind::Pid, Some("alpha")) };
+        add_job("other", theirs).unwrap();
         let several = count("demo");
+        let (ours, theirs) = (listed("demo"), listed("other"));
         remove_job("demo", &first.id).unwrap();
         let after_one_finished = count("demo");
         let other = count("other");
@@ -765,6 +777,24 @@ mod tests {
         assert_eq!(several, Some(3), "the other project's job doesn't count");
         assert_eq!(after_one_finished, Some(2));
         assert_eq!(other, Some(1));
+        let starters: Vec<_> = ours
+            .iter()
+            .map(|(_, _, by, place)| (by.as_ref().map(|by| (by.workspace.as_str(), by.task.as_deref())), place.as_ref()))
+            .collect();
+        assert_eq!(
+            starters,
+            [
+                (None, Some(&JobPlace::Orchestrator)),
+                (Some(("alpha", Some("t1"))), None),
+                (Some(("beta", Some("t1"))), None)
+            ],
+            "oldest first, each with who started it, and for which task"
+        );
+        assert_eq!(ours[0].0, first.id);
+        assert_eq!(ours[0].1, first.display_label(), "a job with no label says what it is");
+        assert_eq!(theirs.len(), 1, "{theirs:?}");
+        assert_eq!(theirs[0].1, "their build");
+        assert_eq!(theirs[0].2.as_ref().map(|by| by.workspace.as_str()), Some("alpha"));
     }
 
     /// A paused slot whose runner reported why (an OpenCode pane on its
