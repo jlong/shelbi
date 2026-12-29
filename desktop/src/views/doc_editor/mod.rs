@@ -312,6 +312,13 @@ impl DocEditor {
         }
     }
 
+    /// The docs-relative path of the document this edits, which its relative
+    /// links resolve from: its image base's (kept as it's renamed), or `None`
+    /// for Markdown that isn't a document (the task pane).
+    fn doc_path(&self) -> Option<&str> {
+        self.images.as_ref().map(|b| b.doc.as_str())
+    }
+
     /// Which rows draw their images: none without an image base; with one,
     /// each row holding images but the ones the selection touches while it
     /// shows (`selection`: the editor has the keys, or find has the
@@ -773,8 +780,9 @@ impl DocEditor {
         let src = p.layout.hit(self.model.doc(), rel);
         if crate::keys::link_mod(&e.modifiers) {
             if let Some(url) = self.model.link_at(src) {
-                // A `docs:` link opens the document in the Documentation.
-                crate::links::open(&url, window, cx);
+                // A `docs:` link, or a path from this document's folder,
+                // opens the document in the Documentation.
+                crate::links::open_from(&url, self.doc_path(), window, cx);
                 return;
             }
         }

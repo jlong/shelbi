@@ -410,6 +410,80 @@ fn a_docs_link_runs_open_doc(cx: &mut TestAppContext) {
     assert_eq!(w.h.take_calls(), [HostCall::OpenDoc("Plans/awareness-v2.md".into())]);
 }
 
+/// The modifier a click opens a link with (⌘ on a Mac, Ctrl elsewhere).
+fn link_click() -> gpui::Modifiers {
+    if crate::keys::MAC {
+        gpui::Modifiers::command()
+    } else {
+        gpui::Modifiers::control()
+    }
+}
+
+/// A document of relative links, opened in the Documentation's editor.
+const AUTH: &str = "# Auth\n\nSee [Setup](../Guides/setup.md), [Notes](notes.md), [My plan](My%20plan.md), [Escape](../../etc/passwd) and [Site](https://example.com/a).\n";
+
+#[gpui::test]
+fn a_relative_link_in_a_document_opens_its_target_in_the_docs(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.hub.lock().unwrap().entries.insert("Plans/auth.md".into(), (false, "Auth".into(), AUTH.into()));
+    w.show_docs();
+    w.update(|w, window, cx| {
+        w.docs.clone().unwrap().update(cx, |v, cx| v.open_doc("Plans/auth.md", window, cx));
+    });
+    w.settle();
+    w.h.take_calls();
+    let editor = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).doc_editor()).expect("the editor shows");
+    let at = |w: &mut W, text: &str| {
+        w.h.draw();
+        let src = AUTH.find(&format!("[{text}]")).unwrap() + 2;
+        editor.read_with(&w.h.cx, |e, _| e.point_of(src)).expect("painted")
+    };
+    let click = |w: &mut W, text: &str, mods: gpui::Modifiers| {
+        let p = at(w, text);
+        w.h.cx.simulate_click(p, mods);
+        w.h.cx.run_until_parked();
+        w.h.take_calls()
+    };
+
+    // A plain click edits: it puts the caret in the link, opening nothing.
+    assert_eq!(click(&mut w, "Setup", gpui::Modifiers::none()), []);
+    // With the link modifier: up a folder, the same folder, an escaped name.
+    assert_eq!(click(&mut w, "Setup", link_click()), [HostCall::OpenDoc("Guides/setup.md".into())]);
+    assert_eq!(click(&mut w, "Notes", link_click()), [HostCall::OpenDoc("Plans/notes.md".into())]);
+    assert_eq!(click(&mut w, "My plan", link_click()), [HostCall::OpenDoc("Plans/My plan.md".into())]);
+
+    // Out of the docs: nothing opens, here or in the system; a toast says so.
+    assert_eq!(click(&mut w, "Escape", link_click()), []);
+    assert_eq!(w.h.cx.opened_url(), None, "no file beside the docs is opened");
+    assert_eq!(
+        w.read(|w, cx| w.toast_showing(cx)),
+        Some(shelbi_app::toast::Toast::link_outside_docs("../../etc/passwd"))
+    );
+
+    // A web link still opens in the browser.
+    assert_eq!(click(&mut w, "Site", link_click()), []);
+    assert_eq!(w.h.cx.opened_url().as_deref(), Some("https://example.com/a"));
+}
+
+#[gpui::test]
+fn a_relative_link_to_no_document_says_its_missing(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.show_docs();
+    // The Documentation reads it from the hub, which has no such document.
+    w.update(|w, window, cx| w.perform(HostCall::OpenDoc("Guides/setup.md".into()), window, cx));
+    for _ in 0..3 {
+        w.h.cx.run_until_parked();
+        w.settle();
+    }
+    let (open, notice) = w.read(|w, cx| {
+        let v = w.docs.as_ref().unwrap().read(cx);
+        (v.open_path().map(str::to_string), v.notice().map(str::to_string))
+    });
+    assert_ne!(open.as_deref(), Some("Guides/setup.md"));
+    assert_eq!(notice.as_deref(), Some("There's no Guides/setup.md in these docs."));
+    assert!(w.drawn("docs-notice"));
+}
+
 #[gpui::test]
 fn open_doc_shows_the_docs_at_the_document(cx: &mut TestAppContext) {
     let mut w = W::open(cx);
