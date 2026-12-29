@@ -3006,7 +3006,6 @@ impl Run {
     ///
     /// `SHELBI_VISUAL_ONLY=shell-program` renders just these.
     fn shell_programs(&mut self) {
-        use crate::views::sidebar::SidebarHost;
         use shelbi_app::panes::{LaunchKind, PaneCommand};
         let run = |run: &mut Self, handle: WindowHandle<ShelbiWindow>, name: &str| {
             let name = name.to_string();

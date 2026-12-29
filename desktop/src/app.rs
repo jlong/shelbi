@@ -11713,7 +11713,7 @@ impl ShelbiWindow {
     /// The shown tab's focused shell runs `name` (the `shell-program` scenes).
     pub(crate) fn offscreen_run_in_focused_pane(&mut self, name: &str, cx: &mut Context<Self>) {
         let set = self.shown_panes().expect("a tab of panes");
-        set.sessions[set.layout.focused()].view.read(cx).stage_program(name, cx);
+        set.sessions[set.layout.focused()].view.clone().update(cx, |v, cx| v.stage_program(name, cx));
     }
 
     /// A remote's shell tab as it is once open (the `remote-shell` scenes):

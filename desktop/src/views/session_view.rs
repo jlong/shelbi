@@ -899,7 +899,7 @@ impl SessionView {
 
     /// Have the live session say `name` is in front of its shell.
     #[cfg(feature = "visual-check")]
-    pub fn stage_program(&self, name: &str, cx: &mut gpui::App) {
+    pub fn stage_program(&self, name: &str, cx: &mut Context<Self>) {
         let Slot::Live(pane) = &self.slot else { panic!("no session to stage a program in") };
         let program = shelbi_proto::ForegroundProgram { name: name.into(), executable: None };
         pane.clone().update(cx, |pane, cx| pane.stage_foreground(Some(program), cx));
