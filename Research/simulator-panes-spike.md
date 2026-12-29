@@ -809,6 +809,8 @@ $BT/apksigner sign --ks out/k.jks --ks-pass pass:spikespike --out out/pad.apk ou
 
 ## Found while building the pane (`sim-pane`)
 
+## Found while building the pane (`sim-pane`)
+
 Measured on mac2 (M2, 16 GB, macOS 26.4, Xcode 26.2, iOS 26.3, idb_companion
 1.8.0) with a device made for the test, through the pane's own link, model and
 decoder (`desktop/src/platform/sim_video.rs`, the `live_simulator` test, which
@@ -826,8 +828,8 @@ runs against any host: `SHELBI_LIVE_SIM_SOCK=<sock> cargo test live_simulator --
   turns it again when `turn` changes (`Decoder::again`). Both turns tested.
   Xcode 27.2 is not tested here (it is on the hub, which this worktree can't
   reach for a window).
-- **The first picture after connecting** had the shape it was held in. With the
-  turn applied from the status, it is drawn right.
+- **The first picture after connecting** wasn't seen in the old shape here.
+  The pane turns it by the status's `turn` either way.
 - **Colors.** The BT.709 to BT.601 step is in. On Xcode 27 and later (read
   from the status's `tools`) the step also goes back to Display P3 primaries.
   Not looked at on Xcode 27.2: the saturated reds and greens there are still
