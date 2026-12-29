@@ -816,6 +816,7 @@ fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
         latest: "0.9.2".into(),
     };
     let relaunch = crate::platform::control::RelaunchNotice {
+        kind: crate::platform::control::RelaunchKind::Updated,
         app_version: "0.9.0".into(),
         daemon_version: Some("0.9.2".into()),
         reason: "The daemon was upgraded.".into(),

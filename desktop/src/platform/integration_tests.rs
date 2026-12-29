@@ -21,7 +21,8 @@ use shelbi_proto::ProtoError;
 use super::bootstrap::{
     Bootstrap, BootstrapEvent, BootstrapState, ConnectError, Failure, Platform, SystemPlatform,
 };
-use super::control::ControlError;
+use super::app_image::AppImage;
+use super::control::{ControlError, RelaunchKind};
 use super::daemon::DaemonFailure;
 use super::discovery::CliSource;
 use super::env::{self, Env};
@@ -246,8 +247,10 @@ struct TestDaemon {
 struct Shared {
     version: Mutex<String>,
     /// The control protocol its hello reports.
-    protocol: u32,
+    protocol: Mutex<u32>,
     subscribers: Mutex<Vec<UnixStream>>,
+    /// "Mid-restart": every control connection is closed unanswered.
+    down: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -262,8 +265,9 @@ impl TestDaemon {
     fn serve_speaking(home: &Path, version: &str, protocol: u32) -> Self {
         let shared = Arc::new(Shared {
             version: Mutex::new(version.to_string()),
-            protocol,
+            protocol: Mutex::new(protocol),
             subscribers: Mutex::new(Vec::new()),
+            down: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         let hub = UnixListener::bind(home.join("hub.sock")).unwrap();
@@ -292,6 +296,24 @@ impl TestDaemon {
         for sub in self.shared.subscribers.lock().unwrap().drain(..) {
             let _ = sub.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    /// The first half of a restart (what `shelbi reload` does after its
+    /// push): drop every subscriber and answer no hello until
+    /// [`come_back_as`](Self::come_back_as).
+    fn go_down(&self) {
+        self.shared.down.store(true, Ordering::SeqCst);
+        for sub in self.shared.subscribers.lock().unwrap().drain(..) {
+            let _ = sub.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The second half: answer hellos again, as `version` speaking control
+    /// protocol `protocol`.
+    fn come_back_as(&self, version: &str, protocol: u32) {
+        *self.shared.version.lock().unwrap() = version.to_string();
+        *self.shared.protocol.lock().unwrap() = protocol;
+        self.shared.down.store(false, Ordering::SeqCst);
     }
 
     fn has_subscriber(&self) -> bool {
@@ -330,6 +352,9 @@ impl Shared {
     }
 
     fn control_conn(&self, mut stream: UnixStream) {
+        if self.down.load(Ordering::SeqCst) {
+            return;
+        }
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
@@ -353,7 +378,7 @@ impl Shared {
         match msg {
             ClientMsg::Hello { .. } => {
                 let hello = ServerMsg::Hello {
-                    protocol: self.protocol,
+                    protocol: *self.protocol.lock().unwrap(),
                     daemon_version: self.version.lock().unwrap().clone(),
                 };
                 let _ = stream.write_all(&control::encode(&hello).unwrap());
@@ -439,6 +464,8 @@ fn boot_to_ready(
             BootstrapEvent::State(BootstrapState::Connecting { .. }) => "connect",
             BootstrapEvent::State(BootstrapState::Ready(_)) => "ready",
             BootstrapEvent::State(BootstrapState::Failed(_)) => "failed",
+            BootstrapEvent::Reloading(_) => "reloading",
+            BootstrapEvent::Reconnected => "reconnected",
             BootstrapEvent::RelaunchRequired(_) => "relaunch",
             BootstrapEvent::Detach(_) => "detach",
         })
@@ -517,29 +544,205 @@ fn a_daemon_that_dies_on_start_fails_with_its_stderr_tail() {
     assert_eq!(failure.stderr_tail, ["error: config.yaml line 3: bad key"]);
 }
 
-#[test]
-fn a_reexec_push_requires_a_relaunch_and_blocks_commands() {
-    let sandbox = Sandbox::new("reexec");
-    let (daemon, ready, rx) = boot_to_ready(&sandbox);
+/// A stand-in for the app's own executable under the sandbox, which the
+/// handle checks the app on disk against instead of the test binary.
+fn fake_app(sandbox: &Sandbox, ready: &super::bootstrap::Ready) -> PathBuf {
+    let app = sandbox.home.join("shelbi-desktop");
+    std::fs::write(&app, "build one").unwrap();
+    ready.control.set_app_image(AppImage::capture(&app));
+    app
+}
+
+/// Install another build of the fake app the way an installer does: written
+/// beside it, renamed over it. Same size, same version string.
+fn replace_app(app: &Path) {
+    let next = app.with_extension("new");
+    std::fs::write(&next, "build two").unwrap();
+    std::fs::rename(&next, app).unwrap();
+}
+
+/// Boot, register the fake app, and send `shelbi reload`'s push: the app
+/// reports a reload (never an update) and holds commands.
+fn boot_and_reload(
+    sandbox: &Sandbox,
+) -> (
+    TestDaemon,
+    super::bootstrap::Ready,
+    async_channel::Receiver<BootstrapEvent>,
+    PathBuf,
+) {
+    let (daemon, ready, rx) = boot_to_ready(sandbox);
+    let app = fake_app(sandbox, &ready);
     wait_for("the watch to subscribe", Duration::from_secs(10), || {
         daemon.has_subscriber()
     });
-
-    daemon.push_reexec("client 0.10.0 is out of date (daemon 0.10.1)");
+    daemon.push_reexec("shelbi reload");
     let events = events_until(&rx, Duration::from_secs(10), |e| {
-        matches!(e, BootstrapEvent::RelaunchRequired(_))
+        matches!(e, BootstrapEvent::Reloading(_) | BootstrapEvent::RelaunchRequired(_))
     });
-    let Some(BootstrapEvent::RelaunchRequired(notice)) = events.last() else {
-        unreachable!()
+    let Some(BootstrapEvent::Reloading(status)) = events.last() else {
+        panic!("expected a reload, got {events:?}")
     };
-    assert_eq!(
-        notice.reason,
-        "client 0.10.0 is out of date (daemon 0.10.1)"
-    );
+    assert_eq!(status.reason, "shelbi reload");
+    assert!(ready.control.relaunch_required().is_none());
+    assert!(matches!(
+        ready.control.connect(),
+        Err(ControlError::Reloading(_))
+    ));
+    (daemon, ready, rx, app)
+}
+
+/// Wait for the reload to end, either way.
+fn reload_outcome(rx: &async_channel::Receiver<BootstrapEvent>) -> BootstrapEvent {
+    let events = events_until(rx, Duration::from_secs(15), |e| {
+        matches!(e, BootstrapEvent::Reconnected | BootstrapEvent::RelaunchRequired(_))
+    });
+    events.into_iter().last().unwrap()
+}
+
+#[test]
+fn a_same_build_reload_reconnects_without_a_relaunch() {
+    let sandbox = Sandbox::new("reload");
+    let (daemon, ready, rx, _app) = boot_and_reload(&sandbox);
+
+    // The hub restarts on the same build.
+    daemon.go_down();
+    std::thread::sleep(Duration::from_millis(600));
+    daemon.come_back_as(APP_VERSION, CONTROL_PROTOCOL_VERSION);
+
+    let outcome = reload_outcome(&rx);
+    assert!(matches!(outcome, BootstrapEvent::Reconnected), "{outcome:?}");
+    assert!(ready.control.relaunch_required().is_none());
+    assert!(ready.control.reloading().is_none());
+    // Commands reach the daemon again, and the watch is subscribed to the
+    // new one (so the next reload or detach still reaches the app).
+    assert!(ready.control.connect().is_ok());
+    wait_for("the watch to resubscribe", Duration::from_secs(10), || {
+        daemon.has_subscriber()
+    });
+
+    // A second reload goes the same way.
+    daemon.push_reexec("shelbi reload");
+    let events = events_until(&rx, Duration::from_secs(10), |e| {
+        matches!(e, BootstrapEvent::Reloading(_) | BootstrapEvent::RelaunchRequired(_))
+    });
+    assert!(matches!(events.last(), Some(BootstrapEvent::Reloading(_))), "{events:?}");
+    daemon.go_down();
+    daemon.come_back_as(APP_VERSION, CONTROL_PROTOCOL_VERSION);
+    let outcome = reload_outcome(&rx);
+    assert!(matches!(outcome, BootstrapEvent::Reconnected), "{outcome:?}");
+    assert!(ready.control.connect().is_ok());
+}
+
+#[test]
+fn a_reload_whose_hub_stays_up_reconnects_to_it() {
+    // The reload's restart was refused: the daemon that pushed it is the one
+    // to keep working with, once the settle wait is over.
+    let sandbox = Sandbox::new("reload-stay");
+    let (_daemon, ready, rx, _app) = boot_and_reload(&sandbox);
+    let outcome = reload_outcome(&rx);
+    assert!(matches!(outcome, BootstrapEvent::Reconnected), "{outcome:?}");
+    assert!(ready.control.connect().is_ok());
+}
+
+#[test]
+fn a_reload_onto_a_new_build_of_the_app_requires_a_relaunch() {
+    let sandbox = Sandbox::new("reload-app");
+    let (daemon, ready, rx, app) = boot_and_reload(&sandbox);
+
+    // Same version everywhere; only the app on disk is another build.
+    replace_app(&app);
+    daemon.go_down();
+    daemon.come_back_as(APP_VERSION, CONTROL_PROTOCOL_VERSION);
+
+    let BootstrapEvent::RelaunchRequired(notice) = reload_outcome(&rx) else {
+        panic!("expected a relaunch")
+    };
+    assert_eq!(notice.kind, RelaunchKind::AppReplaced);
     assert!(matches!(
         ready.control.connect(),
         Err(ControlError::RelaunchRequired(_))
     ));
+}
+
+#[test]
+fn a_reload_push_after_the_app_was_replaced_requires_a_relaunch_at_once() {
+    let sandbox = Sandbox::new("reload-app-now");
+    let (daemon, ready, rx) = boot_to_ready(&sandbox);
+    let app = fake_app(&sandbox, &ready);
+    wait_for("the watch to subscribe", Duration::from_secs(10), || {
+        daemon.has_subscriber()
+    });
+    replace_app(&app);
+    daemon.push_reexec("shelbi reload");
+    let BootstrapEvent::RelaunchRequired(notice) = reload_outcome(&rx) else {
+        panic!("expected a relaunch")
+    };
+    assert_eq!(notice.kind, RelaunchKind::AppReplaced);
+}
+
+#[test]
+fn a_reload_onto_a_new_version_requires_a_relaunch_and_blocks_commands() {
+    let sandbox = Sandbox::new("reload-ver");
+    let (daemon, ready, rx, _app) = boot_and_reload(&sandbox);
+    daemon.go_down();
+    daemon.come_back_as("99.0.0", CONTROL_PROTOCOL_VERSION);
+
+    let BootstrapEvent::RelaunchRequired(notice) = reload_outcome(&rx) else {
+        panic!("expected a relaunch")
+    };
+    assert_eq!(notice.kind, RelaunchKind::Updated);
+    assert_eq!(notice.daemon_version.as_deref(), Some("99.0.0"));
+    assert!(matches!(
+        ready.control.connect(),
+        Err(ControlError::RelaunchRequired(_))
+    ));
+}
+
+#[test]
+fn a_reload_onto_an_incompatible_hub_requires_a_relaunch() {
+    // A same-version rebuild of the CLI that changed the control protocol.
+    let sandbox = Sandbox::new("reload-proto");
+    let (daemon, ready, rx, _app) = boot_and_reload(&sandbox);
+    daemon.go_down();
+    daemon.come_back_as(APP_VERSION, CONTROL_PROTOCOL_VERSION + 1);
+
+    let BootstrapEvent::RelaunchRequired(notice) = reload_outcome(&rx) else {
+        panic!("expected a relaunch")
+    };
+    assert_eq!(notice.kind, RelaunchKind::Incompatible);
+    assert!(notice.reason.contains("control protocol"), "{}", notice.reason);
+    assert!(matches!(
+        ready.control.connect(),
+        Err(ControlError::RelaunchRequired(_))
+    ));
+}
+
+#[test]
+fn a_reload_whose_hub_stays_down_says_so_and_not_that_shelbi_was_updated() {
+    let sandbox = Sandbox::new("reload-down");
+    let (daemon, ready, _rx, _app) = boot_and_reload(&sandbox);
+    daemon.go_down();
+    wait_for("a failed reconnect", Duration::from_secs(10), || {
+        ready
+            .control
+            .reloading()
+            .is_some_and(|status| status.attempts > 0 && status.last_error.is_some())
+    });
+    // Still a reload in progress, with the reconnect's real error: no
+    // relaunch, and commands are held as reloading.
+    assert!(ready.control.relaunch_required().is_none());
+    assert!(matches!(
+        ready.control.connect(),
+        Err(ControlError::Reloading(_))
+    ));
+    // When the hub does come back, the app carries on.
+    daemon.come_back_as(APP_VERSION, CONTROL_PROTOCOL_VERSION);
+    wait_for("the reconnect", Duration::from_secs(10), || {
+        ready.control.reloading().is_none()
+    });
+    assert!(ready.control.relaunch_required().is_none());
+    assert!(ready.control.connect().is_ok());
 }
 
 #[test]
