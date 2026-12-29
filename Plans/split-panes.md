@@ -390,6 +390,7 @@ The session answers a new **`cwd` request**: capability `cwd`, ext frames `0x8c`
 1. **The last OSC 7** the program printed (`file://host/path`), if its host is this machine (or empty). Many shells and prompts emit it, and it is the freshest answer. OSC 7 from inside an `ssh` session names the other host, so it is ignored. The session's `vt` tokenizer already yields `Token::Osc` (`responder.rs:165`), so this is a small hook there, not an emulator change.
 2. **The foreground process group's cwd**: `tcgetpgrp` on the PTY master, then that leader's cwd. That is `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS and `/proc/<pid>/cwd` on Linux. This is tmux's `pane_current_path` rule. It follows `cd` in any shell, and the directory of `vim` running in a subdirectory.
 3. **The spawn `cwd`** from `meta.json`, which is also the answer from a session too old to have the capability.
+The same foreground lookup also names the program in front of a shell (`shell-app-titles`, desktop only). The session pushes it (capability `event-foreground`, ext frame `0x8f`) on attach and on each change, resolved on the machine the shell runs on. A shell pane's header shows the program's name and icon, and a shell tab shows its focused pane's, unless the user named the tab. With no program in front, or when the session can't tell (Windows, an older Shelbi there), both show the shell as before. The details are in `desktop/docs/status/shell-app-titles.md`.
 
 ## 5. Mouse and focus
 
