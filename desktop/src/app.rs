@@ -7484,6 +7484,12 @@ impl ShelbiWindow {
             DocsEvent::Back => this.leave_docs(window, cx),
             DocsEvent::Collapse => this.toggle_sidebar(cx),
             DocsEvent::Remember => this.remember_view_state(cx),
+            DocsEvent::ToContent => {
+                this.focus_main_pane();
+                this.client.focus_main();
+                this.docs_column_over = None;
+                cx.notify();
+            }
         });
         self._view_subscriptions.push(sub);
         self.docs = Some(docs.clone());

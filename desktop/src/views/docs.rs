@@ -32,12 +32,13 @@
 //!
 //! Opening the Documentation puts the keyboard in Search
 //! ([`DocsView::focus_search`]), which walks the tree too: ↑ ↓ move the
-//! selection, Return opens it (or opens and closes a folder; it never
-//! renames), ← → close and open folders while Search is empty, Esc clears
-//! the text, then goes back, F2 renames and ⇧⌘N makes a folder. Every other
-//! key edits the text, so nothing typed there deletes a document. Coming
-//! back to a Documentation that was showing gives the keyboard to whichever
-//! part had it ([`DocsView::take_keys`]).
+//! selection, Return opens it and goes to it in the content pane (on the
+//! document already open it does nothing more, and it never renames) or
+//! opens and closes a folder, ← → close and open folders while Search is
+//! empty, Esc clears the text, then goes back, F2 renames and ⇧⌘N makes a
+//! folder. Every other key edits the text, so nothing typed there deletes a
+//! document. Coming back to a Documentation that was showing gives the
+//! keyboard to whichever part had it ([`DocsView::take_keys`]).
 //!
 //! The focus keys step between the column and the content pane. Ctrl+L goes
 //! to the open document, or to the pane itself while none shows
@@ -148,6 +149,9 @@ pub enum DocsEvent {
     Collapse,
     /// The open folders or the open document changed: worth remembering.
     Remember,
+    /// Return in Search gave the content pane the keyboard: the main pane
+    /// has the window's focus now, whichever pane had it.
+    ToContent,
 }
 
 /// What the context menu is about, and which list it shows.
@@ -1132,6 +1136,18 @@ impl DocsView {
         cx.notify();
     }
 
+    /// Return in Search: [`Self::activate`], and a document it opens gets
+    /// the keyboard. On a folder, the document already open or no match, the
+    /// keyboard stays in Search.
+    fn activate_from_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opens = self.tree.selected_row().is_some_and(|r| !r.is_folder() && self.open.as_deref() != Some(r.path.as_str()));
+        self.activate(window, cx);
+        if opens {
+            self.focus_content(window, cx);
+            cx.emit(DocsEvent::ToContent);
+        }
+    }
+
     /// Show the document at `path` in the main area.
     pub fn open_doc(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Picking a document leaves the inspector.
@@ -1944,10 +1960,9 @@ impl DocsView {
                         this.key(TreeKey::Escape, window, cx);
                         cx.stop_propagation();
                     }))
-                    // Opens or folds, never renames as the tree's Enter can,
-                    // and the keyboard stays.
+                    // Opens or folds, never renames as the tree's Enter can.
                     .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                        this.activate(window, cx);
+                        this.activate_from_search(window, cx);
                         cx.stop_propagation();
                     }))
                     .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
@@ -3377,20 +3392,32 @@ pub(crate) mod tests {
         t.search();
         t.keys("enter");
         assert_eq!(t.titles(), ["Plans", "Research", "Read me"]);
+        assert!(t.in_search(), "a folder leaves the keyboard there");
         t.keys("enter down down enter");
         assert_eq!(t.open_path().as_deref(), Some("Plans/awareness-v2.md"));
-        // On the document already open too.
+        assert_eq!(t.read(|v| v.keys()), DocsKeys::Document);
+        assert!(!t.in_search(), "the document it opened has the keyboard");
+        // On the document already open the keyboard stays.
+        t.search();
         t.keys("enter");
         assert_eq!(t.read(|v| v.renaming().map(str::to_string)), None);
         assert!(t.in_search());
         t.keys("down");
         assert_eq!(t.selected().as_deref(), Some("Plans/opencode-integration.md"));
+        // With no match there is nothing to open.
+        t.cx.simulate_input("zzz");
+        t.keys("enter");
+        assert_eq!(t.open_path().as_deref(), Some("Plans/awareness-v2.md"));
+        assert!(t.in_search());
+        t.keys("escape");
         // Typed, then Return: the match, under its closed folder.
         t.cx.simulate_input("old");
         t.keys("enter");
         assert_eq!(t.open_path().as_deref(), Some("Plans/Archive/old.md"));
+        assert!(!t.in_search());
         // A folder folds under the text too.
         assert_eq!(t.searched(), "old");
+        t.search();
         t.keys("up enter");
         assert_eq!(t.titles(), ["Plans", "Archive"]);
         t.keys("enter");
@@ -3478,9 +3505,10 @@ pub(crate) mod tests {
         t.search();
         t.cx.update(|window, _| window.activate_window());
         t.keys("down down enter");
-        t.draw();
+        t.search();
         t.keys("f2");
         t.draw();
+        assert!(t.read(|v| v.renaming().is_some()));
         t.click("docs-doc-column");
         t.draw();
         assert_eq!(t.read(|v| v.renaming().map(str::to_string)), None);
