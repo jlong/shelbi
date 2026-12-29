@@ -30,6 +30,9 @@
 //! fits beside the name. [`fading_text`] is a line that fades out before
 //! what is drawn over its end (a tab's name under its ⌘N).
 //!
+//! [`pane_icon`] is what a pane's header and a shell's tab lead with: a
+//! Heroicon, or the mark of the program in front of a shell.
+//!
 //! [`clocked_animation`] is gpui's one-shot animation on the executor's clock,
 //! for a motion a test has to stop at an exact point.
 //!
@@ -55,6 +58,7 @@ pub mod fading_text;
 pub mod fitted_label;
 pub mod middle_truncate;
 pub mod option_list;
+pub mod pane_icon;
 pub mod placed;
 pub mod progress_bar;
 pub mod rotated_text;

@@ -39,14 +39,17 @@ use gpui::{
 };
 use shelbi_app::orchestrator_switch::agent_title;
 use shelbi_app::panes::launch::{describe, program_label, spoken, SpokenState};
+use shelbi_app::panes::program::Program;
 use shelbi_app::panes::{Axis, LaunchKind, PaneContent, PaneId, PaneModel, Rect};
+use shelbi_app::view::SidebarModel;
 
 use super::drag::DIMMED;
 use super::header::{PaneFrame, PaneHeader, PaneMenu, PaneSpot};
 use super::set::PaneSet;
 use super::{PaneHome, CANT_ATTACH_TEXT, CHOOSING_TEXT, NEW_PANE, REATTACHING_TEXT};
-use crate::app::ShelbiWindow;
+use crate::app::{job_pills, ShelbiWindow};
 use crate::assets::icons;
+use crate::elements::pane_icon::PaneIcon;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::card::{self, Rounded};
 use crate::theme::motion::{self, SharedTrack};
@@ -56,7 +59,8 @@ use crate::theme::{Hue, Theme};
 
 /// `main` and the tab's other panes, laid out, each on its own of
 /// `surfaces` and telling `track` where it is, the one being dragged
-/// (`lifted`) dimmed. `main` is the main pane's view
+/// (`lifted`) dimmed. `model` is the project's sidebar, for the jobs running in
+/// each. `main` is the main pane's view
 /// (the body the main area always drew); a tab of one pane returns it as it
 /// is.
 #[allow(clippy::too_many_arguments)]
@@ -64,6 +68,7 @@ pub fn render(
     set: &PaneSet,
     at: &PaneHome,
     main: AnyElement,
+    model: &SidebarModel,
     surfaces: &Surfaces,
     menu: &PaneMenu,
     track: &SharedTrack,
@@ -75,7 +80,7 @@ pub fn render(
         return main;
     }
     let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, at, surfaces.app(), cx));
-    let panes = render_panes(set, at, main, surfaces, menu, track, lifted, now, cx);
+    let panes = render_panes(set, at, main, model, surfaces, menu, track, lifted, now, cx);
     match band {
         // The band sits over the split area, which is measured under it.
         Some(band) => div()
@@ -128,6 +133,7 @@ fn render_panes(
     set: &PaneSet,
     at: &PaneHome,
     main: AnyElement,
+    model: &SidebarModel,
     surfaces: &Surfaces,
     menu: &PaneMenu,
     track: &SharedTrack,
@@ -171,7 +177,7 @@ fn render_panes(
     if solved.squeezed {
         // Too small for the layout: the focused pane alone, and the band.
         let focused = set.layout.focused().clone();
-        let pane = pane_element(set, &at, &focused, &mut main, true, surfaces, menu, track, lifted, now, cx);
+        let pane = pane_element(set, &at, &focused, &mut main, true, model, surfaces, menu, track, lifted, now, cx);
         let theme = surfaces.app();
         let band = lone_band(theme)
             .debug_selector(|| "pane-squeezed".into())
@@ -187,7 +193,7 @@ fn render_panes(
     let focused = set.layout.focused().clone();
     let mut children: Vec<AnyElement> = Vec::new();
     for (id, rect) in &solved.panes {
-        let pane = pane_element(set, &at, id, &mut main, *id == focused, surfaces, menu, track, lifted, now, cx);
+        let pane = pane_element(set, &at, id, &mut main, *id == focused, model, surfaces, menu, track, lifted, now, cx);
         children.push(place(*rect).child(pane).into_any_element());
     }
     let dragging = set.drag.as_ref().map(|d| d.path.clone());
@@ -256,6 +262,7 @@ fn pane_element(
     id: &PaneId,
     main: &mut Option<AnyElement>,
     focused: bool,
+    sidebar: &SidebarModel,
     surfaces: &Surfaces,
     menu: &PaneMenu,
     track: &SharedTrack,
@@ -269,7 +276,7 @@ fn pane_element(
     let model = PaneModel { focused_is_session: content.is_some_and(PaneContent::is_session), ..set.layout.pane_model() };
     let frame = PaneFrame::new(spot, surfaces.header_line(&key, focused), Some(model), menu, cx.entity().downgrade());
     let content = surface::on_pane(&surfaces.pane(&key, focused), frame, cx, |theme, cx| {
-        pane_content(set, at, id, main, focused, theme, now, cx)
+        pane_content(set, at, id, main, focused, sidebar, theme, now, cx)
     });
     div()
         .relative()
@@ -290,6 +297,7 @@ fn pane_content(
     id: &PaneId,
     main: &mut Option<AnyElement>,
     focused: bool,
+    sidebar: &SidebarModel,
     theme: &Theme,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
@@ -302,7 +310,9 @@ fn pane_content(
         zoomed: set.layout.zoomed() == Some(id),
         ended: set.sessions.get(id).is_some_and(|s| s.ended.is_some()),
     };
-    let label = SharedString::from(set.layout.pane(id).map(|c| spoken(c, &home, state)).unwrap_or_default());
+    let program = set.program(id, cx);
+    let running = program.as_ref().map(|p| p.name.as_str());
+    let label = SharedString::from(set.layout.pane(id).map(|c| spoken(c, running, &home, state)).unwrap_or_default());
     let frame = |name: &str| {
         let selector = format!("{name}-{key}");
         div()
@@ -371,7 +381,7 @@ fn pane_content(
                 .into_any_element()
         }
         Some(PaneContent::Session(launch)) => {
-            let header = session_header(&launch.kind).render(theme, cx);
+            let header = session_header(&launch.kind, program).render(theme, cx);
             let Some(session) = set.sessions.get(id) else {
                 // A restored pane whose session is being looked for.
                 let looking = set.restoring.contains(id);
@@ -452,20 +462,47 @@ fn pane_content(
             if let Some(focus) = card_focus {
                 under = under.on_mouse_down(MouseButton::Left, cx.listener(focus));
             }
-            frame("pane").child(header).child(under.child(shows).children(cover)).children(edge).into_any_element()
+            // The jobs started in it, under its program and clear of the
+            // cover: a first click on one opens it. A press on their row
+            // focuses the pane as well. A shell tab's pane has no project's
+            // jobs.
+            let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, theme, cx)).map(|row| {
+                let (at, id) = (at.clone(), id.clone());
+                row.when(!focused, |d| {
+                    d.on_mouse_down(MouseButton::Left, cx.listener(move |w, _, window, cx| w.pane_clicked(&at, &id, window, cx)))
+                })
+            });
+            frame("pane")
+                .child(header)
+                .child(under.child(shows).children(cover))
+                .children(jobs)
+                .children(edge)
+                .into_any_element()
         }
         None => div().into_any_element(),
     }
 }
 
-/// A session pane's header: a shell's icon and name; an editor's the same way;
-/// an agent, whose provider nothing here switches, as a plain heading.
-fn session_header(kind: &LaunchKind) -> PaneHeader {
+/// A session pane's header: a shell's icon and name, or those of the `program`
+/// in front of it; an editor's icon and name; an agent, whose provider nothing
+/// here switches, as a plain heading.
+pub(super) fn session_header(kind: &LaunchKind, program: Option<Program>) -> PaneHeader {
+    match (kind, program) {
+        (LaunchKind::Shell | LaunchKind::WorkspaceShell(_), Some(program)) => {
+            PaneHeader::new(PaneIcon::of(program.glyph, icons::COMMAND_LINE), program.name)
+        }
+        (LaunchKind::Shell | LaunchKind::WorkspaceShell(_), None) => PaneHeader::new(icons::COMMAND_LINE, session_name(kind)),
+        (LaunchKind::Editor, _) => PaneHeader::new(icons::PENCIL_SQUARE, session_name(kind)),
+        (LaunchKind::Runner(_) | LaunchKind::Agent(_), _) => PaneHeader::plain(session_name(kind)),
+    }
+}
+
+/// What the header of a session pane running `kind` calls it, with no program
+/// in front of a shell.
+pub fn session_name(kind: &LaunchKind) -> String {
     match kind {
-        LaunchKind::Shell | LaunchKind::WorkspaceShell(_) => PaneHeader::new(icons::COMMAND_LINE, program_label(kind)),
-        LaunchKind::Editor => PaneHeader::new(icons::PENCIL_SQUARE, program_label(kind)),
-        LaunchKind::Runner(_) => PaneHeader::plain(program_label(kind)),
-        LaunchKind::Agent(agent) => PaneHeader::plain(agent_title(agent)),
+        LaunchKind::Agent(agent) => agent_title(agent).to_string(),
+        _ => program_label(kind),
     }
 }
 

@@ -33,6 +33,9 @@ pub(crate) struct NameEdit {
     id: String,
     place: NamePlace,
     input: Entity<InputState>,
+    /// The name it opened with. The tab's own can change under it (a program
+    /// starts in its shell), which isn't the user's doing.
+    was: String,
     /// What had the keyboard before it.
     before: Option<FocusHandle>,
     _sub: Subscription,
@@ -97,7 +100,7 @@ impl ShelbiWindow {
         let name = self.tab_label(id, cx);
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |s, cx| {
-            s.set_value(name, window, cx);
+            s.set_value(name.clone(), window, cx);
             s.select_all(window, cx);
         });
         let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -109,6 +112,7 @@ impl ShelbiWindow {
             id: id.to_string(),
             place,
             input,
+            was: name,
             before,
             _sub: sub,
         });
@@ -122,7 +126,7 @@ impl ShelbiWindow {
         };
         if self.tabs.contains(&edit.id) {
             let typed = edit.input.read(cx).value().to_string();
-            if let Some(name) = properties::renamed(&typed, &self.tab_label(&edit.id, cx)) {
+            if let Some(name) = properties::renamed(&typed, &edit.was) {
                 self.rename_tab(&edit.id, name, window, cx);
             }
         }

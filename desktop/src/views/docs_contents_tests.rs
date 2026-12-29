@@ -227,6 +227,34 @@ impl T {
     }
 }
 
+/// With find open, an entry's heading comes to the top under the find field,
+/// from above and from below, and not to where find's match is.
+#[gpui::test]
+fn an_entry_goes_under_an_open_find_field(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, hub());
+    t.show_doc(LONG);
+    let editor = t.the_editor();
+    t.cx.update(|window, cx| editor.update(cx, |e, cx| e.focus_at(false, window, cx)));
+    t.draw();
+    t.keys(&crate::keys::test_keys::text_spec("super-f"));
+    t.draw();
+    t.cx.simulate_input("Words");
+    t.draw();
+    let status = |t: &T| editor.read_with(&t.cx, |e, _| e.find_status());
+    assert_eq!(status(&t).as_deref(), Some("1 of 1"));
+
+    let text = document(8);
+    for n in [5, 2] {
+        t.click(&format!("docs-contents-entry-{}", n - 1));
+        let caret = t.caret_under_top();
+        let field = (t.bounds("doc-find").expect("still open").bottom() - t.bounds("docs-doc-body").unwrap().top()).as_f32();
+        assert!((field..field + 60.0).contains(&caret), "Part {n} is right under the field: {caret}, {field}");
+        assert_eq!(editor.read_with(&t.cx, |e, _| e.model.head()), text.find(&format!("Part {n}\n")).unwrap());
+        assert_eq!(status(&t).as_deref(), Some("1 of 1"));
+    }
+    assert!(t.writes_nothing());
+}
+
 /// Two headings that say the same are two places.
 #[gpui::test]
 fn the_second_of_two_equal_headings_is_its_own_entry(cx: &mut TestAppContext) {

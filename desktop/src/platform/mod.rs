@@ -26,6 +26,7 @@
 //! live where that subtask puts them; the app bundle is `scripts/bundle.sh`.
 
 pub mod app_icons;
+pub mod app_image;
 pub mod blur;
 pub mod bootstrap;
 pub mod control;

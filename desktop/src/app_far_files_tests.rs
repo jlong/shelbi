@@ -420,3 +420,53 @@ fn a_far_documents_images_are_copied_here(cx: &mut TestAppContext) {
         cx.update(|cx| matches!(crate::far_files::as_copied(ImageSource::Far(file.clone()), cx), ImageSource::File(_)))
     });
 }
+
+#[gpui::test]
+fn a_relative_link_in_a_far_document_opens_its_target_from_there(cx: &mut TestAppContext) {
+    use crate::views::docs::tests::{ask_of, FakeHub};
+    setup(cx);
+    cx.update(|cx| cx.set_global(TerminalSettings::default()));
+    let far = FarHost::new("ffrel");
+    let text = "# Auth\n\nSee [Setup](../Guides/setup.md) and [Gone](Gone%20doc.md).\n";
+    let mut hub = FakeHub::sample();
+    hub.entries.insert("Guides".into(), (true, "Guides".into(), String::new()));
+    hub.entries.insert("Plans/auth.md".into(), (false, "Auth".into(), text.into()));
+    hub.entries.insert("Guides/setup.md".into(), (false, "Setup".into(), "# Setup\n".into()));
+    let ports = crate::views::docs::DocsPorts {
+        ask: ask_of(&Arc::new(Mutex::new(hub))),
+        store: shelbi_app::settings::store::Disk::store(PROJECT),
+    };
+    cx.update(|cx| cx.set_global(ports));
+
+    let handle = open(cx, &far);
+    super::remote_tests::update(cx, handle, |w, window, cx| w.perform(HostCall::ShowView(View::Docs), window, cx));
+    super::remote_tests::update(cx, handle, |w, window, cx| {
+        w.docs.clone().unwrap().update(cx, |d, cx| d.open_doc("Plans/auth.md", window, cx))
+    });
+    let docs = read(cx, handle, |w, _| w.docs.clone().unwrap());
+    let open_path = |cx: &mut TestAppContext| docs.read_with(cx, |d, _| d.open_path().map(str::to_string));
+    let mods = if crate::keys::MAC { gpui::Modifiers::command() } else { gpui::Modifiers::control() };
+    let click = |cx: &mut TestAppContext, link: &str| {
+        let editor = docs.read_with(cx, |d, _| d.doc_editor()).expect("the editor shows");
+        let src = text.find(link).unwrap() + 2;
+        settle(cx, "the document painted", |cx| {
+            draw(cx, handle);
+            editor.read_with(cx, |e, _| e.point_of(src)).is_some()
+        });
+        let at = editor.read_with(cx, |e, _| e.point_of(src)).unwrap();
+        gpui::VisualTestContext::from_window(handle.into(), cx).simulate_click(at, mods);
+    };
+
+    // A missing one: the docs say so, and the document stays open.
+    click(cx, "[Gone]");
+    settle(cx, "the missing document's notice", |cx| {
+        docs.read_with(cx, |d, _| d.notice() == Some("There's no Plans/Gone doc.md in these docs."))
+    });
+    assert_eq!(open_path(cx).as_deref(), Some("Plans/auth.md"));
+    assert_eq!(cx.opened_url(), None);
+
+    // Up a folder: that project's document opens in its Documentation.
+    click(cx, "[Setup]");
+    settle(cx, "the linked document", |cx| open_path(cx).as_deref() == Some("Guides/setup.md"));
+    assert_eq!(read(cx, handle, |w, _| w.client.view().clone()), View::Docs);
+}

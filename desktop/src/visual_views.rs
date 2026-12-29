@@ -816,6 +816,7 @@ fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
         latest: "0.9.2".into(),
     };
     let relaunch = crate::platform::control::RelaunchNotice {
+        kind: crate::platform::control::RelaunchKind::Updated,
         app_version: "0.9.0".into(),
         daemon_version: Some("0.9.2".into()),
         reason: "The daemon was upgraded.".into(),
@@ -1173,7 +1174,8 @@ fn tab_hotkey_frames(cx: &mut VisualTestAppContext, out: &std::path::Path, expec
 /// selected one, a hovered one's `×`, a wide and a tall image cropped, a
 /// project with none, one with an icon for each mode, a working project with an
 /// icon and one without, and a shell. `SHELBI_VISUAL_ONLY=tab-icons` renders
-/// just these.
+/// just these. And `program-marks.png`: every program's mark at the size a pane's
+/// header and a tab draw it, beside the Heroicons there (`shell-app-titles`).
 fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) {
     use crate::project_icons;
     use crate::views::tab_bar::Tab;
@@ -1197,6 +1199,7 @@ fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) {
         ("busy", svg(square_box, square), None),
         ("round", svg(square_box, ring), None),
     ];
+    program_marks(cx, out);
     // Reduce Motion holds the working dots at their brightest.
     cx.update(|cx| cx.set_reduce_motion(true));
     let clearest = f32::from(*crate::theme::window::OPACITY_RANGE.start()) / 100.0;
@@ -1226,6 +1229,7 @@ fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) {
                 closing: false,
                 icon: project_icons::icon(&ProjectKey::local(name), theme.is_dark(), project_icons::TAB_SIDE, scale, cx),
                 shell: name == "shell",
+                program: None,
             };
             [
                 ("shelbi", "Shelbi"),
@@ -1249,6 +1253,45 @@ fn tab_icon_frames(cx: &mut VisualTestAppContext, out: &std::path::Path) {
         });
         wait(cx, window, Duration::from_millis(400), |_| false);
         save(cx, window, out, &format!("tab-icons{suffix}.png"));
+    }
+}
+
+/// Every program's mark as a pane's header and a tab have it, each beside its
+/// name, after the Heroicon a shell at its prompt has.
+fn program_marks(cx: &mut VisualTestAppContext, out: &std::path::Path) {
+    let (_, window) = open_sized(cx, size(px(760.0), px(520.0)), |cx| cx.new(|_| ProgramMarks));
+    wait(cx, window, Duration::from_millis(200), |_| false);
+    save(cx, window, out, "program-marks.png");
+}
+
+struct ProgramMarks;
+
+impl gpui::Render for ProgramMarks {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::assets::{icons, ICON_SIZE, ICON_SIZE_MENU};
+        use crate::elements::pane_icon::PaneIcon;
+        use crate::theme::style::{Type, Typography};
+        use gpui::{div, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let idle = (PaneIcon::Hero(icons::COMMAND_LINE), PaneIcon::Hero(icons::COMMAND_LINE_MENU), "Shell");
+        let programs = shelbi_app::panes::program::KNOWN.iter().filter_map(|k| {
+            let mark = PaneIcon::Program(k.glyph?);
+            Some((mark, mark, k.name.unwrap_or(k.executables[0])))
+        });
+        let cells = std::iter::once(idle).chain(programs).map(|(header, tab, name)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w(px(180.0))
+                .h(px(44.0))
+                .text_color(theme.text_loud)
+                .type_style(Type::BaseSemibold)
+                .child(header.draw(ICON_SIZE, theme.icon))
+                .child(tab.draw(ICON_SIZE_MENU, theme.gray))
+                .child(name)
+        });
+        div().size_full().p(px(16.0)).bg(theme.canvas).flex().flex_wrap().content_start().children(cells)
     }
 }
 
@@ -1288,6 +1331,7 @@ impl TabHotkeysView {
             closing: name == "quitting",
             icon: None,
             shell: name == "shell",
+                program: None,
         })
         .collect()
     }
@@ -1458,6 +1502,7 @@ impl gpui::Render for SwitcherView {
                 closing: false,
                 icon: None,
                 shell: false,
+                program: None,
             })
             .collect();
         let bar = tab_bar::render(

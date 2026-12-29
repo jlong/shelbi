@@ -372,6 +372,85 @@ pub fn link_path(url: &str) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+/// Where a link clicked in Markdown goes ([`link_target`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// A document in the project's docs, by its docs-relative path: it opens
+    /// in the Documentation (which says so when there's no such document).
+    Doc(String),
+    /// A URL with a scheme (`https:`, `mailto:`), or a bare `www.` one: the
+    /// system opens it.
+    External(String),
+    /// A path that leaves the docs (`../../x.md` from `Plans/a.md`, a
+    /// Windows drive path): opened nowhere.
+    Outside(String),
+}
+
+/// Where link `url`, clicked in document `from` (docs-relative; `None` for
+/// Markdown that isn't a document, such as a task body), goes.
+///
+/// A `docs:` (or legacy `wiki:`) link is its document, and any other URL
+/// with a scheme is [`LinkTarget::External`]. A path with no scheme is a
+/// document in the same docs: `setup.md` and `../Guides/setup.md` resolve
+/// against `from`'s folder (against the docs' root with no `from`), a
+/// leading `/` against the root. A `#section` or `?query` is dropped and
+/// percent-escapes (`%20`) are read. One that climbs out of the docs is
+/// [`LinkTarget::Outside`], so no link opens a file beside them. `None` is a
+/// link to nothing to open: `#section` alone (this document), or the root.
+pub fn link_target(url: &str, from: Option<&str>) -> Option<LinkTarget> {
+    let url = url.trim();
+    if let Some(path) = link_path(url) {
+        return Some(LinkTarget::Doc(path));
+    }
+    match scheme_len(url) {
+        // `C:\notes\x.md`, `C:/x.md`: a file on this machine, never a document.
+        Some(1) => return Some(LinkTarget::Outside(url.to_string())),
+        Some(_) => return Some(LinkTarget::External(url.to_string())),
+        None => {}
+    }
+    if url.starts_with("www.") {
+        return Some(LinkTarget::External(url.to_string()));
+    }
+    let raw = url.split(['#', '?']).next().unwrap_or("");
+    if raw.is_empty() {
+        // `#section`: this document.
+        return None;
+    }
+    let decoded = percent_decode(raw);
+    let (base, rel) = match decoded.strip_prefix('/') {
+        Some(rel) => ("", rel),
+        None => {
+            let folder = from.and_then(|f| f.trim_matches('/').rsplit_once('/')).map_or("", |(dir, _)| dir);
+            (folder, decoded.as_str())
+        }
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(rel.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Some(LinkTarget::Outside(url.to_string()));
+                }
+            }
+            // A name the docs' paths never hold: read as another machine's path.
+            p if p.contains(['\\', ':', '\0']) => return Some(LinkTarget::Outside(url.to_string())),
+            p => parts.push(p),
+        }
+    }
+    (!parts.is_empty()).then(|| LinkTarget::Doc(parts.join("/")))
+}
+
+/// The length of `url`'s scheme (`https` in `https://…`), if it starts with
+/// one: a letter, then letters, digits, `+`, `-` or `.`, then `:`.
+fn scheme_len(url: &str) -> Option<usize> {
+    let (scheme, _) = url.split_once(':')?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    (first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        .then_some(scheme.len())
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -536,6 +615,48 @@ mod tests {
         assert_eq!(link_path("wiki:"), None);
         assert_eq!(link_path("https://example.com/wiki:x"), None);
         assert_eq!(link_path("https://example.com/docs:x"), None);
+    }
+
+    #[test]
+    fn relative_links_resolve_against_the_documents_folder() {
+        let doc = |p: &str| Some(LinkTarget::Doc(p.to_string()));
+        let from = Some("Plans/auth.md");
+        // Up a folder, the same one, a folder down.
+        assert_eq!(link_target("../Guides/setup.md", from), doc("Guides/setup.md"));
+        assert_eq!(link_target("setup.md", from), doc("Plans/setup.md"));
+        assert_eq!(link_target("./setup.md", from), doc("Plans/setup.md"));
+        assert_eq!(link_target("Archive/old.md#goals", from), doc("Plans/Archive/old.md"));
+        // Escapes are read, a section or query dropped.
+        assert_eq!(link_target("My%20plan.md", from), doc("Plans/My plan.md"));
+        assert_eq!(link_target("../Guides/Set%20up.md?x=1", from), doc("Guides/Set up.md"));
+        // From the root, deeper, and with a leading `/` (the root).
+        assert_eq!(link_target("Guides/setup.md", Some("README.md")), doc("Guides/setup.md"));
+        assert_eq!(link_target("../../c.md", Some("A/B/C/d.md")), doc("A/c.md"));
+        assert_eq!(link_target("/Guides/setup.md", from), doc("Guides/setup.md"));
+        // Markdown that isn't a document (a task body): from the root.
+        assert_eq!(link_target("Plans/auth.md", None), doc("Plans/auth.md"));
+        // `docs:` links don't depend on where they're clicked.
+        assert_eq!(link_target("docs:Plans/foo.md", from), doc("Plans/foo.md"));
+    }
+
+    #[test]
+    fn links_out_of_the_docs_open_nothing_and_urls_open_outside() {
+        let outside = |u: &str| Some(LinkTarget::Outside(u.to_string()));
+        let from = Some("Plans/auth.md");
+        assert_eq!(link_target("../../etc/passwd", from), outside("../../etc/passwd"));
+        assert_eq!(link_target("../x.md", Some("README.md")), outside("../x.md"));
+        assert_eq!(link_target("..%2F..%2Fx.md", from), outside("..%2F..%2Fx.md"));
+        assert_eq!(link_target("/../x.md", from), outside("/../x.md"));
+        assert_eq!(link_target("C:\\notes\\x.md", from), outside("C:\\notes\\x.md"));
+        assert_eq!(link_target("..\\..\\x.md", from), outside("..\\..\\x.md"));
+        // URLs are the system's, as before.
+        let ext = |u: &str| Some(LinkTarget::External(u.to_string()));
+        assert_eq!(link_target("https://example.com/a.md", from), ext("https://example.com/a.md"));
+        assert_eq!(link_target("mailto:a@example.com", from), ext("mailto:a@example.com"));
+        assert_eq!(link_target("www.example.com", from), ext("www.example.com"));
+        // Nothing to open: this document's section, or the root.
+        assert_eq!(link_target("#goals", from), None);
+        assert_eq!(link_target("..", from), None);
     }
 
     #[test]

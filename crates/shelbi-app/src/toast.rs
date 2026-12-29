@@ -74,6 +74,12 @@ impl Toast {
             Toast::error(format!("Couldn't launch {editor_name}: {reason}"))
         }
     }
+
+    /// A link clicked in Markdown led out of the project's docs
+    /// (`../../x.md`, a drive path), so nothing was opened.
+    pub fn link_outside_docs(url: &str) -> Self {
+        Toast::error(format!("{url} is outside this project's docs, so it wasn't opened"))
+    }
 }
 
 /// `s` with its runs of whitespace (newlines included) collapsed to single
@@ -153,6 +159,13 @@ impl ToastSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_out_of_the_docs_says_it_wasnt_opened() {
+        let t = Toast::link_outside_docs("../../x.md");
+        assert_eq!(t.text, "../../x.md is outside this project's docs, so it wasn't opened");
+        assert_eq!(t.tone, ToastTone::Error);
+    }
 
     #[test]
     fn launching_names_the_editor_by_its_display_name() {

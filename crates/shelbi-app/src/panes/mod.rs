@@ -31,6 +31,8 @@
 //!   or keep its ended card.
 //! - [`command`]: [`PaneCommand`], the registry's pane commands (Split Right,
 //!   Close Pane, Focus Pane Left ...) with their ids, titles and gating.
+//! - [`program`]: what a shell pane and its tab call the program in front of
+//!   the shell, and the icon they give it.
 //! - [`focus_keys`]: where Ctrl+H, J, K and L send the keyboard
 //!   ([`focus_keys::step`]): a neighbor pane, the sidebar, nowhere, or on to
 //!   the program.
@@ -50,6 +52,7 @@ pub mod layout;
 pub mod remote;
 pub mod menu;
 pub mod pages;
+pub mod program;
 pub mod solve;
 pub mod store;
 

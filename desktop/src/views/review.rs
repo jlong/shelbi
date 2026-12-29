@@ -419,9 +419,12 @@ impl ReviewView {
                 cx.emit(ReviewEvent::Focused);
             }
             SessionViewEvent::Ended => this.shell_ended(cx),
-            // Only a split pane's view reports these (`OnDeath::Pane`), and a
-            // bell isn't the shell's to show.
-            SessionViewEvent::PaneEnded(_) | SessionViewEvent::PaneFailed(_) | SessionViewEvent::Bell => {}
+            // Only a split pane's view reports these (`OnDeath::Pane`), and
+            // neither a bell nor its program is the shell's to show.
+            SessionViewEvent::PaneEnded(_)
+            | SessionViewEvent::PaneFailed(_)
+            | SessionViewEvent::Bell
+            | SessionViewEvent::Program => {}
         });
         Self {
             project: project.to_string(),

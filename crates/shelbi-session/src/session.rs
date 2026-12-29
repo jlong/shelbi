@@ -379,6 +379,11 @@ impl Shared {
         self.live_dir.current()
     }
 
+    /// Whether the session is winding down.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.sizing.lock().unwrap().closed
+    }
+
     /// Update `meta.json`: set `name` and/or `task` (`Some("")` clears the task),
     /// leaving a `None` field unchanged. Best-effort write — a failure is logged
     /// and does not take down the session.
@@ -416,6 +421,7 @@ impl Shared {
         }
         ch.mark_attached(true);
         drop(gate);
+        ch.want_foreground_told();
     }
 
     /// Unsubscribe a client from the output stream, dropping its queued output.
@@ -811,6 +817,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     let reader_thread = spawn_reader_thread(shared.clone(), reader, raw_log);
     spawn_resize_debouncer(shared.clone());
     spawn_color_notifier(shared.clone());
+    crate::foreground::spawn_watcher(shared.clone());
     spawn_keepalive_thread(shared.clone());
     spawn_capture_thread(shared.clone(), child_pid);
 

@@ -158,6 +158,7 @@ impl Reader {
         let tab = |layout: SavedLayout| SavedShellTab {
             index: part(raw, "index").unwrap_or(at),
             label: part(raw, "label").unwrap_or_default(),
+            named: part(raw, "named"),
             set: set.clone(),
             cwds: cwds.iter().filter(|(id, _)| layout.panes.contains_key(*id)).map(|(id, d)| (id.clone(), d.clone())).collect(),
             layout,
