@@ -47,7 +47,7 @@ use gpui::{
 };
 
 use super::motion::{SharedTrack, SlideTrack};
-use super::{style, Theme};
+use super::{style, Sides, Theme};
 
 /// The leading column, among the regions the card slides between.
 pub const NAV: &str = "nav";
@@ -202,6 +202,61 @@ pub fn line(color: Hsla) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// A fill in its parent's shape, its corners `radius`: `sides.on` where the
+/// window's card is under it and `sides.off` elsewhere, cut where the card's
+/// edge is. For a fill that is the color of the surface it doesn't sit on
+/// (the selected row's chip), so each part of it changes as the card reaches
+/// it, with the surface around it. The parent's first child, so its content
+/// lands over it; the parent must be `relative` or `absolute`.
+///
+/// Each point of it is painted once, on glass too. The card's own corners are
+/// left out: they are at its region's corners, far from any row.
+pub fn split_fill(sides: Sides, radius: Pixels) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |all, _, window, cx| {
+            let radii = Corners::all(radius.min(all.size.width / 2.0).min(all.size.height / 2.0));
+            let card = bounds(window, cx).map(|card| all.intersect(&card)).filter(|on| !is_empty(on));
+            let mut paint = |part: Bounds<Pixels>, color: Hsla| {
+                window.with_content_mask(Some(ContentMask { bounds: part }), |window| {
+                    window.paint_quad(gpui::fill(all, color).corner_radii(radii));
+                });
+            };
+            match card {
+                Some(on) => {
+                    for off in apart(all, on) {
+                        paint(off, sides.off);
+                    }
+                    paint(on, sides.on);
+                }
+                None => paint(all, sides.off),
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn is_empty(b: &Bounds<Pixels>) -> bool {
+    b.size.width <= px(0.0) || b.size.height <= px(0.0)
+}
+
+/// What of `all` is outside `inner` (which is in it), as up to four
+/// rectangles: above and below it the whole width, beside it its height.
+fn apart(all: Bounds<Pixels>, inner: Bounds<Pixels>) -> impl Iterator<Item = Bounds<Pixels>> {
+    let from = |l: Pixels, t: Pixels, r: Pixels, b: Pixels| Bounds::from_corners(point(l, t), point(r, b));
+    [
+        from(all.left(), all.top(), all.right(), inner.top()),
+        from(all.left(), inner.bottom(), all.right(), all.bottom()),
+        from(all.left(), inner.top(), inner.left(), inner.bottom()),
+        from(inner.right(), inner.top(), all.right(), inner.bottom()),
+    ]
+    .into_iter()
+    .filter(|b| !is_empty(b))
 }
 
 /// How much of each region in `track` a card at `card` covers, 0 to 1.

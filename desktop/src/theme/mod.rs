@@ -101,6 +101,31 @@ pub struct Theme {
     /// The window's card is on its way somewhere, and shows through every
     /// region ([`Theme::nested`]).
     card_moving: bool,
+    /// While the window's card slides over the region: the fills that trade
+    /// colors with the surface they sit on, as the region has them off the
+    /// card and on it ([`Theme::chip_sides`]).
+    sides: Option<CardSides>,
+}
+
+/// A role as a region has it off the window's card and on it, while the card
+/// slides over the region: a fill painted with it is cut where the card's
+/// edge is ([`card::split_fill`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sides {
+    pub off: Hsla,
+    pub on: Hsla,
+}
+
+/// The roles a region's fills take from the surface on the other side of the
+/// card's edge: the selected row's chip (`nav_selected`) is the color of the
+/// surface it isn't on, and a badge on the chip is the chip's own
+/// (`sidebar`). Mixed, as every other role is, they would pass through the
+/// color of what is under them half way and come out the other side
+/// inverted, ahead of the card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CardSides {
+    nav_selected: Sides,
+    sidebar: Sides,
 }
 
 impl Deref for Theme {
@@ -208,6 +233,7 @@ impl Theme {
             place: b.place,
             toward: None,
             card_moving: false,
+            sides: None,
         }
     }
 
@@ -216,8 +242,12 @@ impl Theme {
     /// to the second. Every role is mixed, so what differs between the two
     /// changes as smoothly as the card moves. A terminal's own colors are the
     /// nearer theme's: mixing them would lay every row out again in every
-    /// frame, and what differs in them is slight.
+    /// frame, and what differs in them is slight. The fills that trade colors
+    /// with their surface keep both ends, to be cut at the card's edge
+    /// ([`Theme::chip_sides`]).
     pub fn between(away: &Theme, on: &Theme, t: f32) -> Theme {
+        let sides = |role: fn(&Palette<Hsla>) -> Hsla| Sides { off: role(&away.colors), on: role(&on.colors) };
+        let sides = CardSides { nav_selected: sides(|p| p.nav_selected), sidebar: sides(|p| p.sidebar) };
         let (near, far, t) = if t < 0.5 { (away, on, t) } else { (on, away, 1.0 - t) };
         let mix = |a: Hsla, b: Hsla| if a == b { a } else { motion::mix(a, b, t) };
         Theme {
@@ -225,6 +255,7 @@ impl Theme {
             terminal_ground: mix(near.terminal_ground, far.terminal_ground),
             toward: (t > 0.0).then_some((far.place, t)),
             card_moving: true,
+            sides: Some(sides),
             ..*near
         }
     }
@@ -233,6 +264,20 @@ impl Theme {
     /// this region.
     pub fn card_moving(&self) -> bool {
         self.card_moving
+    }
+
+    /// While the window's card slides over this region: the selected row's
+    /// chip (`nav_selected`) off the card and on it. The chip is the color of
+    /// the surface it doesn't sit on, so it is cut where the card's edge
+    /// crosses it rather than mixed. `None` at rest.
+    pub fn chip_sides(&self) -> Option<Sides> {
+        self.sides.filter(|_| self.card_moving).map(|s| s.nav_selected)
+    }
+
+    /// [`Theme::chip_sides`] for a fill on the chip in the region's `sidebar`
+    /// (a count badge on the selected row).
+    pub fn sidebar_sides(&self) -> Option<Sides> {
+        self.sides.filter(|_| self.card_moving).map(|s| s.sidebar)
     }
 
     /// What this theme was built from, at `contrast`, for `place`:
@@ -356,7 +401,9 @@ impl Theme {
             None => self.rebuilt(self.contrast, self.place),
             Some((far, t)) => Self::between(&self.rebuilt(self.contrast, self.place), &self.rebuilt(self.contrast, far), t),
         };
-        Self { card_moving: false, ..solid }
+        // It hides what is under it: no card shows through, so no fill of it
+        // is cut at the card's edge.
+        Self { card_moving: false, sides: None, ..solid }
     }
 
     /// The tint for the fill role `fill` laid on the fill role `base`

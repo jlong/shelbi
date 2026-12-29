@@ -1115,10 +1115,7 @@ fn render_nav_row<H: SidebarHost>(
     // The running jobs on Jobs & Reminders, in the section headers' badge.
     let badge = count.map(|n| {
         let label = label.clone();
-        count_badge(n, theme)
-            // The selected row's chip is the badge's own fill: on it the
-            // badge takes the sidebar's, so it keeps its shape.
-            .when(selected, |d| d.bg(theme.sidebar))
+        count_badge(n, selected, theme)
             .debug_selector(move || format!("sidebar-nav-count-{label}"))
             .into_any_element()
     });
@@ -1219,12 +1216,17 @@ fn selection_marker() -> impl IntoElement {
         .size_0()
 }
 
+/// The count badge's corners.
+const COUNT_BADGE_RADIUS: f32 = 4.0;
+
 /// The count badge: a section header's reviews, the Jobs & Reminders nav
 /// row's running jobs. 16pt tall, at least as wide, XSmall/Medium on the
-/// window's background (a selected nav row's chip, which is that color,
-/// swaps it for the sidebar's).
-fn count_badge(n: usize, theme: &Theme) -> Div {
-    div()
+/// window's background. On the selected nav row (`on_chip`) the chip is that
+/// color, so there it takes the sidebar's and keeps its shape, cut where the
+/// card's edge crosses it as the chip is ([`style::region_chip`]).
+fn count_badge(n: usize, on_chip: bool, theme: &Theme) -> Div {
+    let d = div()
+        .relative()
         .flex()
         .flex_none()
         .items_center()
@@ -1232,11 +1234,12 @@ fn count_badge(n: usize, theme: &Theme) -> Div {
         .h(px(16.0))
         .min_w(px(16.0))
         .px_1()
-        .rounded(px(4.0))
-        .bg(theme.background)
-        .type_style(Type::XSmallMedium)
-        .text_color(theme.foreground)
-        .child(n.to_string())
+        .rounded(px(COUNT_BADGE_RADIUS));
+    let d = match on_chip {
+        true => style::surface_fill(d, theme.sidebar_sides(), theme.sidebar, px(COUNT_BADGE_RADIUS)),
+        false => d.bg(theme.background),
+    };
+    d.type_style(Type::XSmallMedium).text_color(theme.foreground).child(n.to_string())
 }
 
 /// A section header: the label (Small/Medium, muted), the count badge, and
@@ -1270,7 +1273,7 @@ fn render_section_head<H: SidebarHost>(
                 .text_color(theme.muted)
                 .child(label),
         )
-        .children(head.count.map(|n| count_badge(n, theme)))
+        .children(head.count.map(|n| count_badge(n, false, theme)))
         .child(chevron)
         .on_click(cx.listener(move |this, _, window, cx| {
             this.sidebar_event(SidebarEvent::ToggleSection(section), window, cx)
@@ -1787,9 +1790,10 @@ fn render_zen_pill<H: SidebarHost>(
         .py_1()
         .rounded(px(ZEN_PILL_RADIUS))
         .overflow_hidden()
-        // The canvas on the sidebar, as the selected nav row's chip.
-        .bg(theme.nav_selected)
         .cursor_pointer();
+    // The canvas on the sidebar, as the selected nav row's chip, and cut at
+    // the card's edge as it is.
+    let d = style::surface_fill(d, theme.chip_sides(), theme.nav_selected, px(ZEN_PILL_RADIUS));
     fill_layer(d, id, px(ZEN_PILL_RADIUS), zen_fills(on, theme))
         .when(on, |d| d.child(div().debug_selector(|| "sidebar-zen-band".into()).absolute().size_0()))
         .child(
