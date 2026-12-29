@@ -312,6 +312,7 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
     // only paces the GitHub-backed watches; a restart re-seeds it and samples
     // them on the first tick.
     let mut awareness_state = crate::awareness::AwarenessTickState::default();
+    let mut simulator_state = crate::simulators::SimTickState::default();
 
     // The awareness system's (v2) board digest: where in `events.log` the last
     // scan for a transition / reminder / job / overdue line stopped. Only used
@@ -524,6 +525,10 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
                     chrono::Utc::now(),
                     &crate::awareness::LiveProbe { is_online: online_probe },
                 );
+
+                // Simulators: end the ones whose issue left its workspace (or
+                // review), and relaunch a host that died.
+                crate::simulators::tick(&project, &mut simulator_state);
 
                 // Awareness system (v2): the board digest the heartbeat used to
                 // carry on a timer, written once right after this tick's board

@@ -12,6 +12,9 @@
 //! sessions, and connecting live in [`shelbi-client`]; everything about
 //! *rendering* a session lives in [`shelbi-term`].
 //!
+//! [`sim`] is a protocol of its own, between a client and the process that runs
+//! one simulator.
+//!
 //! ## Compatibility policy
 //!
 //! A session keeps the binary it started with, so newer clients, relays, and
@@ -45,6 +48,7 @@ pub mod ext;
 pub mod frame;
 pub mod message;
 pub mod relay;
+pub mod sim;
 
 pub use error::ProtoError;
 pub use ext::{

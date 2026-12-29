@@ -1,0 +1,61 @@
+name: sim-ci
+
+# Build, lint, and test `shelbi-sim` (`sim/`, its own Cargo workspace): the
+# process that runs one simulator, and with it what the hub does with
+# simulators. The tests run the real processes over pretend devices, so they
+# need no Mac.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'sim/**'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'plugins/**'
+      - '.github/workflows/sim-ci.yml'
+  pull_request:
+    paths:
+      - 'sim/**'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'plugins/**'
+      - '.github/workflows/sim-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: sim-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sim:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: sim
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo clippy --version
+
+      - name: Cache sim/target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sim
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      # Each test has a Shelbi home of its own, and so do the hosts it runs.
+      - name: Check the tests left the Shelbi home alone
+        working-directory: .
+        run: scripts/ci/check-test-home.sh --verify

@@ -1,0 +1,456 @@
+//! The simulators running on this machine: `<shelbi home>/simulators/`.
+//!
+//! `simulators.json` is the store: one [`Simulator`] per device Shelbi runs,
+//! with who started it. It covers the machine, not a project, because devices
+//! and memory are shared by every project here. Each simulator also has a
+//! directory, `<id>/` ([`SimPaths`]), with its host's socket, lock and log.
+//!
+//! Three programs write it, each through [`update_simulators`]: whoever starts
+//! one (`shelbi_orchestrator::simulators`, which also ends them with their
+//! work), and the simulator's own `shelbi-sim` host, which says how the device
+//! is doing and takes the entry out once the device is let go.
+//!
+//! **An entry is a claim on its device.** It is written, under the lock, before
+//! anything is done to the device, and stays until the device is let go, so no
+//! two owners get the same one. Two fields say what may be done to a device
+//! afterwards, and nothing else does:
+//!
+//! - [`Simulator::made`]: Shelbi made this device, under exactly that name. Only
+//!   such a device is ever deleted.
+//! - [`Simulator::boot`]: Shelbi started the device, and this is what that run
+//!   of it looks like. A device Shelbi didn't make is shut down only while it is
+//!   still in that run.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use shelbi_core::platform::{self, LockKind};
+use shelbi_core::{Error, Result};
+
+use crate::awareness::JobStarter;
+use crate::{acquire_file_lock, atomic_write, ensure_dir, shelbi_home};
+
+/// The store. Unknown fields a newer Shelbi wrote are dropped, but an entry is
+/// never dropped for them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SimulatorStore {
+    /// The number of the last id given out. Ids aren't reused: a pane or an
+    /// agent holding `s3` must not find another device under it later.
+    #[serde(default)]
+    pub last_id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulators: Vec<Simulator>,
+}
+
+impl SimulatorStore {
+    pub fn get(&self, id: &str) -> Option<&Simulator> {
+        self.simulators.iter().find(|s| s.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Simulator> {
+        self.simulators.iter_mut().find(|s| s.id == id)
+    }
+
+    /// The simulators that hold a device, which is what a limit counts. One
+    /// that failed has let its device go.
+    pub fn holding(&self) -> impl Iterator<Item = &Simulator> {
+        self.simulators.iter().filter(|s| s.holds_device())
+    }
+
+    /// Whether some simulator holds the device `udid`.
+    pub fn claims(&self, udid: &str) -> bool {
+        self.holding().any(|s| s.device.udid == udid)
+    }
+}
+
+/// One simulator Shelbi runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Simulator {
+    /// `s1`, `s2`, ...
+    pub id: String,
+    /// The project it was started in, and ends with.
+    pub project: String,
+    /// The machine it runs on, by its name in the project.
+    pub machine: String,
+    pub platform: SimPlatform,
+    pub device: SimDevice,
+    /// The name Shelbi gave the device, when it made one instead of using one
+    /// that was there. Written before the device is made, so one whose making
+    /// was cut short is still found, by this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<String>,
+    /// The run of the device Shelbi started, as the tools identify it. `None`
+    /// until Shelbi has started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+    pub state: SimState,
+    /// Set when it is to end. Its host lets the device go and removes the entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
+    /// The worker that started it, as a job records it
+    /// ([`crate::awareness::Job::started_by`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<JobStarter>,
+    /// Set once its worker's issue was seen in review. Leaving review ends it,
+    /// whether the issue was accepted or sent back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_review: bool,
+    pub started_at: DateTime<Utc>,
+    /// When its host process was last launched, and how many times in a row it
+    /// has had to be launched again.
+    pub launched_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub relaunches: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Simulator {
+    /// Whether it holds a device: everything but a failed one, whose device
+    /// was let go when it failed.
+    pub fn holds_device(&self) -> bool {
+        !matches!(self.state, SimState::Failed { .. })
+    }
+
+    /// Its files.
+    pub fn paths(&self) -> Result<SimPaths> {
+        SimPaths::resolve(&self.id)
+    }
+}
+
+/// How a simulator is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimState {
+    Starting,
+    Running,
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimPlatform {
+    Ios,
+    Android,
+}
+
+impl SimPlatform {
+    pub fn label(self) -> &'static str {
+        match self {
+            SimPlatform::Ios => "iOS",
+            SimPlatform::Android => "Android",
+        }
+    }
+}
+
+/// A device: one the tools have, or (with no [`udid`](Self::udid)) one to make.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimDevice {
+    /// The tools' own id for it. Empty until a device to be made is made.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub udid: String,
+    /// `iPhone 17`, or whatever its owner called it.
+    pub name: String,
+    /// The tools' id for the model, to make another like it.
+    pub model: String,
+    /// The tools' id for its system.
+    pub runtime: String,
+    /// Its system as shown: `iOS 27.2`.
+    pub os: String,
+}
+
+/// A new name for a device Shelbi makes: `iPhone 17 (Shelbi s3 k3f9qa)`. The
+/// random part keeps it from being taken for another Shelbi home's `s3`.
+pub fn made_name(model: &str, id: &str) -> String {
+    const LETTERS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let mut random = [0u8; 6];
+    let _ = platform::random_bytes(&mut random);
+    let tag: String = random.iter().map(|b| char::from(LETTERS[usize::from(*b) % LETTERS.len()])).collect();
+    format!("{model} (Shelbi {id} {tag})")
+}
+
+/// Whether `name` is one [`made_name`] gives. Only for leaving a device out of a
+/// choice: what may be deleted is [`Simulator::made`]'s to say.
+pub fn is_made_name(name: &str) -> bool {
+    name.rsplit_once(" (Shelbi s").is_some_and(|(_, rest)| rest.ends_with(')'))
+}
+
+// ---------------------------------------------------------------------------
+// What the tools have
+
+/// What `shelbi-sim devices` prints: every device this machine has, the models
+/// it could make, and what works here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SimInventory {
+    #[serde(default)]
+    pub devices: Vec<ListedDevice>,
+    #[serde(default)]
+    pub models: Vec<SimModel>,
+    #[serde(default)]
+    pub support: Vec<SimSupport>,
+}
+
+/// A device the tools have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedDevice {
+    pub platform: SimPlatform,
+    #[serde(flatten)]
+    pub device: SimDevice,
+    /// Whether it is on, or on its way there or back: someone is using it.
+    pub in_use: bool,
+}
+
+/// A model a device can be made of, on the newest system that runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimModel {
+    pub platform: SimPlatform,
+    /// `iPhone 17`.
+    pub name: String,
+    pub model: String,
+    pub runtime: String,
+    pub os: String,
+}
+
+/// What a platform's simulators can do on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimSupport {
+    pub platform: SimPlatform,
+    pub level: SupportLevel,
+    /// What is missing, below [`SupportLevel::Live`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The tools found: `Xcode 27.2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportLevel {
+    /// None can run.
+    None,
+    /// They run, and show as screenshots, with no touch.
+    Screenshots,
+    /// Live video, touch and typing.
+    Live,
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+/// The directory of one simulator, `<shelbi home>/simulators/<id>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimPaths {
+    pub dir: PathBuf,
+}
+
+impl SimPaths {
+    pub fn resolve(id: &str) -> Result<Self> {
+        if !is_sim_id(id) {
+            return Err(Error::Other(format!("`{id}` isn't a simulator id (they look like `s3`)")));
+        }
+        Ok(SimPaths { dir: simulators_dir()?.join(id) })
+    }
+
+    /// The socket clients connect to (`shelbi_proto::sim`).
+    pub fn sock(&self) -> PathBuf {
+        self.dir.join("sock")
+    }
+
+    /// Held by the host for as long as it runs.
+    pub fn lock(&self) -> PathBuf {
+        self.dir.join("lock")
+    }
+
+    /// What the host and its tools print.
+    pub fn log(&self) -> PathBuf {
+        self.dir.join("host.log")
+    }
+
+    /// Whether a host has this simulator now.
+    pub fn host_alive(&self) -> bool {
+        lock_is_held(&self.lock())
+    }
+}
+
+/// Whether some process holds the lock at `path`. Asked with a shared lock, so
+/// two who ask at once don't take each other for the holder.
+fn lock_is_held(path: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    match platform::try_lock_file(&file, LockKind::Shared) {
+        Ok(true) => {
+            let _ = platform::unlock_file(&file);
+            false
+        }
+        _ => true,
+    }
+}
+
+/// `s` and a number.
+pub fn is_sim_id(id: &str) -> bool {
+    id.strip_prefix('s').is_some_and(|n| !n.is_empty() && n.len() < 20 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn simulators_dir() -> Result<PathBuf> {
+    Ok(shelbi_home()?.join("simulators"))
+}
+
+pub fn simulators_path() -> Result<PathBuf> {
+    Ok(simulators_dir()?.join("simulators.json"))
+}
+
+/// Read the store. No file is an empty store. Any other failure is an error: a
+/// store that can't be read must not look like one with nothing running.
+pub fn read_simulators() -> Result<SimulatorStore> {
+    read_at(&simulators_path()?)
+}
+
+fn read_at(path: &Path) -> Result<SimulatorStore> {
+    match std::fs::read(path) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|e| Error::Other(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SimulatorStore::default()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+/// Locked read-modify-write on the store, written only when `f` changed it. An
+/// `Err` from `f` writes nothing. `f` must not call back in here: the lock isn't
+/// reentrant.
+pub fn update_simulators<R>(f: impl FnOnce(&mut SimulatorStore) -> Result<R>) -> Result<R> {
+    let path = simulators_path()?;
+    ensure_dir(&simulators_dir()?)?;
+    let _lock = acquire_file_lock(&crate::sibling_lock_path(&path))?;
+    let mut store = read_at(&path)?;
+    let before = store.clone();
+    let out = f(&mut store)?;
+    if store != before {
+        let body = serde_json::to_vec_pretty(&store).map_err(|e| Error::Other(format!("simulators.json: {e}")))?;
+        atomic_write(&path, &body)?;
+    }
+    Ok(out)
+}
+
+/// Change simulator `id`, and return it as it is afterwards. `None` when the
+/// store has none by that id.
+pub fn update_simulator(id: &str, f: impl FnOnce(&mut Simulator)) -> Result<Option<Simulator>> {
+    update_simulators(|store| {
+        Ok(store.get_mut(id).map(|sim| {
+            f(sim);
+            sim.clone()
+        }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_lock::LOCK;
+
+    struct Home(PathBuf, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Home {
+        fn new(tag: &str) -> Home {
+            let guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let dir = std::env::temp_dir().join(format!("shb-sims-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("SHELBI_HOME", &dir);
+            Home(dir, guard)
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            std::env::remove_var("SHELBI_HOME");
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sim(id: &str, udid: &str) -> Simulator {
+        Simulator {
+            id: id.into(),
+            project: "demo".into(),
+            machine: "local".into(),
+            platform: SimPlatform::Ios,
+            device: SimDevice { udid: udid.into(), name: "iPhone 17".into(), ..Default::default() },
+            made: None,
+            boot: None,
+            state: SimState::Starting,
+            stopping: false,
+            started_by: None,
+            in_review: false,
+            started_at: Utc::now(),
+            launched_at: Utc::now(),
+            relaunches: 0,
+        }
+    }
+
+    #[test]
+    fn a_failed_simulator_holds_no_device_but_is_still_listed() {
+        let _home = Home::new("holds");
+        update_simulators(|s| {
+            s.simulators = vec![sim("s1", "A"), sim("s2", "B")];
+            Ok(())
+        })
+        .unwrap();
+        let failed = SimState::Failed { reason: "no".into() };
+        let after = update_simulator("s2", |s| s.state = failed.clone()).unwrap().unwrap();
+        assert_eq!(after.state, failed);
+        let store = read_simulators().unwrap();
+        assert!(store.claims("A") && !store.claims("B"));
+        assert_eq!((store.holding().count(), store.simulators.len()), (1, 2));
+        assert!(update_simulator("s9", |_| panic!("there is none")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_store_that_cant_be_read_is_an_error_and_is_left_as_it_is() {
+        let home = Home::new("broken");
+        assert_eq!(read_simulators().unwrap(), SimulatorStore::default(), "no file: nothing runs");
+        std::fs::create_dir_all(home.0.join("simulators")).unwrap();
+        std::fs::write(simulators_path().unwrap(), "{ half").unwrap();
+        assert!(read_simulators().is_err());
+        assert!(update_simulators(|_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(simulators_path().unwrap()).unwrap(), "{ half");
+    }
+
+    #[test]
+    fn an_id_is_an_s_and_a_number() {
+        for good in ["s1", "s42"] {
+            assert!(is_sim_id(good), "{good}");
+        }
+        for bad in ["", "s", "1", "s1/..", "..", "S1", "s-1", "s1 "] {
+            assert!(!is_sim_id(bad), "{bad}");
+        }
+        let _home = Home::new("ids");
+        assert!(SimPaths::resolve("../x").is_err());
+    }
+
+    #[test]
+    fn a_host_is_alive_while_it_holds_its_lock() {
+        let _home = Home::new("alive");
+        let paths = SimPaths::resolve("s1").unwrap();
+        assert!(!paths.host_alive(), "never started");
+        ensure_dir(&paths.dir).unwrap();
+        let file = std::fs::File::create(paths.lock()).unwrap();
+        assert!(!paths.host_alive(), "a lock file nobody holds");
+        assert!(platform::try_lock_file(&file, LockKind::Exclusive).unwrap());
+        assert!(paths.host_alive());
+        drop(file);
+        assert!(!paths.host_alive());
+    }
+
+    #[test]
+    fn the_simulators_block_is_written_only_once_something_is_set() {
+        let mut cfg = crate::UserConfig::default();
+        assert!(!yaml_serde::to_string(&cfg).unwrap().contains("simulators"));
+        cfg.simulators.limit = Some(2);
+        let text = yaml_serde::to_string(&cfg).unwrap();
+        assert!(text.contains("simulators:\n  limit: 2\n"), "{text}");
+        assert_eq!(yaml_serde::from_str::<crate::UserConfig>(&text).unwrap(), cfg);
+    }
+}

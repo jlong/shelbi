@@ -1,8 +1,8 @@
 # Third-party notices
 
-Shelbi's desktop app includes color palettes adapted from other projects. They're credited below, with their licenses. The app's Acknowledgements window shows the same text under "Color palettes", beside the fonts, icons and Rust crates it bundles.
+Shelbi's desktop app includes color palettes adapted from other projects, and `shelbi-sim` a definition from idb. They're credited below, with their licenses. The app's Acknowledgements window shows the text on the palettes under "Color palettes", beside the fonts, icons and Rust crates it bundles.
 
-Only color values are included. No wallpapers, images, logos or other artwork from Omarchy or the theme projects are part of Shelbi. Naming a project here doesn't mean it endorses Shelbi.
+Of the palettes, only color values are included. No wallpapers, images, logos or other artwork from Omarchy or the theme projects are part of Shelbi. Naming a project here doesn't mean it endorses Shelbi.
 
 ## Omarchy
 
@@ -56,3 +56,33 @@ Each palette is Omarchy's rendition of a color scheme. The schemes and their lic
 - Jade Horse, Lumon · David Heinemeier Hansson, via Omarchy · https://github.com/omacom/omarchy · MIT (Omarchy, above)
 
 Each MIT-licensed scheme's license grants the same permissions, on the same condition, as Omarchy's text above, with the copyright line given beside the scheme. CC0-1.0 is a public domain dedication and asks for no notice; the schemes under it are listed for credit.
+
+## idb
+
+`sim/proto/idb.proto` is cut from the definition of idb's companion service (https://github.com/facebook/idb, v1.8.0). Shelbi doesn't include `idb_companion` itself.
+
+idb is released under the MIT License:
+
+```
+MIT License
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

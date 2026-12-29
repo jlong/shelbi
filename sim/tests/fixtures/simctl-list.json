@@ -1,0 +1,41 @@
+{
+  "devicetypes": [],
+  "runtimes": [
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-3", "name": "iOS 26.3", "version": "26.3", "platform": "iOS", "isAvailable": true,
+      "supportedDeviceTypes": [
+        { "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17", "name": "iPhone 17" },
+        { "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-11", "name": "iPhone 11" }
+      ] },
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2", "name": "iOS 27.2", "version": "27.2", "platform": "iOS", "isAvailable": true,
+      "supportedDeviceTypes": [
+        { "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17", "name": "iPhone 17" }
+      ] },
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-28-0", "name": "iOS 28.0", "version": "28.0", "platform": "iOS", "isAvailable": false,
+      "supportedDeviceTypes": [] },
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.watchOS-27-2", "name": "watchOS 27.2", "version": "27.2", "platform": "watchOS", "isAvailable": true,
+      "supportedDeviceTypes": [
+        { "identifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Watch", "name": "Apple Watch" }
+      ] }
+  ],
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-3": [
+      { "udid": "00000000-0000-0000-0000-000000000263", "name": "iPhone 17", "state": "Shutdown", "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+      { "udid": "00000000-0000-0000-0000-000000000272", "name": "iPhone 17", "state": "Booted", "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17" },
+      { "udid": "00000000-0000-0000-0000-000000000273", "name": "Going down", "state": "Shutting Down", "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-28-0": [
+      { "udid": "00000000-0000-0000-0000-000000000280", "name": "iPhone 18", "state": "Shutdown", "isAvailable": false,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.watchOS-27-2": [
+      { "udid": "00000000-0000-0000-0000-000000000900", "name": "Apple Watch", "state": "Shutdown", "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Watch" }
+    ]
+  },
+  "pairs": {}
+}

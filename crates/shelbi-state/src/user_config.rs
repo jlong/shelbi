@@ -90,6 +90,40 @@ pub struct UserConfig {
     /// every project. See [`TailscaleConfig`].
     #[serde(default, skip_serializing_if = "TailscaleConfig::is_empty")]
     pub tailscale: TailscaleConfig,
+
+    /// Simulators on this machine (`simulators:` block). See
+    /// [`SimulatorsConfig`].
+    #[serde(default, skip_serializing_if = "SimulatorsConfig::is_empty")]
+    pub simulators: SimulatorsConfig,
+}
+
+/// The `simulators:` block: what running simulators on this machine needs,
+/// for every project.
+///
+/// ```yaml
+/// simulators:
+///   limit: 2                                  # chosen when simulators are set up
+///   idb_companion: /opt/idb/bin/idb_companion # for live iOS video and touch
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulatorsConfig {
+    /// How many may run at once, iOS and Android together. Unset means
+    /// simulators aren't set up, and none starts: each takes gigabytes of
+    /// memory, so the number is the user's to choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The `idb_companion` binary, with its `Resources` folder beside it.
+    /// `$SHELBI_IDB_COMPANION` wins over it. Without one, iOS simulators show
+    /// as screenshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idb_companion: Option<PathBuf>,
+}
+
+impl SimulatorsConfig {
+    /// Whether nothing is set (so the block isn't written).
+    pub fn is_empty(&self) -> bool {
+        *self == SimulatorsConfig::default()
+    }
 }
 
 /// The tag [`TailscaleConfig::tag`] means when none is set.
