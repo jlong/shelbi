@@ -233,6 +233,7 @@ mod tests {
                 "absolute path",
                 "`~/` path",
                 "`file://` URL",
+                "`../../src/main.rs`",
                 "a shared URL the user approved",
                 "only on your machine",
                 "ask the user to put it",

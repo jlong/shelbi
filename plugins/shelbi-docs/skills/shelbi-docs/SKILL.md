@@ -84,7 +84,11 @@ the docs' root. In `Plans/auth.md`:
 
 - **Never write a path to your own machine**: no absolute path (`/Users/...`,
   `/home/...`, `C:\...`), no `~/` path and no `file://` URL. It may look right to
-  you, and it is broken for everyone else.
+  you, and it is broken for everyone else. Don't start a path with `/` at all: a
+  link reads it from the docs' root, but an image reads it from the disk.
+- **Stay inside the docs.** A path that leaves them (`../../src/main.rs` from
+  `Plans/auth.md`) is refused as a link, and an image there shows on your machine
+  at most. Name a file in the code in backticks, or link to its `https://` page.
 - **`https://` links to outside pages are fine** as they are.
 - **An image has to be where other readers can get it** before you embed it: in
   the docs' own folder, which is synced with the documents, or at a shared URL

@@ -53,8 +53,10 @@ In a document, write a link to another document or an image as a path relative t
 the document it is in. In `Plans/auth.md`, `[Setup](../Guides/setup.md)` opens
 `Guides/setup.md`, and `![Board](images/board.jpg)` shows
 `Plans/images/board.jpg`. Never write an absolute path, a `~/` path or a
-`file://` URL there: it works only on the machine you are on. An image has to be
-in the docs' own folder, or at a shared URL the user approved, for others to see
-it. `shelbi docs` can't add one, so when an image is only on your machine, ask
-the user to put it there, and leave the embed out until it is. Check that each
-link and image you write resolves. `https://` links to outside pages are fine.
+`file://` URL there: at best it works only on the machine you are on. Nor a path
+that leaves the docs (`../../src/main.rs`), which won't open: name a file in the
+code instead. An image has to be in the docs' own folder, or at a shared URL the
+user approved, for others to see it. `shelbi docs` can't add one, so when an
+image is only on your machine, ask the user to put it there, and leave the embed
+out until it is. Check that each link and image you write resolves. `https://`
+links to outside pages are fine.

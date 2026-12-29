@@ -5026,10 +5026,10 @@ fn sniff_preamble_docs_links(entry: &InventoryEntry, text: &str, out: &mut Vec<U
              links and images in the docs, so agents embed paths that exist only on their own machine",
             "Add the rule where the copy covers the docs, keeping its wording: write links and images \
              relative to the document they are in (`[Setup](../Guides/setup.md)`, \
-             `![Board](images/board.jpg)`), never as an absolute path, a `~/` path or a `file://` URL; an \
-             image has to be in the docs' folder or at a shared URL the user approved, so ask the user to add \
-             one that is only on this machine; and check that each one resolves. `https://` links to outside \
-             pages are fine.",
+             `![Board](images/board.jpg)`), never as an absolute path, a `~/` path or a `file://` URL, nor as \
+             a path that leaves the docs; an image has to be in the docs' folder or at a shared URL the user \
+             approved, so ask the user to add one that is only on this machine; and check that each one \
+             resolves. `https://` links to outside pages are fine.",
             location,
         ));
     }
