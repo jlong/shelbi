@@ -241,6 +241,63 @@ pub struct SimSupport {
     /// The tools found: `Xcode 27.2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<String>,
+    /// Only `idb_companion` is missing for live video: this machine and its
+    /// Xcode are supported, so setup offers to install it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wants_companion: bool,
+}
+
+/// What setting simulators up found on this machine
+/// (`shelbi_orchestrator::sim_setup::gather`), for the setup and Settings to
+/// show.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimSetupFacts {
+    /// What iOS simulators can do here. `None` when the tools couldn't be
+    /// asked ([`Self::problem`] says why).
+    pub ios: Option<SimSupport>,
+    /// The iOS versions there are simulators of, newest first: `iOS 27.2`.
+    pub ios_systems: Vec<String>,
+    /// The Android emulator, when one is installed.
+    pub android: Option<PathBuf>,
+    /// This machine's memory, in bytes.
+    pub memory: Option<u64>,
+    /// How many may run at once, once chosen.
+    pub limit: Option<u32>,
+    /// The `idb_companion` simulators use, when one is set and there.
+    pub companion: Option<PathBuf>,
+    /// That companion is the one Shelbi installed, which it may remove.
+    pub companion_is_shelbis: bool,
+    /// Why the simulator tools couldn't be asked.
+    pub problem: Option<String>,
+    /// Where Shelbi would install `idb_companion`.
+    pub companion_install_dir: Option<PathBuf>,
+}
+
+/// The `idb_companion` Shelbi installs, and its download's size in MB, as said
+/// before it is downloaded. Its address and checksum are
+/// `shelbi_orchestrator::sim_setup::COMPANION`'s.
+pub const COMPANION_VERSION: &str = "1.8.0";
+pub const COMPANION_DOWNLOAD_MB: u32 = 32;
+
+/// The choices for how many simulators may run at once.
+pub const LIMITS: [u32; 4] = [1, 2, 3, 4];
+
+/// At most this much memory, one at a time is suggested. One iOS simulator
+/// used 2.9 to 5.1 GB in the spike, an Android one about 4 GB.
+const ONE_AT_MOST: u64 = 16 * 1024 * 1024 * 1024;
+
+/// How many to suggest for a machine with `memory` bytes: 1 at 16 GB or less,
+/// 2 above. The user still chooses.
+pub fn suggested_limit(memory: Option<u64>) -> u32 {
+    match memory {
+        Some(bytes) if bytes <= ONE_AT_MOST => 1,
+        _ => 2,
+    }
+}
+
+/// `16 GB`, for `bytes` of memory.
+pub fn gigabytes(bytes: u64) -> String {
+    format!("{} GB", (bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

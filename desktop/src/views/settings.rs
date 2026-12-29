@@ -153,6 +153,8 @@ mod focus;
 mod general;
 #[path = "settings_tailscale_ssh.rs"]
 mod tailscale_ssh;
+#[path = "settings_sims.rs"]
+mod sims;
 #[path = "settings_appearance.rs"]
 mod appearance;
 #[cfg(test)]
@@ -425,6 +427,9 @@ pub enum SettingsEvent {
     /// Settings ▸ Navigation saved `nav:`: the sidebar's nav lists these
     /// views now.
     NavChanged(Vec<shelbi_core::NavView>),
+    /// Settings ▸ General ▸ Simulators' Set Up Simulators…: the window opens
+    /// the setup over itself.
+    OpenSimSetup,
 }
 
 /// An open machine dialog.
@@ -498,6 +503,9 @@ pub struct SettingsView {
     ssh: tailscale_ssh::SshPart,
     tag_input: Entity<InputState>,
     tag_shown: String,
+    /// The Simulators group: what was found, and its install, removal or
+    /// save under way.
+    sims: sims::SimsPart,
     /// The ANSI colors the user changed, the sixteen fields they are typed
     /// in (regular 0 to 7, then bold 8 to 15), and which of those hold text
     /// that isn't a color.
@@ -735,6 +743,7 @@ impl SettingsView {
             ssh: tailscale_ssh::SshPart::new(cx),
             tag_input,
             tag_shown: String::new(),
+            sims: sims::SimsPart::default(),
             ansi: [None; 16],
             ansi_inputs,
             ansi_invalid: [false; 16],
@@ -788,6 +797,7 @@ impl SettingsView {
             view.load(window, cx);
         }
         view.watch_tailscale(cx);
+        view.look_for_sims(cx);
         view
     }
 
@@ -1181,6 +1191,9 @@ impl SettingsView {
                 self.page_scroll(cx).set_offset(gpui::Point::default());
             }
             self.look_for_tailscale(cx);
+            if page == SettingsPage::General {
+                self.look_for_sims(cx);
+            }
             cx.notify();
         }
     }

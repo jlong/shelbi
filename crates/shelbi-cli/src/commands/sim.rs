@@ -10,12 +10,15 @@
 //! orchestrator, a split pane, or someone's own terminal. A worker changes only
 //! its own (installs on it, touches it, stops it); anyone may look.
 
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Subcommand, ValueEnum};
 use serde_json::json;
+use shelbi_app::sim_setup::{self as words, LineAction};
+use shelbi_orchestrator::sim_setup::{self, InstallStep};
 use shelbi_orchestrator::simulators::{self as sims, Caller, LogAsk, SimError, StartSim};
 use shelbi_state::simulators::{is_made_name, ListedDevice, SimInventory, SimState, Simulator};
 
@@ -27,6 +30,14 @@ const STOP_WAIT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Subcommand)]
 pub enum SimCmd {
+    /// Set simulators up on this machine: see what is installed, install
+    /// `idb_companion` if you want it, and choose how many may run at once.
+    /// The user's to answer: an agent can't.
+    Setup {
+        /// Choose this many (1 to 4) without being asked.
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+    },
     /// The devices this machine has, and which are running. Those Shelbi didn't
     /// start are marked: they can't be stopped or changed from here.
     List {
@@ -138,6 +149,7 @@ pub fn run(project: Option<String>, cmd: SimCmd) -> Result<()> {
     }
     let plain = |e: SimError| anyhow!(e);
     match cmd {
+        SimCmd::Setup { limit } => setup(limit),
         SimCmd::List { json } => list(json),
         SimCmd::Start { device, no_wait, wait } => {
             let wait = wait.as_deref().map(duration).transpose()?.unwrap_or(START_WAIT);
@@ -309,7 +321,7 @@ fn screenshot(_id: &str, _file: Option<PathBuf>) -> Result<()> {
 /// Turn the picture at `file` by `degrees` clockwise, as the device is held,
 /// with macOS's own `sips`. Whether it did. Only the unix `screenshot` turns one.
 #[cfg(unix)]
-fn turn_picture(file: &std::path::Path, degrees: u16) -> bool {
+fn turn_picture(file: &Path, degrees: u16) -> bool {
     let done = std::process::Command::new("sips")
         .args(["--rotate", &degrees.to_string()])
         .arg(file)
@@ -320,10 +332,134 @@ fn turn_picture(file: &std::path::Path, degrees: u16) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// setup
+
+/// What an agent is told when it would answer setup.
+const AGENT_SETUP: &str = "setting simulators up is the user's to do, and an agent can't answer for them. \
+     Ask the user to run `shelbi sim setup` in their own terminal, or to use Set Up Simulators in the \
+     app's Settings, and wait for them";
+
+fn setup(limit: Option<u32>) -> Result<()> {
+    if sim_setup::asked_by_agent() {
+        bail!(AGENT_SETUP);
+    }
+    if let Some(n) = limit {
+        if !sim_setup::LIMITS.contains(&n) {
+            bail!("--limit takes 1 to 4, not {n}");
+        }
+    }
+    let interactive = std::io::stdin().is_terminal();
+    if !interactive && limit.is_none() {
+        bail!("setup asks its questions in a terminal. Run it in one, or choose with `--limit N`");
+    }
+    eprintln!("{}\n", words::TITLE);
+    eprintln!("  {}", words::LOOKING);
+    let mut facts = sim_setup::gather();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut form = words::SimSetup::new();
+    form.load(facts.clone());
+    print_lines(&form, home.as_deref());
+
+    let offers_install =
+        form.lines(home.as_deref()).iter().any(|l| l.id == "companion" && l.action == Some(LineAction::Install));
+    if offers_install && interactive {
+        let to = facts.companion_install_dir.as_deref().map(|d| words::tilde(d, home.as_deref())).unwrap_or_default();
+        let pin = &sim_setup::COMPANION;
+        let ask = format!(
+            "\nInstall idb_companion {} now? It downloads {} MB from GitHub into {to} [y/N] ",
+            pin.version, pin.download_mb
+        );
+        if yes(&ask)? {
+            let installed = sim_setup::install_companion(pin, &mut |step| {
+                let said = match step {
+                    InstallStep::Downloading => "Downloading idb_companion…",
+                    InstallStep::Checking => "Checking the download…",
+                    InstallStep::Unpacking => "Unpacking idb_companion…",
+                };
+                eprintln!("  {said}");
+            });
+            match installed {
+                Ok(path) => {
+                    eprintln!("  ✓ installed {}", words::tilde(&path, home.as_deref()));
+                    facts = sim_setup::gather();
+                    form.load(facts.clone());
+                }
+                Err(e) => eprintln!("  ! couldn't install idb_companion: {e}. Simulators show as screenshots without it"),
+            }
+        }
+    }
+
+    let chosen = match limit {
+        Some(n) => n,
+        None => ask_limit(form.limit(), &form.memory_note())?,
+    };
+    sim_setup::save_limit(chosen).map_err(|e| anyhow!(e))?;
+    let many = if chosen == 1 { "1 simulator".to_string() } else { format!("{chosen} simulators") };
+    println!("✓ up to {many} may run at once here");
+    eprintln!("  Change it with `shelbi sim setup`, or in Settings ▸ General ▸ Simulators in the app");
+    Ok(())
+}
+
+fn print_lines(form: &words::SimSetup, home: Option<&Path>) {
+    for line in form.lines(home) {
+        let link = match &line.action {
+            Some(LineAction::Link { label, url }) => format!("  ({label}: {url})"),
+            _ => String::new(),
+        };
+        eprintln!("  {} {}{link}", line.mark.glyph(), line.text);
+        if let Some(detail) = &line.detail {
+            eprintln!("    {detail}");
+        }
+    }
+}
+
+/// Ask a yes-or-no question. No is the answer unless `y` is typed.
+fn yes(question: &str) -> Result<bool> {
+    eprint!("{question}");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Ask how many, `suggested` on a bare Return, until the answer is one of them.
+fn ask_limit(suggested: u32, note: &str) -> Result<u32> {
+    eprintln!("\n{}  {note}", words::question());
+    loop {
+        eprint!("1, 2, 3 or 4 [{suggested}]: ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer)? == 0 {
+            bail!("no answer, so nothing was set up");
+        }
+        match parse_limit(&answer, suggested) {
+            Some(n) => return Ok(n),
+            None => eprintln!("  that isn't 1, 2, 3 or 4"),
+        }
+    }
+}
+
+fn parse_limit(answer: &str, suggested: u32) -> Option<u32> {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Some(suggested);
+    }
+    answer.parse().ok().filter(|n| sim_setup::LIMITS.contains(n))
+}
+
+// ---------------------------------------------------------------------------
 // start, stop
 
 fn start(project: Option<String>, device: &str, wait: Option<Duration>) -> Result<()> {
     let project = super::require_registered_project(project)?;
+    // A person's first start sets them up first. An agent's is refused below,
+    // telling it to ask.
+    let set_up = shelbi_state::load_user_config().ok().and_then(|c| c.simulators.limit).is_some();
+    if !set_up && !sim_setup::asked_by_agent() && std::io::stdin().is_terminal() {
+        eprintln!("Simulators aren't set up on this machine yet. First, a few questions.\n");
+        setup(None)?;
+        eprintln!();
+    }
     let loaded = shelbi_state::load_project(&project).map_err(|e| anyhow!(e))?;
     let caller = Caller::from_env(&project);
     let req = StartSim {
@@ -458,9 +594,8 @@ fn list(as_json: bool) -> Result<()> {
     match limit {
         Some(limit) => println!("\n{running} of {limit} running (the limit on this machine)"),
         None => println!(
-            "\nSimulators aren't set up on this machine: the user chooses how many may run at once \
-             (`simulators: limit:` in {})",
-            shelbi_state::user_config_path().map(|p| p.display().to_string()).unwrap_or_default()
+            "\nSimulators aren't set up on this machine: the user chooses how many may run at once, with \
+             `shelbi sim setup` or in the app's Settings"
         ),
     }
     if leftovers > 0 {
@@ -600,6 +735,14 @@ mod tests {
             "a copy Shelbi made is counted, not listed"
         );
         assert_eq!(rows[1].reason.as_deref(), Some("no room"));
+    }
+
+    #[test]
+    fn a_limit_is_typed_or_taken_as_suggested() {
+        assert_eq!(parse_limit("\n", 2), Some(2));
+        assert_eq!(parse_limit(" 3 \n", 1), Some(3));
+        assert_eq!(parse_limit("5", 1), None);
+        assert_eq!(parse_limit("two", 1), None);
     }
 
     #[test]

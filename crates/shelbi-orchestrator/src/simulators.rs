@@ -56,7 +56,8 @@ pub type Result<T> = std::result::Result<T, SimError>;
 pub enum SimError {
     #[error(
         "simulators aren't set up on this machine: the user hasn't chosen how many may run at once. \
-         Ask them to, rather than choosing for them (`simulators: limit:` in {config})"
+         Ask them to set them up, with `shelbi sim setup` in their own terminal or Set Up Simulators in \
+         the app's Settings. Don't choose for them (`simulators: limit:` in {config})"
     )]
     NeedsSetup { config: String },
     #[error("{} already running here, and the limit is {limit}: {}", count(running.len()), listed(running))]

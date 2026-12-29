@@ -5,6 +5,7 @@ summary: Run an app in an iOS simulator and check it from the terminal, as an ag
 ---
 
 ```text
+shelbi sim setup [--limit <N>]
 shelbi sim list [--json]
 shelbi sim start <DEVICE> [--no-wait] [--wait <DURATION>]
 shelbi sim install <ID> <APP>
@@ -42,25 +43,51 @@ when its work is over (see [When a simulator stops](#when-a-simulator-stops)).
 
 iOS simulators need a Mac with Xcode. Live video, touch and typing also need
 Apple Silicon, macOS 15 or later, Xcode 26 or later and
-[`idb_companion`](https://github.com/facebook/idb) 1.8.0, set as
-`simulators: idb_companion:` in `~/.shelbi/config.yaml` or in
-`$SHELBI_IDB_COMPANION`. Without it a simulator still runs, installs and opens
-apps, and takes screenshots, but takes no touches or typing, and `shelbi sim
-list` says why. Android emulators are to come.
+[`idb_companion`](https://github.com/facebook/idb) 1.8.0, which setup offers to
+install. Without it a simulator still runs, installs and opens apps, and takes
+screenshots, but takes no touches or typing, and `shelbi sim list` says why.
+Android emulators are to come.
 
 ## Setting it up
 
-Each simulator uses 3 to 5 GB of memory, so no simulator starts until the user
-has chosen how many may run at once on the machine:
+The first time you open or start a simulator, a short setup says what it found
+(Xcode, its iOS versions, the Android tools, `idb_companion`) and asks how many
+simulators may run at once on this machine. Each one uses 3 to 5 GB of memory,
+so it suggests 1 on a machine with 16 GB or less and 2 above that. You choose.
 
-```yaml
-# ~/.shelbi/config.yaml
-simulators:
-  limit: 2
+In a terminal, `shelbi sim setup` asks the same questions, and a person's first
+`shelbi sim start` runs it before it starts anything. In the desktop app it
+opens over the window, and Settings ▸ General ▸ Simulators has the same choices
+afterward. A new limit applies to the next simulator that starts.
+
+```text
+Set Up Simulators
+
+  ✓ Xcode 27.2
+  ✓ iOS 27.2, iOS 26.3
+  – Android tools not found  (How to install: https://developer.android.com/studio)
+  ! idb_companion is needed for iOS
+
+Install idb_companion 1.8.0 now? It downloads 32 MB from GitHub into ~/.shelbi/tools/idb_companion-1.8.0 [y/N]
 ```
 
-Until then `start` says so and asks the agent to ask you. An agent doesn't
-choose the limit itself.
+Nothing is downloaded unless you say yes or click Install. Shelbi downloads the
+one build it was tested with, checks its SHA-256 before unpacking it, and keeps
+it in `~/.shelbi/tools/`, with its `Resources` folder beside it. Remove takes
+it away again, in Settings. It runs only on Apple Silicon: on any other Mac, or
+with an older macOS or Xcode, setup says so, and screenshots still work.
+
+The answers go in `~/.shelbi/config.yaml`:
+
+```yaml
+simulators:
+  limit: 2
+  idb_companion: /Users/you/.shelbi/tools/idb_companion-1.8.0/idb_companion
+```
+
+**Setup is yours to answer.** Until it is done, an agent's `start` fails with a
+message telling it to ask you, and `shelbi sim setup` refuses to run from an
+agent's session. `--limit` chooses without being asked, from your own terminal.
 
 ## Who owns a simulator
 
@@ -80,6 +107,12 @@ worker on its issue, the orchestrator, a split pane, or a terminal of your own.
 use, it makes a new one like it, which is deleted when the simulator stops.
 
 ## Commands
+
+### setup
+
+Shows what is installed, offers to install `idb_companion` where it is all that
+is missing, and asks how many simulators may run at once (1 to 4). It needs a
+terminal to ask in, or `--limit`. Run it again to change the answers.
 
 ### list
 
@@ -155,7 +188,7 @@ Every refusal says what is wrong and what to do:
 
 | Says | Because |
 | --- | --- |
-| `simulators aren't set up on this machine` | No limit has been chosen. Ask the user. |
+| `simulators aren't set up on this machine` | No limit has been chosen. Ask the user to run `shelbi sim setup`, or Set Up Simulators in the app. |
 | `N simulators are already running here, and the limit is N` | Stop one, or ask the user to raise the limit. It lists what is running. |
 | `simulators can't run on this machine` | No Xcode, not a Mac, or this Shelbi was installed without `shelbi-sim`. |
 | `no device named "..."` | It lists the names there are. |

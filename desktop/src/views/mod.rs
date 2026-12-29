@@ -156,6 +156,7 @@ pub mod tailnet_menu;
 pub mod task_detail;
 pub mod task_panel;
 pub mod settings;
+pub mod sim_setup;
 pub mod ssh_dialog;
 pub mod settings_nav;
 pub mod settings_ui;
