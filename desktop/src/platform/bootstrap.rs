@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use shelbi_client::ClientError;
 
-use super::control::{self, ControlHandle, RelaunchNotice};
+use super::control::{self, ControlHandle, LinkEvent, RelaunchNotice, ReloadStatus};
 use super::daemon::{self, DaemonFailure};
 use super::discovery::{self, CliLocation, CliNotFound, CliSource};
 use super::env::{self, Env};
@@ -110,9 +110,17 @@ pub enum Failure {
 #[derive(Debug, Clone)]
 pub enum BootstrapEvent {
     State(BootstrapState),
-    /// After `Ready`: the CLI changed under the running app. Shown as a
-    /// relaunch prompt over the shell; the handle in `Ready` already refuses
-    /// commands.
+    /// After `Ready`: the hub is reloading (`shelbi reload`), or its
+    /// reconnect is taking long. Shown as a reloading bar over the shell;
+    /// the handle in `Ready` holds commands until it is back.
+    Reloading(ReloadStatus),
+    /// After `Ready`: the hub came back from a reload compatible with this
+    /// app, which keeps running. The reloading bar goes.
+    Reconnected,
+    /// After `Ready`: the app must be relaunched (the CLI was upgraded, the
+    /// hub restarted incompatible, or a new build of the app is on disk).
+    /// Shown as a relaunch prompt over the shell; the handle in `Ready`
+    /// already refuses commands.
     RelaunchRequired(RelaunchNotice),
     /// After `Ready`: the daemon told this client to detach (`shelbi detach`,
     /// another client's "Detach Other Clients"). Carries the reason.
@@ -410,7 +418,8 @@ pub struct Bootstrap;
 
 impl Bootstrap {
     /// Start bootstrap on its own thread. The receiver yields every state, then
-    /// (after `Ready`) at most one [`BootstrapEvent::RelaunchRequired`].
+    /// (after `Ready`) the link's reloads and at most one
+    /// [`BootstrapEvent::RelaunchRequired`].
     // The app spawns with a client id (`spawn_as`); tests use this.
     #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     pub fn spawn(
@@ -439,8 +448,14 @@ impl Bootstrap {
                     let detach_tx = tx.clone();
                     ready.control.watch_as(
                         client_id,
-                        move |notice| {
-                            let _ = tx.send_blocking(BootstrapEvent::RelaunchRequired(notice));
+                        move |event| {
+                            let _ = tx.send_blocking(match event {
+                                LinkEvent::Reloading(status) => BootstrapEvent::Reloading(status),
+                                LinkEvent::Reconnected => BootstrapEvent::Reconnected,
+                                LinkEvent::RelaunchRequired(notice) => {
+                                    BootstrapEvent::RelaunchRequired(notice)
+                                }
+                            });
                         },
                         move |reason| {
                             let _ = detach_tx.send_blocking(BootstrapEvent::Detach(reason));

@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use shelbi_core::{Host, Project, Result};
-use shelbi_state::awareness::{Job, JobKind, JobStarter, JobStatus};
+use shelbi_state::awareness::{Job, JobKind, JobPlace, JobStarter, JobStatus};
 
 use crate::session_process_backend::{session_name, SessionProcessBackend};
 
@@ -199,6 +199,36 @@ fn starter_from(
     Some(JobStarter { workspace, agent: env("SHELBI_AGENT"), task })
 }
 
+/// Where this process runs, for a job it is starting in `project` that no
+/// worker did ([`starter_from_env`]): the project's orchestrator session, or a
+/// split pane of it. `None` for anything else, which is nobody's: the user's own
+/// shell, another project's session, or an environment that is another worker's.
+pub fn place_from_env(project: &str) -> Option<JobPlace> {
+    place_from(project, |key| std::env::var(key).ok())
+}
+
+/// [`place_from_env`] over an env lookup.
+fn place_from(project: &str, env: impl Fn(&str) -> Option<String>) -> Option<JobPlace> {
+    let env = |key: &str| env(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if env(shelbi_state::WORKSPACE_ENV).is_some() || env("TASK_ID").is_some() {
+        return None;
+    }
+    // The session's own project, not one named for this command alone
+    // (`SHELBI_PROJECT=other shelbi ...`).
+    let own = format!("shelbi-{project}");
+    if env("SHELBI_PROJECT").as_deref() != Some(project) || env("SHELBI_SESSION").is_some_and(|s| s != own) {
+        return None;
+    }
+    // Of the sessions with no workspace, only the orchestrator's and a pane
+    // agent's are managed, and only the pane's names its agent. Asked before
+    // the pane: a hub started from a pane's shell once handed that pane's id
+    // on to the orchestrators it launched.
+    if env("SHELBI_MANAGED_CONTEXT").is_some() && env("SHELBI_AGENT").is_none() {
+        return Some(JobPlace::Orchestrator);
+    }
+    env("SHELBI_PANE").map(JobPlace::Pane)
+}
+
 /// The local workspace of `project` whose live agent session serves `task`.
 fn workspace_serving(
     project: &Project,
@@ -363,6 +393,53 @@ mod tests {
         let orch = env_of(&[("SHELBI_PROJECT", "demo"), ("SHELBI_MANAGED_CONTEXT", "1")]);
         assert_eq!(starter_from("demo", orch, |_| unreachable!()), None);
         assert_eq!(starter_from("demo", env_of(&[]), |_| unreachable!()), None);
+    }
+
+    /// What each launch puts in its session's environment, and whose a job
+    /// started there is. Only the orchestrator's own is the orchestrator's.
+    #[test]
+    fn a_job_no_worker_started_says_where_it_came_from() {
+        let place = |pairs| place_from("demo", env_of(pairs));
+        let pane = Some(JobPlace::Pane("k3v7q2xa".into()));
+        assert_eq!(
+            place(&[("SHELBI_PROJECT", "demo"), ("SHELBI_SESSION", "shelbi-demo"), ("SHELBI_MANAGED_CONTEXT", "1")]),
+            Some(JobPlace::Orchestrator)
+        );
+        assert_eq!(place(&[("SHELBI_PROJECT", "demo"), ("SHELBI_PANE", "k3v7q2xa")]), pane, "a pane's shell or runner");
+        assert_eq!(
+            place(&[
+                ("SHELBI_PROJECT", "demo"),
+                ("SHELBI_PANE", "k3v7q2xa"),
+                ("SHELBI_AGENT", "developer"),
+                ("SHELBI_MANAGED_CONTEXT", "1"),
+            ]),
+            pane,
+            "an agent in a split pane isn't the orchestrator"
+        );
+        assert_eq!(
+            place(&[("SHELBI_PROJECT", "demo"), ("SHELBI_MANAGED_CONTEXT", "1"), ("SHELBI_PANE", "stray")]),
+            Some(JobPlace::Orchestrator),
+            "an orchestrator that inherited a pane's id"
+        );
+        // Nobody's: the user's shell, another project's session, a worker's
+        // environment.
+        assert_eq!(place(&[]), None);
+        assert_eq!(place(&[("SHELBI_PROJECT", "other"), ("SHELBI_MANAGED_CONTEXT", "1")]), None);
+        assert_eq!(
+            place(&[("SHELBI_PROJECT", "demo"), ("SHELBI_SESSION", "shelbi-other"), ("SHELBI_MANAGED_CONTEXT", "1")]),
+            None,
+            "another project's orchestrator, naming this one for one command"
+        );
+        assert_eq!(place(&[("SHELBI_PROJECT", "other"), ("SHELBI_PANE", "k3v7q2xa")]), None);
+        assert_eq!(
+            place(&[
+                ("SHELBI_PROJECT", "demo"),
+                ("SHELBI_WORKSPACE", "alpha"),
+                ("TASK_ID", "t1"),
+                ("SHELBI_MANAGED_CONTEXT", "1"),
+            ]),
+            None
+        );
     }
 
     #[test]

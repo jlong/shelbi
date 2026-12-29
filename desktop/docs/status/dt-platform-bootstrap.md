@@ -26,17 +26,23 @@ split, unchanged) or a full-window screen naming the fix.
   lines.
 - `version.rs`: the exact-match policy plus which way a mismatch goes (below).
 - `control.rs`: `ControlHandle`, the `Ready` payload's control connection.
-  `connect()` opens a command connection, and refuses once a relaunch is
-  required. `watch()` subscribes as an attached `desktop` client (so
-  `shelbi detach --list` shows the app). A `Reexec` push, or a reconnect hello
-  with another version after the daemon restarted, makes a relaunch required.
+  `connect()` opens a command connection, and refuses while the hub is
+  reloading and once a relaunch is required. `watch()` subscribes as an
+  attached `desktop` client (so `shelbi detach --list` shows the app). A
+  `Reexec` push (`shelbi reload`) puts the link in "reloading": the watch
+  follows the daemon down and back up, then verifies it (below). A reconnect
+  hello with another version or control protocol makes a relaunch required.
+- `app_image.rs`: the running build's identity (size, modified time,
+  device and inode of the executable it started from), read at launch, and
+  the check of the app on disk against it.
   Hellos have a 5s deadline: `ControlClient::connect` has none, and a wedged
   daemon must not wedge bootstrap.
 - `bootstrap.rs`: `Bootstrap::spawn` runs
   `ResolvingEnv → FindingCli → StartingDaemon → Connecting → Ready | Failed(kind)`
   on its own thread over the `Platform` seam (`SystemPlatform` in the app) and
   publishes `BootstrapEvent`s on an `async-channel`. After `Ready` it publishes
-  at most one `RelaunchRequired`.
+  `Reloading` / `Reconnected` as reloads come and go, and at most one
+  `RelaunchRequired`.
 - `relaunch.rs`: `open -n` on the enclosing `.app`, or re-running the bare
   binary; the window then quits.
 
@@ -54,9 +60,25 @@ without gpui:
 | Daemon stale (CLI on disk = app, daemon older) | both versions | `shelbi daemon restart` | Try Again |
 | App outdated (daemon newer at first hello) | both versions | relaunch; else `brew upgrade --cask shelbi-desktop` | Relaunch Shelbi |
 
-Relaunch bar: once `Ready`, a CLI change shows a yellow bar over the shell
-("Shelbi was updated to X. Relaunch to keep working: changes are paused until
-then; open sessions keep streaming.") with a Relaunch button. While it shows,
+Reloading bar: while a `shelbi reload` restarts the hub, a bar with no button
+in the relaunch bar's place says "Reloading Shelbi: reconnecting to the hub."
+and commands are held with "Shelbi is reloading: try again once the hub
+reconnects." It goes when the hub is back and verified. If the reconnect is
+still failing after 20s, the bar names the last error ("Shelbi reloaded, but
+the hub hasn't come back yet (...)") and the watch keeps trying. A reload never
+claims an update.
+
+Relaunch bar: once `Ready`, a change the app can't keep running through shows
+a yellow bar over the shell with a Relaunch button. Its sentence says which:
+
+| Kind | When | Sentence |
+|---|---|---|
+| `Updated` | the daemon's hello reports another version | "Shelbi was updated to X. Relaunch to keep working: ..." |
+| `Incompatible` | the daemon's hello reports another control protocol | "The Shelbi hub restarted on a build this app can't talk to (...). Relaunch to reconnect: ..." |
+| `AppReplaced` | after a reload push, the app on disk is another build (same version or not) | "A new build of the Shelbi app is installed. Relaunch to run it: ..." |
+| `Unverified` | after a reload push, the app couldn't read its own executable at launch | "Shelbi reloaded, and the app can't tell whether it is still the installed build (...). Relaunch to keep working: ..." |
+
+While it shows,
 `ShelbiWindow::run` refuses every command `commands::sends_to_daemon` marks
 (no wildcard arm; issue mutations, review loads, project switch and quit, Zen,
 focusing a workspace that may launch an agent) with a banner. Views,
@@ -96,10 +118,23 @@ Shared crates (both additive):
   than the app at the first hello is the "CLI upgraded, this process is the
   old app" case at launch, so it gets the relaunch screen. An unparseable
   version falls back to "upgrade the CLI".
-- **Any `Reexec` means relaunch.** This includes `shelbi reload` with matching
-  versions. The daemon's protocol defines `Reexec` as "re-exec (TUI) /
-  prompt for relaunch (desktop)", so the app follows it. The bar names a
-  version only when it differs.
+- **A `Reexec` means "verify", not "relaunch".** The daemon broadcasts it on
+  every `shelbi reload`, most of which restart the hub on the build the app
+  already runs. Treating it as proof of an update showed an update banner
+  and blocked commands after a plain reload (`reload-same-build`). So the app
+  holds commands, waits for the push's daemon to go (or, after 15s, checks
+  the one still there: its restart was refused), and verifies what answers:
+  same control protocol, same version, and the app on disk still the build
+  that launched. All three: commands go through again in the same window.
+  The daemon and the TUI are unchanged (the TUI still re-execs on the push).
+- **The app's build identity is its executable's file identity.** No build id
+  crosses the wire, and the daemon couldn't vouch for the app anyway. The
+  executable's size, modified time, device and inode at launch, against the
+  same path after the reload, tell a same-build reload from `brew upgrade`
+  (a new bundle), a reinstall of the same release, or a `cargo build` (a new
+  binary). A `touch` reads as a new build: the safe side (a relaunch). A
+  version mismatch takes precedence over the image check, so a real upgrade
+  still says "Shelbi was updated to X".
 - **`Detach` pushes are logged, not acted on.** Detaching the window is
   `dt-shell-sidebar`'s.
 - **The integration test lives in `src/platform/integration_tests.rs`**, not
@@ -160,9 +195,14 @@ From `desktop/` (Rust 1.99.0):
   Integration, against real processes and sockets in a `/tmp` `SHELBI_HOME`:
   reaches `Ready` after starting a stopped daemon through a fake `shelbi` on a
   fake `PATH`; the `desktop.cli_path` override wins; a daemon dying at startup
-  fails with its stderr tail; a `Reexec` push requires a relaunch and
-  `connect()` refuses; a daemon restarted on another version requires a
-  relaunch.
+  fails with its stderr tail; a daemon restarted on another version requires a
+  relaunch. Reloads (`reload-same-build`), each against a stand-in daemon
+  that goes down and comes back: the same build reconnects with no relaunch
+  and `connect()` works again (twice in a row); a hub that stays up through
+  the reload is reconnected to after the settle wait; a new build of the
+  (sandboxed) app on disk, a new daemon version, and a new control protocol
+  each require a relaunch of their kind and `connect()` refuses; a hub that
+  stays down reports a reload with the reconnect's error, not an update.
 
 From the repo root (`shelbi-state` changed):
 

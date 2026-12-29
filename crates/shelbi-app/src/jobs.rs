@@ -35,10 +35,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
-use shelbi_state::awareness::{job_id_number, short_sha, Job, JobKind, JobRecord, JobStarter, JobStatus};
+use shelbi_state::awareness::{job_id_number, short_sha, Job, JobKind, JobPlace, JobRecord, JobStarter, JobStatus};
 
 use crate::estimate::{EstimateProgress, OVERDUE_TONE};
 use crate::theme::Tone;
+use crate::view::RunningJob;
 
 /// The screen's title.
 pub const TITLE: &str = "Jobs";
@@ -117,17 +118,17 @@ pub fn read_local(project: &str) -> JobsRead {
     }
 }
 
-/// How many jobs are running in `project`: the jobs still in its awareness
-/// store, which `shelbi job list` (without `--all`) lists and the Jobs screen
-/// shows as its running rows ([`read_local`]'s `running`). Commands and
-/// watches alike, whoever started them; finished jobs and reminders never
-/// count. `0` when the store can't be read. The sidebar's Jobs & Reminders
-/// row shows it ([`crate::view::SidebarModel::active_jobs`]). Reads one small
-/// file, so call it off the UI thread.
-pub fn active_job_count(project: &str) -> usize {
-    shelbi_state::awareness::read_awareness(project)
-        .map(|store| store.jobs.len())
-        .unwrap_or(0)
+/// The jobs running in `project`, oldest first: the jobs still in its
+/// awareness store, which `shelbi job list` (without `--all`) lists and the
+/// Jobs screen shows as its running rows ([`read_local`]'s `running`).
+/// Commands and watches alike, whoever started them; finished jobs and
+/// reminders never count. None when the store can't be read. The sidebar
+/// carries them ([`crate::view::SidebarModel::running_jobs`]). Reads one
+/// small file, so call it off the UI thread.
+pub fn running_jobs(project: &str) -> Vec<RunningJob> {
+    let mut jobs = shelbi_state::awareness::read_awareness(project).map(|store| store.jobs).unwrap_or_default();
+    jobs.sort_by_key(|job| job.started_at);
+    jobs.iter().map(RunningJob::from_job).collect()
 }
 
 /// The last line of the log at `path` that has something on it, as a row
@@ -336,6 +337,9 @@ pub struct JobRow {
     /// The worker that started it; `None` is the orchestrator (or a shell
     /// outside any workspace).
     pub started_by: Option<JobStarter>,
+    /// Where one no worker started comes from, when it says: a split pane's
+    /// job isn't the orchestrator's.
+    pub started_in: Option<JobPlace>,
     /// A running command's last output line ([`last_output_line`]), or a
     /// finished job's `detail` (its last line, why it never started, a
     /// watch's failing check).
@@ -355,6 +359,7 @@ impl JobRow {
             target: job.target.clone(),
             estimate: job.estimate,
             started_by: job.started_by.clone(),
+            started_in: job.started_in.clone(),
             last_line: None,
         }
     }
@@ -375,6 +380,7 @@ impl JobRow {
             target: record.target.clone(),
             estimate: record.estimate,
             started_by: record.started_by.clone(),
+            started_in: record.started_in.clone(),
             last_line: record.detail.as_deref().map(one_line).filter(|d| !d.trim().is_empty()),
         }
     }
@@ -434,11 +440,21 @@ impl JobRow {
         }
     }
 
-    /// Who started it: `alpha`, the worker's workspace, or `orchestrator`.
+    /// Who started it: `alpha`, the worker's workspace, `split pane`, or
+    /// `orchestrator`.
     pub fn started_by_label(&self) -> String {
         match &self.started_by {
             Some(s) => s.workspace.clone(),
-            None => "orchestrator".to_string(),
+            None => self.place().to_string(),
+        }
+    }
+
+    /// Who started a job no worker did. One that doesn't say reports to the
+    /// orchestrator, and goes by it.
+    fn place(&self) -> &'static str {
+        match self.started_in {
+            Some(JobPlace::Pane(_)) => "split pane",
+            Some(JobPlace::Orchestrator) | None => "orchestrator",
         }
     }
 
@@ -500,12 +516,12 @@ impl JobRow {
         self.percent(now).map(|p| format!("{p}%"))
     }
 
-    /// Who started it, in full: `alpha (developer, task-7)`, or
+    /// Who started it, in full: `alpha (developer, task-7)`, `split pane`, or
     /// `orchestrator`.
     pub fn started_by_detail(&self) -> String {
         match &self.started_by {
             Some(s) => s.describe(),
-            None => "orchestrator".to_string(),
+            None => self.place().to_string(),
         }
     }
 
@@ -922,6 +938,7 @@ mod tests {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            started_in: None,
             remote: None,
         }
     }
@@ -1172,6 +1189,14 @@ mod tests {
         }
         let mut j = job("j1", JobKind::Command, "make", None, at(14, 0));
         assert_eq!(JobRow::from_job(&j).started_by_label(), "orchestrator");
+        j.started_in = Some(JobPlace::Orchestrator);
+        assert_eq!(JobRow::from_job(&j).started_by_label(), "orchestrator");
+        j.started_in = Some(JobPlace::Pane("k3v7q2xa".into()));
+        let r = JobRecord::finished(&j, JobStatus::Ok, at(14, 2));
+        for row in [JobRow::from_job(&j), JobRow::from_record(&r)] {
+            assert_eq!((row.started_by_label(), row.started_by_detail()), ("split pane".into(), "split pane".into()));
+        }
+        j.started_in = None;
         j.started_by = Some(JobStarter { workspace: "alpha".into(), agent: Some("developer".into()), task: None });
         assert_eq!(JobRow::from_job(&j).started_by_label(), "alpha");
         assert_eq!(JobRow::from_job(&j).started_by_detail(), "alpha (developer)");

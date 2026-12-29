@@ -466,7 +466,7 @@ fn the_chip_follows_the_pointer_inside_the_window(cx: &mut TestAppContext) {
     assert_eq!(chip.origin, main.center() + point(px(12.0), px(12.0)));
     assert_eq!(chip.size.height, px(32.0));
     let grip = read(cx, h, |w, _| w.pane_drag.borrow().as_ref().unwrap().says());
-    assert_eq!(grip, (Some("command-line"), "Shell".to_string()));
+    assert_eq!(grip, (Some("command-line".to_string()), "Shell".to_string()));
     to(cx, h, point(px(1595.0), px(995.0)));
     let chip = bounds_in(cx, h, "pane-drag-chip").unwrap();
     assert!(chip.right() <= px(1600.0) && chip.bottom() <= px(1000.0), "{chip:?}");

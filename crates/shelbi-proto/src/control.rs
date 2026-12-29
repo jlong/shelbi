@@ -990,8 +990,10 @@ pub enum ServerMsg {
     },
     /// A change made by another client (broadcast; no `request_id`).
     Changed(ChangeNote),
-    /// The client should re-exec (a TUI) or prompt for relaunch and send no
-    /// further commands (the desktop app). Pushed to a subscriber when the
+    /// The client should re-exec (a TUI), or hold its commands and verify the
+    /// daemon it reconnects to (the desktop app, which prompts for relaunch
+    /// only when that daemon, or the app on disk, is another build). Pushed
+    /// to a subscriber when the
     /// daemon reloads ([`ClientMsg::ReloadClients`]) or when the subscriber's
     /// hello announced a version different from the daemon's (it is out of
     /// date). `reason` is a short operator-facing phrase. Broadcast; no

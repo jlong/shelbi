@@ -96,7 +96,7 @@ use shelbi_app::jobs::{
 };
 use shelbi_app::source::{ProjectHandle, ProjectSource};
 use shelbi_app::theme::Tone;
-use shelbi_state::awareness::{JobKind, JobStatus};
+use shelbi_state::awareness::{JobKind, JobPlace, JobStatus};
 
 use super::estimate_bar;
 use super::floating_pane::{
@@ -143,6 +143,8 @@ pub struct JobsView {
     model: JobsModel,
     /// The open job's sheet.
     sheet: Option<JobSheet>,
+    /// A job to open the sheet of once a read has it ([`Self::open_job`]).
+    wanted: Option<String>,
     /// A closed sheet sliding back out.
     closing: SlideOut<JobSheet>,
     /// The sheet's width (the window's task pane width) and a drag of its
@@ -238,6 +240,7 @@ impl JobsView {
             source,
             model: JobsModel::Loading,
             sheet: None,
+            wanted: None,
             closing: SlideOut::default(),
             pane_frame: PaneFrame::default(),
             focus: cx.focus_handle(),
@@ -277,6 +280,7 @@ impl JobsView {
     /// Drop the sheet at once, without sliding it out (a switch to the
     /// other segment: nothing would see it go).
     pub fn dismiss_sheet(&mut self, cx: &mut Context<Self>) {
+        self.wanted = None;
         self.pane_frame.cancel_resize();
         self.closing.clear();
         if self.sheet.take().is_some() {
@@ -309,10 +313,31 @@ impl JobsView {
         self.closing.get().is_some()
     }
 
-    /// Open job `id`'s sheet, as a click on its row does.
-    #[cfg(any(test, feature = "visual-check"))]
-    pub fn open_job(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_sheet(id, window, cx);
+    /// Open job `id`'s sheet from elsewhere (its pill on the pane it runs
+    /// for), as a click on its row does. The view may be new, or its last
+    /// read older than the job: the sheet opens on the first frame that has
+    /// the job, running or finished since. Another job's sheet goes at once.
+    pub fn open_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.needs_focus = true;
+        if self.sheet.as_ref().is_none_or(|s| s.id != id) {
+            self.dismiss_sheet(cx);
+            self.wanted = Some(id.to_string());
+            self.refresh();
+        }
+        cx.notify();
+    }
+
+    /// Open the sheet of the job that is wanted, once the model has it.
+    fn open_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.wanted.as_ref().and_then(|id| self.model.rows().iter().find(|r| r.id == *id)) else {
+            return;
+        };
+        let id = row.id.clone();
+        // The running jobs' cards head the list.
+        if row.is_running() {
+            self.scroll.set_offset(gpui::Point::default());
+        }
+        self.open_sheet(&id, window, cx);
     }
 
     /// What the view shows.
@@ -381,6 +406,7 @@ impl JobsView {
         let Some(row) = self.model.rows().iter().find(|r| r.id == id).cloned() else {
             return;
         };
+        self.wanted = None;
         // A sheet opened while another slides out shows at once.
         self.closing.clear();
         let (project, load_row) = (self.project.clone(), row.clone());
@@ -606,10 +632,11 @@ fn kind_chip(row: &JobRow, theme: &Theme) -> Div {
         .debug_selector(selector("kind", &row.id))
 }
 
-/// Who started it: a person for a worker's workspace, the robot for the
-/// orchestrator, its full name (agent, task) on hover.
+/// Who started it: a person for a worker's workspace or a split pane, the
+/// robot for the orchestrator, its full name (agent, task) on hover.
 fn started_by_chip(row: &JobRow, theme: &Theme) -> impl IntoElement {
-    let icon = if row.started_by.is_some() {
+    let in_pane = matches!(row.started_in, Some(JobPlace::Pane(_)));
+    let icon = if in_pane || row.started_by.is_some() {
         heroicon(icons::USER_SMALL)
     } else {
         heroicon(icons::ROBOT).size(px(14.0))
@@ -939,6 +966,7 @@ impl Render for JobsView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
+        self.open_wanted(window, cx);
         let theme = Theme::of(cx);
         let table = self.render_body(&theme, cx);
         let sheet = self.render_sheet(&theme, cx);
@@ -1081,7 +1109,7 @@ mod tests {
     const LONG: &str = "zsh -c 'cd /Users/me/Workspaces/shelbi/desktop && cargo clippy --all-targets -- -D warnings && cargo test'";
 
     fn job(id: &str, kind: JobKind, target: &str, label: Option<&str>, started_at: DateTime<Utc>) -> Job {
-        Job { id: id.into(), kind, target: target.into(), label: label.map(str::to_string), started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, remote: None }
+        Job { id: id.into(), kind, target: target.into(), label: label.map(str::to_string), started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, started_in: None, remote: None }
     }
 
     fn set_jobs(jobs: Vec<Job>) {
@@ -1548,7 +1576,7 @@ mod tests {
             vcx.update(|window, cx| window.draw(cx).clear(cx));
         };
 
-        vcx.update(|window, cx| view.update(cx, |v, cx| v.open_job("j2", window, cx)));
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.open_job("j2", cx)));
         draw(&mut vcx);
         let start = vcx.debug_bounds("job-sheet").unwrap();
         assert!(start.left() >= right, "it starts past the right edge: {start:?}");

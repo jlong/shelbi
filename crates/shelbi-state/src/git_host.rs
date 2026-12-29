@@ -33,8 +33,9 @@
 //! `git.host: local`. So an outage never changes what a project does, and a
 //! real failure still surfaces from the step that needed the repository.
 //!
-//! [`for_project`] only reads the checkout, so it's cheap enough to ask before
-//! every action. [`check`] also asks `gh` whether it's signed in; it's for
+//! [`for_project`] only reads the checkout (and keeps what it read until the
+//! checkout's git config changes), so it's cheap enough to ask before every
+//! action. [`check`] also asks `gh` whether it's signed in; it's for
 //! telling the user (Settings ▸ Project), not for routing.
 
 use std::path::{Path, PathBuf};
@@ -454,7 +455,96 @@ enum Origin {
     Url(String),
 }
 
+/// How long a read of a checkout's `origin` is used while none of its config
+/// files has changed: a bound on what an `[include]` elsewhere can hide. Longer
+/// than the CI poll's 30 seconds, the most frequent asker.
+const ORIGIN_REUSE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What a checkout's `origin` was last read as, and its config files then.
+struct OriginRead {
+    stamp: ConfigStamp,
+    at: std::time::Instant,
+    origin: Origin,
+}
+
+/// The config files `git remote` answers from, as they are on disk: the
+/// checkout's own and the user's. Each one's time, size and inode, `None`
+/// where there is none.
+#[derive(PartialEq, Eq)]
+struct ConfigStamp(Vec<Option<(std::time::SystemTime, u64, u64)>>);
+
+impl ConfigStamp {
+    /// `None` for a checkout whose `.git` isn't a folder (a worktree, a
+    /// submodule): its config is elsewhere, so it isn't kept.
+    fn of(repo: &Path) -> Option<ConfigStamp> {
+        let git_dir = repo.join(".git");
+        if !git_dir.is_dir() {
+            return None;
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")));
+        let files = [
+            Some(git_dir.join("config")),
+            home.map(|h| h.join(".gitconfig")),
+            xdg.map(|x| x.join("git").join("config")),
+            std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from),
+        ];
+        Some(ConfigStamp(files.iter().map(|f| f.as_deref().and_then(file_stamp)).collect()))
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((meta.modified().ok()?, meta.len(), ino))
+}
+
+/// `origin` in `repo`, read again only when its config has changed or
+/// [`ORIGIN_REUSE`] has passed. The hub's per-project passes (the CI poll,
+/// the GitHub reconcile, every action's routing) ask this of every open
+/// project, and each read is two `git` processes.
 fn origin_url(repo: &Path) -> Origin {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static READS: LazyLock<Mutex<HashMap<PathBuf, OriginRead>>> = LazyLock::new(Mutex::default);
+    let Some(stamp) = ConfigStamp::of(repo) else {
+        return read_origin_url(repo);
+    };
+    {
+        let reads = READS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(read) = reads.get(repo) {
+            if read.stamp == stamp && read.at.elapsed() < ORIGIN_REUSE {
+                return read.origin.clone();
+            }
+        }
+    }
+    let origin = read_origin_url(repo);
+    let mut reads = READS.lock().unwrap_or_else(|p| p.into_inner());
+    match origin {
+        // A checkout git couldn't read may be one moment from readable.
+        Origin::Unreadable(_) => {
+            reads.remove(repo);
+        }
+        Origin::Missing | Origin::Url(_) => {
+            reads.insert(
+                repo.to_path_buf(),
+                OriginRead {
+                    stamp,
+                    at: std::time::Instant::now(),
+                    origin: origin.clone(),
+                },
+            );
+        }
+    }
+    origin
+}
+
+fn read_origin_url(repo: &Path) -> Origin {
     if shelbi_core::platform::git_is_stub() {
         return Origin::Unreadable(Cause::GitMissing);
     }
@@ -935,6 +1025,29 @@ mod tests {
         let dir = repo();
         git(dir.path(), &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
         assert!(for_repo(None, dir.path()).on_github());
+    }
+
+    #[test]
+    fn origin_is_read_again_once_the_checkout_changes_it() {
+        let dir = repo();
+        assert_eq!(for_repo(None, dir.path()), Capabilities::LocalGit { origin: false });
+        // Kept while nothing changes: the same answer from the same config.
+        assert_eq!(origin_url(dir.path()), Origin::Missing);
+        // Without asking git: a checkout git can't read now still answers
+        // from its unchanged config.
+        let head = dir.path().join(".git").join("HEAD");
+        let was = std::fs::read(&head).unwrap();
+        std::fs::write(&head, "not a ref\n").unwrap();
+        assert!(matches!(read_origin_url(dir.path()), Origin::Unreadable(_)), "git can't read it");
+        assert_eq!(origin_url(dir.path()), Origin::Missing);
+        std::fs::write(&head, was).unwrap();
+        git(dir.path(), &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
+        assert!(for_repo(None, dir.path()).on_github(), "a new origin is seen at once");
+        let bare = Scratch::new();
+        git(dir.path(), &["remote", "set-url", "origin", &bare.path().to_string_lossy()]);
+        assert_eq!(for_repo(None, dir.path()), Capabilities::LocalGit { origin: true });
+        git(dir.path(), &["remote", "remove", "origin"]);
+        assert_eq!(for_repo(None, dir.path()), Capabilities::LocalGit { origin: false });
     }
 
     #[test]

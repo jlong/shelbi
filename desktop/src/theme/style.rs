@@ -44,7 +44,7 @@ use gpui::{
 use shelbi_core::StatusCategory;
 
 use super::motion::fill_layer;
-use super::Theme;
+use super::{Sides, Theme};
 use crate::assets::{heroicon, icons, status_glyph, Icon, StatusGlyph, ICON_SIZE, ICON_SIZE_BUTTON};
 use crate::elements::exact_text::exact_text;
 
@@ -299,10 +299,30 @@ fn ring_shadow(color: Hsla) -> BoxShadow {
     }
 }
 
-/// Paint `el` as the selected nav row, or the selected tab: the canvas chip,
-/// lifted with the raised card's drops.
+/// Paint `el` as the selected tab: the canvas chip, lifted with the raised
+/// card's drops. A row in a region is a [`region_chip`].
 pub fn nav_chip<E: Styled>(el: E, theme: &Theme) -> E {
     el.bg(theme.nav_selected).shadow(raised_drops(theme))
+}
+
+/// Paint `el` as the selected row in a region (the sidebar, a panel, the
+/// docs' tree, Settings' sidebar): [`nav_chip`], its corners `radius`, but
+/// cut at the window's card's edge while the card slides over the region
+/// ([`Theme::chip_sides`]). It is the color of the surface it doesn't sit
+/// on, so each part of it changes as the card reaches it, with the surface
+/// around it. Its content must come after this.
+pub fn region_chip<E: Styled + ParentElement>(el: E, radius: Pixels, theme: &Theme) -> E {
+    surface_fill(el, theme.chip_sides(), theme.nav_selected, radius).shadow(raised_drops(theme))
+}
+
+/// `el` filled with `fill`, or, while the window's card slides over its
+/// region, with `sides` cut at the card's edge ([`super::card::split_fill`]).
+/// Its content must come after this.
+pub fn surface_fill<E: Styled + ParentElement>(el: E, sides: Option<Sides>, fill: Hsla, radius: Pixels) -> E {
+    match sides {
+        Some(sides) => el.child(super::card::split_fill(sides, radius)),
+        None => el.bg(fill),
+    }
 }
 
 /// Paint `el` as a raised surface: a menu, a popover, the palette, a dialog.
@@ -332,7 +352,7 @@ pub fn row_state_rounded(
     if current {
         let d = d.text_color(theme.text_loud).font_weight(FontWeight::MEDIUM);
         if chip_inline {
-            nav_chip(d, theme)
+            region_chip(d, radius, theme)
         } else {
             d
         }
@@ -364,10 +384,11 @@ pub fn row_radius(height: Pixels) -> Pixels {
     px((h / 2.0).min((SINGLE_LINE_H / 2.0 - over).max(TALL_ROW_RADIUS)))
 }
 
-/// The selection chip while it slides, at `bounds`: [`nav_chip`] in the
+/// The selection chip while it slides, at `bounds`: [`region_chip`] in the
 /// shape of the row it is over.
 pub fn sliding_nav_chip(bounds: gpui::Bounds<Pixels>, theme: &Theme) -> Div {
-    super::motion::floating_chip(bounds, |d| nav_chip(d.rounded(row_radius(bounds.size.height)), theme))
+    let radius = row_radius(bounds.size.height);
+    super::motion::floating_chip(bounds, |d| region_chip(d.rounded(radius), radius, theme))
 }
 
 /// The Navigation component's Hotkey: a chord's keys as plain text glyphs

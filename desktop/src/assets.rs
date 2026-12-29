@@ -72,6 +72,9 @@
 //! section chevron), under `assets/icons/glyphs/`: drawn at Figma's 12pt
 //! with [`glyph`], since [`heroicon`] draws only at 20pt and 14pt.
 //!
+//! The marks of the programs shells run ([`program_mark`]) are cut from the
+//! bundled symbols font (`elements::pane_icon`), not vendored as files.
+//!
 //! The last is the **checkbox mark** ([`check_mark`]): Settings' checked
 //! box draws the Figma file's `Icon / check` (node 2169:675), the Heroicons
 //! check at 12pt with a 1.5pt stroke, vendored as Figma exports it under
@@ -80,6 +83,8 @@
 use std::borrow::Cow;
 
 use gpui::{px, svg, AssetSource, Pixels, Result, SharedString, Styled, Svg};
+
+use crate::elements::pane_icon;
 
 /// The width and height an icon renders at, unless it is a small one.
 pub const ICON_SIZE: Pixels = px(20.0);
@@ -132,6 +137,12 @@ impl Icon {
 /// Shelbi's views draw an icon.
 pub fn heroicon(icon: Icon) -> Svg {
     svg().path(icon.path()).size(icon.size).flex_none()
+}
+
+/// The mark of a program a shell runs, `glyph` of the bundled symbols font
+/// (`elements::pane_icon`), in a box `side` wide and high.
+pub fn program_mark(glyph: char, side: Pixels) -> Svg {
+    svg().path(pane_icon::mark_path(glyph)).size(side).flex_none()
 }
 
 /// The width and height a status glyph renders at.
@@ -397,6 +408,8 @@ heroicons! {
     /// The Jobs screen's nav icon and palette entry (background jobs, a
     /// queue of them), and its empty state.
     QUEUE_LIST = "queue-list";
+    /// The Documentation header's table of contents button.
+    LIST_BULLET = "list-bullet";
     /// The Reminders screen's icon everywhere: its nav drawing, palette
     /// entry, title and empty state (and a one-shot reminder's glyph; a
     /// watch job's activity line too).
@@ -408,8 +421,8 @@ heroicons! {
     #[allow(dead_code)]
     ARROW_DOWN = "arrow-down";
     CHEVRON_UP = "chevron-up";
-    /// The terminal search bar's newer-match button (a dropdown's chevron
-    /// is `CHEVRON_DOWN_SMALL`).
+    /// The next-match button of a find bar, a terminal's and a document's (a
+    /// dropdown's chevron is `CHEVRON_DOWN_SMALL`).
     CHEVRON_DOWN = "chevron-down";
     /// The agent editor's Workflow assignments rows (they open the
     /// workflow).
@@ -645,7 +658,7 @@ const GEIST_MONO: &[&[u8]] = &[
 /// terminal's fallback for the private-use icons prompts and agents print,
 /// which no system font covers. CJK and emoji fall back through the system
 /// (CoreText's cascade).
-const NERD_SYMBOLS: &[u8] = include_bytes!(concat!(
+pub const NERD_SYMBOLS: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf"
 ));
@@ -751,7 +764,8 @@ mod coretext {
     }
 }
 
-/// The app's asset source: the Heroicons first, then gpui-kit's assets.
+/// The app's asset source: the Heroicons first, then the marks of the programs
+/// shells run (`elements::pane_icon`), then gpui-kit's assets.
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -764,6 +778,9 @@ impl AssetSource for Assets {
             .find(|(p, _)| *p == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        if let Some(mark) = pane_icon::mark_svg(path) {
+            return Ok(Some(Cow::Owned(mark.into_bytes())));
         }
         gpui_kit::assets::Assets.load(path)
     }
@@ -961,8 +978,8 @@ mod tests {
 
     /// A dropdown's chevron is Figma's `chevron-down-small`, drawn as
     /// exported (2342:37950), and the 20pt Heroicons chevron is left only
-    /// to the terminal search bar's newer-match button, which opens no
-    /// menu.
+    /// to the next-match buttons of a terminal's and a document's find bars,
+    /// which open no menu.
     #[test]
     fn dropdowns_draw_the_small_chevron() {
         assert_eq!(crate::theme::style::DROPDOWN_CHEVRON, icons::CHEVRON_DOWN_SMALL);
@@ -972,7 +989,7 @@ mod tests {
         assert!(svg.contains(r#"stroke-width="1.25""#));
 
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let allowed = [src.join("assets.rs"), src.join("elements/terminal/mod.rs")];
+        let allowed = ["assets.rs", "elements/terminal/mod.rs", "views/doc_editor/mod.rs"].map(|file| src.join(file));
         let mut files = vec![src];
         let mut offenders = Vec::new();
         while let Some(path) = files.pop() {

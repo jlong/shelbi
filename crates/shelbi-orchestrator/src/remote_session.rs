@@ -148,6 +148,12 @@ impl RelayHandle {
         self.channel.is_reachable()
     }
 
+    /// Whether the far `shelbi relay` ever said hello: whether SSH ever got it
+    /// there.
+    fn greeted(&self) -> bool {
+        self.channel.peer_version(Duration::ZERO).is_ok()
+    }
+
     /// Why the channel went down. Blocks briefly ([`EXIT_WAIT`]) for the
     /// relay to finish exiting.
     fn failure(&self) -> ConnectionFailure {
@@ -431,6 +437,148 @@ pub fn reset_relays() {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
+    relay_failures().lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+// ===========================================================================
+// Relay start backoff
+// ===========================================================================
+
+/// How long after a relay fails to start the next background start may wait,
+/// at first. Doubles with each failure in a row, up to [`RELAY_RETRY_MAX`].
+const RELAY_RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// The longest a machine that stopped answering goes without a background
+/// try: how late, at most, the hub notices it's back (Tailscale or a person
+/// opening one of its workspaces says so sooner).
+const RELAY_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// A relay that couldn't be started: when, why, and how long the next
+/// background start waits.
+struct RelayFailure {
+    at: Instant,
+    wait: Duration,
+    failure: ConnectionFailure,
+}
+
+/// The machines whose relay last failed to start, by [`host_key`]. One for
+/// the process, like the relay cache: every workspace loop of every project
+/// on a machine shares its answer, so a machine that is down costs one `ssh`
+/// per wait, not one per workspace per poll.
+fn relay_failures() -> &'static Mutex<HashMap<String, RelayFailure>> {
+    static FAILURES: OnceLock<Mutex<HashMap<String, RelayFailure>>> = OnceLock::new();
+    FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One lock per machine, held while its relay starts, so the loops that all
+/// find it missing start one between them and the rest use it (or its
+/// failure).
+fn relay_start_lock(key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
+    locks.entry(key.to_string()).or_default().clone()
+}
+
+/// Why the last start failed, while the next background one still waits.
+fn waiting_failure(key: &str) -> Option<ConnectionFailure> {
+    let failures = relay_failures().lock().unwrap_or_else(|p| p.into_inner());
+    failures.get(key).filter(|f| f.at.elapsed() < f.wait).map(|f| f.failure.clone())
+}
+
+/// Who an operation over a machine's relay is for, which decides whether a
+/// failed start's wait holds for it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Asker {
+    /// Background work (a poll, a sweep): it waits out the last failure with
+    /// every other poll of the machine ([`waiting_failure`]).
+    Poll,
+    /// A person waiting on it, such as a pane being opened or reconnected:
+    /// it tries the machine rather than take the polls' last failure, still
+    /// one start at a time for the machine. Only a failure from a start that
+    /// ended after `since` (its own, or one it waited on) holds for it, so
+    /// its own pace (a pane's reconnect backoff) is what spaces its tries.
+    Person { since: Instant },
+}
+
+impl Asker {
+    /// A person, asking now.
+    pub(crate) fn person() -> Self {
+        Asker::Person { since: Instant::now() }
+    }
+}
+
+/// The failure that holds for `asker` instead of a fresh start of `key`'s
+/// relay, if any.
+fn failure_for(key: &str, asker: Asker) -> Option<ConnectionFailure> {
+    match asker {
+        Asker::Poll => waiting_failure(key),
+        Asker::Person { since } => {
+            let failures = relay_failures().lock().unwrap_or_else(|p| p.into_inner());
+            failures.get(key).filter(|f| f.at >= since).map(|f| f.failure.clone())
+        }
+    }
+}
+
+fn note_relay_failure(key: &str, failure: &ConnectionFailure) {
+    let mut failures = relay_failures().lock().unwrap_or_else(|p| p.into_inner());
+    let wait = failures
+        .get(key)
+        .map_or(RELAY_RETRY_FIRST, |last| (last.wait * 2).min(RELAY_RETRY_MAX));
+    failures.insert(
+        key.to_string(),
+        RelayFailure {
+            at: Instant::now(),
+            wait,
+            failure: failure.clone(),
+        },
+    );
+}
+
+/// Whether `host` is waiting out a relay start that failed because SSH itself
+/// couldn't connect or sign in: every other `ssh` to it would fail the same
+/// way, after the same timeout, until the wait is over.
+pub(crate) fn cannot_connect_for_now(host: &Host) -> bool {
+    use shelbi_ssh::failure::FailedPart;
+    waiting_failure(&host_key(host)).is_some_and(|f| matches!(f.part, FailedPart::Ssh | FailedPart::SignIn))
+}
+
+/// Whether SSH reaches `host`, as its relay says: the cached one, or one
+/// started now (one start at a time for the machine, and none while a failed
+/// one waits). Only a relay that failed to connect or sign in, or a machine
+/// Tailscale says is offline, says no; a relay that connected and then failed
+/// says nothing about plain `ssh`.
+pub(crate) fn ssh_reaches(host: &Host) -> bool {
+    use shelbi_ssh::failure::FailedPart;
+    let refused = |f: &ConnectionFailure| matches!(f.part, FailedPart::Ssh | FailedPart::SignIn);
+    match get_relay(host, &relay_bin_for_host(host)) {
+        // A relay just started says nothing until it says hello, or its `ssh`
+        // gives up: wait for one or the other (no longer than an attempt).
+        Ok(handle) => {
+            if handle.channel().peer_version(TRY_DEADLINE).is_ok() || handle.reachable() {
+                return true;
+            }
+            // It went down without a word: its own `ssh` says why.
+            forget_dead_relay(host, &handle);
+            !refused(&handle.failure())
+        }
+        Err(OpError::Client(_)) => true,
+        Err(OpError::Offline(_)) => false,
+        Err(OpError::Unreachable(f)) => !refused(&f),
+    }
+}
+
+/// Try `host` again at the next operation, without waiting out the last
+/// failure: a person asked for it, or the machine is known to be back.
+pub(crate) fn retry_relay_now(host: &Host) {
+    forget_relay_failures(&host_key(host));
+}
+
+/// Start `key`'s waits over: its relay got there, or it is to be tried now.
+fn forget_relay_failures(key: &str) {
+    let mut failures = relay_failures().lock().unwrap_or_else(|p| p.into_inner());
+    if !failures.is_empty() {
+        failures.remove(key);
+    }
 }
 
 /// The per-machine cache key (the SSH hostname; `local` for the local host,
@@ -463,29 +611,69 @@ pub fn offline(host: &Host) -> Option<String> {
 /// Get a reachable relay for `host`, creating it (or replacing a dead one) via
 /// the seam, unless the machine is offline. The channel is opened outside the
 /// cache lock so a slow SSH start never serializes other machines.
+///
+/// One start at a time per machine, and after one fails the next waits
+/// ([`RELAY_RETRY_FIRST`], doubling to [`RELAY_RETRY_MAX`]): until then every
+/// caller gets that failure at once. A machine that is down without Tailscale
+/// saying so would otherwise cost an `ssh` (and its connect timeout) per
+/// workspace per poll, in every project on it. [`retry_relay_now`] ends the
+/// wait.
 fn get_relay(host: &Host, bin: &str) -> std::result::Result<Arc<RelayHandle>, OpError> {
+    get_relay_for(host, bin, Asker::Poll)
+}
+
+/// [`get_relay`] for `asker`: a person ([`Asker::Person`]) doesn't wait out
+/// the background polls' last failure, but still starts no relay while
+/// another start for the machine is under way, and shares how that one went.
+fn get_relay_for(host: &Host, bin: &str, asker: Asker) -> std::result::Result<Arc<RelayHandle>, OpError> {
     let key = host_key(host);
-    {
+    let cached = || {
         let cache = relay_cache().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(handle) = cache.get(&key) {
-            if handle.reachable() {
-                return Ok(handle.clone());
+        let handle = cache.get(&key).cloned();
+        drop(cache);
+        match handle {
+            Some(handle) if handle.reachable() => {
+                if handle.greeted() {
+                    forget_relay_failures(&key);
+                }
+                Some(handle)
             }
+            Some(dead) => {
+                forget_dead_relay(host, &dead);
+                None
+            }
+            None => None,
         }
+    };
+    if let Some(handle) = cached() {
+        return Ok(handle);
     }
     if let Some(offline) = offline(host) {
         return Err(OpError::Offline(offline));
     }
-    // Open a fresh relay without holding the lock.
-    let handle = Arc::new(seam().open_relay(host, bin).map_err(OpError::Unreachable)?);
-    let mut cache = relay_cache().lock().unwrap_or_else(|p| p.into_inner());
-    // Another thread may have raced us to a reachable channel; prefer it and let
-    // ours drop (closing the extra SSH child).
-    if let Some(existing) = cache.get(&key) {
-        if existing.reachable() {
-            return Ok(existing.clone());
-        }
+    if let Some(failure) = failure_for(&key, asker) {
+        return Err(OpError::Unreachable(failure));
     }
+    let start = relay_start_lock(&key);
+    let _starting = start.lock().unwrap_or_else(|p| p.into_inner());
+    // Whoever held the lock before us has just started one, or failed to.
+    if let Some(handle) = cached() {
+        return Ok(handle);
+    }
+    if let Some(failure) = failure_for(&key, asker) {
+        return Err(OpError::Unreachable(failure));
+    }
+    // Open a fresh relay without holding the cache lock.
+    let handle = match seam().open_relay(host, bin) {
+        Ok(handle) => Arc::new(handle),
+        Err(failure) => {
+            note_relay_failure(&key, &failure);
+            return Err(OpError::Unreachable(failure));
+        }
+    };
+    // Its failures are forgotten once it says hello, not here: `ssh`
+    // starting says nothing about the machine answering.
+    let mut cache = relay_cache().lock().unwrap_or_else(|p| p.into_inner());
     cache.insert(key, handle.clone());
     Ok(handle)
 }
@@ -505,6 +693,30 @@ pub(crate) fn drop_relay(host: &Host) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&host_key(host));
+}
+
+/// Forget `dead`, `host`'s cached relay that went down. One that never said
+/// hello never got there: its failure is the machine's
+/// ([`note_relay_failure`]), and the next start waits. `ssh` starting is
+/// all [`SshSeam::open_relay`] waits for, so a machine that doesn't answer
+/// shows up here, when the connect times out, rather than as a failed start.
+fn forget_dead_relay(host: &Host, dead: &Arc<RelayHandle>) {
+    let key = host_key(host);
+    let removed = {
+        let mut cache = relay_cache().lock().unwrap_or_else(|p| p.into_inner());
+        match cache.get(&key) {
+            Some(cached) if Arc::ptr_eq(cached, dead) => cache.remove(&key),
+            _ => None,
+        }
+    };
+    // Whoever removed it says why, once.
+    if removed.is_some() {
+        if dead.greeted() {
+            forget_relay_failures(&key);
+        } else {
+            note_relay_failure(&key, &dead.failure());
+        }
+    }
 }
 
 /// Cache a relay to `host` from the seam, even for an offline machine: it
@@ -563,6 +775,18 @@ fn with_channel<T>(
     bin: &str,
     f: impl Fn(&RelayChannel) -> std::result::Result<T, ClientError>,
 ) -> std::result::Result<T, OpError> {
+    with_channel_for(host, bin, Asker::Poll, f)
+}
+
+/// [`with_channel`] for `asker` ([`get_relay_for`]). A person's retry after
+/// the relay died takes the failure that relay left, if it never got there,
+/// rather than start another at once: one start per attempt.
+fn with_channel_for<T>(
+    host: &Host,
+    bin: &str,
+    asker: Asker,
+    f: impl Fn(&RelayChannel) -> std::result::Result<T, ClientError>,
+) -> std::result::Result<T, OpError> {
     let on_relay = |handle: &RelayHandle| {
         let result = f(handle.channel());
         // "No such session" is the machine talking too.
@@ -572,13 +796,14 @@ fn with_channel<T>(
         result
     };
     let attempt = || {
-        let handle = get_relay(host, bin)?;
+        let handle = get_relay_for(host, bin, asker)?;
         match on_relay(&handle) {
             Err(e) if handle.lost(&e) => {
                 // The relay died mid-request: start a fresh one and retry. The
                 // session kept running; the client reconnects by sequence number.
-                drop_relay(host);
-                let handle = get_relay(host, bin)?;
+                // Unless it never got there: then the retry waits.
+                forget_dead_relay(host, &handle);
+                let handle = get_relay_for(host, bin, asker)?;
                 on_relay(&handle).map_err(|e| handle.op_error(e))
             }
             other => other.map_err(OpError::Client),
@@ -641,6 +866,8 @@ pub fn resolve_remote_bin(machine: &str) -> Result<String> {
 /// says about it. An answer is noted, so every process then knows it's up.
 pub fn try_host(host: &Host) -> std::result::Result<(), ConnectionFailure> {
     seam().answers(host)?;
+    // It answers: the next operation starts its relay at once.
+    retry_relay_now(host);
     if let Host::Ssh { host } = host {
         tailnet::note_answer(host);
     }
@@ -700,8 +927,14 @@ pub fn relay_bin_for_host(host: &Host) -> String {
 /// Spawn a detached session running `spec` on `host`, using remote binary
 /// `bin`. The session outlives the SSH connection (the remote launcher detaches
 /// it with stdio redirected).
+///
+/// A launch that went through means `ssh` reached the machine: the relay is
+/// tried again at once ([`retry_relay_now`]) rather than after the last
+/// failure's wait, so the dispatch that launched it sees its agent come up.
 pub fn spawn_remote_session(host: &Host, bin: &str, spec: &SpawnSpec) -> Result<()> {
-    seam().launch(host, bin, spec)
+    seam().launch(host, bin, spec)?;
+    retry_relay_now(host);
+    Ok(())
 }
 
 // ===========================================================================
@@ -978,6 +1211,9 @@ fn unreachable(host: &Host, e: OpError) -> RemoteAttachError {
 /// Sign in to `host` for something the user just opened, when no relay is up:
 /// see [`attach`].
 pub(crate) fn sign_in_for_user(host: &Host) -> std::result::Result<(), RemoteAttachError> {
+    // A person is waiting on this one: it doesn't wait out the background
+    // polls' last failure.
+    retry_relay_now(host);
     if relay_cached(host) {
         return Ok(());
     }
@@ -989,22 +1225,27 @@ pub(crate) fn sign_in_for_user(host: &Host) -> std::result::Result<(), RemoteAtt
 
 /// Whether `host` has a session named `name`, and it is live (`Some(false)`:
 /// only ones that ended).
+///
+/// For a person ([`crate::machine_panes`] opening or restoring a pane): it
+/// tries the machine rather than wait out the polls' last failure
+/// ([`Asker::Person`]).
 pub(crate) fn found(host: &Host, name: &str) -> std::result::Result<Option<bool>, RemoteAttachError> {
     let bin = relay_bin_for_host(host);
-    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
+    let sessions =
+        with_channel_for(host, &bin, Asker::person(), |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
     Ok(sessions.iter().filter(|s| s.name == name).map(|s| s.alive).max())
 }
 
 /// Ask `host`'s own relay about one of `project`'s panes there
 /// (`shelbi_app::panes::remote`). [`RemoteAttachError::Failed`] from a relay
-/// that can't be asked.
+/// that can't be asked. For a person, as [`found`] is.
 pub(crate) fn ask_panes(
     host: &Host,
     project: &str,
     request: &[u8],
 ) -> std::result::Result<Vec<u8>, RemoteAttachError> {
     let bin = relay_bin_for_host(host);
-    with_channel(host, &bin, |ch| ch.open_pane(project)?.call(request)).map_err(|e| match e {
+    with_channel_for(host, &bin, Asker::person(), |ch| ch.open_pane(project)?.call(request)).map_err(|e| match e {
         OpError::Client(e) => RemoteAttachError::Failed(e.to_string()),
         e => unreachable(host, e),
     })
@@ -1025,13 +1266,14 @@ pub(crate) fn ask_panes(
 pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, RemoteAttachError> {
     sign_in_for_user(host)?;
     let bin = relay_bin_for_host(host);
-    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
+    let asker = Asker::person();
+    let sessions = with_channel_for(host, &bin, asker, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
     let Some(session) = sessions.iter().find(|s| s.alive && s.name == name) else {
         return Err(RemoteAttachError::NoSession {
             exited: sessions.iter().any(|s| s.name == name),
         });
     };
-    with_channel(host, &bin, |ch| {
+    with_channel_for(host, &bin, asker, |ch| {
         let stream = ch.open(&session.short_id)?;
         let (conn, events) = Connection::connect(Box::new(stream), None, capability::ALL)?;
         let (cols, rows) = match conn.info() {
@@ -1056,16 +1298,38 @@ pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, Remo
 /// Unlike [`attach`] it never signs in: the relay that calls it runs over a
 /// non-interactive SSH channel, with nobody to ask, so it relies on the
 /// machine's credentials as the hub's own background polling does.
-/// Blocking.
+///
+/// A pane is being opened or reconnected for a person, so it tries the
+/// machine rather than take the background polls' last failure: one start at
+/// a time for the machine, at the pace of the pane's own reconnects
+/// ([`Asker::Person`]). Blocking.
 pub fn open_stream(host: &Host, name: &str) -> std::result::Result<shelbi_client::RelayStream, RemoteAttachError> {
+    open_stream_for(host, name, Asker::person())
+}
+
+/// [`open_stream`] for background work (a look at what a pane is doing): it
+/// waits out a failed start with the polls.
+pub(crate) fn open_stream_in_background(
+    host: &Host,
+    name: &str,
+) -> std::result::Result<shelbi_client::RelayStream, RemoteAttachError> {
+    open_stream_for(host, name, Asker::Poll)
+}
+
+fn open_stream_for(
+    host: &Host,
+    name: &str,
+    asker: Asker,
+) -> std::result::Result<shelbi_client::RelayStream, RemoteAttachError> {
     let bin = relay_bin_for_host(host);
-    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
+    let sessions =
+        with_channel_for(host, &bin, asker, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
     let Some(session) = sessions.iter().find(|s| s.alive && s.name == name) else {
         return Err(RemoteAttachError::NoSession {
             exited: sessions.iter().any(|s| s.name == name),
         });
     };
-    with_channel(host, &bin, |ch| ch.open(&session.short_id)).map_err(|e| match e {
+    with_channel_for(host, &bin, asker, |ch| ch.open(&session.short_id)).map_err(|e| match e {
         OpError::Offline(_) | OpError::Unreachable(_) => unreachable(host, e),
         other => RemoteAttachError::Failed(format!("opening `{name}` on `{}`: {other}", host_label(host))),
     })
@@ -1578,5 +1842,189 @@ mod tests {
         );
         assert_eq!(relay_bin_for_host(&Host::Ssh { host: "build-2".into() }), "shelbi");
         std::env::remove_var("SHELBI_HOME");
+    }
+
+    /// A machine that is down without Tailscale saying so: every relay start
+    /// fails, after `delay`, and is counted. `up` brings it back.
+    struct DownSeam {
+        starts: Mutex<usize>,
+        delay: Duration,
+        up: std::sync::atomic::AtomicBool,
+        /// Its `ssh` starts, and then gives up before the relay says hello.
+        vanishes: bool,
+        far_ends: Mutex<Vec<shelbi_core::platform::ipc::UnixStream>>,
+    }
+
+    impl RemoteSsh for DownSeam {
+        fn launch(&self, _: &Host, _: &str, _: &SpawnSpec) -> Result<()> {
+            Err(Error::Other("no launches here".into()))
+        }
+        fn open_relay(&self, _: &Host, _: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
+            *self.starts.lock().unwrap() += 1;
+            std::thread::sleep(self.delay);
+            if !self.up.load(std::sync::atomic::Ordering::SeqCst) && !self.vanishes {
+                return Err(Error::Other("ssh: connect to host box port 22: Operation timed out".into()).into());
+            }
+            let (hub, far) = shelbi_core::platform::ipc::UnixStream::pair().unwrap();
+            let channel = RelayChannel::new(Box::new(hub.try_clone().unwrap()), Box::new(hub)).unwrap();
+            if self.vanishes {
+                drop(far);
+            } else {
+                self.far_ends.lock().unwrap().push(far);
+            }
+            Ok(RelayHandle::new(channel, Box::new(())))
+        }
+    }
+
+    fn down_seam(delay: Duration) -> Arc<DownSeam> {
+        Arc::new(DownSeam {
+            starts: Mutex::new(0),
+            delay,
+            up: std::sync::atomic::AtomicBool::new(false),
+            vanishes: false,
+            far_ends: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn a_relay_that_never_says_hello_waits_like_one_that_wont_start() {
+        let _g = crate::test_lock::isolated_home();
+        let seam = Arc::new(DownSeam {
+            starts: Mutex::new(0),
+            delay: Duration::ZERO,
+            up: std::sync::atomic::AtomicBool::new(false),
+            vanishes: true,
+            far_ends: Mutex::new(Vec::new()),
+        });
+        set_test_seam(Some(seam.clone()));
+        let host = Host::Ssh { host: "box".into() };
+
+        // It starts (as `ssh` does), and is gone before it says anything.
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        assert_eq!(*seam.starts.lock().unwrap(), 1, "the retry after it died waits");
+        for _ in 0..3 {
+            assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        }
+        assert_eq!(*seam.starts.lock().unwrap(), 1);
+        assert!(waiting_failure("box").is_some());
+
+        // Once the wait is over it is tried again, and fails again: a start
+        // that `ssh` began isn't one that worked, so the next wait is longer.
+        let wait = |failures: &HashMap<String, RelayFailure>| failures["box"].wait;
+        let first = wait(&relay_failures().lock().unwrap());
+        relay_failures().lock().unwrap().get_mut("box").unwrap().at -= first;
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        assert_eq!(*seam.starts.lock().unwrap(), 2);
+        assert_eq!(wait(&relay_failures().lock().unwrap()), first * 2);
+        set_test_seam(None);
+    }
+
+    #[test]
+    fn a_machine_that_is_down_is_tried_once_per_wait_by_every_poll_together() {
+        let _g = crate::test_lock::isolated_home();
+        let seam = down_seam(Duration::from_millis(200));
+        set_test_seam(Some(seam.clone()));
+        let host = Host::Ssh { host: "box".into() };
+
+        // Six workspace loops (two projects' worth) poll it at the same moment.
+        let polls: Vec<_> = (0..6)
+            .map(|i| {
+                let host = host.clone();
+                std::thread::spawn(move || probe(&host, &format!("p/ws/{i}")))
+            })
+            .collect();
+        for poll in polls {
+            assert!(matches!(poll.join().unwrap(), Liveness::Unreachable { .. }));
+        }
+        assert_eq!(*seam.starts.lock().unwrap(), 1, "one ssh between them");
+
+        // And every poll until the wait is over says why, without an ssh.
+        for _ in 0..5 {
+            let Liveness::Unreachable { reason } = probe(&host, "p/ws/a") else { panic!("reachable") };
+            assert!(reason.contains("Operation timed out"), "{reason}");
+        }
+        assert!(live_session_task(&host, "p/ws/a").is_none());
+        assert_eq!(*seam.starts.lock().unwrap(), 1);
+
+        // Someone opening one of its workspaces tries it now.
+        assert!(attach(&host, "p/ws/a").is_err());
+        assert_eq!(*seam.starts.lock().unwrap(), 2);
+        set_test_seam(None);
+    }
+
+    #[test]
+    fn a_machine_that_comes_back_is_used_and_its_wait_forgotten() {
+        let _g = crate::test_lock::isolated_home();
+        let seam = down_seam(Duration::ZERO);
+        set_test_seam(Some(seam.clone()));
+        let host = Host::Ssh { host: "box".into() };
+
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        seam.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Still waiting: it hasn't been tried.
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        assert_eq!(*seam.starts.lock().unwrap(), 1);
+
+        // Tailscale (or `try_host`) says it's back.
+        retry_relay_now(&host);
+        assert!(get_relay(&host, "shelbi").is_ok());
+        assert_eq!(*seam.starts.lock().unwrap(), 2);
+        assert!(relay_failures().lock().unwrap().is_empty(), "trying it now forgot the failures");
+        assert!(get_relay(&host, "shelbi").is_ok());
+        assert_eq!(*seam.starts.lock().unwrap(), 2, "and the relay is reused");
+        set_test_seam(None);
+    }
+
+    #[test]
+    fn a_pane_opened_for_a_person_tries_a_machine_the_polls_wait_on() {
+        let _g = crate::test_lock::isolated_home();
+        let seam = down_seam(Duration::from_millis(200));
+        set_test_seam(Some(seam.clone()));
+        let host = Host::Ssh { host: "box".into() };
+
+        // A poll fails, and the polls wait.
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        assert_eq!(*seam.starts.lock().unwrap(), 1);
+
+        // Three panes reconnecting at once try it, with one start between them.
+        let panes: Vec<_> = (0..3)
+            .map(|i| {
+                let host = host.clone();
+                std::thread::spawn(move || open_stream(&host, &format!("p/ws/{i}")))
+            })
+            .collect();
+        for pane in panes {
+            assert!(matches!(pane.join().unwrap(), Err(RemoteAttachError::Unreachable(_))));
+        }
+        assert_eq!(*seam.starts.lock().unwrap(), 2, "one ssh for the panes");
+        // Its failure is the polls' too: they still wait.
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        assert_eq!(*seam.starts.lock().unwrap(), 2);
+
+        // The machine is back: the pane's next try gets there at once, though
+        // the polls' wait isn't over.
+        seam.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(waiting_failure("box").is_some());
+        assert!(get_relay_for(&host, "shelbi", Asker::person()).is_ok());
+        assert_eq!(*seam.starts.lock().unwrap(), 3, "the pane tried the machine");
+        assert!(relay_cached(&host), "and its relay is up for everyone");
+        set_test_seam(None);
+    }
+
+    #[test]
+    fn the_wait_doubles_with_each_failure_and_stops_at_the_most() {
+        let _g = crate::test_lock::isolated_home();
+        let failure = ConnectionFailure::silent();
+        let waits: Vec<Duration> = (0..6)
+            .map(|_| {
+                note_relay_failure("doubling", &failure);
+                relay_failures().lock().unwrap()["doubling"].wait
+            })
+            .collect();
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [5, 10, 20, 30, 30, 30]);
+        retry_relay_now(&Host::Ssh { host: "doubling".into() });
+        assert!(waiting_failure("doubling").is_none());
     }
 }

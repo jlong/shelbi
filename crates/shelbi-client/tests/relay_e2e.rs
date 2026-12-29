@@ -229,6 +229,32 @@ fn connect(channel: &RelayChannel, short_id: &str) -> (Connection, SessionEvents
 
 // --- tests -----------------------------------------------------------------
 
+/// The program in front of a shell on another machine is named by that machine
+/// (the session's own look), and the relay carries it.
+#[test]
+#[cfg(unix)] // A ConPTY has no foreground process group.
+fn the_program_in_front_is_pushed_through_the_relay() {
+    let _g = serial();
+    let mut h = Harness::new();
+    h.start_session("demo/pane/front", 80, 24, vec!["/bin/sh".into(), "-i".into()]);
+    let channel = h.start_relay();
+    let short = channel.list_sessions().unwrap()[0].short_id.clone();
+    let (conn, events) = connect(&channel, &short);
+    let front = |want: Option<&str>| {
+        recv_until(&events, DEADLINE, |ev| match ev {
+            SessionEvent::Foreground(p) if p.as_ref().map(|p| p.name.as_str()) == want => Some(()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{want:?} in front should arrive through the relay"));
+    };
+    conn.attach(None).unwrap();
+    front(None);
+    conn.input(b"sleep 30\n").unwrap();
+    front(Some("sleep"));
+    conn.input(b"\x03").unwrap();
+    front(None);
+}
+
 #[test]
 fn relay_lists_and_bridges_three_sessions_at_once() {
     let _g = serial();

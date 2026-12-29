@@ -212,6 +212,9 @@ pub enum PaneEvent {
     Note(String),
     /// The program rang the bell (a split pane flashes its edge for it).
     Bell,
+    /// Another program is in front of the session's shell, or the shell is
+    /// again ([`TerminalPane::foreground`]).
+    Foreground,
 }
 
 impl gpui::EventEmitter<PaneEvent> for TerminalPane {}
@@ -323,6 +326,8 @@ pub struct TerminalPane {
     /// ([`Self::set_far_files`]).
     far: Option<shelbi_app::source::ProjectLink>,
     title: Option<String>,
+    /// The program in front of the session's shell, as the session last said.
+    foreground: Option<shelbi_proto::ForegroundProgram>,
     status: PaneStatus,
     view: TerminalView,
     /// The PTY's size (the most recently active client's).
@@ -538,6 +543,19 @@ impl TerminalPane {
         self.view.emulator().on_alt_screen()
     }
 
+    /// Have the session say `program` is in front of its shell.
+    #[cfg(feature = "visual-check")]
+    pub fn stage_foreground(&mut self, program: Option<shelbi_proto::ForegroundProgram>, cx: &mut Context<Self>) {
+        self.apply_events(vec![SessionEvent::Foreground(program)], cx);
+    }
+
+    /// The program in front of the session's shell. `None` while the shell
+    /// itself is, once the session is gone, and when its session can't tell
+    /// (Windows, or one from before it could).
+    pub fn foreground(&self) -> Option<&shelbi_proto::ForegroundProgram> {
+        self.foreground.as_ref().filter(|_| self.status == PaneStatus::Live)
+    }
+
     /// The visible screen as text, one line per row (tests).
     #[cfg(test)]
     pub fn terminal_text(&self) -> String {
@@ -749,6 +767,7 @@ impl TerminalPane {
             selector,
             far: None,
             title: None,
+            foreground: None,
             status: PaneStatus::Connecting,
             view: TerminalView::new(size),
             session_size: size,
@@ -993,6 +1012,10 @@ impl TerminalPane {
                     cx.notify();
                 }
                 SessionEvent::Bell => cx.emit(PaneEvent::Bell),
+                SessionEvent::Foreground(program) => {
+                    self.foreground = program;
+                    cx.emit(PaneEvent::Foreground);
+                }
                 SessionEvent::Exited(e) => {
                     self.status = PaneStatus::Exited(match (e.code, e.signal) {
                         (Some(c), _) => format!("exited with code {c}"),

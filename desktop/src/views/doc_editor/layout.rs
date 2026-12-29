@@ -18,7 +18,8 @@
 //! when even its narrowest columns are wider than the editor. A grid row is
 //! one visual line as tall as the row, so a click or a vertical move lands in
 //! it and the source offset it picks is in the cell under the point
-//! ([`DocLayout::source_at`]).
+//! ([`DocLayout::source_at`], [`DocLayout::cell_near`]). The caret in a cell
+//! goes by the cell's own lines ([`CellLayout::visuals`]).
 //!
 //! A row drawn with its images ([`Code::images`], `docs-inline-images`) lays
 //! its [`Piece`]s out down the text's width ([`Figure`]): each image at its
@@ -39,7 +40,7 @@ use gpui::{
     SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
 };
 use shelbi_app::diff::highlight::{SyntaxClass, SyntaxSpan};
-use shelbi_app::markdown_edit::{column_widths, Align, Doc, Gap, Marker, Piece, Row, RowKind, Style, TablePart};
+use shelbi_app::markdown_edit::{column_widths, Align, CellAt, Doc, Gap, Marker, Piece, Row, RowKind, Style, TablePart};
 
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::diff::syntax_color;
@@ -221,6 +222,105 @@ pub struct CellLayout {
     pub lines: Vec<(usize, WrappedLine)>,
     pub line_height: Pixels,
     pub align: TextAlign,
+}
+
+/// One visual line of a cell's text.
+#[derive(Debug, Clone, Copy)]
+pub struct CellVisual {
+    /// The line of [`CellLayout::lines`] it's in.
+    line: usize,
+    /// The left edge and the top of its text.
+    left: Pixels,
+    top: Pixels,
+    /// The display offsets (in the cell) it spans.
+    pub start: usize,
+    pub end: usize,
+    /// Whether its line goes on under it.
+    pub wraps: bool,
+}
+
+impl CellLayout {
+    /// The cell's visual lines, top to bottom (one, empty, for no text).
+    pub fn visuals(&self) -> Vec<CellVisual> {
+        let mut out = Vec::new();
+        let mut top = self.text.top();
+        for (li, (off, line)) in self.lines.iter().enumerate() {
+            let l = &line.unwrapped_layout;
+            let subs = sub_lines(line);
+            let last = subs.len() - 1;
+            for (k, (s, e)) in subs.into_iter().enumerate() {
+                let shift = shift(self.align, self.text.size.width - (l.x_for_index(e) - l.x_for_index(s)));
+                out.push(CellVisual {
+                    line: li,
+                    left: self.text.left() + shift,
+                    top,
+                    start: off + s,
+                    end: off + e,
+                    wraps: k < last,
+                });
+                top += self.line_height;
+            }
+        }
+        if out.is_empty() {
+            out.push(CellVisual {
+                line: 0,
+                left: self.text.left() + shift(self.align, self.text.size.width),
+                top,
+                start: 0,
+                end: 0,
+                wraps: false,
+            });
+        }
+        out
+    }
+
+    /// The visual line display offset `d` sits on: the one starting at it
+    /// when it falls on a wrap.
+    pub fn visual_of(&self, visuals: &[CellVisual], d: usize) -> usize {
+        visuals.iter().rposition(|v| v.start <= d).unwrap_or(0)
+    }
+
+    /// The caret's box for display offset `d`.
+    pub fn caret(&self, d: usize) -> Bounds<Pixels> {
+        let visuals = self.visuals();
+        let v = visuals[self.visual_of(&visuals, d)];
+        let x = self.lines.get(v.line).map_or(px(0.0), |(off, line)| {
+            let l = &line.unwrapped_layout;
+            l.x_for_index(d.clamp(v.start, v.end) - off) - l.x_for_index(v.start - off)
+        });
+        Bounds {
+            origin: point(v.left + x, v.top),
+            size: size(px(1.5), self.line_height),
+        }
+    }
+
+    /// The display offset on visual line `v` closest to `x`, in a cell
+    /// showing `display`.
+    pub fn offset_at_x(&self, v: &CellVisual, x: Pixels, display: &str) -> usize {
+        let Some((off, line)) = self.lines.get(v.line) else {
+            return 0;
+        };
+        let l = &line.unwrapped_layout;
+        let i = l.closest_index_for_x(x - v.left + l.x_for_index(v.start - off)) + off;
+        let mut i = i.clamp(v.start, v.end).min(display.len());
+        // Past the end of a wrapped line: before the space it wrapped at.
+        if i == v.end && v.wraps && i > v.start {
+            i = shelbi_app::markdown_edit::prev_boundary(display, i);
+        }
+        while i > 0 && !display.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+}
+
+/// How far a line leaving `room` free in its box is set in from the left.
+fn shift(align: TextAlign, room: Pixels) -> Pixels {
+    match align {
+        TextAlign::Left => px(0.0),
+        TextAlign::Center => room / 2.0,
+        TextAlign::Right => room,
+    }
 }
 
 /// A table drawn as a grid.
@@ -581,6 +681,7 @@ pub fn layout(
                 width,
                 scroll,
                 index: tables.len(),
+                marked: marked.clone(),
             };
             let (table, laid) = lay_table(doc, ri..=last, at, sizing, theme, window);
             y = table.bounds.origin.y + table.bounds.size.height;
@@ -905,6 +1006,8 @@ struct Grid {
     width: Pixels,
     scroll: Pixels,
     index: usize,
+    /// An input method's composition, in source offsets.
+    marked: Option<Range<usize>>,
 }
 
 /// `text`'s lines shaped in `runs`, wrapped at `wrap`: each one's start and
@@ -1046,7 +1149,12 @@ fn lay_table(
             let f = cell_face(header, cell);
             let lh = px(f.line_height);
             let wrap = px((cols[j] - 2.0 * pad_x).max(1.0));
-            let lines = shape_lines(&cell.display, &f, &runs(cell, &f, None, &[], theme), Some(wrap), window);
+            let marked = at
+                .marked
+                .as_ref()
+                .filter(|m| cell.lines.start <= m.start && m.end <= cell.lines.end)
+                .map(|m| cell.display_of(m.start)..cell.display_of(m.end));
+            let lines = shape_lines(&cell.display, &f, &runs(cell, &f, marked, &[], theme), Some(wrap), window);
             let h = lines
                 .iter()
                 .map(|(_, l)| lh * (l.wrap_boundaries().len() + 1) as f32)
@@ -1128,6 +1236,45 @@ fn lay_table(
         thumb,
     };
     (table, laid)
+}
+
+/// A box of one of find's matches ([`DocLayout::found`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    /// The match it's of.
+    pub index: usize,
+    pub bounds: Bounds<Pixels>,
+    /// The table ([`DocLayout::tables`]) whose grid it's in, which clips it.
+    pub table: Option<usize>,
+}
+
+/// The boxes display offsets `d` cover in `lines` drawn in `at`, one per
+/// visual line.
+fn text_boxes(
+    lines: &[(usize, WrappedLine)],
+    at: Bounds<Pixels>,
+    line_height: Pixels,
+    align: TextAlign,
+    d: Range<usize>,
+    out: &mut Vec<Bounds<Pixels>>,
+) {
+    let mut y = at.top();
+    for (off, line) in lines {
+        let l = &line.unwrapped_layout;
+        for (s, e) in sub_lines(line) {
+            let (a, b) = (d.start.max(off + s), d.end.min(off + e));
+            if a < b {
+                let from = l.x_for_index(s);
+                let shift = shift(align, at.size.width - (l.x_for_index(e) - from));
+                let (x0, x1) = (l.x_for_index(a - off) - from, l.x_for_index(b - off) - from);
+                out.push(Bounds {
+                    origin: point(at.left() + shift + x0, y),
+                    size: size(x1 - x0, line_height),
+                });
+            }
+            y += line_height;
+        }
+    }
 }
 
 /// A shaped line's visual (wrapped) lines: each one's start and end index.
@@ -1350,55 +1497,56 @@ impl DocLayout {
 
     /// In grid row `row`, the source offset in the cell nearest `pos`.
     fn cell_source(&self, doc: &Doc, row: usize, pos: Point<Pixels>) -> Option<usize> {
-        let r = self.rows.get(row)?;
-        let t = doc.rows.get(row)?.table()?;
-        let off = |c: &CellLayout| {
-            if pos.x < c.cell.left() {
-                (c.cell.left() - pos.x).as_f32()
-            } else {
-                (pos.x - c.cell.right()).max(px(0.0)).as_f32()
-            }
-        };
-        let (ci, c) = r
-            .cells
-            .iter()
-            .enumerate()
-            .min_by(|a, b| off(a.1).total_cmp(&off(b.1)))?;
-        let cell = t.cells.get(ci)?;
-        let subs: Vec<(usize, &WrappedLine, usize, usize, bool)> = c
-            .lines
-            .iter()
-            .flat_map(|(at, line)| {
-                let subs = sub_lines(line);
-                let last = subs.len().saturating_sub(1);
-                subs.into_iter()
-                    .enumerate()
-                    .map(move |(k, (s, e))| (*at, line, s, e, k == last))
-            })
-            .collect();
-        if subs.is_empty() {
-            return Some(cell.source_of(0));
-        }
+        let at = self.cell_near(row, pos)?;
+        let (c, cell) = (self.cell(at)?, doc.cell(at)?);
+        let visuals = c.visuals();
         let k = ((pos.y - c.text.top()).as_f32() / c.line_height.as_f32()).floor().max(0.0) as usize;
-        let (at, line, s, e, last) = subs[k.min(subs.len() - 1)];
-        let l = &line.unwrapped_layout;
-        let line_w = l.x_for_index(e) - l.x_for_index(s);
-        let shift = match c.align {
-            TextAlign::Left => px(0.0),
-            TextAlign::Center => (c.text.size.width - line_w) / 2.0,
-            TextAlign::Right => c.text.size.width - line_w,
+        let v = visuals[k.min(visuals.len() - 1)];
+        Some(cell.source_of(c.offset_at_x(&v, pos.x, &cell.display)))
+    }
+
+    /// The cell of grid row `row` nearest `pos`. `None` for a row that isn't
+    /// drawn as one.
+    pub fn cell_near(&self, row: usize, pos: Point<Pixels>) -> Option<CellAt> {
+        let off = |c: &CellLayout| (c.cell.left() - pos.x).max(pos.x - c.cell.right()).max(px(0.0)).as_f32();
+        let cells = self.rows.get(row)?.cells.iter().enumerate();
+        let (col, _) = cells.min_by(|a, b| off(a.1).total_cmp(&off(b.1)))?;
+        Some(CellAt { row, col })
+    }
+
+    /// How the cell at `at` is drawn, in a table drawn as a grid.
+    pub fn cell(&self, at: CellAt) -> Option<&CellLayout> {
+        self.rows.get(at.row)?.cells.get(at.col)
+    }
+
+    /// The table whose grid row `row` is in.
+    pub fn table_of(&self, row: usize) -> Option<&TableLayout> {
+        self.tables.get(self.rows.get(row)?.table?)
+    }
+
+    /// The box of the row the cell at `at` is in, or of its `column`.
+    pub fn track(&self, at: CellAt, column: bool) -> Option<Bounds<Pixels>> {
+        let table = self.rows.get(at.row)?.table;
+        let rows = self.rows.iter().filter(|r| r.table == table);
+        let mut boxes: Vec<Bounds<Pixels>> = if column {
+            rows.filter_map(|r| r.cells.get(at.col)).map(|c| c.cell).collect()
+        } else {
+            self.rows[at.row].cells.iter().map(|c| c.cell).collect()
         };
-        let mut i = l
-            .closest_index_for_x(pos.x - c.text.left() - shift + l.x_for_index(s))
-            .clamp(s, e);
-        if i == e && !last && i > s {
-            i = shelbi_app::markdown_edit::prev_boundary(&cell.display[at..], i);
+        let first = boxes.pop()?;
+        Some(boxes.into_iter().fold(first, |a, b| a.union(&b)))
+    }
+
+    /// The caret's box at source offset `src`, in `cell` when it's the one
+    /// being edited.
+    pub fn caret_at(&self, doc: &Doc, src: usize, cell: Option<CellAt>) -> Bounds<Pixels> {
+        if let Some(at) = cell.or_else(|| doc.cell_at(src)) {
+            if let (Some(c), Some(text)) = (self.cell(at), doc.cell(at)) {
+                return c.caret(text.display_of(src));
+            }
         }
-        let mut d = (at + i).min(cell.display.len());
-        while d > 0 && !cell.display.is_char_boundary(d) {
-            d -= 1;
-        }
-        Some(cell.source_of(d))
+        let (row, d) = doc.locate(src);
+        self.caret(&self.visuals(), row, d)
     }
 
     /// The row whose checkbox is at `pos`.
@@ -1406,6 +1554,40 @@ impl DocLayout {
         self.rows.iter().position(
             |r| matches!(r.gutter, Some((Gutter::Check(_), b)) if check_box(b).dilate(px(4.0)).contains(&pos)),
         )
+    }
+
+    /// Where each of find's `matches` (source ranges, each within a row or a
+    /// table's cell) is drawn: a box per visual line it's on. Nothing for one
+    /// that isn't drawn (a hidden fence, an image's alt text).
+    pub fn found(&self, doc: &Doc, matches: &[Range<usize>]) -> Vec<Found> {
+        let mut out = Vec::new();
+        for (index, m) in matches.iter().enumerate() {
+            let ri = doc.rows.partition_point(|r| r.lines.start <= m.start).saturating_sub(1);
+            let (Some(row), Some(r)) = (doc.rows.get(ri), self.rows.get(ri)) else {
+                continue;
+            };
+            let shown = |row: &Row| row.display_of(m.start)..row.display_of(m.end);
+            let mut boxes = Vec::new();
+            if let Some(t) = row.table().filter(|_| r.table.is_some()) {
+                let cell = t.cells.iter().zip(&r.cells).find(|(c, _)| c.lines.start <= m.start && m.end <= c.lines.end);
+                if let Some((cell, c)) = cell {
+                    text_boxes(&c.lines, c.text, c.line_height, c.align, shown(cell), &mut boxes);
+                }
+            } else if !r.figures.is_empty() {
+                let d = shown(row);
+                for figure in &r.figures {
+                    if let Figure::Text { bounds, start, lines, line_height } = figure {
+                        let part = d.start.saturating_sub(*start)..d.end.saturating_sub(*start);
+                        text_boxes(lines, *bounds, *line_height, TextAlign::Left, part, &mut boxes);
+                    }
+                }
+            } else {
+                let at = Bounds { origin: point(r.left, r.top), size: size(px(0.0), px(0.0)) };
+                text_boxes(&r.lines, at, r.line_height, TextAlign::Left, shown(row), &mut boxes);
+            }
+            out.extend(boxes.into_iter().map(|bounds| Found { index, bounds, table: r.table }));
+        }
+        out
     }
 
     /// Selection boxes for source range `sel`.
@@ -1417,6 +1599,16 @@ impl DocLayout {
         let mut out = Vec::new();
         for (ri, row) in doc.rows.iter().enumerate() {
             if sel.end < row.lines.start || sel.start > row.lines.end.max(row.content_start) {
+                continue;
+            }
+            if let (Some(t), Some(table)) = (row.table(), self.table_of(ri)) {
+                // In a cell of its grid, as far as the table's box shows it.
+                let mut boxes = Vec::new();
+                for (cell, c) in t.cells.iter().zip(&self.rows[ri].cells) {
+                    let d = cell.display_of(sel.start)..cell.display_of(sel.end);
+                    text_boxes(&c.lines, c.text, c.line_height, c.align, d, &mut boxes);
+                }
+                out.extend(boxes.into_iter().map(|b| b.intersect(&table.bounds)).filter(|b| b.size.width > px(0.0)));
                 continue;
             }
             let d0 = if sel.start <= row.content_start {

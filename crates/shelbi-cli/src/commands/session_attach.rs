@@ -308,6 +308,7 @@ fn apply_session_event(
             let _ = execute!(io::stdout(), SetTitle(t));
         }
         SessionEvent::Bell => *bell = true,
+        SessionEvent::Foreground(_) => {}
         SessionEvent::Exited(e) => {
             *exited = Some(e);
             *dirty = true;

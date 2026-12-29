@@ -12,8 +12,8 @@
 //! A GFM table is one row per source line ([`RowKind::Table`]), each holding
 //! its cells as rows of their own (inline Markdown read the way a paragraph's
 //! is, offsets into the same source) and the table's column alignments. A
-//! view draws the lines as a grid while the caret is elsewhere and as the
-//! source they are while it's in the table ([`super::table`]).
+//! view draws the lines as a grid, the caret in a cell of it, or as the
+//! source they are when asked to ([`super::table`]).
 //!
 //! Blank lines separate rows and take no caret. A blank line with blank
 //! lines (or the document's edge) on both sides is an empty paragraph the
@@ -82,6 +82,9 @@ pub struct TableRow {
     /// (trimmed, its pipes outside), so its display, styles and offsets
     /// work as any row's do.
     pub cells: Vec<Row>,
+    /// Where each cell the line writes sits between its pipes, padding and
+    /// all: fewer than `cells` for a line that leaves cells out at its end.
+    pub rooms: Vec<Range<usize>>,
 }
 
 /// A list item's marker.
@@ -569,14 +572,14 @@ fn is_pipe_line(line: &str) -> bool {
 
 /// Whether the `|` at byte `i` of `line` is escaped (an odd run of
 /// backslashes before it).
-fn escaped(line: &[u8], i: usize) -> bool {
+pub(super) fn escaped(line: &[u8], i: usize) -> bool {
     line[..i].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
-/// A table line's cells: each one's text, trimmed, as byte ranges of
-/// `line`. The pipes at the line's edges are optional; an escaped one
-/// (`\|`) is text, not a cell edge.
-fn table_cells(line: &str) -> Vec<Range<usize>> {
+/// What a table line holds between its pipes, padding and all, as byte
+/// ranges of `line`: one per cell. The pipes at the line's edges are
+/// optional; an escaped one (`\|`) is text, not a cell edge.
+pub(super) fn cell_rooms(line: &str) -> Vec<Range<usize>> {
     let b = line.as_bytes();
     let (_, ind) = indent(line);
     let mut start = ind;
@@ -587,23 +590,34 @@ fn table_cells(line: &str) -> Vec<Range<usize>> {
     if end > start && b[end - 1] == b'|' && !escaped(b, end - 1) {
         end -= 1;
     }
-    let trim = |r: Range<usize>| {
-        let text = &line[r.clone()];
-        let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
-        let a = r.start + lead;
-        let z = a + line[a..r.end].trim_end_matches([' ', '\t']).len();
-        a..z
-    };
     let mut out = Vec::new();
     let mut at = start;
     for i in start..end {
         if b[i] == b'|' && !escaped(b, i) {
-            out.push(trim(at..i));
+            out.push(at..i);
             at = i + 1;
         }
     }
-    out.push(trim(at..end.max(at)));
+    out.push(at..end.max(at));
     out
+}
+
+/// A cell's text in its room `r` of `line`, trimmed. An empty cell's sits
+/// after the room's first space, where text typed into it goes.
+fn trim_cell(line: &str, r: &Range<usize>) -> Range<usize> {
+    let text = &line[r.clone()];
+    let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+    if lead == text.len() {
+        let at = r.start + lead.min(1);
+        return at..at;
+    }
+    r.start + lead..r.start + text.trim_end_matches([' ', '\t']).len()
+}
+
+/// A table line's cells: each one's text, trimmed, as byte ranges of
+/// `line`.
+fn table_cells(line: &str) -> Vec<Range<usize>> {
+    cell_rooms(line).iter().map(|r| trim_cell(line, r)).collect()
 }
 
 /// A table's delimiter line (`| --- | :---: | ---: |`): its columns'
@@ -939,6 +953,7 @@ fn build(src: &str) -> Vec<Row> {
 
 /// A table line's row: its cells read as paragraphs over the source.
 fn table_row(src: &str, start: usize, line: &str, which: TablePart, aligns: &[Align], block: usize) -> Entry {
+    let mut rooms = Vec::new();
     let cells = if which == TablePart::Delimiter {
         Vec::new()
     } else {
@@ -953,12 +968,18 @@ fn table_row(src: &str, start: usize, line: &str, which: TablePart, aligns: &[Al
         while cells.len() < aligns.len() {
             cells.push(cell(src, last, last));
         }
+        rooms = cell_rooms(line);
+        rooms.truncate(aligns.len());
+        for r in &mut rooms {
+            *r = start + r.start..start + r.end;
+        }
         cells
     };
     let kind = RowKind::Table(TableRow {
         part: which,
         aligns: aligns.to_vec(),
         cells,
+        rooms,
     });
     Entry::Row(Building {
         kind,
@@ -969,7 +990,7 @@ fn table_row(src: &str, start: usize, line: &str, which: TablePart, aligns: &[Al
 }
 
 /// A table cell's text, `start..end` of the source, as a paragraph row.
-fn cell(src: &str, start: usize, end: usize) -> Row {
+pub(super) fn cell(src: &str, start: usize, end: usize) -> Row {
     let b = Building {
         kind: RowKind::Paragraph,
         level: 0,
@@ -981,7 +1002,7 @@ fn cell(src: &str, start: usize, end: usize) -> Row {
         }],
         block: None,
     };
-    finish(src, b, Gap::None)
+    read_row(src, b, Gap::None, true)
 }
 
 fn last_row(entries: &mut [Entry]) -> Option<&mut Building> {
@@ -1011,6 +1032,13 @@ fn gap_between(prev: &Row, next: &Building) -> Gap {
 
 /// Read a row's text: its display, chunks, styles and marks.
 fn finish(src: &str, b: Building, gap: Gap) -> Row {
+    read_row(src, b, gap, false)
+}
+
+/// [`finish`], or for `in_cell` a table cell's text, whose `\|` is a pipe
+/// even in a code span (GFM splits the cells before it reads what's in
+/// them).
+fn read_row(src: &str, b: Building, gap: Gap, in_cell: bool) -> Row {
     let first = &b.parts[0];
     let lines = first.start..b.parts.last().map_or(first.end, |p| p.end);
     let content_start = first.content;
@@ -1080,7 +1108,10 @@ fn finish(src: &str, b: Building, gap: Gap) -> Row {
         }
         pieces.push((at, p.content, len));
     }
-    let parsed = inline::parse(&content);
+    let mut parsed = inline::parse(&content);
+    if in_cell {
+        parsed.unescape_code_pipes(&content);
+    }
     let hidden_before = |c: usize| -> usize {
         parsed
             .hidden

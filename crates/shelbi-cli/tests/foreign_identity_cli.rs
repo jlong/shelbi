@@ -198,3 +198,28 @@ fn an_orchestrator_a_shell_and_a_project_named_on_purpose_keep_their_project() {
     assert_eq!(titles("a"), ["Orchestrator", "Flag", "Variable"]);
     assert_eq!(titles("b"), ["Shell"]);
 }
+
+/// A job no worker started records what did: the orchestrator, or the split
+/// pane whose agent or shell ran it. One from the user's own shell says neither.
+#[test]
+fn a_job_from_a_split_pane_is_not_the_orchestrators() {
+    let root = Root::new("place");
+    let orchestrator = [("SHELBI_PROJECT", "a"), ("SHELBI_SESSION", "shelbi-a"), ("SHELBI_MANAGED_CONTEXT", "1")];
+    let shell = [("SHELBI_PROJECT", "a"), ("SHELBI_PANE", "k3v7q2xa")];
+    let agent = [&shell[..], &[("SHELBI_AGENT", "developer"), ("SHELBI_MANAGED_CONTEXT", "1")]].concat();
+    let pane = serde_json::json!({"pane": "k3v7q2xa"});
+    for (label, env, want) in [
+        ("orchestrator", &orchestrator[..], serde_json::json!("orchestrator")),
+        ("pane shell", &shell[..], pane.clone()),
+        ("pane agent", &agent[..], pane),
+        ("own shell", &[], serde_json::Value::Null),
+    ] {
+        let args = ["--project", "a", "job", "run", "--label", label, "--", "echo", "hi"];
+        let out = root.shelbi(&root.path, env, &args);
+        assert!(out.status.success(), "{label}: {out:?}");
+        let jobs = root.jobs("a");
+        let job = jobs.iter().find(|j| j["label"] == label).unwrap_or_else(|| panic!("{label}: {jobs:?}"));
+        assert_eq!(job["started_in"], want, "{label}: {job}");
+        assert!(job["started_by"].is_null(), "{label}: {job}");
+    }
+}

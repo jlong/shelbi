@@ -4841,6 +4841,32 @@ pub(crate) const SHARED_PREAMBLE_DOCS_BY_PATH_EDITED: &str = "SHARED_PREAMBLE_DO
 pub(crate) const ORCH_DOCS_RULE_BY_PATH: &str = "ORCH_DOCS_RULE_BY_PATH";
 pub(crate) const ORCH_DOCS_RULE_BY_PATH_EDITED: &str = "ORCH_DOCS_RULE_BY_PATH_EDITED";
 
+/// The shared preamble's `## Docs` section as it shipped before it said how to
+/// write links and images in a document, byte for byte.
+pub(crate) const UNLINKED_PREAMBLE_DOCS_SECTION: &str = "\
+The project's docs hold its plans, designs, decisions and other long-form
+context, shared by everyone on the project. Before starting work, read the plan
+your task names, or look for one with `shelbi docs search \"<topic>\"`. Write any
+plan, design doc or decision record there, never as a file in the repo:
+`shelbi docs new Plans/ --title \"<title>\"`. The file is named after the title, so
+use the path the command prints. Read and write them only through `shelbi docs`;
+the hub commits and syncs every change. The `shelbi-docs` skill has the commands
+and the rules.
+";
+
+/// The stable code for "the shared preamble has the shipped `## Docs` section
+/// that says nothing about links and images". An auto-heal: that section is
+/// replaced in place by the shipped one.
+pub(crate) const SHARED_PREAMBLE_DOCS_LINKS_MISSING: &str = "SHARED_PREAMBLE_DOCS_LINKS_MISSING";
+/// The same for a preamble that teaches `shelbi docs` in its own words: needs
+/// judgment, to keep them.
+pub(crate) const SHARED_PREAMBLE_DOCS_LINKS_MISSING_EDITED: &str = "SHARED_PREAMBLE_DOCS_LINKS_MISSING_EDITED";
+
+/// What a copy that covers document-relative links says, in lower case. A copy
+/// with any of them, wherever and however worded, is left alone.
+const DOCS_LINKS_MARKERS: &[&str] =
+    &["](../", "relative to the document", "document-relative", "relative path", "relative link"];
+
 /// A docs section as it once shipped: how to find a copy that still has it.
 struct OldDocs {
     heading: &'static str,
@@ -4889,27 +4915,29 @@ fn legacy_docs(text: &str, old: &OldDocs) -> LegacyDocs {
     if old.heading == DOCS_SECTION_HEADING && !mentions(text) {
         return LegacyDocs::None;
     }
-    let mut offset = 0usize;
-    let mut start = None;
-    for line in text.split_inclusive('\n') {
-        if line.trim_end() == old.heading {
-            start = Some(offset);
-            break;
-        }
-        offset += line.len();
-    }
-    let Some(start) = start else {
+    let Some((span, body)) = find_section(text, old.heading) else {
         return if mentions(text) { LegacyDocs::Edited } else { LegacyDocs::None };
     };
-    let body = markdown_section(&text[start..], old.heading).unwrap_or("");
-    let heading_len = text[start..].split_inclusive('\n').next().map_or(0, str::len);
-    let end = start + heading_len + body.trim_end().len();
-    let rest = format!("{}{}", &text[..start], &text[end..]);
+    let rest = format!("{}{}", &text[..span.start], &text[span.end..]);
     if body.trim() == old.shipped.trim() && !mentions(&rest) {
-        LegacyDocs::Shipped { span: start..end }
+        LegacyDocs::Shipped { span }
     } else {
         LegacyDocs::Edited
     }
+}
+
+/// The first section of `text` under the line `heading`: its bytes (heading
+/// through its body's last non-blank line) and its body.
+fn find_section<'a>(text: &'a str, heading: &str) -> Option<(std::ops::Range<usize>, &'a str)> {
+    let mut start = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end() == heading {
+            let body = markdown_section(&text[start..], heading).unwrap_or("");
+            return Some((start..start + line.len() + body.trim_end().len(), body));
+        }
+        start += line.len();
+    }
+    None
 }
 
 /// `text` with its shipped `old` section replaced by `section` (the
@@ -4939,6 +4967,72 @@ pub(crate) fn replace_preamble_docs_by_path(text: &str) -> String {
 /// The healer's write-back for [`ORCH_DOCS_RULE_BY_PATH`].
 pub(crate) fn replace_orchestrator_docs_by_path(text: &str) -> String {
     replace_legacy_docs_section(text, &PATH_NAMED_ORCH, &shipped_orchestrator_docs_section())
+}
+
+/// Whether a preamble already says how to write links in a document, however
+/// its lines are wrapped.
+fn has_docs_links(text: &str) -> bool {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    DOCS_LINKS_MARKERS.iter().any(|m| flat.contains(m))
+}
+
+/// Where a preamble has the shipped `## Docs` section from before it covered
+/// links and images, unedited; `None` when it doesn't, or covers them elsewhere.
+fn unlinked_docs_section(text: &str) -> Option<std::ops::Range<usize>> {
+    let (span, body) = find_section(text, DOCS_SECTION_HEADING)?;
+    (body.trim() == UNLINKED_PREAMBLE_DOCS_SECTION.trim() && !has_docs_links(text)).then_some(span)
+}
+
+/// The healer's write-back for [`SHARED_PREAMBLE_DOCS_LINKS_MISSING`].
+pub(crate) fn replace_preamble_unlinked_docs(text: &str) -> String {
+    match unlinked_docs_section(text) {
+        Some(span) => format!("{}{}{}", &text[..span.start], shipped_preamble_docs_section(), &text[span.end..]),
+        None => text.to_string(),
+    }
+}
+
+/// A finding for a preamble that teaches `shelbi docs` but not how to write a
+/// link or an image that works on another machine. The shipped section is
+/// swapped for the current one; one in the project's own words goes to the
+/// orchestrator. A preamble that never names the command isn't about these
+/// docs, and is left alone.
+fn sniff_preamble_docs_links(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains(DOCS_COMMAND_MARKER) || has_docs_links(text) {
+        return;
+    }
+    let line = text
+        .lines()
+        .position(|l| l.trim_end() == DOCS_SECTION_HEADING)
+        .or_else(|| text.lines().position(|l| l.contains(DOCS_COMMAND_MARKER)))
+        .map_or(1, |i| i + 1);
+    let location = Location { line, column: 1 };
+    if unlinked_docs_section(text).is_some() {
+        out.push(finding(
+            entry,
+            Classification::AutoHeal,
+            SHARED_PREAMBLE_DOCS_LINKS_MISSING,
+            "the shared agent preamble doesn't say how to write links and images in the docs, so agents \
+             embed paths that exist only on their own machine",
+            "Replace the `## Docs` section with the shipped one: links and images relative to the document, \
+             and never an absolute path, a `~/` path or a `file://` URL.",
+            location,
+        ));
+    } else {
+        out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            SHARED_PREAMBLE_DOCS_LINKS_MISSING_EDITED,
+            "the shared agent preamble teaches `shelbi docs` in its own words, and doesn't say how to write \
+             links and images in the docs, so agents embed paths that exist only on their own machine",
+            "Add the rule where the copy covers the docs, keeping its wording: write links and images \
+             relative to the document they are in (`[Setup](../Guides/setup.md)`, \
+             `![Board](images/board.jpg)`), never as an absolute path, a `~/` path or a `file://` URL, nor as \
+             a path that leaves the docs; an image has to be in the docs' folder or at a shared URL the user \
+             approved, so ask the user to add one that is only on this machine; and check that each one \
+             resolves. `https://` links to outside pages are fine.",
+            location,
+        ));
+    }
 }
 
 /// A finding for a copy that makes a plan by file name (`shelbi docs new
@@ -5093,6 +5187,10 @@ fn sniff_shared_preamble_docs(entry: &InventoryEntry, text: &str, out: &mut Vec<
     }
     let codes = (SHARED_PREAMBLE_DOCS_BY_PATH, SHARED_PREAMBLE_DOCS_BY_PATH_EDITED);
     sniff_docs_by_path(entry, text, &PATH_NAMED_PREAMBLE, codes, "the shared agent preamble", out);
+    // Healing a shipped section from before that brings the current one, links and all.
+    if !matches!(legacy_docs(text, &PATH_NAMED_PREAMBLE), LegacyDocs::Shipped { .. }) {
+        sniff_preamble_docs_links(entry, text, out);
+    }
     if text.trim().is_empty() || has_docs_section(text) {
         return;
     }
@@ -5627,6 +5725,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "The shared preamble is prose the project wrote itself, so the hub-safety \
              rules can't be merged in mechanically without risking its own content — the \
              orchestrator adds the section to its copy instead."
+        }
+        SHARED_PREAMBLE_DOCS_LINKS_MISSING_EDITED => {
+            "The project words its docs section its own way, so the rule for links and images can't \
+             be merged in mechanically without risking its own content — the orchestrator adds it to \
+             its copy instead."
         }
         "DEV_INSTRUCTIONS_MSRV_CHECK_MISSING" => {
             "These are prose instructions a project may have forked and customized, so the \

@@ -13,8 +13,8 @@
 //!
 //! Fenced code blocks draw as rendered code ([`code`]): highlighted in the
 //! language their fence names, the fence lines hidden until the caret is in
-//! the block. GFM tables draw as grids ([`table`]), their source shown
-//! while the caret is in the table.
+//! the block. GFM tables draw as grids and are edited in them ([`table`]),
+//! their source shown when it's asked for.
 //!
 //! A client draws the rows ([`blocks::Row`]: display text, styles, the
 //! source each display offset stands for), turns pointer and keys into these
@@ -33,7 +33,7 @@ pub mod table;
 pub use blocks::{Align, Chunk, Doc, Gap, Image, Item, Marker, Row, RowKind, TablePart, TableRow};
 pub use images::Piece;
 pub use code::{fence_language, CodeHighlights};
-pub use table::column_widths;
+pub use table::{column_widths, CellAt, TableEdit};
 pub use editor::{
     next_boundary, prev_boundary, word_left, word_right, BlockKind, Editor, LinkTarget,
 };
@@ -41,3 +41,5 @@ pub use inline::{MarkKind, Style};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod grid_tests;

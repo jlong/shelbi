@@ -52,9 +52,10 @@ messages carry those.
 - **Only through `shelbi docs`.** Never edit, create or delete files in the
   docs' checkout directly, and never commit or push it yourself. The hub is
   the docs' single writer; it commits and syncs every change.
-- **Paths are relative to the docs' root**: `Plans/auth.md`, not a file
-  system path. A path ending in `.md` is a document; any other path is a
-  folder.
+- **A command's paths are relative to the docs' root**: `Plans/auth.md`, not a
+  file system path. A path ending in `.md` is a document; any other path is a
+  folder. (Links inside a document are relative to that document: see "Links
+  and images".)
 - **The title names the file.** "API design" is saved as `api-design.md`, and
   changing a document's H1 renames its file. Commands print the path a document
   has: use that one, in links and in what you run next. Links to it from other
@@ -69,6 +70,42 @@ messages carry those.
 - **No docs yet?** If a command says the project has no docs, tell the user (or
   mention it in your handoff) rather than writing the doc into the repo.
   Setting docs up is the user's call.
+
+## Links and images
+
+People read the docs on other machines, so a link or an image has to work from
+any copy of them. Write its path **relative to the document it is in**, not to
+the docs' root. In `Plans/auth.md`:
+
+```markdown
+[Setup](../Guides/setup.md)      opens Guides/setup.md
+![Board](images/board.jpg)       shows Plans/images/board.jpg
+```
+
+- **Never write a path to your own machine**: no absolute path (`/Users/...`,
+  `/home/...`, `C:\...`), no `~/` path and no `file://` URL. It may look right to
+  you, and it is broken for everyone else. Don't start a path with `/` at all: a
+  link reads it from the docs' root, but an image reads it from the disk.
+- **Stay inside the docs.** A path that leaves them (`../../src/main.rs` from
+  `Plans/auth.md`) is refused as a link, and an image there shows on your machine
+  at most. Name a file in the code in backticks, or link to its `https://` page.
+- **`https://` links to outside pages are fine** as they are.
+- **An image has to be where other readers can get it** before you embed it: in
+  the docs' own folder, which is synced with the documents, or at a shared URL
+  the user approved. Don't upload it to a service they didn't approve.
+- **When an image is only on your machine** (a screenshot you took, a file in a
+  workspace or a home folder), it isn't shared yet. `shelbi docs` writes
+  Markdown only and can't add it, so ask the user to put it in the docs' folder
+  (`shelbi docs sync` prints it as `Root`) and tell them the file and where it
+  goes, such as `Plans/images/board.jpg`. Leave the embed out until the image is
+  there, and describe in words what it shows.
+- **Check that each one resolves.** Work out the path from the document's
+  folder. For a document, `shelbi docs read Guides/setup.md --head 1` finds it.
+  `shelbi docs ls` doesn't list images: on the hub's machine, look for the file
+  under `Root`; elsewhere, ask the user to check the document in the app.
+- **After `shelbi docs mv` to another folder**, fix the relative links in the
+  document you moved and the links to it. Only a rename that follows a new title
+  updates links for you.
 
 ## Commands
 

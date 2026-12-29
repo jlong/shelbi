@@ -54,10 +54,12 @@ impl W {
         self.read(|w, cx| w.docs.as_ref().unwrap().read(cx).tree().filter().to_string())
     }
 
+    /// Open the document `name` finds with Return, and go back to Search.
     fn open_from_search(&mut self, name: &str) {
         self.h.cx.simulate_input(name);
         self.press("enter");
-        assert!(self.has_keys(DocsKeys::Search), "Return in Search leaves the keyboard there");
+        self.press(LEFT);
+        assert!(self.has_keys(DocsKeys::Search));
     }
 }
 
@@ -81,6 +83,60 @@ fn ctrl_l_from_search_types_in_the_open_document(cx: &mut TestAppContext) {
     // Again at the right edge: it stays.
     w.press(RIGHT);
     assert!(w.has_keys(DocsKeys::Document));
+}
+
+/// Return in Search opens the document and goes to it. Keys pressed before
+/// it is read go nowhere: not to Search, nor to the document it replaces.
+#[gpui::test]
+fn return_in_search_goes_to_the_document_it_opens(cx: &mut TestAppContext) {
+    let mut w = W::clicked(cx, |_| {});
+    w.open_from_search("read");
+    let readme = w.hub.lock().unwrap().entries["README.md"].2.clone();
+    let docs = w.read(|w, _| w.docs.clone().unwrap());
+    w.press("escape");
+    w.h.cx.simulate_input("awa");
+    w.h.cx.update(|window, cx| {
+        for key in ["enter", "x", "y"] {
+            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+        }
+        assert!(docs.read(cx).doc_editor().is_none(), "not read yet");
+        assert!(docs.read(cx).content_handle().is_focused(window));
+    });
+    w.settle();
+    assert!(w.has_keys(DocsKeys::Document) && !w.dark());
+    assert_eq!(w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).open_path().map(str::to_string)).as_deref(), Some("Plans/awareness-v2.md"));
+    assert_eq!(w.hub.lock().unwrap().entries["README.md"].2, readme);
+    assert_eq!(w.filter(), "awa");
+    w.h.cx.simulate_input("typed");
+    w.settle();
+    assert!(w.text().contains("typed") && !w.text().contains("xy"), "{}", w.text());
+    assert_eq!(w.filter(), "awa");
+    w.press(LEFT);
+    assert!(w.has_keys(DocsKeys::Search) && w.dark());
+}
+
+/// On the document already open, and with nothing found, Return leaves the
+/// keyboard in Search.
+#[gpui::test]
+fn return_in_search_stays_there_when_it_opens_nothing(cx: &mut TestAppContext) {
+    let mut w = W::clicked(cx, |_| {});
+    w.open_from_search("read");
+    let renaming = |w: &W| w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).renaming().is_some());
+    w.press("enter");
+    assert!(w.has_keys(DocsKeys::Search) && w.dark() && !renaming(&w), "already open");
+    w.h.cx.simulate_input("zzz");
+    w.press("enter");
+    assert!(w.has_keys(DocsKeys::Search) && w.dark() && !renaming(&w), "no match");
+    assert_eq!(w.filter(), "readzzz");
+}
+
+/// A held document opens in its editor, under the bar with Resolve.
+#[gpui::test]
+fn return_in_search_goes_to_a_held_documents_editor(cx: &mut TestAppContext) {
+    let mut w = W::clicked(cx, |hub| hub.hold("README.md", "# Read me\n\nours\n", "# Read me\n\ntheirs\n"));
+    w.h.cx.simulate_input("read");
+    w.press("enter");
+    assert!(w.drawn("docs-doc-held") && w.has_keys(DocsKeys::Document));
 }
 
 #[gpui::test]

@@ -27,6 +27,10 @@ use crate::views::workspace::tests::fake_deps as fake_workspace_deps;
 #[path = "app_docs_focus_tests.rs"]
 mod focus_keys;
 
+/// Find in the open document (`docs-find-in-page`).
+#[path = "app_docs_find_tests.rs"]
+mod find_keys;
+
 struct W {
     h: Harness,
     now: Rc<Cell<Instant>>,
@@ -321,6 +325,39 @@ fn leaving_the_docs_stops_its_reads_and_its_state_is_remembered(cx: &mut TestApp
     assert_eq!(open.as_deref(), Some("Plans/Archive/old.md"));
     assert!(w.drawn("docs-breadcrumb"));
     assert!(w.hub.lock().unwrap().entries.contains_key("Plans/Archive/old.md"));
+}
+
+/// A table of contents shown by hand comes back with a page built again (a
+/// tab closed and opened) while the app runs. None of it is in the saved view
+/// state, so after a relaunch the document decides again.
+#[gpui::test]
+fn a_shown_table_of_contents_ends_with_the_app(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.show_docs();
+    w.write_in_the_readme();
+    let saved = |w: &W| serde_json::to_value(w.read(|w, cx| w.view_state_to_save(cx)).expect("a view state").1).unwrap();
+    let before = saved(&w);
+    assert!(!w.drawn("docs-contents"), "it has no headings");
+    w.h.click_selector("docs-contents-toggle");
+    w.settle();
+    assert!(w.drawn("docs-contents"));
+    assert_eq!(saved(&w), before, "nothing of it is saved");
+    assert!(w.has_keys(DocsKeys::Document), "and the document keeps the keyboard");
+
+    for relaunched in [false, true] {
+        w.update(|w, window, cx| {
+            if relaunched {
+                cx.remove_global::<crate::views::docs::contents::Shown>();
+            }
+            w.perform(HostCall::ShowView(View::Issues), window, cx);
+            w.docs = None;
+            w.docs_saved = DocsLeft { document: Some("README.md".into()), ..DocsLeft::default() };
+        });
+        w.show_docs();
+        w.settle();
+        assert!(w.drawn("docs-contents-toggle"));
+        assert_eq!(w.drawn("docs-contents"), !relaunched, "relaunched: {relaunched}");
+    }
 }
 
 #[gpui::test]

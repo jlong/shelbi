@@ -28,6 +28,10 @@ mod headers;
 #[path = "app_pane_close_tests.rs"]
 mod close_focus;
 
+/// The running jobs along the bottom of a pane (`pane-job-pills`).
+#[path = "app_job_pills_tests.rs"]
+mod job_pills;
+
 /// The focus keys on a split Documentation page (`docs-ctrl-l`).
 #[path = "app_docs_pane_tests.rs"]
 mod docs_focus;

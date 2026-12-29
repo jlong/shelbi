@@ -67,6 +67,7 @@ pub(crate) fn look(host: &Host) -> Reach {
         return Reach::AsUsual;
     };
     remote_session::drop_relay_silent_for(host, since.elapsed());
+    remote_session::retry_relay_now(host);
     shelbi_ssh::forget_forward_check(host);
     Reach::Back
 }

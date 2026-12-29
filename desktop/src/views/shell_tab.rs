@@ -20,7 +20,10 @@
 //!
 //! The tab bar draws a shell's tab with the terminal mark where a project's
 //! has its dot, labelled with the shell's name (`zsh`) until the user renames
-//! it (`crate::app`'s `rename_host`). The label is saved with the layout.
+//! it (`crate::app`'s `rename_host`). The label is saved with the layout, and
+//! whether the user gave it. While a program is in front of the focused
+//! pane's shell, the tab has its mark, and its name unless the user named the
+//! tab (`shell-app-titles`, the window's `shell_face`).
 //!
 //! In a window on another machine the shell opens on that machine
 //! (`remote-shells`, `crate::app`'s `far_shells`): the tab is the same, and
@@ -125,16 +128,21 @@ impl ShellTab {
         }
     }
 
+    /// `saved`, back on this Mac.
+    pub fn restored(saved: &SavedShellTab) -> ShellTab {
+        ShellTab { named: saved.is_named(), ..ShellTab::labelled(&saved.label) }
+    }
+
     /// A tab on `machine`, another one, that waits for it. Until a new
     /// shell's machine says which shell it is, the tab says Shell.
     pub fn waiting(machine: MachineId, waiting: Waiting) -> ShellTab {
-        let label = match &waiting {
-            Waiting::Open { .. } => UNKNOWN_SHELL.to_string(),
-            Waiting::Restore(saved) => saved.label.clone(),
+        let (label, named) = match &waiting {
+            Waiting::Open { .. } => (UNKNOWN_SHELL.to_string(), false),
+            Waiting::Restore(saved) => (saved.label.clone(), saved.is_named()),
         };
         ShellTab {
             label,
-            named: false,
+            named,
             machine,
             waiting: Some(waiting),
         }
@@ -186,9 +194,15 @@ impl ShellTab {
         self.waiting = Some(waiting);
     }
 
-    /// What its tab says: the shell's name, or the one the user gave it.
+    /// What its tab says with no program in front: the shell's name, or the
+    /// one the user gave it.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// The user gave it its name: nothing else changes it.
+    pub fn is_named(&self) -> bool {
+        self.named
     }
 
     /// The user renamed it. The name is theirs from then on: nothing the

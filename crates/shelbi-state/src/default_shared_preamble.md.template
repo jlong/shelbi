@@ -48,3 +48,15 @@ plan, design doc or decision record there, never as a file in the repo:
 use the path the command prints. Read and write them only through `shelbi docs`;
 the hub commits and syncs every change. The `shelbi-docs` skill has the commands
 and the rules.
+
+In a document, write a link to another document or an image as a path relative to
+the document it is in. In `Plans/auth.md`, `[Setup](../Guides/setup.md)` opens
+`Guides/setup.md`, and `![Board](images/board.jpg)` shows
+`Plans/images/board.jpg`. Never write an absolute path, a `~/` path or a
+`file://` URL there: at best it works only on the machine you are on. Nor a path
+that leaves the docs (`../../src/main.rs`), which won't open: name a file in the
+code instead. An image has to be in the docs' own folder, or at a shared URL the
+user approved, for others to see it. `shelbi docs` can't add one, so when an
+image is only on your machine, ask the user to put it there, and leave the embed
+out until it is. Check that each link and image you write resolves. `https://`
+links to outside pages are fine.

@@ -18,6 +18,16 @@ pub struct Step {
     pub new: String,
     /// The selection before the step (anchor, head), to put back on undo.
     pub before: (usize, usize),
+    /// The selection to put back on redo, when it isn't just the end of what
+    /// the step wrote.
+    pub after: Option<(usize, usize)>,
+}
+
+impl Step {
+    /// Where the caret is once it's done.
+    fn end(&self) -> usize {
+        self.after.map_or(self.at + self.new.len(), |(_, head)| head)
+    }
 }
 
 /// What kind of edit a step is, for coalescing.
@@ -44,11 +54,18 @@ impl History {
             .is_some_and(|(k, t)| k == kind && now.duration_since(t) < COALESCE);
         let merged = recent
             && match (kind, self.undo.last_mut()) {
-                // Typing on from where the last typing ended.
+                // Typing on from where the last typing ended: the end of what
+                // the step wrote, or in it when it wrote more than the typing
+                // ([`Self::join`]).
                 (Kind::Typing, Some(prev))
-                    if prev.at + prev.new.len() == step.at && step.old.is_empty() =>
+                    if prev.end() == step.at && step.old.is_empty() =>
                 {
-                    prev.new.push_str(&step.new);
+                    let at = step.at - prev.at;
+                    prev.new.insert_str(at, &step.new);
+                    if prev.after.is_some() {
+                        let end = step.at + step.new.len();
+                        prev.after = Some((end, end));
+                    }
                     true
                 }
                 // Backspacing on from where the last deletion was.
@@ -82,6 +99,33 @@ impl History {
     /// End coalescing (the caret moved, a command ran).
     pub fn seal(&mut self) {
         self.last = None;
+    }
+
+    /// Redoing the last step puts the selection at `sel`.
+    pub fn set_after(&mut self, sel: (usize, usize)) {
+        if let Some(step) = self.undo.last_mut() {
+            step.after = Some(sel);
+        }
+    }
+
+    /// Make the last two steps one. The second must have changed only what
+    /// the first wrote; else they stay two.
+    pub fn join(&mut self) {
+        let Some(second) = self.undo.pop() else {
+            return;
+        };
+        let Some(first) = self.undo.last_mut() else {
+            self.undo.push(second);
+            return;
+        };
+        let at = second.at.checked_sub(first.at);
+        match at.filter(|at| at + second.old.len() <= first.new.len()) {
+            Some(at) => {
+                first.new.replace_range(at..at + second.old.len(), &second.new);
+                first.after = Some(second.after.unwrap_or((second.end(), second.end())));
+            }
+            None => self.undo.push(second),
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -157,6 +201,7 @@ impl History {
         // Selections recorded before the change may point anywhere now.
         for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             step.before = (step.at, step.at);
+            step.after = None;
         }
     }
 }
@@ -171,6 +216,7 @@ mod tests {
             old: old.into(),
             new: new.into(),
             before: (at, at),
+            after: None,
         }
     }
 
@@ -203,6 +249,27 @@ mod tests {
             (h.undo.len(), h.undo[0].at, h.undo[0].old.as_str()),
             (1, 3, "cd")
         );
+    }
+
+    #[test]
+    fn two_steps_join_into_one() {
+        let mut h = History::default();
+        let t = Instant::now();
+        // "a | b" -> "| a | b |", then "x" typed after the a.
+        h.record(step(0, "a | b", "| a | b |"), Kind::Other, t);
+        h.record(step(3, "", "x"), Kind::Typing, t);
+        h.join();
+        assert_eq!(h.undo.len(), 1);
+        assert_eq!((h.undo[0].old.as_str(), h.undo[0].new.as_str()), ("a | b", "| ax | b |"));
+        assert_eq!(h.undo[0].after, Some((4, 4)));
+        // Typing on is still that step.
+        h.record(step(4, "", "y"), Kind::Typing, t);
+        assert_eq!(h.undo.len(), 1);
+        assert_eq!((h.undo[0].new.as_str(), h.undo[0].after), ("| axy | b |", Some((5, 5))));
+        // One outside what the first wrote stays its own.
+        h.record(step(40, "", "y"), Kind::Other, t);
+        h.join();
+        assert_eq!(h.undo.len(), 2);
     }
 
     #[test]
