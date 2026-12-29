@@ -225,12 +225,17 @@ fn a_file_that_cant_be_an_icon_leaves_the_dot_and_says_why(cx: &mut TestAppConte
     std::fs::write(f.root.join("cut.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x08\0\0\0\x08\x08\x06\0\0\0").unwrap();
     std::fs::write(f.root.join("big.png"), vec![0u8; 6 * 1024 * 1024]).unwrap();
     std::fs::write(f._home.root.join("outside.svg"), RED).unwrap();
-    let mut cases = vec!["notes.svg", "cut.png", "big.png", "../outside.svg", "gone.svg"];
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(f._home.root.join("outside.svg"), f.root.join("link.svg")).unwrap();
-        cases.push("link.svg");
-    }
+    std::os::unix::fs::symlink(f._home.root.join("outside.svg"), f.root.join("link.svg")).unwrap();
+    let cases = [
+        "notes.svg",
+        "cut.png",
+        "big.png",
+        "../outside.svg",
+        "gone.svg",
+        #[cfg(unix)]
+        "link.svg",
+    ];
     for case in cases {
         place("alpha", &f.root, &format!("icon: {case}\n"));
         f.tick();
