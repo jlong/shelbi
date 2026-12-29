@@ -142,6 +142,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: commands::job::JobCmd,
     },
+    /// Simulators: `sim list`, `start "iPhone 17"`, `install`, `launch`,
+    /// `screenshot`, `tap`, `swipe`, `type`, `button`, `rotate`, `logs`,
+    /// `stop`. Run an app and check it from the terminal.
+    Sim {
+        #[command(subcommand)]
+        cmd: commands::sim::SimCmd,
+    },
     /// Ensure a workspace's session is up so the TUI can show it: a no-op for a
     /// workspace mid-task (dispatch owns its agent session), or a plain
     /// interactive login shell in the worktree for an idle workspace.
@@ -681,6 +688,7 @@ fn main() -> Result<()> {
         Some(Cmd::Question { cmd }) => commands::question::run(cli.project, cmd),
         Some(Cmd::Remind { cmd }) => commands::remind::run(cli.project, cmd),
         Some(Cmd::Job { cmd }) => commands::job::run(cli.project, cmd),
+        Some(Cmd::Sim { cmd }) => commands::sim::run(cli.project, cmd),
         Some(Cmd::JobRemote { dir }) => commands::job::exec_remote(&dir),
         Some(Cmd::JobHub { job, hub }) => {
             shelbi_orchestrator::job_remote::set_hub(&job, &hub).map_err(|e| anyhow::anyhow!(e))

@@ -113,9 +113,9 @@ impl Server {
             ClientMessage::Watch { scale } => self.live.watch(client, scale, pictures.clone()),
             ClientMessage::Unwatch => self.live.unwatch(client),
             ClientMessage::Input { seq, input } => {
-                let answer = move |done: Result<(), String>| {
+                let answer = move |done: Result<String, String>| {
                     let _ = say.send(SimFrame::Host(match done {
-                        Ok(()) => HostMessage::Done { seq },
+                        Ok(skipped) => HostMessage::Done { seq, skipped },
                         Err(error) => HostMessage::Refused { seq, error },
                     }));
                 };

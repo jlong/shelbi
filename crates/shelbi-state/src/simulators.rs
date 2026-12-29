@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use shelbi_core::platform::{self, LockKind};
 use shelbi_core::{Error, Result};
 
-use crate::awareness::JobStarter;
+use crate::awareness::{JobPlace, JobStarter};
 use crate::{acquire_file_lock, atomic_write, ensure_dir, shelbi_home};
 
 /// The store. Unknown fields a newer Shelbi wrote are dropped, but an entry is
@@ -92,6 +92,11 @@ pub struct Simulator {
     /// ([`crate::awareness::Job::started_by`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<JobStarter>,
+    /// Where one no worker started was started from: the orchestrator, or a
+    /// split pane ([`crate::awareness::Job::started_in`]). Neither is someone's
+    /// own terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_in: Option<JobPlace>,
     /// Set once its worker's issue was seen in review. Leaving review ends it,
     /// whether the issue was accepted or sent back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -109,6 +114,17 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Simulator {
+    /// Who started it: `alpha (developer, fix-login)`, `orchestrator`, `split
+    /// pane`, or `a terminal` (someone's own shell).
+    pub fn owner(&self) -> String {
+        match (&self.started_by, &self.started_in) {
+            (Some(by), _) => by.describe(),
+            (None, Some(JobPlace::Orchestrator)) => "orchestrator".into(),
+            (None, Some(JobPlace::Pane(_))) => "split pane".into(),
+            (None, None) => "a terminal".into(),
+        }
+    }
+
     /// Whether it holds a device: everything but a failed one, whose device
     /// was let go when it failed.
     pub fn holds_device(&self) -> bool {
@@ -383,6 +399,7 @@ mod tests {
             state: SimState::Starting,
             stopping: false,
             started_by: None,
+            started_in: None,
             in_review: false,
             started_at: Utc::now(),
             launched_at: Utc::now(),

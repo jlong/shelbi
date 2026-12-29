@@ -1,0 +1,164 @@
+---
+title: shelbi sim
+order: 33.8
+summary: Run an app in an iOS simulator and check it from the terminal, as an agent or a person.
+---
+
+```text
+shelbi sim list [--json]
+shelbi sim start <DEVICE> [--no-wait] [--wait <DURATION>]
+shelbi sim install <ID> <APP>
+shelbi sim launch <ID> <BUNDLE_ID> [-- <ARGS>...]
+shelbi sim screenshot <ID> [<FILE>]
+shelbi sim tap <ID> <X> <Y>
+shelbi sim swipe <ID> <X1> <Y1> <X2> <Y2> [--duration <DURATION>]
+shelbi sim type <ID> <TEXT>...
+shelbi sim button <ID> (home | lock | siri | volume-up | volume-down)
+shelbi sim rotate <ID> (portrait | upside-down | landscape-left | landscape-right)
+shelbi sim logs <ID> [--app <BUNDLE_ID>] [--last <DURATION>] [-n <N>] [-f]
+shelbi sim stop <ID> [--no-wait]
+```
+
+`shelbi sim` starts a simulator, installs and opens an app on it, shows you the
+screen and lets you touch it. A worker can use it to check its own work before
+it hands the issue off:
+
+```sh
+shelbi sim start "iPhone 17"              # prints s3 once it is ready
+shelbi sim install s3 ./Build/App.app
+shelbi sim launch s3 com.example.app
+shelbi sim screenshot s3 home.png         # and prints the screen's size
+shelbi sim tap s3 201 409
+shelbi sim type s3 "hello"
+shelbi sim logs s3 --app com.example.app
+shelbi sim stop s3
+```
+
+Each simulator runs in a small process of its own, `shelbi-sim`, which is
+installed beside `shelbi`. It outlives the terminal that started it, and stops
+when its work is over (see [When a simulator stops](#when-a-simulator-stops)).
+
+## What works where
+
+iOS simulators need a Mac with Xcode. Live video, touch and typing also need
+Apple Silicon, macOS 15 or later, Xcode 26 or later and
+[`idb_companion`](https://github.com/facebook/idb) 1.8.0, set as
+`simulators: idb_companion:` in `~/.shelbi/config.yaml` or in
+`$SHELBI_IDB_COMPANION`. Without it a simulator still runs, installs and opens
+apps, and takes screenshots, but takes no touches or typing, and `shelbi sim
+list` says why. Android emulators are to come.
+
+## Setting it up
+
+Each simulator uses 3 to 5 GB of memory, so no simulator starts until the user
+has chosen how many may run at once on the machine:
+
+```yaml
+# ~/.shelbi/config.yaml
+simulators:
+  limit: 2
+```
+
+Until then `start` says so and asks the agent to ask you. An agent doesn't
+choose the limit itself.
+
+## Who owns a simulator
+
+A simulator belongs to whoever started it, as a [job](/docs/cli/job) does: a
+worker on its issue, the orchestrator, a split pane, or a terminal of your own.
+`shelbi sim list` shows it under STARTED BY.
+
+- A worker changes only the simulators it started on its issue: installing,
+  opening an app, touching, typing, rotating and stopping. Anything else is
+  refused, naming who started it. Two workers never work on one device.
+- The orchestrator and you can change any simulator Shelbi started.
+- Anyone can take a screenshot or read the log.
+- A device Shelbi didn't start (one you booted yourself) is listed, marked
+  `not Shelbi's`, and is never stopped, erased or changed.
+
+`start` uses a device of that name that nobody is using. If they are all in
+use, it makes a new one like it, which is deleted when the simulator stops.
+
+## Commands
+
+### list
+
+The devices on this machine, Shelbi's simulators first with their state
+(`starting`, `running`, `stopping`, `failed` and why), then the other devices,
+`on` or `off`. It ends with how many are running against the limit, and what
+isn't supported here. `--json` prints the same as JSON.
+
+```text
+ID  DEVICE            SYSTEM    STATE    STARTED BY
+s3  iPhone 17         iOS 26.3  running  alpha (developer, fix-login)
+-   iPhone 17 Pro     iOS 26.3  on       not Shelbi's: listed only
+-   iPhone Air        iOS 26.3  off
+
+1 of 2 running (the limit on this machine)
+```
+
+### start
+
+Starts a device by its name, by its name and system (`"iPhone 17 (iOS
+26.3)"`), or by its id, and waits until it is ready. It prints the simulator's
+id alone on stdout, so `SIM=$(shelbi sim start "iPhone 17")` works, and what
+is happening on stderr. The first start of a new device can take minutes;
+`--wait` sets how long to wait (10 minutes by default), and `--no-wait`
+prints the id at once.
+
+### install, launch
+
+`install` takes a `.app` folder built for the simulator and prints the app's
+bundle id. `launch` opens an installed app by its bundle id, quitting it first
+if it is open, and prints its process id. Arguments after `--` go to the app.
+
+### screenshot
+
+Saves the screen as a PNG (`<id>.png` by default) and prints its size in
+points and in pixels. Positions for `tap` and `swipe` are in points, from the
+top left of the screen as the picture shows it, also when the device is turned.
+
+### tap, swipe, type, button, rotate
+
+Each waits until the device has taken it. A position off the screen is
+refused. `swipe` takes 300 ms unless `--duration` says otherwise.
+
+`type` types the text as a hardware keyboard would, into whatever has the
+focus. Characters that aren't on the device's keyboard, such as emoji, can't be
+typed: they are left out, the rest is typed, and `type` names the ones it left
+out. Pasting isn't used, because iOS asks for a permission that never shows.
+
+### logs
+
+Prints the device's log from the last 5 minutes, its last 200 lines unless
+`-n` says otherwise. `--app` keeps the lines of one app, leaving out most of
+what Apple's frameworks write in it. `-f` prints new lines as they come, until
+you stop it or the simulator stops.
+
+### stop
+
+Stops a simulator Shelbi started, and deletes a device Shelbi made for it. A
+device that was there before is shut down and kept. It waits until the
+simulator is gone, unless `--no-wait`.
+
+## When a simulator stops
+
+- `shelbi sim stop`.
+- Its worker's issue is finished or leaves the workspace. While the issue is in
+  review the simulator keeps running, so you can look at it, until the issue is
+  accepted or sent back.
+- Its project is quit, or Shelbi is.
+
+## When it can't
+
+Every refusal says what is wrong and what to do:
+
+| Says | Because |
+| --- | --- |
+| `simulators aren't set up on this machine` | No limit has been chosen. Ask the user. |
+| `N simulators are already running here, and the limit is N` | Stop one, or ask the user to raise the limit. It lists what is running. |
+| `simulators can't run on this machine` | No Xcode, not a Mac, or this Shelbi was installed without `shelbi-sim`. |
+| `no device named "..."` | It lists the names there are. |
+| `s3 was started by ...` | Another worker's simulator. Start your own. |
+| `Shelbi didn't start "..."` | A device you started yourself. Shelbi leaves it alone. |
+| `s3 is still starting`, `s3 failed: ...` | It isn't ready to use. |
