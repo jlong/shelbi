@@ -209,8 +209,19 @@ impl Element for DocElement {
                 window.paint_quad(fill(at(thumb), theme.divider_strong).corner_radii(px(1.5)));
             }
         }
-        // A find's match shows while the find field has the keys.
-        if focused || editor.find.is_some() {
+        // Find's matches, the current one over the rest. It's the selection
+        // too, which shows as one only while the text has the keys.
+        let on_match = editor.find.as_ref().and_then(|f| f.current);
+        if let Some(find) = &editor.find {
+            for found in l.found(&doc, &find.matches) {
+                let color = if on_match == Some(found.index) { theme.search_current } else { theme.search_match };
+                let clip = found.table.and_then(|t| l.tables.get(t)).map(|t| ContentMask { bounds: at(t.bounds) });
+                window.with_content_mask(clip, |window| {
+                    window.paint_quad(fill(at(found.bounds), color).corner_radii(px(2.0)));
+                });
+            }
+        }
+        if focused || (editor.find.is_some() && on_match.is_none()) {
             for b in l.selection(&doc, sel.clone()) {
                 window.paint_quad(fill(at(b), theme.text_selection));
             }

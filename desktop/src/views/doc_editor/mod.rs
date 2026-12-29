@@ -57,7 +57,7 @@ use gpui::{
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     Pixels, Point, Role, ScrollHandle, SharedString, Subscription, Task, UTF16Selection, Window,
 };
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, Search};
 use shelbi_app::diff::highlight::SyntaxSpan;
 use shelbi_app::docs_document::ImageBase;
 use shelbi_app::markdown_edit::{word_left, word_right, BlockKind, CodeHighlights, Editor, MarkKind, RowKind};
@@ -65,8 +65,8 @@ use shelbi_app::markdown_edit::{word_left, word_right, BlockKind, CodeHighlights
 use self::element::DocElement;
 use self::layout::{DocLayout, Field};
 use crate::menus;
-use crate::assets::{heroicon, icons};
-use crate::theme::style::{self, Headings, Type, Typography};
+use crate::assets::{heroicon, icons, Icon};
+use crate::theme::style::{self, Headings, IconButtonSize, Type, Typography};
 use crate::theme::Theme;
 
 /// The toolbar's Heading menu's rows: each one's id, label, level (`None`
@@ -83,6 +83,10 @@ pub(crate) const HEADING_CHOICES: [(&str, &str, Option<u8>, &str); 7] = [
 ];
 /// The Heading menu's width.
 const HEADING_MENU_W: f32 = 200.0;
+
+/// The find field's width, and the room it takes at the top of the text.
+const FIND_W: f32 = 380.0;
+const FIND_ROOM: f32 = 64.0;
 
 /// How long the caret shows, and hides, while it blinks.
 const BLINK: Duration = Duration::from_millis(530);
@@ -120,13 +124,18 @@ struct LinkPrompt {
 }
 
 /// Find in the document (⌘F): a field at the editor's top, the match it's
-/// on selected in the text.
+/// on selected in the text, and every match highlighted.
 struct FindBar {
     input: Entity<InputState>,
+    /// What `matches` are of: the field's text, and the text's revision.
+    query: String,
+    searched: u64,
     /// Every match's source range, in order.
     matches: Vec<std::ops::Range<usize>>,
     /// The one selected.
     current: Option<usize>,
+    /// The field had the keyboard last, rather than the text under it.
+    typing: bool,
     _sub: Subscription,
 }
 
@@ -380,7 +389,11 @@ impl DocEditor {
     fn code_view(&mut self, focused: bool) -> (Rc<Vec<bool>>, Rc<Vec<Vec<SyntaxSpan>>>, Rc<Vec<bool>>) {
         let doc = self.model.doc();
         let selection = focused.then(|| self.model.selection());
-        let hidden = Rc::new(doc.hidden_rows(selection.clone()));
+        // Find's match on a fence shows it, as the caret on it does.
+        let on_fence = self.find.is_some()
+            && doc.rows.get(self.model.caret_row()).is_some_and(|r| matches!(r.kind, RowKind::Fence { .. }));
+        let shown = if on_fence { Some(self.model.selection()) } else { selection.clone() };
+        let hidden = Rc::new(doc.hidden_rows(shown));
         let grid = Rc::new(if self.model.is_plain() { Vec::new() } else { doc.grid_rows(selection) });
         let rev = self.model.revision();
         let spans = match &self.code_spans {
@@ -485,6 +498,10 @@ impl DocEditor {
             "escape" if !cmd && !alt && !ctrl && self.heading_menu_open() => {
                 self.heading_menu = None;
                 cx.notify();
+                true
+            }
+            "escape" if !cmd && !alt && !ctrl && self.find.is_some() => {
+                self.close_find(window, cx);
                 true
             }
             "escape" if !cmd && !alt && !ctrl => {
@@ -843,9 +860,36 @@ impl DocEditor {
         let (Some(scroll), Some(p)) = (&self.scroll, &self.painted) else {
             return;
         };
-        let visuals = p.layout.visuals();
-        let (row, d) = self.model.doc().locate(self.model.head());
-        let c = p.layout.caret(&visuals, row, d);
+        // Find's match, where its highlight is (in a table's grid, or beside
+        // an image), else the caret.
+        let found = self
+            .find
+            .as_ref()
+            .filter(|_| !self.focus.is_focused(window))
+            .and_then(|f| f.matches.get(f.current?))
+            .and_then(|m| p.layout.found(self.model.doc(), std::slice::from_ref(m)).into_iter().next());
+        let (c, table) = match found {
+            Some(found) => (found.bounds, found.table.and_then(|t| p.layout.tables.get(t))),
+            None => {
+                let visuals = p.layout.visuals();
+                let (row, d) = self.model.doc().locate(self.model.head());
+                (p.layout.caret(&visuals, row, d), None)
+            }
+        };
+        // A match past the side of a table wider than the editor.
+        let aside = table.filter(|t| t.max_scroll > px(0.0)).and_then(|t| {
+            let room = px(16.0);
+            let at = self.table_scroll.get(&t.block).copied().unwrap_or(px(0.0)).min(t.max_scroll);
+            let to = if c.left() < t.bounds.left() + room {
+                at - (t.bounds.left() + room - c.left())
+            } else if c.right() > t.bounds.right() - room {
+                at + (c.right() - (t.bounds.right() - room))
+            } else {
+                at
+            };
+            let to = to.max(px(0.0)).min(t.max_scroll);
+            (to != at).then_some((t.block, to))
+        });
         let top = p.bounds.origin.y + c.origin.y;
         let bottom = top + c.size.height;
         let view = scroll.bounds();
@@ -853,15 +897,21 @@ impl DocEditor {
             return;
         }
         let margin = px(24.0);
+        // Below the find field, which floats over the top.
+        let head = if self.find.is_some() { px(FIND_ROOM) } else { margin };
         let mut off = scroll.offset();
-        if top < view.top() + margin {
-            off.y += view.top() + margin - top;
+        if top < view.top() + head {
+            off.y += view.top() + head - top;
         } else if bottom > view.bottom() - margin {
             off.y -= bottom - (view.bottom() - margin);
         }
         off.y = off.y.min(px(0.0)).max(-scroll.max_offset().y);
         if off != scroll.offset() {
             scroll.set_offset(off);
+            window.refresh();
+        }
+        if let Some((block, to)) = aside {
+            self.table_scroll.insert(block, to);
             window.refresh();
         }
     }
@@ -933,28 +983,50 @@ impl DocEditor {
             self.find_query(cx)
         };
         if let Some(find) = &self.find {
-            let input = find.input.clone();
-            input.update(cx, |s, cx| {
-                s.set_value(query, window, cx);
-                s.focus(window, cx);
+            find.input.clone().update(cx, |s, cx| s.set_value(query, window, cx));
+        } else {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in document…").default_value(query));
+            let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => this.search(true, cx),
+                InputEvent::Focus => {
+                    if let Some(find) = &mut this.find {
+                        find.typing = true;
+                    }
+                }
+                _ => {}
             });
-            self.search(true, cx);
-            return;
+            self.find = Some(FindBar {
+                input,
+                query: String::new(),
+                searched: 0,
+                matches: Vec::new(),
+                current: None,
+                typing: true,
+                _sub: sub,
+            });
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find").default_value(query));
-        input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Change => this.search(true, cx),
-            InputEvent::PressEnter { shift, .. } => this.find_step(*shift, window, cx),
-            _ => {}
-        });
-        self.find = Some(FindBar {
-            input,
-            matches: Vec::new(),
-            current: None,
-            _sub: sub,
-        });
+        self.focus_find(window, cx);
         self.search(true, cx);
+    }
+
+    /// The keyboard to the find field, its text selected so typing replaces
+    /// it.
+    fn focus_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(find) = &self.find {
+            find.input.clone().update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        }
+    }
+
+    /// What has the keyboard while the editor does: the text, or the find
+    /// field over it when that had it last.
+    pub fn keys_handle(&self, cx: &App) -> FocusHandle {
+        match &self.find {
+            Some(find) if find.typing => find.input.read(cx).focus_handle(cx),
+            _ => self.focus.clone(),
+        }
     }
 
     fn find_query(&self, cx: &App) -> String {
@@ -970,9 +1042,13 @@ impl DocEditor {
         let query = self.find_query(cx);
         let matches = self.model.find_all(&query);
         let start = self.model.selection().start;
+        let revision = self.model.revision();
         let Some(find) = &mut self.find else {
             return;
         };
+        // The last search's match was selected for it: with nothing found
+        // it's an ordinary place in the text again.
+        let let_go = matches.is_empty() && find.current.is_some();
         let current = if matches.is_empty() {
             None
         } else if from_here {
@@ -982,13 +1058,35 @@ impl DocEditor {
         };
         find.matches = matches;
         find.current = current;
+        find.query = query;
+        find.searched = revision;
+        if let_go {
+            self.model.select(start, start);
+        }
         self.show_match();
         cx.notify();
     }
 
+    /// The text changed under an open find (typed, or read again): its
+    /// matches are found again, the selection left where it is.
+    fn follow_text(&mut self) {
+        let revision = self.model.revision();
+        let Some(find) = self.find.as_mut().filter(|f| f.searched != revision) else {
+            return;
+        };
+        find.searched = revision;
+        find.matches = self.model.find_all(&find.query);
+        let (sel, doc) = (self.model.selection(), self.model.doc());
+        find.current = find.matches.iter().position(|m| {
+            m.start <= sel.end && sel.start <= m.end && doc.snap(m.start) == sel.start && doc.snap(m.end) == sel.end
+        });
+    }
+
     /// Return in the find field (Shift+Return, `back`): the next (previous)
-    /// match, round the end.
-    fn find_step(&mut self, back: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    /// match, round the end. From the caret when it's on none.
+    fn find_step(&mut self, back: bool, cx: &mut Context<Self>) {
+        self.follow_text();
+        let at = self.model.selection().start;
         let Some(find) = &mut self.find else {
             return;
         };
@@ -997,7 +1095,8 @@ impl DocEditor {
             return;
         }
         find.current = Some(match find.current {
-            None => 0,
+            None if back => find.matches.iter().rposition(|m| m.end <= at).unwrap_or(n - 1),
+            None => find.matches.iter().position(|m| m.start >= at).unwrap_or(0),
             Some(c) if back => (c + n - 1) % n,
             Some(c) => (c + 1) % n,
         });
@@ -1027,14 +1126,25 @@ impl DocEditor {
         cx.notify();
     }
 
-    /// Whether the find field is open, and "n of m" for it.
+    /// Whether the find field is open, and "n of m" for it (nothing while
+    /// it's empty).
     pub fn find_status(&self) -> Option<String> {
         let f = self.find.as_ref()?;
+        if f.query.is_empty() {
+            return Some(String::new());
+        }
         Some(match (f.current, f.matches.len()) {
             (_, 0) => "No matches".to_string(),
             (Some(c), n) => format!("{} of {n}", c + 1),
+            (None, 1) => "1 match".to_string(),
             (None, n) => format!("{n} matches"),
         })
+    }
+
+    /// Every match of the open find, in order.
+    #[cfg(test)]
+    pub fn find_matches(&self) -> &[std::ops::Range<usize>] {
+        self.find.as_ref().map_or(&[], |f| &f.matches)
     }
 
     /// The caret's (or the selection start's) box in window coordinates.
@@ -1282,8 +1392,21 @@ impl DocEditor {
             .map(|s| s.bounds())
             .filter(|b| b.size.height > px(0.0))
             .unwrap_or(p.bounds);
-        let width = px(300.0);
+        let width = px(FIND_W).min(view.size.width - px(16.0)).max(px(200.0));
         let status = self.find_status().unwrap_or_default();
+        type Press = fn(&mut DocEditor, &mut Window, &mut Context<DocEditor>);
+        let button = |id: &'static str, icon: Icon, label: &'static str, press: Press| {
+            style::icon_button(id, icon, IconButtonSize::Small, false, theme)
+                .role(Role::Button)
+                .aria_label(label)
+                .tooltip(style::tooltip(label))
+                // The keyboard stays in the field.
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| press(this, window, cx)))
+        };
         let panel = div()
             .debug_selector(|| "doc-find".into())
             .occlude()
@@ -1291,10 +1414,16 @@ impl DocEditor {
             .p(px(8.0))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(4.0))
             .border_1()
             .border_color(theme.divider)
             .key_context("DocFind")
+            // Stopped here: the field would type Return over its selection.
+            .capture_action(cx.listener(|this, enter: &Enter, _, cx| {
+                this.find_step(enter.shift, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.focus_find(window, cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_find(window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
@@ -1307,10 +1436,14 @@ impl DocEditor {
                 div()
                     .debug_selector(|| "doc-find-count".into())
                     .flex_none()
+                    .px(px(4.0))
                     .text_color(theme.muted)
                     .type_style(Type::Small)
                     .child(status),
-            );
+            )
+            .child(button("doc-find-previous", icons::CHEVRON_UP, "Previous match (Shift+Enter)", |this, _, cx| this.find_step(true, cx)))
+            .child(button("doc-find-next", icons::CHEVRON_DOWN, "Next match (Enter)", |this, _, cx| this.find_step(false, cx)))
+            .child(button("doc-find-close", icons::X_MARK, "Close (Esc)", |this, window, cx| this.close_find(window, cx)));
         let panel = style::popover(panel, theme);
         let right = view.origin.x.max(p.bounds.origin.x) + view.size.width.min(p.bounds.size.width);
         let top = view.origin.y.max(p.bounds.origin.y);
@@ -1412,6 +1545,16 @@ impl DocEditor {
                 (kind, gpui::Bounds { origin: p.bounds.origin + b.origin, size: b.size })
             })
             .collect()
+    }
+
+    /// Each of find's highlights as last painted: its match's index and its
+    /// bounds in window coordinates.
+    pub fn found_boxes(&self) -> Vec<(usize, Bounds<Pixels>)> {
+        let (Some(p), Some(find)) = (self.painted.as_ref(), self.find.as_ref()) else {
+            return Vec::new();
+        };
+        let found = p.layout.found(self.model.doc(), &find.matches);
+        found.into_iter().map(|f| (f.index, Bounds { origin: p.bounds.origin + f.bounds.origin, size: f.bounds.size })).collect()
     }
 
     /// The width the editor was last painted at.
@@ -1527,6 +1670,10 @@ impl Render for DocEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme(cx);
         let focused = self.focus.is_focused(window);
+        self.follow_text();
+        if let Some(find) = self.find.as_mut().filter(|_| focused) {
+            find.typing = false;
+        }
         let toolbar = self.toolbar(focused, &theme, cx);
         let menu = self.heading_menu(focused, &theme, cx);
         let prompt = self.link_prompt(&theme, cx);

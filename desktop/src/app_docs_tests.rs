@@ -27,6 +27,10 @@ use crate::views::workspace::tests::fake_deps as fake_workspace_deps;
 #[path = "app_docs_focus_tests.rs"]
 mod focus_keys;
 
+/// Find in the open document (`docs-find-in-page`).
+#[path = "app_docs_find_tests.rs"]
+mod find_keys;
+
 struct W {
     h: Harness,
     now: Rc<Cell<Instant>>,

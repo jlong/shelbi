@@ -667,9 +667,11 @@ impl DocsView {
     }
 
     /// What has the keyboard while the content pane does: the document's
-    /// editor, the set-up's field, or the pane itself.
+    /// editor (or its find field, when that had it), the set-up's field, or
+    /// the pane itself.
     fn content_focus(&self, cx: &App) -> FocusHandle {
         self.document_focus(cx)
+            .and_then(|_| Some(self.pane.as_ref()?.editor.read(cx).keys_handle(cx)))
             .or_else(|| self.setup().and_then(|setup| setup.read(cx).field_focus(cx)))
             .unwrap_or_else(|| self.content.clone())
     }
@@ -1155,6 +1157,11 @@ impl DocsView {
         if self.open.as_deref() != Some(path) {
             // What's typed in the one open now saves first.
             self.flush_save(window, cx);
+            // The keyboard in it (or in its find field) waits in the pane for
+            // the next one ([`Self::keep_content_keys`]).
+            if self.document_focus(cx).is_some_and(|f| f.contains_focused(window, cx)) {
+                window.focus(&self.content, cx);
+            }
             self.close_doc();
             self.open = Some(path.to_string());
             self.read_doc(window, cx);
