@@ -3497,6 +3497,26 @@ impl Run {
             .unwrap();
         self.save(handle, "docs-focused");
 
+        // Find in it (`docs-find-in-page`): every match, the second current.
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                docs.update(cx, |v, cx| v.reveal("Plans/opencode-integration.md", window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                let editor = docs.read(cx).doc_editor().expect("the document is open");
+                editor.update(cx, |e, cx| e.focus_at(false, window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        self.cx.simulate_keystrokes(handle.into(), if crate::keys::MAC { "cmd-f" } else { "ctrl-f" });
+        self.cx.simulate_keystrokes(handle.into(), "o p e n c o d e enter");
+        self.settle(handle);
+        self.save(handle, "docs-find");
+
         let (handle, docs, _) = open_docs(self, &h);
         handle
             .update(&mut self.cx, |_, window, cx| {

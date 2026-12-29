@@ -175,8 +175,9 @@ paths on every `cargo test`.
   for a table; inline, closed `*` `_` `**` `__` `` ` `` `~` `~~` and image
   Markdown. Each is two undo steps: ⌘Z takes back the conversion and leaves
   the characters as typed (`markdown_edit::rules`). Chords: ⌘B ⌘I ⌘E, ⌥⌘X
-  (and ⇧⌘X), ⌘K, ⌘F (a find field: Return / ⇧Return step through the
-  matches, Esc closes), ⌥⌘0 to ⌥⌘6, ⇧⌘B, ⌥⌘C, ⌥⌘7 / ⌥⌘8 (and ⇧⌘7/8/9),
+  (and ⇧⌘X), ⌘K, ⌘F (a find field over the text: every match highlighted,
+  the current one and the count, Return / ⇧Return or its arrows step through
+  them, Esc or its ✕ closes), ⌥⌘0 to ⌥⌘6, ⇧⌘B, ⌥⌘C, ⌥⌘7 / ⌥⌘8 (and ⇧⌘7/8/9),
   ⇧Return, Tab / ⌘] and ⇧Tab / ⌘[ (list nesting, or the next and previous
   table cell), Return or ⌘Return in a table to leave it, Backspace at a
   heading's start one level down, ⌘Z ⇧⌘Z ⌘Y. On Linux ⌘ is plain Ctrl in

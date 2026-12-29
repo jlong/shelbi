@@ -408,8 +408,8 @@ heroicons! {
     #[allow(dead_code)]
     ARROW_DOWN = "arrow-down";
     CHEVRON_UP = "chevron-up";
-    /// The terminal search bar's newer-match button (a dropdown's chevron
-    /// is `CHEVRON_DOWN_SMALL`).
+    /// The next-match button of a find bar, a terminal's and a document's (a
+    /// dropdown's chevron is `CHEVRON_DOWN_SMALL`).
     CHEVRON_DOWN = "chevron-down";
     /// The agent editor's Workflow assignments rows (they open the
     /// workflow).
@@ -961,8 +961,8 @@ mod tests {
 
     /// A dropdown's chevron is Figma's `chevron-down-small`, drawn as
     /// exported (2342:37950), and the 20pt Heroicons chevron is left only
-    /// to the terminal search bar's newer-match button, which opens no
-    /// menu.
+    /// to the next-match buttons of a terminal's and a document's find bars,
+    /// which open no menu.
     #[test]
     fn dropdowns_draw_the_small_chevron() {
         assert_eq!(crate::theme::style::DROPDOWN_CHEVRON, icons::CHEVRON_DOWN_SMALL);
@@ -972,7 +972,7 @@ mod tests {
         assert!(svg.contains(r#"stroke-width="1.25""#));
 
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let allowed = [src.join("assets.rs"), src.join("elements/terminal/mod.rs")];
+        let allowed = ["assets.rs", "elements/terminal/mod.rs", "views/doc_editor/mod.rs"].map(|file| src.join(file));
         let mut files = vec![src];
         let mut offenders = Vec::new();
         while let Some(path) = files.pop() {
