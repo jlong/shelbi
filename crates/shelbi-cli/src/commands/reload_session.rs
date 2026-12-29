@@ -9,6 +9,10 @@
 //! > apps to prompt for relaunch, and hand off the orchestrator as today by
 //! > replacing its session. Worker sessions are not touched.
 //!
+//! (Since `reload-same-build` the desktop app prompts for relaunch only when
+//! the restarted daemon or the app on disk is another build; a same-build
+//! reload reconnects it in place.)
+//!
 //! The ordering is load-bearing and lives in [`run`]:
 //!
 //! 1. **Handoff** — ask the still-live orchestrator to write its handoff file,
@@ -17,7 +21,9 @@
 //!    nothing torn down, because the replacement launch would be refused as well
 //!    and leave the project with no orchestrator.
 //! 2. **Signal clients** — tell the (soon-to-be-stale, after the restart)
-//!    attached clients to re-exec / prompt for relaunch. This must happen
+//!    attached clients to re-exec (a TUI) / reconnect and re-verify (the
+//!    desktop app, which keeps its window when the build is unchanged and
+//!    prompts for relaunch only when it isn't). This must happen
 //!    *before* the daemon restarts, because it is the running daemon that
 //!    broadcasts the re-exec push to its subscribers.
 //! 3. **Restart the daemon** — stop it and start a fresh one on the current
@@ -41,8 +47,8 @@ pub(crate) trait ReloadOps {
     /// fatal; `Err` means the replacement launch can't go ahead (the
     /// runner-switch preflight refused) and the reload must stop here.
     fn request_handoff(&self) -> Result<String>;
-    /// Tell every attached client to re-exec (a TUI) / prompt for relaunch (the
-    /// desktop app). Best-effort.
+    /// Tell every attached client to re-exec (a TUI) / reconnect and re-verify
+    /// (the desktop app). Best-effort.
     fn signal_clients_reexec(&self);
     /// Stop the daemon and start a fresh one on the current binary.
     fn restart_daemon(&self) -> Result<()>;

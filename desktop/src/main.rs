@@ -282,6 +282,10 @@ fn main() {
     // `SHELL`: name the user's from the password database before any thread
     // reads the environment (Linux; nothing on macOS).
     platform::os::adopt_login_shell();
+    // The build this process runs, read before anything can replace it: a
+    // `shelbi reload` later checks the app on disk against it to tell a
+    // same-build reload (keep running) from a new build (relaunch).
+    let _ = platform::app_image::AppImage::running();
     let mode = parse_args();
     // The app logs to a file where it has no terminal to log to (Windows);
     // every other mode is run from one and prints there.

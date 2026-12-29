@@ -16,6 +16,7 @@ fn the_notices_sit_along_the_foot_and_the_tabs_stay_on_top(cx: &mut TestAppConte
     h.window.update(&mut h.cx, |w, cx| {
         let control = &w.ready().expect("ready").control;
         assert!(control.require_relaunch(RelaunchNotice {
+            kind: crate::platform::control::RelaunchKind::Updated,
             app_version: "0.9.0".into(),
             daemon_version: Some("0.9.2".into()),
             reason: "The daemon was upgraded.".into(),

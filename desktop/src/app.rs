@@ -105,6 +105,7 @@ use shelbi_proto::control::DetachSelector;
 use shelbi_state::DesktopNotifications;
 
 use crate::platform::version::APP_VERSION;
+use crate::platform::control::{self, LinkState};
 use crate::platform::{
     relaunch, Bootstrap, BootstrapEvent, BootstrapState, Failure, Ready, SystemPlatform,
 };
@@ -4398,10 +4399,18 @@ impl ShelbiWindow {
                 self.boot = Boot::Failed(failure);
             }
             BootstrapEvent::State(state) => self.boot = Boot::InFlight(state),
-            // Every window reads the shared handle's relaunch state: repaint
-            // them all so each shows the relaunch bar.
+            // Every window reads the shared handle's link state: repaint
+            // them all so each shows (or drops) the reloading or relaunch bar.
+            BootstrapEvent::Reloading(status) => {
+                tracing::info!(reason = %status.reason, error = ?status.last_error, "hub reloading");
+                cx.refresh_windows();
+            }
+            BootstrapEvent::Reconnected => {
+                tracing::info!("hub back after reload");
+                cx.refresh_windows();
+            }
             BootstrapEvent::RelaunchRequired(notice) => {
-                tracing::info!(reason = %notice.reason, "relaunch required");
+                tracing::info!(kind = ?notice.kind, reason = %notice.reason, "relaunch required");
                 cx.refresh_windows();
             }
             // Leave, keeping every session and agent running.
@@ -4427,9 +4436,14 @@ impl ShelbiWindow {
         }
     }
 
-    fn relaunch_required(&self) -> bool {
-        self.ready()
-            .is_some_and(|r| r.control.relaunch_required().is_some())
+    /// Why commands that reach the daemon are held right now: a relaunch is
+    /// required, or the hub is reloading. `None` when they go through.
+    fn daemon_paused(&self) -> Option<&'static str> {
+        match self.ready()?.control.link() {
+            LinkState::Connected => None,
+            LinkState::Reloading(_) => Some(control::RELOADING_PAUSED),
+            LinkState::RelaunchRequired(notice) => Some(control::paused_message(&notice)),
+        }
     }
 
     fn screen_action(&mut self, action: ScreenAction, cx: &mut Context<Self>) {
@@ -5715,7 +5729,8 @@ impl ShelbiWindow {
     }
 
     /// Run a registry command. While a relaunch is required (the CLI was
-    /// upgraded under the app), commands that reach the daemon are refused.
+    /// upgraded under the app) or the hub is reloading, commands that reach
+    /// the daemon are refused.
     fn run(&mut self, kind: CommandKind, window: &mut Window, cx: &mut Context<Self>) {
         // What a remote window can't run yet: refused with the reason the
         // menus and the palette show it with (never dispatched).
@@ -5735,8 +5750,8 @@ impl ShelbiWindow {
             commands::dispatch_command(&kind, &mut *tap.borrow_mut());
             return;
         }
-        if self.relaunch_required() && commands::sends_to_daemon(&kind) {
-            self.banner = Some("Shelbi was updated: relaunch before making changes.".into());
+        if let Some(paused) = self.daemon_paused().filter(|_| commands::sends_to_daemon(&kind)) {
+            self.banner = Some(paused.into());
             cx.notify();
             return;
         }
@@ -11408,7 +11423,15 @@ impl ShelbiWindow {
         let new_task = self.new_task.as_ref().map(|(dialog, _, _)| dialog.clone());
         // Connect to Remote Session, over the whole window.
         let connect = self.connect.as_ref().map(|(dialog, _, _)| dialog.clone());
-        let relaunch = self.ready().and_then(|r| r.control.relaunch_required());
+        let link = self.ready().map(|r| r.control.link());
+        let relaunch = match &link {
+            Some(LinkState::RelaunchRequired(notice)) => Some(notice.clone()),
+            _ => None,
+        };
+        let reloading = match link {
+            Some(LinkState::Reloading(status)) => Some(status),
+            _ => None,
+        };
         let weak = cx.entity().downgrade();
         let image_menu = self.image_menu.as_ref().map(|menu| {
             crate::views::image_menu::render(
@@ -11499,6 +11522,11 @@ impl ShelbiWindow {
                                 this.screen_action(ScreenAction::Relaunch, cx)
                             });
                         }))
+                    })
+                    // In its place while the hub reloads: no button, it goes
+                    // when the hub is back.
+                    .when_some(reloading, |col, status| {
+                        col.child(boot_view::render_reloading_bar(&status, &theme))
                     })
                     // An editor's own, under the dialogs it draws.
                     .when(!editing_workflow, |d| d.child(card::region_corners(&theme, &card_track, card_at.is_some()))),
