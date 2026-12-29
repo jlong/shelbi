@@ -149,6 +149,7 @@ impl Element for DocElement {
         self.editor.update(cx, |e, cx| {
             e.painted = laid.map(|layout| super::Painted { bounds, layout });
             e.settle_table_bar(window, cx);
+            e.settle_find(cx);
         });
         Prepainted { hitbox, checks }
     }

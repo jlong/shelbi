@@ -191,6 +191,8 @@ pub struct DocEditor {
     table_hint: Option<bool>,
     /// Where the table controls were last put ([`table_bar`]).
     table_bar_at: Option<Point<Pixels>>,
+    /// Where the find field was last put, and its width.
+    find_at: Option<(Point<Pixels>, Pixels)>,
     _subs: Vec<Subscription>,
     _blink: Task<()>,
 }
@@ -284,6 +286,7 @@ impl DocEditor {
             images: None,
             table_hint: None,
             table_bar_at: None,
+            find_at: None,
             _subs: subs,
             _blink: blink,
         }
@@ -1442,9 +1445,10 @@ impl DocEditor {
         )
     }
 
-    /// The find field, at the top right of the editor's visible part.
-    fn find_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let find = self.find.as_ref()?;
+    /// Where the find field goes, in window coordinates, and its width: the
+    /// top right of the editor's visible part.
+    fn find_point(&self) -> Option<(Point<Pixels>, Pixels)> {
+        self.find.as_ref()?;
         let p = self.painted.as_ref()?;
         let view = self
             .scroll
@@ -1453,6 +1457,28 @@ impl DocEditor {
             .filter(|b| b.size.height > px(0.0))
             .unwrap_or(p.bounds);
         let width = px(FIND_W).min(view.size.width - px(16.0)).max(px(200.0));
+        let right = view.origin.x.max(p.bounds.origin.x) + view.size.width.min(p.bounds.size.width);
+        let top = view.origin.y.max(p.bounds.origin.y);
+        Some((point(right - width - px(8.0), top + px(8.0)), width))
+    }
+
+    /// The field was drawn by where the text was in the last frame: draw it
+    /// again if this one moved it (a jump from the top of the document).
+    fn settle_find(&mut self, cx: &mut Context<Self>) {
+        if self.find_point() != self.find_at {
+            let editor = cx.entity().downgrade();
+            // (After the frame this is part of, which wouldn't draw it.)
+            cx.defer(move |cx| {
+                editor.update(cx, |_, cx| cx.notify()).ok();
+            });
+        }
+    }
+
+    /// The find field.
+    fn find_bar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.find_at = self.find_point();
+        let (at, width) = self.find_at?;
+        let find = self.find.as_ref()?;
         let status = self.find_status().unwrap_or_default();
         type Press = fn(&mut DocEditor, &mut Window, &mut Context<DocEditor>);
         let button = |id: &'static str, icon: Icon, label: &'static str, press: Press| {
@@ -1505,12 +1531,10 @@ impl DocEditor {
             .child(button("doc-find-next", icons::CHEVRON_DOWN, "Next match (Enter)", |this, _, cx| this.find_step(false, cx)))
             .child(button("doc-find-close", icons::X_MARK, "Close (Esc)", |this, window, cx| this.close_find(window, cx)));
         let panel = style::popover(panel, theme);
-        let right = view.origin.x.max(p.bounds.origin.x) + view.size.width.min(p.bounds.size.width);
-        let top = view.origin.y.max(p.bounds.origin.y);
         Some(
             deferred(
                 anchored()
-                    .position(point(right - width - px(8.0), top + px(8.0)))
+                    .position(at)
                     .snap_to_window()
                     .child(panel),
             )

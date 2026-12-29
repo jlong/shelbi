@@ -243,6 +243,10 @@ fn an_entry_goes_under_an_open_find_field(cx: &mut TestAppContext) {
     let status = |t: &T| editor.read_with(&t.cx, |e, _| e.find_status());
     assert_eq!(status(&t).as_deref(), Some("1 of 1"));
 
+    // At the top of the document the field is beside its first line.
+    let (field, body) = (t.top("doc-find"), t.top("docs-doc-body"));
+    assert_eq!(field - body, 32.0);
+
     let text = document(8);
     for n in [5, 2] {
         t.click(&format!("docs-contents-entry-{}", n - 1));
