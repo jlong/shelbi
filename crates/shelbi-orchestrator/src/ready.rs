@@ -1103,15 +1103,15 @@ fn continue_automatically_time(line: &str) -> Option<String> {
 /// Claude prints `You've hit your weekly limit · resets 11pm
 /// (America/New_York)` in the conversation when the limit hits, then keeps
 /// only the bare time in its live footer and menu. The banner is borrowed
-/// only when it is the bottom-most one in `above` *and* names the same wall
-/// time, so an older incident's banner never lends its zone or name to a
+/// only when it is the bottom-most one in `above` *and* names the same reset
+/// (wall time, and date when there is one), so an older incident's banner never lends its zone or name to a
 /// different reset. Otherwise the bare time stands and the limit is unnamed.
 fn zoned_reset(above: &[&str], time: String) -> (Option<String>, Option<String>) {
     let banner = above.iter().rev().find(|line| limit_banner_kind(line).is_some());
     let same_incident = banner.and_then(|line| {
         let banner_reset = parse_usage_limit_reset(line)?;
-        let same = parse_wall_time(&banner_reset).is_some()
-            && parse_wall_time(&banner_reset) == parse_wall_time(&time);
+        let banner_time = parse_reset_time(&banner_reset);
+        let same = banner_time.is_some() && banner_time == parse_reset_time(&time);
         same.then(|| (banner_reset, limit_banner_kind(line)))
     });
     match same_incident {
@@ -1203,18 +1203,19 @@ pub fn parse_usage_limit_reset(modal: &str) -> Option<String> {
 /// Deliberately conservative — `None` means "don't guess" and the caller
 /// surfaces a needs-human warning instead of resuming at a wrong time:
 ///
-/// - The leading token must parse as a wall-clock time (`7:20am`, `3pm`,
-///   `9:00`). A bare hour with no meridiem/colon (`resets 3`) is ambiguous →
-///   `None`. So is date-first wording (`resets Jul 15 at 3am`) — a multi-day
-///   window must not be collapsed onto today's clock.
+/// - The time must parse as a wall-clock time (`7:20am`, `3pm`, `9:00`),
+///   alone or after a date (`Dec 28 at 11pm`, the weekly limit's form). A bare
+///   hour with no meridiem/colon (`resets 3`) is ambiguous → `None`. So is any
+///   other date wording.
 /// - A parenthesized zone must be a recognizable IANA name
 ///   (`(America/New_York)`); anything else (`(ET)`) → `None` rather than
 ///   silently reinterpreting the time in the hub's zone. No parens at all may
 ///   use the hub's local zone only when `allow_local_implied` is true. Callers
 ///   must pass false for remote panes, whose timezone may differ from the hub.
 ///
-/// The reset is the *next* occurrence of that wall time: today if still
-/// ahead of `reference`, else tomorrow. A reset reconstructed after a poller
+/// A bare time's reset is the *next* occurrence of that wall time: today if
+/// still ahead of `reference`, else tomorrow. A dated one is on that date and
+/// never rolls (see [`dated_occurrence`]). A reset reconstructed after a poller
 /// restart may therefore be before the caller's current time, which correctly
 /// makes the persisted schedule immediately due. Ambiguous fall-back times
 /// choose the later occurrence (safe-late); nonexistent spring-forward times
@@ -1224,11 +1225,11 @@ pub fn next_reset_instant(
     reference: chrono::DateTime<chrono::Utc>,
     allow_local_implied: bool,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    let time = parse_wall_time(hint)?;
+    let reset = parse_reset_time(hint)?;
     match parse_hint_zone(hint) {
-        HintZone::Named(zone) => next_occurrence(time, &zone, reference),
+        HintZone::Named(zone) => reset.occurrence(&zone, reference),
         HintZone::LocalImplied if allow_local_implied => {
-            next_occurrence(time, &chrono::Local, reference)
+            reset.occurrence(&chrono::Local, reference)
         }
         HintZone::LocalImplied => None,
         HintZone::Unrecognized => None,
@@ -1263,6 +1264,60 @@ fn parse_hint_zone(hint: &str) -> HintZone {
         Some(zone) => HintZone::Named(zone),
         None => HintZone::Unrecognized,
     }
+}
+
+/// When a reset hint says the limit resets, before its zone is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResetTime {
+    /// Month and day (`Dec 28`), when the hint names a date. Never a year:
+    /// Claude doesn't print one.
+    date: Option<(u32, u32)>,
+    time: chrono::NaiveTime,
+}
+
+impl ResetTime {
+    /// The UTC instant this reset denotes in `tz`, for a stall first seen at
+    /// `reference`.
+    fn occurrence(
+        self,
+        tz: &impl ResetZone,
+        reference: chrono::DateTime<chrono::Utc>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self.date {
+            Some((month, day)) => dated_occurrence(month, day, self.time, tz, reference),
+            None => next_occurrence(self.time, tz, reference),
+        }
+    }
+}
+
+/// Parse a reset hint's time, with its date when it has one: `7:20am`,
+/// `Dec 28 at 11pm (America/New_York)`. Anything that isn't exactly
+/// `<Mon> <day> at ` before the time is left for [`parse_wall_time`] to refuse.
+fn parse_reset_time(hint: &str) -> Option<ResetTime> {
+    let (date, clock) = match split_reset_date(hint) {
+        Some((date, clock)) => (Some(date), clock),
+        None => (None, hint),
+    };
+    let time = parse_wall_time(clock)?;
+    Some(ResetTime { date, time })
+}
+
+/// Split a leading `<Mon> <day> at ` off a reset hint, giving the month and
+/// day and the rest (`11pm (America/New_York)`). The day isn't checked against
+/// the month here: that needs the year.
+fn split_reset_date(hint: &str) -> Option<((u32, u32), &str)> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let (month, rest) = hint.trim_start().split_once(char::is_whitespace)?;
+    let (day, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+    let (at, clock) = rest.trim_start().split_once(char::is_whitespace)?;
+    let month = MONTHS.iter().position(|m| month.eq_ignore_ascii_case(m))? as u32 + 1;
+    // `parse` alone would take a sign (`+28`).
+    if !day.bytes().all(|b| b.is_ascii_digit()) || !at.eq_ignore_ascii_case("at") {
+        return None;
+    }
+    Some(((month, day.parse().ok()?), clock))
 }
 
 /// Parse the complete pre-timezone phrase of a reset hint as a wall-clock
@@ -1368,6 +1423,38 @@ fn next_occurrence(
         candidate = resolve_local(tz, today.succ_opt()?, t)?;
     }
     Some(candidate)
+}
+
+/// How far ahead a dated reset can plausibly be: half a year. The longest limit
+/// is a week or so, so a date further off than this is one that had already
+/// passed when the stall was first seen, not next year's.
+const MAX_DATED_RESET_DAYS: i64 = 183;
+
+/// Wall time `t` on the first `month`/`day` in zone `tz` at or after
+/// `reference`'s own date there, as a UTC instant.
+///
+/// The hint has no year, so a January date read in December is next year's.
+/// Days are compared, not instants: a time already past on `reference`'s date
+/// stays on that date, which makes the resume due at once. `None` when the date
+/// doesn't exist (`Feb 30`), is over [`MAX_DATED_RESET_DAYS`] away, or doesn't
+/// have that time.
+fn dated_occurrence(
+    month: u32,
+    day: u32,
+    t: chrono::NaiveTime,
+    tz: &impl ResetZone,
+    reference: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let today = tz.local_date(reference);
+    let year = chrono::Datelike::year(&today);
+    let date = [year, year + 1]
+        .into_iter()
+        .filter_map(|y| chrono::NaiveDate::from_ymd_opt(y, month, day))
+        .find(|date| *date >= today)?;
+    if (date - today).num_days() > MAX_DATED_RESET_DAYS {
+        return None;
+    }
+    resolve_local(tz, date, t)
 }
 
 /// Resolve a local date+time in `tz` to UTC conservatively across DST edges:
@@ -2566,6 +2653,41 @@ Auto mode works better when it knows your environment. Takes about a minute.
         assert_eq!(paired.limit.as_deref(), Some("weekly"));
     }
 
+    /// Recorded 2026-12-27 (shelbi/ws/alpha): a reset more than a day away
+    /// carries its date in the banner and in the menu.
+    #[test]
+    fn detect_usage_limit_pairs_a_dated_menu_with_its_banner() {
+        // `gap` separates them, as a long prompt does, so the menu is read
+        // without a banner of its own and borrows the zone from the one above.
+        let screen = |banner_date: &str, gap: &str| {
+            format!(
+                "  ⎿  You've hit your weekly limit · resets {banner_date} at 11pm (America/New_York) · out of usage credits
+{gap}
+❯ /rate-limit-options
+
+────────────────────────────────────────────────────────────────────────
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at Dec 28 at 11pm
+    3. Add funds to continue with usage credits
+    4. Upgrade your plan
+
+  enter to confirm · esc to cancel"
+            )
+        };
+        let far = "  prompt text\n".repeat(USAGE_LIMIT_MODAL_MAX_LINES);
+        for gap in ["", far.as_str()] {
+            let stall = detect_usage_limit(&screen("Dec 28", gap)).expect("menu must detect");
+            assert_eq!(stall.reset.as_deref(), Some("Dec 28 at 11pm (America/New_York)"));
+            assert_eq!(stall.limit.as_deref(), Some("weekly"));
+        }
+        // The same time on another date is an older incident's banner.
+        let stall = detect_usage_limit(&screen("Dec 21", &far)).expect("menu must detect");
+        assert_eq!(stall.reset.as_deref(), Some("Dec 28 at 11pm"));
+        assert_eq!(stall.limit, None);
+    }
+
     /// The weekly banner's one-line form ends its reset clause at the `·`.
     #[test]
     fn parse_usage_limit_reset_stops_at_the_banner_separator() {
@@ -2681,6 +2803,92 @@ Auto mode works better when it knows your environment. Takes about a minute.
         );
         assert_eq!(parse_wall_time("19pm"), None, "out-of-range 12h hour");
         assert_eq!(parse_wall_time(""), None);
+    }
+
+    #[test]
+    fn parse_reset_time_reads_a_date_only_in_the_banner_form() {
+        let at = |date, h, m| {
+            let time = chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+            Some(ResetTime { date, time })
+        };
+        assert_eq!(parse_reset_time("Dec 28 at 11pm (America/New_York)"), at(Some((12, 28)), 23, 0));
+        assert_eq!(parse_reset_time("Jan 3 at 7:30am"), at(Some((1, 3)), 7, 30));
+        assert_eq!(parse_reset_time("7:20am (America/New_York)"), at(None, 7, 20));
+        for hint in [
+            "Dec 28 (America/New_York)",
+            "Dec 28 11pm (America/New_York)",
+            "Dec 28 at 11 (America/New_York)",
+            "Dec 28 at 11pm sharp (America/New_York)",
+            "Dec 28 at 11pm (America/New_York) or so",
+            "Dec 28, 2026 at 11pm (America/New_York)",
+            "Dec +28 at 11pm (America/New_York)",
+            "28 Dec at 11pm (America/New_York)",
+            "Mon 28 at 11pm (America/New_York)",
+            "on Dec 28 at 11pm (America/New_York)",
+            "Dec 28 at",
+        ] {
+            assert_eq!(parse_reset_time(hint), None, "{hint}");
+        }
+    }
+
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
+    #[test]
+    fn next_reset_instant_schedules_a_dated_reset_on_its_date() {
+        use chrono::{TimeZone, Utc};
+        let at = |y, mo, d, h, mi| Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap();
+        let reset = |hint, reference| next_reset_instant(hint, reference, false);
+        // The observed incident.
+        let stalled_at = at(2026, 12, 27, 19, 17);
+        assert_eq!(
+            reset("Dec 28 at 11pm (America/New_York)", stalled_at),
+            Some(at(2026, 12, 29, 4, 0)),
+        );
+        // No year on the banner: January from December is the next one.
+        assert_eq!(
+            reset("Jan 2 at 7:30am (America/New_York)", at(2026, 12, 30, 12, 0)),
+            Some(at(2027, 1, 2, 12, 30)),
+        );
+        // The date is the zone's: 03:00 UTC on Dec 29 is still Dec 28 there.
+        assert_eq!(
+            reset("Dec 28 at 11pm (America/New_York)", at(2026, 12, 29, 3, 0)),
+            Some(at(2026, 12, 29, 4, 0)),
+        );
+        // Already past on its own date: it stays there, due at once.
+        assert_eq!(
+            reset("Dec 28 at 9am (America/New_York)", stalled_at + chrono::Duration::days(1)),
+            Some(at(2026, 12, 28, 14, 0)),
+        );
+        // A leap day exists only when the year it falls in has one.
+        assert_eq!(
+            reset("Feb 29 at 9am (America/New_York)", at(2028, 2, 25, 12, 0)),
+            Some(at(2028, 2, 29, 14, 0)),
+        );
+    }
+
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
+    #[test]
+    fn next_reset_instant_refuses_an_uncertain_dated_reset() {
+        use chrono::{TimeZone, Utc};
+        let reference = Utc.with_ymd_and_hms(2027, 2, 24, 12, 0, 0).unwrap();
+        for hint in [
+            "Feb 30 at 9am (America/New_York)",
+            "Feb 29 at 9am (America/New_York)",
+            "Mar 0 at 9am (America/New_York)",
+            "Feb 26 at 9am (ET)",
+            "Feb 26 at 9am (Mars/Olympus_Mons)",
+            "Feb 26 at 9am tomorrow (America/New_York)",
+            // The clocks skip 02:30 on 2027-03-14.
+            "Mar 14 at 2:30am (America/New_York)",
+            // Days before the stall was seen, so not a reset a year from now.
+            "Feb 21 at 9am (America/New_York)",
+        ] {
+            assert_eq!(next_reset_instant(hint, reference, true), None, "{hint}");
+        }
+        // Without a zone, the same local and remote rules as a bare time.
+        assert_eq!(next_reset_instant("Feb 26 at 9am", reference, false), None);
+        assert!(next_reset_instant("Feb 26 at 9am", reference, true).is_some());
     }
 
     // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
