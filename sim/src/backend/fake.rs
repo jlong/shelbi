@@ -9,11 +9,12 @@
 //! - knobs a test sets by writing a file: `fail-<op>` (the op fails, saying what
 //!   the file does), `slow-boot` (milliseconds), `unsupported` (why only
 //!   screenshots work), `drop-link` (the connection is lost once), `flood`
-//!   (pictures come as fast as they are taken).
+//!   (pictures come as fast as they are taken), `slow-turn` (milliseconds the
+//!   screen takes to turn), `sideways` (an app has turned the screen).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -200,7 +201,7 @@ impl Backend for Fake {
     async fn connect(&self, udid: &str, _dir: &Path) -> Result<Arc<dyn Link>> {
         self.op("connect", udid)?;
         let why = self.knob("unsupported");
-        Ok(Arc::new(FakeLink { fake: self.clone(), udid: udid.into(), why, held: Mutex::default() }))
+        Ok(Arc::new(FakeLink { fake: self.clone(), udid: udid.into(), why, held: Mutex::default(), turned: Mutex::new(Instant::now()) }))
     }
 
     async fn clear_leftovers(&self, _dir: &Path) {}
@@ -211,6 +212,7 @@ struct FakeLink {
     udid: String,
     why: Option<String>,
     held: Mutex<SimOrientation>,
+    turned: Mutex<Instant>,
 }
 
 #[async_trait]
@@ -222,6 +224,13 @@ impl Link for FakeLink {
 
     /// Like Xcode 26: always upright, and turned by whoever shows it.
     async fn screen(&self) -> Result<SimScreen> {
+        let slow = self.fake.knob("slow-turn").and_then(|millis| millis.parse().ok()).unwrap_or(0);
+        if self.turned.lock().unwrap().elapsed() < Duration::from_millis(slow) {
+            return Ok(turn::shown(400.0, 800.0, 3.0, 0));
+        }
+        if self.fake.knob("sideways").is_some() {
+            return Ok(SimScreen { width: 800.0, height: 400.0, scale: 3.0, turn: 0 });
+        }
         Ok(turn::shown(400.0, 800.0, 3.0, turn::of(*self.held.lock().unwrap())))
     }
 
@@ -237,6 +246,7 @@ impl Link for FakeLink {
     async fn rotate(&self, to: SimOrientation) -> Result<()> {
         self.fake.op("rotate", &format!("{} {to:?}", self.udid))?;
         *self.held.lock().unwrap() = to;
+        *self.turned.lock().unwrap() = Instant::now();
         Ok(())
     }
 

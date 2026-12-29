@@ -128,16 +128,15 @@ fn a_real_simulator_from_start_to_end() {
     // Settings stays upright on an iPhone. Contacts doesn't.
     simctl(&["launch", &mine.udid, "com.apple.MobileAddressBook"]);
     std::thread::sleep(Duration::from_secs(3));
-    client.input(SimInput::Rotate { to: SimOrientation::LandscapeLeft }).unwrap();
-    let screen = client.status(|s| s.screen.is_some_and(|s| s.width > s.height)).screen;
+    let screen = client.rotate(SimOrientation::LandscapeLeft);
     say(&format!("turned: {screen:?}"));
-    let screen = screen.unwrap();
+    assert!(screen.width > screen.height);
     // The first contact in the list, as shown sideways: the picture is then of theirs.
     client.input(SimInput::Tap { x: screen.width * 0.3, y: 152.0 }).unwrap();
     std::thread::sleep(Duration::from_secs(2));
     shot(&mut client, "3-turned-and-tapped");
-    client.input(SimInput::Rotate { to: SimOrientation::Portrait }).unwrap();
-    client.status(|s| s.screen.is_some_and(|s| s.width < s.height));
+    let screen = client.rotate(SimOrientation::Portrait);
+    assert!(screen.width < screen.height);
     // Back to the list, and look for someone in it.
     client.input(SimInput::Tap { x: 40.0, y: 85.0 }).unwrap();
     std::thread::sleep(Duration::from_secs(2));

@@ -9,15 +9,15 @@
 //! it took it, so `Done` means done.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use shelbi_proto::sim::{SimInput, SimScreen, SimStatus, TouchPhase};
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use shelbi_proto::sim::{SimInput, SimScreen, TouchPhase};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::backend::{Event, InputStream, Link};
+use crate::screen::Screen;
 use crate::{turn, LinkNow};
 
 /// How long a tap's finger is down.
@@ -42,11 +42,9 @@ enum Ask {
 pub struct Input(mpsc::UnboundedSender<Ask>);
 
 impl Input {
-    /// `status` says how the screen is now, and `turned` is told when the device
-    /// has been turned.
-    pub fn start(link: LinkNow, status: watch::Receiver<SimStatus>, turned: Arc<Notify>) -> Input {
+    pub fn start(link: LinkNow, screen: Screen) -> Input {
         let (ask, asks) = mpsc::unbounded_channel();
-        let queue = Queue { link, status, turned, waiting: VecDeque::new(), finger: None };
+        let queue = Queue { link, screen, waiting: VecDeque::new(), finger: None };
         tokio::spawn(queue.run(asks));
         Input(ask)
     }
@@ -73,6 +71,8 @@ impl Input {
 struct Finger {
     client: u64,
     stream: Box<dyn InputStream>,
+    /// The screen it came down on. One drag is measured on one screen.
+    screen: SimScreen,
     /// Where it is, as sent to the device.
     at: (f64, f64),
     moved: Instant,
@@ -80,8 +80,7 @@ struct Finger {
 
 struct Queue {
     link: LinkNow,
-    status: watch::Receiver<SimStatus>,
-    turned: Arc<Notify>,
+    screen: Screen,
     waiting: VecDeque<(u64, SimInput, Answer)>,
     finger: Option<Finger>,
 }
@@ -151,12 +150,15 @@ impl Queue {
 
     async fn act(&mut self, client: u64, input: SimInput) -> Result<()> {
         let link = self.link.borrow().clone();
-        let screen = self.status.borrow().screen;
-        let (Some(link), Some(screen)) = (link, screen) else { bail!("the simulator isn't ready yet") };
+        let Some(link) = link else { bail!("the simulator isn't ready yet") };
         let view = link.view();
         if !view.input {
             bail!(view.why.unwrap_or_else(|| "this simulator takes no touches".into()));
         }
+        let screen = match (&self.finger, &input) {
+            (Some(finger), SimInput::Touch { phase: TouchPhase::Move | TouchPhase::Up, .. }) => finger.screen,
+            _ => self.screen.read(&*link).await.ok_or_else(|| anyhow!("the simulator isn't ready yet"))?,
+        };
         check(&screen, &input)?;
         if self.finger.is_some() && !matches!(input, SimInput::Touch { .. }) {
             bail!("a finger is down. Lift it first");
@@ -165,7 +167,7 @@ impl Queue {
         match input {
             SimInput::Touch { phase, x, y } => {
                 let (x, y) = if phase == TouchPhase::Down { (x, y) } else { on_screen(&screen, (x, y)) };
-                self.touch(client, &*link, phase, turn::back(&screen, (x, y))).await
+                self.touch(client, &*link, screen, phase, turn::back(&screen, (x, y))).await
             }
             SimInput::Tap { x, y } => {
                 let touch = |phase| send(Event::Touch { phase, x, y });
@@ -184,21 +186,24 @@ impl Queue {
             SimInput::Button { button } => {
                 held(&*link, vec![Event::Button { button, down: true }], vec![Event::Button { button, down: false }]).await
             }
-            SimInput::Rotate { to } => {
-                link.rotate(to).await?;
-                self.turned.notify_one();
-                Ok(())
-            }
+            SimInput::Rotate { to } => self.screen.turn(&*link, to).await,
             SimInput::Unknown => bail!("this simulator's host is older than its client and can't do that"),
         }
     }
 
-    async fn touch(&mut self, client: u64, link: &dyn Link, phase: TouchPhase, at: (f64, f64)) -> Result<()> {
+    async fn touch(
+        &mut self,
+        client: u64,
+        link: &dyn Link,
+        screen: SimScreen,
+        phase: TouchPhase,
+        at: (f64, f64),
+    ) -> Result<()> {
         if phase == TouchPhase::Down {
             // The up of an earlier one was lost.
             self.lift().await;
             let stream = link.open_input().await?;
-            self.finger = Some(Finger { client, stream, at, moved: Instant::now() });
+            self.finger = Some(Finger { client, stream, screen, at, moved: Instant::now() });
         }
         let finger = self.finger.as_mut().ok_or_else(|| anyhow!("no finger is down"))?;
         (finger.at, finger.moved) = (at, Instant::now());

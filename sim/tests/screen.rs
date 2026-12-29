@@ -113,13 +113,51 @@ fn a_touch_goes_where_the_turned_screen_shows_it() {
     let m = Machine::new(1);
     let sim = started(&ask("iPhone 17"));
     let mut client = Client::connect(&sim);
-    client.input(SimInput::Rotate { to: SimOrientation::LandscapeRight }).unwrap();
-    let screen = client.status(|s| s.screen.is_some_and(|s| s.turn == 270)).screen.unwrap();
-    assert_eq!((screen.width, screen.height), (800.0, 400.0));
+    let screen = client.rotate(SimOrientation::LandscapeRight);
+    assert_eq!((screen.width, screen.height, screen.turn), (800.0, 400.0, 270));
     client.input(SimInput::Tap { x: 700.0, y: 30.0 }).unwrap();
     assert_eq!(m.done("input").last().unwrap(), "input Down(370,700) Up(370,700)");
     let refused = client.input(SimInput::Tap { x: 30.0, y: 700.0 }).unwrap_err();
     assert_eq!(refused, "(30, 700) isn't on the screen, which is 800 by 400 points");
+}
+
+#[test]
+fn a_turn_is_done_when_the_screen_has_turned() {
+    let m = Machine::new(1);
+    let sim = started(&ask("iPhone 17"));
+    let mut client = Client::connect(&sim);
+    m.knob("slow-turn", "1200");
+    client.send(1, SimInput::Rotate { to: SimOrientation::LandscapeRight });
+    // Only on the screen once it is sideways. It waits for the turn.
+    client.send(2, SimInput::Tap { x: 700.0, y: 30.0 });
+    client.answer(1).unwrap();
+    client.answer(2).unwrap();
+    assert_eq!(m.done("input").last().unwrap(), "input Down(370,700) Up(370,700)");
+}
+
+#[test]
+fn a_turn_too_slow_to_wait_for_is_still_heard_of() {
+    let m = Machine::new(1);
+    let sim = started(&ask("iPhone 17"));
+    let mut client = Client::connect(&sim);
+    m.knob("slow-turn", "7000");
+    client.send(1, SimInput::Rotate { to: SimOrientation::LandscapeRight });
+    client.answer(1).unwrap();
+    let screen = client.status(|s| s.screen.is_some_and(|s| s.width > s.height)).screen;
+    assert_eq!(screen.unwrap().turn, 270);
+}
+
+#[test]
+fn a_screen_an_app_has_turned_is_noticed_with_nobody_watching() {
+    let m = Machine::new(1);
+    let sim = started(&ask("iPhone 17"));
+    let mut client = Client::connect(&sim);
+    m.knob("sideways", "");
+    client.input(SimInput::Tap { x: 700.0, y: 30.0 }).unwrap();
+    client.send(2, SimInput::Tap { x: 30.0, y: 700.0 });
+    assert_eq!(client.answer(2).unwrap_err(), "(30, 700) isn't on the screen, which is 800 by 400 points");
+    let mut other = Client::connect(&sim);
+    assert_eq!(other.status(|_| true).screen.unwrap().width, 800.0, "and everyone is told");
 }
 
 #[test]
@@ -154,6 +192,20 @@ fn a_connection_that_breaks_is_made_again_under_the_same_clients() {
     client.until(|f| matches!(f, SimFrame::Picture(p) if p.keyframe).then_some(()));
     client.input(SimInput::Tap { x: 1.0, y: 1.0 }).unwrap();
     assert_eq!(m.done("boot").len(), 1, "the device itself went on");
+}
+
+#[test]
+fn a_capture_that_fails_is_tried_again_until_it_works() {
+    let m = Machine::new(1);
+    let sim = started(&ask("iPhone 17"));
+    m.knob("fail-watch", "the encoder is busy");
+    let mut client = Client::connect(&sim);
+    client.say(ClientMessage::Watch { scale: 1.0 });
+    m.wait("two tries", || m.done("watch").len() >= 2);
+    m.unknob("fail-watch");
+    assert!(client.picture().keyframe);
+    let log = std::fs::read_to_string(sim.paths().unwrap().log()).unwrap();
+    assert_eq!(log.matches("the encoder is busy").count(), 1, "said once, not at every try: {log}");
 }
 
 #[test]

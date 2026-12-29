@@ -24,7 +24,8 @@ pub const BACKLOG: usize = 30;
 /// How long at least between two new starts for watchers who fell behind, so
 /// one that never keeps up doesn't cost everybody else.
 const CATCH_UP: Duration = Duration::from_secs(1);
-/// How long to wait after a capture that failed.
+/// How long to wait after a capture that failed: longer each time in a row, up
+/// to four times this.
 const RETRY: Duration = Duration::from_millis(500);
 
 /// A picture as it goes down a socket, shared by everyone it goes to.
@@ -95,6 +96,7 @@ enum Next {
 
 impl Capture {
     async fn run(mut self, mut asks: mpsc::UnboundedReceiver<Ask>) {
+        let mut failed = 0;
         loop {
             // Whatever has been asked meanwhile, so ten who join at once make one start.
             while let Ok(ask) = asks.try_recv() {
@@ -119,7 +121,11 @@ impl Capture {
             };
             let next = match link.watch(scale).await {
                 Ok(mut pictures) => {
+                    let began = Instant::now();
                     let next = self.follow(&mut *pictures, scale, &mut asks).await;
+                    if began.elapsed() > CATCH_UP {
+                        failed = 0;
+                    }
                     pictures.stop().await;
                     next
                 }
@@ -128,8 +134,11 @@ impl Capture {
             match next {
                 Next::Again => {}
                 Next::Failed(why) => {
-                    crate::log!("the live screen stopped: {why}");
-                    tokio::time::sleep(RETRY).await;
+                    if failed == 0 {
+                        crate::log!("the live screen stopped: {why}");
+                    }
+                    failed = (failed + 1).min(4);
+                    tokio::time::sleep(RETRY * failed).await;
                 }
                 Next::Closed(done) => {
                     let _ = done.send(());

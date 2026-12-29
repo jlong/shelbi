@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use crate::backend::{Backend, Boot, Event, Link};
 use crate::input::Input;
 use crate::live::Live;
+use crate::screen::Screen;
 use crate::server::{self, Server};
 use crate::teardown;
 
@@ -30,8 +31,6 @@ const CHECK: Duration = Duration::from_secs(5);
 /// up. One that held for [`STEADY`] starts the count over.
 const RECONNECTS: u32 = 5;
 const STEADY: Duration = Duration::from_secs(60);
-/// How long after it was turned the screen has settled.
-const TURNING: Duration = Duration::from_secs(1);
 /// Left Shift, which does nothing by itself.
 const HARMLESS_KEY: u32 = 225;
 
@@ -87,14 +86,14 @@ pub async fn run(backend: Arc<dyn Backend>, id: &str) -> Result<()> {
         os: sim.device.os.clone(),
         ..Default::default()
     });
-    let host = Arc::new(Host {
+    let host = Host {
         backend,
         end: watch_for_end(id.to_string())?,
         paths,
         sim: Mutex::new(sim),
         status,
         link: watch::Sender::new(None),
-    });
+    };
     let halt = host.serve().await;
     host.finish(halt).await
 }
@@ -124,10 +123,11 @@ fn watch_for_end(id: String) -> Result<watch::Receiver<Option<End>>> {
 
 impl Host {
     /// Get the device up and serve it for as long as it goes.
-    async fn serve(self: &Arc<Self>) -> Halt {
-        let refresh = Arc::new(Notify::new());
-        let live = Live::start(self.link.subscribe(), refresh.clone());
-        let input = Input::start(self.link.subscribe(), self.status.subscribe(), refresh.clone());
+    async fn serve(&self) -> Halt {
+        let reshaped = Arc::new(Notify::new());
+        let live = Live::start(self.link.subscribe(), reshaped.clone());
+        let screen = Screen::start(self.link.subscribe(), self.status.clone(), reshaped);
+        let input = Input::start(self.link.subscribe(), screen);
         match server::listen(&self.paths) {
             Ok(listener) => {
                 let server = Server {
@@ -141,7 +141,6 @@ impl Host {
             }
             Err(e) => return Halt::Failed(e),
         }
-        tokio::spawn(self.clone().keep_screen_current(refresh));
         let halt = match self.go().await {
             Ok(never) => match never {},
             Err(halt) => halt,
@@ -255,28 +254,6 @@ impl Host {
         });
         crate::log!("running, {}", if link.view().video { "live" } else { "with screenshots" });
         Ok(())
-    }
-
-    /// Read the screen's size again whenever it may have changed, and once more
-    /// when it has settled.
-    async fn keep_screen_current(self: Arc<Self>, refresh: Arc<Notify>) {
-        loop {
-            refresh.notified().await;
-            self.read_screen().await;
-            tokio::time::sleep(TURNING).await;
-            self.read_screen().await;
-        }
-    }
-
-    async fn read_screen(&self) {
-        let link = self.link.borrow().clone();
-        let Some(link) = link else { return };
-        match link.screen().await {
-            Ok(screen) => {
-                self.status.send_if_modified(|s| s.screen.replace(screen) != Some(screen));
-            }
-            Err(e) => crate::log!("the size of the screen: {e:#}"),
-        }
     }
 
     /// Returns when the device isn't in the run it was started in any more.

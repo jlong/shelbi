@@ -167,7 +167,14 @@ impl Backend for Ios {
             (SupportLevel::None, _) => bail!(support.why.unwrap_or_default()),
             _ => return Ok(shots(support.why.unwrap_or_default())),
         };
-        match Companion::start(companion, udid, dir).await {
+        let mut started = Companion::start(companion, udid, dir).await;
+        if let Err(e) = &started {
+            // Once more, or one slow moment would cost the simulator its video
+            // for as long as it runs.
+            crate::log!("no live video, trying again: {e:#}");
+            started = Companion::start(companion, udid, dir).await;
+        }
+        match started {
             Ok((companion, idb, described)) => {
                 let held = idb.orientation().await.unwrap_or_default();
                 let turns_itself = facts.xcode_major() >= TURNS_ITSELF;

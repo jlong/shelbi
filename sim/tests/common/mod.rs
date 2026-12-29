@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use shelbi_orchestrator::simulators::{self as sims, StartSim};
-use shelbi_proto::sim::{decode, ClientMessage, HostMessage, Picture, SimFrame, SimInput, SimStatus};
+use shelbi_proto::sim::{decode, ClientMessage, HostMessage, Picture, SimFrame, SimInput, SimOrientation, SimScreen, SimStatus};
 use shelbi_sim::backend::fake::{Fake, FakeDevice, DIR_ENV};
 use shelbi_state::awareness::JobStarter;
 use shelbi_state::simulators::{read_simulators, SimDevice, SimState, Simulator};
@@ -285,6 +285,25 @@ impl Client {
         self.until(|frame| match frame {
             SimFrame::Picture(picture) => Some(picture),
             _ => None,
+        })
+    }
+
+    /// Turn the device, and return the screen once it has turned: by the time
+    /// that is done, or after it on a device too slow to be waited for.
+    pub fn rotate(&mut self, to: SimOrientation) -> SimScreen {
+        self.send(1, SimInput::Rotate { to });
+        let mut screen = None;
+        let mut done = false;
+        self.until(|frame| {
+            match frame {
+                SimFrame::Host(HostMessage::Status { status }) => {
+                    screen = status.screen.filter(|s| (s.width > s.height) == to.is_landscape());
+                }
+                SimFrame::Host(HostMessage::Done { seq: 1 }) => done = true,
+                SimFrame::Host(HostMessage::Refused { error, .. }) => panic!("{error}"),
+                _ => {}
+            }
+            screen.filter(|_| done)
         })
     }
 

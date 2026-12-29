@@ -7,6 +7,7 @@
 //! - [`teardown`]: letting a device go, and the only code that stops or deletes one.
 //! - [`live`]: the screen, captured once for everyone who watches.
 //! - [`input`]: everyone's touches, one at a time.
+//! - [`screen`]: how big the screen is and which way it is turned.
 //! - [`server`]: the socket.
 //! - [`backend`]: the devices themselves.
 
@@ -24,6 +25,7 @@ pub mod h264;
 pub mod host;
 pub mod input;
 pub mod live;
+pub mod screen;
 pub mod server;
 pub mod teardown;
 pub mod turn;

@@ -161,6 +161,8 @@ pub enum SimInput {
     /// Keys held together, by USB HID usage: `[227, 4]` is Cmd+A.
     Keys { codes: Vec<u32> },
     Button { button: SimButton },
+    /// Hold the device another way. Done when the screen has turned, or the app
+    /// on it hasn't within a few seconds. Input behind it waits.
     Rotate { to: SimOrientation },
     /// Something a newer client can do.
     #[serde(other)]
