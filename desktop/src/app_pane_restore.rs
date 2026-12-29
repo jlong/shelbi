@@ -346,6 +346,7 @@ impl ShelbiWindow {
                 let tab = SavedShellTab {
                     index,
                     label: tab.label().to_string(),
+                    named: Some(tab.is_named()),
                     set: host.clone(),
                     layout,
                     cwds,
@@ -453,8 +454,8 @@ impl ShelbiWindow {
             }
             let mut set = PaneSet::with_layout("", PaneMachine::Local, layout);
             set.keep_in(None);
+            self.shells.insert(id.clone(), ShellTab::restored(&tab));
             set.cwds = tab.cwds.into_iter().collect();
-            self.shells.insert(id.clone(), ShellTab::labelled(tab.label));
             self.adopt_panes(&PaneHome::shell(&id), set, window, cx);
         }
         self.shells_restored = true;

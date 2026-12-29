@@ -133,3 +133,21 @@ fn a_shell_left_of_the_document_is_never_skipped(cx: &mut TestAppContext) {
     press(cx, h, "ctrl-l");
     assert!(has(cx, h, DocsKeys::Document));
 }
+
+/// Return in Search over a focused shell: the document it opens has the
+/// keyboard, and its pane the window's focus.
+#[gpui::test]
+fn return_in_search_takes_the_focus_from_the_shell(cx: &mut TestAppContext) {
+    let (_f, h, shell, _s) = split_docs(cx);
+    click_in(cx, h, "docs-filter-field");
+    draw(cx, h);
+    draw(cx, h);
+    assert!(has(cx, h, DocsKeys::Search));
+    assert_eq!(focused(cx, h), shell);
+    press(cx, h, "escape");
+    vcx(cx, h).simulate_input("awa");
+    press(cx, h, "enter");
+    draw(cx, h);
+    assert!(has(cx, h, DocsKeys::Document) && !nav_dark(cx, h));
+    assert_eq!(focused(cx, h), main_id(cx, h));
+}

@@ -120,7 +120,7 @@ impl Editor {
     }
 
     /// The canonical caret for `src`: on a grid, in a cell's text.
-    pub(super) fn snap(&self, src: usize) -> usize {
+    pub fn snap(&self, src: usize) -> usize {
         let r = self.doc.row_of(src);
         if self.plain || !self.on_grid(r) {
             return self.doc.snap(src);

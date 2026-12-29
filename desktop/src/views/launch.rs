@@ -1328,6 +1328,9 @@ fn listen(events: async_channel::Receiver<crate::platform::BootstrapEvent>, cx: 
         while let Ok(event) = events.recv().await {
             match event {
                 BootstrapEvent::State(_) => {}
+                BootstrapEvent::Reloading(_) | BootstrapEvent::Reconnected => {
+                    cx.update(|cx| cx.refresh_windows());
+                }
                 BootstrapEvent::RelaunchRequired(notice) => {
                     tracing::info!(reason = %notice.reason, "relaunch required");
                     cx.update(|cx| cx.refresh_windows());

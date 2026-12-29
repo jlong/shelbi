@@ -217,6 +217,9 @@ impl CliSetupView {
                     BootstrapEvent::State(state) => {
                         let _ = this.update(cx, |this, cx| this.apply(run, state, cx));
                     }
+                    BootstrapEvent::Reloading(_) | BootstrapEvent::Reconnected => {
+                        cx.update(|cx| cx.refresh_windows());
+                    }
                     BootstrapEvent::RelaunchRequired(notice) => {
                         tracing::info!(reason = %notice.reason, "relaunch required");
                         cx.update(|cx| cx.refresh_windows());

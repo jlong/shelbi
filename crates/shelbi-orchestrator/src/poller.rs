@@ -719,6 +719,14 @@ fn run_workspace_poll_loop(
             sleep_interruptible(interval, &shutdown, &job);
             continue;
         }
+        if machine.is_some_and(|m| crate::remote_session::cannot_connect_for_now(&m.host())) {
+            // Its relay just failed to connect and waits before trying again
+            // (`remote_session::get_relay`). Every read below would wait out
+            // the same SSH timeout, so this tick asks nothing; still trying, as
+            // far as the poll watch is concerned.
+            sleep_interruptible(interval, &shutdown, &job);
+            continue;
+        }
         if let Some(machine) = machine {
             keep_forward_healthy(&workspace_name, machine, reach, &mut next_forward_check);
         }
@@ -1924,6 +1932,18 @@ fn poll_one(
     // Claude has overwritten its title) so nothing the agent's UI does can
     // hide the signal. `addr` is threaded in so a dev workspace whose task we
     // just handed off can close its own session immediately (spec §16).
+    //
+    // On a remote machine, one `ssh` first says which of the four marker files
+    // (ready and transition, each at its current and legacy path) exist, so
+    // the reads below start a `cat` only for those: four `ssh` per idle remote
+    // workspace per tick become one. Scoped to these two passes.
+    let markers = [
+        crate::workspace::workspace_ready_marker(machine, workspace),
+        crate::workspace::legacy_workspace_ready_marker(machine, workspace),
+        crate::workspace::workspace_transition_marker(machine, workspace),
+        crate::workspace::legacy_workspace_transition_marker(machine, workspace),
+    ];
+    let looked = crate::workspace::look_for_markers(&host, &markers);
     let asked = maybe_apply_ready_handoff(project, workspace, machine, &host, &addr);
 
     // Agent-initiated status transition (bounce / send-back). A reviewer or
@@ -1933,6 +1953,7 @@ fn poll_one(
     // independently of the pane title, for the same reason: nothing the agent's
     // UI does can hide a file-based signal.
     maybe_apply_transition(project, workspace, machine, &host, &addr);
+    drop(looked);
 
     // Review-slot serving detection. A `review`-tagged slot runs the workflow's
     // serve recipe (e.g. `npm run dev`), so its pane title is the dev server's,
@@ -9856,6 +9877,59 @@ Auto mode works better when it knows your environment. Takes about a minute.
                 incident: incident.clone()
             },
         );
+    }
+
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
+    #[test]
+    fn limit_resume_dated_reset_waits_for_its_date_and_survives_a_restart() {
+        let stalled_at = Utc.with_ymd_and_hms(2026, 12, 27, 19, 17, 0).unwrap();
+        let due = Utc.with_ymd_and_hms(2026, 12, 29, 4, 0, 0).unwrap()
+            + chrono::Duration::seconds(LIMIT_RESUME_GRACE_SECS);
+        let incident = LimitResumeIncident {
+            task_id: "task-a".into(),
+            banner: "weekly-limit-dec-28".into(),
+            reset_hint: Some("Dec 28 at 11pm (America/New_York)".into()),
+        };
+        let attempt = LimitResumeAction::Attempt {
+            incident: incident.clone(),
+        };
+        let mut state = LimitResumeState::default();
+        let mut tick = |now| advance_limit_resume(&mut state, &incident, stalled_at, now, false);
+        assert_eq!(tick(stalled_at), LimitResumeAction::Scheduled { due });
+        // 11pm on the 27th is not the reset.
+        assert_eq!(tick(due - chrono::Duration::days(1)), LimitResumeAction::None);
+        assert_eq!(tick(due), attempt);
+
+        // A hub that comes back days after the reset resumes at once.
+        let restarted_at = due + chrono::Duration::days(3);
+        let mut state = LimitResumeState::default();
+        let mut tick = |now| advance_limit_resume(&mut state, &incident, stalled_at, now, false);
+        assert_eq!(tick(restarted_at), LimitResumeAction::Scheduled { due });
+        assert_eq!(tick(restarted_at), attempt);
+    }
+
+    #[test]
+    fn limit_resume_uncertain_dated_reset_needs_human() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 27, 19, 17, 0).unwrap();
+        for hint in [
+            "Feb 30 at 11pm (America/New_York)",
+            "Dec 28 at 11pm (ET)",
+            "Dec 28 at 11pm or later (America/New_York)",
+        ] {
+            let incident = LimitResumeIncident {
+                task_id: "task-a".into(),
+                banner: hint.into(),
+                reset_hint: Some(hint.into()),
+            };
+            assert_eq!(
+                advance_limit_resume(&mut LimitResumeState::default(), &incident, now, now, true),
+                LimitResumeAction::NeedsHuman {
+                    reason: "unparseable-reset"
+                },
+                "{hint}"
+            );
+        }
     }
 
     // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.

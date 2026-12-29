@@ -1238,6 +1238,16 @@ fn lay_table(
     (table, laid)
 }
 
+/// A box of one of find's matches ([`DocLayout::found`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    /// The match it's of.
+    pub index: usize,
+    pub bounds: Bounds<Pixels>,
+    /// The table ([`DocLayout::tables`]) whose grid it's in, which clips it.
+    pub table: Option<usize>,
+}
+
 /// The boxes display offsets `d` cover in `lines` drawn in `at`, one per
 /// visual line.
 fn text_boxes(
@@ -1544,6 +1554,40 @@ impl DocLayout {
         self.rows.iter().position(
             |r| matches!(r.gutter, Some((Gutter::Check(_), b)) if check_box(b).dilate(px(4.0)).contains(&pos)),
         )
+    }
+
+    /// Where each of find's `matches` (source ranges, each within a row or a
+    /// table's cell) is drawn: a box per visual line it's on. Nothing for one
+    /// that isn't drawn (a hidden fence, an image's alt text).
+    pub fn found(&self, doc: &Doc, matches: &[Range<usize>]) -> Vec<Found> {
+        let mut out = Vec::new();
+        for (index, m) in matches.iter().enumerate() {
+            let ri = doc.rows.partition_point(|r| r.lines.start <= m.start).saturating_sub(1);
+            let (Some(row), Some(r)) = (doc.rows.get(ri), self.rows.get(ri)) else {
+                continue;
+            };
+            let shown = |row: &Row| row.display_of(m.start)..row.display_of(m.end);
+            let mut boxes = Vec::new();
+            if let Some(t) = row.table().filter(|_| r.table.is_some()) {
+                let cell = t.cells.iter().zip(&r.cells).find(|(c, _)| c.lines.start <= m.start && m.end <= c.lines.end);
+                if let Some((cell, c)) = cell {
+                    text_boxes(&c.lines, c.text, c.line_height, c.align, shown(cell), &mut boxes);
+                }
+            } else if !r.figures.is_empty() {
+                let d = shown(row);
+                for figure in &r.figures {
+                    if let Figure::Text { bounds, start, lines, line_height } = figure {
+                        let part = d.start.saturating_sub(*start)..d.end.saturating_sub(*start);
+                        text_boxes(lines, *bounds, *line_height, TextAlign::Left, part, &mut boxes);
+                    }
+                }
+            } else {
+                let at = Bounds { origin: point(r.left, r.top), size: size(px(0.0), px(0.0)) };
+                text_boxes(&r.lines, at, r.line_height, TextAlign::Left, shown(row), &mut boxes);
+            }
+            out.extend(boxes.into_iter().map(|bounds| Found { index, bounds, table: r.table }));
+        }
+        out
     }
 
     /// Selection boxes for source range `sel`.

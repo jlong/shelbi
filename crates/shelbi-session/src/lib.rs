@@ -37,6 +37,8 @@
 //!   resize, backpressure `resync`, and keepalive).
 //! - [`cwd`] — the live working directory the `cwd` request answers: the last
 //!   local OSC 7, else the foreground process's cwd, else the spawn cwd.
+//! - [`foreground`] — the program the shell has in front, for the pushed
+//!   `event-foreground`.
 //! - [`replay`] — attach replay: serialize the emulator's *full* state (both
 //!   buffers, scrollback, saved cursors, scroll region, tabs, charsets, modes,
 //!   the kitty keyboard-protocol stack) into a byte stream a fresh client
@@ -58,6 +60,7 @@ pub mod conhost;
 pub mod cwd;
 pub mod daemon_watchdog;
 pub mod emulator;
+pub mod foreground;
 pub mod history;
 pub mod layout;
 pub mod lock;

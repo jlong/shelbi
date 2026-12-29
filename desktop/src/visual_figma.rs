@@ -145,7 +145,8 @@
 //! (two today, two the day before),
 //! and with none, and `jobs-sheet` the running bundle job's sheet floating
 //! over the cards (no frame; checked by eye against the task pane);
-//! `=jobs` renders just those.
+//! `=jobs` renders just those, and `job-pills*`, the running jobs along the
+//! bottom of their panes.
 //! `reminders`, `reminders-sheet`, `reminders-overdue`,
 //! `reminders-repeating` and `reminders-empty` are the Reminders agenda with
 //! five pending and four fired reminders, with a pending one's sheet open,
@@ -2995,6 +2996,44 @@ impl Run {
         self.capture(handle, "shell-tab-split");
     }
 
+    /// The program in front of a shell (`shell-app-titles`; no Figma frame
+    /// draws it, so checked by eye): its name and mark lead its pane's header
+    /// and its tab.
+    ///
+    /// - `shell-program-idle`: a shell at its prompt;
+    /// - `shell-program-vim`: one running Vim;
+    /// - `shell-program-split`: that one beside a focused one running Git;
+    /// - `shell-program-ls`: the focused one running a program with no mark.
+    ///
+    /// `SHELBI_VISUAL_ONLY=shell-program` renders just these.
+    fn shell_programs(&mut self) {
+        use shelbi_app::panes::{LaunchKind, PaneCommand};
+        let run = |run: &mut Self, handle: WindowHandle<ShelbiWindow>, name: &str| {
+            let name = name.to_string();
+            handle.update(&mut run.cx, |w, _, cx| w.offscreen_run_in_focused_pane(&name, cx)).unwrap();
+        };
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.open_new_tab(window, cx);
+                w.offscreen_far_shell("zsh", "/Users/john", window, cx);
+            })
+            .unwrap();
+        self.capture(handle, "shell-program-idle");
+        run(self, handle, "vim");
+        self.capture(handle, "shell-program-vim");
+        handle.update(&mut self.cx, |w, window, cx| w.run_pane_command(PaneCommand::SplitRight, window, cx)).unwrap();
+        self.settle(handle);
+        handle.update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
+        self.settle(handle);
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+        self.settle(handle);
+        run(self, handle, "git");
+        self.capture(handle, "shell-program-split");
+        run(self, handle, "ls");
+        self.save(handle, "shell-program-ls");
+    }
+
     /// Shells on another machine (`remote-shells`; no Figma frame draws
     /// them, checked by eye against the plan's wireframe): the window on
     /// mac2, held green, nothing reaching it.
@@ -3254,6 +3293,7 @@ impl Run {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            started_in: None,
             remote: None,
         };
         let jobs = vec![
@@ -3352,6 +3392,8 @@ impl Run {
         self.save(handle, "jobs");
         self.jobs_nav_count(4);
 
+        self.job_pills();
+
         // The bundle job's sheet, floating over the cards: its properties
         // (an estimate bar a third full), its output so far, and Cancel.
         let handle = self.open();
@@ -3360,7 +3402,7 @@ impl Run {
         let loaded = self.wait(handle, Duration::from_secs(10), |cx| jobs.read_with(cx, |v, _| v.model().rows().len() == 8));
         self.expect("jobs-sheet: the jobs load", loaded);
         handle
-            .update(&mut self.cx, |_, window, cx| jobs.update(cx, |v, cx| v.open_job("j7", window, cx)))
+            .update(&mut self.cx, |_, _, cx| jobs.update(cx, |v, cx| v.open_job("j7", cx)))
             .unwrap();
         let shown = self.wait(handle, Duration::from_secs(10), |cx| {
             jobs.read_with(cx, |v, _| v.sheet_has_terminal())
@@ -3382,6 +3424,56 @@ impl Run {
         });
         self.expect("jobs-empty: no jobs says so", empty);
         self.save(handle, "jobs-empty");
+    }
+
+    /// The running jobs along the bottom of the pane they belong to
+    /// (`pane-job-pills`): the orchestrator's (`job-pills`), beside a shell
+    /// with a job of its own (`job-pills-split`), in a main pane as narrow as it
+    /// goes (`job-pills-narrow`), and charlie's (`job-pills-workspace`).
+    fn job_pills(&mut self) {
+        use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
+        use shelbi_app::view::RunningJob;
+        use shelbi_state::awareness::{JobPlace, JobStarter};
+        let was = self.sidebar.running_jobs.clone();
+        let charlies = self.sidebar.workspaces.iter().find(|w| w.name == "charlie").and_then(|w| w.current_task.clone());
+        let job = |id: &str, label: &str, by: Option<&str>| RunningJob {
+            id: id.into(),
+            label: label.into(),
+            started_by: by.map(|ws| JobStarter { workspace: ws.into(), agent: None, task: charlies.clone() }),
+            started_in: by.is_none().then_some(JobPlace::Orchestrator),
+        };
+        self.sidebar.running_jobs = vec![
+            job("j4", "Desktop build", None),
+            job("j5", "Watch CI", None),
+            job("j6", "Every desktop test, in eight processes side by side", None),
+            job("j7", "Desktop tests", Some("charlie")),
+        ];
+        let handle = self.open();
+        self.click(handle, View::Session("orch".into()));
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
+        self.settle(handle);
+        self.capture(handle, "job-pills");
+        let command = |run: &mut Self, cmd: PaneCommand| {
+            handle.update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx)).unwrap();
+            run.settle(handle);
+            handle.update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+            run.settle(handle);
+        };
+        command(self, PaneCommand::SplitRight);
+        handle.update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_pane_job("j8", "Pane tests", cx)).unwrap();
+        self.settle(handle);
+        self.capture(handle, "job-pills-split");
+        for _ in 0..12 {
+            command(self, PaneCommand::Resize(Direction::Left));
+        }
+        self.save(handle, "job-pills-narrow");
+
+        let handle = self.open();
+        self.click(handle, View::Session("charlie".into()));
+        self.settle(handle);
+        self.save(handle, "job-pills-workspace");
+        self.sidebar.running_jobs = was;
     }
 
     /// The Jobs & Reminders nav row counting the `running` jobs the Jobs
@@ -3496,6 +3588,26 @@ impl Run {
             })
             .unwrap();
         self.save(handle, "docs-focused");
+
+        // Find in it (`docs-find-in-page`): every match, the second current.
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                docs.update(cx, |v, cx| v.reveal("Plans/opencode-integration.md", window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                let editor = docs.read(cx).doc_editor().expect("the document is open");
+                editor.update(cx, |e, cx| e.focus_at(false, window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        self.cx.simulate_keystrokes(handle.into(), if crate::keys::MAC { "cmd-f" } else { "ctrl-f" });
+        self.cx.simulate_keystrokes(handle.into(), "o p e n c o d e enter");
+        self.settle(handle);
+        self.save(handle, "docs-find");
 
         let (handle, docs, _) = open_docs(self, &h);
         handle
@@ -7559,6 +7671,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "shell-program") {
+            self.shell_programs();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "rename") {
             self.rename(&orch);
             return;
@@ -7614,6 +7731,7 @@ impl Run {
         self.pane_headers(&orch);
         self.diff_base();
         self.rename(&orch);
+        self.shell_programs();
         self.remote_shells();
         self.focus_backgrounds(&orch);
         self.orchestrator_onboarding(&orch);

@@ -443,7 +443,7 @@ desktop/
   scripts/app-icon.sh  compile the layered app icon and regenerate every picture cut from the icons (Xcode 26)
   assets/icon/         the app icons: Command Grille's layered source and compile, Retro's master, their renditions (see its README)
   assets/icons/        vendored Heroicons + their LICENSE
-  assets/fonts/        Geist (UI), Source Code Pro (terminal) and Geist Mono (terminal fallback), OFL; Symbols Nerd Font Mono (terminal icons); with licenses
+  assets/fonts/        Geist (UI), Source Code Pro (terminal) and Geist Mono (terminal fallback), OFL; Symbols Nerd Font Mono (terminal icons, and the marks of the programs shell panes and tabs name); with licenses
   docs/gpui.md         the gpui channel: what is pinned, why, breakage log, build numbers
   docs/README.md       the status index: every subtask's status doc
   docs/parity.md       the TUI parity record: view-model fields, the command walk

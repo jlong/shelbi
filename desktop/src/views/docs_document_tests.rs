@@ -1079,3 +1079,112 @@ fn an_edited_table_saves_and_reopens_as_it_was_edited(cx: &mut TestAppContext) {
         [vec!["Name", "Size", ""], vec!["a | b", "1|2", ""], vec!["", "new", ""], vec!["Other"], vec!["x"]]
     );
 }
+
+impl T {
+    /// Open `DOC` holding `text`, find `query` in it, and draw.
+    fn find(&mut self, text: &str, query: &str) {
+        self.fresh(text);
+        self.caret_at(false);
+        self.chord("super-f");
+        self.frame();
+        self.cx.simulate_input(query);
+        self.frame();
+        self.frame();
+    }
+
+    /// Each highlight find draws: its match's index and its bounds.
+    fn found(&mut self) -> Vec<(usize, gpui::Bounds<gpui::Pixels>)> {
+        self.frame();
+        self.frame();
+        let editor = self.editor();
+        editor.read_with(&self.cx, |e, _| e.found_boxes())
+    }
+}
+
+/// Every match is highlighted where it's drawn: in a paragraph, a table's
+/// grid, code, and bold text in a list. One on a fence, which is hidden,
+/// shows the fence when find gets to it.
+#[gpui::test]
+fn find_highlights_each_match_where_it_is_drawn(cx: &mut TestAppContext) {
+    use gpui::px;
+    let mut t = T::open(cx, FakeHub::sample());
+    let text = "Alpha key\n\n| Name | Key |\n| --- | ---: |\n| one | the key |\n\n```key\nkey = 1\n```\n\n- a **key** item\n";
+    t.find(text, "key");
+    assert_eq!(t.find_status().as_deref(), Some("1 of 6"));
+    let found = t.found();
+    assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [0, 1, 2, 4, 5], "all but the hidden fence's");
+    assert!(found.iter().all(|f| f.1.size.width > px(5.0) && f.1.size.height > px(5.0)), "{found:?}");
+    assert!(found.windows(2).all(|w| w[0].1.top() < w[1].1.top()), "down the page: {found:?}");
+    let right = |i: usize| found[i].1.right();
+    assert!((right(1) - right(2)).abs() < px(0.5), "right-aligned cells end together: {found:?}");
+    for _ in 0..3 {
+        t.keys("enter");
+    }
+    assert_eq!(t.find_status().as_deref(), Some("4 of 6"));
+    assert_eq!(t.found().iter().map(|f| f.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(t.text(), text);
+}
+
+/// A match past the side of a table wider than the page scrolls the table to
+/// it, and one far down the document clears the find field over the top.
+#[gpui::test]
+fn find_reveals_a_match_in_a_wide_table_and_under_the_field(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    let row = |last: &str| format!("|{} {last} |\n", " considerable |".repeat(30));
+    let table = format!("{}|{}\n{}", row("last"), " --- |".repeat(31), row("needle"));
+    let filler = "Some words.\n\n".repeat(80);
+    t.find(&format!("needle\n\n{filler}needle\n\n{filler}{table}"), "needle");
+    assert_eq!(t.find_status().as_deref(), Some("1 of 3"));
+    let page = t.bounds("docs-doc-body").unwrap();
+    let at = |t: &mut T, i: usize| {
+        let found = t.found();
+        let b = found.iter().find(|f| f.0 == i).expect("drawn").1;
+        assert!(page.contains(&b.origin) && page.contains(&b.bottom_right()), "{i}: {b:?} in {page:?}");
+        b
+    };
+    at(&mut t, 0);
+    t.keys("enter");
+    at(&mut t, 1);
+    t.keys("enter");
+    at(&mut t, 2);
+    // Back up: the match comes in from the top, under the field.
+    t.keys("shift-enter");
+    let field = t.bounds("doc-find").unwrap();
+    let b = at(&mut t, 1);
+    assert!(b.top() >= field.bottom(), "{b:?} under {field:?}");
+}
+
+/// Find in a table wider than the page: a match in one of its middle columns
+/// is scrolled to and no further, stays the one find is on when the text
+/// changes elsewhere, and is selected in its cell, on the grid, after Esc.
+#[gpui::test]
+fn find_steps_to_a_match_in_a_table_cell(cx: &mut TestAppContext) {
+    use gpui::px;
+    let mut t = T::open(cx, FakeHub::sample());
+    let row = |mid: &str| {
+        let side = " considerable |".repeat(15);
+        format!("|{side} {mid} |{side}\n")
+    };
+    let text = format!("needle\n\n{}|{}\n{}", row("middle"), " --- |".repeat(31), row("**needle**"));
+    t.find(&text, "needle");
+    assert_eq!(t.find_status().as_deref(), Some("1 of 2"));
+    t.keys("enter");
+    assert_eq!(t.find_status().as_deref(), Some("2 of 2"));
+    let found = t.found();
+    let editor = t.editor();
+    let (table, _, scrolled) = editor.read_with(&t.cx, |e, _| e.table_boxes())[0];
+    let b = found.iter().find(|f| f.0 == 1).expect("drawn").1;
+    assert!(scrolled > px(0.0), "the table scrolled to it");
+    assert!(table.left() <= b.left() && b.right() <= table.right(), "{b:?} in {table:?}");
+
+    t.change_elsewhere(&format!("{text}\nA needle more.\n"), "agent");
+    t.frame();
+    assert_eq!(t.find_status().as_deref(), Some("2 of 3"));
+
+    t.keys("escape");
+    t.frame();
+    assert_eq!(t.picked(), "needle");
+    let cell = editor.read_with(&t.cx, |e, _| e.model.cell()).expect("its cell is edited");
+    assert_eq!(cell.col, 15);
+    assert_eq!(editor.read_with(&t.cx, |e, _| e.grid_cells())[1][15], "needle", "still a grid");
+}

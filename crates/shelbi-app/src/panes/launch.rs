@@ -553,12 +553,15 @@ fn place_label(launch: &PaneLaunch, home: &Path) -> String {
 /// How a pane is announced to a screen reader (VoiceOver on macOS, Orca on
 /// Linux): what it runs, where, and its state, comma-separated, as in
 /// "Shell, ~/src/api, focused" or "developer agent, ~/src/api, ended".
-pub fn spoken(content: &PaneContent, home: &Path, state: SpokenState) -> String {
+/// `running` is the program in front of a shell pane's shell, which its header
+/// names in the shell's place.
+pub fn spoken(content: &PaneContent, running: Option<&str>, home: &Path, state: SpokenState) -> String {
     let mut parts = match content {
         PaneContent::Main => vec!["Project view".to_string()],
         PaneContent::Choosing { .. } => vec!["New pane, choose what to run".to_string()],
         PaneContent::Session(launch) => {
-            vec![program_label(&launch.kind), place_label(launch, home)]
+            let runs = running.map_or_else(|| program_label(&launch.kind), str::to_string);
+            vec![runs, place_label(launch, home)]
         }
     };
     if state.ended {

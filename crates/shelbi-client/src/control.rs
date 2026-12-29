@@ -29,8 +29,10 @@ use crate::error::ClientError;
 pub enum Notice {
     /// Another client changed an issue.
     Changed(ChangeNote),
-    /// The daemon asked this client to re-exec (a TUI) or prompt for relaunch
-    /// (the desktop app) and stop sending commands. `reason` is operator-facing.
+    /// The daemon asked this client to re-exec (a TUI), or to hold its
+    /// commands and re-verify the daemon once it is back (the desktop app,
+    /// which prompts for relaunch only when it must). `reason` is
+    /// operator-facing.
     Reexec { reason: String },
     /// The daemon asked this client to detach — stop rendering and drop its
     /// connections, leaving every session and agent running. `reason` is the

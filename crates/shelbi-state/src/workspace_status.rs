@@ -204,15 +204,7 @@ fn starter_is(
     workspace: &str,
     task: Option<&str>,
 ) -> bool {
-    let Some(starter) = starter else {
-        return false;
-    };
-    starter.workspace == workspace
-        && match (starter.task.as_deref(), task) {
-            (Some(started_for), Some(now)) => started_for == now,
-            (Some(_), None) => false,
-            (None, _) => true,
-        }
+    starter.is_some_and(|starter| starter.serves(workspace, task))
 }
 
 /// Whether `task` of `project` has a stored question with no answer yet.
@@ -746,6 +738,7 @@ mod tests {
             label: None,
             estimate: None,
             started_by: by,
+            started_in: None,
         };
         // Jobs that don't report to alpha serving t1: the orchestrator's, another
         // worker's, and one alpha started for an earlier task.
