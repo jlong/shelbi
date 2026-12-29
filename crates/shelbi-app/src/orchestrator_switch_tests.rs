@@ -35,6 +35,38 @@ fn the_chip_names_the_runner_and_model_the_orchestrator_runs_on() {
     assert_eq!(state.model().chip, Some(chip_label(runner, model.as_deref())));
 }
 
+/// The session a client attached to can run another runner than the settings
+/// name (its issue asked for one, or they changed under it): that one is
+/// named, and the pickers start there.
+#[test]
+fn the_attached_sessions_runner_wins_over_the_settings() {
+    let _home = home("attached");
+    let mut state = SwitchState::new(PROJECT);
+    assert_eq!(state.session_runner(), None, "nothing to go by yet");
+    assert!(state.set_attached(Some(RunnerKind::Codex)));
+    assert_eq!(state.session_runner(), Some(RunnerKind::Codex), "attached before the settings are read");
+    assert_eq!(state.chip(), None, "its model isn't known yet");
+    state.loaded(AgentsConfig::load(PROJECT).map_err(|e| e.to_string()));
+    assert_eq!(state.current().unwrap().0, RunnerKind::Codex);
+    assert!(state.chip().unwrap().starts_with("Codex"), "{:?}", state.chip());
+    assert_eq!(state.runner(), RunnerKind::Codex, "the pickers start on it");
+
+    // The runner the settings name keeps the model they name.
+    let configured = loaded().current();
+    assert!(state.set_attached(Some(RunnerKind::Claude)));
+    assert!(!state.set_attached(Some(RunnerKind::Claude)), "no news");
+    assert_eq!(state.current(), configured);
+    // One Shelbi doesn't know by name leaves it to the settings.
+    assert!(state.set_attached(None));
+    assert_eq!((state.current(), state.session_runner()), (configured, Some(RunnerKind::Claude)));
+
+    // An open panel keeps the choice being made.
+    state.open();
+    state.select_runner(RunnerKind::OpenCode);
+    state.set_attached(Some(RunnerKind::Codex));
+    assert_eq!(state.runner(), RunnerKind::OpenCode);
+}
+
 #[test]
 fn a_switch_runs_once_reports_its_phases_and_closes() {
     let _home = home("run");

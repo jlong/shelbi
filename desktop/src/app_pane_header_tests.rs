@@ -188,6 +188,63 @@ fn names_line_up_and_a_page_is_named_as_in_the_sidebar(cx: &mut TestAppContext) 
     }
 }
 
+/// The icon in the header of `region`: a page's or a program's, or the mark of
+/// the runner an agent's pane is on.
+fn icon(cx: &mut TestAppContext, h: Win, region: &str) -> Option<&'static str> {
+    draw(cx, h);
+    let named = ["robot", "command-line", "claude", "codex", "opencode", "antigravity", "pi"];
+    let mut there = named.into_iter().filter(|name| part(cx, h, "icon", &format!("{region}-{name}")).is_some());
+    let one = there.next();
+    assert_eq!(there.next(), None, "{region} has one icon");
+    one
+}
+
+/// Panes side by side each have the mark of the runner their own session is
+/// on, in the slot every header's icon has, and what the session runs decides
+/// it, not what was asked for.
+#[gpui::test]
+fn an_agents_pane_has_its_own_runners_mark(cx: &mut TestAppContext) {
+    use shelbi_app::panes::RunnerKey;
+    let (_f, h, state, _s) = steady(cx);
+    go(cx, h, &Page::Changelog);
+    let developer = LaunchKind::Agent("developer".into());
+    let codex = LaunchKind::Runner(RunnerKey::Cli(RunnerKind::Codex));
+    let aider = LaunchKind::Runner(RunnerKey::Generic("aider".into()));
+    state.runs(&developer, Some(RunnerKind::Claude));
+    let left = split_with(cx, h, PaneCommand::SplitRight, developer.clone());
+    // A wrapper around Codex: its session can't be told by name, but Codex is
+    // what was asked for.
+    let right = split_with(cx, h, PaneCommand::SplitDown, codex.clone());
+    let custom = split_with(cx, h, PaneCommand::SplitDown, aider);
+    let of = |id: &PaneId| format!("pane-{id}");
+    assert_eq!(icon(cx, h, &of(&left)), Some("claude"));
+    assert_eq!(icon(cx, h, &of(&right)), Some("codex"));
+    assert_eq!(icon(cx, h, &of(&custom)), Some("robot"), "one Shelbi doesn't know");
+    for (id, name) in [(&left, "claude"), (&right, "codex"), (&custom, "robot")] {
+        let region = of(id);
+        let (bar, slot) = (header(cx, h, &region), part(cx, h, "icon", &format!("{region}-{name}")).unwrap());
+        assert_eq!((slot.left() - bar.left(), slot.size), (px(16.0), size(px(20.0), px(20.0))), "{name}");
+        assert_eq!(slot.center().y, bar.center().y, "{name}");
+        let title = part(cx, h, "name", &region).expect("its name");
+        assert_eq!(title.left() - slot.right(), px(8.0), "{name}: its name after it");
+        assert!(part(cx, h, "more", &region).is_some(), "{name}: its menu");
+    }
+
+    // Relaunched, the agent is on another runner now: so is its mark. Until
+    // the new session says so, the pane has the icon any agent has.
+    age(cx, h, &left);
+    state.exit(&left, Some(1), None);
+    cx.run_until_parked();
+    assert_eq!(icon(cx, h, &of(&left)), Some("claude"), "the ended pane is still that session's");
+    state.runs(&developer, Some(RunnerKind::Codex));
+    update(cx, h, |w, window, cx| {
+        let at = w.pane_home().unwrap();
+        w.pane_relaunch(&at, &left, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(icon(cx, h, &of(&left)), Some("codex"));
+}
+
 /// A split pane keeps its header while it is choosing, and after its program
 /// ended.
 #[gpui::test]

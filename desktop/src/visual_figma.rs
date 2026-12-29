@@ -1589,6 +1589,9 @@ struct Sessions {
     /// A screen one scene draws in place of the fixture's (the task pane's
     /// alpha, mid-task).
     over: Mutex<Vec<(String, Screen)>>,
+    /// The runner a session is on, in one scene, when it isn't the one the
+    /// settings name (`runner-marks`).
+    runs: Mutex<Vec<(String, shelbi_core::RunnerKind)>>,
 }
 
 impl SessionConnector for Sessions {
@@ -1605,7 +1608,8 @@ impl SessionConnector for Sessions {
         let screen = over
             .or_else(|| self.screens.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone()))
             .unwrap_or_else(|| Arc::new(|_, _| String::new()));
-        Ok(attach(name, screen))
+        let runner = self.runs.lock().unwrap().iter().find(|(n, _)| *n == name).map(|(_, kind)| *kind);
+        Ok(Connected { runner, ..attach(name, screen) })
     }
 }
 
@@ -1630,6 +1634,7 @@ fn attach(name: String, screen: Screen) -> Connected {
             size,
             name,
             cwd: None,
+            runner: None,
         }
     }
 }
@@ -1677,6 +1682,10 @@ impl crate::panes::PaneEnv for VisualPanes {
             connector: Arc::new(ShellPane {
                 name: app_session::pane_session_name(project, id),
                 dir: launch.dir.to_string_lossy().into_owned(),
+                runner: match &launch.kind {
+                    shelbi_app::panes::LaunchKind::Runner(shelbi_app::panes::RunnerKey::Cli(kind)) => Some(*kind),
+                    _ => None,
+                },
             }),
             end: Arc::new(|| Ok(())),
             end_in_background: false,
@@ -1709,6 +1718,7 @@ impl crate::panes::PaneEnv for VisualPanes {
 struct ShellPane {
     name: String,
     dir: String,
+    runner: Option<shelbi_core::RunnerKind>,
 }
 
 impl SessionConnector for ShellPane {
@@ -1718,7 +1728,8 @@ impl SessionConnector for ShellPane {
             Some(home) => format!("~{}", &self.dir[home..]),
             None => self.dir.clone(),
         };
-        Ok(attach(self.name.clone(), Arc::new(move |_, _| shell_pane_screen(&at))))
+        let shown = attach(self.name.clone(), Arc::new(move |_, _| shell_pane_screen(&at)));
+        Ok(Connected { runner: self.runner, ..shown })
     }
 }
 
@@ -2081,6 +2092,7 @@ fn sessions() -> Arc<Sessions> {
             (name("ws/review"), Arc::new(reviewer_screen)),
         ],
         over: Mutex::new(Vec::new()),
+        runs: Mutex::new(Vec::new()),
     })
 }
 
@@ -2628,6 +2640,55 @@ impl Run {
             self.cx.run_until_parked();
         }
         let _ = std::fs::remove_dir_all(&changelog);
+    }
+
+    /// Whose agent a header's pane is on (`model-pane-icons`; no Figma frame
+    /// draws it, so checked by eye): `runner-marks`, the orchestrator on
+    /// Codex (as its settings say) beside a pane of each other runner and one
+    /// Shelbi doesn't know; and `runner-marks-attached`, the orchestrator
+    /// attached to a session on Claude Code all the same, beside Codex.
+    ///
+    /// `SHELBI_VISUAL_ONLY=runner-marks` renders just these.
+    fn runner_marks(&mut self, orch: &View) {
+        use shelbi_app::panes::{Direction, LaunchKind, PaneCommand, RunnerKey};
+        use shelbi_core::RunnerKind;
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle.update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx)).unwrap();
+            run.settle(handle);
+        };
+        let command = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
+            handle.update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx)).unwrap();
+            settle(run, handle);
+        };
+        let beside = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, split: PaneCommand, key: RunnerKey| {
+            command(run, handle, split);
+            handle.update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Runner(key), window, cx)).unwrap();
+            settle(run, handle);
+        };
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
+        settle(self, handle);
+        beside(self, handle, PaneCommand::SplitRight, RunnerKey::Cli(RunnerKind::Claude));
+        beside(self, handle, PaneCommand::SplitDown, RunnerKey::Cli(RunnerKind::OpenCode));
+        beside(self, handle, PaneCommand::SplitDown, RunnerKey::Cli(RunnerKind::Antigravity));
+        command(self, handle, PaneCommand::Focus(Direction::Left));
+        beside(self, handle, PaneCommand::SplitDown, RunnerKey::Cli(RunnerKind::Pi));
+        beside(self, handle, PaneCommand::SplitDown, RunnerKey::Generic("aider".into()));
+        self.save(handle, "runner-marks");
+
+        let name = format!("{PROJECT}/orch");
+        *self.sessions.runs.lock().unwrap() = vec![(name.clone(), RunnerKind::Claude)];
+        *self.sessions.over.lock().unwrap() = vec![(name, Arc::new(pane_session_screen) as Screen)];
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
+        settle(self, handle);
+        beside(self, handle, PaneCommand::SplitRight, RunnerKey::Cli(RunnerKind::Codex));
+        self.save(handle, "runner-marks-attached");
+        self.sessions.over.lock().unwrap().clear();
+        self.sessions.runs.lock().unwrap().clear();
     }
 
     /// What the Diff pane compares with (`diff-base-dropdown`; no Figma frame
@@ -7540,6 +7601,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "runner-marks") {
+            self.runner_marks(&orch);
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "pane-headers") {
             self.pane_headers(&orch);
             return;
@@ -7584,6 +7650,7 @@ impl Run {
         self.terminal_states(&orch);
         self.split_panes(&orch);
         self.pane_headers(&orch);
+        self.runner_marks(&orch);
         self.diff_base();
         self.rename(&orch);
         self.remote_shells();

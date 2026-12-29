@@ -30,7 +30,6 @@ use shelbi_app::session::{
     self as app_session, ConnectFailure, GridSize, NoopRelauncher, ReconnectPolicy, RetryPolicy,
     SessionRef,
 };
-use shelbi_term::Size;
 
 use crate::app::CloseWindow;
 use crate::elements::terminal::session::{self as pane_session, Connected};
@@ -428,13 +427,7 @@ impl SessionConnector for Terminal {
         retry: RetryPolicy,
     ) -> Result<Connected, ConnectFailure> {
         let c = app_session::retry_connect(&self.0, project, target, retry)?;
-        pane_session::wire(
-            c.conn,
-            c.events,
-            Size::new(c.size.cols, c.size.rows),
-            terminal::local_session_name(&self.0.session),
-        )
-        .map_err(ConnectFailure::Message)
+        pane_session::wire(c, terminal::local_session_name(&self.0.session)).map_err(ConnectFailure::Message)
     }
 }
 
@@ -626,6 +619,7 @@ pub(crate) mod tests {
     use futures::channel::mpsc::{unbounded, UnboundedSender};
     use gpui::{TestAppContext, VisualTestContext};
     use shelbi_client::SessionEvent;
+    use shelbi_term::Size;
 
     use super::*;
     use crate::elements::terminal::session::SessionIo;
@@ -684,6 +678,7 @@ pub(crate) mod tests {
                 size: Size::new(80, 24),
                 name: "remote/devbox/shelbi".into(),
                 cwd: None,
+                runner: None,
             })
         }
     }

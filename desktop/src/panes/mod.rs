@@ -63,8 +63,6 @@ use shelbi_app::panes::{Page, PaneId, PaneLaunch, WorkspacePlace};
 use shelbi_app::session::{self as app_session, Connector, PaneConnector};
 use shelbi_app::session::{ConnectFailure, GridSize, PaneActivity, RetryPolicy, SessionRef};
 use shelbi_app::source::ProjectKey;
-#[cfg(not(test))]
-use shelbi_term::Size;
 
 use crate::elements::terminal::session::Connected;
 use crate::views::session_view::SessionConnector;
@@ -416,7 +414,7 @@ impl SessionConnector for MachineLink {
 
     fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
         let c = app_session::retry_connect(self.pane.as_ref(), project, target, retry)?;
-        crate::elements::terminal::session::wire(c.conn, c.events, Size::new(c.size.cols, c.size.rows), self.name.clone())
+        crate::elements::terminal::session::wire(c, self.name.clone())
             .map_err(ConnectFailure::Message)
     }
 }
@@ -484,7 +482,7 @@ impl SessionConnector for LaunchLink {
     fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
         let connector = self.connector()?;
         let c = app_session::retry_connect(connector.as_ref() as &dyn Connector, project, target, retry)?;
-        crate::elements::terminal::session::wire(c.conn, c.events, Size::new(c.size.cols, c.size.rows), self.name())
+        crate::elements::terminal::session::wire(c, self.name())
             .map_err(ConnectFailure::Message)
     }
 }

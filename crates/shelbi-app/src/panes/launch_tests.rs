@@ -287,6 +287,36 @@ fn an_agent_pane_gets_its_instructions_and_the_addendum() {
     );
 }
 
+/// A client attached to a pane tells what it runs from the command it was
+/// started with ([`shelbi_agent::runner_in_argv`]), whatever its directory
+/// had it say first.
+#[test]
+fn a_panes_command_says_which_runner_it_is() {
+    let (env, _bin) = env_with(&["claude", "codex", "opencode", "grok", "agy", "pi", "aider", "vim"], true);
+    let gone = std::env::temp_dir().join("claude is gone");
+    let runner = |kind: &LaunchKind, dir: PathBuf| {
+        let spawn = resolve(&env, &pane(), &PaneLaunch { kind: kind.clone(), dir }).unwrap().spawn;
+        shelbi_agent::runner_in_argv(&spawn.argv)
+    };
+    let cli = |kind| (LaunchKind::Runner(RunnerKey::Cli(kind)), Some(kind));
+    for (kind, want) in [
+        cli(RunnerKind::Claude),
+        cli(RunnerKind::Codex),
+        cli(RunnerKind::OpenCode),
+        cli(RunnerKind::Grok),
+        cli(RunnerKind::Antigravity),
+        cli(RunnerKind::Pi),
+        (LaunchKind::Runner(RunnerKey::Generic("aider".into())), None),
+        (LaunchKind::Agent("developer".into()), Some(RunnerKind::Claude)),
+        (LaunchKind::Agent("qa".into()), Some(RunnerKind::Codex)),
+        (LaunchKind::Shell, None),
+        (LaunchKind::Editor, None),
+    ] {
+        assert_eq!(runner(&kind, std::env::temp_dir()), want, "{kind:?}");
+        assert_eq!(runner(&kind, gone.clone()), want, "{kind:?}, its directory gone");
+    }
+}
+
 #[test]
 fn a_runner_that_reads_a_file_gets_its_instructions_written() {
     let spec = AgentRunnerSpec {

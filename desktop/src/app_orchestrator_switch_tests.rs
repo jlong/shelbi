@@ -327,6 +327,22 @@ fn the_switch_follows_the_selected_tab(cx: &mut TestAppContext) {
 /// sessions), or with `review` the review of `t-1` loaded on `alpha-1`; its
 /// switches recorded and answered with `Ok`.
 fn open_worker(cx: &mut TestAppContext, review: bool) -> (Harness, Sent) {
+    let (h, sent, ..) = open_worker_over(cx, review);
+    (h, sent)
+}
+
+/// A view attaches its session once its panel has slid in: have it there at
+/// once.
+fn attach_at_once(h: &mut Harness) {
+    let window = h.window.clone();
+    h.cx.update(|_, cx| window.update(cx, |w, _| w.reduce_motion = Rc::new(|| true)));
+}
+
+type WorkspaceSessions = Arc<crate::views::workspace::tests::FakeSessions>;
+type ReviewSessions = Arc<crate::views::review::tests::FakeSessions>;
+
+/// [`open_worker`], with the fake sessions under it.
+fn open_worker_over(cx: &mut TestAppContext, review: bool) -> (Harness, Sent, WorkspaceSessions, ReviewSessions) {
     let mut h = Harness::open(cx);
     let sent: Sent = Arc::default();
     let seen = sent.clone();
@@ -336,8 +352,8 @@ fn open_worker(cx: &mut TestAppContext, review: bool) -> (Harness, Sent) {
         Ok(())
     });
     h.cx.update(|_, cx| cx.set_global(SwitchRunnerGlobal(runner)));
-    let (ws_deps, _ws_sessions, _ws_ops) = crate::views::workspace::tests::fake_deps();
-    let (review_deps, _sessions, ops) = crate::views::review::tests::fake_deps();
+    let (ws_deps, ws_sessions, _ws_ops) = crate::views::workspace::tests::fake_deps();
+    let (review_deps, review_sessions, ops) = crate::views::review::tests::fake_deps();
     let window = h.window.clone();
     h.cx.update(|win, cx| {
         window.update(cx, |w, cx| {
@@ -359,7 +375,7 @@ fn open_worker(cx: &mut TestAppContext, review: bool) -> (Harness, Sent) {
     h.cx.run_until_parked();
     h.draw();
     h.draw();
-    (h, sent)
+    (h, sent, ws_sessions, review_sessions)
 }
 
 fn worker_panel(h: &Harness) -> Entity<SwitchPanel> {
@@ -414,6 +430,66 @@ fn a_working_workspace_switches_its_own_session(cx: &mut TestAppContext) {
     assert!(h.window.read_with(&h.cx, |w, _| w.orchestrator_switch()).is_none(), "the orchestrator's isn't built");
 }
 
+/// The mark in the header is the attached session's: a session on another
+/// runner than the settings name (its issue asked for it) has its own mark and
+/// name, and a workspace that comes back on another runner changes both.
+#[gpui::test]
+fn the_header_has_the_mark_of_the_runner_the_session_is_on(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-mark", "alpha", crate::test_env::lock());
+    let (mut h, _sent, sessions, _) = open_worker_over(cx, false);
+    let mark = |h: &mut Harness| {
+        h.draw();
+        let named = ["robot", "claude", "codex", "opencode", "antigravity", "pi"];
+        let there: Vec<&str> = named
+            .into_iter()
+            .filter(|n| h.cx.debug_bounds(Box::leak(format!("agent-provider-icon-{n}").into_boxed_str())).is_some())
+            .collect();
+        assert_eq!(there.len(), 1, "one icon: {there:?}");
+        there[0]
+    };
+    let chip = |h: &Harness| worker_panel(h).read_with(&h.cx, |p, _| p.state().chip()).unwrap();
+    // The fake session doesn't say: the Developer default's.
+    assert_eq!(mark(&mut h), "claude");
+    assert!(chip(&h).starts_with("Claude Code"), "{}", chip(&h));
+
+    // Back at its Workspace view, attached to a session on Codex.
+    let ws = h.window.read_with(&h.cx, |w, _| w.workspace.clone()).unwrap();
+    attach_at_once(&mut h);
+    let attach = |h: &mut Harness, runner: Option<RunnerKind>, want: &str| {
+        let window = h.window.clone();
+        *sessions.runs.lock().unwrap() = runner.map(|r| ("alpha/ws/alpha-1".to_string(), r)).into_iter().collect();
+        for view in [View::Issues, View::Session("alpha-1".into())] {
+            h.cx.update(|win, cx| window.update(cx, |w, cx| w.perform(HostCall::ShowView(view), win, cx)));
+            // The frame after the slide lets it attach.
+            for _ in 0..2 {
+                h.cx.run_until_parked();
+                h.draw();
+            }
+        }
+        h.cx.run_until_parked();
+        assert_eq!(ws.read_with(&h.cx, |w, cx| w.agent_runner(cx)), runner);
+        assert_eq!(mark(h), want);
+    };
+    attach(&mut h, Some(RunnerKind::Codex), "codex");
+    assert!(chip(&h).starts_with("Codex"), "{}", chip(&h));
+    attach(&mut h, Some(RunnerKind::Claude), "claude");
+    attach(&mut h, Some(RunnerKind::Grok), "robot");
+    assert!(chip(&h).starts_with("Grok"), "{}", chip(&h));
+
+    // The mark leads the name inside the button, where the header's icons are,
+    // and is part of what opens the panel.
+    attach(&mut h, Some(RunnerKind::Codex), "codex");
+    let bounds = |h: &mut Harness, s: &'static str| h.cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}"));
+    let (icon, name) = (bounds(&mut h, "agent-provider-icon-codex"), bounds(&mut h, "agent-provider-name"));
+    let bar = bounds(&mut h, "pane-header-main");
+    assert_eq!((icon.left() - bar.left(), icon.size.width), (px(16.0), px(20.0)));
+    assert_eq!(icon.center().y, bar.center().y);
+    assert_eq!(name.left() - icon.right(), px(8.0));
+    h.click_selector("agent-provider-icon-codex");
+    h.draw();
+    assert!(worker_panel(&h).read_with(&h.cx, |p, _| p.state().is_open()));
+}
+
 /// A review's header names the runner of the Review agent on its slot
 /// (`review-1`, the row's).
 #[gpui::test]
@@ -433,6 +509,29 @@ fn a_review_switches_its_review_agent(cx: &mut TestAppContext) {
     assert!(h.cx.debug_bounds("agent-provider").is_some(), "its name in the review's header");
     let title = p.read_with(&h.cx, |p, _| p.state().model().title);
     assert_eq!(title, "Switch provider for review-1 (Review)");
+}
+
+/// Its mark is the one of the session shown there, too.
+#[gpui::test]
+fn a_reviews_header_has_its_sessions_mark(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-review-mark", "alpha", crate::test_env::lock());
+    let (mut h, _sent, _, sessions) = open_worker_over(cx, true);
+    assert!(h.cx.debug_bounds("agent-provider-icon-claude").is_some(), "the settings' runner");
+    let mut names = sessions.attached();
+    names.dedup();
+    assert!(!names.is_empty());
+    attach_at_once(&mut h);
+    *sessions.runs.lock().unwrap() = names.into_iter().map(|n| (n, RunnerKind::Codex)).collect();
+    let window = h.window.clone();
+    h.cx.update(|win, cx| window.update(cx, |w, cx| w.perform(HostCall::ShowView(View::Issues), win, cx)));
+    h.cx.run_until_parked();
+    h.draw();
+    h.cx.update(|win, cx| window.update(cx, |w, cx| w.open_review(crate::views::review::tests::info(), win, cx)));
+    h.cx.run_until_parked();
+    h.draw();
+    h.draw();
+    assert!(h.cx.debug_bounds("agent-provider-icon-codex").is_some(), "the session's");
+    assert!(h.cx.debug_bounds("agent-provider-icon-claude").is_none());
 }
 
 /// The palette's Switch Provider · <workspace> (<Agent>) and View ▸ Switch

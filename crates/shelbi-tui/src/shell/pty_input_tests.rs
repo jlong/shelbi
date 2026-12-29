@@ -79,7 +79,7 @@ impl Connector for DirectConnector {
         };
         conn.attach(None)
             .map_err(|e| ConnectFailure::Message(e.to_string()))?;
-        Ok(Connected { conn, events, size })
+        Ok(Connected { conn, events, size, runner: None })
     }
 }
 

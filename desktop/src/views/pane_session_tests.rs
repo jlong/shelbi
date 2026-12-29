@@ -93,7 +93,7 @@ impl SessionConnector for Fake {
         tx.unbounded_send(SessionEvent::Resync { seq: 0, replay: format!("{name} scrollback\r\n").into_bytes() })
             .unwrap();
         self.attaches.lock().unwrap().push((name.clone(), tx));
-        Ok(Connected { link: Box::new(Io(self.input.clone())), events: rx, size: Size::new(80, 24), name, cwd: None })
+        Ok(Connected { link: Box::new(Io(self.input.clone())), events: rx, size: Size::new(80, 24), name, cwd: None, runner: None })
     }
 }
 

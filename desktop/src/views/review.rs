@@ -87,7 +87,7 @@ use shelbi_app::session::{ReviewRelauncher, SessionRef};
 use shelbi_app::toast::Toast;
 use shelbi_app::view::{ReviewRow, ReviewState};
 use shelbi_app::{CommandKind, ReviewRole, ReviewSessionOp, WorkspaceSessionOp};
-use shelbi_core::{Column, StatusCategory};
+use shelbi_core::{Column, RunnerKind, StatusCategory};
 
 use super::diff_view::{self, DiffDeps, DiffView, DiffViewEvent, FilePlace};
 use super::orchestrator_switch::{agent_header, SwitchPanel};
@@ -454,6 +454,12 @@ impl ReviewView {
 
     pub fn is_shown(&self) -> bool {
         self.shown
+    }
+
+    /// The runner the shown reviewer's session runs ([`SessionView::runner`]).
+    pub fn agent_runner(&self, cx: &gpui::App) -> Option<RunnerKind> {
+        let content = self.review.as_ref()?.content.read(cx);
+        content.runner().filter(|_| matches!(content.target(), SessionRef::Workspace(_)))
     }
 
     /// The shown review is only the placeholder: the load flow hasn't
@@ -2126,6 +2132,8 @@ pub(crate) mod tests {
     pub(crate) struct FakeSessions {
         refusing: Mutex<Vec<String>>,
         attaches: Mutex<Vec<(String, UnboundedSender<SessionEvent>)>>,
+        /// The agent runner each session runs, by name (none listed: none known).
+        pub(crate) runs: Mutex<std::collections::HashMap<String, RunnerKind>>,
         /// How far the fake clock has moved on from where the deps started it.
         elapsed: Mutex<Duration>,
     }
@@ -2172,6 +2180,7 @@ pub(crate) mod tests {
                 link: Box::new(NullIo),
                 events: rx,
                 size: Size::new(80, 24),
+                runner: self.runs.lock().unwrap().get(&name).copied(),
                 name,
                 cwd: None,
             })

@@ -17,6 +17,9 @@ use shelbi_core::{AgentRunnerSpec, CapabilityLadder, ReasoningEffort, RunnerKind
 /// `shelbi-ssh` reaches the same function without depending on this crate.
 pub use shelbi_core::shell_escape;
 
+mod running;
+pub use running::{runner_in_argv, CODEX_ORCHESTRATOR_COMMAND};
+
 /// Construct the shell command to launch the agent CLI. Returns a single
 /// string suitable for a session process's child command.
 ///

@@ -326,12 +326,7 @@ fn connect_stream(
 ) -> Result<Connected, ConnectFailure> {
     let (conn, events) =
         Connection::connect(Box::new(stream), None, capability::ALL).map_err(|e| relay_failure(link, want, e))?;
-    let size = match conn.info() {
-        Ok(info) => GridSize::new(info.cols.max(1), info.rows.max(1)),
-        Err(_) => GridSize::new(80, 24),
-    };
-    conn.attach(None).map_err(|e| relay_failure(link, want, e))?;
-    Ok(Connected { conn, events, size })
+    Connected::attach(conn, events, GridSize::new(80, 24)).map_err(|e| relay_failure(link, want, e))
 }
 
 /// The far orchestrator's window title, asked over a short-lived,

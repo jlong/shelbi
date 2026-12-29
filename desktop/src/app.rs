@@ -6545,6 +6545,22 @@ impl ShelbiWindow {
         self.worker_switch = Some(panel);
     }
 
+    /// Tell the switch panels what the sessions on show turned out to run, so
+    /// their headers name it.
+    fn sync_attached_runners(&self, cx: &mut Context<Self>) {
+        if let (Some(panel), Some(chat)) = (&self.orch_switch, &self.chat) {
+            let runner = chat.read(cx).runner();
+            panel.update(cx, |p, cx| p.set_attached(runner, cx));
+        }
+        if let Some(panel) = &self.worker_switch {
+            let runner = match &self.route {
+                Route::Review => self.review.as_ref().and_then(|r| r.read(cx).agent_runner(cx)),
+                _ => self.workspace.as_ref().and_then(|w| w.read(cx).agent_runner(cx)),
+            };
+            panel.update(cx, |p, cx| p.set_attached(runner, cx));
+        }
+    }
+
     /// The palette's Switch Provider · <workspace> (<Agent>) and View ▸
     /// Switch Provider…: the panel of the worker session `workspace` shows,
     /// as its header opens it. Listed only while that session shows; if the
@@ -11358,6 +11374,7 @@ impl ShelbiWindow {
             (None, self.render_chooser(tab_bar.is_none(), &theme, cx))
         } else {
             self.sync_worker_switch(window, cx);
+            self.sync_attached_runners(cx);
             self.prune_panes(cx);
             self.sync_page(window, cx);
             if !self.panes_checked.contains(&self.shown_id()) {

@@ -61,7 +61,7 @@ pub use super::harness_picker::Menu;
 use super::harness_picker::{self as pickers, watch_runner_models, CustomModel, Fields, Handlers, Host};
 use super::settings_ui::{callout, CalloutTone};
 use super::workflow_editor::error_line;
-use crate::assets::icons;
+use crate::assets::{icons, PaneIcon};
 use crate::elements::{option_list, spinner};
 use crate::panes::header::{self, PaneHeader};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
@@ -209,6 +209,13 @@ impl SwitchPanel {
         self.state.set_target(target);
         self.read(window, cx);
         cx.notify();
+    }
+
+    /// What the session's terminal, once attached, turned out to run.
+    pub fn set_attached(&mut self, runner: Option<RunnerKind>, cx: &mut Context<Self>) {
+        if self.state.set_attached(runner) {
+            cx.notify();
+        }
     }
 
     #[cfg(any(test, feature = "visual-check"))]
@@ -586,31 +593,36 @@ impl Render for SwitchPanel {
     }
 }
 
-/// The header of a pane running an agent: a button naming what it runs on,
-/// which opens `panel`, and Switch Provider… in its ⋮ menu. Where nothing can
-/// switch it, or what it runs on isn't read yet, `name` as a plain heading.
+/// The header of a pane running an agent: a button with the mark and the name
+/// of what it runs on, which opens `panel`, and Switch Provider… in its ⋮ menu.
+/// Where nothing can switch it, or what it runs on isn't read yet, `name` as a
+/// plain heading.
 pub fn agent_header(panel: Option<&Entity<SwitchPanel>>, name: impl Into<SharedString>, theme: &Theme, cx: &App) -> PaneHeader {
-    let Some((panel, chip)) = panel.and_then(|p| Some((p.clone(), p.read(cx).state.model().chip?))) else {
-        return PaneHeader::plain(name);
+    let icon = PaneIcon::agent(panel.and_then(|p| p.read(cx).state.session_runner()));
+    let Some((panel, chip)) = panel.and_then(|p| Some((p.clone(), p.read(cx).state.chip()?))) else {
+        return PaneHeader::new(icon, name);
     };
     let chip = SharedString::from(chip);
     let label = SharedString::from(format!("{}: {chip}", model::OPEN_LABEL));
     let opens = panel.clone();
-    let button = name_button(chip.clone(), theme)
+    let button = name_button(icon, chip.clone(), theme)
         .aria_label(label)
         .on_click(move |_: &ClickEvent, window, cx| opens.update(cx, |p, cx| p.open(window, cx)));
-    PaneHeader::button(chip, button).switches_provider(move |window, cx| panel.update(cx, |p, cx| p.open(window, cx)), cx)
+    PaneHeader::button(icon, chip, button).switches_provider(move |window, cx| panel.update(cx, |p, cx| p.open(window, cx)), cx)
 }
 
-/// The header's button: the Ghost Button at Small, `name` in Base medium, then
-/// the up-down chevron. A narrow pane shortens the name.
-fn name_button(name: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<Div> {
+/// The header's button: the Ghost Button at Small, `icon`, `name` in Base
+/// medium, then the up-down chevron. The icon and the name are where every
+/// header has them (16 in, 8 apart). A narrow pane shortens the name.
+fn name_button(icon: PaneIcon, name: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<Div> {
     let button = style::button_base("agent-provider", ButtonKind::Ghost, ButtonSize::Small, false, theme);
     header::gives_way_first(button)
         .role(Role::Button)
         .tooltip(style::tooltip(model::OPEN_LABEL))
+        .pl(px(8.0))
         .gap(px(6.0))
         .type_style(Type::BaseMedium)
+        .child(icon.draw(theme).mr(px(2.0)).debug_selector(move || format!("agent-provider-icon-{}", icon.name())))
         .child(div().debug_selector(|| "agent-provider-name".into()).min_w_0().truncate().child(name.into()))
         .child(style::right_icon_slot(icons::CHEVRON_UP_DOWN, ButtonSize::Base, theme.icon))
 }

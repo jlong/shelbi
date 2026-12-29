@@ -410,8 +410,7 @@ impl JobsView {
         let name = shelbi_state::awareness::job_session_name(&self.project, id);
         sheet.body = match load {
             SheetLoad::Live(c) => {
-                let size = shelbi_term::Size::new(c.size.cols, c.size.rows);
-                match term_session::wire(c.conn, c.events, size, name) {
+                match term_session::wire(c, name) {
                     Ok(connected) => SheetBody::Terminal(cx.new(|cx| TerminalPane::watching(connected, window, cx))),
                     Err(e) => SheetBody::Message(e),
                 }

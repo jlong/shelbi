@@ -46,6 +46,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use shelbi_client::{ClientError, Connection, SessionEvents};
+use shelbi_core::RunnerKind;
 use shelbi_proto::capability;
 
 pub use relaunch::{
@@ -267,11 +268,31 @@ pub fn is_shell_tab_session(name: &str) -> bool {
 }
 
 /// A freshly connected, attached session: its connection, its event stream
-/// (starting with the attach replay), and its size at attach time.
+/// (starting with the attach replay), its size at attach time, and what it
+/// runs.
 pub struct Connected {
     pub conn: Connection,
     pub events: SessionEvents,
     pub size: GridSize,
+    /// The agent runner the session runs, by its own command line
+    /// ([`shelbi_agent::runner_in_argv`]): `None` for a shell or an editor,
+    /// and for a runner Shelbi doesn't know by name.
+    pub runner: Option<RunnerKind>,
+}
+
+impl Connected {
+    /// Attach to the session `conn` is open to, asking for a replay. A
+    /// session that doesn't say its size is taken to be `size`.
+    pub fn attach(conn: Connection, events: SessionEvents, size: GridSize) -> Result<Connected, ClientError> {
+        let (size, runner) = match conn.info() {
+            Ok(info) => {
+                (GridSize::new(info.cols.max(1), info.rows.max(1)), shelbi_agent::runner_in_argv(&info.argv))
+            }
+            Err(_) => (size, None),
+        };
+        conn.attach(None)?;
+        Ok(Connected { conn, events, size, runner })
+    }
 }
 
 /// Identity for the idle-workspace placeholder: a declared workspace the client
@@ -447,13 +468,7 @@ pub fn connect(
         }
         Err(e) => return Err(ConnectFailure::Message(e.to_string())),
     };
-    let size = match conn.info() {
-        Ok(info) => GridSize::new(info.cols.max(1), info.rows.max(1)),
-        Err(_) => GridSize::new(80, 24),
-    };
-    conn.attach(None)
-        .map_err(|e| ConnectFailure::Message(e.to_string()))?;
-    Ok(Connected { conn, events, size })
+    Connected::attach(conn, events, GridSize::new(80, 24)).map_err(|e| ConnectFailure::Message(e.to_string()))
 }
 
 /// Connect through `connector`, retrying the transient outcomes

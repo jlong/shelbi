@@ -190,7 +190,7 @@ impl session::Connector for FakeLink {
             Err(_) => self.size,
         };
         conn.attach(None).map_err(|e| session::ConnectFailure::Message(e.to_string()))?;
-        Ok(session::Connected { conn, events, size })
+        Ok(session::Connected { conn, events, size, runner: None })
     }
 }
 

@@ -379,11 +379,12 @@ fn read_to_end(events: &std::sync::mpsc::Receiver<SessionEvent>) {
 struct Pane {
     conn: Connection,
     size: shelbi_app::session::GridSize,
+    runner: Option<shelbi_core::RunnerKind>,
 }
 
 fn attach(connector: &dyn Connector, target: &SessionRef) -> (Pane, std::sync::mpsc::Receiver<SessionEvent>) {
     match connector.connect(PROJECT, target) {
-        Ok(Connected { conn, events, size }) => (Pane { conn, size }, events.into_inner()),
+        Ok(Connected { conn, events, size, runner }) => (Pane { conn, size, runner }, events.into_inner()),
         Err(e) => panic!("couldn't attach {target:?}: {e:?}"),
     }
 }
@@ -394,6 +395,36 @@ fn short_id(link: &dyn RelayLink, name: &str) -> String {
     let id = ids.next().expect("the session is on the far list");
     assert!(ids.next().is_none(), "one session named {name}");
     id
+}
+
+/// A session says over the relay which runner it is on, as it does here: from
+/// the command it was started with, each time it is attached to.
+#[test]
+fn an_attach_says_which_runner_the_far_session_is_on() {
+    let mut far = Far::new();
+    let bin = far.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for program in ["claude", "codex"] {
+        shelbi_state::test_support::write_executable(bin.join(program), "#!/bin/sh\nprintf 'agent ready\\n'\nexec cat\n");
+    }
+    let run = |program: &str| format!("cd / && exec {}", shelbi_agent::shell_escape(&bin.join(program).to_string_lossy()));
+    let (claude, codex) = (run("claude"), run("codex"));
+    far.start("demo/orch", &claude);
+    far.start("demo/ws/alpha", &codex);
+    far.start("demo/ws/beta", "printf 'agent ready\\n'; exec cat");
+    let link = far.link();
+    let connector = RemoteSessionConnector::new(link, session(), healthy());
+    for (target, want) in [
+        (SessionRef::Orchestrator, Some(shelbi_core::RunnerKind::Claude)),
+        (SessionRef::Workspace("alpha".into()), Some(shelbi_core::RunnerKind::Codex)),
+        (SessionRef::Workspace("beta".into()), None),
+    ] {
+        for _ in 0..2 {
+            let (pane, events) = attach(&connector, &target);
+            read_until(&events, "agent ready");
+            assert_eq!(pane.runner, want, "{target:?}");
+        }
+    }
 }
 
 #[test]
