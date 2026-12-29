@@ -139,7 +139,7 @@ Neither Mac has `adb`, the emulator or scrcpy. This is from documentation and so
 
 - The crash the plan mentions is real: `streamScreenshot` with shared memory on Apple Silicon, [issue 537802959](https://issuetracker.google.com/issues/537802959). Google lists the fix under emulator 37.2.12 (October 2026).
 - The gRPC file I read is an old public copy (`studio-master-dev`). The installed emulator has the current one.
-- An emulator has no hardware video encoder to rely on, so scrcpy's CPU use there is the main thing to measure.
+- I expect the emulator to encode video in software, which would make scrcpy's CPU use there the main thing to measure. I haven't confirmed that.
 - Google's emulator page does say the `emulator` tool is deprecated. `android emulator start` is in the new Android CLI.
 
 **To settle it:** install the tools and accept Google's license yourself. The measurements above can then be repeated in about the same way.
@@ -167,7 +167,7 @@ Neither Mac has `adb`, the emulator or scrcpy. This is from documentation and so
 7. **Limits**: count 3 to 5 GB for each iOS simulator. The suggested 2 is too many for a 16 GB Mac that is also building, and a 7 GB machine shouldn't run one.
 8. **Half size is a good first step down on slow links**: under half the data on both Macs.
 9. **Split Android's go or no-go from this one.** `sim-android` starts with its own short measurement.
-10. **Keep "always encoded video"**. It costs about 15 ms over reading directly, well inside the target, and serves other machines too.
+10. **Keep "always encoded video"**. It costs about 15 to 25 ms over reading directly, well inside the target, and serves other machines too.
 
 ## Not tested
 
