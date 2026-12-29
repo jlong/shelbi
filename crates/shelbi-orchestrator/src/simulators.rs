@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use shelbi_core::{Project, StatusCategory};
-use shelbi_state::awareness::JobStarter;
+use shelbi_state::awareness::{JobPlace, JobStarter};
 use shelbi_state::simulators::{
     self as store, is_made_name, made_name, ListedDevice, SimDevice, SimInventory, SimModel, SimPaths, SimPlatform, SimState, Simulator,
     SimulatorStore, SupportLevel,
@@ -65,8 +65,20 @@ pub enum SimError {
     NoSuchDevice(String),
     #[error("simulators can't run on this machine: {0}")]
     Unsupported(String),
-    #[error("no simulator `{0}`")]
+    #[error("no simulator `{0}`. `shelbi sim list` shows the ones there are")]
     NoSuchSimulator(String),
+    #[error(
+        "{id} was started by {owner}, and a worker changes only the simulators it started. Start one \
+         of your own with `shelbi sim start \"{device}\"`"
+    )]
+    NotYours { id: String, owner: String, device: String },
+    #[error(
+        "Shelbi didn't start \"{name}\" ({os}), so it leaves it alone. Start one of Shelbi's own with \
+         `shelbi sim start \"{name}\"`"
+    )]
+    NotShelbis { name: String, os: String },
+    #[error("{id} {state}")]
+    NotRunning { id: String, state: String },
     #[error("{0}")]
     Failed(String),
     #[error(transparent)]
@@ -80,7 +92,7 @@ fn count(n: usize) -> String {
 /// `s1 "iPhone 17" (demo, alpha)`, one after another.
 fn listed(sims: &[Simulator]) -> String {
     let one = |s: &Simulator| {
-        let by = s.started_by.as_ref().map(|by| format!(", {}", by.describe())).unwrap_or_default();
+        let by = format!(", {}", s.owner());
         let stopping = if s.stopping { ", stopping" } else { "" };
         format!("{} \"{}\" ({}{by}{stopping})", s.id, s.device.name, s.project)
     };
@@ -101,6 +113,8 @@ pub struct StartSim {
     pub device: String,
     /// The worker starting it ([`crate::job_route::starter_from_env`]).
     pub started_by: Option<JobStarter>,
+    /// Where else it is started from ([`crate::job_route::place_from_env`]).
+    pub started_in: Option<JobPlace>,
 }
 
 /// Start a simulator on this machine. Returns once its device is claimed and
@@ -171,6 +185,7 @@ fn claim(req: &StartSim, limit: u32, inventory: &SimInventory) -> Result<Simulat
                 state: SimState::Starting,
                 stopping: false,
                 started_by: req.started_by.clone(),
+                started_in: req.started_in.clone(),
                 in_review: false,
                 started_at: now,
                 launched_at: now,
@@ -302,6 +317,190 @@ pub fn find(id: &str) -> Result<Simulator> {
 /// Every simulator Shelbi has on this machine, whichever project it is in.
 pub fn list() -> Result<Vec<Simulator>> {
     Ok(store::read_simulators()?.simulators)
+}
+
+// ---------------------------------------------------------------------------
+// Who may do what
+
+/// Who is asking, as a job records who started it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Caller {
+    pub started_by: Option<JobStarter>,
+    pub started_in: Option<JobPlace>,
+}
+
+impl Caller {
+    /// This process, asking in `project`.
+    pub fn from_env(project: &str) -> Caller {
+        let started_by = crate::job_route::starter_from_env(project);
+        let started_in = if started_by.is_some() { None } else { crate::job_route::place_from_env(project) };
+        Caller { started_by, started_in }
+    }
+
+    /// Whether it may change `sim`: install on it, touch it, stop it. A worker
+    /// may change only the simulators it started on its issue, so two workers
+    /// never work on one. The orchestrator and the user may change any of them.
+    pub fn may_change(&self, sim: &Simulator) -> bool {
+        match (&self.started_by, &sim.started_by) {
+            (None, _) => true,
+            (Some(me), Some(by)) => by.workspace == me.workspace && (by.task.is_none() || by.task == me.task),
+            (Some(_), None) => false,
+        }
+    }
+}
+
+/// Simulator `id`, running, to be changed by `caller`. Says plainly why not.
+pub fn to_change(id: &str, caller: &Caller) -> Result<Simulator> {
+    let sim = running(id)?;
+    if !caller.may_change(&sim) {
+        return Err(not_yours(&sim));
+    }
+    Ok(sim)
+}
+
+/// The refusal of a worker that would change `sim`, which isn't its own.
+pub fn not_yours(sim: &Simulator) -> SimError {
+    let owner = match (&sim.started_by, &sim.started_in) {
+        (Some(by), _) => by.describe(),
+        _ => format!("the {}", sim.owner()).replace("the a ", "a "),
+    };
+    SimError::NotYours { id: sim.id.clone(), owner, device: sim.device.name.clone() }
+}
+
+/// Simulator `id`, ready to use.
+pub fn running(id: &str) -> Result<Simulator> {
+    let sim = find(id)?;
+    let state = match &sim.state {
+        _ if sim.stopping => "is stopping".to_string(),
+        SimState::Failed { reason } => format!("failed: {reason}"),
+        SimState::Starting => "is still starting. `shelbi sim list` says when it is running".to_string(),
+        SimState::Running => return Ok(sim),
+    };
+    Err(SimError::NotRunning { id: sim.id, state })
+}
+
+/// Simulator `id` of the store. When there is none, a device of this machine
+/// by that name or id is refused for being someone else's, which says more than
+/// that there is no such simulator.
+pub fn find_or_explain(id: &str) -> Result<Simulator> {
+    match find(id) {
+        Err(SimError::NoSuchSimulator(_)) if !store::is_sim_id(id) => {
+            let inventory = inventory()?;
+            let asked = id.trim();
+            let device = inventory.devices.iter().find(|d| {
+                d.device.udid.eq_ignore_ascii_case(asked) || d.device.name.eq_ignore_ascii_case(asked)
+            });
+            match device {
+                Some(d) => {
+                    // A device a simulator of Shelbi's has goes by its id.
+                    let store = store::read_simulators()?;
+                    if let Some(sim) = store.holding().find(|s| s.device.udid == d.device.udid) {
+                        return Ok(sim.clone());
+                    }
+                    Err(SimError::NotShelbis { name: d.device.name.clone(), os: d.device.os.clone() })
+                }
+                None => Err(SimError::NoSuchSimulator(id.to_string())),
+            }
+        }
+        other => other,
+    }
+}
+
+/// This machine's name in `project`: the machine a simulator started here
+/// runs on.
+pub fn local_machine(project: &Project) -> String {
+    let local = project.machines.iter().find(|m| m.host().is_local());
+    local.map_or_else(|| "local".to_string(), |m| m.name.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Apps and logs
+
+/// Install the app at `app` (a `.app` folder) on simulator `id`. Returns the
+/// app's id when it says it.
+pub fn install(id: &str, app: &std::path::Path) -> Result<Option<String>> {
+    let answer = tool(&["install", id, &app.to_string_lossy()])?;
+    Ok(answer["bundle"].as_str().map(str::to_string))
+}
+
+/// Open app `bundle` on simulator `id`, quitting it first if it is open.
+/// Returns its process id when the tools say it.
+pub fn open_app(id: &str, bundle: &str, args: &[String]) -> Result<Option<u32>> {
+    let mut all = vec!["launch", id, bundle];
+    all.extend(args.iter().map(String::as_str));
+    let answer = tool(&all)?;
+    Ok(answer["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()))
+}
+
+/// Which of a simulator's log to print.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogAsk {
+    /// Only this app's lines, by its id.
+    pub app: Option<String>,
+    /// Go on printing what comes, until it stops.
+    pub follow: bool,
+    /// How far back, when not following.
+    pub last: Option<Duration>,
+    /// Only the last lines, when not following.
+    pub lines: Option<usize>,
+}
+
+/// Print simulator `id`'s log to this process's stdout, as `ask` says. Returns
+/// when it is printed, or (following) when the simulator stops.
+pub fn print_logs(id: &str, ask: &LogAsk) -> Result<()> {
+    let mut args = vec!["logs".to_string(), id.to_string()];
+    if ask.follow {
+        args.push("--follow".into());
+    }
+    if let Some(app) = &ask.app {
+        args.extend(["--app".into(), app.clone()]);
+    }
+    if let Some(last) = ask.last {
+        args.extend(["--last".into(), last.as_secs().max(1).to_string()]);
+    }
+    if let Some(lines) = ask.lines {
+        args.extend(["--lines".into(), lines.to_string()]);
+    }
+    let status = shelbi_core::platform::command(program()?)
+        .args(&args)
+        .envs(home_env()?)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|child| child.wait_with_output())
+        .map_err(shelbi_core::Error::Io)?;
+    if !status.status.success() {
+        return Err(SimError::Failed(said(&status.stderr)));
+    }
+    let note = String::from_utf8_lossy(&status.stderr);
+    if !note.trim().is_empty() {
+        eprintln!("{}", note.trim_end());
+    }
+    Ok(())
+}
+
+/// Run `shelbi-sim <args>` and read the JSON it answers with.
+fn tool(args: &[&str]) -> Result<serde_json::Value> {
+    let out = shelbi_core::platform::command(program()?)
+        .args(args)
+        .envs(home_env()?)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(shelbi_core::Error::Io)?;
+    if !out.status.success() {
+        return Err(SimError::Failed(said(&out.stderr)));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let last = text.lines().last().unwrap_or("{}");
+    serde_json::from_str(last).map_err(|e| SimError::Failed(format!("`shelbi-sim` answered `{last}`: {e}")))
+}
+
+/// What a tool said went wrong, as one line.
+fn said(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    if text.is_empty() { "`shelbi-sim` failed and didn't say why".into() } else { text.to_string() }
 }
 
 // ---------------------------------------------------------------------------

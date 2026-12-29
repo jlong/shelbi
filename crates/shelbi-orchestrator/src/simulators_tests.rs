@@ -43,6 +43,7 @@ fn sim(udid: &str, started_by: Option<JobStarter>) -> Simulator {
         state: SimState::Running,
         stopping: false,
         started_by,
+        started_in: None,
         in_review: false,
         started_at: Utc::now(),
         launched_at: Utc::now(),

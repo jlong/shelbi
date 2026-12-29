@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use shelbi_proto::sim::{Codec, Picture, SimOrientation, SimScreen, SimView};
 use shelbi_state::simulators::{SimDevice, SimInventory, SimPlatform, SimSupport, SupportLevel};
 
-use super::{Backend, Boot, InputStream, Link, Pictures};
+use super::{Backend, Boot, InputStream, Link, LogAsk, Pictures};
 use crate::turn;
 
 mod companion;
@@ -190,6 +190,22 @@ impl Backend for Ios {
 
     async fn clear_leftovers(&self, dir: &Path) {
         companion::clear_leftovers(dir).await;
+    }
+
+    async fn install(&self, udid: &str, app: &Path) -> Result<Option<String>> {
+        simctl::install(udid, app).await
+    }
+
+    async fn launch(&self, udid: &str, bundle: &str, args: &[String]) -> Result<Option<u32>> {
+        simctl::launch(udid, bundle, args).await
+    }
+
+    async fn logs(&self, udid: &str, ask: &LogAsk) -> Result<tokio::process::Command> {
+        let program = match &ask.app {
+            Some(bundle) => Some(simctl::app_program(udid, bundle).await?),
+            None => None,
+        };
+        Ok(simctl::log_command(udid, ask, program.as_deref()))
     }
 }
 

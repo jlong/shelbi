@@ -144,8 +144,10 @@ fn a_real_simulator_from_start_to_end() {
     client.input(SimInput::Tap { x: 150.0, y: 823.0 }).unwrap();
     std::thread::sleep(Duration::from_secs(2));
     let at = Instant::now();
-    client.input(SimInput::Text { text: "Kate".into() }).unwrap();
-    say(&format!("typing 4 letters took {:?}", at.elapsed()));
+    // The keyboard has no emoji. It is left out, and the rest typed.
+    client.send(1, SimInput::Text { text: "Ka😀te".into() });
+    assert_eq!(client.answer_skipped(1).unwrap(), "😀");
+    say(&format!("typing 4 letters and an emoji took {:?}", at.elapsed()));
     std::thread::sleep(Duration::from_secs(1));
     shot(&mut client, "4-typed");
 

@@ -60,6 +60,12 @@ impl CompanionService for Companion {
             if matches!(&event, hid::Event::Text(t) if t.text == "é") {
                 return Err(Status::invalid_argument("no key types é"));
             }
+            if let hid::Event::Text(t) = &event {
+                if let Some(at) = t.text.chars().position(|c| c == '😀') {
+                    let said = format!("Cannot type the character at offset {at} on the US hardware keyboard layout");
+                    return Err(Status::invalid_argument(said));
+                }
+            }
             self.hear(format!("{event:?}"));
         }
         self.hear("closed");
@@ -149,4 +155,17 @@ async fn finishing_a_gesture_waits_for_the_answer_to_it() {
     input.send(Event::Text("é".into())).await.unwrap();
     let refused = input.finish().await.unwrap_err().to_string();
     assert_eq!(refused, "idb_companion: no key types é");
+
+    let mut input = Box::new(idb.open_input());
+    input.send(Event::Text("ab😀".into())).await.unwrap();
+    let refused = input.finish().await.unwrap_err();
+    assert_eq!(refused.downcast_ref::<Untypeable>(), Some(&Untypeable { at: 2 }), "{refused:#}");
+    assert!(refused.to_string().contains("offset 2 on the US"), "{refused}");
+}
+
+#[test]
+fn where_idb_cant_type_is_read_from_what_it_says() {
+    assert_eq!(untypeable("Cannot type the character at offset 12 on the US hardware keyboard layout"), Some(12));
+    assert_eq!(untypeable("idb_companion: Cannot type the character at offset 0"), Some(0));
+    assert_eq!(untypeable("text: unsupported character"), None);
 }

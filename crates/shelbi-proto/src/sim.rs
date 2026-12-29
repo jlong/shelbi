@@ -76,8 +76,13 @@ pub enum HostMessage {
     Hello { version: u16, status: SimStatus },
     /// Something in the status changed.
     Status { status: SimStatus },
-    /// The device took input `seq`.
-    Done { seq: u64 },
+    /// The device took input `seq`. For a [`SimInput::Text`], `skipped` has
+    /// the characters it couldn't type, which were left out.
+    Done {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        skipped: String,
+    },
     /// Request `seq` failed, and why.
     Refused { seq: u64, error: String },
     /// A message from a newer host.
@@ -156,7 +161,8 @@ pub enum SimInput {
     Swipe { from: (f64, f64), to: (f64, f64), millis: u32 },
     /// Two fingers around a point: `scale` above 1 spreads them.
     Pinch { x: f64, y: f64, scale: f64, millis: u32 },
-    /// Typed as a hardware keyboard would.
+    /// Typed as a hardware keyboard would. A character that isn't on the
+    /// device's keyboard is left out, and named in the answer.
     Text { text: String },
     /// Keys held together, by USB HID usage: `[227, 4]` is Cmd+A.
     Keys { codes: Vec<u32> },

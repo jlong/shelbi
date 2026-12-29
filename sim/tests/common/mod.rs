@@ -211,7 +211,7 @@ pub fn project() -> shelbi_core::Project {
 
 /// A start in the project `demo`.
 pub fn ask(device: &str) -> StartSim {
-    StartSim { project: "demo".into(), machine: "local".into(), device: device.into(), started_by: None }
+    StartSim { project: "demo".into(), machine: "local".into(), device: device.into(), ..Default::default() }
 }
 
 /// The same, by the worker in `workspace` on `task`.
@@ -299,7 +299,7 @@ impl Client {
                 SimFrame::Host(HostMessage::Status { status }) => {
                     screen = status.screen.filter(|s| (s.width > s.height) == to.is_landscape());
                 }
-                SimFrame::Host(HostMessage::Done { seq: 1 }) => done = true,
+                SimFrame::Host(HostMessage::Done { seq: 1, .. }) => done = true,
                 SimFrame::Host(HostMessage::Refused { error, .. }) => panic!("{error}"),
                 _ => {}
             }
@@ -313,8 +313,13 @@ impl Client {
     }
 
     pub fn answer(&mut self, want: u64) -> Result<(), String> {
+        self.answer_skipped(want).map(|_| ())
+    }
+
+    /// The answer, with what a text left out.
+    pub fn answer_skipped(&mut self, want: u64) -> Result<String, String> {
         self.until(|frame| match frame {
-            SimFrame::Host(HostMessage::Done { seq }) if seq == want => Some(Ok(())),
+            SimFrame::Host(HostMessage::Done { seq, skipped }) if seq == want => Some(Ok(skipped)),
             SimFrame::Host(HostMessage::Refused { seq, error }) if seq == want => Some(Err(error)),
             _ => None,
         })

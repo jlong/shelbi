@@ -8,6 +8,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -60,6 +61,34 @@ pub trait Backend: Send + Sync {
     /// End whatever an earlier host's connection left running for the simulator
     /// whose directory is `dir`.
     async fn clear_leftovers(&self, dir: &Path);
+
+    /// Install the app at `app` on the device `udid`, which is on. Returns the
+    /// app's id (`com.example.app`) when the app says it.
+    async fn install(&self, udid: &str, app: &Path) -> Result<Option<String>>;
+
+    /// Open the app `bundle` on the device `udid`, quitting it first if it is
+    /// open, and pass it `args`. Returns its process id when the tools say it.
+    async fn launch(&self, udid: &str, bundle: &str, args: &[String]) -> Result<Option<u32>>;
+
+    /// The command that prints the device's log, as `ask` says, to its stdout.
+    async fn logs(&self, udid: &str, ask: &LogAsk) -> Result<tokio::process::Command>;
+}
+
+/// Which of a device's log to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogAsk {
+    /// Only what the app with this id writes.
+    pub app: Option<String>,
+    /// Go on printing what comes, instead of what came.
+    pub follow: bool,
+    /// How far back to start, when not following.
+    pub last: Duration,
+}
+
+impl Default for LogAsk {
+    fn default() -> Self {
+        LogAsk { app: None, follow: false, last: Duration::from_secs(300) }
+    }
 }
 
 /// How a [`Backend::boot`] went.
@@ -119,6 +148,23 @@ pub trait InputStream: Send {
     /// Close it. `Ok` once the device has taken everything that was sent.
     async fn finish(self: Box<Self>) -> Result<()>;
 }
+
+/// A character a keyboard can't type, by its place in the text: what an
+/// [`InputStream`] that refused [`Event::Text`] for it fails with. Nothing of
+/// the text was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Untypeable {
+    /// Which character, counted in characters from the start.
+    pub at: usize,
+}
+
+impl std::fmt::Display for Untypeable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the character at {} can't be typed on the device's keyboard", self.at)
+    }
+}
+
+impl std::error::Error for Untypeable {}
 
 /// One thing sent to the device. Positions are in points on the device held
 /// upright, or on the screen as shown where the device takes them so

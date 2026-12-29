@@ -27,6 +27,13 @@ No `protoc` is needed: `build.rs` compiles `proto/idb.proto` itself.
 | `crates/shelbi-proto/src/sim.rs` | What a client and a host say to each other |
 | `sim/` | The host, and everything that touches a device |
 
+`shelbi sim` (`crates/shelbi-cli/src/commands/sim.rs`) is the way in for agents
+and people: starting and stopping go through the store as above, the screen and
+touches through the host's socket (`shelbi_orchestrator::sim_client`), and
+installing, opening an app and the log through `shelbi-sim install`, `launch`
+and `logs`. A worker changes only the simulators it started
+(`simulators::Caller`); anyone may look.
+
 The hub never runs a device tool. It asks `shelbi-sim devices` what there is,
 writes down a claim, and launches `shelbi-sim host <id>`. To end one it marks the
 entry `stopping`. The host sees that within half a second, lets the device go,
@@ -53,6 +60,10 @@ leaves it running.
 The screen is captured once, however many watch it, and not at all while nobody
 does. It is captured anew when someone joins or falls behind, because only a new
 capture starts with a picture that can be decoded by itself.
+
+Text a device's keyboard can't type (emoji) is refused before any of it is
+typed, and idb says where. The host takes that character out, sends the rest
+again, and answers with what it left out.
 
 Input goes through one queue. The device has one way in, which is opened for each
 gesture and closed after it: closing is when the device says whether it took it.

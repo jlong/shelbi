@@ -1521,6 +1521,7 @@ mod tests {
                     state: SimState::Running,
                     stopping: false,
                     started_by: None,
+                    started_in: None,
                     in_review: false,
                     started_at: chrono::Utc::now(),
                     launched_at: chrono::Utc::now(),

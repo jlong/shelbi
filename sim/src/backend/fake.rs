@@ -11,6 +11,7 @@
 //!   screenshots work), `drop-link` (the connection is lost once), `flood`
 //!   (pictures come as fast as they are taken), `slow-turn` (milliseconds the
 //!   screen takes to turn), `sideways` (an app has turned the screen).
+//! - `log`: what a device's log says, a line each.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use shelbi_proto::sim::{Codec, Picture, SimOrientation, SimScreen, SimView};
 use shelbi_state::simulators::{ListedDevice, SimDevice, SimInventory, SimModel, SimPlatform, SimSupport, SupportLevel};
 
-use super::{Backend, Boot, Event, InputStream, Link, Pictures};
+use super::{Backend, Boot, Event, InputStream, Link, LogAsk, Pictures};
 use crate::turn;
 
 pub const DIR_ENV: &str = "SHELBI_SIM_FAKE_DIR";
@@ -100,6 +101,11 @@ impl Fake {
         if let Ok(mut file) = file {
             let _ = file.write_all(format!("{line}\n").as_bytes());
         }
+    }
+
+    fn ops_done(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(self.dir.join("ops.log")).unwrap_or_default();
+        log.lines().map(str::to_string).collect()
     }
 
     fn knob(&self, name: &str) -> Option<String> {
@@ -205,6 +211,44 @@ impl Backend for Fake {
     }
 
     async fn clear_leftovers(&self, _dir: &Path) {}
+
+    /// The app's id is the name of its folder, after `com.pretend.`.
+    async fn install(&self, udid: &str, app: &Path) -> Result<Option<String>> {
+        if !app.exists() {
+            bail!("no app at {}", app.display());
+        }
+        self.op("install", &format!("{udid} {}", app.display()))?;
+        let name = app.file_stem().unwrap_or_default().to_string_lossy();
+        Ok(Some(format!("com.pretend.{name}")))
+    }
+
+    async fn launch(&self, udid: &str, bundle: &str, args: &[String]) -> Result<Option<u32>> {
+        let installed = self.ops_done().iter().any(|op| {
+            op.strip_prefix(&format!("install {udid} ")).and_then(|path| Path::new(path).file_stem())
+                .is_some_and(|name| format!("com.pretend.{}", name.to_string_lossy()) == bundle)
+        });
+        if !installed {
+            bail!("`{bundle}` isn't installed on this device");
+        }
+        self.op("launch", &[&[udid, bundle][..], &args.iter().map(String::as_str).collect::<Vec<_>>()].concat().join(" "))?;
+        Ok(Some(4242))
+    }
+
+    /// `log`, or what is added to it from now on.
+    async fn logs(&self, udid: &str, ask: &LogAsk) -> Result<tokio::process::Command> {
+        self.op("logs", &format!("{udid}{}", if ask.follow { " following" } else { "" }))?;
+        let log = self.dir.join("log");
+        if !log.exists() {
+            std::fs::write(&log, "")?;
+        }
+        let mut cmd = tokio::process::Command::new("tail");
+        match ask.follow {
+            true => cmd.args(["-n", "0", "-f"]),
+            false => cmd.args(["-n", "+1"]),
+        };
+        cmd.arg(log).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        Ok(cmd)
+    }
 }
 
 struct FakeLink {
@@ -240,7 +284,7 @@ impl Link for FakeLink {
     }
 
     async fn open_input(&self) -> Result<Box<dyn InputStream>> {
-        Ok(Box::new(FakeInput { fake: self.fake.clone(), sent: Vec::new() }))
+        Ok(Box::new(FakeInput { fake: self.fake.clone(), sent: Vec::new(), texts: Vec::new() }))
     }
 
     async fn rotate(&self, to: SimOrientation) -> Result<()> {
@@ -303,11 +347,15 @@ impl Pictures for FakePictures {
 struct FakeInput {
     fake: Fake,
     sent: Vec<String>,
+    texts: Vec<String>,
 }
 
 #[async_trait]
 impl InputStream for FakeInput {
     async fn send(&mut self, event: Event) -> Result<()> {
+        if let Event::Text(text) = &event {
+            self.texts.push(text.clone());
+        }
         self.sent.push(match event {
             Event::Touch { phase, x, y } => format!("{phase:?}({x},{y})"),
             other => format!("{other:?}"),
@@ -315,7 +363,16 @@ impl InputStream for FakeInput {
         Ok(())
     }
 
+    /// Its keyboard has ASCII, and `ö` as the spike's did. Text with anything
+    /// else is refused before any of it is typed, as idb does.
     async fn finish(self: Box<Self>) -> Result<()> {
+        let typeable = |c: char| c.is_ascii() || c == 'ö';
+        for text in &self.texts {
+            if let Some(at) = text.chars().position(|c| !typeable(c)) {
+                self.fake.log(&format!("input refused at {at}"));
+                return Err(super::Untypeable { at }.into());
+            }
+        }
         self.fake.op("input", &self.sent.join(" "))
     }
 }

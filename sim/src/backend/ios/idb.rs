@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 
-use crate::backend::{Event, InputStream, Pictures};
+use crate::backend::{Event, InputStream, Pictures, Untypeable};
 
 #[allow(clippy::all, non_camel_case_types, dead_code)]
 pub mod pb {
@@ -273,13 +273,25 @@ impl InputStream for Hid {
         drop(events);
         let abort = call.abort_handle();
         match tokio::time::timeout(allow, call).await {
-            Ok(done) => done.context("idb input")?.map_err(plain),
+            Ok(done) => done.context("idb input")?.map_err(|status| match untypeable(status.message()) {
+                Some(at) => anyhow::Error::new(Untypeable { at }).context(plain(status)),
+                None => plain(status),
+            }),
             Err(_) => {
                 abort.abort();
                 bail!("the device didn't take the input within {} s", allow.as_secs())
             }
         }
     }
+}
+
+/// Where in its text idb found a character it can't type, from what it said:
+/// "Cannot type the character at offset 2 on the US hardware keyboard layout".
+/// It says so before typing any of it. The offset counts Swift's characters,
+/// which are this side's for everything before the first that can't be typed.
+fn untypeable(said: &str) -> Option<usize> {
+    let rest = said.split_once("Cannot type the character at offset ")?.1;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 fn direction(down: bool) -> HidDirection {

@@ -1,6 +1,7 @@
 //! Apple's `simctl`: listing, making, starting and stopping devices.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -9,10 +10,12 @@ use serde::Deserialize;
 use shelbi_state::simulators::{ListedDevice, SimDevice, SimModel, SimPlatform};
 use tokio::process::Command;
 
-use crate::backend::Boot;
+use crate::backend::{Boot, LogAsk};
 
 /// How long a command may take on a busy machine before it counts as stuck.
 const COMMAND: Duration = Duration::from_secs(120);
+/// How long an install may take: a large app is copied and checked.
+const INSTALL: Duration = Duration::from_secs(600);
 /// How long a device may take to start. The first start of a new one copies and
 /// migrates its data, which takes minutes on a slow or busy Mac.
 const BOOT: Duration = Duration::from_secs(600);
@@ -185,6 +188,84 @@ pub async fn delete(udid: &str) -> Result<()> {
     Ok(())
 }
 
+/// Install the app at `app`. Returns its id, read from the app itself.
+pub async fn install(udid: &str, app: &Path) -> Result<Option<String>> {
+    let path = app.to_string_lossy();
+    simctl(&["install", udid, &path], INSTALL).await?;
+    Ok(plist_value(&app.join("Info.plist"), "CFBundleIdentifier").await)
+}
+
+/// Open `bundle`, quitting it first if it is open. Returns its process id.
+pub async fn launch(udid: &str, bundle: &str, args: &[String]) -> Result<Option<u32>> {
+    // Asked first, for a plainer answer than the one `launch` gives.
+    if app_container(udid, bundle).await.is_err() {
+        bail!("`{bundle}` isn't installed on this device");
+    }
+    let mut all = vec!["launch", "--terminate-running-process", udid, bundle];
+    all.extend(args.iter().map(String::as_str));
+    let said = simctl(&all, COMMAND).await?;
+    Ok(launched_pid(&String::from_utf8_lossy(&said)))
+}
+
+/// `com.example.app: 4242`, as `simctl launch` prints it.
+fn launched_pid(said: &str) -> Option<u32> {
+    said.lines().find_map(|line| line.rsplit_once(": ")?.1.trim().parse().ok())
+}
+
+/// Where the app `bundle` is installed on the device.
+async fn app_container(udid: &str, bundle: &str) -> Result<PathBuf> {
+    let said = simctl(&["get_app_container", udid, bundle, "app"], COMMAND).await?;
+    let path = String::from_utf8_lossy(&said).trim().to_string();
+    if path.is_empty() {
+        bail!("`{bundle}` isn't installed on this device");
+    }
+    Ok(path.into())
+}
+
+/// The name of the program the app `bundle` runs as, which is what its log
+/// lines go by.
+pub async fn app_program(udid: &str, bundle: &str) -> Result<String> {
+    let container = app_container(udid, bundle).await?;
+    let program = plist_value(&container.join("Info.plist"), "CFBundleExecutable").await;
+    Ok(program.unwrap_or_else(|| container.file_stem().unwrap_or_default().to_string_lossy().into_owned()))
+}
+
+/// One string out of a property list.
+async fn plist_value(plist: &Path, key: &str) -> Option<String> {
+    let path = plist.to_string_lossy();
+    let said = run("plutil", &["-extract", key, "raw", "-o", "-", &path], COMMAND).await.ok()?;
+    let value = String::from_utf8_lossy(&said).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// What prints the device's log: what came in the last `ask.last`, or what
+/// comes from now on.
+pub fn log_command(udid: &str, ask: &LogAsk, program: Option<&str>) -> Command {
+    let mut cmd = Command::new("xcrun");
+    cmd.args(["simctl", "spawn", udid, "log"]);
+    if ask.follow {
+        cmd.args(["stream", "--style", "compact"]);
+    } else {
+        cmd.args(["show", "--style", "compact", "--last", &format!("{}s", ask.last.as_secs().max(1))]);
+    }
+    if let (Some(bundle), Some(program)) = (&ask.app, program) {
+        cmd.args(["--predicate", &log_predicate(bundle, program)]);
+    }
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    cmd
+}
+
+/// An app's own lines: those it files under its id, and those its program
+/// writes other than Apple's frameworks', which are most of them.
+fn log_predicate(bundle: &str, program: &str) -> String {
+    let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    format!(
+        "subsystem == {} OR (process == {} AND NOT subsystem BEGINSWITH \"com.apple.\")",
+        quoted(bundle),
+        quoted(program)
+    )
+}
+
 pub async fn screenshot(udid: &str) -> Result<Vec<u8>> {
     simctl(&["io", udid, "screenshot", "--type=png", "-"], COMMAND).await
 }
@@ -271,6 +352,21 @@ mod tests {
         for not in ["", "all", "unavailable", "booted", "../../x", "C46E1F94-E3E8-4A07-9106-05A74C8BC90Z"] {
             assert!(!is_udid(not), "{not}");
         }
+    }
+
+    #[test]
+    fn what_simctl_launch_prints_gives_the_process_id() {
+        assert_eq!(launched_pid("com.example.app: 4242\n"), Some(4242));
+        assert_eq!(launched_pid("nothing to see"), None);
+    }
+
+    #[test]
+    fn an_apps_log_goes_by_its_program_and_its_id() {
+        assert_eq!(
+            log_predicate("com.example.app", "App"),
+            r#"subsystem == "com.example.app" OR (process == "App" AND NOT subsystem BEGINSWITH "com.apple.")"#
+        );
+        assert!(log_predicate("a\"b", "c\\d").starts_with(r#"subsystem == "a\"b" OR (process == "c\\d" AND"#));
     }
 
     #[test]

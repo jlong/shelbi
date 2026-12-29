@@ -16,7 +16,7 @@ use shelbi_proto::sim::{SimInput, SimScreen, TouchPhase};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::backend::{Event, InputStream, Link};
+use crate::backend::{Event, InputStream, Link, Untypeable};
 use crate::screen::Screen;
 use crate::{turn, LinkNow};
 
@@ -28,8 +28,9 @@ const STILL: Duration = Duration::from_secs(30);
 const LONGEST: u32 = 60_000;
 const LONGEST_TEXT: usize = 10_000;
 
-/// What to tell a client about its input.
-pub type Answer = Box<dyn FnOnce(Result<(), String>) + Send>;
+/// What to tell a client about its input: `Ok` with the characters of a text
+/// that couldn't be typed, or why it wasn't done.
+pub type Answer = Box<dyn FnOnce(Result<String, String>) + Send>;
 
 enum Ask {
     Do { client: u64, input: SimInput, answer: Answer },
@@ -148,7 +149,21 @@ impl Queue {
         }
     }
 
-    async fn act(&mut self, client: u64, input: SimInput) -> Result<()> {
+    /// Do `input`. Returns the characters of a text that couldn't be typed.
+    async fn act(&mut self, client: u64, input: SimInput) -> Result<String> {
+        if let SimInput::Text { text } = input {
+            let link = self.link.borrow().clone();
+            let Some(link) = link else { bail!("the simulator isn't ready yet") };
+            check_text(&text)?;
+            if self.finger.is_some() {
+                bail!("a finger is down. Lift it first");
+            }
+            return type_text(&*link, text).await;
+        }
+        self.act_on_screen(client, input).await.map(|()| String::new())
+    }
+
+    async fn act_on_screen(&mut self, client: u64, input: SimInput) -> Result<()> {
         let link = self.link.borrow().clone();
         let Some(link) = link else { bail!("the simulator isn't ready yet") };
         let view = link.view();
@@ -177,7 +192,7 @@ impl Queue {
             SimInput::Pinch { x, y, scale, millis } => {
                 once(&*link, vec![send(Event::Pinch { x, y, scale, millis })]).await
             }
-            SimInput::Text { text } => once(&*link, vec![Event::Text(text)]).await,
+            SimInput::Text { .. } => unreachable!("typed before"),
             SimInput::Keys { codes } => {
                 let down = codes.iter().map(|&code| Event::Key { code, down: true }).collect();
                 let up = codes.iter().rev().map(|&code| Event::Key { code, down: false }).collect();
@@ -214,6 +229,36 @@ impl Queue {
         }
         Ok(())
     }
+}
+
+fn check_text(text: &str) -> Result<()> {
+    if text.chars().count() > LONGEST_TEXT {
+        bail!("that is too much text to type");
+    }
+    Ok(())
+}
+
+/// Type `text`, leaving out what the keyboard hasn't got. The device refuses a
+/// text with such a character before typing any of it, and says which, so it is
+/// taken out and the rest sent again. Returns what was left out.
+async fn type_text(link: &dyn Link, text: String) -> Result<String> {
+    let view = link.view();
+    if !view.input {
+        bail!(view.why.unwrap_or_else(|| "this simulator takes no typing".into()));
+    }
+    let mut left: Vec<char> = text.chars().collect();
+    let mut skipped = String::new();
+    while !left.is_empty() {
+        let refused = match once(link, vec![Event::Text(left.iter().collect())]).await {
+            Ok(()) => return Ok(skipped),
+            Err(e) => e,
+        };
+        match refused.downcast_ref::<Untypeable>() {
+            Some(&Untypeable { at }) if at < left.len() => skipped.push(left.remove(at)),
+            _ => return Err(refused),
+        }
+    }
+    Ok(skipped)
 }
 
 /// Send `events` as one gesture.
@@ -257,7 +302,6 @@ fn check(screen: &SimScreen, input: &SimInput) -> Result<()> {
             }
             on((*x, *y)).and(lasts(*millis))
         }
-        SimInput::Text { text } if text.chars().count() > LONGEST_TEXT => bail!("that is too much text to type"),
         SimInput::Keys { codes } if codes.is_empty() || codes.len() > 10 => bail!("press between 1 and 10 keys"),
         _ => Ok(()),
     }
