@@ -10,7 +10,7 @@
 //! orchestrator, a split pane, or someone's own terminal. A worker changes only
 //! its own (installs on it, touches it, stops it); anyone may look.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -307,8 +307,9 @@ fn screenshot(_id: &str, _file: Option<PathBuf>) -> Result<()> {
 }
 
 /// Turn the picture at `file` by `degrees` clockwise, as the device is held,
-/// with macOS's own `sips`. Whether it did.
-fn turn_picture(file: &Path, degrees: u16) -> bool {
+/// with macOS's own `sips`. Whether it did. Only the unix `screenshot` turns one.
+#[cfg(unix)]
+fn turn_picture(file: &std::path::Path, degrees: u16) -> bool {
     let done = std::process::Command::new("sips")
         .args(["--rotate", &degrees.to_string()])
         .arg(file)
