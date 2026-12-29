@@ -125,9 +125,10 @@ fn a_real_simulator_from_start_to_end() {
     std::thread::sleep(Duration::from_secs(1));
     shot(&mut client, "2-scrolled");
 
-    // Settings stays upright on an iPhone. Contacts doesn't.
+    // Settings stays upright on an iPhone. Contacts doesn't. It takes no taps
+    // until it has loaded, which is slow the first time.
     simctl(&["launch", &mine.udid, "com.apple.MobileAddressBook"]);
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(12));
     let screen = client.rotate(SimOrientation::LandscapeLeft);
     say(&format!("turned: {screen:?}"));
     assert!(screen.width > screen.height);
