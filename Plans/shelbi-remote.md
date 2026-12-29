@@ -1,6 +1,6 @@
 # Shelbi Remote
 
-Status: plan for John's review (2026-12-29). Nothing is built and no issues are filed.
+Status: approved by John (2026-12-29). Work starts after the simulator pills (`Plans/simulator-panes.md`), with `rm-spike-core` and `rm-design` first.
 
 ## Summary
 
@@ -216,7 +216,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 
 ### 4. Android
 
-- [ ] `rm-android-shell`, `rm-android-sessions`, `rm-android-work`, `rm-android-release`: the same app in Compose
+- [ ] `rm-android`: the same app in Compose, split into subtasks when the iPhone app has settled
 
 ### 5. After release
 
@@ -243,14 +243,16 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 | A lost phone | App lock, removal from any desktop, keys that can't be copied |
 | The hub is asleep | Say so plainly and show when it last answered. A machine that is always on works best |
 
-## Decisions for John
+## Decisions (John, 2026-12-29)
 
-1. **iPhone first, then Android** (recommended), or both at once?
-2. **Native screens over a Rust core** (recommended), or one cross-platform UI?
-3. **A hosted push service that can't read the messages** (recommended), or no notifications in the first release?
-4. **Pairing may add a line to `authorized_keys`** when you ask for it (recommended), or show the line for you to add?
-5. **Free app** (recommended while it needs Shelbi anyway), or paid?
-6. **Where it is built**: in this repository (recommended, one protocol and one release), or a separate one?
+John approved the plan with its recommendations, and asked for simulator panes to come first.
+
+1. **iPhone first, then Android.**
+2. **Native screens over a shared Rust core.**
+3. **A small hosted push service** that can't read the messages.
+4. **Pairing may add the phone's key to `authorized_keys`** when the user asks for it.
+5. **Free app.**
+6. **Built in this repository.**
 
 ## Sources
 
