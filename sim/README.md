@@ -69,6 +69,10 @@ Input goes through one queue. The device has one way in, which is opened for eac
 gesture and closed after it: closing is when the device says whether it took it.
 While a finger is down, everyone else waits.
 
+Light and dark appearance and the text size are settings, not gestures: the
+host sets them with `simctl ui`, in the same queue, and they work where touch
+doesn't.
+
 ## iOS
 
 `simctl` lists, makes, starts and stops devices. Live video, touch and typing go

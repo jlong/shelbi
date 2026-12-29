@@ -54,6 +54,7 @@ mod project_tabs;
 mod project_icons;
 mod projects;
 mod refresh;
+mod sims;
 #[cfg(test)]
 mod source_gate;
 mod spike;

@@ -85,6 +85,8 @@ pub enum OverlayEvent {
     OrchestratorSwitched(String),
     /// The load menu's pick, for the pane it was opened for.
     LoadPane(shelbi_app::panes::LaunchKind),
+    /// Simulators…' Stop.
+    StopSimulator(String),
     /// A result review's Accept (confirmed first when the result failed).
     ResultAccept { task_id: String },
     /// A result review's Send Back…: ask for the reason.
@@ -775,6 +777,10 @@ fn palette_event(step: overlay::palette::PaletteStep) -> OverlayEvent {
         PaletteStep::Activate(e) => OverlayEvent::RunEntry(e),
         // The load menu a split opened: the pane host loads the pick.
         PaletteStep::Pick(MenuAction::LoadPane(kind)) => OverlayEvent::LoadPane(kind),
+        // The TUI's load menu has no Simulator › and Simulators… has no Open
+        // in Pane here: the TUI doesn't draw simulators.
+        PaletteStep::Pick(MenuAction::OpenSimulator(_) | MenuAction::SimTextSize { .. }) => OverlayEvent::Close,
+        PaletteStep::Pick(MenuAction::StopSimulator(id)) => OverlayEvent::StopSimulator(id),
     }
 }
 fn confirm_event(task_id: &str, outcome: overlay::review_confirm::Outcome) -> OverlayEvent {

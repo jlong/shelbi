@@ -736,14 +736,25 @@ fn categories(project: &str) -> impl Fn(&shelbi_core::Column) -> StatusCategory 
 
 /// The `shelbi-sim` to run: `$SHELBI_SIM`, else the one installed beside this
 /// program.
+/// Where else `shelbi-sim` may be: beside the `shelbi` a client found, when the
+/// client itself isn't `shelbi` (the desktop app). Set once.
+static ALSO_BESIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Look for `shelbi-sim` beside `shelbi` too, the CLI a client runs (the
+/// desktop app, whose own binary has nothing beside it). The first call wins.
+pub fn also_beside(shelbi: &std::path::Path) {
+    let _ = ALSO_BESIDE.set(shelbi.to_path_buf());
+}
+
 fn program() -> Result<PathBuf> {
     if let Some(named) = std::env::var_os(PROGRAM_ENV).filter(|p| !p.is_empty()) {
         return Ok(named.into());
     }
     let name = format!("shelbi-sim{}", std::env::consts::EXE_SUFFIX);
-    let beside = shelbi_core::current_shelbi_exe().and_then(|exe| Some(exe.parent()?.join(name)));
-    beside
-        .filter(|p| p.is_file())
+    let beside = |exe: PathBuf| Some(exe.parent()?.join(&name)).filter(|p| p.is_file());
+    shelbi_core::current_shelbi_exe()
+        .and_then(beside)
+        .or_else(|| ALSO_BESIDE.get().cloned().and_then(beside))
         .ok_or_else(|| SimError::Unsupported("this Shelbi was installed without `shelbi-sim`, which runs them.".into()))
 }
 

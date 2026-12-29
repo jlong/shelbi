@@ -5327,6 +5327,15 @@ impl ShellState {
                 self.overlay = None;
                 self.client.focus_main();
             }
+            // Marking it is quick; its host lets the device go by itself.
+            OverlayEvent::StopSimulator(id) => {
+                self.overlay = None;
+                self.client.focus_main();
+                self.status = Some(match shelbi_orchestrator::simulators::stop(&id) {
+                    Ok(()) => format!("Stopping {id}."),
+                    Err(e) => format!("Couldn't stop {id}: {e}"),
+                });
+            }
             // The chat under it reattaches to the new session by itself.
             OverlayEvent::OrchestratorSwitched(line) => {
                 self.overlay = None;
@@ -6175,6 +6184,15 @@ impl ShellState {
                         .to_string(),
                 )
             }
+            // The machine's simulators, in the palette, to stop one. The
+            // desktop app draws them; this one lists them.
+            Effect::ListSimulators => match shelbi_orchestrator::simulators::list() {
+                Ok(sims) => {
+                    let menu = shelbi_app::panes::sim_menu::list_menu(&sims, false);
+                    self.overlay = Some(ActiveOverlay::Palette(crate::overlay::palette::Palette::for_menu(menu)));
+                }
+                Err(e) => self.status = Some(format!("Can't list the simulators: {e}")),
+            },
             // The palette's pane rows (Split Right, Focus Pane Left ...): the
             // split area's pane host runs them, as it runs the pane keys.
             Effect::Pane(command) => self.run_pane_command(command),

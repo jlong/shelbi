@@ -170,6 +170,12 @@ pub enum SimInput {
     /// Hold the device another way. Done when the screen has turned, or the app
     /// on it hasn't within a few seconds. Input behind it waits.
     Rotate { to: SimOrientation },
+    /// Show the device's system in its dark appearance, or its light one. Works
+    /// without touch too: it is a setting, not a gesture.
+    Appearance { dark: bool },
+    /// The size of text the device's apps are asked to use (Dynamic Type).
+    /// Also a setting.
+    TextSize { size: SimTextSize },
     /// Something a newer client can do.
     #[serde(other)]
     Unknown,
@@ -207,6 +213,102 @@ pub enum SimOrientation {
 impl SimOrientation {
     pub fn is_landscape(self) -> bool {
         matches!(self, SimOrientation::LandscapeLeft | SimOrientation::LandscapeRight)
+    }
+
+    /// The way it is held after turning it a quarter to the left, as Apple's
+    /// Simulator's Rotate Left does: portrait, then the home side to the right,
+    /// upside down, the home side to the left.
+    pub fn left(self) -> SimOrientation {
+        match self {
+            SimOrientation::Portrait => SimOrientation::LandscapeLeft,
+            SimOrientation::LandscapeLeft => SimOrientation::PortraitUpsideDown,
+            SimOrientation::PortraitUpsideDown => SimOrientation::LandscapeRight,
+            SimOrientation::LandscapeRight => SimOrientation::Portrait,
+        }
+    }
+
+    /// The other way round from [`Self::left`].
+    pub fn right(self) -> SimOrientation {
+        match self {
+            SimOrientation::Portrait => SimOrientation::LandscapeRight,
+            SimOrientation::LandscapeRight => SimOrientation::PortraitUpsideDown,
+            SimOrientation::PortraitUpsideDown => SimOrientation::LandscapeLeft,
+            SimOrientation::LandscapeLeft => SimOrientation::Portrait,
+        }
+    }
+}
+
+/// The text sizes iOS offers, smallest first, named as `simctl ui
+/// content_size` names them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SimTextSize {
+    ExtraSmall,
+    Small,
+    Medium,
+    /// What a new device has.
+    #[default]
+    Large,
+    ExtraLarge,
+    ExtraExtraLarge,
+    ExtraExtraExtraLarge,
+    AccessibilityMedium,
+    AccessibilityLarge,
+    AccessibilityExtraLarge,
+    AccessibilityExtraExtraLarge,
+    AccessibilityExtraExtraExtraLarge,
+}
+
+impl SimTextSize {
+    pub const ALL: [SimTextSize; 12] = [
+        SimTextSize::ExtraSmall,
+        SimTextSize::Small,
+        SimTextSize::Medium,
+        SimTextSize::Large,
+        SimTextSize::ExtraLarge,
+        SimTextSize::ExtraExtraLarge,
+        SimTextSize::ExtraExtraExtraLarge,
+        SimTextSize::AccessibilityMedium,
+        SimTextSize::AccessibilityLarge,
+        SimTextSize::AccessibilityExtraLarge,
+        SimTextSize::AccessibilityExtraExtraLarge,
+        SimTextSize::AccessibilityExtraExtraExtraLarge,
+    ];
+
+    /// `simctl ui <udid> content_size`'s name for it.
+    pub fn simctl(self) -> &'static str {
+        match self {
+            SimTextSize::ExtraSmall => "extra-small",
+            SimTextSize::Small => "small",
+            SimTextSize::Medium => "medium",
+            SimTextSize::Large => "large",
+            SimTextSize::ExtraLarge => "extra-large",
+            SimTextSize::ExtraExtraLarge => "extra-extra-large",
+            SimTextSize::ExtraExtraExtraLarge => "extra-extra-extra-large",
+            SimTextSize::AccessibilityMedium => "accessibility-medium",
+            SimTextSize::AccessibilityLarge => "accessibility-large",
+            SimTextSize::AccessibilityExtraLarge => "accessibility-extra-large",
+            SimTextSize::AccessibilityExtraExtraLarge => "accessibility-extra-extra-large",
+            SimTextSize::AccessibilityExtraExtraExtraLarge => "accessibility-extra-extra-extra-large",
+        }
+    }
+
+    /// As a menu shows it: `Extra Large`, `Accessibility XXL`.
+    pub fn label(self) -> &'static str {
+        match self {
+            SimTextSize::ExtraSmall => "Extra Small",
+            SimTextSize::Small => "Small",
+            SimTextSize::Medium => "Medium",
+            SimTextSize::Large => "Large (Default)",
+            SimTextSize::ExtraLarge => "Extra Large",
+            SimTextSize::ExtraExtraLarge => "XX Large",
+            SimTextSize::ExtraExtraExtraLarge => "XXX Large",
+            SimTextSize::AccessibilityMedium => "Accessibility Medium",
+            SimTextSize::AccessibilityLarge => "Accessibility Large",
+            SimTextSize::AccessibilityExtraLarge => "Accessibility XL",
+            SimTextSize::AccessibilityExtraExtraLarge => "Accessibility XXL",
+            SimTextSize::AccessibilityExtraExtraExtraLarge => "Accessibility XXXL",
+        }
     }
 }
 
@@ -350,6 +452,11 @@ mod tests {
                 seq: 7,
                 input: SimInput::Swipe { from: (1.0, 2.0), to: (3.0, 4.5), millis: 300 },
             }),
+            SimFrame::Client(ClientMessage::Input { seq: 8, input: SimInput::Appearance { dark: true } }),
+            SimFrame::Client(ClientMessage::Input {
+                seq: 9,
+                input: SimInput::TextSize { size: SimTextSize::AccessibilityExtraLarge },
+            }),
             SimFrame::Host(HostMessage::Hello { version: 1, status }),
             SimFrame::Host(HostMessage::Refused { seq: 7, error: "no".into() }),
             SimFrame::Picture(Picture { codec: Codec::H264, keyframe: true, millis: 12, bytes: vec![0, 0, 0, 1] }),
@@ -389,6 +496,20 @@ mod tests {
             Some(SimFrame::Client(ClientMessage::Input { seq: 1, input: SimInput::Unknown }))
         );
         assert_eq!(one(wire(CLIENT, br#"{"kind":"watch"}"#)), Some(SimFrame::Client(ClientMessage::Watch { scale: 1.0 })));
+    }
+
+    #[test]
+    fn a_text_size_goes_by_simctls_name_and_four_lefts_come_back_round() {
+        let wire = serde_json::to_string(&SimInput::TextSize { size: SimTextSize::ExtraExtraLarge }).unwrap();
+        assert_eq!(wire, r#"{"do":"text_size","size":"extra-extra-large"}"#);
+        for size in SimTextSize::ALL {
+            assert_eq!(serde_json::to_value(size).unwrap(), size.simctl(), "{size:?}");
+        }
+        for start in [SimOrientation::Portrait, SimOrientation::LandscapeLeft] {
+            assert_eq!(start.left().left().left().left(), start);
+            assert_eq!(start.left().right(), start);
+            assert_ne!(start.left().is_landscape(), start.is_landscape());
+        }
     }
 
     #[test]

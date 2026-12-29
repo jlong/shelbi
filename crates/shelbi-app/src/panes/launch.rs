@@ -559,6 +559,7 @@ pub fn spoken(content: &PaneContent, running: Option<&str>, home: &Path, state: 
     let mut parts = match content {
         PaneContent::Main => vec!["Project view".to_string()],
         PaneContent::Choosing { .. } => vec!["New pane, choose what to run".to_string()],
+        PaneContent::Simulator(sim) => vec![format!("{} simulator", sim.device)],
         PaneContent::Session(launch) => {
             let runs = running.map_or_else(|| program_label(&launch.kind), str::to_string);
             vec![runs, place_label(launch, home)]

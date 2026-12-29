@@ -300,6 +300,7 @@ pub fn client_id(cx: &App) -> String {
 /// Bootstrap reached Shelbi outside a project window (the first launch's
 /// setup): windows opened from now on reuse it instead of bootstrapping.
 pub fn share_ready(ready: Ready, cx: &mut App) {
+    shelbi_orchestrator::simulators::also_beside(&ready.cli.path);
     if cx.has_global::<Shell>() {
         cx.global_mut::<Shell>().ready = Some(ready);
     }
@@ -1344,6 +1345,7 @@ pub enum HostCall {
     SwitchProject(String),
     NewWindow,
     SwitchMachine,
+    ListSimulators,
     Pane(shelbi_app::panes::PaneCommand),
     OpenNewTab,
     Detach,
@@ -1451,6 +1453,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn new_window(&mut self) {
         self.push(HostCall::NewWindow);
+    }
+    fn list_simulators(&mut self) {
+        self.push(HostCall::ListSimulators);
     }
     fn switch_machine(&mut self) {
         self.push(HostCall::SwitchMachine);
@@ -2239,6 +2244,11 @@ pub struct ShelbiWindow {
     /// Set Up Simulators, over the whole window, with the focus to hand back
     /// when it closes. It is this computer's, so a project switch keeps it.
     sim_setup: Option<(Entity<SimSetupDialog>, Subscription, Option<FocusHandle>)>,
+    /// A simulator picked while simulators weren't set up: it opens once
+    /// Set Up Simulators saves (`app_sim_panes.rs`).
+    pub(crate) sim_waiting_setup: Option<sim_panes_host::WaitingSim>,
+    /// Simulators…' Open in Pane, for the split it asked for.
+    pub(crate) sim_waiting_split: Option<shelbi_app::panes::sim_menu::SimChoice>,
     /// New task, over the whole window, with the focus to hand back when it
     /// closes.
     new_task: Option<(Entity<NewTaskDialog>, Subscription, Option<FocusHandle>)>,
@@ -3958,6 +3968,8 @@ impl ShelbiWindow {
             pool_dialog: None,
             feedback: None,
             sim_setup: None,
+            sim_waiting_setup: None,
+            sim_waiting_split: None,
             new_task: None,
             connect: None,
             #[cfg(test)]
@@ -4396,6 +4408,8 @@ impl ShelbiWindow {
                     daemon = ready.control.daemon_version(),
                     "bootstrap ready"
                 );
+                // `shelbi-sim` comes with that `shelbi`, not with the app.
+                shelbi_orchestrator::simulators::also_beside(&ready.cli.path);
                 // Later windows (project switches) reuse it and skip bootstrap.
                 if cx.has_global::<Shell>() {
                     cx.global_mut::<Shell>().ready = Some(ready.clone());
@@ -5903,6 +5917,7 @@ impl ShelbiWindow {
                     self.open_machine_menu(true, window, cx);
                 }
             }
+            HostCall::ListSimulators => self.list_simulators(window, cx),
             // Window ▸ Panes and the palette's pane rows: the shown tab's
             // panes, as the pane chords run them.
             HostCall::Pane(command) => self.run_pane_command(command, window, cx),
@@ -6130,6 +6145,11 @@ impl ShelbiWindow {
                     if let Route::Settings(view) = &this.route {
                         view.update(cx, |v, cx| v.look_for_sims(cx));
                     }
+                }
+                // What was picked before setup carries on, or is let go.
+                let waiting = this.sim_waiting_setup.take();
+                if let Some(waiting) = waiting.filter(|_| saved.is_some()) {
+                    this.sim_setup_done(waiting, window, cx);
                 }
                 cx.notify();
             }
@@ -9303,6 +9323,9 @@ impl ShelbiWindow {
                 self.flash("Copied the error log.", cx);
             }
             OverlayEvent::LoadPane(kind) => self.load_pane(kind, window, cx),
+            OverlayEvent::OpenSimulator(choice) => self.open_simulator(choice, window, cx),
+            OverlayEvent::StopSimulator(id) => self.stop_simulator(id, window, cx),
+            OverlayEvent::SimTextSize { id, size } => self.sim_text_size(&id, size, window, cx),
         }
         cx.notify();
     }
@@ -12114,6 +12137,9 @@ mod rename_host;
 
 #[path = "app_panes.rs"]
 mod panes_host;
+
+#[path = "app_sim_panes.rs"]
+pub(crate) mod sim_panes_host;
 
 #[path = "app_far_shells.rs"]
 mod far_shells;

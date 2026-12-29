@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::{ask, started, Client, Machine};
 use shelbi_orchestrator::simulators as sims;
-use shelbi_proto::sim::{ClientMessage, SimFrame, SimInput, SimOrientation, SimPhase, TouchPhase};
+use shelbi_proto::sim::{ClientMessage, SimFrame, SimInput, SimOrientation, SimPhase, SimTextSize, TouchPhase};
 
 fn touch(phase: TouchPhase, x: f64, y: f64) -> SimInput {
     SimInput::Touch { phase, x, y }
@@ -255,6 +255,11 @@ fn a_machine_that_cant_do_video_says_so_and_still_shows_the_screen() {
         _ => None,
     });
     assert!(image.seq == 4 && image.png.starts_with(b"\x89PNG"));
+
+    // Its settings need no touch.
+    client.input(SimInput::Appearance { dark: true }).unwrap();
+    client.input(SimInput::TextSize { size: SimTextSize::ExtraLarge }).unwrap();
+    assert_eq!(m.done("ui"), ["ui A Appearance { dark: true }", "ui A TextSize(ExtraLarge)"]);
 }
 
 #[test]

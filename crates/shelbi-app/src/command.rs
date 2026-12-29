@@ -40,6 +40,9 @@ const SWITCH_SESSION: &str = "action:switch-session:";
 /// The id of Switch Machine…, which opens the machine switcher.
 pub const SWITCH_MACHINE: &str = "action:switch-machine";
 
+/// The id of Simulators…, which lists this machine's simulators.
+pub const SIMULATORS: &str = "action:simulators";
+
 /// What a command does, with its typed arguments inline. The project a
 /// command acts on is contextual (the client's current project) and is
 /// supplied to [`Command::effect`] rather than stored per command, except
@@ -92,6 +95,9 @@ pub enum CommandKind {
     /// ([`CommandModel::switch_machine`]): the TUI is one machine per
     /// terminal, so it never lists it.
     SwitchMachine,
+    /// List the simulators Shelbi runs on this machine, with their state, to
+    /// open one in a pane (the desktop) or stop it (both).
+    ListSimulators,
     /// Open this remote window's project in its terminal view: the far
     /// machine's TUI over `ssh -t`, the window a host on another version
     /// opens. Offered only in a native remote window
@@ -294,6 +300,7 @@ impl CommandKind {
             CommandKind::ShowLaunchScreen => Effect::ShowLaunchScreen,
             CommandKind::NewWindow => Effect::NewWindow { project: p() },
             CommandKind::SwitchMachine => Effect::SwitchMachine,
+            CommandKind::ListSimulators => Effect::ListSimulators,
             CommandKind::OpenTerminalView => Effect::OpenTerminalView { project: p() },
             CommandKind::OpenShell { place } => Effect::OpenShell {
                 project: p(),
@@ -978,6 +985,19 @@ impl CommandRegistry {
             });
         }
 
+        // The machine's simulators (hidden until query): no project needed,
+        // they are the machine's.
+        out.push(Command {
+            id: SIMULATORS.to_string(),
+            title: "Simulators\u{2026}".to_string(),
+            kind: CommandKind::ListSimulators,
+            entry_kind: EntryKind::Action,
+            decoration: None,
+            subtitle: Some("The simulators running on this machine: open or stop one".to_string()),
+            shortcut: None,
+            hidden_until_query: true,
+        });
+
         // The split-pane commands, while the client shows a tab that can
         // split: each listed by its own rule (a split while another pane
         // fits, Close Pane over a session pane, the rest with two panes).
@@ -1270,6 +1290,7 @@ impl CommandKind {
             "action:launch-screen" => Some(CommandKind::ShowLaunchScreen),
             "action:new-window" => Some(CommandKind::NewWindow),
             SWITCH_MACHINE => Some(CommandKind::SwitchMachine),
+            SIMULATORS => Some(CommandKind::ListSimulators),
             "action:open-terminal-view" => Some(CommandKind::OpenTerminalView),
             "action:open-shell" => Some(CommandKind::OpenShell {
                 place: ShellPlace::Home,

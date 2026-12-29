@@ -20,6 +20,7 @@
 use shelbi_state::keymap::{Key, KeyChord, Mods, PaletteAction};
 
 use super::{is_bare, typed_char};
+use crate::panes::sim_menu::SimChoice;
 use crate::panes::LaunchKind;
 
 /// What a menu row does when it is picked. The palette hands it to the host
@@ -29,6 +30,13 @@ use crate::panes::LaunchKind;
 pub enum MenuAction {
     /// Load the pane the load menu was opened for with this.
     LoadPane(LaunchKind),
+    /// Show a simulator in the pane the load menu was opened for, starting
+    /// one first when it is a device's row.
+    OpenSimulator(SimChoice),
+    /// Stop simulator `id` (Simulators…' Stop).
+    StopSimulator(String),
+    /// Set simulator `id`'s text size (its pane's Text Size…).
+    SimTextSize { id: String, size: shelbi_proto::sim::SimTextSize },
 }
 
 /// What Esc at a menu's top level (or a click outside the palette) does,

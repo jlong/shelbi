@@ -74,6 +74,7 @@
 pub mod about;
 pub mod add_project;
 pub mod activity;
+pub mod sim_view;
 pub mod activity_labels;
 mod activity_list;
 pub mod activity_reader;

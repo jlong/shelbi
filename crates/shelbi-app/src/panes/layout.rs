@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::solve::{Metrics, Rect, Unit};
-use super::{PaneCommand, PaneContent, PaneId, PaneLaunch, PaneModel, MAX_PANES};
+use super::{PaneCommand, PaneContent, PaneId, PaneLaunch, PaneModel, SimPane, MAX_PANES};
 
 /// Which way a split lays its children out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -903,6 +903,18 @@ impl Layout {
             return Err(LoadRefused::NotChoosing);
         }
         *content = PaneContent::Session(launch);
+        Ok(())
+    }
+
+    /// Show simulator `sim` in pane `id`: one still choosing (the load menu's
+    /// Simulator › answer), or one showing a simulator already (another
+    /// started in place of one that ended).
+    pub fn show_simulator(&mut self, id: &PaneId, sim: SimPane) -> Result<(), LoadRefused> {
+        let content = self.panes.get_mut(id).ok_or(LoadRefused::Unknown)?;
+        if !matches!(content, PaneContent::Choosing { .. } | PaneContent::Simulator(_)) {
+            return Err(LoadRefused::NotChoosing);
+        }
+        *content = PaneContent::Simulator(sim);
         Ok(())
     }
 
