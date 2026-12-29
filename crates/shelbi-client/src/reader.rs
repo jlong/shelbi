@@ -86,6 +86,10 @@ pub enum SessionEvent {
         /// New height in rows.
         rows: u16,
     },
+    /// Pushed event: the program the session's shell has in front, `None` when
+    /// the shell itself is. Sent on attach and on every change, by a session
+    /// that has the `event-foreground` capability.
+    Foreground(Option<shelbi_proto::ForegroundProgram>),
     /// The child exited; the stream is finished and the reader thread ends.
     Exited(shelbi_proto::Exited),
 }
@@ -203,6 +207,11 @@ fn route(
                 })
                 .is_err()
             {
+                return Break(());
+            }
+        }
+        AnyFrame::Ext(ExtFrame::EventForeground(f)) => {
+            if events.send(SessionEvent::Foreground(f.program)).is_err() {
                 return Break(());
             }
         }

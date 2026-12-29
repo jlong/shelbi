@@ -825,6 +825,182 @@ fn a_renamed_shell_tab_keeps_its_name_through_titles_and_a_relaunch(cx: &mut Tes
     assert_eq!(label(cx, h, &back), "dev 1");
 }
 
+/// What shell pane `pane`'s header says, and the shown shell tab's mark and
+/// label: each an icon's name or a glyph, and a title.
+type Said = (String, String);
+
+fn says(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str, pane: &PaneId) -> (Said, Said) {
+    draw(cx, h);
+    read(cx, h, |w, cx| {
+        let (icon, name) = w.panes[&PaneHome::shell(id)].header_says(pane, cx);
+        let tab = w.tab_props(cx).into_iter().find(|t| t.name == id).unwrap();
+        assert!(tab.shell);
+        let mark = tab.program.map_or("command-line".to_string(), |glyph| glyph.to_string());
+        ((icon.unwrap(), name), (mark, tab.label.to_string()))
+    })
+}
+
+fn said(icon: &str, title: &str) -> Said {
+    (icon.to_string(), title.to_string())
+}
+
+const VIM: &str = "\u{e62b}";
+const GIT: &str = "\u{e702}";
+const SHELL: &str = "command-line";
+
+fn window_title(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Option<String> {
+    draw(cx, h);
+    vcx(cx, h).window_title()
+}
+
+/// The program in front of a shell (`shell-app-titles`): its name and mark
+/// lead its pane's header and its tab, and go when the shell is back.
+#[gpui::test]
+fn a_shells_program_titles_its_pane_and_its_tab(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let pane = shells.last_pane();
+    let idle = (said(SHELL, "Shell"), said(SHELL, "zsh"));
+    assert_eq!(says(cx, h, &id, &pane), idle);
+    assert_eq!(window_title(cx, h).as_deref(), Some("zsh"));
+
+    shells.panes.runs(&pane, Some("vim"));
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &pane), (said(VIM, "Vim"), said(VIM, "Vim")));
+    assert_eq!(window_title(cx, h).as_deref(), Some("Vim"));
+    // Drawn in both, each in the box the terminal's mark has.
+    for side in [20.0, 16.0] {
+        let mark = bounds_in(cx, h, leak(format!("program-icon-e62b-{side}"))).expect("its mark");
+        assert_eq!(mark.size, gpui::size(px(side), px(side)));
+    }
+
+    // One with no mark of its own, then one nothing knows.
+    for name in ["ls", "MyTool"] {
+        shells.panes.runs(&pane, Some(name));
+        cx.run_until_parked();
+        assert_eq!(says(cx, h, &id, &pane), (said(SHELL, name), said(SHELL, name)));
+    }
+    shells.panes.runs(&pane, None);
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &pane), idle);
+    assert_eq!(window_title(cx, h).as_deref(), Some("zsh"));
+}
+
+#[gpui::test]
+fn a_split_shell_tab_is_titled_by_its_focused_pane(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let first = shells.last_pane();
+    let second = split_shell(cx, h);
+    shells.panes.runs(&first, Some("vim"));
+    shells.panes.runs(&second, Some("git"));
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &second), (said(GIT, "Git"), said(GIT, "Git")), "the new pane has the focus");
+    focus(cx, h, &first);
+    assert_eq!(says(cx, h, &id, &first), (said(VIM, "Vim"), said(VIM, "Vim")));
+    assert_eq!(says(cx, h, &id, &second).0, said(GIT, "Git"), "the other pane says its own");
+    assert_eq!(window_title(cx, h).as_deref(), Some("Vim"));
+
+    // The other's program ends: only its own header changes. Then this one's.
+    shells.panes.runs(&second, None);
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &second), (said(SHELL, "Shell"), said(VIM, "Vim")));
+    focus(cx, h, &second);
+    assert_eq!(says(cx, h, &id, &first), (said(VIM, "Vim"), said(SHELL, "zsh")), "an idle shell's tab says zsh");
+}
+
+/// It is titled behind another tab too, and a connection that goes takes the
+/// program with it.
+#[gpui::test]
+fn a_shell_tab_behind_another_is_titled_too(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let pane = shells.last_pane();
+    update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
+    cx.run_until_parked();
+    assert!(!read(cx, h, |w, _| w.on_shell_tab()));
+    let project = window_title(cx, h);
+    assert_ne!(project.as_deref(), Some("zsh"));
+    shells.panes.runs(&pane, Some("vim"));
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &pane).1, said(VIM, "Vim"));
+    assert_eq!(window_title(cx, h), project, "the window is its project's");
+    shells.panes.exit(&pane, Some(1), None);
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &pane).1, said(SHELL, "zsh"));
+}
+
+#[gpui::test]
+fn a_shell_tab_the_user_named_keeps_its_name_and_has_its_programs_mark(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let pane = shells.last_pane();
+    double_click(cx, h, leak(format!("tab-{id}")));
+    keys(cx, h, "d e v enter");
+    shells.panes.runs(&pane, Some("vim"));
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &pane), (said(VIM, "Vim"), said(VIM, "dev")));
+
+    // After a relaunch the name is still the user's.
+    let mut state = read(cx, h, |w, _| w.window_state.clone());
+    update(cx, h, |_, window, _| window.remove_window());
+    state.tabs = vec![ProjectKey::local("alpha"), ProjectKey::local("beta")];
+    let h = cx.update(|cx| {
+        open_window("alpha", 0, state, None, cx);
+        cx.global::<Shell>().windows.last().unwrap().handle
+    });
+    draw(cx, h);
+    draw(cx, h);
+    let back = shell_tab(cx, h);
+    shells.panes.runs(&pane, Some("git"));
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &back, &pane), (said(GIT, "Git"), said(GIT, "dev")));
+}
+
+/// A program that starts or ends while the name is in its field isn't the
+/// user's edit: left as it was, the tab keeps following its programs.
+#[gpui::test]
+fn a_program_starting_under_the_name_field_renames_nothing(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let pane = shells.last_pane();
+    double_click(cx, h, leak(format!("tab-{id}")));
+    assert_eq!(editing(cx, h), Some("zsh".into()));
+    shells.panes.runs(&pane, Some("vim"));
+    cx.run_until_parked();
+    keys(cx, h, "enter");
+    assert_eq!(says(cx, h, &id, &pane).1, said(VIM, "Vim"));
+    shells.panes.runs(&pane, None);
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &pane).1, said(SHELL, "zsh"));
+}
+
+/// A tab focused on something other than a shell says what that pane's header
+/// does.
+#[gpui::test]
+fn a_shell_tab_focused_on_an_editor_says_so(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let first = shells.last_pane();
+    split_shell_with(cx, h, PaneCommand::SplitRight);
+    vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::pane_spec(PaneCommand::SplitDown));
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(label(cx, h, &id), "zsh", "a pane that is choosing");
+    update(cx, h, |w, window, cx| {
+        w.apply_overlay_event(crate::views::overlay::OverlayEvent::LoadPane(LaunchKind::Editor), window, cx)
+    });
+    draw(cx, h);
+    let editor = shells.last_pane();
+    assert_eq!(says(cx, h, &id, &editor).1, said(SHELL, "Editor"));
+    // An editor's program isn't a shell's to name.
+    shells.panes.runs(&editor, Some("less"));
+    cx.run_until_parked();
+    assert_eq!(says(cx, h, &id, &editor), (said("pencil-square", "Editor"), said(SHELL, "Editor")));
+    focus(cx, h, &first);
+    assert_eq!(label(cx, h, &id), "zsh");
+}
+
 #[gpui::test]
 fn a_shell_that_exits_while_its_renamed_takes_the_field_with_it(cx: &mut TestAppContext) {
     let (f, shells) = setup(cx);

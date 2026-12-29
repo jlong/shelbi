@@ -39,6 +39,7 @@ use gpui::{
 };
 use shelbi_app::orchestrator_switch::agent_title;
 use shelbi_app::panes::launch::{describe, program_label, spoken, SpokenState};
+use shelbi_app::panes::program::Program;
 use shelbi_app::panes::{Axis, LaunchKind, PaneContent, PaneId, PaneModel, Rect};
 use shelbi_app::view::SidebarModel;
 
@@ -48,6 +49,7 @@ use super::set::PaneSet;
 use super::{PaneHome, CANT_ATTACH_TEXT, CHOOSING_TEXT, NEW_PANE, REATTACHING_TEXT};
 use crate::app::{job_pills, ShelbiWindow};
 use crate::assets::icons;
+use crate::elements::pane_icon::PaneIcon;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::card::{self, Rounded};
 use crate::theme::motion::{self, SharedTrack};
@@ -308,7 +310,9 @@ fn pane_content(
         zoomed: set.layout.zoomed() == Some(id),
         ended: set.sessions.get(id).is_some_and(|s| s.ended.is_some()),
     };
-    let label = SharedString::from(set.layout.pane(id).map(|c| spoken(c, &home, state)).unwrap_or_default());
+    let program = set.program(id, cx);
+    let running = program.as_ref().map(|p| p.name.as_str());
+    let label = SharedString::from(set.layout.pane(id).map(|c| spoken(c, running, &home, state)).unwrap_or_default());
     let frame = |name: &str| {
         let selector = format!("{name}-{key}");
         div()
@@ -377,7 +381,7 @@ fn pane_content(
                 .into_any_element()
         }
         Some(PaneContent::Session(launch)) => {
-            let header = session_header(&launch.kind).render(theme, cx);
+            let header = session_header(&launch.kind, program).render(theme, cx);
             let Some(session) = set.sessions.get(id) else {
                 // A restored pane whose session is being looked for.
                 let looking = set.restoring.contains(id);
@@ -479,14 +483,26 @@ fn pane_content(
     }
 }
 
-/// A session pane's header: a shell's icon and name; an editor's the same way;
-/// an agent, whose provider nothing here switches, as a plain heading.
-fn session_header(kind: &LaunchKind) -> PaneHeader {
+/// A session pane's header: a shell's icon and name, or those of the `program`
+/// in front of it; an editor's icon and name; an agent, whose provider nothing
+/// here switches, as a plain heading.
+pub(super) fn session_header(kind: &LaunchKind, program: Option<Program>) -> PaneHeader {
+    match (kind, program) {
+        (LaunchKind::Shell | LaunchKind::WorkspaceShell(_), Some(program)) => {
+            PaneHeader::new(PaneIcon::of(program.glyph, icons::COMMAND_LINE), program.name)
+        }
+        (LaunchKind::Shell | LaunchKind::WorkspaceShell(_), None) => PaneHeader::new(icons::COMMAND_LINE, session_name(kind)),
+        (LaunchKind::Editor, _) => PaneHeader::new(icons::PENCIL_SQUARE, session_name(kind)),
+        (LaunchKind::Runner(_) | LaunchKind::Agent(_), _) => PaneHeader::plain(session_name(kind)),
+    }
+}
+
+/// What the header of a session pane running `kind` calls it, with no program
+/// in front of a shell.
+pub fn session_name(kind: &LaunchKind) -> String {
     match kind {
-        LaunchKind::Shell | LaunchKind::WorkspaceShell(_) => PaneHeader::new(icons::COMMAND_LINE, program_label(kind)),
-        LaunchKind::Editor => PaneHeader::new(icons::PENCIL_SQUARE, program_label(kind)),
-        LaunchKind::Runner(_) => PaneHeader::plain(program_label(kind)),
-        LaunchKind::Agent(agent) => PaneHeader::plain(agent_title(agent)),
+        LaunchKind::Agent(agent) => agent_title(agent).to_string(),
+        _ => program_label(kind),
     }
 }
 

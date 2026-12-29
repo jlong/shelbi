@@ -1938,6 +1938,8 @@ pub struct ShelbiWindow {
     /// The shell tab selected (`desktop-open-shell`), by tab id: its
     /// terminal shows, no project ([`Self::chooser`] is set too).
     shell: Option<String>,
+    /// What the window is titled for its shell tab, and which that is.
+    shell_title: Option<(String, String)>,
     /// The window's shell tabs, by tab id: what each one's tab says. Their
     /// panes are in [`Self::panes`], attached while the tab is open.
     shells: HashMap<String, ShellTab>,
@@ -3827,6 +3829,7 @@ impl ShelbiWindow {
             new_tab: None,
             _new_tab_shell: None,
             shell: None,
+            shell_title: None,
             shells: HashMap::new(),
             far_ends: crate::panes::far_ends::of(cx),
             panes: HashMap::new(),
@@ -4944,9 +4947,9 @@ impl ShelbiWindow {
     /// session stays attached whichever tab shows.
     fn show_shell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_menu.close((self.clock)());
-        let Some(label) = self.shells.get(id).map(|tab| tab.label().to_string()) else {
+        if !self.shells.contains_key(id) {
             return;
-        };
+        }
         if !self.chooser {
             self.remember_view_state(cx);
             self.teardown_project(window, cx);
@@ -4964,7 +4967,7 @@ impl ShelbiWindow {
         // The keyboard goes to its focused pane.
         self.client.focus_main();
         self.focus_main_view(window, cx);
-        window.set_window_title(&label);
+        self.title_shell_tab(window, cx);
         // A remote's that waits for its machine: connected now unless it is
         // on its way (its machine screen shows meanwhile).
         if let Some(host) = self.waiting_shell_host().map(str::to_string) {
@@ -6430,8 +6433,13 @@ impl ShelbiWindow {
                 cx.notify();
             }
             // Only a close-on-exit pane (the user shell) ends; the chat
-            // restarts instead. A split pane's end and bell are its own.
-            ChatEvent::Ended | ChatEvent::PaneEnded(_) | ChatEvent::PaneFailed(_) | ChatEvent::Bell => {}
+            // restarts instead. A split pane's end, bell and program are its
+            // own.
+            ChatEvent::Ended
+            | ChatEvent::PaneEnded(_)
+            | ChatEvent::PaneFailed(_)
+            | ChatEvent::Bell
+            | ChatEvent::Program => {}
         });
         self._view_subscriptions.push(sub);
         self.chat = Some(chat.clone());
@@ -7811,9 +7819,45 @@ impl ShelbiWindow {
         if id == NEW_TAB {
             tab_bar::NEW_TAB_LABEL.to_string()
         } else if let Some(shell) = self.shells.get(id) {
-            shell.label().to_string()
+            self.shell_face(id, shell, cx).0
         } else {
             self.project_label(id, cx)
+        }
+    }
+
+    /// What shell tab `id` says, and the mark of the program it leads with
+    /// (`None`: the terminal's): the focused pane's, as its header has them.
+    /// With its shell at the prompt, or no pane yet, the tab's own name. A
+    /// name the user gave the tab stays, whatever runs in it.
+    fn shell_face(&self, id: &str, tab: &ShellTab, cx: &App) -> (String, Option<char>) {
+        let own = || tab.label().to_string();
+        let Some(set) = self.panes.get(&crate::panes::PaneHome::shell(id)) else {
+            return (own(), None);
+        };
+        let focused = set.layout.focused();
+        let program = set.program(focused, cx);
+        let glyph = program.as_ref().and_then(|p| p.glyph);
+        let name = match (program, set.layout.pane(focused)) {
+            _ if tab.is_named() => own(),
+            (Some(program), _) => program.name,
+            (None, Some(shelbi_app::panes::PaneContent::Session(launch))) if !launch.kind.is_shell() => {
+                crate::panes::render::session_name(&launch.kind)
+            }
+            _ => own(),
+        };
+        (name, glyph)
+    }
+
+    /// Title the window after its shell tab, when that shows and says
+    /// something new.
+    fn title_shell_tab(&mut self, window: &mut Window, cx: &App) {
+        let shown = self.shell.clone().filter(|_| self.on_shell_tab());
+        let title = shown.map(|id| (self.tab_label(&id, cx), id));
+        if title != self.shell_title {
+            if let Some((label, _)) = &title {
+                window.set_window_title(label);
+            }
+            self.shell_title = title;
         }
     }
 
@@ -7850,6 +7894,7 @@ impl ShelbiWindow {
                         cx,
                     ),
                     shell: is_shell_tab(id),
+                    program: self.shells.get(id).and_then(|tab| self.shell_face(id, tab, cx).1),
                 }
             })
             .collect()
@@ -10864,6 +10909,7 @@ impl ShelbiWindow {
         #[cfg(feature = "visual-check")]
         let render_start = Instant::now();
         let theme = *theme;
+        self.title_shell_tab(window, cx);
         // The selected tab's host changed: its views stay closed (only
         // Reopen shows), so nothing below builds or attaches one.
         let host_changed = !self.chooser && self.remote_changed(cx).is_some();
@@ -11702,6 +11748,12 @@ impl ShelbiWindow {
     pub(crate) fn offscreen_close_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_new_tab(false, window, cx);
         cx.notify();
+    }
+
+    /// The shown tab's focused shell runs `name` (the `shell-program` scenes).
+    pub(crate) fn offscreen_run_in_focused_pane(&mut self, name: &str, cx: &mut Context<Self>) {
+        let set = self.shown_panes().expect("a tab of panes");
+        set.sessions[set.layout.focused()].view.clone().update(cx, |v, cx| v.stage_program(name, cx));
     }
 
     /// A remote's shell tab as it is once open (the `remote-shell` scenes):

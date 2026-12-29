@@ -131,7 +131,8 @@ impl TerminalPane {
                 self.view.resize(self.session_size);
                 true
             }
-            SessionEvent::Title(_) => false,
+            // A pane here has no title to show it in.
+            SessionEvent::Title(_) | SessionEvent::Foreground(_) => false,
             SessionEvent::Bell => {
                 self.bell = true;
                 false

@@ -61,6 +61,8 @@ pub enum ExtType {
     CwdData = 0x8d,
     /// [`ClientColors`] — the client's default colors, now.
     Colors = 0x8e,
+    /// [`EventForeground`] — pushed: another program is in the foreground.
+    EventForeground = 0x8f,
 }
 
 impl ExtType {
@@ -82,6 +84,7 @@ impl ExtType {
             0x8c => Self::Cwd,
             0x8d => Self::CwdData,
             0x8e => Self::Colors,
+            0x8f => Self::EventForeground,
             _ => return None,
         })
     }
@@ -181,6 +184,29 @@ pub struct EventResized {
     pub rows: u16,
 }
 
+/// The program that leads the terminal's foreground process group, as the
+/// machine the session runs on names it. Names only: no path, no arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundProgram {
+    /// The name it was run by (`vi`), or its executable's when it was run by
+    /// none that reads as one.
+    pub name: String,
+    /// Its executable file's own name when that is another (`vim`, for a `vi`
+    /// that is a link to it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+}
+
+/// Pushed event: the program the session's shell has in the foreground. Sent
+/// to a client as it attaches, then whenever it changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventForeground {
+    /// `None` while the session's own child is in front (a shell at its
+    /// prompt), and when the session can't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ForegroundProgram>,
+}
+
 /// Attach replay / backpressure recovery. Sent on `attach` (the initial
 /// replay) and when a client falls too far behind (its queued output is dropped
 /// and it is refreshed). Carries a **regenerated escape-sequence byte stream**
@@ -269,6 +295,8 @@ pub enum ExtFrame {
     /// now on. Sent only to a session that announced
     /// [`COLORS`](crate::capability::COLORS).
     Colors(ClientColors),
+    /// Pushed foreground-program event.
+    EventForeground(EventForeground),
 }
 
 impl ExtFrame {
@@ -290,6 +318,7 @@ impl ExtFrame {
             ExtFrame::Cwd(_) => ExtType::Cwd,
             ExtFrame::CwdData(_) => ExtType::CwdData,
             ExtFrame::Colors(_) => ExtType::Colors,
+            ExtFrame::EventForeground(_) => ExtType::EventForeground,
         }
     }
 
@@ -305,6 +334,7 @@ impl ExtFrame {
             ExtFrame::Cwd(m) => serde_json::to_vec(m)?,
             ExtFrame::CwdData(m) => serde_json::to_vec(m)?,
             ExtFrame::Colors(m) => serde_json::to_vec(m)?,
+            ExtFrame::EventForeground(m) => serde_json::to_vec(m)?,
             // Binary, not JSON: `[seq: u64 BE][replay bytes]` (see [`Resync`]).
             ExtFrame::Resync(m) => {
                 let mut buf = Vec::with_capacity(8 + m.replay.len());
@@ -383,6 +413,7 @@ impl ExtFrame {
             ExtType::Cwd => ExtFrame::Cwd(serde_json::from_slice(payload)?),
             ExtType::CwdData => ExtFrame::CwdData(serde_json::from_slice(payload)?),
             ExtType::Colors => ExtFrame::Colors(serde_json::from_slice(payload)?),
+            ExtType::EventForeground => ExtFrame::EventForeground(serde_json::from_slice(payload)?),
         };
         Ok((frame, total))
     }
@@ -503,6 +534,13 @@ mod tests {
             foreground: crate::Rgb { r: 2, g: 3, b: 3 },
             background: crate::Rgb { r: 255, g: 255, b: 255 },
         }));
+        roundtrip(ExtFrame::EventForeground(EventForeground::default()));
+        roundtrip(ExtFrame::EventForeground(EventForeground {
+            program: Some(ForegroundProgram {
+                name: "vi".into(),
+                executable: Some("vim".into()),
+            }),
+        }));
     }
 
     /// A newer session may answer with a source this client has never heard
@@ -547,12 +585,12 @@ mod tests {
 
     #[test]
     fn ext_type_bytes_are_all_in_the_capability_range() {
-        for b in 0x80u8..=0x8e {
+        for b in 0x80u8..=0x8f {
             let ty = ExtType::from_u8(b).unwrap();
             assert_eq!(ty as u8, b);
             assert!(ty as u8 >= FrameType::CAPABILITY_BASE);
         }
-        assert!(ExtType::from_u8(0x8f).is_none());
+        assert!(ExtType::from_u8(0x90).is_none());
     }
 
     #[test]

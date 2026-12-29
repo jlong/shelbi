@@ -47,7 +47,8 @@ use shelbi_state::keymap::KeyChord;
 use super::drag::Grip;
 use super::PaneHome;
 use crate::app::ShelbiWindow;
-use crate::assets::{heroicon, icons, Icon};
+use crate::assets::{heroicon, icons, Icon, ICON_SIZE};
+use crate::elements::pane_icon::PaneIcon;
 use crate::elements::placed::placed;
 use crate::theme::card;
 use crate::theme::style::{self, Anchor, Type, Typography};
@@ -456,7 +457,7 @@ enum Title {
 }
 
 impl PaneHeader {
-    fn titled(icon: Option<Icon>, name: impl Into<SharedString>, title: Title) -> Self {
+    fn titled(icon: Option<PaneIcon>, name: impl Into<SharedString>, title: Title) -> Self {
         PaneHeader {
             grip: Grip { icon, name: name.into() },
             title,
@@ -470,8 +471,8 @@ impl PaneHeader {
     }
 
     /// `icon`, then `name`.
-    pub fn new(icon: Icon, name: impl Into<SharedString>) -> Self {
-        Self::titled(Some(icon), name, Title::Name)
+    pub fn new(icon: impl Into<PaneIcon>, name: impl Into<SharedString>) -> Self {
+        Self::titled(Some(icon.into()), name, Title::Name)
     }
 
     /// `view`'s icon and name, as the sidebar has them.
@@ -487,12 +488,18 @@ impl PaneHeader {
     /// `icon`, then `title` as the page draws it, `name` in short. It should
     /// [`gives_way_first`].
     pub fn drawn(icon: Icon, name: impl Into<SharedString>, title: impl IntoElement) -> Self {
-        Self::titled(Some(icon), name, Title::Drawn(title.into_any_element()))
+        Self::titled(Some(icon.into()), name, Title::Drawn(title.into_any_element()))
     }
 
     /// `button` where the icon and the name go, saying `name`.
     pub fn button(name: impl Into<SharedString>, button: impl IntoElement) -> Self {
         Self::titled(None, name, Title::Button(button.into_any_element()))
+    }
+
+    /// Its icon and name.
+    #[cfg(test)]
+    pub fn says(&self) -> (Option<String>, String) {
+        self.grip.says()
     }
 
     fn control(&self, el: impl IntoElement) -> AnyElement {
@@ -571,7 +578,7 @@ impl PaneHeader {
         let more = render_more(frame.as_ref(), &region, self.items, self.anchors, theme);
         let more = Control { child: more.into_any_element(), all: self.controls.clone() };
         let pad = if matches!(self.title, Title::Button(_)) { PAD_LEFT_BUTTON } else { PAD_LEFT };
-        let icon = self.grip.icon.map(|icon| heroicon(icon).flex_none().text_color(theme.icon));
+        let icon = self.grip.icon.map(|icon| icon.draw(ICON_SIZE, theme.icon));
         let title = match self.title {
             Title::Name => gives_way_first(div())
                 .debug_selector({

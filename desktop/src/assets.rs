@@ -72,6 +72,9 @@
 //! section chevron), under `assets/icons/glyphs/`: drawn at Figma's 12pt
 //! with [`glyph`], since [`heroicon`] draws only at 20pt and 14pt.
 //!
+//! The marks of the programs shells run ([`program_mark`]) are cut from the
+//! bundled symbols font (`elements::pane_icon`), not vendored as files.
+//!
 //! The last is the **checkbox mark** ([`check_mark`]): Settings' checked
 //! box draws the Figma file's `Icon / check` (node 2169:675), the Heroicons
 //! check at 12pt with a 1.5pt stroke, vendored as Figma exports it under
@@ -80,6 +83,8 @@
 use std::borrow::Cow;
 
 use gpui::{px, svg, AssetSource, Pixels, Result, SharedString, Styled, Svg};
+
+use crate::elements::pane_icon;
 
 /// The width and height an icon renders at, unless it is a small one.
 pub const ICON_SIZE: Pixels = px(20.0);
@@ -132,6 +137,12 @@ impl Icon {
 /// Shelbi's views draw an icon.
 pub fn heroicon(icon: Icon) -> Svg {
     svg().path(icon.path()).size(icon.size).flex_none()
+}
+
+/// The mark of a program a shell runs, `glyph` of the bundled symbols font
+/// (`elements::pane_icon`), in a box `side` wide and high.
+pub fn program_mark(glyph: char, side: Pixels) -> Svg {
+    svg().path(pane_icon::mark_path(glyph)).size(side).flex_none()
 }
 
 /// The width and height a status glyph renders at.
@@ -645,7 +656,7 @@ const GEIST_MONO: &[&[u8]] = &[
 /// terminal's fallback for the private-use icons prompts and agents print,
 /// which no system font covers. CJK and emoji fall back through the system
 /// (CoreText's cascade).
-const NERD_SYMBOLS: &[u8] = include_bytes!(concat!(
+pub const NERD_SYMBOLS: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf"
 ));
@@ -751,7 +762,8 @@ mod coretext {
     }
 }
 
-/// The app's asset source: the Heroicons first, then gpui-kit's assets.
+/// The app's asset source: the Heroicons first, then the marks of the programs
+/// shells run (`elements::pane_icon`), then gpui-kit's assets.
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -764,6 +776,9 @@ impl AssetSource for Assets {
             .find(|(p, _)| *p == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        if let Some(mark) = pane_icon::mark_svg(path) {
+            return Ok(Some(Cow::Owned(mark.into_bytes())));
         }
         gpui_kit::assets::Assets.load(path)
     }
