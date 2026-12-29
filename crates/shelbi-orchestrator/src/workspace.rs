@@ -238,10 +238,109 @@ pub fn legacy_workspace_ready_marker(machine: &Machine, workspace: &WorkspaceSpe
         .join("shelbi-ready")
 }
 
+thread_local! {
+    /// What this thread's [`look_for_markers`] found, while its guard lives.
+    static MARKER_LOOK: std::cell::RefCell<Option<MarkerLook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Which of a remote workspace's markers exist, from one `ssh`.
+struct MarkerLook {
+    host: Host,
+    looked: Vec<PathBuf>,
+    present: std::collections::HashSet<PathBuf>,
+}
+
+impl MarkerLook {
+    /// `marker` was looked for on `host` and isn't there, so reading it
+    /// would only fail.
+    fn says_absent(&self, host: &Host, marker: &Path) -> bool {
+        self.host == *host && self.looked.iter().any(|m| m == marker) && !self.present.contains(marker)
+    }
+}
+
+/// While it lives, the markers its [`look_for_markers`] found missing read as
+/// missing on this thread without an `ssh` each.
+pub(crate) struct MarkerLookGuard(());
+
+impl Drop for MarkerLookGuard {
+    fn drop(&mut self) {
+        MARKER_LOOK.with(|look| look.borrow_mut().take());
+    }
+}
+
+/// Look for all of a remote workspace's `markers` with one `ssh`, so the
+/// reads that follow on this thread (while the guard lives) start a `cat` only
+/// for those that exist. The poller reads four on every tick (the ready and
+/// transition markers, each at its current and legacy path), and most ticks
+/// find none. A machine SSH can't reach has none to give this tick. `None`
+/// (and every read goes over `ssh` as before) for a local host, which reads
+/// them off disk, and when the look fails some other way.
+pub(crate) fn look_for_markers(host: &Host, markers: &[PathBuf]) -> Option<MarkerLookGuard> {
+    const LOOK: &str = r#"for f in "$@"; do if [ -e "$f" ]; then printf '%s\n' "$f"; fi; done"#;
+    if host.is_local() || markers.is_empty() {
+        return None;
+    }
+    let texts: Vec<String> = markers.iter().map(|m| m.to_string_lossy().into_owned()).collect();
+    // A name the answer's lines can't carry, or one that isn't a name, is
+    // read as before.
+    if texts.iter().zip(markers).any(|(t, m)| t.contains('\n') || Path::new(t) != m.as_path()) {
+        return None;
+    }
+    let present = if crate::remote_session::ssh_reaches(host) {
+        let mut argv = vec!["sh", "-c", LOOK, "sh"];
+        argv.extend(texts.iter().map(String::as_str));
+        let out = shelbi_ssh::run(host, argv).ok()?;
+        match out.status.code() {
+            Some(0) => String::from_utf8_lossy(&out.stdout).lines().map(PathBuf::from).collect(),
+            // ssh's own failure: the reads would each fail the same way.
+            Some(255) => std::collections::HashSet::new(),
+            _ => return None,
+        }
+    } else {
+        // Asked of its relay, which every workspace on the machine shares:
+        // one `ssh` (and its timeout) for all of them, not one each. The
+        // markers wait for a tick it answers.
+        std::collections::HashSet::new()
+    };
+    MARKER_LOOK.with(|look| {
+        *look.borrow_mut() = Some(MarkerLook {
+            host: host.clone(),
+            looked: markers.to_vec(),
+            present,
+        })
+    });
+    Some(MarkerLookGuard(()))
+}
+
+/// A marker's bytes, `Ok(None)` when it has none to give (`cat` failed: a
+/// missing file above all). A local one is read off disk, as `cat` would have
+/// read it; a remote one with `cat` over `shelbi-ssh`, which fails only when
+/// ssh itself does.
+///
+/// The poller reads every workspace's ready and transition markers, at both
+/// their paths, on every tick: as a local `cat` that was four processes per
+/// idle workspace every five seconds.
+fn read_marker_bytes(host: &Host, marker: &Path) -> Result<Option<Vec<u8>>> {
+    if host.is_local() {
+        return Ok(std::fs::read(marker).ok());
+    }
+    if MARKER_LOOK.with(|look| look.borrow().as_ref().is_some_and(|look| look.says_absent(host, marker))) {
+        return Ok(None);
+    }
+    let path = marker.to_string_lossy();
+    let out = shelbi_ssh::run(host, ["cat", path.as_ref()]).map_err(Error::Io)?;
+    if out.status.code() == Some(255) {
+        // ssh's own failure: nobody looked.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let why = shelbi_ssh::failure::last_line(&stderr).unwrap_or_else(|| "ssh failed".into());
+        return Err(Error::Io(std::io::Error::other(why)));
+    }
+    Ok(out.status.success().then_some(out.stdout))
+}
+
 /// Read the ready-handoff marker, returning the task id the workspace wrote
 /// into it (trimmed) or `None` if the marker is absent or empty. Works for
-/// both local and remote workspaces — `cat` is routed through `shelbi-ssh`,
-/// which is a no-op wrapper for [`Host::Local`].
+/// both local and remote workspaces ([`read_marker_bytes`]).
 ///
 /// The marker body is a plain task id, so we validate it against
 /// [`validate_task_id`] — the same allowlist task ids pass everywhere else —
@@ -253,19 +352,11 @@ pub fn legacy_workspace_ready_marker(machine: &Machine, workspace: &WorkspaceSpe
 /// An invalid body never drives a board move.
 pub fn read_ready_marker(host: &Host, marker: &Path) -> Result<Option<String>> {
     let path = marker.to_string_lossy().into_owned();
-    let out = shelbi_ssh::run(host, ["cat", path.as_str()]).map_err(Error::Io)?;
-    if !host.is_local() && out.status.code() == Some(255) {
-        // ssh's own failure: nobody looked.
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let why = shelbi_ssh::failure::last_line(&stderr).unwrap_or_else(|| "ssh failed".into());
-        return Err(Error::Io(std::io::Error::other(why)));
-    }
-    if !out.status.success() {
-        // Missing file → cat exits non-zero. Not an error for us: the
-        // workspace simply hasn't signalled it's done yet.
+    let Some(bytes) = read_marker_bytes(host, marker)? else {
+        // Missing file: the workspace simply hasn't signalled it's done yet.
         return Ok(None);
-    }
-    let content = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    };
+    let content = String::from_utf8_lossy(&bytes).trim().to_string();
     if content.is_empty() {
         return Ok(None);
     }
@@ -305,10 +396,10 @@ pub fn workspace_review_loaded_marker(machine: &Machine, workspace: &WorkspaceSp
 /// wrote (the first whitespace-delimited token — the trailing URL, if any, is
 /// not needed here) or `None` when the marker is absent or empty.
 ///
-/// Unlike [`read_ready_marker`], a **local** review slot (the common case —
+/// Like [`read_ready_marker`], a **local** review slot (the common case —
 /// hub-hosted review workspaces) is read straight off the filesystem so the
 /// sidebar's refresh loop never forks a `cat` per review task; a **remote**
-/// slot routes `cat` through `shelbi-ssh`, matching the ready marker. A body
+/// slot routes `cat` through `shelbi-ssh`. A body
 /// whose leading token isn't a valid task id surfaces as an `Err` (the caller
 /// treats that as "not serving" and leaves the marker untouched) rather than
 /// driving a UI state off a torn or hostile write.
@@ -1073,13 +1164,13 @@ pub struct TransitionRequest {
 /// tear across downstream log records.
 pub fn read_transition_marker(host: &Host, marker: &Path) -> Result<Option<TransitionRequest>> {
     let path = marker.to_string_lossy().into_owned();
-    let out = shelbi_ssh::run(host, ["cat", path.as_str()]).map_err(Error::Io)?;
-    if !out.status.success() {
-        // Missing file → cat exits non-zero. Not an error: the workspace simply
-        // hasn't requested a transition.
-        return Ok(None);
-    }
-    let content = String::from_utf8_lossy(&out.stdout);
+    let bytes = match read_marker_bytes(host, marker) {
+        Ok(Some(bytes)) => bytes,
+        // Missing file (or, as ever, an ssh that failed): the workspace
+        // simply hasn't requested a transition.
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let content = String::from_utf8_lossy(&bytes);
     let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(task_id) = lines.next() else {
         // Present but empty/whitespace — treat as no request (poller clears it).
@@ -10916,8 +11007,31 @@ transitions:
     }
 
     #[test]
+    fn a_marker_look_answers_for_what_it_looked_at_on_its_host_until_dropped() {
+        let far = Host::Ssh { host: "far".into() };
+        let looked = vec![PathBuf::from("/w/.shelbi/shelbi-ready"), PathBuf::from("/w/.claude/shelbi-ready")];
+        let look = MarkerLook {
+            host: far.clone(),
+            looked: looked.clone(),
+            present: [looked[1].clone()].into_iter().collect(),
+        };
+        assert!(look.says_absent(&far, &looked[0]));
+        assert!(!look.says_absent(&far, &looked[1]), "one that's there is read");
+        assert!(!look.says_absent(&far, Path::new("/w/.shelbi/shelbi-transition")), "and one it didn't look for");
+        assert!(!look.says_absent(&Host::Ssh { host: "near".into() }, &looked[0]), "on its own host only");
+
+        MARKER_LOOK.with(|l| *l.borrow_mut() = Some(look));
+        // Missing on the far machine, without an ssh.
+        assert!(read_ready_marker(&far, &looked[0]).unwrap().is_none());
+        assert!(read_transition_marker(&far, &looked[0]).unwrap().is_none());
+        drop(MarkerLookGuard(()));
+        assert!(MARKER_LOOK.with(|l| l.borrow().is_none()), "the guard ends it");
+        assert!(look_for_markers(&Host::Local, &looked).is_none(), "a local host reads off disk instead");
+    }
+
+    #[test]
     fn read_ready_marker_returns_valid_task_id_and_rejects_garbage() {
-        // Local host `cat`s the marker file directly. A well-formed task id
+        // A local host reads the marker file off disk. A well-formed task id
         // round-trips (trimmed); an empty/absent marker is `None`; a body
         // that isn't a valid task id (torn write or hostile content) is an
         // `Err` so the poller leaves the marker in place instead of clearing
