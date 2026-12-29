@@ -806,3 +806,38 @@ $BT/aapt2 link -o out/u.apk -I $J --manifest AndroidManifest.xml; (cd out && zip
 [ -f out/k.jks ] || keytool -genkeypair -keystore out/k.jks -storepass spikespike -keypass spikespike -alias s -keyalg RSA -validity 100 -dname CN=spike
 $BT/apksigner sign --ks out/k.jks --ks-pass pass:spikespike --out out/pad.apk out/a.apk 2>/dev/null
 ```
+
+## Found while building the pane (`sim-pane`)
+
+Measured on mac2 (M2, 16 GB, macOS 26.4, Xcode 26.2, iOS 26.3, idb_companion
+1.8.0) with a device made for the test, through the pane's own link, model and
+decoder (`desktop/src/platform/sim_video.rs`, the `live_simulator` test, which
+runs against any host: `SHELBI_LIVE_SIM_SOCK=<sock> cargo test live_simulator --
+--ignored --nocapture`).
+
+- **Delay.** From sending a touch-down, on a still screen, to the next decoded
+  picture: 22, 38, 41 and 49 ms, and 217 ms for the first touch after
+  connecting (idb opening its input stream). Drawing adds a frame. Under the
+  100 ms target except the first touch.
+- **Rotation on Xcode 26 needs the last picture turned again.** The status
+  says `turn: 90` and the new sides, but no picture comes, because the
+  picture only comes when the screen changes and an iPhone's home screen
+  doesn't rotate. The decoder keeps the last picture after the color step and
+  turns it again when `turn` changes (`Decoder::again`). Both turns tested.
+  Xcode 27.2 is not tested here (it is on the hub, which this worktree can't
+  reach for a window).
+- **The first picture after connecting** had the shape it was held in. With the
+  turn applied from the status, it is drawn right.
+- **Colors.** The BT.709 to BT.601 step is in. On Xcode 27 and later (read
+  from the status's `tools`) the step also goes back to Display P3 primaries.
+  Not looked at on Xcode 27.2: the saturated reds and greens there are still
+  expected to be a little off until idb allows for P3.
+- **Pinch** is one finished pinch on release, about the screen's middle, the
+  scale from how far the pointer moved from the middle. Done on the device.
+- **Paste** types the text. `ok🙂` was typed as `ok`, and the host's answer
+  named the emoji, which the pane says.
+- **Watching.** After `Unwatch`, no picture came in 2 s. The pane watches while
+  it is drawn and unwatches 750 ms after pictures stop being drawn, so a hidden
+  pane decodes nothing.
+- **Light, dark and text size** go through the host (`simctl ui`), not the
+  client, so they work without touch.
