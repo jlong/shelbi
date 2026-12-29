@@ -659,6 +659,35 @@ mod tests {
         assert_eq!(link_target("..", from), None);
     }
 
+    /// The examples agents are shipped (the shared preamble, the
+    /// `shelbi-docs` skill) go where their text says, clicked or shown.
+    #[test]
+    fn the_shipped_examples_resolve_as_they_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().join("Plans/images/board.jpg");
+        std::fs::create_dir_all(shown.parent().unwrap()).unwrap();
+        std::fs::write(&shown, b"jpg").unwrap();
+        let from = "Plans/auth.md";
+        let base = ImageBase { far: None, root: Some(dir.path().to_path_buf()), doc: from.into() };
+        let skill = include_str!("../../../plugins/shelbi-docs/skills/shelbi-docs/SKILL.md");
+        for text in [shelbi_state::DEFAULT_SHARED_PREAMBLE, skill] {
+            // The path in the text's own `[label](path)`.
+            let path = |label: &str| {
+                let (_, rest) = text.split_once(&format!("[{label}](")).expect(label);
+                rest.split_once(')').unwrap().0
+            };
+            assert!(text.contains(&format!("In `{from}`")), "{text}");
+            assert!(text.contains("Guides/setup.md`") || text.contains("opens Guides/setup.md"), "{text}");
+            assert_eq!(link_target(path("Setup"), Some(from)), Some(LinkTarget::Doc("Guides/setup.md".into())));
+            assert!(text.contains("Plans/images/board.jpg"), "{text}");
+            assert_eq!(base.source(path("Board")), ImageSource::File(shown.clone()));
+            // The path they say not to write is refused.
+            let out = "../../src/main.rs";
+            assert!(text.contains(out), "{text}");
+            assert_eq!(link_target(out, Some(from)), Some(LinkTarget::Outside(out.into())));
+        }
+    }
+
     #[test]
     fn images_resolve_in_the_docs_space() {
         let dir = tempfile::tempdir().unwrap();
