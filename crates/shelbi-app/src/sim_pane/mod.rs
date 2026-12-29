@@ -389,7 +389,7 @@ impl SimPaneModel {
     /// Why there is no live video or touch, when there isn't.
     pub fn why_limited(&self) -> Option<&str> {
         let status = self.status.as_ref()?;
-        (!status.view.video || !status.view.input).then(|| status.view.why.as_deref()).flatten()
+        (!status.view.video || !status.view.input).then_some(status.view.why.as_deref()).flatten()
     }
 
     /// How the device is held, as best known.

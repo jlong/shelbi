@@ -8,11 +8,14 @@
 //! never holds up the window. Dropping the link closes the socket: the host
 //! then stops capturing for it, and lifts a finger it left down.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
 
-use shelbi_proto::sim::{decode, ClientMessage, HostMessage, Image, Picture, SimFrame, SimStatus, SIM_PROTOCOL_VERSION};
+#[cfg(unix)]
+use shelbi_proto::sim::{decode, HostMessage, SimFrame, SIM_PROTOCOL_VERSION};
+use shelbi_proto::sim::{ClientMessage, Image, Picture, SimStatus};
 
 /// What the host said.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +85,7 @@ impl Drop for SimLink {
 }
 
 /// Read frames until the host goes. Returns why it went.
+#[cfg(unix)]
 fn read_all(mut stream: impl Read, on: &dyn Fn(LinkEvent)) -> String {
     let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut more = vec![0u8; 256 * 1024];
@@ -107,6 +111,7 @@ fn read_all(mut stream: impl Read, on: &dyn Fn(LinkEvent)) -> String {
     }
 }
 
+#[cfg(unix)]
 fn event_of(frame: SimFrame) -> Option<LinkEvent> {
     Some(match frame {
         SimFrame::Host(HostMessage::Hello { status, .. } | HostMessage::Status { status }) => LinkEvent::Status(status),
