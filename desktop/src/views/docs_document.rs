@@ -32,7 +32,8 @@
 //! whose `Shelbi-By` trailer says who, or a change seen since), and ⋯ with
 //! Open in Editor (this machine's file, in the user's editor), Copy Path
 //! (the docs path `shelbi docs` takes) and Show History (its commits; not for
-//! docs outside git, which have none).
+//! docs outside git, which have none). Beside it, the button of the table of
+//! contents ([`super::contents`]).
 
 use std::time::Instant;
 
@@ -526,6 +527,7 @@ impl DocsView {
     /// The open document: its header, the changed-elsewhere bar, the
     /// editor.
     pub(super) fn render_doc(&self, path: String, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let contents = self.render_contents(&path, theme, cx);
         let body = match (&self.doc, &self.pane) {
             (Some(Ok(())), Some(pane)) if pane.path == path => {
                 // The room under the text: a click there puts the caret at
@@ -548,6 +550,7 @@ impl DocsView {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&pane.scroll)
@@ -582,12 +585,14 @@ impl DocsView {
             .child(self.render_doc_header(&path, theme, cx))
             .children(self.render_held_bar(&path, theme, cx))
             .children(self.render_elsewhere(theme, cx))
-            .child(body)
+            // The table of contents beside it, under the header and the bars.
+            .child(div().flex().flex_row().flex_1().min_h_0().child(body).children(contents))
             .children(self.render_history(cx))
             .into_any_element()
     }
 
-    /// The breadcrumb, who last changed it, and ⋯.
+    /// The breadcrumb, who last changed it, the table of contents' button,
+    /// and ⋯.
     fn render_doc_header(&self, path: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let crumbs = edit::breadcrumb(self.tree.nodes(), path);
         let name = crumbs.last().cloned().unwrap_or_default();
@@ -605,6 +610,9 @@ impl DocsView {
             head = head.right_note(
                 header::note("docs-doc-updated", text, theme).max_w(px(320.0)).type_style(Type::Small).text_color(color),
             );
+        }
+        if let Some(toggle) = self.render_contents_toggle(path, theme, cx) {
+            head = head.right(toggle);
         }
         head.render(theme, cx)
     }

@@ -397,6 +397,8 @@ heroicons! {
     /// The Jobs screen's nav icon and palette entry (background jobs, a
     /// queue of them), and its empty state.
     QUEUE_LIST = "queue-list";
+    /// The Documentation header's table of contents button.
+    LIST_BULLET = "list-bullet";
     /// The Reminders screen's icon everywhere: its nav drawing, palette
     /// entry, title and empty state (and a one-shot reminder's glyph; a
     /// watch job's activity line too).

@@ -83,7 +83,7 @@ use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, M
 use shelbi_app::nav::View;
 use shelbi_app::settings::store::Store;
 use shelbi_app::settings::docs::{self as wk, Ask, Tone};
-use shelbi_app::source::ProjectHandle;
+use shelbi_app::source::{ProjectHandle, ProjectKey};
 use shelbi_app::docs::{Author, DocsFailure, DocsReply, DocsRequest, DocsStatus, FailureKind, NodeKind, SaveKind, SyncOp};
 use shelbi_app::docs_sub::{DocsMove, DocsWake, SyncWatch};
 use shelbi_app::docs_tree::{TreeRow, DocsTree};
@@ -106,6 +106,8 @@ use crate::window_state::DocsKeys;
 pub mod doc;
 #[path = "docs_conflict.rs"]
 pub mod conflict;
+#[path = "docs_contents.rs"]
+pub mod contents;
 
 use doc::History;
 
@@ -178,6 +180,8 @@ pub struct Undo {
     pub token: String,
     pub label: String,
     pub until: Instant,
+    /// The deleted documents' tables of contents the user showed or hid.
+    contents: Vec<(String, bool)>,
 }
 
 /// What a dragged row carries.
@@ -231,6 +235,8 @@ pub struct DocsView {
     ask: Ask,
     /// The project's config (the set-up writes its `docs:` block).
     store: Store,
+    /// Whose docs these are.
+    project: ProjectKey,
     /// The project's machine is this one (Reveal in Finder needs it).
     local: bool,
     tree: DocsTree,
@@ -332,6 +338,7 @@ impl DocsView {
         #[cfg(any(test, feature = "visual-check"))]
         if let Some(ports) = cx.try_global::<DocsPorts>().cloned() {
             let mut view = Self::with_ask(ports.ask, ports.store, !handle.link.is_remote(), window, cx);
+            view.project = handle.key().clone();
             view.tree.set_expanded(expanded);
             view.open = open;
             view.far = crate::far_files::using(&handle.link, cx);
@@ -345,6 +352,7 @@ impl DocsView {
         };
         let store: Store = Arc::new(handle.clone());
         let mut view = Self::with_ask(ask, store, !handle.link.is_remote(), window, cx);
+        view.project = handle.key().clone();
         view.handle = Some(handle.clone());
         view.far = crate::far_files::using(&handle.link, cx);
         view.tree.set_expanded(expanded);
@@ -380,6 +388,8 @@ impl DocsView {
         // ⌘+ ⌘− ⌘0 and Settings' terminal font size resize the open
         // document as they do the terminals.
         subs.push(cx.observe_global::<TerminalSettings>(|this, cx| this.apply_body_size(cx)));
+        // Another window of the project may show the same document.
+        subs.push(cx.observe_global::<contents::Shown>(|_, cx| cx.notify()));
         DocsView {
             focus,
             content,
@@ -389,6 +399,7 @@ impl DocsView {
             scroll: ScrollHandle::new(),
             ask,
             store,
+            project: ProjectKey::local(""),
             local,
             tree: DocsTree::new(),
             sync_watch: SyncWatch::default(),
@@ -1034,6 +1045,7 @@ impl DocsView {
             return;
         }
         self.tree.follow(moves);
+        contents::follow(&self.project, moves, cx);
         for path in [&mut self.pending_select, &mut self.rename_when_shown].into_iter().flatten() {
             if let Some(now) = edit::followed(path, moves) {
                 *path = now;
@@ -1387,6 +1399,7 @@ impl DocsView {
                     token,
                     label,
                     until: Instant::now() + UNDO_FOR,
+                    contents: contents::take(&this.project, &path, cx),
                 });
                 if this.open.as_ref().is_some_and(|o| *o == path || o.starts_with(&format!("{path}/"))) {
                     this.close_doc();
@@ -1405,7 +1418,12 @@ impl DocsView {
             token: undo.token,
             by: Author::Person,
         };
-        self.edit(req, window, cx, |_, _, _, _| {});
+        let contents = undo.contents;
+        self.edit(req, window, cx, move |this, reply, _, cx| {
+            if !matches!(reply, DocsReply::Failed(_)) {
+                contents::put_back(&this.project, contents, cx);
+            }
+        });
     }
 
     /// Drop `dragged` on `target` at `at`: the moves and folder order it
@@ -2615,6 +2633,10 @@ mod doc_tests;
 #[cfg(test)]
 #[path = "docs_conflict_tests.rs"]
 mod conflict_tests;
+
+#[cfg(test)]
+#[path = "docs_contents_tests.rs"]
+mod contents_tests;
 
 #[cfg(test)]
 #[path = "docs_images_tests.rs"]

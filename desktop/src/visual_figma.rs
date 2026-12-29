@@ -3424,7 +3424,9 @@ impl Run {
     /// documents; `docs-setup` for a project with no docs (its first run's
     /// intro) and `docs-setup-choose` its question; `docs-headings` with a
     /// document holding every heading level, and `docs-heading-menu` its
-    /// format toolbar's Heading menu open on a heading; `docs-blocks` with
+    /// format toolbar's Heading menu open on a heading; `docs-contents` with
+    /// a longer document's table of contents and `docs-contents-heading` at
+    /// one of its headings; `docs-blocks` with
     /// code, a table, a quote and a rule; `docs-images` with a
     /// document's images drawn in place (and a missing one's placeholder),
     /// and `docs-images-source` with the caret in a row of them.
@@ -3693,6 +3695,31 @@ impl Run {
             .unwrap();
         self.settle(handle);
         self.save(handle, "docs-heading-menu");
+
+        // Enough headings that the table of contents is up, at the heading
+        // one of its entries leads to.
+        let h = hub(true);
+        h.lock().unwrap().entries.insert(
+            "Plans/remote-workspaces.md".into(),
+            (false, "Remote workspaces".into(), contents_doc()),
+        );
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                docs.update(cx, |v, cx| v.reveal("Plans/remote-workspaces.md", window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        self.capture(handle, "docs-contents");
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                let at = contents_doc().find("Remote hosts").expect("the heading");
+                let editor = docs.read(cx).doc_editor().expect("the document is open");
+                editor.update(cx, |e, cx| e.go_to(at, window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        self.save(handle, "docs-contents-heading");
 
         // What has a fill or an edge of its own on the page.
         let h = hub(true);
@@ -9094,6 +9121,28 @@ const IMAGES_DOC: &str = "# Images\n\nThe review screen, as it shipped:\n\n![The
 const BLOCKS_DOC: &str = "# Blocks\n\nA line with `inline code` and [a link](https://example.com).\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n| Setting | Default |\n|---|---|\n| Contrast | 0 |\n| Opacity | 100 |\n\n> Quoted from the plan.\n\n---\n\n- [x] Done\n- [ ] To do\n";
 
 /// `docs-headings`' document: every heading level, each over body text.
+/// A plan with sections and subsections, a few paragraphs under each.
+fn contents_doc() -> String {
+    let mut text = "# Remote workspaces\n\nRun an agent on another machine as if it were here.\n".to_string();
+    for heading in [
+        "## Overview",
+        "## Configuration",
+        "### Remote hosts",
+        "### SSH keys and the agent",
+        "## Syncing the worktree",
+        "### What is copied, and what the machine keeps between tasks",
+        "#### Ignored files",
+        "## Losing the connection",
+        "## Open questions",
+    ] {
+        text += &format!("\n{heading}\n");
+        for _ in 0..3 {
+            text += "\nEach machine has a work folder of its own. Shelbi makes the worktree there, starts the agent in a session that outlives the connection, and shows it here.\n";
+        }
+    }
+    text
+}
+
 const HEADING_LEVELS_DOC: &str = "# Heading levels\n\nEach level has its own size and weight, as ContextStore's editor sets them.\n\n## Section\n\nA section heading over a paragraph of body text.\n\n### Subsection\n\nBody text reads at the document's size, which the terminal font size sets.\n\n#### Detail\n\nA detail heading, a step above the body.\n\n##### Minor\n\nA minor heading, close to the body's size.\n\n###### Note\n\nThe smallest level, in the secondary text color.\n";
 
 /// A tailnet with everything a row can say: tagged machines first, an SSH

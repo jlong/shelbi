@@ -144,6 +144,8 @@ pub struct DocEditor {
     focused: bool,
     /// Scroll the caret into view at the next paint.
     reveal: bool,
+    /// Put it at the view's top then, not just inside it ([`Self::go_to`]).
+    reveal_top: bool,
     /// The scroll the editor sits in.
     scroll: Option<ScrollHandle>,
     link: Option<LinkPrompt>,
@@ -249,6 +251,7 @@ impl DocEditor {
             caret_on: true,
             focused: false,
             reveal: false,
+            reveal_top: false,
             scroll,
             link: None,
             find: None,
@@ -411,6 +414,20 @@ impl DocEditor {
     pub fn focus_at(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.model.move_to_edge(end, false);
         self.reveal = true;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Go to source offset `src` (a heading picked from the table of
+    /// contents): the caret there with the keys, its line at the top of the
+    /// view, or as near as the document's end lets it be.
+    pub fn go_to(&mut self, src: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let src = self.model.doc().snap(src.min(self.model.text().len()));
+        self.goal_x = None;
+        self.model.move_to(src, false);
+        self.caret_on = true;
+        self.reveal = true;
+        self.reveal_top = true;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -829,7 +846,8 @@ impl DocEditor {
     /// Keep the caret inside the scroll it sits in (after a keyboard move
     /// or an edit).
     fn reveal_caret(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.reveal) || !(self.focused || self.find.is_some()) {
+        let to_top = std::mem::take(&mut self.reveal_top);
+        if !std::mem::take(&mut self.reveal) || !(to_top || self.focused || self.find.is_some()) {
             return;
         }
         let (Some(scroll), Some(p)) = (&self.scroll, &self.painted) else {
@@ -846,7 +864,7 @@ impl DocEditor {
         }
         let margin = px(24.0);
         let mut off = scroll.offset();
-        if top < view.top() + margin {
+        if to_top || top < view.top() + margin {
             off.y += view.top() + margin - top;
         } else if bottom > view.bottom() - margin {
             off.y -= bottom - (view.bottom() - margin);
