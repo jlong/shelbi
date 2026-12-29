@@ -376,6 +376,15 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
             super::config_upgrade::replace_preamble_docs_by_path,
         );
     }
+    // And for one from before it covered links and images in the docs.
+    if codes.contains(super::config_upgrade::SHARED_PREAMBLE_DOCS_LINKS_MISSING) {
+        heal_docs_section(
+            entry,
+            applied,
+            super::config_upgrade::SHARED_PREAMBLE_DOCS_LINKS_MISSING,
+            super::config_upgrade::replace_preamble_unlinked_docs,
+        );
+    }
     if codes.contains(ORCH_DOCS_RULE_MISSING) {
         heal_docs_section(entry, applied, ORCH_DOCS_RULE_MISSING, append_orchestrator_docs_section);
     }
@@ -2930,6 +2939,61 @@ zen:
                 apply_auto_heal(&["demo".to_string()], &report);
                 assert!(std::fs::read_to_string(&path).unwrap().contains(edited.lines().last().unwrap()));
             }
+        }
+    }
+
+    /// A project with the shipped `## Docs` section from before it covered
+    /// links and images: boot swaps it in place, keeping what the project wrote
+    /// around it. A copy in the project's own words goes to the orchestrator
+    /// untouched, and one that covers links, or isn't about these docs, is left
+    /// alone.
+    #[test]
+    fn a_docs_section_without_the_links_rule_is_replaced_or_handed_over_when_edited() {
+        use crate::commands::config_upgrade as cu;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        let (auto, judgment) = (cu::SHARED_PREAMBLE_DOCS_LINKS_MISSING, cu::SHARED_PREAMBLE_DOCS_LINKS_MISSING_EDITED);
+        let current = shelbi_state::DEFAULT_SHARED_PREAMBLE;
+        let before = current.replace(
+            &cu::shipped_preamble_docs_section(),
+            &format!("## Docs\n\n{}", cu::UNLINKED_PREAMBLE_DOCS_SECTION.trim_end()),
+        );
+        assert_ne!(before, current);
+        let own = "\n## Our notes\n\nThe API lives in services/api.\n";
+        for (text, healed) in [
+            (before.clone(), current.to_string()),
+            (format!("{before}{own}"), format!("{current}{own}")),
+        ] {
+            let (_home, path) = home_with_shared_preamble(&guard, &text);
+            let report = detect(&["demo".to_string()]).unwrap();
+            assert!(
+                report.findings.iter().any(|f| f.code == auto && f.classification == Classification::AutoHeal),
+                "{report:?}"
+            );
+            assert!(!has_code(&report, judgment));
+            let applied = apply_auto_heal(&["demo".to_string()], &report);
+            assert!(applied.iter().any(|c| c.code == auto), "{applied:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), healed);
+            let again = detect(&["demo".to_string()]).unwrap();
+            assert!(!has_code(&again, auto) && !has_code(&again, judgment), "{again:?}");
+        }
+
+        for (text, flagged) in [
+            (before.replace("designs, decisions and", "designs, decisions, and"), true),
+            (format!("{before}\nIn a document, use relative\nlinks.\n"), false),
+            (current.replace("Never write an absolute path", "Don't write an absolute path"), false),
+            ("# Notes\n\n## Jobs\n\nNo jobs.\n\n## Docs\n\nWe keep plans in Notion.\n".to_string(), false),
+        ] {
+            let (_home, path) = home_with_shared_preamble(&guard, &text);
+            let report = detect(&["demo".to_string()]).unwrap();
+            let found = report
+                .findings
+                .iter()
+                .any(|f| f.code == judgment && f.classification == Classification::NeedsJudgment);
+            assert_eq!(found, flagged, "{text}");
+            assert!(!has_code(&report, auto), "{text}");
+            apply_auto_heal(&["demo".to_string()], &report);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "file was modified");
         }
     }
 

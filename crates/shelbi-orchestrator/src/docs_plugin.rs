@@ -217,6 +217,32 @@ mod tests {
         assert!(skill.contains("never in a repo file"), "plans go in the docs");
     }
 
+    /// The skill and the shared preamble give the same rule for links and
+    /// images in a document, so every runner learns it from either one.
+    #[test]
+    fn the_skill_and_the_preamble_agree_on_links_and_images() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let skill = ResolvedDocsPlugin::embedded(Vec::new());
+        for text in [skill.skill(), shelbi_state::DEFAULT_SHARED_PREAMBLE] {
+            let text = flat(text);
+            for rule in [
+                "relative to the document it is in",
+                "[Setup](../Guides/setup.md)",
+                "![Board](images/board.jpg)",
+                "Plans/images/board.jpg",
+                "absolute path",
+                "`~/` path",
+                "`file://` URL",
+                "a shared URL the user approved",
+                "only on your machine",
+                "ask the user to put it",
+                "`https://` links to outside pages are fine",
+            ] {
+                assert!(text.contains(rule), "missing {rule:?} in: {text}");
+            }
+        }
+    }
+
     #[test]
     fn matching_installed_copy_loads_without_warning() {
         let tmp = tempfile::tempdir().unwrap();
