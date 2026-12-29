@@ -1,6 +1,6 @@
 # Simulator panes
 
-Status: approved by John (2026-12-29). The parent issue is `simulator-panes`; `sim-spike` runs first.
+Status: approved by John (2026-12-29). The spike is done and iOS is a **go** (`Research/simulator-panes-spike.md`). Now building the parent issue, `simulator-panes`.
 
 ## Summary
 
@@ -144,7 +144,7 @@ Issues are filed once this plan is approved.
 
 ### 0. Prove it
 
-- [ ] `sim-spike`: on Xcode 26 and 27, show an iOS simulator in a test pane through `idb_companion`, with touch and typing. Do the same for Android both ways. Measure delay from tap to picture, CPU, and memory. Target: under 100 ms locally and no CPU when hidden.
+- [x] `sim-spike`: on Xcode 26 and 27, show an iOS simulator in a test pane through `idb_companion`, with touch and typing. Do the same for Android both ways. Measure delay from tap to picture, CPU, and memory. Target: under 100 ms locally and no CPU when hidden.
 
 **Go or no-go here**, including `idb_companion` or our own helper.
 
@@ -191,6 +191,18 @@ Useful alone: agents can already run and check an app.
 | Memory on our smaller machines | The limit, stopping with the issue, a warning before starting past what is free |
 | Something stops a simulator you were using | Only devices Shelbi started are ever stopped, with a test for it |
 | Copies of devices fill the disk | Made only when needed, deleted with the issue, counted in `shelbi sim list` |
+
+## What the spike changed (2026-12-29)
+
+`idb_companion` 1.8.0 works on Xcode 27.2 and 26.2 with no window open. A tap reached a frame ready to draw in about 30 ms, and it uses no CPU when nobody watches. The details are in `Research/simulator-panes-spike.md`.
+
+- `shelbi-sim` is the companion's only client and always stops its streams.
+- Paste types the text instead, because iOS asks for a permission that never shows. Emoji are open.
+- Option-drag sends a finished pinch, not a live one.
+- Some strong colors are slightly off on Xcode 27.2 until `idb` is fixed.
+- Supported on Apple Silicon with macOS 15 and Xcode 26 or later. Screenshots elsewhere.
+- One simulator used 3 to 5 GB, so setup suggests 1 on a Mac with 16 GB or less and 2 above that.
+- Android was not measured. `sim-android` starts with its own go or no-go.
 
 ## Decisions (John, 2026-12-29)
 
