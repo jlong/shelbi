@@ -702,6 +702,7 @@ mod tests {
                 agent: Some("developer".into()),
                 task: Some(task.into()),
             }),
+            started_in: None,
         };
         let nothing = waiting_on("demo", "alpha", Some("t1"));
         add_job("demo", job(None, "orchestrator checks")).unwrap();
@@ -725,7 +726,7 @@ mod tests {
     /// finishes. Another project's jobs never count.
     #[test]
     fn the_sidebar_counts_the_projects_running_jobs() {
-        use shelbi_state::awareness::{add_job, remove_job, JobKind, JobStarter, NewJob};
+        use shelbi_state::awareness::{add_job, remove_job, JobKind, JobPlace, JobStarter, NewJob};
         let _g = crate::test_lock::acquire();
         let home = std::env::temp_dir().join(format!(
             "shelbi-sidebar-active-jobs-{}-{}",
@@ -748,11 +749,12 @@ mod tests {
                 agent: Some("developer".into()),
                 task: Some("t1".into()),
             }),
+            started_in: by.is_none().then_some(JobPlace::Orchestrator),
         };
         let count = |project: &str| read_sidebar_model(project).map(|m| m.active_jobs);
         let listed = |project: &str| {
             let jobs = read_sidebar_model(project).unwrap().running_jobs;
-            jobs.into_iter().map(|j| (j.id, j.label, j.workspace)).collect::<Vec<_>>()
+            jobs.into_iter().map(|j| (j.id, j.label, j.started_by, j.started_in)).collect::<Vec<_>>()
         };
         let none = count("demo");
         let first = add_job("demo", job(JobKind::Pid, None)).unwrap();
@@ -775,12 +777,24 @@ mod tests {
         assert_eq!(several, Some(3), "the other project's job doesn't count");
         assert_eq!(after_one_finished, Some(2));
         assert_eq!(other, Some(1));
-        let starters: Vec<_> = ours.iter().map(|(_, _, by)| by.as_deref()).collect();
-        assert_eq!(starters, [None, Some("alpha"), Some("beta")], "oldest first, each with who started it");
+        let starters: Vec<_> = ours
+            .iter()
+            .map(|(_, _, by, place)| (by.as_ref().map(|by| (by.workspace.as_str(), by.task.as_deref())), place.as_ref()))
+            .collect();
+        assert_eq!(
+            starters,
+            [
+                (None, Some(&JobPlace::Orchestrator)),
+                (Some(("alpha", Some("t1"))), None),
+                (Some(("beta", Some("t1"))), None)
+            ],
+            "oldest first, each with who started it, and for which task"
+        );
         assert_eq!(ours[0].0, first.id);
         assert_eq!(ours[0].1, first.display_label(), "a job with no label says what it is");
         assert_eq!(theirs.len(), 1, "{theirs:?}");
-        assert_eq!((theirs[0].1.as_str(), theirs[0].2.as_deref()), ("their build", Some("alpha")));
+        assert_eq!(theirs[0].1, "their build");
+        assert_eq!(theirs[0].2.as_ref().map(|by| by.workspace.as_str()), Some("alpha"));
     }
 
     /// A paused slot whose runner reported why (an OpenCode pane on its

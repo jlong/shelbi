@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::{Column, IssuePr, Machine, MachineKind, NavView, Reachability, StatusCategory, WorkspaceSpec};
 use shelbi_palette::{Decoration, DecorationColor};
+use shelbi_state::awareness::{JobPlace, JobStarter};
 use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::tailnet::Offline;
 use shelbi_state::{
@@ -109,9 +110,9 @@ pub struct SidebarModel {
     /// rest of the sidebar, off the UI thread; `0` from a far machine too old
     /// to send it.
     pub active_jobs: usize,
-    /// Those jobs, oldest first, each with the workspace that started it: a
-    /// client shows them on the pane they belong to
-    /// ([`crate::panes::pages::Page::jobs`]). Read together with
+    /// Those jobs, oldest first, each with what started it: a client shows
+    /// them on the pane they belong to ([`crate::panes::pages::Page::jobs`],
+    /// [`crate::panes::pages::pane_jobs`]). Read together with
     /// [`SidebarModel::active_jobs`]; empty from a far machine too old to
     /// send them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -134,10 +135,13 @@ pub struct RunningJob {
     /// Its `--label`, or a short description of what it runs or watches, on
     /// one line.
     pub label: String,
-    /// The workspace whose agent started it. `None` for the orchestrator's
-    /// and the user's own, which report to the orchestrator.
+    /// The worker that started it: its workspace, and the task it served then.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<String>,
+    pub started_by: Option<JobStarter>,
+    /// Where one no worker started comes from: the orchestrator or a split
+    /// pane. With neither, the job is nobody's and no pane shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_in: Option<JobPlace>,
 }
 
 impl RunningJob {
@@ -145,7 +149,8 @@ impl RunningJob {
         RunningJob {
             id: job.id.clone(),
             label: crate::jobs::one_line(&job.display_label()),
-            workspace: job.started_by.as_ref().map(|by| by.workspace.clone()),
+            started_by: job.started_by.clone(),
+            started_in: job.started_in.clone(),
         }
     }
 }

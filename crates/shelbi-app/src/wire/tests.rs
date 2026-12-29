@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use shelbi_core::{Column, MachineKind, ProjectStatus, ProjectStatuses, Reachability, StatusCategory};
+use shelbi_state::awareness::{JobPlace, JobStarter};
 use shelbi_state::changelog::{AttachmentKind, ChangelogStamp, Link};
 use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::{IssueFile, OwnershipGate, WorkspaceState, ZenModeState};
@@ -128,8 +129,24 @@ fn sidebar_model_round_trips() {
         orchestrator_status: Some("supervisor gave up: crash loop".into()),
         active_jobs: 3,
         running_jobs: vec![
-            RunningJob { id: "j1".into(), label: "Watch CI".into(), workspace: None },
-            RunningJob { id: "j2".into(), label: "Desktop build".into(), workspace: Some("alpha".into()) },
+            RunningJob {
+                id: "j1".into(),
+                label: "Watch CI".into(),
+                started_by: None,
+                started_in: Some(JobPlace::Orchestrator),
+            },
+            RunningJob {
+                id: "j2".into(),
+                label: "Desktop build".into(),
+                started_by: Some(JobStarter { workspace: "alpha".into(), agent: None, task: Some("t-1".into()) }),
+                started_in: None,
+            },
+            RunningJob {
+                id: "j3".into(),
+                label: "Tests".into(),
+                started_by: None,
+                started_in: Some(JobPlace::Pane("k3v7q2xa".into())),
+            },
         ],
         review_bumps: Vec::new(),
     };
@@ -171,8 +188,9 @@ fn sidebar_model_round_trips() {
             "orchestrator_status": "supervisor gave up: crash loop",
             "active_jobs": 3,
             "running_jobs": [
-                { "id": "j1", "label": "Watch CI" },
-                { "id": "j2", "label": "Desktop build", "workspace": "alpha" }
+                { "id": "j1", "label": "Watch CI", "started_in": "orchestrator" },
+                { "id": "j2", "label": "Desktop build", "started_by": { "workspace": "alpha", "task": "t-1" } },
+                { "id": "j3", "label": "Tests", "started_in": { "pane": "k3v7q2xa" } }
             ]
         }),
     );

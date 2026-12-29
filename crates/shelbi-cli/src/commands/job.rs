@@ -127,7 +127,8 @@ pub fn run(project_opt: Option<String>, cmd: JobCmd) -> Result<()> {
         JobCmd::Run { label, estimate, cmd } => {
             let estimate = parse_estimate(estimate.as_deref())?;
             let started_by = job_route::starter_from_env(&project);
-            let job = runner::spawn_command_job(&project, &cmd, label, estimate, started_by)
+            let started_in = job_route::place_from_env(&project);
+            let job = runner::spawn_command_job(&project, &cmd, label, estimate, started_by, started_in)
                 .map_err(|e| anyhow!(e))?;
             let log = awareness::job_output_path(&project, &job.id).map_err(|e| anyhow!(e))?;
             println!("✓ job {} started: {}", job.id, job.display_label());
@@ -139,7 +140,9 @@ pub fn run(project_opt: Option<String>, cmd: JobCmd) -> Result<()> {
         JobCmd::Watch { pid, ci, pr, label, estimate } => {
             let estimate = parse_estimate(estimate.as_deref())?;
             let (kind, target) = watch_target(pid, ci.as_deref(), pr)?;
-            let job = awareness::add_job(&project, NewJob { kind, target, label, estimate, started_by: job_route::starter_from_env(&project) })
+            let started_by = job_route::starter_from_env(&project);
+            let started_in = job_route::place_from_env(&project);
+            let job = awareness::add_job(&project, NewJob { kind, target, label, estimate, started_by, started_in })
                 .map_err(|e| anyhow!(e))?;
             println!("✓ job {} watching {}", job.id, job.display_label());
             print_estimate(&job);
@@ -658,7 +661,7 @@ mod tests {
     use std::sync::Arc;
 
     fn job(id: &str, kind: JobKind, target: &str, started_at: DateTime<Utc>) -> Job {
-        Job { id: id.into(), kind, target: target.into(), label: None, started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, remote: None }
+        Job { id: id.into(), kind, target: target.into(), label: None, started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, started_in: None, remote: None }
     }
 
     #[test]

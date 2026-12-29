@@ -169,6 +169,7 @@ fn command_job() -> String {
             label: Some("desktop tests".into()),
             estimate: None,
             started_by: None,
+            started_in: None,
         },
     )
     .unwrap()
@@ -245,7 +246,7 @@ fn a_pid_job_fires_when_the_process_exits() {
     let probe = FakeProbe::default();
     probe.alive.borrow_mut().insert(77);
     let mut state = AwarenessTickState::default();
-    awareness::add_job(P, NewJob { kind: JobKind::Pid, target: "77".into(), label: None, estimate: None, started_by: None }).unwrap();
+    awareness::add_job(P, NewJob { kind: JobKind::Pid, target: "77".into(), label: None, estimate: None, started_by: None, started_in: None }).unwrap();
     run(&mut state, Utc::now(), &probe);
     assert!(events().is_empty());
     probe.alive.borrow_mut().clear();
@@ -261,8 +262,8 @@ fn ci_and_pr_watches_sample_on_their_cadence_and_only_online() {
     let _home = home();
     let probe = FakeProbe::default();
     let mut state = AwarenessTickState::default();
-    awareness::add_job(P, NewJob { kind: JobKind::Ci, target: "abc123".into(), label: None, estimate: None, started_by: None }).unwrap();
-    awareness::add_job(P, NewJob { kind: JobKind::Pr, target: "42".into(), label: None, estimate: None, started_by: None }).unwrap();
+    awareness::add_job(P, NewJob { kind: JobKind::Ci, target: "abc123".into(), label: None, estimate: None, started_by: None, started_in: None }).unwrap();
+    awareness::add_job(P, NewJob { kind: JobKind::Pr, target: "42".into(), label: None, estimate: None, started_by: None, started_in: None }).unwrap();
 
     probe.offline.set(true);
     run(&mut state, Utc::now(), &probe);
@@ -387,7 +388,7 @@ fn a_job_session_is_removed_once_the_job_has_left_the_store() {
     let _home = home();
     let probe = FakeProbe::default();
     let mut state = AwarenessTickState::default();
-    let job = awareness::add_job(P, NewJob { kind: JobKind::Command, target: "true".into(), label: None, estimate: None, started_by: None }).unwrap();
+    let job = awareness::add_job(P, NewJob { kind: JobKind::Command, target: "true".into(), label: None, estimate: None, started_by: None, started_in: None }).unwrap();
     // A dead session directory for the job, and one for a workspace.
     let sessions = shelbi_state::sessions_dir().unwrap();
     let dead_session = |dir: &str, name: &str| {
@@ -469,7 +470,7 @@ fn a_finished_job_moves_into_the_history_with_how_it_ended() {
     let mut state = AwarenessTickState::default();
     let failing = command_job();
     awareness::set_job_runner_pid(P, &failing, 4242).unwrap();
-    awareness::add_job(P, NewJob { kind: JobKind::Pid, target: "77".into(), label: None, estimate: None, started_by: None }).unwrap();
+    awareness::add_job(P, NewJob { kind: JobKind::Pid, target: "77".into(), label: None, estimate: None, started_by: None, started_in: None }).unwrap();
     probe.alive.borrow_mut().insert(4242);
     finish(&failing, 3, &["running 4 tests", "test result: FAILED"]);
     run(&mut state, Utc::now(), &probe);
@@ -502,7 +503,7 @@ fn a_watch_verdict_is_recorded_with_its_status() {
     let _home = home();
     let probe = FakeProbe::default();
     let mut state = AwarenessTickState::default();
-    awareness::add_job(P, NewJob { kind: JobKind::Pr, target: "42".into(), label: None, estimate: None, started_by: None }).unwrap();
+    awareness::add_job(P, NewJob { kind: JobKind::Pr, target: "42".into(), label: None, estimate: None, started_by: None, started_in: None }).unwrap();
     *probe.pr.borrow_mut() = Some(WatchVerdict::Closed);
     run(&mut state, Utc::now(), &probe);
     let history = awareness::read_job_history(P).unwrap();
@@ -513,7 +514,7 @@ fn a_watch_verdict_is_recorded_with_its_status() {
 #[test]
 fn a_canceled_job_is_recorded_as_canceled() {
     let _home = home();
-    let pid = awareness::add_job(P, NewJob { kind: JobKind::Pid, target: "1".into(), label: Some("init".into()), estimate: None, started_by: None })
+    let pid = awareness::add_job(P, NewJob { kind: JobKind::Pid, target: "1".into(), label: Some("init".into()), estimate: None, started_by: None, started_in: None })
         .unwrap()
         .id;
     let cmd = command_job();
@@ -535,7 +536,7 @@ fn a_canceled_job_is_recorded_as_canceled() {
 fn watch_since_t0(pid: u32, label: Option<&str>, estimate: Option<Duration>) -> String {
     let id = awareness::add_job(
         P,
-        NewJob { kind: JobKind::Pid, target: pid.to_string(), label: label.map(str::to_string), estimate, started_by: None },
+        NewJob { kind: JobKind::Pid, target: pid.to_string(), label: label.map(str::to_string), estimate, started_by: None, started_in: None },
     )
     .unwrap()
     .id;
@@ -648,7 +649,7 @@ fn a_worker_started_job_reports_to_its_worker_and_not_the_feed() {
     let mut state = AwarenessTickState::default();
     let id = awareness::add_job(
         P,
-        NewJob { kind: JobKind::Command, target: "cargo test".into(), label: Some("desktop tests".into()), estimate: None, started_by: Some(alpha()) },
+        NewJob { kind: JobKind::Command, target: "cargo test".into(), label: Some("desktop tests".into()), estimate: None, started_by: Some(alpha()), started_in: None },
     )
     .unwrap()
     .id;

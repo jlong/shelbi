@@ -96,7 +96,7 @@ use shelbi_app::jobs::{
 };
 use shelbi_app::source::{ProjectHandle, ProjectSource};
 use shelbi_app::theme::Tone;
-use shelbi_state::awareness::{JobKind, JobStatus};
+use shelbi_state::awareness::{JobKind, JobPlace, JobStatus};
 
 use super::estimate_bar;
 use super::floating_pane::{
@@ -632,10 +632,11 @@ fn kind_chip(row: &JobRow, theme: &Theme) -> Div {
         .debug_selector(selector("kind", &row.id))
 }
 
-/// Who started it: a person for a worker's workspace, the robot for the
-/// orchestrator, its full name (agent, task) on hover.
+/// Who started it: a person for a worker's workspace or a split pane, the
+/// robot for the orchestrator, its full name (agent, task) on hover.
 fn started_by_chip(row: &JobRow, theme: &Theme) -> impl IntoElement {
-    let icon = if row.started_by.is_some() {
+    let in_pane = matches!(row.started_in, Some(JobPlace::Pane(_)));
+    let icon = if in_pane || row.started_by.is_some() {
         heroicon(icons::USER_SMALL)
     } else {
         heroicon(icons::ROBOT).size(px(14.0))
@@ -1108,7 +1109,7 @@ mod tests {
     const LONG: &str = "zsh -c 'cd /Users/me/Workspaces/shelbi/desktop && cargo clippy --all-targets -- -D warnings && cargo test'";
 
     fn job(id: &str, kind: JobKind, target: &str, label: Option<&str>, started_at: DateTime<Utc>) -> Job {
-        Job { id: id.into(), kind, target: target.into(), label: label.map(str::to_string), started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, remote: None }
+        Job { id: id.into(), kind, target: target.into(), label: label.map(str::to_string), started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, started_in: None, remote: None }
     }
 
     fn set_jobs(jobs: Vec<Job>) {

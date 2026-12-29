@@ -273,7 +273,7 @@ fn answer(named: Option<&str>, identity: Option<&str>, request: Option<&Value>) 
     Ok(match request {
         JobRequest::Add { kind, target, label, estimate_secs, key, .. } => {
             let estimate = estimate_secs.map(Duration::from_secs);
-            let new = NewJob { kind, target, label, estimate, started_by: Some(caller.starter) };
+            let new = NewJob { kind, target, label, estimate, started_by: Some(caller.starter), started_in: None };
             match (kind, key) {
                 (JobKind::Ci | JobKind::Pr, _) => {
                     json!({"job": awareness::add_job_at(project, new, None).map_err(|e| anyhow!(e))?})

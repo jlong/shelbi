@@ -14,7 +14,9 @@
 
 use std::fmt;
 
-use super::{PaneContent, MAX_PANES};
+use shelbi_state::awareness::JobPlace;
+
+use super::{PaneContent, PaneId, MAX_PANES};
 use crate::nav::View;
 use crate::session::PaneActivity;
 use crate::view::{RunningJob, SidebarModel};
@@ -115,25 +117,43 @@ impl Page {
 
     /// The running jobs that belong to this page's main pane, oldest first,
     /// by `model`, the sidebar of the project the page is in: on the
-    /// Orchestrator those no workspace started, on a workspace its own, and
-    /// on a review those of the slot it is loaded on. Every other page has
-    /// none. `model` holds one project's jobs, so a workspace of the same
-    /// name elsewhere never comes into it.
+    /// Orchestrator those its session started, on a workspace those its worker
+    /// started for the task it is on now, and on a review those of the slot it
+    /// is loaded on, started for this issue. Every other page has none, and a
+    /// job that outlives its task, or that nobody says who started, is on no
+    /// page: the Jobs screen has it. `model` holds one project's jobs, so a
+    /// workspace of the same name elsewhere never comes into it.
     pub fn jobs<'a>(&self, model: &'a SidebarModel) -> Vec<&'a RunningJob> {
-        let starter = match self {
-            Page::Orchestrator => None,
-            Page::Workspace(name) => Some(name.as_str()),
+        let worker = |workspace: &str, task: Option<&str>| {
+            running(model, |job| job.started_by.as_ref().is_some_and(|by| by.serves(workspace, task)))
+        };
+        match self {
+            Page::Orchestrator => running(model, |job| {
+                job.started_by.is_none() && job.started_in == Some(JobPlace::Orchestrator)
+            }),
+            Page::Workspace(name) => {
+                let row = model.workspaces.iter().find(|w| w.name == *name);
+                worker(name, row.and_then(|w| w.current_task.as_deref()))
+            }
             Page::Review(issue) => {
                 let slot = model.reviews.iter().find(|r| r.task_id == *issue).and_then(|r| r.workspace.as_deref());
-                match slot {
-                    Some(slot) => Some(slot),
-                    None => return Vec::new(),
-                }
+                slot.map(|slot| worker(slot, Some(issue))).unwrap_or_default()
             }
-            _ => return Vec::new(),
-        };
-        model.running_jobs.iter().filter(|job| job.workspace.as_deref() == starter).collect()
+            _ => Vec::new(),
+        }
     }
+}
+
+/// The running jobs started in split pane `id`, by its shell or the agent in
+/// it, oldest first. They follow the pane when it moves to another page.
+pub fn pane_jobs<'a>(model: &'a SidebarModel, id: &PaneId) -> Vec<&'a RunningJob> {
+    running(model, |job| {
+        job.started_by.is_none() && matches!(&job.started_in, Some(JobPlace::Pane(pane)) if pane == id.as_str())
+    })
+}
+
+fn running(model: &SidebarModel, whose: impl Fn(&RunningJob) -> bool) -> Vec<&RunningJob> {
+    model.running_jobs.iter().filter(|job| whose(job)).collect()
 }
 
 /// The page as a sentence names it: "the Orchestrator", "workspace alpha".
@@ -222,7 +242,10 @@ pub fn moved_note(from: &Page, moved: &[(String, Page)]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shelbi_state::awareness::JobStarter;
+
     use crate::panes::{LaunchKind, PaneLaunch};
+    use crate::view::{WorkspaceBadge, WorkspaceRow};
 
     fn session(kind: LaunchKind) -> PaneContent {
         PaneContent::Session(PaneLaunch { kind, dir: "/src".into() })
@@ -261,37 +284,95 @@ mod tests {
         assert_eq!(gone(&model), (false, false), "the config is broken");
     }
 
-    #[test]
-    fn a_running_job_is_on_the_page_of_whoever_started_it() {
-        let job = |id: &str, by: Option<&str>| RunningJob {
+    fn job(id: &str, by: Option<(&str, Option<&str>)>, place: Option<JobPlace>) -> RunningJob {
+        RunningJob {
             id: id.into(),
             label: format!("{id}'s"),
-            workspace: by.map(str::to_string),
-        };
+            started_by: by.map(|(workspace, task)| JobStarter {
+                workspace: workspace.into(),
+                agent: None,
+                task: task.map(str::to_string),
+            }),
+            started_in: place,
+        }
+    }
+
+    fn on(model: &SidebarModel, page: Page) -> Vec<&str> {
+        page.jobs(model).into_iter().map(|j| j.id.as_str()).collect()
+    }
+
+    /// `alpha` works on `task`; review `r-1` is loaded on slot `review-1`.
+    fn working_on(task: Option<&str>) -> SidebarModel {
         let review = |id: &str, slot: Option<&str>| crate::view::ReviewRow {
             task_id: id.into(),
             workspace: slot.map(str::to_string),
             ..Default::default()
         };
         let mut model = SidebarModel::skeleton("p");
-        model.reviews = vec![review("t-1", Some("review-1")), review("t-2", None)];
+        model.workspaces = vec![WorkspaceRow {
+            name: "alpha".into(),
+            machine: "hub".into(),
+            is_remote: false,
+            current_task: task.map(str::to_string),
+            agent: None,
+            badge: WorkspaceBadge::Working,
+            pause_reason: None,
+            pause_detail: None,
+            waiting_on: None,
+        }];
+        model.reviews = vec![review("r-1", Some("review-1")), review("r-2", None)];
+        model
+    }
+
+    #[test]
+    fn a_running_job_is_on_the_pane_it_was_started_from_and_no_other() {
+        let pane = PaneId::parse("k3v7q2xa").unwrap();
+        let orchestrator = || Some(JobPlace::Orchestrator);
+        let mut model = working_on(Some("t-1"));
         model.running_jobs = vec![
-            job("j1", None),
-            job("j2", Some("alpha")),
-            job("j3", Some("review-1")),
-            job("j4", Some("alpha")),
-            job("j5", None),
+            job("j1", None, orchestrator()),
+            job("j2", Some(("alpha", Some("t-1"))), None),
+            job("j3", Some(("review-1", Some("r-1"))), None),
+            job("j4", Some(("alpha", None)), None),
+            job("j5", None, orchestrator()),
+            job("j6", None, Some(JobPlace::Pane("k3v7q2xa".into()))),
+            job("j7", None, None),
+            job("j8", Some(("beta", Some("t-1"))), None),
         ];
-        let ids = |page: Page| page.jobs(&model).into_iter().map(|j| j.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(ids(Page::Orchestrator), ["j1", "j5"]);
-        assert_eq!(ids(Page::Workspace("alpha".into())), ["j2", "j4"]);
-        assert!(ids(Page::Workspace("beta".into())).is_empty());
-        assert_eq!(ids(Page::Review("t-1".into())), ["j3"], "the slot it is loaded on");
-        assert!(ids(Page::Review("t-2".into())).is_empty(), "on no slot: not the orchestrator's");
-        assert!(ids(Page::Review("gone".into())).is_empty());
+        assert_eq!(on(&model, Page::Orchestrator), ["j1", "j5"], "not the pane's, nor nobody's");
+        assert_eq!(on(&model, Page::Workspace("alpha".into())), ["j2", "j4"]);
+        assert!(on(&model, Page::Workspace("gone".into())).is_empty());
+        assert_eq!(on(&model, Page::Review("r-1".into())), ["j3"], "the slot it is loaded on");
+        assert!(on(&model, Page::Review("r-2".into())).is_empty(), "on no slot: not the orchestrator's");
+        assert!(on(&model, Page::Review("gone".into())).is_empty());
         for page in PERMANENT.into_iter().filter(|page| *page != Page::Orchestrator) {
-            assert!(ids(page.clone()).is_empty(), "{page}");
+            assert!(on(&model, page.clone()).is_empty(), "{page}");
         }
+        let in_pane = |id| pane_jobs(&model, id).into_iter().map(|j| j.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(in_pane(&pane), ["j6"]);
+        assert!(in_pane(&PaneId::parse("zzzzzzzz").unwrap()).is_empty());
+    }
+
+    /// A job can outlive the issue it was started for. Whoever has the
+    /// workspace, or the review slot, next didn't start it.
+    #[test]
+    fn a_job_that_outlives_its_task_is_not_the_next_ones() {
+        let jobs = vec![
+            job("j1", Some(("alpha", Some("t-1"))), None),
+            job("j2", Some(("alpha", Some("t-2"))), None),
+            job("j3", Some(("review-1", Some("r-0"))), None),
+        ];
+        let alpha = |task| {
+            let model = SidebarModel { running_jobs: jobs.clone(), ..working_on(task) };
+            let ids = on(&model, Page::Workspace("alpha".into())).join(" ");
+            for page in [Page::Orchestrator, Page::Review("r-1".into())] {
+                assert!(on(&model, page.clone()).is_empty(), "{page}: nor anyone else's");
+            }
+            ids
+        };
+        assert_eq!(alpha(Some("t-1")), "j1");
+        assert_eq!(alpha(Some("t-2")), "j2", "t-1's job stays off t-2's pane");
+        assert_eq!(alpha(None), "", "idle: its worker is gone");
     }
 
     #[test]

@@ -3255,6 +3255,7 @@ impl Run {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            started_in: None,
             remote: None,
         };
         let jobs = vec![
@@ -3389,16 +3390,19 @@ impl Run {
 
     /// The running jobs along the bottom of the pane they belong to
     /// (`pane-job-pills`): the orchestrator's (`job-pills`), beside a shell
-    /// with long labels (`job-pills-split`), in a main pane as narrow as it
+    /// with a job of its own (`job-pills-split`), in a main pane as narrow as it
     /// goes (`job-pills-narrow`), and charlie's (`job-pills-workspace`).
     fn job_pills(&mut self) {
         use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
         use shelbi_app::view::RunningJob;
+        use shelbi_state::awareness::{JobPlace, JobStarter};
         let was = self.sidebar.running_jobs.clone();
+        let charlies = self.sidebar.workspaces.iter().find(|w| w.name == "charlie").and_then(|w| w.current_task.clone());
         let job = |id: &str, label: &str, by: Option<&str>| RunningJob {
             id: id.into(),
             label: label.into(),
-            workspace: by.map(str::to_string),
+            started_by: by.map(|ws| JobStarter { workspace: ws.into(), agent: None, task: charlies.clone() }),
+            started_in: by.is_none().then_some(JobPlace::Orchestrator),
         };
         self.sidebar.running_jobs = vec![
             job("j4", "Desktop build", None),
@@ -3419,6 +3423,7 @@ impl Run {
         };
         command(self, PaneCommand::SplitRight);
         handle.update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_pane_job("j8", "Pane tests", cx)).unwrap();
         self.settle(handle);
         self.capture(handle, "job-pills-split");
         for _ in 0..12 {
