@@ -160,12 +160,14 @@ pub fn end(project: &str, machine: &str, id: &PaneId) -> Result<(), String> {
     remote_session::signal(&host, &app_session::pane_session_name(project, id), Some(HANGUP)).map_err(|e| e.to_string())
 }
 
-/// What pane `id`'s session on `machine` is doing. Blocking.
+/// What pane `id`'s session on `machine` is doing. Background work (a gone
+/// page's sweep), so a machine that is down answers `Unknown` from the polls'
+/// last failure rather than with an `ssh` of its own. Blocking.
 pub fn activity(project: &str, machine: &str, id: &PaneId) -> PaneActivity {
     let Ok(host) = host_of(project, machine) else {
         return PaneActivity::Unknown;
     };
-    match remote_session::open_stream(&host, &app_session::pane_session_name(project, id)) {
+    match remote_session::open_stream_in_background(&host, &app_session::pane_session_name(project, id)) {
         Ok(stream) => transport_activity(Box::new(stream)),
         Err(RemoteAttachError::NoSession { .. }) => PaneActivity::Ended,
         Err(_) => PaneActivity::Unknown,
