@@ -118,6 +118,11 @@ event's `log=`), and its exit code and last 20 lines to `result.json` beside
 it. Read the output with [`shelbi job log`](#log). The session is removed once
 the job ends; a finished job's sheet shows its saved output.
 
+While a job runs, the desktop app also shows it as a pill along the bottom of
+the pane it was started from: the Orchestrator's, or the workspace whose agent
+started it. Click the pill to open that job on the Jobs screen. This goes for
+[`shelbi job watch`](#watch) too.
+
 ## watch
 
 Watches something already running:

@@ -104,11 +104,18 @@ pub struct SidebarModel {
     pub orchestrator_status: Option<String>,
     /// How many jobs are running in the project: the ones `shelbi job list`
     /// (without `--all`) shows, which are the Jobs screen's running rows
-    /// ([`crate::jobs::active_job_count`]). The Jobs & Reminders nav row shows
+    /// ([`crate::jobs::running_jobs`]). The Jobs & Reminders nav row shows
     /// it while it is above zero ([`SidebarModel::nav_count`]). Read with the
     /// rest of the sidebar, off the UI thread; `0` from a far machine too old
     /// to send it.
     pub active_jobs: usize,
+    /// Those jobs, oldest first, each with the workspace that started it: a
+    /// client shows them on the pane they belong to
+    /// ([`crate::panes::pages::Page::jobs`]). Read together with
+    /// [`SidebarModel::active_jobs`]; empty from a far machine too old to
+    /// send them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub running_jobs: Vec<RunningJob>,
     /// The project's pending review bumps (`bump-queued-review`): a queued
     /// issue waiting for a review workspace's agent to finish its turn before
     /// it swaps in, or a bump that failed. Each shows on its issue's Queued
@@ -116,6 +123,31 @@ pub struct SidebarModel {
     /// too old to send them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub review_bumps: Vec<ReviewBumpNote>,
+}
+
+/// A running job, as the pane it belongs to shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunningJob {
+    /// The store id (`j<N>`), which the Jobs screen opens it by.
+    pub id: String,
+    /// Its `--label`, or a short description of what it runs or watches, on
+    /// one line.
+    pub label: String,
+    /// The workspace whose agent started it. `None` for the orchestrator's
+    /// and the user's own, which report to the orchestrator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+impl RunningJob {
+    pub fn from_job(job: &shelbi_state::awareness::Job) -> Self {
+        RunningJob {
+            id: job.id.clone(),
+            label: crate::jobs::one_line(&job.display_label()),
+            workspace: job.started_by.as_ref().map(|by| by.workspace.clone()),
+        }
+    }
 }
 
 /// A pending review bump, as the sidebar shows it on the bumped issue's
@@ -848,6 +880,7 @@ impl SidebarModel {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            running_jobs: Vec::new(),
             review_bumps: Vec::new(),
         }
     }
@@ -1086,6 +1119,7 @@ impl SidebarModel {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            running_jobs: Vec::new(),
             review_bumps: Vec::new(),
         }
     }

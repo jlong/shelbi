@@ -39,6 +39,7 @@ use shelbi_state::awareness::{job_id_number, short_sha, Job, JobKind, JobRecord,
 
 use crate::estimate::{EstimateProgress, OVERDUE_TONE};
 use crate::theme::Tone;
+use crate::view::RunningJob;
 
 /// The screen's title.
 pub const TITLE: &str = "Jobs";
@@ -117,17 +118,17 @@ pub fn read_local(project: &str) -> JobsRead {
     }
 }
 
-/// How many jobs are running in `project`: the jobs still in its awareness
-/// store, which `shelbi job list` (without `--all`) lists and the Jobs screen
-/// shows as its running rows ([`read_local`]'s `running`). Commands and
-/// watches alike, whoever started them; finished jobs and reminders never
-/// count. `0` when the store can't be read. The sidebar's Jobs & Reminders
-/// row shows it ([`crate::view::SidebarModel::active_jobs`]). Reads one small
-/// file, so call it off the UI thread.
-pub fn active_job_count(project: &str) -> usize {
-    shelbi_state::awareness::read_awareness(project)
-        .map(|store| store.jobs.len())
-        .unwrap_or(0)
+/// The jobs running in `project`, oldest first: the jobs still in its
+/// awareness store, which `shelbi job list` (without `--all`) lists and the
+/// Jobs screen shows as its running rows ([`read_local`]'s `running`).
+/// Commands and watches alike, whoever started them; finished jobs and
+/// reminders never count. None when the store can't be read. The sidebar
+/// carries them ([`crate::view::SidebarModel::running_jobs`]). Reads one
+/// small file, so call it off the UI thread.
+pub fn running_jobs(project: &str) -> Vec<RunningJob> {
+    let mut jobs = shelbi_state::awareness::read_awareness(project).map(|store| store.jobs).unwrap_or_default();
+    jobs.sort_by_key(|job| job.started_at);
+    jobs.iter().map(RunningJob::from_job).collect()
 }
 
 /// The last line of the log at `path` that has something on it, as a row

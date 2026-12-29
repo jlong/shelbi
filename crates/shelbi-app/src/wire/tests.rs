@@ -28,7 +28,7 @@ use crate::overlay::palette_search::{IssueDoc, SearchCorpus};
 use crate::settings::summary::ProjectSummary;
 use crate::view::{
     MachineRow, MachineWorkspace, MachinesModel, NavItem, ReviewRow, ReviewSlot, ReviewState,
-    SidebarModel, SlotAssignment, WorkspaceBadge, WorkspaceRow,
+    RunningJob, SidebarModel, SlotAssignment, WorkspaceBadge, WorkspaceRow,
 };
 
 /// `value` serializes to exactly `expected`, and decodes back equal.
@@ -127,6 +127,10 @@ fn sidebar_model_round_trips() {
         session_lost: Some("logged out".into()),
         orchestrator_status: Some("supervisor gave up: crash loop".into()),
         active_jobs: 3,
+        running_jobs: vec![
+            RunningJob { id: "j1".into(), label: "Watch CI".into(), workspace: None },
+            RunningJob { id: "j2".into(), label: "Desktop build".into(), workspace: Some("alpha".into()) },
+        ],
         review_bumps: Vec::new(),
     };
     assert_round_trip(
@@ -165,7 +169,11 @@ fn sidebar_model_round_trips() {
             "unread_errors": 3,
             "session_lost": "logged out",
             "orchestrator_status": "supervisor gave up: crash loop",
-            "active_jobs": 3
+            "active_jobs": 3,
+            "running_jobs": [
+                { "id": "j1", "label": "Watch CI" },
+                { "id": "j2", "label": "Desktop build", "workspace": "alpha" }
+            ]
         }),
     );
 

@@ -17,7 +17,7 @@ use std::fmt;
 use super::{PaneContent, MAX_PANES};
 use crate::nav::View;
 use crate::session::PaneActivity;
-use crate::view::SidebarModel;
+use crate::view::{RunningJob, SidebarModel};
 
 /// The session name the orchestrator's chat is shown under ([`View::Session`]).
 const ORCHESTRATOR_SESSION: &str = "orch";
@@ -111,6 +111,28 @@ impl Page {
             Page::Review(issue) => model.knows_its_rows() && !model.reviews.iter().any(|r| r.task_id == *issue),
             _ => false,
         }
+    }
+
+    /// The running jobs that belong to this page's main pane, oldest first,
+    /// by `model`, the sidebar of the project the page is in: on the
+    /// Orchestrator those no workspace started, on a workspace its own, and
+    /// on a review those of the slot it is loaded on. Every other page has
+    /// none. `model` holds one project's jobs, so a workspace of the same
+    /// name elsewhere never comes into it.
+    pub fn jobs<'a>(&self, model: &'a SidebarModel) -> Vec<&'a RunningJob> {
+        let starter = match self {
+            Page::Orchestrator => None,
+            Page::Workspace(name) => Some(name.as_str()),
+            Page::Review(issue) => {
+                let slot = model.reviews.iter().find(|r| r.task_id == *issue).and_then(|r| r.workspace.as_deref());
+                match slot {
+                    Some(slot) => Some(slot),
+                    None => return Vec::new(),
+                }
+            }
+            _ => return Vec::new(),
+        };
+        model.running_jobs.iter().filter(|job| job.workspace.as_deref() == starter).collect()
     }
 }
 
@@ -237,6 +259,39 @@ mod tests {
         model.board_failed = false;
         model.config_error = Some("bad yaml".into());
         assert_eq!(gone(&model), (false, false), "the config is broken");
+    }
+
+    #[test]
+    fn a_running_job_is_on_the_page_of_whoever_started_it() {
+        let job = |id: &str, by: Option<&str>| RunningJob {
+            id: id.into(),
+            label: format!("{id}'s"),
+            workspace: by.map(str::to_string),
+        };
+        let review = |id: &str, slot: Option<&str>| crate::view::ReviewRow {
+            task_id: id.into(),
+            workspace: slot.map(str::to_string),
+            ..Default::default()
+        };
+        let mut model = SidebarModel::skeleton("p");
+        model.reviews = vec![review("t-1", Some("review-1")), review("t-2", None)];
+        model.running_jobs = vec![
+            job("j1", None),
+            job("j2", Some("alpha")),
+            job("j3", Some("review-1")),
+            job("j4", Some("alpha")),
+            job("j5", None),
+        ];
+        let ids = |page: Page| page.jobs(&model).into_iter().map(|j| j.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(Page::Orchestrator), ["j1", "j5"]);
+        assert_eq!(ids(Page::Workspace("alpha".into())), ["j2", "j4"]);
+        assert!(ids(Page::Workspace("beta".into())).is_empty());
+        assert_eq!(ids(Page::Review("t-1".into())), ["j3"], "the slot it is loaded on");
+        assert!(ids(Page::Review("t-2".into())).is_empty(), "on no slot: not the orchestrator's");
+        assert!(ids(Page::Review("gone".into())).is_empty());
+        for page in PERMANENT.into_iter().filter(|page| *page != Page::Orchestrator) {
+            assert!(ids(page.clone()).is_empty(), "{page}");
+        }
     }
 
     #[test]

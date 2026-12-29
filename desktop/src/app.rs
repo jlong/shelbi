@@ -10403,6 +10403,7 @@ impl ShelbiWindow {
                     .into_any_element()
             }
         };
+        let body = self.over_job_pills(body, theme, cx);
         // A split tab lays the main pane's view out among its others; a tab
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
@@ -11979,6 +11980,9 @@ pub(crate) mod surface_host;
 
 #[path = "app_pane_menu.rs"]
 mod pane_menu_host;
+
+#[path = "app_job_pills.rs"]
+mod job_pills;
 
 #[path = "app_pane_drag.rs"]
 mod pane_drag_host;
