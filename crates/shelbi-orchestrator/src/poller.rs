@@ -9861,6 +9861,59 @@ Auto mode works better when it knows your environment. Takes about a minute.
     // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
     #[cfg(unix)]
     #[test]
+    fn limit_resume_dated_reset_waits_for_its_date_and_survives_a_restart() {
+        let stalled_at = Utc.with_ymd_and_hms(2026, 12, 27, 19, 17, 0).unwrap();
+        let due = Utc.with_ymd_and_hms(2026, 12, 29, 4, 0, 0).unwrap()
+            + chrono::Duration::seconds(LIMIT_RESUME_GRACE_SECS);
+        let incident = LimitResumeIncident {
+            task_id: "task-a".into(),
+            banner: "weekly-limit-dec-28".into(),
+            reset_hint: Some("Dec 28 at 11pm (America/New_York)".into()),
+        };
+        let attempt = LimitResumeAction::Attempt {
+            incident: incident.clone(),
+        };
+        let mut state = LimitResumeState::default();
+        let mut tick = |now| advance_limit_resume(&mut state, &incident, stalled_at, now, false);
+        assert_eq!(tick(stalled_at), LimitResumeAction::Scheduled { due });
+        // 11pm on the 27th is not the reset.
+        assert_eq!(tick(due - chrono::Duration::days(1)), LimitResumeAction::None);
+        assert_eq!(tick(due), attempt);
+
+        // A hub that comes back days after the reset resumes at once.
+        let restarted_at = due + chrono::Duration::days(3);
+        let mut state = LimitResumeState::default();
+        let mut tick = |now| advance_limit_resume(&mut state, &incident, stalled_at, now, false);
+        assert_eq!(tick(restarted_at), LimitResumeAction::Scheduled { due });
+        assert_eq!(tick(restarted_at), attempt);
+    }
+
+    #[test]
+    fn limit_resume_uncertain_dated_reset_needs_human() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 27, 19, 17, 0).unwrap();
+        for hint in [
+            "Feb 30 at 11pm (America/New_York)",
+            "Dec 28 at 11pm (ET)",
+            "Dec 28 at 11pm or later (America/New_York)",
+        ] {
+            let incident = LimitResumeIncident {
+                task_id: "task-a".into(),
+                banner: hint.into(),
+                reset_hint: Some(hint.into()),
+            };
+            assert_eq!(
+                advance_limit_resume(&mut LimitResumeState::default(), &incident, now, now, true),
+                LimitResumeAction::NeedsHuman {
+                    reason: "unparseable-reset"
+                },
+                "{hint}"
+            );
+        }
+    }
+
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
+    #[test]
     fn limit_resume_fresh_banner_restarts_the_cycle() {
         // Worker resumed, worked, and hit the NEXT window: the new banner
         // carries a different reset time and must re-schedule from scratch —
