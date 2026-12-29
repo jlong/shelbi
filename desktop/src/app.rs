@@ -11255,6 +11255,10 @@ impl ShelbiWindow {
             .on_action(cx.listener(|this, link: &crate::links::OpenDocLink, window, cx| {
                 this.run(CommandKind::OpenDoc { path: link.path.clone() }, window, cx)
             }))
+            // One that led out of the docs: opened nowhere, said so.
+            .on_action(cx.listener(|this, link: &crate::links::RefusedDocLink, _, cx| {
+                this.show_toast(Some(shelbi_app::toast::Toast::link_outside_docs(&link.url)), cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(None, window, cx)))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close_window(window, cx)))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, cx| {
