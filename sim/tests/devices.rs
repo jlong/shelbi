@@ -50,6 +50,19 @@ fn nothing_starts_until_the_user_has_chosen_a_limit() {
 }
 
 #[test]
+fn a_limit_chosen_again_applies_to_the_next_start() {
+    let m = Machine::new(1);
+    m.add("B", "iPhone 17");
+    started(&ask("iPhone 17"));
+    let refused = sims::start(&ask("iPhone 17")).unwrap_err();
+    assert!(matches!(refused, SimError::AtLimit { limit: 1, .. }), "{refused}");
+    // As Settings or `shelbi sim setup` saves it.
+    shelbi_orchestrator::sim_setup::save_limit(2).unwrap();
+    started(&ask("iPhone 17"));
+    assert_eq!(sims::list().unwrap().len(), 2, "{}", m.tell());
+}
+
+#[test]
 fn the_limit_counts_every_project_and_says_what_is_running() {
     let m = Machine::new(1);
     started(&StartSim { project: "other".into(), ..ask_as("iPhone 17", "alpha", "fix-login") });

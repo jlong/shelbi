@@ -81,6 +81,7 @@ pub mod session_process_backend;
 pub mod sidebar_model;
 #[cfg(unix)]
 pub mod sim_client;
+pub mod sim_setup;
 pub mod simulators;
 pub mod source;
 pub mod state_write;

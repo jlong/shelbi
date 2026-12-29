@@ -27,7 +27,7 @@ fn model(name: &str, os: &str) -> SimModel {
 }
 
 fn machine(devices: Vec<ListedDevice>) -> SimInventory {
-    let support = SimSupport { platform: SimPlatform::Ios, level: SupportLevel::Live, why: None, tools: None };
+    let support = SimSupport { platform: SimPlatform::Ios, level: SupportLevel::Live, why: None, tools: None, wants_companion: false };
     SimInventory { devices, models: vec![model("iPhone 17", "iOS 27.2"), model("iPhone 16", "iOS 27.2")], support: vec![support] }
 }
 
@@ -91,7 +91,7 @@ fn a_free_device_of_the_newest_system_is_used_and_otherwise_one_is_made() {
 #[test]
 fn a_machine_that_runs_none_says_why() {
     let why = Some("iOS simulators run only on a Mac.".to_string());
-    let support = vec![SimSupport { platform: SimPlatform::Ios, level: SupportLevel::None, why, tools: None }];
+    let support = vec![SimSupport { platform: SimPlatform::Ios, level: SupportLevel::None, why, tools: None, wants_companion: false }];
     let none = SimInventory { support, ..Default::default() };
     assert_eq!(chosen("iPhone 17", &none, &[]), "simulators can't run on this machine: iOS simulators run only on a Mac.");
 }

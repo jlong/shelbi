@@ -132,7 +132,8 @@ impl Backend for Fake {
     async fn support(&self) -> SimSupport {
         let why = self.knob("unsupported");
         let level = if why.is_some() { SupportLevel::Screenshots } else { SupportLevel::Live };
-        SimSupport { platform: SimPlatform::Ios, level, why, tools: Some("Pretend 1.0".into()) }
+        let wants_companion = why.is_some() && self.knob("wants_companion").is_some();
+        SimSupport { platform: SimPlatform::Ios, level, why, tools: Some("Pretend 1.0".into()), wants_companion }
     }
 
     async fn inventory(&self) -> Result<SimInventory> {

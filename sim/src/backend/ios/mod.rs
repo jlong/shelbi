@@ -67,7 +67,20 @@ impl Facts {
     fn support(&self) -> SimSupport {
         let (level, why) = self.judge();
         let tools = self.xcode.as_ref().map(|version| format!("Xcode {version}"));
-        SimSupport { platform: SimPlatform::Ios, level, why, tools }
+        let wants_companion = level == SupportLevel::Screenshots && self.supported() && !self.has_companion();
+        SimSupport { platform: SimPlatform::Ios, level, why, tools, wants_companion }
+    }
+
+    /// Whether this Mac and its Xcode can show live video, given a companion.
+    fn supported(&self) -> bool {
+        self.xcode.is_some()
+            && self.apple_silicon
+            && major(&self.macos) >= OLDEST_MACOS
+            && self.xcode_major() >= OLDEST_XCODE
+    }
+
+    fn has_companion(&self) -> bool {
+        self.companion.as_deref().is_some_and(Path::is_file)
     }
 
     fn judge(&self) -> (SupportLevel, Option<String>) {
@@ -368,6 +381,19 @@ mod tests {
             assert!(why.contains(says) && why.contains("Only screenshots"), "{why}");
         }
         assert_eq!(facts(None, "26.6", true, Some(&here)).judge().0, SupportLevel::None);
+    }
+
+    #[test]
+    fn setup_offers_the_companion_only_where_it_is_all_that_is_missing() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join(file!()).to_string_lossy().into_owned();
+        let wants = |f: Facts| f.support().wants_companion;
+        assert!(wants(facts(Some("27.2"), "26.6", true, None)));
+        assert!(wants(facts(Some("26.2"), "15.0", true, Some("/no/such"))));
+        assert!(!wants(facts(Some("27.2"), "26.6", true, Some(&here))), "it is there");
+        assert!(!wants(facts(Some("27.2"), "26.6", false, None)), "an Intel Mac can't run it");
+        assert!(!wants(facts(Some("27.2"), "14.7", true, None)), "nor an older macOS");
+        assert!(!wants(facts(Some("16.4"), "26.6", true, None)), "nor an older Xcode");
+        assert!(!wants(facts(None, "26.6", true, None)), "nor no Xcode");
     }
 
     #[test]
