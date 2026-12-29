@@ -27,7 +27,7 @@ use shelbi_proto::control::MutationKind;
 use super::*;
 use crate::feeds::tests::canned_hub;
 use crate::remote_fixture::{far_column, FarHost, HOST, PROJECT, USER};
-use crate::views::session_view::SessionDeps;
+use crate::views::session_view::{SessionConnector as _, SessionDeps};
 use crate::views::settings_nav::SettingsPage;
 
 pub(super) fn setup(cx: &mut TestAppContext) {
@@ -828,19 +828,26 @@ fn a_file_dropped_on_a_far_terminal_lands_on_the_far_machine(cx: &mut TestAppCon
     let far = FarHost::new("drop");
     let handle = open(cx, &far);
     let link = read(cx, handle, |w, _| w.project_handle.link.clone());
-    let local = std::env::temp_dir().join(format!("rwf-drop-{}.png", std::process::id()));
-    std::fs::write(&local, b"\x89PNG not really").unwrap();
+    let local = std::env::temp_dir().join(format!("rwf-drop-{}", std::process::id()));
+    let (shot, src) = (local.join("shot.png"), local.join("src"));
+    std::fs::create_dir_all(src.join("a")).unwrap();
+    std::fs::write(&shot, b"\x89PNG not really").unwrap();
+    std::fs::write(src.join("a/b.txt"), "b").unwrap();
 
-    let pasted = shelbi_app::far::upload(&link, std::slice::from_ref(&local)).unwrap();
-    assert_eq!(pasted.len(), 1);
-    assert!(pasted[0].starts_with(far.drops()), "a far temp path: {pasted:?}");
-    assert_eq!(pasted[0].file_name(), local.file_name());
-    assert_eq!(std::fs::read(&pasted[0]).unwrap(), b"\x89PNG not really", "the far file holds the drop");
-
-    // A folder isn't sent.
-    let folder = shelbi_app::far::upload(&link, &[std::env::temp_dir()]).unwrap_err();
-    assert!(folder.contains("is a folder") && folder.contains(HOST), "{folder}");
-    let _ = std::fs::remove_file(&local);
+    // As a pane of the window asks for its own session, and as an editor
+    // window does for the host.
+    let pane = crate::views::session_view::LiveConnector::over(&link)
+        .drop_route(PROJECT, &shelbi_app::session::SessionRef::Orchestrator);
+    for route in [pane, link.host_drops()] {
+        let shelbi_app::drops::DropRoute::Far(machine) = route else {
+            panic!("a far pane would paste this machine's paths");
+        };
+        let sent = shelbi_app::drops::send(&*machine, &[shot.clone(), src.clone()]).unwrap();
+        assert!(sent.paths.iter().all(|p| p.starts_with(far.drops())), "far paths: {sent:?}");
+        assert_eq!(std::fs::read(&sent.paths[0]).unwrap(), b"\x89PNG not really", "the far file holds the drop");
+        assert_eq!(std::fs::read_to_string(sent.paths[1].join("a/b.txt")).unwrap(), "b");
+    }
+    let _ = std::fs::remove_dir_all(&local);
 }
 
 #[gpui::test]

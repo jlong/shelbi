@@ -56,6 +56,10 @@
 //! natively refuses ([`RemoteError::NoLongerNative`], kept as the refusal
 //! for the window to offer Reopen) rather than have commands sent to it.
 //!
+//! **Drops** ([`crate::drops`]). Files dropped on any of these panes go to the
+//! host with the pane's own target, and the far side saves them on the machine
+//! that session runs on, passing them on when it's a second hop.
+//!
 //! **Split panes** ([`RemotePaneConnector`]). A pane in a remote tab runs on
 //! the far machine. Its session is spawned there by the far relay's `pane`
 //! service ([`crate::panes::remote`]: resolved with the far config, named
@@ -84,6 +88,7 @@ use super::{
     discovery_name, no_live_session_error, starting_error, ConnectFailure, Connected, Connector,
     GridSize, IdleInfo, PaneActivity, SessionRef,
 };
+use crate::drops::{DropRoute, ThroughLink};
 use crate::launch::link::{sign_in_refused, HostLink};
 use crate::panes::launch::LaunchRefused;
 use crate::panes::remote::{FarMenu, FarPlace, FarProbe, PaneReply, PaneRequest, PlacedShell, UNKNOWN_REQUEST};
@@ -170,6 +175,14 @@ impl Connector for RemoteSessionConnector {
             }
             attached => attached,
         }
+    }
+
+    fn drop_route(&self, project: &str, target: &SessionRef) -> DropRoute {
+        DropRoute::Far(Arc::new(ThroughLink {
+            link: self.link.clone(),
+            project: project.to_string(),
+            target: Some(target.to_target()),
+        }))
     }
 }
 
@@ -864,5 +877,9 @@ impl Connector for RemotePaneConnector {
             }
         }
         attach_pane_over(&*link, project, &self.id, self.on.as_deref(), fresh)
+    }
+
+    fn drop_route(&self, project: &str, _target: &SessionRef) -> DropRoute {
+        self.sessions.drop_route(project, &SessionRef::pane(&self.id, self.on.as_deref()))
     }
 }

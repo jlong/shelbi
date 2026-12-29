@@ -40,6 +40,10 @@
 //! doesn't ask it: it answers [`ClientError::RelayPanesUnsupported`], so the
 //! client can say the far Shelbi is too old to open panes.
 //!
+//! **Drops.** The `drop` service ([`drops`]) saves files for a session. It came
+//! without a new version: an older relay refuses it as unknown
+//! ([`shelbi_proto::UNKNOWN_SERVICE`]).
+//!
 //! **Backpressure.** The shared channel must never let one session's slow
 //! consumer stall another's. Each hub-side stream has a bounded inbound queue
 //! of whole frames; when it overflows the demux **drops the queue and asks the
@@ -63,9 +67,10 @@ use shelbi_proto::{
     RELAY_SERVICES_VERSION,
 };
 
+pub mod drops;
 pub mod services;
 
-pub use services::{control_refusal, PaneHandler, QueryHandler, SessionOpener};
+pub use services::{control_refusal, DropRouter, PaneHandler, QueryHandler, SessionOpener};
 
 use crate::error::ClientError;
 use crate::transport::{Transport, TransportHalves};
@@ -690,24 +695,6 @@ impl QueryStream {
     }
 }
 
-/// Send `bytes` on an open `put` stream ([`RelayService::Put`]) and wait for
-/// the far path the relay saved them at. Blocking.
-pub fn put_file(stream: RelayStream, bytes: &[u8]) -> Result<String, ClientError> {
-    if bytes.len() > services::MAX_PUT_LEN {
-        return Err(shelbi_proto::ProtoError::FrameTooLarge(bytes.len()).into());
-    }
-    let (mut reader, mut writer, shutdown) = Box::new(stream).split()?;
-    let answer = (|| {
-        writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        writer.write_all(bytes)?;
-        writer.flush()?;
-        let path = services::read_message(&mut reader)?.ok_or(ClientError::UnexpectedEof)?;
-        String::from_utf8(path).map_err(|_| ClientError::Relay("the far path isn't UTF-8".into()))
-    })();
-    shutdown();
-    answer
-}
-
 impl Drop for QueryStream {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
@@ -936,9 +923,13 @@ pub struct RelayServices {
     /// The far daemon's `hub.sock`, which the `changes` service subscribes on.
     /// Only the relay's own `subscribe` frame is ever written to it.
     pub hub_socket: Option<PathBuf>,
-    /// Where the `put` service saves the files a remote window drops on a
-    /// far terminal (each in a fresh directory under it). `None`: no `put`.
-    pub put_dir: Option<PathBuf>,
+    /// Where the `drop` service saves what is dropped on a terminal of this
+    /// machine (each item in a fresh directory under it). `None`: it takes none.
+    pub drop_dir: Option<PathBuf>,
+    /// Finds the machine a `drop` for one of a project's sessions goes to. The
+    /// far CLI injects one backed by `shelbi_orchestrator::session_connect`.
+    /// `None`: only a `drop` for this machine itself is taken.
+    pub drop: Option<DropRouter>,
     /// Resolves the `session` service's target to a transport to that
     /// session, wherever the far project runs it. The far CLI injects one
     /// backed by `shelbi_orchestrator::session_connect`. `None`: no `session`.
@@ -955,7 +946,8 @@ impl std::fmt::Debug for RelayServices {
             .field("query", &self.query.is_some())
             .field("control_socket", &self.control_socket)
             .field("hub_socket", &self.hub_socket)
-            .field("put_dir", &self.put_dir)
+            .field("drop_dir", &self.drop_dir)
+            .field("drop", &self.drop.is_some())
             .field("session", &self.session.is_some())
             .field("pane", &self.pane.is_some())
             .finish()

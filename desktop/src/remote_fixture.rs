@@ -13,7 +13,7 @@
 //! it writes with the real `config_write::apply` (so a changed file is
 //! refused as the real one refuses it); an app request it answers with the
 //! real `shelbi_orchestrator::far::answer_with` over recording fakes (no SSH,
-//! no session spawned). The relay's `put` saves under the fixture's
+//! no session spawned). The relay's `drop` saves under the fixture's
 //! directory. Nothing reaches the real
 //! `~/.shelbi`, the real hub or a network; both "sides" share the temp home,
 //! as one process.
@@ -632,7 +632,7 @@ impl FarHost {
         &self._home.root
     }
 
-    /// Where the relay's `put` saves dropped files.
+    /// Where the relay's `drop` saves dropped files.
     pub fn drops(&self) -> PathBuf {
         self.dir.join("drops")
     }
@@ -672,7 +672,8 @@ fn relay(dir: &Path, host: &str, pane: Option<shelbi_client::PaneHandler>) -> (C
         query: Some(shelbi_orchestrator::source::QueryAnswers::default().handler()),
         hub_socket: Some(dir.join("hub.sock")),
         control_socket: Some(dir.join("control.sock")),
-        put_dir: Some(dir.join("drops")),
+        drop_dir: Some(dir.join("drops")),
+        drop: Some(shelbi_orchestrator::session_connect::relay_drops()),
         // The far side's real opener, as `shelbi relay` injects it.
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
         // The fake far panes (none: an older far Shelbi).

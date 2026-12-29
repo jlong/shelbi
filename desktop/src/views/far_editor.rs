@@ -115,6 +115,10 @@ impl SessionConnector for FarSession {
     fn machine(&self) -> Option<&str> {
         Some(&self.host)
     }
+
+    fn drop_route(&self, _: &str, _: &SessionRef) -> shelbi_app::drops::DropRoute {
+        self.link.host_drops()
+    }
 }
 
 /// The far editor window's root.

@@ -1335,6 +1335,28 @@ fn open_stream_for(
     })
 }
 
+/// The machine `host`, taking what is dropped on a terminal of a session there,
+/// through its relay. A person is waiting on a drop, so it tries the machine
+/// rather than take the background polls' last failure ([`Asker::Person`]).
+pub struct HostDrops(pub Host);
+
+impl shelbi_app::drops::FarMachine for HostDrops {
+    fn name(&self) -> String {
+        host_label(&self.0)
+    }
+
+    fn open(&self) -> std::result::Result<shelbi_client::RelayStream, String> {
+        let (host, name) = (&self.0, self.name());
+        let here = || shelbi_proto::RelayService::Drop { project: String::new(), target: None };
+        let opened =
+            with_channel_for(host, &relay_bin_for_host(host), Asker::person(), |ch| ch.open_service(here()));
+        opened.map_err(|e| match e {
+            OpError::Client(e) => shelbi_app::drops::open_failure(&name, &e),
+            e => format!("Couldn't send files to {name}: {}.", unreachable(host, e).to_string().trim_end_matches('.')),
+        })
+    }
+}
+
 /// Build the default-size `SpawnSpec` for a remote dispatch launch line. The
 /// launch `cd`s into the worktree, sets the hub env and `exec`s the remote
 /// user's own login shell, so all it needs here is a POSIX shell that is on

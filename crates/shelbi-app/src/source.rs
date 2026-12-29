@@ -650,16 +650,18 @@ impl ProjectLink {
         self.relay.as_ref().is_none_or(|relay| relay.is_reachable())
     }
 
-    /// Save `bytes` as `file` in a fresh directory under the far machine's
-    /// temp directory (the relay's `put`), for a remote project, and answer
-    /// its far path. Blocking.
-    pub fn put_file(&self, file: &str, bytes: &[u8]) -> Result<String, String> {
-        let relay = self.relay.as_ref().ok_or_else(|| "not a project on another machine".to_string())?;
-        let host = relay.host().to_string();
-        let stream = relay
-            .open_service(shelbi_proto::RelayService::Put { file: file.to_string() })
-            .map_err(|e| format!("{host}: {e}"))?;
-        shelbi_client::put_file(stream, bytes).map_err(|e| format!("{host}: {e}"))
+    /// Where files dropped on a session of this link's own machine go: that
+    /// machine, for a remote project.
+    pub fn host_drops(&self) -> crate::drops::DropRoute {
+        use crate::drops::{DropRoute, ThroughLink};
+        match &self.relay {
+            None => DropRoute::Here,
+            Some(relay) => DropRoute::Far(Arc::new(ThroughLink {
+                link: relay.clone(),
+                project: self.key.name.clone(),
+                target: None,
+            })),
+        }
     }
 
     /// Start an editor session on the far machine for `file` (the far

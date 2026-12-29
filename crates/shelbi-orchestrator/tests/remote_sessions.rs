@@ -27,6 +27,7 @@ use shelbi_app::launch::link::HostLink;
 use shelbi_app::launch::remote::{FakeRemote, RemoteConnector, RemoteError, RemoteSession};
 use shelbi_app::panes::remote::{PaneReply, PaneRequest};
 use shelbi_app::panes::{LaunchKind, PaneId, PaneLaunch};
+use shelbi_app::drops::DropRoute;
 use shelbi_app::session::remote::{RemotePaneConnector, RemoteSessionConnector, CONNECTION_LOST};
 use shelbi_app::session::{
     reconnecting_notice, retry_connect, ConnectFailure, Connected, Connector, GridSize, ReconnectController,
@@ -253,6 +254,7 @@ impl Far {
     /// the next [`Far::go_down`] opens as unreachable. `midway` acts on the
     /// channels it opens.
     fn opener(&self, midway: &Midway) -> impl Fn(&str) -> Result<Arc<dyn RelayLink>, RemoteError> + Send + Sync + 'static {
+        let drops = self.home.path().join("drops");
         let (root, channels, down, control, query, sessions, pane, midway) = (
             self.root.clone(),
             self.channels.clone(),
@@ -276,7 +278,9 @@ impl Far {
                 query: query.clone(),
                 session: sessions.clone(),
                 pane: pane.clone(),
-                ..RelayServices::default()
+                drop_dir: Some(drops.clone()),
+                drop: Some(shelbi_orchestrator::session_connect::relay_drops()),
+                hub_socket: None,
             };
             let channel = relay(root.clone(), services, &channels, &midway);
             Ok(Arc::new(ChannelLink::new(host, channel)) as Arc<dyn RelayLink>)
@@ -897,6 +901,11 @@ struct ThirdMachine {
 }
 
 impl ThirdMachine {
+    /// Where it saves what is dropped on its sessions.
+    fn drops(&self) -> PathBuf {
+        self.root.with_file_name("drops")
+    }
+
     fn cut(&self) {
         for channel in self.channels.lock().unwrap().drain(..) {
             let _ = channel.shutdown(Shutdown::Both);
@@ -952,7 +961,8 @@ impl shelbi_orchestrator::remote_session::RemoteSsh for ThirdMachine {
             return Err(shelbi_core::Error::Other("Network is unreachable".into()).into());
         }
         self.opens.fetch_add(1, Ordering::SeqCst);
-        let channel = relay(self.root.clone(), RelayServices::default(), &self.channels, &self.midway);
+        let services = RelayServices { drop_dir: Some(self.drops()), ..RelayServices::default() };
+        let channel = relay(self.root.clone(), services, &self.channels, &self.midway);
         Ok(shelbi_orchestrator::remote_session::RelayHandle::new(channel, Box::new(())))
     }
 }
@@ -1015,6 +1025,109 @@ fn start_on_third(far: &mut Far, seam: &Seam, name: &str, script: &str) {
     let moved = seam.0.root.join(dir.file_name().unwrap());
     std::fs::rename(dir, &moved).unwrap();
     far.sockets.push(moved.join("sock"));
+}
+
+/// A file and a folder to drop.
+fn dropped(far: &Far) -> Vec<PathBuf> {
+    let here = far.home.path().join("dropped");
+    std::fs::create_dir_all(here.join("my src/a/b")).unwrap();
+    std::fs::write(here.join("my src/a/b/deep.txt"), "deep").unwrap();
+    std::fs::write(here.join("notes.txt"), "notes").unwrap();
+    vec![here.join("notes.txt"), here.join("my src")]
+}
+
+/// Drop [`dropped`] on `target`'s pane, whose session is on another machine.
+fn drop_on(connector: &dyn Connector, target: &SessionRef, far: &Far) -> Result<Vec<PathBuf>, String> {
+    match connector.drop_route(PROJECT, target) {
+        DropRoute::Far(machine) => shelbi_app::drops::send(&*machine, &dropped(far)).map(|sent| sent.paths),
+        DropRoute::Here => panic!("{target:?} would paste paths that aren't there"),
+        DropRoute::Refused(why) => Err(why),
+    }
+}
+
+fn assert_saved(sent: &[PathBuf], root: &std::path::Path) {
+    assert!(sent.len() == 2 && sent.iter().all(|p| p.starts_with(root)), "{sent:?} in {}", root.display());
+    assert_eq!(std::fs::read_to_string(&sent[0]).unwrap(), "notes");
+    assert_eq!(std::fs::read_to_string(sent[1].join("a/b/deep.txt")).unwrap(), "deep");
+}
+
+#[test]
+fn a_drop_on_this_hubs_workspace_goes_to_the_workspaces_machine() {
+    use shelbi_orchestrator::source::LocalSessions;
+    // The project's own hub this time: it reaches the third machine itself.
+    let (far, seam) = two_hop_far();
+    let id = PaneId::parse("k3v7q2xa").unwrap();
+    for target in [
+        SessionRef::Workspace("gamma".into()),
+        SessionRef::workspace_shell("gamma"),
+        SessionRef::pane(&id, Some(THIRD)),
+    ] {
+        assert_saved(&drop_on(&LocalSessions, &target, &far).unwrap(), &seam.0.drops());
+    }
+    let pane = shelbi_orchestrator::machine_panes::MachinePane::attach_only(THIRD, id.clone());
+    assert_saved(&drop_on(&pane, &SessionRef::Pane(id.clone()), &far).unwrap(), &seam.0.drops());
+
+    // What runs here pastes the paths as they are.
+    for target in [SessionRef::Orchestrator, SessionRef::Workspace("alpha".into()), SessionRef::Pane(id.clone())] {
+        assert!(matches!(LocalSessions.drop_route(PROJECT, &target), DropRoute::Here), "{target:?}");
+    }
+    let nowhere = SessionRef::pane(&id, Some("nope"));
+    assert!(drop_on(&LocalSessions, &nowhere, &far).unwrap_err().contains("nope"));
+
+    seam.0.cut();
+    seam.0.down.store(usize::MAX, Ordering::SeqCst);
+    shelbi_orchestrator::remote_session::reset_relays();
+    let away = drop_on(&LocalSessions, &SessionRef::Workspace("gamma".into()), &far).unwrap_err();
+    assert!(away.starts_with(&format!("Couldn't send files to {THIRD}: ")), "{away}");
+}
+
+#[test]
+fn a_drop_goes_through_once_the_machine_is_back_while_the_polls_still_wait() {
+    use shelbi_orchestrator::remote_session::probe;
+    use shelbi_orchestrator::session_backend::Liveness;
+    use shelbi_orchestrator::source::LocalSessions;
+    let (far, seam) = two_hop_far();
+    let host = shelbi_core::Host::Ssh { host: THIRD.into() };
+
+    // A poll finds the machine down. It's back right after, but the polls
+    // wait before they try it again.
+    seam.0.down.store(1, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(matches!(probe(&host, "demo/ws/gamma"), Liveness::Unreachable { .. }));
+    }
+    assert_eq!(seam.0.down.load(Ordering::SeqCst), 0, "the machine is back");
+    assert_eq!(seam.0.opens.load(Ordering::SeqCst), 0, "and the polls haven't tried it");
+
+    let gamma = SessionRef::Workspace("gamma".into());
+    assert_saved(&drop_on(&LocalSessions, &gamma, &far).unwrap(), &seam.0.drops());
+    assert_eq!(seam.0.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_drop_in_a_remote_window_goes_to_the_machine_its_session_runs_on() {
+    let (far, seam) = two_hop_far();
+    let link = far.link();
+    link.connect(&|| Ok(())).unwrap();
+    let connector = Arc::new(RemoteSessionConnector::new(link, session(), healthy()));
+    let on_host = far.home.path().join("drops");
+    let id = PaneId::parse("k3v7q2xa").unwrap();
+    for target in [SessionRef::Orchestrator, SessionRef::Workspace("alpha".into()), SessionRef::Pane(id.clone())] {
+        assert_saved(&drop_on(&*connector, &target, &far).unwrap(), &on_host);
+    }
+    let kept = std::fs::read_dir(&on_host).unwrap().count();
+
+    // The second hop: this machine has no way there, the host does.
+    let gamma = SessionRef::Workspace("gamma".into());
+    assert_saved(&drop_on(&*connector, &gamma, &far).unwrap(), &seam.0.drops());
+    let shell = RemotePaneConnector::attach_only(connector.clone(), id.clone(), Some(THIRD));
+    assert_saved(&drop_on(&shell, &SessionRef::Pane(id), &far).unwrap(), &seam.0.drops());
+    assert_eq!(std::fs::read_dir(&on_host).unwrap().count(), kept, "nothing stays on the host");
+
+    seam.0.cut();
+    seam.0.down.store(usize::MAX, Ordering::SeqCst);
+    shelbi_orchestrator::remote_session::reset_relays();
+    let away = drop_on(&*connector, &gamma, &far).unwrap_err();
+    assert!(away.starts_with(&format!("Couldn't send files to {THIRD}: ")), "{away}");
 }
 
 /// Reconnect `target` as a pane does after its stream ended, collecting the

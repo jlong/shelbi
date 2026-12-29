@@ -31,6 +31,7 @@ use shelbi_proto::capability;
 
 use super::remote::{RemoteConnector, RemoteError, RemoteSession};
 use super::ssh::{exit_meaning, terminal_command, TerminalExit};
+use crate::drops::DropRoute;
 use crate::session::{
     reconnecting_notice, ConnectFailure, Connected, Connector, GridSize, ReconnectController,
     ReconnectPolicy, SessionRef,
@@ -262,6 +263,16 @@ impl Connector for TerminalConnector {
         conn.attach(None)
             .map_err(|e| ConnectFailure::Message(e.to_string()))?;
         Ok(Connected { conn, events, size })
+    }
+
+    /// The local session only shows the far Shelbi, which has several sessions
+    /// of its own, perhaps on several machines: where a drop would have to go
+    /// can't be told from here.
+    fn drop_route(&self, _: &str, _: &SessionRef) -> DropRoute {
+        DropRoute::Refused(format!(
+            "The terminal view can't send dropped files to {}. Copy them there first.",
+            crate::remote_window::bare_host(&self.session.host)
+        ))
     }
 }
 

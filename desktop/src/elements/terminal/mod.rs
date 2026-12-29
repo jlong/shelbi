@@ -103,6 +103,7 @@ use gpui::{
     FocusHandle, Focusable, Global, KeyDownEvent, MouseButton as GpuiMouseButton, Pixels, Point,
     Role, ScrollDelta, SharedString, Subscription, Task, UTF16Selection, Window, WindowId,
 };
+use shelbi_app::drops::DropRoute;
 use shelbi_client::SessionEvent;
 use shelbi_term::gesture::{MouseGesture, MouseOutcome};
 use shelbi_term::input::{self, Modifiers, MouseAction, MouseButton, MouseEvent};
@@ -325,6 +326,8 @@ pub struct TerminalPane {
     /// A remote window's link, when the session runs on another machine
     /// ([`Self::set_far_files`]).
     far: Option<shelbi_app::source::ProjectLink>,
+    /// Where dropped files go ([`Self::set_drop_route`]).
+    drops: DropRoute,
     title: Option<String>,
     /// The program in front of the session's shell, as the session last said.
     foreground: Option<shelbi_proto::ForegroundProgram>,
@@ -766,6 +769,7 @@ impl TerminalPane {
         Self {
             selector,
             far: None,
+            drops: DropRoute::Here,
             title: None,
             foreground: None,
             status: PaneStatus::Connecting,
@@ -1232,46 +1236,50 @@ impl TerminalPane {
     /// A Finder drop arrives straight from gpui; an image or file-promise drop
     /// is first written to a file by `crate::drops`, then replayed here.
     ///
-    /// A remote window's session runs on another machine, where the dropped
-    /// files' paths don't exist: they're uploaded there first
-    /// (`shelbi_app::far::upload`, the relay's `put`), and the far paths are
-    /// pasted.
+    /// A session on another machine has nothing at those paths: what was
+    /// dropped is copied there first ([`shelbi_app::drops::send`]), and the
+    /// paths it has there are pasted. When it can't be, a note says why and
+    /// nothing is pasted.
     fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(link) = self.far.clone() {
-            if self.io.is_none() || paths.paths().is_empty() {
-                return;
-            }
-            window.focus(&self.focus_handle, cx);
-            let paths = paths.paths().to_vec();
-            let upload = cx
-                .background_executor()
-                .spawn(async move { shelbi_app::far::upload(&link, &paths) });
-            cx.spawn(async move |this, cx| {
-                let uploaded = upload.await;
-                let _ = this.update(cx, |this, cx| match uploaded {
-                    Ok(far) => {
-                        let text = input::dropped_paths_text(&far);
-                        if !text.is_empty() && this.io.is_some() {
-                            this.paste(text, cx);
-                        }
-                    }
-                    Err(why) => cx.emit(PaneEvent::Note(why)),
-                });
-            })
-            .detach();
-            return;
-        }
-        let text = input::dropped_paths_text(paths.paths());
-        if text.is_empty() || self.io.is_none() {
+        if self.io.is_none() || paths.paths().is_empty() {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        self.paste(text, cx);
+        let machine = match &self.drops {
+            DropRoute::Here => return self.paste(input::dropped_paths_text(paths.paths()), cx),
+            DropRoute::Refused(why) => return cx.emit(PaneEvent::Note(why.clone())),
+            DropRoute::Far(machine) => machine.clone(),
+        };
+        let paths = paths.paths().to_vec();
+        let send = cx
+            .background_executor()
+            .spawn(async move { shelbi_app::drops::send(&*machine, &paths) });
+        cx.spawn(async move |this, cx| {
+            let sent = send.await;
+            let _ = this.update(cx, |this, cx| match sent {
+                Ok(sent) => {
+                    if this.io.is_some() {
+                        this.paste(input::dropped_paths_text(&sent.paths), cx);
+                    }
+                    if let Some(note) = sent.note {
+                        cx.emit(PaneEvent::Note(note));
+                    }
+                }
+                Err(why) => cx.emit(PaneEvent::Note(why)),
+            });
+        })
+        .detach();
     }
 
-    /// The session runs on `far`'s machine (a remote window's pane): drops
-    /// are uploaded there and Cmd+clicked paths open in an editor session
-    /// there. `None`: this machine's.
+    /// Where files dropped on the pane go. This machine's session by default:
+    /// their paths are pasted as they are.
+    pub fn set_drop_route(&mut self, drops: DropRoute) {
+        self.drops = drops;
+    }
+
+    /// The session runs on `far`'s machine (a remote window's pane):
+    /// Cmd+clicked paths open in an editor session there. `None`: this
+    /// machine's.
     pub fn set_far_files(&mut self, far: Option<shelbi_app::source::ProjectLink>) {
         self.far = far;
     }
