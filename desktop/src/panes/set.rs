@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Point, SharedString, Subscription, Window};
 use shelbi_app::Focus;
+use shelbi_app::panes::program::Program;
 use shelbi_app::panes::store::{SaveDebounce, SavedLayout};
 use shelbi_app::panes::{
     self, Axis, DividerPath, Layout, LaunchKind, Metrics, Page, PaneContent, PaneId, PaneLaunch, Size, SplitDir,
@@ -385,6 +386,19 @@ impl PaneSet {
     /// session can't say where it is now.
     pub fn start_dir(&self, id: &PaneId) -> Option<PathBuf> {
         self.layout.pane(id).and_then(PaneContent::dir).cloned()
+    }
+
+    /// The program in front of pane `id`'s shell, as its header and its tab
+    /// show it. `None` for a shell at its prompt or a pane that runs none.
+    pub fn program(&self, id: &PaneId, cx: &App) -> Option<Program> {
+        let session = self.sessions.get(id).filter(|s| s.ended.is_none() && s.launch.kind.is_shell())?;
+        session.view.read(cx).program(cx)
+    }
+
+    /// The icon and name in session pane `id`'s header.
+    #[cfg(test)]
+    pub fn header_says(&self, id: &PaneId, cx: &App) -> (Option<String>, String) {
+        super::render::session_header(&self.sessions[id].launch.kind, self.program(id, cx)).says()
     }
 
     /// The panes' session names, for the session one pane at most shows.

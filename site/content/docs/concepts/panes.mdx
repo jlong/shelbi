@@ -166,6 +166,21 @@ in light mode) and the others lie flat on the window; in the TUI, the focused
 pane's edges are drawn in the accent color. A pane that rings the bell
 while unfocused flashes its edge.
 
+## What a shell pane is called
+
+In the desktop app, a shell pane's header names the program running in it:
+**Vim** while you edit, **Git** while you page through a log, and **Shell** at
+the prompt. Common tools have their own icon. Any other program goes by its
+own name, such as `ls`, with the shell's icon.
+
+A shell tab says the same as its focused pane, so moving between panes changes
+the tab's name and icon with them. At the prompt it has the shell's name again,
+such as `zsh`. A tab you rename keeps the name you gave it, and its icon still
+follows the program.
+
+This works for shells on other machines too, once Shelbi there is up to date.
+On Windows, a shell pane always says **Shell**.
+
 ## Zoom and small windows
 
 **Zoom Pane** fills the page with the focused pane and hides the others. In the

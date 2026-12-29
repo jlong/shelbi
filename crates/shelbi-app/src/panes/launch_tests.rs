@@ -324,18 +324,19 @@ fn a_pane_is_announced_by_what_it_runs_where_and_its_state() {
     let home = Path::new("/Users/me");
     let at = |kind| PaneContent::Session(PaneLaunch { kind, dir: PathBuf::from("/Users/me/src/api") });
     let focused = SpokenState { focused: true, ..SpokenState::default() };
-    assert_eq!(spoken(&at(LaunchKind::Shell), home, focused), "Shell, ~/src/api, focused");
-    assert_eq!(spoken(&at(LaunchKind::Editor), home, SpokenState::default()), "Editor, ~/src/api");
+    assert_eq!(spoken(&at(LaunchKind::Shell), None, home, focused), "Shell, ~/src/api, focused");
+    assert_eq!(spoken(&at(LaunchKind::Editor), None, home, SpokenState::default()), "Editor, ~/src/api");
     assert_eq!(
-        spoken(&at(LaunchKind::Runner(RunnerKey::Cli(RunnerKind::Claude))), home, SpokenState::default()),
+        spoken(&at(LaunchKind::Runner(RunnerKey::Cli(RunnerKind::Claude))), None, home, SpokenState::default()),
         "Claude Code, ~/src/api"
     );
     let ended = SpokenState { ended: true, ..SpokenState::default() };
-    assert_eq!(spoken(&at(LaunchKind::Agent("developer".into())), home, ended), "developer agent, ~/src/api, ended");
+    assert_eq!(spoken(&at(LaunchKind::Agent("developer".into())), None, home, ended), "developer agent, ~/src/api, ended");
     let all = SpokenState { focused: true, zoomed: true, ended: false };
-    assert_eq!(spoken(&PaneContent::Main, home, all), "Project view, zoomed, focused");
+    assert_eq!(spoken(&PaneContent::Main, None, home, all), "Project view, zoomed, focused");
+    assert_eq!(spoken(&at(LaunchKind::Shell), Some("Vim"), home, focused), "Vim, ~/src/api, focused");
     let choosing = PaneContent::Choosing { dir: PathBuf::from("/tmp") };
-    assert_eq!(spoken(&choosing, home, focused), "New pane, choose what to run, focused");
+    assert_eq!(spoken(&choosing, None, home, focused), "New pane, choose what to run, focused");
 }
 
 /// The POSIX shell launch lines run under: `/bin/sh`, Git's `sh.exe` on Windows.

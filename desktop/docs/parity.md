@@ -318,6 +318,12 @@ paths on every `cargo test`.
   window: it moves to another open project or the empty-state chooser. A
   bare "Switch Project" opens each client's switcher (the TUI's palette
   Projects column, the desktop's New tab and its launch screen).
+- **A shell's foreground program** (`shell-app-titles`): the session pushes
+  which program its shell has in front (`event-foreground`), and
+  `shelbi_app::panes::program` turns it into a name and a mark. The desktop
+  shows both in the shell pane's header and on the shell tab. The TUI has
+  neither pane headers nor shell tabs, so it has nowhere to show them and
+  ignores the event. No registry command or view model field is added.
 - **Project tabs** (`project-tabs`, desktop only): a desktop window draws
   a tab per open project across its top (`views/tab_bar.rs`, over
   `crate::project_tabs`), in the order they were opened, saved with the

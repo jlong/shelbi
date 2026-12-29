@@ -654,6 +654,8 @@ impl ShelbiWindow {
                 .detach();
                 cx.notify();
             }
+            // Its header says so, and its shell tab.
+            SessionViewEvent::Program => cx.notify(),
             SessionViewEvent::Ended => {}
         }
     }

@@ -123,6 +123,13 @@ impl State {
         self.stream(id).unbounded_send(SessionEvent::Output { seq: 0, data }).unwrap();
     }
 
+    /// Pane `id`'s session says `program` is in front of its shell (`None`:
+    /// the shell is).
+    pub(super) fn runs(&self, id: &PaneId, program: Option<&str>) {
+        let program = program.map(|name| shelbi_proto::ForegroundProgram { name: name.into(), executable: None });
+        self.stream(id).unbounded_send(SessionEvent::Foreground(program)).unwrap();
+    }
+
     pub(super) fn exit(&self, id: &PaneId, code: Option<i32>, reason: Option<&str>) {
         let exited = shelbi_proto::Exited {
             code,
