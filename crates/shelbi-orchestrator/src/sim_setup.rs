@@ -382,7 +382,8 @@ mod tests {
     }
 
     /// A pretend release: an archive with a companion and its `Resources`, and
-    /// the pin that names it.
+    /// the pin that names it. Only the macOS tests install one.
+    #[cfg(target_os = "macos")]
     fn release(dir: &Path, sha256: Option<&'static str>) -> Pin {
         let content = dir.join("content");
         std::fs::create_dir_all(content.join("Resources")).unwrap();
