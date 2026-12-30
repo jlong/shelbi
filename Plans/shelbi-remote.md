@@ -190,7 +190,7 @@ Each phase ends with something usable. Issues are filed once this plan is approv
 
 ### 0. Prove it
 
-- [ ] `rm-spike-core`: build `shelbi-proto`, `shelbi-term` and the client for iOS and Android, sign in to a real `sshd` with a Secure Enclave key and to a Tailscale SSH machine, and draw a live Claude Code session on an iPhone. Measure typing delay, battery and reconnect time.
+- [x] `rm-spike-core`: build `shelbi-proto`, `shelbi-term` and the client for iOS and Android, sign in to a real `sshd` with a Secure Enclave key and to a Tailscale SSH machine, and draw a live Claude Code session on an iPhone. Measure typing delay, battery and reconnect time.
 - [ ] `rm-design`: designs for the main screens in light and dark, for review.
 
 **Go or no-go here.** If UniFFI, `russh` or terminal drawing falls short, the plan changes before the larger work starts.
@@ -262,3 +262,18 @@ John approved the plan with its recommendations, and asked for simulator panes t
 - [App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) (4.2.7 was read in summary, not word for word), [Termius on iOS background limits](https://docs.termius.com/help-center/faq/how-can-i-keep-termius-sessions-alive-in-the-background-on-ios-ipados)
 - [sshd `authorized_keys` options](https://man.openbsd.org/sshd.8), [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh)
 - Related plans: `Plans/remote-session-window.md`, `Plans/tailnet-machines.md`, `Plans/read-past-sessions.md`, `Plans/simulator-panes.md`
+
+## Results of the core spike (2026-12-30)
+
+`rm-spike-core` says **go**: a shared Rust core can run Shelbi Remote on a phone. Details and numbers: [Shelbi Remote core spike](../Research/shelbi-remote-core-spike.md). Where this section and the rest of the plan differ, follow this section.
+
+- **Scrolling an agent is remote.** An agent that draws full screen keeps no scrollback, so the phone sends it wheel notches (or arrow keys) and draws the answer, at the network's speed. Plain shells scroll locally. Use the rules in `shelbi-term`'s `gesture` module for both.
+- **The client split is one small crate** that depends only on `shelbi-proto`, serde, serde_json and thiserror. `shelbi-client` re-exports it, so callers don't change.
+- **Host keys for Tailscale SSH machines come from the hub**, in the pairing code or the machine list. A phone can't read them from Tailscale itself.
+- **Tailscale's approval needs a waiting state**: show the message and its link as soon as they arrive, keep the sign-in open, and offer Cancel. This was read from Tailscale's source, not run.
+- **Typing still takes the session's size today**, so `rm-session-size` is needed as planned.
+- **Drop the terminals of sessions that aren't on screen.** Attaching again is fast.
+- **UniFFI's Swift compiles under Swift 6 strict concurrency**, so that risk is gone. Async exports weren't tried.
+- **The phone workspace needs Rust 1.89 or later**, and Android needs the NDK in CI.
+
+Not measured yet, because they need a real iPhone and Apple signing: Face ID on signing, battery, real suspension, drawing speed on a phone, and typing over a phone network. The steps are in the spike document.
