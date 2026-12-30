@@ -1,0 +1,30 @@
+{
+  "devices" : {
+    "com.apple.CoreSimulator.SimRuntime.iOS-28-0" : [
+      {
+        "availabilityError" : "runtime profile not found using “System” match policy",
+        "dataPath" : "\/Users\/me\/Library\/Developer\/CoreSimulator\/Devices\/4E4FF281-B95F-4552-8CA6-72DA95D0216C\/data",
+        "logPath" : "\/Users\/me\/Library\/Logs\/CoreSimulator\/4E4FF281-B95F-4552-8CA6-72DA95D0216C",
+        "udid" : "4E4FF281-B95F-4552-8CA6-72DA95D0216C",
+        "isAvailable" : false,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+        "state" : "Shutdown",
+        "name" : "iPhone 17"
+      },
+      {
+        "availabilityError" : "runtime profile not found using “System” match policy",
+        "dataPath" : "\/Users\/me\/Library\/Developer\/CoreSimulator\/Devices\/FEE515C4-F87F-4E4A-960F-8258306756FD\/data",
+        "dataPathSize" : 18337792,
+        "logPath" : "\/Users\/me\/Library\/Logs\/CoreSimulator\/FEE515C4-F87F-4E4A-960F-8258306756FD",
+        "udid" : "FEE515C4-F87F-4E4A-960F-8258306756FD",
+        "isAvailable" : false,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+        "state" : "Shutdown",
+        "name" : "iPhone 17 (Shelbi s3 k3f9qa)"
+      }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-2" : [
+
+    ]
+  }
+}

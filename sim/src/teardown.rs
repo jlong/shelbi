@@ -2,7 +2,8 @@
 //!
 //! This is the only code that stops or deletes a device, and [`let_go`] is where
 //! it is decided. The two fields it goes by are [`Simulator::made`] and
-//! [`Simulator::boot`]; `shelbi_state::simulators` says what they prove.
+//! [`Simulator::boot`]; `shelbi_state::simulators` says what they prove. Devices
+//! that were left behind have no entry, and [`clear_leftovers`] ends those.
 
 use std::time::Duration;
 
@@ -21,12 +22,10 @@ async fn let_go(backend: &dyn Backend, sim: &Simulator) -> Result<()> {
     if let Some(made) = &sim.made {
         // With no id yet, the making of it was cut short. If it got made, it has
         // the name written down for it.
-        let devices = backend.devices().await?;
-        let ours = |d: &&shelbi_state::simulators::SimDevice| if udid.is_empty() { d.name == *made } else { d.udid == *udid };
-        if let Some(device) = devices.iter().find(ours) {
-            backend.shutdown(&device.udid).await?;
-            backend.delete(&device.udid).await?;
-            crate::log!("deleted {} ({})", device.name, device.udid);
+        if let Some(udid) = backend.made(made, udid).await? {
+            backend.shutdown(&udid).await?;
+            backend.delete(&udid).await?;
+            crate::log!("deleted {made} ({udid})");
         }
         return Ok(());
     }
@@ -38,6 +37,27 @@ async fn let_go(backend: &dyn Backend, sim: &Simulator) -> Result<()> {
         crate::log!("{} ({udid}) isn't in the run Shelbi started; leaving it as it is", sim.device.name);
     }
     Ok(())
+}
+
+/// End what earlier runs left behind: what the connection of the simulator whose
+/// directory is `dir` started, and devices Shelbi made that no simulator has any
+/// more. What can't be ended now is found again by the next to start.
+pub async fn clear_leftovers(backend: &dyn Backend, dir: &std::path::Path) {
+    backend.clear_leftovers(dir).await;
+    let left = backend.leftovers().await.unwrap_or_else(|e| {
+        crate::log!("can't tell what was left behind: {e:#}");
+        Vec::new()
+    });
+    for udid in left {
+        let gone = match backend.shutdown(&udid).await {
+            Ok(()) => backend.delete(&udid).await,
+            e => e,
+        };
+        match gone {
+            Ok(()) => crate::log!("deleted {udid}, which was left behind"),
+            Err(e) => crate::log!("{udid} was left behind and can't be deleted: {e:#}"),
+        }
+    }
 }
 
 /// End `sim`: let its device go and take it out of the store. When the device
@@ -109,7 +129,7 @@ pub async fn cleanup(backend: &dyn Backend, id: &str, failed: Option<&str>) -> R
         remove_folder(&paths);
         return Ok(());
     };
-    backend.clear_leftovers(&paths.dir).await;
+    clear_leftovers(backend, &paths.dir).await;
     match failed {
         _ if sim.stopping => end(backend, sim).await,
         Some(why) => fail(backend, sim, why).await,

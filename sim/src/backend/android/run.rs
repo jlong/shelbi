@@ -117,24 +117,15 @@ pub fn environment(own: &Own, sdk: &Sdk, adb_port: u16) -> Vec<(String, String)>
 /// The runs of Shelbi's own emulators.
 pub struct Runs<'a> {
     pub own: &'a Own,
-    pub sdk: &'a Sdk,
 }
 
 impl Runs<'_> {
-    fn file(&self, udid: &str) -> PathBuf {
-        self.own.runs().join(format!("{udid}.json"))
-    }
-
-    fn log(&self, udid: &str) -> PathBuf {
-        self.own.runs().join(format!("{udid}.log"))
-    }
-
     fn read(&self, udid: &str) -> Option<Run> {
-        serde_json::from_slice(&std::fs::read(self.file(udid)).ok()?).ok()
+        serde_json::from_slice(&std::fs::read(self.own.run(udid)).ok()?).ok()
     }
 
     fn write(&self, udid: &str, run: &Run) -> Result<()> {
-        Ok(shelbi_state::atomic_write_private(&self.file(udid), &serde_json::to_vec_pretty(run)?)?)
+        Ok(shelbi_state::atomic_write_private(&self.own.run(udid), &serde_json::to_vec_pretty(run)?)?)
     }
 
     /// The run the device `udid` is in. `None` when it is off.
@@ -144,7 +135,7 @@ impl Runs<'_> {
 
     /// Start the device `udid`. Blocks until the emulator is up, which is well
     /// before Android is.
-    pub fn boot(&self, udid: &str) -> Result<Boot> {
+    pub fn boot(&self, sdk: &Sdk, udid: &str) -> Result<Boot> {
         self.own.folder(udid)?;
         self.own.make_dirs()?;
         // One start at a time: each picks ports, and wipes the folder emulators
@@ -153,14 +144,14 @@ impl Runs<'_> {
         if self.now(udid).is_some() {
             return Ok(Boot::AlreadyOn);
         }
-        let adb = Adb::start_server(self.own, self.sdk)?;
+        let adb = Adb::start_server(self.own, sdk)?;
         let (console, grpc) = self.ports()?;
-        let log = std::fs::File::create(self.log(udid))?;
-        let mut command = Command::new(self.sdk.emulator());
+        let log = std::fs::File::create(self.own.log(udid))?;
+        let mut command = Command::new(sdk.emulator());
         command
             .args(arguments(udid, console, grpc))
             .env_clear()
-            .envs(environment(self.own, self.sdk, adb.port()))
+            .envs(environment(self.own, sdk, adb.port()))
             .current_dir(&self.own.root)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -173,7 +164,7 @@ impl Runs<'_> {
                 _ => Ok(()),
             });
         }
-        let mut child = command.spawn().with_context(|| format!("can't run {}", self.sdk.emulator().display()))?;
+        let mut child = command.spawn().with_context(|| format!("can't run {}", sdk.emulator().display()))?;
         let pid = child.id();
         let started = process(pid).map(|(started, _)| started).unwrap_or_default();
         // Waited for, or once it ends it would look like it goes on.
@@ -213,7 +204,7 @@ impl Runs<'_> {
 
     /// What the emulator of `udid` said last, to go after what went wrong.
     pub fn last_words(&self, udid: &str) -> String {
-        let said = std::fs::read(self.log(udid)).unwrap_or_default();
+        let said = std::fs::read(self.own.log(udid)).unwrap_or_default();
         let said = String::from_utf8_lossy(&said).into_owned();
         let bad = |l: &&str| ["ERROR", "FATAL", "PANIC"].iter().any(|word| l.contains(word));
         let line = said.lines().rev().find(bad).or(said.lines().rev().find(|l| !l.trim().is_empty()));
@@ -236,14 +227,16 @@ impl Runs<'_> {
             .context("there is no free port to run an emulator on")
     }
 
-    /// Turn the device `udid` off. Blocks until it is.
-    pub fn shutdown(&self, udid: &str) -> Result<()> {
-        self.own.folder(udid)?;
+    /// Turn the device `udid` off. Blocks until it is. It takes no more than what
+    /// was written down of its run: the device may not be whole, and its system
+    /// image or the whole SDK may be gone. Without the SDK only `adb` stays.
+    pub fn shutdown(&self, sdk: Option<&Sdk>, udid: &str) -> Result<()> {
+        self.own.check(udid)?;
         self.end(udid)?;
         let _lock = lock(&self.own.root.join("start.lock"))?;
         let on = |file: &String| file.strip_suffix(".json").is_some_and(|udid| self.now(udid).is_some());
-        if !super::sdk::names(&self.own.runs()).iter().any(on) {
-            Adb::stop_server(self.own, self.sdk);
+        if let Some(sdk) = sdk.filter(|_| !super::sdk::names(&self.own.runs()).iter().any(on)) {
+            Adb::stop_server(self.own, sdk);
         }
         Ok(())
     }
@@ -261,8 +254,8 @@ impl Runs<'_> {
         if let Some(run) = self.now(udid) {
             bail!("the emulator (process {}) doesn't end", run.pid);
         }
-        let _ = std::fs::remove_file(self.file(udid));
-        let _ = std::fs::remove_file(self.log(udid));
+        let _ = std::fs::remove_file(self.own.run(udid));
+        let _ = std::fs::remove_file(self.own.log(udid));
         Ok(())
     }
 }

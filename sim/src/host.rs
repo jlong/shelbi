@@ -192,7 +192,7 @@ impl Host {
     /// the run it is in. Not interrupted between doing something to the device
     /// and writing it down: what isn't written down can't be undone.
     async fn start_device(&self) -> Result<String, Halt> {
-        self.backend.clear_leftovers(&self.paths.dir).await;
+        teardown::clear_leftovers(&*self.backend, &self.paths.dir).await;
         if self.sim().made.is_some() && self.udid().is_empty() {
             self.make().await?;
         }

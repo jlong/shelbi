@@ -148,6 +148,10 @@ impl Backend for Ios {
         Ok(simctl::list().await?.devices().into_iter().map(|d| d.device).collect())
     }
 
+    async fn made(&self, name: &str, udid: &str) -> Result<Option<String>> {
+        Ok(simctl::list().await?.made(name, udid))
+    }
+
     async fn run_of(&self, udid: &str) -> Result<Option<String>> {
         simctl::run_of(udid).await
     }

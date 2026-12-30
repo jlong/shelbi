@@ -46,10 +46,15 @@ Only `src/teardown.rs` stops or deletes a device, and it goes by two things in
 the store, each written down as soon as it is true:
 
 - `made`: Shelbi made this device, under exactly this name. Only such a device
-  is ever deleted.
+  is ever deleted. It is found by that name or its id, also when it can't be used
+  any more.
 - `boot`: Shelbi started the device, and this is what that run of it looks like
   (the process id and start time of its `launchd_sim`). A device Shelbi didn't
   make is shut down only while it is still in that run.
+
+An Android device that no simulator has any more was left behind, and goes with
+the next Android simulator that starts. It is known by the folder it is in, which
+is only Shelbi's, and by its name.
 
 When in doubt, the device is left as it is. For instance, a host killed in the
 moment between starting a device that was already there and writing that down
@@ -85,6 +90,9 @@ The companion is found at `$SHELBI_IDB_COMPANION`, or else at
 `simulators: idb_companion:` in `~/.shelbi/config.yaml`. Keep its `Resources`
 folder beside it.
 
+A device Shelbi made is let go also when its runtime has been removed meanwhile:
+`simctl` still lists it, as unavailable, and still deletes it.
+
 `proto/idb.proto` is cut from idb's own (MIT, see `proto/LICENSE`).
 
 ## Android
@@ -104,6 +112,8 @@ behind these rules are in the project's docs, `Research/simulator-panes-spike.md
   the tools' own settings and temporary files, and which emulator runs what. The
   user's devices are read to list them and never opened: a start always makes a
   copy. Only a device in that folder can be started, ended or deleted.
+- **A device is let go by its files**, and not by what can be listed: its system
+  image may have been uninstalled while it ran, or the whole SDK.
 - **The emulator always gets** `-gpu host` (a moving screen costs six cores
   without it), `-grpc-use-token` (without it anyone on the network controls the
   device) and `-idle-grpc-timeout`, with a small call every 5 seconds. A host that

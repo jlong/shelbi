@@ -17,7 +17,7 @@ impl Place {
     }
 
     fn runs(&self) -> Runs<'_> {
-        Runs { own: &self.own, sdk: &self.sdk }
+        Runs { own: &self.own }
     }
 
     fn make(&self, name: &str) -> String {
@@ -33,8 +33,8 @@ impl Place {
 /// Ends the emulators a test started, however it ends.
 impl Drop for Place {
     fn drop(&mut self) {
-        for device in self.own.devices(&self.sdk) {
-            let _ = self.runs().shutdown(&device.udid);
+        for file in crate::backend::android::sdk::names(&self.own.runs()) {
+            let _ = self.runs().shutdown(Some(&self.sdk), file.trim_end_matches(".json"));
         }
     }
 }
@@ -73,7 +73,7 @@ fn a_device_is_started_known_again_and_ended() {
     let place = Place::new();
     let (runs, udid) = (place.runs(), place.make("Phone"));
     assert_eq!(runs.now(&udid), None);
-    assert_eq!(runs.boot(&udid).unwrap(), Boot::Started);
+    assert_eq!(runs.boot(&place.sdk, &udid).unwrap(), Boot::Started);
     // What it was really started with, not just what was meant.
     let args = place.wrote("emulator.args");
     for pair in ["-gpu host", "-grpc-use-token", "-idle-grpc-timeout 60", "-avd Phone"] {
@@ -85,14 +85,14 @@ fn a_device_is_started_known_again_and_ended() {
     let kept = std::fs::metadata(place.own.runs().join("Phone.json")).unwrap();
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&kept.permissions()) & 0o777, 0o600, "it has the password");
 
-    assert_eq!(runs.boot(&udid).unwrap(), Boot::AlreadyOn);
+    assert_eq!(runs.boot(&place.sdk, &udid).unwrap(), Boot::AlreadyOn);
     assert_eq!(runs.now(&udid).unwrap().id(), run.id(), "and it is still the same run");
-    runs.shutdown(&udid).unwrap();
+    runs.shutdown(Some(&place.sdk), &udid).unwrap();
     assert_eq!(runs.now(&udid), None);
     assert!(!platform::pid_alive(run.pid));
-    runs.shutdown(&udid).unwrap();
+    runs.shutdown(Some(&place.sdk), &udid).unwrap();
 
-    runs.boot(&udid).unwrap();
+    runs.boot(&place.sdk, &udid).unwrap();
     assert_ne!(runs.now(&udid).unwrap().id(), run.id(), "another run");
 }
 
@@ -100,14 +100,14 @@ fn a_device_is_started_known_again_and_ended() {
 fn the_tools_are_kept_to_shelbis_own_folder_and_adb() {
     let place = Place::new();
     let udid = place.make("Phone");
-    place.runs().boot(&udid).unwrap();
+    place.runs().boot(&place.sdk, &udid).unwrap();
     let env = place.wrote("emulator.env");
     let root = place.own.root.display().to_string();
     for key in ["HOME", "TMPDIR", "ANDROID_AVD_HOME", "ANDROID_USER_HOME", "ANDROID_EMULATOR_HOME"] {
         let line = env.lines().find(|l| l.starts_with(&format!("{key}="))).unwrap_or_else(|| panic!("no {key}"));
         assert!(line.contains(&root), "{line}");
     }
-    place.runs().shutdown(&udid).unwrap();
+    place.runs().shutdown(Some(&place.sdk), &udid).unwrap();
     let asked = place.wrote("adb.log");
     let ports: Vec<&str> = asked.lines().map(|l| l.split(' ').take(2).last().unwrap()).collect();
     assert!(!ports.is_empty() && ports.iter().all(|p| *p == ports[0]), "{asked}");
@@ -122,16 +122,34 @@ fn two_at_once_get_ports_of_their_own_and_share_adb() {
     let (a, b) = (place.make("A"), place.make("B"));
     std::thread::scope(|s| {
         for udid in [&a, &b] {
-            s.spawn(|| place.runs().boot(udid).unwrap());
+            s.spawn(|| place.runs().boot(&place.sdk, udid).unwrap());
         }
     });
     let (runs, adb) = (place.runs(), "adb.log");
     let (first, second) = (runs.now(&a).unwrap(), runs.now(&b).unwrap());
     assert!(first.console != second.console && first.grpc != second.grpc, "{first:?} {second:?}");
-    runs.shutdown(&a).unwrap();
+    runs.shutdown(Some(&place.sdk), &a).unwrap();
     assert!(runs.now(&b).is_some() && !place.wrote(adb).contains("kill-server"));
-    runs.shutdown(&b).unwrap();
+    runs.shutdown(Some(&place.sdk), &b).unwrap();
     assert!(place.wrote(adb).contains("kill-server"));
+}
+
+#[test]
+fn an_emulator_is_ended_without_its_system_image_or_the_sdk() {
+    let place = Place::new();
+    let (runs, a, b) = (place.runs(), place.make("A"), place.make("B"));
+    for udid in [&a, &b] {
+        runs.boot(&place.sdk, udid).unwrap();
+    }
+    let pids = [&a, &b].map(|udid| runs.now(udid).unwrap().pid);
+    std::fs::remove_dir_all(place.sdk.root.join(pretend::IMAGE)).unwrap();
+    runs.shutdown(Some(&place.sdk), &a).unwrap();
+    assert!(!platform::pid_alive(pids[0]) && platform::pid_alive(pids[1]));
+    // Nor does it take the device's own files.
+    std::fs::remove_dir_all(place.own.avds()).unwrap();
+    runs.shutdown(None, &b).unwrap();
+    assert!(!platform::pid_alive(pids[1]));
+    assert_eq!(crate::backend::android::sdk::names(&place.own.runs()), [""; 0]);
 }
 
 /// The number of an emulator that has ended may be another program's.
@@ -145,17 +163,17 @@ fn a_process_that_isnt_the_run_is_never_ended() {
     place.own.make_dirs().unwrap();
     runs.write(&udid, &run).unwrap();
     assert_eq!(runs.now(&udid), None, "it isn't an emulator");
-    runs.shutdown(&udid).unwrap();
+    runs.shutdown(Some(&place.sdk), &udid).unwrap();
     assert!(other.try_wait().unwrap().is_none(), "it was ended");
     other.kill().unwrap();
     other.wait().unwrap();
 
     // An emulator of the same device, but not the run that was written down.
-    runs.boot(&udid).unwrap();
+    runs.boot(&place.sdk, &udid).unwrap();
     run = runs.now(&udid).unwrap();
     runs.write(&udid, &Run { started: "Thu Jan 1 00:00:00 1970".into(), ..run.clone() }).unwrap();
     assert_eq!(runs.now(&udid), None);
-    runs.shutdown(&udid).unwrap();
+    runs.shutdown(Some(&place.sdk), &udid).unwrap();
     assert!(platform::pid_alive(run.pid));
     runs.write(&udid, &run).unwrap();
 }
@@ -167,7 +185,7 @@ fn a_device_that_isnt_shelbis_is_neither_started_nor_ended() {
     pretend::device(&users, "Mine", "Mine", pretend::IMAGE);
     let theirs = users.join("Mine.avd").display().to_string();
     for udid in ["Mine", theirs.as_str(), "../../users/Mine"] {
-        assert!(place.runs().boot(udid).is_err() && place.runs().shutdown(udid).is_err(), "{udid}");
+        assert!(place.runs().boot(&place.sdk, udid).is_err() && place.runs().shutdown(Some(&place.sdk), udid).is_err(), "{udid}");
     }
     assert_eq!(place.wrote("emulator.args") + &place.wrote("adb.log"), "", "nothing was run");
 }
@@ -177,7 +195,7 @@ fn an_emulator_that_ends_at_once_says_what_it_said() {
     let place = Place::new();
     pretend::emulator(&place.sdk.root, "37.3.10", "echo 'INFO | hello'; echo 'FATAL | Not enough memory'; echo bye; exit 1");
     let udid = place.make("Phone");
-    let e = place.runs().boot(&udid).unwrap_err().to_string();
+    let e = place.runs().boot(&place.sdk, &udid).unwrap_err().to_string();
     assert!(e.contains("It said: FATAL | Not enough memory"), "{e}");
     assert_eq!(place.runs().now(&udid), None);
 }

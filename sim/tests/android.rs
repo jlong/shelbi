@@ -90,6 +90,18 @@ impl Droid {
         files(&self.m.home.join("simulators/android/avd")).into_iter().filter(|f| f.ends_with(".ini")).collect()
     }
 
+    /// Uninstall the system image every device here runs, as Android Studio does.
+    fn uninstall_image(&self) {
+        std::fs::remove_dir_all(self.sdk().join("system-images")).unwrap();
+        let devices = sims::inventory().unwrap().devices;
+        assert!(devices.iter().all(|d| d.platform != SimPlatform::Android), "none can be started: {devices:?}");
+    }
+
+    /// The files there are of any device of Shelbi's own.
+    fn left(&self) -> Vec<String> {
+        ["avd", "runs"].iter().flat_map(|dir| files(&self.m.home.join("simulators/android").join(dir))).collect()
+    }
+
     fn pid(&self, sim: &Simulator) -> u32 {
         let run = std::fs::read(self.m.home.join(format!("simulators/android/runs/{}.json", sim.device.udid))).unwrap();
         serde_json::from_slice::<serde_json::Value>(&run).unwrap()["pid"].as_u64().unwrap() as u32
@@ -101,6 +113,20 @@ fn files(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
     names.sort();
     names
+}
+
+/// Every file under `dir`, with what is in it and when it last changed.
+fn everything(dir: &Path) -> Vec<(PathBuf, String, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for path in files(dir).iter().map(|name| dir.join(name)) {
+        if path.is_dir() {
+            found.extend(everything(&path));
+        } else {
+            let changed = path.metadata().unwrap().modified().unwrap();
+            found.push((path.clone(), std::fs::read_to_string(&path).unwrap(), changed));
+        }
+    }
+    found
 }
 
 #[test]
@@ -211,6 +237,50 @@ fn an_emulator_whose_host_died_is_still_shelbis_to_end() {
     sims::stop(&sim.id).unwrap();
     d.m.wait_gone(&sim.id);
     assert!(!shelbi_core::platform::pid_alive(pid) && d.made().is_empty(), "{}", d.m.tell());
+}
+
+/// Without its image a device can't be listed. It was taken for deleted, and its
+/// disks stayed for good.
+#[test]
+fn a_device_whose_system_image_is_gone_is_ended_and_deleted_whole() {
+    for host_died in [false, true] {
+        let d = Droid::new(1);
+        let theirs = everything(&d.users());
+        let sim = started(&ask("Medium Phone"));
+        let pid = d.pid(&sim);
+        if host_died {
+            d.m.kill_host(&sim.id);
+        }
+        d.uninstall_image();
+        sims::stop(&sim.id).unwrap();
+        d.m.wait_gone(&sim.id);
+        assert!(!shelbi_core::platform::pid_alive(pid), "host died: {host_died}\n{}", d.m.tell());
+        assert_eq!(d.left(), [""; 0], "host died: {host_died}");
+        assert_eq!(everything(&d.users()), theirs);
+    }
+}
+
+/// As a Shelbi from before left one, and with its emulator still on.
+#[test]
+fn a_device_left_behind_goes_with_the_next_start() {
+    let d = Droid::new(1);
+    let theirs = everything(&d.users());
+    let sim = started(&ask("Medium Phone"));
+    let pid = d.pid(&sim);
+    d.m.kill_host(&sim.id);
+    shelbi_state::simulators::update_simulators(|s| {
+        s.simulators.clear();
+        Ok(())
+    })
+    .unwrap();
+    let next = started(&ask("Small Phone"));
+    assert!(!shelbi_core::platform::pid_alive(pid));
+    assert_eq!(d.made(), [format!("{}.ini", next.device.udid)]);
+    assert!(d.left().iter().all(|file| file.starts_with(&next.device.udid)), "{:?}", d.left());
+    assert!(shelbi_core::platform::pid_alive(d.pid(&next)), "and the new one is left alone");
+    assert_eq!(everything(&d.users()), theirs);
+    sims::stop(&next.id).unwrap();
+    d.m.wait_gone(&next.id);
 }
 
 #[test]
