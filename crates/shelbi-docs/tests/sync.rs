@@ -31,7 +31,7 @@ impl Fixture {
         std::fs::write(
             &gitconfig,
             "[user]\n\tname = Test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n\
-             [commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[core]\n\thooksPath = /dev/null\n\tautocrlf = false\n",
+             [commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[maintenance]\n\tauto = false\n[core]\n\thooksPath = /dev/null\n\tautocrlf = false\n",
         )
         .unwrap();
         let env = vec![

@@ -7631,7 +7631,7 @@ esac
         const PR: u64 = 379;
 
         struct Flow {
-            _lock: std::sync::MutexGuard<'static, ()>,
+            _lock: crate::test_lock::Alone,
             _env: EnvGuard,
             stub: tempfile::TempDir,
             log: PathBuf,
@@ -12091,6 +12091,7 @@ pub fn match_danger_paths(patterns: &[String], changed: &[&str]) -> DangerPaths 
 
 #[cfg(test)]
 mod probe_tests {
+    use crate::repo_snapshot::Snapshot;
     use super::*;
 
     // --- diff_size parsing -------------------------------------------------
@@ -12984,13 +12985,18 @@ mod probe_tests {
     /// the worktree path. The caller advances `origin/main` and creates the
     /// task branch to shape each scenario.
     fn setup_origin_and_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let base = tempfile::tempdir().unwrap();
-        let base_path = base.path().to_path_buf();
+        static REPOS: std::sync::OnceLock<Snapshot> = std::sync::OnceLock::new();
+        let base = REPOS.get_or_init(|| Snapshot::of(build_origin_and_worktree)).write_out();
+        let origin = base.path().join("origin.git");
+        let wt = base.path().join(".shelbi").join("wt").join("ws1");
+        (base, origin, wt)
+    }
 
+    fn build_origin_and_worktree(base: &std::path::Path) {
         // Bare origin holding the canonical default branch.
-        let origin = base_path.join("origin.git");
+        let origin = base.join("origin.git");
         run_git(
-            &base_path,
+            base,
             &[
                 "init",
                 "-q",
@@ -13002,9 +13008,9 @@ mod probe_tests {
         );
 
         // A throwaway seed clone to push the initial `main` commit.
-        let seed = base_path.join("seed");
+        let seed = base.join("seed");
         run_git(
-            &base_path,
+            base,
             &[
                 "clone",
                 "-q",
@@ -13021,10 +13027,10 @@ mod probe_tests {
 
         // The workspace worktree lives at the path `workspace_worktree`
         // computes, so `probe_in_workflow` resolves to it unchanged.
-        let wt = base_path.join(".shelbi").join("wt").join("ws1");
+        let wt = base.join(".shelbi").join("wt").join("ws1");
         std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
         run_git(
-            &base_path,
+            base,
             &[
                 "clone",
                 "-q",
@@ -13034,13 +13040,11 @@ mod probe_tests {
         );
         run_git(&wt, &["config", "user.email", "test@example.com"]);
         run_git(&wt, &["config", "user.name", "Test"]);
-
-        (base, origin, wt)
     }
 
     #[test]
     fn fetched_probe_base_is_not_replaced_by_a_concurrent_fetch_head() {
-        let _lock = crate::test_lock::acquire();
+        let _home = crate::test_lock::shared_home();
         let (base, origin, wt) = setup_origin_and_worktree();
         let other = base.path().join("other-base");
         run_git(
@@ -13085,7 +13089,7 @@ mod probe_tests {
 
     #[test]
     fn existing_origin_fetch_failure_cannot_fall_back_to_stale_local_base() {
-        let _lock = crate::test_lock::acquire();
+        let _home = crate::test_lock::shared_home();
         let (base, _origin, wt) = setup_origin_and_worktree();
         let missing = base.path().join("missing-origin.git");
         run_git(&wt, &["remote", "set-url", "origin", missing.to_str().unwrap()]);
@@ -13099,7 +13103,7 @@ mod probe_tests {
 
     #[test]
     fn local_only_probe_can_resolve_its_local_base() {
-        let _lock = crate::test_lock::acquire();
+        let _home = crate::test_lock::shared_home();
         let (_base, _origin, wt) = setup_origin_and_worktree();
         let expected = probe_git_stdout(&wt, &["rev-parse", "main"]);
         run_git(&wt, &["remote", "remove", "origin"]);
@@ -13282,8 +13286,7 @@ mod probe_tests {
 
     #[test]
     fn probe_rebases_stale_worktree_onto_advanced_default() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // (a) The default advanced (a blocker fix added `fix.txt`) after the
         // workspace handed off. The probe must fetch + rebase so the local
         // check — which only passes when `fix.txt` is present — sees the new
@@ -13350,8 +13353,7 @@ mod probe_tests {
 
     #[test]
     fn probe_self_recovers_when_primary_checkout_holds_the_task_branch() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // Regression (fix-zen-hub-primary-checkout-left-on-a-feature-branch):
         // the hub's primary checkout is parked ON the task branch — never
         // detached at handoff, and with no local default branch to rest on.
@@ -13427,8 +13429,7 @@ mod probe_tests {
 
     #[test]
     fn probe_blocks_when_a_linked_workspace_worktree_holds_the_task_branch() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // A *second* workspace worktree (an active worker) holds the branch.
         // Unlike the primary checkout, detaching it would disturb that worker,
         // so the probe must refuse with a structured error naming the worktree
@@ -13489,8 +13490,7 @@ mod probe_tests {
 
     #[test]
     fn probe_refuses_linked_worktree_before_running_any_local_check() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // A linked workspace worktree holds the branch, exactly as above — but
         // here `origin/main` is NOT advanced, so the probe's rebase is a no-op
         // and the branch ref never moves. The late guard only runs on the
@@ -13578,8 +13578,7 @@ mod probe_tests {
 
     #[test]
     fn probe_blocks_when_primary_checkout_on_the_branch_is_dirty() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // The primary checkout holds the branch AND has uncommitted user work.
         // Detaching wouldn't lose it, but silently moving HEAD out from under
         // pending edits is worse than a clear error, so the probe refuses and
@@ -13628,8 +13627,7 @@ mod probe_tests {
 
     #[test]
     fn stacked_workflow_probe_uses_and_freezes_its_resolved_feature_base() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, _origin, wt) = setup_origin_and_worktree();
 
         run_git(&wt, &["checkout", "-q", "-b", "feature/app"]);
@@ -13677,8 +13675,7 @@ mod probe_tests {
 
     #[test]
     fn probe_behind_but_clean_branch_reports_no_rebase_conflict() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // Regression (zen-probe-false-rebase-conflict): main moved by one
         // commit touching none of the branch's files. The branch is one
         // behind and one ahead, and rebases cleanly, so neither conflict
@@ -13722,8 +13719,7 @@ mod probe_tests {
 
     #[test]
     fn probe_checks_a_behind_branch_when_commits_cannot_be_signed() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, origin, wt) = setup_origin_and_worktree();
         run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
         std::fs::write(wt.join("work.txt"), "task work\n").unwrap();
@@ -13758,8 +13754,7 @@ mod probe_tests {
 
     #[test]
     fn probe_finds_a_rebase_conflict_past_a_commit_it_cannot_sign() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, origin, wt) = setup_origin_and_worktree();
         // The first commit replays cleanly, so signing it is what stops the
         // rebase. The conflict is in the second.
@@ -13792,8 +13787,7 @@ mod probe_tests {
 
     #[test]
     fn probe_names_the_machine_and_the_fix_when_it_needs_a_signed_rebase() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, origin, wt) = setup_origin_and_worktree();
         // The branch's first commit already landed under another SHA. A rebase
         // drops it and applies the second cleanly; a merge of the unrebased
@@ -13828,8 +13822,7 @@ mod probe_tests {
     #[cfg(unix)]
     #[test]
     fn probe_surfaces_non_conflict_rebase_failure_as_an_error() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // Regression (zen-probe-false-rebase-conflict): a rebase that fails for
         // a reason other than a conflict is an error naming the machine, not
         // `conflicts: true` with no files. A hook refuses this one, so signing
@@ -13865,8 +13858,7 @@ mod probe_tests {
 
     #[test]
     fn probe_reports_rebase_conflict_and_skips_checks() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // (b) The default advanced on the same lines the task touched, so the
         // rebase conflicts. The probe must report `rebase_conflict` with the
         // conflicting file, abort the rebase, and NOT run the local checks.
@@ -13934,8 +13926,7 @@ mod probe_tests {
 
     #[test]
     fn asis_dry_run_flags_a_branch_the_squash_merge_would_silently_revert() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // A sibling PR deleted SYMBOL_X on the default branch after this branch
         // was cut. The branch's *net* diff no longer touches SYMBOL_X, so
         // GitHub's squash-merge (modelled by `merge-tree`) integrates cleanly —
@@ -14088,8 +14079,7 @@ mod probe_tests {
 
     #[test]
     fn integration_keeps_main_commits_a_merge_commit_tip_predates() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, wt, new_base, tip) = merge_commit_tip_behind_main(false);
 
         // The check reads the working tree, proving the integration's files
@@ -14163,8 +14153,7 @@ mod probe_tests {
 
     #[test]
     fn probe_fails_closed_when_a_merge_commit_tip_does_not_rebase() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // The incident: the rebase conflicts replaying the older integration
         // commit, the three-way merge looks clean, and the old probe built its
         // integration commit from the tip's stale tree.
@@ -14194,7 +14183,7 @@ mod probe_tests {
 
     #[test]
     fn integration_scope_rejects_a_tree_that_reverts_untouched_base_files() {
-        let _lock = crate::test_lock::acquire();
+        let _home = crate::test_lock::shared_home();
         let (_base, wt, new_base, tip) = merge_commit_tip_behind_main(false);
         let host = Host::Local;
 
@@ -14238,8 +14227,7 @@ mod probe_tests {
 
     #[test]
     fn probe_on_current_worktree_does_not_rewrite_and_runs_checks() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         // (c) The worktree already contains the current default — fetch is a
         // no-op, the rebase is up-to-date, and the checks run immediately. We
         // prove "no extra work" by asserting HEAD is byte-for-byte unchanged
@@ -14919,8 +14907,7 @@ ln -s ../review-tool/check-reviewed node_modules/.bin/review-tool
     #[test]
     fn checkout_hook_node_modules_without_package_manifest_are_cleared() {
 
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, _origin, wt) = setup_origin_and_worktree();
 
         run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
@@ -14955,8 +14942,7 @@ ln -s ../review-tool/check-reviewed node_modules/.bin/review-tool
     #[test]
     fn checkout_hook_cannot_inject_ignored_config_or_modify_reviewed_files() {
 
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, _origin, wt) = setup_origin_and_worktree();
 
         run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
@@ -15736,8 +15722,7 @@ cp "$BUN_INSTALL_CACHE_DIR/reviewed-package/module.js" node_modules/reviewed-pac
 
     #[test]
     fn checkout_mutation_stops_later_local_checks() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, _origin, wt) = setup_origin_and_worktree();
 
         run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
@@ -15838,8 +15823,7 @@ cp "$BUN_INSTALL_CACHE_DIR/reviewed-package/module.js" node_modules/reviewed-pac
 
     #[test]
     fn isolated_probes_share_the_machine_cargo_target_cache() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, _origin, wt) = setup_origin_and_worktree();
 
         run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
@@ -16033,8 +16017,7 @@ printf 'target:%s\\n' \"$CARGO_TARGET_DIR\"";
 
     #[test]
     fn advancing_probed_ref_rejects_a_concurrent_branch_move() {
-        let _lock = crate::test_lock::acquire();
-        let _home = ProbeHomeGuard::install();
+        let _home = crate::test_lock::shared_home();
         let (base, _origin, wt) = setup_origin_and_worktree();
         run_git(&wt, &["checkout", "-q", "-b", "shelbi/task1"]);
         std::fs::write(wt.join("work.txt"), "task work\n").unwrap();

@@ -958,9 +958,13 @@ where
     run_no_multiplex(host, &argv)
 }
 
-/// How often [`run_with_deadline`] polls the child for exit. Small enough
-/// that a fast probe isn't slowed noticeably; large enough not to spin.
+/// The longest [`run_with_deadline`] sleeps between looks at whether the child
+/// has exited: large enough not to spin on one that takes a while.
 const DEADLINE_POLL: Duration = Duration::from_millis(15);
+
+/// Its first sleep, which doubles up to [`DEADLINE_POLL`]. Most local `git`
+/// calls are over in a few milliseconds, so they aren't held up for all of it.
+const FIRST_DEADLINE_POLL: Duration = Duration::from_millis(1);
 
 /// Run a command like [`run`], but bound its total wall-clock time: if the
 /// child hasn't exited within `deadline` it is killed and the call returns
@@ -1073,6 +1077,7 @@ fn finish_fed_by_deadline(
     let feed = stdin.map(|bytes| Feed::spawn(child.stdin.take().expect("stdin was piped"), bytes.to_vec()));
 
     let start = std::time::Instant::now();
+    let mut nap = FIRST_DEADLINE_POLL;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             // The direct child — our process-group leader — has exited and
@@ -1133,7 +1138,8 @@ fn finish_fed_by_deadline(
             };
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg));
         }
-        std::thread::sleep(DEADLINE_POLL);
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(DEADLINE_POLL);
     };
     // Here too: an `ssh` that exited on its own can leave the master holding
     // the pipes, out of reach of the group kill above.
@@ -1213,6 +1219,11 @@ where
 /// embedded newlines (e.g. `tmux load-buffer -`) without smuggling them
 /// through argv, where the SSH wire would join args with single spaces
 /// and the remote shell would re-parse newlines as command separators.
+///
+/// A command that ends before it was given all of `stdin` is an error, even
+/// with exit status 0: every caller's command (`cat > file`, `git apply`, ...)
+/// has to read to the end to have done its job. What fits in the pipe counts as
+/// given, read or not, so this isn't proof that the command read it.
 pub fn run_with_stdin<I, S>(host: &Host, argv: I, stdin: &[u8]) -> shelbi_core::Result<String>
 where
     I: IntoIterator<Item = S>,
@@ -1255,11 +1266,11 @@ where
         if stderr.trim().is_empty() {
             return Err(shelbi_core::Error::Io(werr));
         }
-        return Err(shelbi_core::Error::Command {
-            cmd: cmd_str,
-            status: output.status.to_string(),
-            stderr,
-        });
+        let mut status = output.status.to_string();
+        if output.status.success() {
+            status.push_str(", before it read all its input");
+        }
+        return Err(shelbi_core::Error::Command { cmd: cmd_str, status, stderr });
     }
     if !output.status.success() {
         return Err(shelbi_core::Error::Command {

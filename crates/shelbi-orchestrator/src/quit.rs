@@ -827,7 +827,7 @@ mod tests {
     /// `set_project_open` / `list_open_projects` operate on real state.
     struct Home {
         path: std::path::PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::test_lock::Alone,
     }
     impl Home {
         fn new(tag: &str, projects: &[&str]) -> Self {

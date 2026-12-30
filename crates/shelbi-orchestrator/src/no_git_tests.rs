@@ -15,7 +15,7 @@ use crate::pool_admin::{LiveOps, PoolOps};
 /// `repo/notes`, a plain folder in a repository with one commit on `main`, a
 /// tag and a branch named as the issue's would be.
 struct Folder {
-    _home: crate::test_lock::IsolatedHome,
+    _home: Box<dyn std::any::Any>,
     _tmp: tempfile::TempDir,
     repo: PathBuf,
 }
@@ -54,7 +54,15 @@ fn write_project(dir: &Path, host: Option<&str>) {
 
 impl Folder {
     fn new() -> Folder {
-        let home = crate::test_lock::isolated_home();
+        Folder::in_home(Box::new(crate::test_lock::shared_home()))
+    }
+
+    /// For a test that launches an agent, which is done on a thread of its own.
+    fn alone() -> Folder {
+        Folder::in_home(Box::new(crate::test_lock::isolated_home()))
+    }
+
+    fn in_home(home: Box<dyn std::any::Any>) -> Folder {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().to_path_buf();
         git(&repo, &["init", "-q", "-b", "main", "."]);
@@ -115,7 +123,7 @@ fn run(kind: &MutationKind) -> String {
 /// it.
 #[test]
 fn an_issue_starts_in_the_folder_and_the_repository_around_it_is_untouched() {
-    let folder = Folder::new();
+    let folder = Folder::alone();
     shelbi_state::save_task("notes", &issue(Column::todo()), "body").unwrap();
     let before = folder.around();
     let start = MutationKind::Start {
@@ -246,7 +254,7 @@ fn the_pool_the_guard_the_docs_and_the_releases_leave_the_repository_around_it_a
 /// the folder, not that a branch is missing.
 #[test]
 fn a_folder_that_should_have_a_repository_says_so_when_a_branch_is_cut() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let tmp = tempfile::tempdir().unwrap();
     for host in [None, Some("github"), Some("local")] {
         write_project(tmp.path(), host);

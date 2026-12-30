@@ -134,8 +134,13 @@ strip = "symbols"
 # Dependencies don't need debug info — we never step into them — and their
 # debug symbols are the bulk of a debug `target/`, which is what fills the hub
 # disk over a week of Zen builds. This `"*"` override drops debug info for
-# non-workspace packages only, shrinking the baseline build substantially;
-# our own workspace crates keep the default `[profile.dev]` debug info for
-# stepping and backtraces.
+# non-workspace packages only, shrinking the baseline build substantially.
 [profile.dev.package."*"]
 debug = false
+
+# Our own crates keep what stepping and backtraces need (files and lines) but
+# not the rest: the workspace links about a hundred test programs, each with
+# its own copy, and that is minutes of the Windows test job. To read variables
+# in a debugger, build with `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"

@@ -70,6 +70,10 @@ pub fn set_root_override(path: PathBuf) {
 /// it. Errors only when *every* step fails — concretely, when the home
 /// directory can't be located and no other source was set.
 pub fn resolve() -> Result<(PathBuf, RootSource)> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(home) = crate::test_support::thread_home() {
+        return Ok(isolate_test_home((home, RootSource::EnvHome), None));
+    }
     let resolved = resolve_with(ROOT_OVERRIDE.get().cloned(), COMPILE_TIME_DEFAULT)?;
     if in_test_binary() {
         return Ok(isolate_test_home(resolved, SHARED_TEST_HOME.get()));

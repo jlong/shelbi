@@ -229,6 +229,10 @@ pub(crate) fn run_login_shell_script_with_deadline(
 /// Split out so tests can inspect / round-trip the wire without spawning a
 /// real command.
 fn login_shell_argv(host: &Host, script: &str) -> Vec<String> {
+    #[cfg(test)]
+    if let (Host::Local, Some(argv)) = (host, crate::test_lock::stubbed_login_shell(script)) {
+        return argv;
+    }
     let (shell, flag) = login_shell_prefix(host);
     match host {
         Host::Local => vec![shell, flag.to_string(), script.to_string()],
@@ -902,6 +906,10 @@ pub(crate) fn lookup_origin_repository_selector(host: &Host, wt: &str) -> Result
 }
 
 fn lookup_origin_push_target(host: &Host, wt: &str) -> Result<(String, String)> {
+    #[cfg(test)]
+    if let Some(origin) = test_origin::remembered(wt) {
+        return Ok(origin);
+    }
     let remote = run_in_dir(
         host,
         wt,
@@ -930,7 +938,50 @@ fn lookup_origin_push_target(host: &Host, wt: &str) -> Result<(String, String)> 
     };
 
     let selector = credential_free_repository_selector(remote)?;
+    #[cfg(test)]
+    test_origin::remember(wt, remote, &selector);
     Ok((remote.clone(), selector))
+}
+
+/// For a test that runs an hour of polling in a moment: `origin` is read from
+/// the checkout once and then remembered, on this thread. Each read starts a
+/// login shell, a fifth of a second on Windows, and the hour has over a hundred.
+#[cfg(test)]
+pub(crate) mod test_origin {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    type Origins = HashMap<String, (String, String)>;
+
+    thread_local! {
+        static ORIGINS: RefCell<Option<Origins>> = const { RefCell::new(None) };
+    }
+
+    /// Until dropped.
+    pub(crate) struct Remembering(std::marker::PhantomData<*const ()>);
+
+    pub(crate) fn remember_once_read() -> Remembering {
+        ORIGINS.set(Some(HashMap::new()));
+        Remembering(std::marker::PhantomData)
+    }
+
+    impl Drop for Remembering {
+        fn drop(&mut self) {
+            ORIGINS.set(None);
+        }
+    }
+
+    pub(super) fn remembered(wt: &str) -> Option<(String, String)> {
+        ORIGINS.with_borrow(|origins| origins.as_ref()?.get(wt).cloned())
+    }
+
+    pub(super) fn remember(wt: &str, remote: &str, selector: &str) {
+        ORIGINS.with_borrow_mut(|origins| {
+            if let Some(origins) = origins {
+                origins.insert(wt.into(), (remote.into(), selector.into()));
+            }
+        });
+    }
 }
 
 /// Convert a network Git URL to gh's credential-free `[HOST/]OWNER/REPO`

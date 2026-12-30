@@ -14,7 +14,7 @@ const READY_A: &str = "2026-12-07T14:21:00Z project=demo task=a backlog -> ready
 const READY_B: &str = "2026-12-07T14:30:00Z project=demo task=b backlog -> ready to_category=ready\n";
 
 pub(super) struct Home {
-    _lock: std::sync::MutexGuard<'static, ()>,
+    _lock: crate::test_lock::Alone,
     _temp: tempfile::TempDir,
     previous: Option<OsString>,
 }

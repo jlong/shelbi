@@ -118,13 +118,15 @@ mod golden;
 #[cfg(test)]
 mod no_git_tests;
 #[cfg(test)]
+mod repo_snapshot;
+#[cfg(test)]
 mod tracker_per_workflow_tests;
 
 
 
 #[cfg(test)]
 pub(crate) mod test_lock {
-    //! Shared mutex for any orchestrator-crate test that mutates the
+    //! Shared lock for any orchestrator-crate test that mutates the
     //! process-wide `SHELBI_HOME` env var. `actions.rs` and `lifecycle.rs`
     //! both spin up fixture homes; without a *single* lock they race the
     //! env var and produce flaky "No such file or directory" failures.
@@ -134,18 +136,191 @@ pub(crate) mod test_lock {
     //! stub on the login shell's `PATH`. So a test that runs `gh` through the
     //! login-shell runner takes this lock too, even if it sets no env itself,
     //! or it can run a sibling's stub or a `HOME` with no gh setup.
-    use std::sync::{Mutex, MutexGuard};
+    //!
+    //! There are two ways to hold it. [`acquire`] and [`isolated_home`] run the
+    //! test alone, so it may change the environment and the other process-wide
+    //! test state (a fake `gh` runner, an SSH seam). [`shared_home`] lets tests
+    //! that change none of those run side by side, each with a home of its own
+    //! and, from [`stub_gh`], a `gh` of its own.
+    //! Prefer it for a test that starts many processes: every second spent
+    //! alone is a second the whole run gets longer.
+    use std::cell::RefCell;
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-    pub static LOCK: Mutex<()> = Mutex::new(());
+    use shelbi_state::test_support::ThreadHome;
 
-    /// Acquire the lock, recovering from a prior test that panicked with
-    /// the guard held. A `PoisonError` here doesn't mean the test that
-    /// poisoned it touched any state we care about — only that some
-    /// other lock-holder panicked — so we take the inner guard and
-    /// proceed.
-    pub fn acquire() -> MutexGuard<'static, ()> {
-        LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    /// Who holds the lock. A test may run beside others whenever nobody runs
+    /// alone, even if someone waits to: `RwLock` would hold every thread up
+    /// behind the longest test running. The waiting ones go when the others
+    /// are done, and a thread can hold two homes without waiting for itself.
+    struct Lock {
+        held: Mutex<Held>,
+        freed: Condvar,
     }
+
+    struct Held {
+        alone: bool,
+        beside: usize,
+    }
+
+    static LOCK: Lock = Lock { held: Mutex::new(Held { alone: false, beside: 0 }), freed: Condvar::new() };
+
+    impl Lock {
+        /// Usable after a test that panicked: the counts are changed in one step.
+        fn held(&self) -> MutexGuard<'_, Held> {
+            self.held.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn wait_while(&self, busy: impl FnMut(&mut Held) -> bool) -> MutexGuard<'_, Held> {
+            self.freed.wait_while(self.held(), busy).unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// Held by a test that runs alone.
+    ///
+    /// Dropping it clears `SHELBI_HOME`, which many tests leave behind. A test
+    /// in a [`shared_home`] that reaches the home from another thread then
+    /// panics there, rather than using some earlier test's directory.
+    pub struct Alone(());
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            std::env::remove_var("SHELBI_HOME");
+            LOCK.held().alone = false;
+            LOCK.freed.notify_all();
+        }
+    }
+
+    /// Wait until no other test holds the lock, then run alone.
+    pub fn acquire() -> Alone {
+        LOCK.wait_while(|held| held.alone || held.beside > 0).alone = true;
+        Alone(())
+    }
+
+    /// A throwaway Shelbi home for this test's thread, until dropped, beside
+    /// other tests that have one.
+    ///
+    /// For a test that leaves the process as it is: it sets no environment
+    /// variable and no process-wide fake, and starts neither a thread nor a
+    /// Shelbi process that needs the home. A test that does any of those takes
+    /// [`acquire`] or [`isolated_home`].
+    pub struct SharedHome {
+        _mounted: ThreadHome,
+        home: tempfile::TempDir,
+        _beside: Beside,
+    }
+
+    struct Beside;
+
+    impl Beside {
+        fn others() -> Beside {
+            LOCK.wait_while(|held| held.alone).beside += 1;
+            Beside
+        }
+    }
+
+    impl Drop for Beside {
+        fn drop(&mut self) {
+            LOCK.held().beside -= 1;
+            LOCK.freed.notify_all();
+        }
+    }
+
+    impl SharedHome {
+        pub fn path(&self) -> &std::path::Path {
+            self.home.path()
+        }
+    }
+
+    impl std::ops::Deref for SharedHome {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            self.home.path()
+        }
+    }
+
+    pub fn shared_home() -> SharedHome {
+        let beside = Beside::others();
+        let home = tempfile::tempdir().unwrap();
+        SharedHome { _mounted: ThreadHome::mount(home.path()), home, _beside: beside }
+    }
+
+    thread_local! {
+        static LOGIN_HOME: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// A `gh` that only this thread's login shells find, until dropped: a
+    /// `HOME` with the stub on the `PATH` its `.profile` sets. The process's
+    /// own `HOME` and `SHELL` are left alone, so the test can run beside
+    /// others.
+    pub struct StubGh {
+        previous: Option<std::path::PathBuf>,
+        _home: tempfile::TempDir,
+        // Restored on the thread it was set on.
+        _thread: std::marker::PhantomData<*const ()>,
+    }
+
+    pub fn stub_gh(script: &str) -> StubGh {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        shelbi_state::test_support::write_executable(bin.join("gh"), script);
+        std::fs::write(home.path().join(".profile"), format!("export PATH=\"{}:$PATH\"\n", sh_path(&bin))).unwrap();
+        let previous = LOGIN_HOME.with(|h| h.replace(Some(home.path().to_path_buf())));
+        StubGh { previous, _home: home, _thread: std::marker::PhantomData }
+    }
+
+    impl Drop for StubGh {
+        fn drop(&mut self) {
+            LOGIN_HOME.with(|h| *h.borrow_mut() = self.previous.take());
+        }
+    }
+
+    /// The local login shell's argv under this thread's [`stub_gh`], if it has
+    /// one: `script` run as a login shell with that `HOME` runs it.
+    pub fn stubbed_login_shell(script: &str) -> Option<Vec<String>> {
+        let home = LOGIN_HOME.with(|h| h.borrow().clone())?;
+        let shell = if cfg!(windows) { crate::local_login_shell() } else { "/bin/sh".to_string() };
+        let home = shelbi_agent::shell_escape(&sh_path(&home));
+        Some(vec![shell, "-lc".into(), format!("export HOME={home}; . \"$HOME/.profile\"; {script}")])
+    }
+
+    /// The second home would otherwise wait for a test that waits for the first.
+    #[test]
+    fn a_test_can_have_two_homes_while_another_waits_to_run_alone() {
+        let first = shared_home();
+        let waiting = std::thread::spawn(|| drop(acquire()));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let second = shared_home();
+        assert_eq!(shelbi_state::shelbi_home().unwrap(), second.path());
+        drop(second);
+        assert_eq!(shelbi_state::shelbi_home().unwrap(), first.path());
+        drop(first);
+        waiting.join().unwrap();
+    }
+
+    /// The environment every test starts from, set before any of them runs.
+    ///
+    /// Git's own housekeeping is off: it otherwise starts a `git maintenance
+    /// run --auto` after most commits, fetches and pushes, which never finds
+    /// anything to do in a repository this small and was one in twelve of the
+    /// git processes this suite started. And the developer's `CARGO_TARGET_DIR`
+    /// and `NODE_ENV` are gone, since a Zen check passes them on.
+    #[used]
+    #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+    #[cfg_attr(target_os = "linux", link_section = ".init_array")]
+    #[cfg_attr(windows, link_section = ".CRT$XCU")]
+    static BEFORE_ANY_TEST: extern "C" fn() = {
+        extern "C" fn set() {
+            std::env::set_var("GIT_CONFIG_COUNT", "1");
+            std::env::set_var("GIT_CONFIG_KEY_0", "maintenance.auto");
+            std::env::set_var("GIT_CONFIG_VALUE_0", "false");
+            std::env::remove_var("CARGO_TARGET_DIR");
+            std::env::remove_var("NODE_ENV");
+        }
+        set
+    };
 
     /// [`LOCK`] held and `SHELBI_HOME` on a throwaway directory, until dropped.
     /// For a test that reaches the Shelbi home only in passing (an ssh argv
@@ -154,7 +329,7 @@ pub(crate) mod test_lock {
     pub struct IsolatedHome {
         previous: Option<std::ffi::OsString>,
         _home: tempfile::TempDir,
-        _lock: MutexGuard<'static, ()>,
+        _lock: Alone,
     }
 
     pub fn isolated_home() -> IsolatedHome {
@@ -3008,7 +3183,7 @@ mod tests_support_restart {
         /// it here (rather than as a separate binding at the call site) means
         /// the restore in `drop` runs while the lock is still held: the `drop`
         /// body executes before this field is dropped and the lock released.
-        pub(super) _lock: std::sync::MutexGuard<'static, ()>,
+        pub(super) _lock: crate::test_lock::Alone,
     }
 
     impl Drop for Fixture {

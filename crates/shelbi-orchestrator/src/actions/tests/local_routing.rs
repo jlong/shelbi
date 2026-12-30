@@ -67,7 +67,7 @@ fn the_hosting_follows_the_origin_and_the_setting() {
 
 #[test]
 fn a_host_nobody_can_place_is_asked_about_before_anything_is_merged() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, repo) = repo_without_remote();
     let bare = tempfile::tempdir().unwrap();
     run_git(bare.path(), &["init", "-q", "--bare", "-b", "main"]);
@@ -98,7 +98,7 @@ fn a_host_nobody_can_place_is_asked_about_before_anything_is_merged() {
 
 #[test]
 fn with_no_remote_merging_squashes_into_the_checked_out_base_without_gh() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, repo) = repo_without_remote();
     let project = auto_project(&repo);
     let task = task_on_branch("t", "feature");
@@ -125,7 +125,7 @@ fn with_no_remote_merging_squashes_into_the_checked_out_base_without_gh() {
 
 #[test]
 fn with_no_remote_a_base_nobody_has_checked_out_moves_by_ref() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, repo) = repo_without_remote();
     run_git(&repo, &["checkout", "-q", "-b", "scratch"]);
     let mut project = auto_project(&repo);
@@ -143,7 +143,7 @@ fn with_no_remote_a_base_nobody_has_checked_out_moves_by_ref() {
 
 #[test]
 fn with_no_remote_a_branch_cut_from_an_old_base_is_rebased_first() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, repo) = repo_without_remote();
     // `main` moves on after `feature` was cut.
     std::fs::write(repo.join("other.txt"), "sibling\n").unwrap();
@@ -158,7 +158,7 @@ fn with_no_remote_a_branch_cut_from_an_old_base_is_rebased_first() {
 
 #[test]
 fn with_no_remote_a_conflicting_branch_goes_back_to_its_worker() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, repo) = repo_without_remote();
     std::fs::write(repo.join("feature.txt"), "main's own\n").unwrap();
     run_git(&repo, &["add", "feature.txt"]);
@@ -177,7 +177,7 @@ fn with_no_remote_a_conflicting_branch_goes_back_to_its_worker() {
 
 #[test]
 fn with_no_remote_children_restack_locally_and_branches_delete_locally() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, repo) = repo_without_remote();
     // `child` is stacked on `feature`.
     run_git(&repo, &["branch", "child", "feature"]);
@@ -208,7 +208,7 @@ fn with_no_remote_children_restack_locally_and_branches_delete_locally() {
 
 #[test]
 fn with_no_remote_the_pr_actions_and_the_push_have_nothing_to_do() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, repo) = repo_without_remote();
     let project = auto_project(&repo);
     // Unassigned: a push or a PR that got as far as the workspace would fail.
@@ -223,7 +223,7 @@ fn with_no_remote_the_pr_actions_and_the_push_have_nothing_to_do() {
 
 #[test]
 fn with_an_origin_off_github_merging_fetches_merges_and_pushes_without_gh() {
-    let _home = crate::test_lock::isolated_home();
+    let _home = crate::test_lock::shared_home();
     let (_tmp, _remote, local) = fixture_repo_with_origin();
     advance_feature_with_origin(&local);
     let project = auto_project(&local);
@@ -242,42 +242,17 @@ fn with_an_origin_off_github_merging_fetches_merges_and_pushes_without_gh() {
 
 #[test]
 fn a_github_project_still_asks_gh_and_a_gh_failure_still_fails() {
-    let _g = crate::test_lock::acquire();
-    let home = fresh_shelbi_home("github-gh-fails");
+    let _home = crate::test_lock::shared_home();
     let (_tmp, _remote, local) = fixture_repo_with_origin();
     advance_feature_with_origin(&local);
     // On GitHub by setting (the fixture's origin is a stand-in).
     let project = project_at(&local, MergeStrategy::Squash);
 
-    let stub = tempfile::tempdir().unwrap();
-    let bin = stub.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    shelbi_state::test_support::write_executable(
-        bin.join("gh"),
+    let _gh = crate::test_lock::stub_gh(
         "#!/bin/sh\necho 'gh: authentication required' >&2\nexit 4\n",
     );
-    std::fs::write(
-        stub.path().join(".profile"),
-        format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
-    )
-    .unwrap();
-    let prev_shell = std::env::var_os("SHELL");
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("SHELL", "/bin/sh");
-    std::env::set_var("HOME", stub.path());
-    std::env::set_var("SHELBI_HOME", &home);
 
     let (result, called_gh) = merge_recorded(&project, &task_on_branch("t", "feature"));
-
-    match prev_shell {
-        Some(v) => std::env::set_var("SHELL", v),
-        None => std::env::remove_var("SHELL"),
-    }
-    match prev_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
-    std::env::remove_var("SHELBI_HOME");
 
     assert!(called_gh, "a GitHub project looks for its PR with gh");
     let err = result.unwrap_err().to_string();

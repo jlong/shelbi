@@ -1,9 +1,7 @@
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Output};
 use std::rc::Rc;
-use std::sync::MutexGuard;
 
 use serde_json::{json, Value};
 use shelbi_core::{Column, IssuePr};
@@ -174,23 +172,33 @@ struct Rig {
     state: ScopedCiState,
     world: Rc<RefCell<World>>,
     now: Instant,
-    env: Vec<(&'static str, Option<OsString>)>,
     home: PathBuf,
     _gh: fake_gh::Installed,
-    _dir: tempfile::TempDir,
-    _lock: MutexGuard<'static, ()>,
+    _checkout: tempfile::TempDir,
+    _origin: crate::git::test_origin::Remembering,
+    _shared: Option<crate::test_lock::SharedHome>,
+    alone: Option<crate::test_lock::IsolatedHome>,
 }
 
 impl Rig {
     fn new() -> Self {
-        let lock = crate::test_lock::acquire();
-        let dir = tempfile::tempdir().unwrap();
-        let (home, repo) = (dir.path().join("home"), dir.path().join("repo"));
-        let env = ["SHELL", "HOME", "SHELBI_HOME"].map(|key| (key, std::env::var_os(key))).to_vec();
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SHELL", "/bin/sh");
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("SHELBI_HOME", &home);
+        Self::in_home(Some(crate::test_lock::shared_home()), None)
+    }
+
+    /// With the parking's side effects on, which is a process-wide setting.
+    fn with_parking() -> Self {
+        let rig = Self::in_home(None, Some(crate::test_lock::isolated_home()));
+        shelbi_state::set_test_park_side_effects(true);
+        rig
+    }
+
+    fn in_home(
+        shared: Option<crate::test_lock::SharedHome>,
+        alone: Option<crate::test_lock::IsolatedHome>,
+    ) -> Self {
+        let home = shelbi_state::root().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let repo = checkout.path().to_path_buf();
         for args in [
             vec!["init", "-q", repo.to_str().unwrap()],
             vec!["-C", repo.to_str().unwrap(), "remote", "add", "origin", "git@github.com:o/r.git"],
@@ -206,11 +214,12 @@ impl Rig {
             state: ScopedCiState::new(),
             world,
             now: Instant::now(),
-            env,
             home,
             _gh: fake_gh::install(move |argv| github.borrow_mut().answer(argv)),
-            _dir: dir,
-            _lock: lock,
+            _checkout: checkout,
+            _origin: crate::git::test_origin::remember_once_read(),
+            _shared: shared,
+            alone,
         }
     }
 
@@ -307,12 +316,8 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        shelbi_state::set_test_park_side_effects(false);
-        for (key, value) in self.env.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
+        if self.alone.is_some() {
+            shelbi_state::set_test_park_side_effects(false);
         }
     }
 }
@@ -509,8 +514,7 @@ fn more_prs_than_fit_one_query_are_all_read() {
 
 #[test]
 fn a_rate_limit_parks_the_sweep_with_everything_else() {
-    let mut rig = Rig::new();
-    shelbi_state::set_test_park_side_effects(true);
+    let mut rig = Rig::with_parking();
     rig.task(1);
     rig.open_pr(1, "BLOCKED", &[RUNNING]);
     rig.sweep();

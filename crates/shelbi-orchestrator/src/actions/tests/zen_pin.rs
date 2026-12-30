@@ -27,7 +27,7 @@ const COMMITS: [(&str, Option<&str>, &[&str]); 5] = [
 ];
 
 struct Fixture {
-    _home: crate::test_lock::IsolatedHome,
+    _home: crate::test_lock::SharedHome,
     _tmp: tempfile::TempDir,
     /// The hub checkout, whose refs the workspace shares.
     repo: PathBuf,
@@ -39,7 +39,7 @@ struct Fixture {
 impl Fixture {
     /// A handed-off `feature` branch with one commit, and Zen on.
     fn new(with_origin: bool) -> Fixture {
-        let home = crate::test_lock::isolated_home();
+        let home = crate::test_lock::shared_home();
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("local");
         run_git(tmp.path(), &["init", "-q", "-b", "main", "local"]);
