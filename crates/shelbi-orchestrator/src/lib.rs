@@ -79,6 +79,11 @@ pub mod session_history;
 pub mod session_limit;
 pub mod session_process_backend;
 pub mod sidebar_model;
+#[cfg(unix)]
+pub mod sim_client;
+pub mod sim_far;
+pub mod sim_setup;
+pub mod simulators;
 pub mod source;
 pub mod state_write;
 pub mod submit;

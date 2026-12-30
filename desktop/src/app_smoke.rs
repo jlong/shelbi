@@ -316,11 +316,11 @@ fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
     h.hold_a_remote();
     h.split_tab();
     let commands = h.commands();
-    // 60 with Open shell and Open shell in current project (no workspace is
+    // 61 with Open shell and Open shell in current project (no workspace is
     // selected, so not the workspace's), Documentation, off the nav but in
-    // the palette, Switch Machine… (a remote is held), and the 19 pane
-    // commands (a split tab, a shell pane focused).
-    assert_eq!(commands.len(), 60, "the fixture offers every kind of command");
+    // the palette, Switch Machine… (a remote is held), Simulators…, and the
+    // 19 pane commands (a split tab, a shell pane focused).
+    assert_eq!(commands.len(), 61, "the fixture offers every kind of command");
     assert_eq!(commands.iter().filter(|c| c.id().starts_with("pane:")).count(), 19);
     for command in &commands {
         h.focus_window();

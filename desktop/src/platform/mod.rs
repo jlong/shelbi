@@ -53,6 +53,7 @@ pub mod print_version;
 pub mod relaunch;
 pub mod screen;
 pub mod scrollers;
+pub mod sim_video;
 pub mod update;
 pub mod version;
 pub mod video;

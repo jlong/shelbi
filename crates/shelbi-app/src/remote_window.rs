@@ -243,6 +243,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         // A remote tab's panes run on its machine, through the relay's
         // pane service.
         | CommandKind::Pane(_)
+        // Its machine's simulators, through the relay's simulator service.
+        | CommandKind::ListSimulators
         | CommandKind::Detach
         | CommandKind::QuitProject
         | CommandKind::CloseOtherProjects

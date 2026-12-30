@@ -26,7 +26,10 @@
 //!   menu's Shell, Editor, Runner or Agent turned into a command, directory
 //!   and environment, with the installed checks the menu dims rows by.
 //! - [`menu`]: the load menu a split opens the palette on ([`menu::load_menu`]):
-//!   Shell, Editor, Runner › and Agent ›.
+//!   Shell, Editor, Runner ›, Agent › and Simulator ›.
+//! - [`sim_menu`]: Simulator ›, this machine's simulators and devices
+//!   ([`sim_menu::SimMenuFacts`]). A pane opened from it shows a simulator
+//!   ([`PaneContent::Simulator`]), drawn by [`crate::sim_pane`].
 //! - [`exit`]: what a pane does when its program ends ([`ExitRule`]): close,
 //!   or keep its ended card.
 //! - [`command`]: [`PaneCommand`], the registry's pane commands (Split Right,
@@ -51,6 +54,8 @@ pub mod launch;
 pub mod layout;
 pub mod remote;
 pub mod menu;
+pub mod sim_menu;
+pub mod sim_pills;
 pub mod pages;
 pub mod program;
 pub mod solve;
@@ -180,6 +185,10 @@ pub enum PaneContent {
     Choosing { dir: PathBuf },
     /// A pane running its own session.
     Session(PaneLaunch),
+    /// A pane showing one of this machine's simulators, live. It has no
+    /// session: the simulator's own host (`shelbi-sim`) runs it, and closing
+    /// the pane leaves it running.
+    Simulator(SimPane),
 }
 
 impl PaneContent {
@@ -193,12 +202,16 @@ impl PaneContent {
         matches!(self, PaneContent::Main)
     }
 
+    pub fn is_simulator(&self) -> bool {
+        matches!(self, PaneContent::Simulator(_))
+    }
+
     /// The project's machine its session runs on, when that isn't the one its
     /// tab is on ([`LaunchKind::machine`]).
     pub fn machine(&self) -> Option<&str> {
         match self {
             PaneContent::Session(launch) => launch.kind.machine(),
-            PaneContent::Main | PaneContent::Choosing { .. } => None,
+            PaneContent::Main | PaneContent::Choosing { .. } | PaneContent::Simulator(_) => None,
         }
     }
 
@@ -209,6 +222,48 @@ impl PaneContent {
             PaneContent::Main => None,
             PaneContent::Choosing { dir } => Some(dir),
             PaneContent::Session(launch) => Some(&launch.dir),
+            PaneContent::Simulator(sim) => Some(&sim.dir),
+        }
+    }
+}
+
+/// What a simulator pane shows: one of the simulators Shelbi runs, by its id
+/// in the store of the machine it runs on (`s3`), and the device it runs, to
+/// offer starting another like it once that one has ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimPane {
+    /// The simulator's id in the store: `s3`.
+    pub id: String,
+    /// The project's machine it runs on, by its name in the project, when
+    /// that isn't the project's hub (`sim-relay`): its picture comes through
+    /// that machine's relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The device's name: `iPhone 17`.
+    pub device: String,
+    /// Its system: `iOS 26.3`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os: String,
+    /// Where the pane was split from. Nothing runs there: it is kept so an
+    /// older Shelbi, which reads the pane as one still choosing, offers its
+    /// load menu in that folder ([`store::SavedPane::Choosing`]).
+    pub dir: PathBuf,
+}
+
+impl SimPane {
+    /// What its pill and menus go by: `s3`, or `mac2:s3` on another machine
+    /// ([`crate::sim_remote::key`]).
+    pub fn key(&self) -> String {
+        crate::sim_remote::key(self.machine.as_deref(), &self.id)
+    }
+
+    /// What `shelbi sim start` takes to start another like it: `iPhone 17
+    /// (iOS 26.3)`.
+    pub fn start_again(&self) -> String {
+        if self.os.is_empty() {
+            self.device.clone()
+        } else {
+            format!("{} ({})", self.device, self.os)
         }
     }
 }

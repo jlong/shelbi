@@ -128,6 +128,7 @@ use crate::views::workspace_dialog::{Body as DialogBody, WorkspaceDialog, Worksp
 use crate::views::connect_remote::{ConnectDialog, ConnectEvent};
 use crate::views::remote_session::RemotePick;
 use crate::views::feedback::{FeedbackDialog, FeedbackEvent};
+use crate::views::sim_setup::{SimSetupDialog, SimSetupEvent};
 use crate::views::new_task::{NewTaskDialog, NewTaskEvent};
 use shelbi_app::settings::workspaces::Intent;
 use shelbi_state::keymap::{
@@ -299,6 +300,7 @@ pub fn client_id(cx: &App) -> String {
 /// Bootstrap reached Shelbi outside a project window (the first launch's
 /// setup): windows opened from now on reuse it instead of bootstrapping.
 pub fn share_ready(ready: Ready, cx: &mut App) {
+    shelbi_orchestrator::simulators::also_beside(&ready.cli.path);
     if cx.has_global::<Shell>() {
         cx.global_mut::<Shell>().ready = Some(ready);
     }
@@ -1343,6 +1345,7 @@ pub enum HostCall {
     SwitchProject(String),
     NewWindow,
     SwitchMachine,
+    ListSimulators,
     Pane(shelbi_app::panes::PaneCommand),
     OpenNewTab,
     Detach,
@@ -1450,6 +1453,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn new_window(&mut self) {
         self.push(HostCall::NewWindow);
+    }
+    fn list_simulators(&mut self) {
+        self.push(HostCall::ListSimulators);
     }
     fn switch_machine(&mut self) {
         self.push(HostCall::SwitchMachine);
@@ -2235,6 +2241,16 @@ pub struct ShelbiWindow {
     /// Contact Us, over the whole window, with the focus to hand back when
     /// it closes. It belongs to no project, so a switch keeps it.
     feedback: Option<(Entity<FeedbackDialog>, Subscription, Option<FocusHandle>)>,
+    /// Set Up Simulators, over the whole window, with the focus to hand back
+    /// when it closes. It is this computer's, so a project switch keeps it.
+    sim_setup: Option<(Entity<SimSetupDialog>, Subscription, Option<FocusHandle>)>,
+    /// A simulator picked while simulators weren't set up: it opens once
+    /// Set Up Simulators saves (`app_sim_panes.rs`).
+    pub(crate) sim_waiting_setup: Option<sim_panes_host::WaitingSim>,
+    /// Simulators…' Open in Pane, for the split it asked for.
+    pub(crate) sim_waiting_split: Option<sim_panes_host::SimSplit>,
+    /// A simulator pill's menu (a right-click on it, `app_sim_pills.rs`).
+    pub(crate) sim_pill_menu: Option<crate::views::sim_pill_menu::SimPillMenu>,
     /// New task, over the whole window, with the focus to hand back when it
     /// closes.
     new_task: Option<(Entity<NewTaskDialog>, Subscription, Option<FocusHandle>)>,
@@ -3953,6 +3969,10 @@ impl ShelbiWindow {
             pool_forms: Vec::new(),
             pool_dialog: None,
             feedback: None,
+            sim_setup: None,
+            sim_waiting_setup: None,
+            sim_waiting_split: None,
+            sim_pill_menu: None,
             new_task: None,
             connect: None,
             #[cfg(test)]
@@ -4391,6 +4411,8 @@ impl ShelbiWindow {
                     daemon = ready.control.daemon_version(),
                     "bootstrap ready"
                 );
+                // `shelbi-sim` comes with that `shelbi`, not with the app.
+                shelbi_orchestrator::simulators::also_beside(&ready.cli.path);
                 // Later windows (project switches) reuse it and skip bootstrap.
                 if cx.has_global::<Shell>() {
                     cx.global_mut::<Shell>().ready = Some(ready.clone());
@@ -5087,6 +5109,7 @@ impl ShelbiWindow {
         // A Changelog image's menu names the old project's image: it closes.
         // (A download already asked for still saves where it was told.)
         self.image_menu = None;
+        self.sim_pill_menu = None;
         // Settings opened over the old project's review returns to nothing.
         self.settings_over_review = false;
         // Detach the sessions now (the daemon's stay), then drop the views.
@@ -5898,6 +5921,7 @@ impl ShelbiWindow {
                     self.open_machine_menu(true, window, cx);
                 }
             }
+            HostCall::ListSimulators => self.list_simulators(window, cx),
             // Window ▸ Panes and the palette's pane rows: the shown tab's
             // panes, as the pane chords run them.
             HostCall::Pane(command) => self.run_pane_command(command, window, cx),
@@ -6102,6 +6126,48 @@ impl ShelbiWindow {
         cx.notify();
     }
 
+    /// Open Set Up Simulators over the window (Settings ▸ General ▸
+    /// Simulators' Set Up Simulators…, and the first time a simulator is opened
+    /// or started: whatever does that opens this instead while
+    /// `simulators: limit:` is unset), closing an overlay first. It waits while another dialog is
+    /// up, and opens once.
+    pub(crate) fn open_sim_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open(cx) {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        let restore = window.focused(cx);
+        let dialog = cx.new(|cx| SimSetupDialog::new(window, cx));
+        let sub = cx.subscribe_in(&dialog, window, |this, _, event: &SimSetupEvent, window, cx| match event {
+            SimSetupEvent::Closed(saved) => {
+                if let Some((_, _, restore)) = this.sim_setup.take() {
+                    this.give_keys_back(restore, window, cx);
+                }
+                if saved.is_some() {
+                    if let Route::Settings(view) = &this.route {
+                        view.update(cx, |v, cx| v.look_for_sims(cx));
+                    }
+                }
+                // What was picked before setup carries on, or is let go.
+                let waiting = this.sim_waiting_setup.take();
+                if let Some(waiting) = waiting.filter(|_| saved.is_some()) {
+                    this.sim_setup_done(waiting, window, cx);
+                }
+                cx.notify();
+            }
+        });
+        self.sim_setup = Some((dialog, sub, restore));
+        cx.notify();
+    }
+
+    /// The open Set Up Simulators (tests).
+    #[cfg(test)]
+    pub(crate) fn sim_setup_dialog(&self) -> Option<Entity<SimSetupDialog>> {
+        self.sim_setup.as_ref().map(|(d, _, _)| d.clone())
+    }
+
     /// Open New task (the board's New issue and `n`, File ▸ New Issue…, the
     /// palette's New Issue) over the window, closing an overlay first. Its
     /// pickers list the board's workflows (read from disk when the board
@@ -6212,6 +6278,8 @@ impl ShelbiWindow {
     fn dismiss_dialog(&self, cx: &mut Context<Self>) {
         if let Some((d, _, _)) = &self.feedback {
             d.update(cx, |d, cx| d.dismiss(cx));
+        } else if let Some((d, _, _)) = &self.sim_setup {
+            d.update(cx, |d, cx| d.dismiss(cx));
         } else if let Some((d, _, _)) = &self.new_task {
             d.update(cx, |d, cx| d.dismiss(cx));
         } else if let Some((d, _, _)) = &self.connect {
@@ -6240,7 +6308,11 @@ impl ShelbiWindow {
     /// A modal dialog is up over the window (Contact Us, Connect to Remote
     /// Session, a workspace dialog).
     fn modal_open(&self) -> bool {
-        self.feedback.is_some() || self.new_task.is_some() || self.connect.is_some() || self.pool_dialog.is_some()
+        self.feedback.is_some()
+            || self.sim_setup.is_some()
+            || self.new_task.is_some()
+            || self.connect.is_some()
+            || self.pool_dialog.is_some()
     }
 
     /// The open Connect dialog (tests).
@@ -8571,6 +8643,7 @@ impl ShelbiWindow {
                     SettingsEvent::PoolChanged => this.pool_changed(cx),
                     SettingsEvent::NavChanged(views) => this.nav_changed(views, cx),
                     SettingsEvent::ToolsChanged => this.tools_changed(cx),
+                    SettingsEvent::OpenSimSetup => this.open_sim_setup(window, cx),
                     SettingsEvent::EditorClosed => {
                         // The settings sidebar comes back on the page the
                         // editor closed onto (the agent editor's links go
@@ -9254,6 +9327,9 @@ impl ShelbiWindow {
                 self.flash("Copied the error log.", cx);
             }
             OverlayEvent::LoadPane(kind) => self.load_pane(kind, window, cx),
+            OverlayEvent::OpenSimulator(choice) => self.open_simulator(choice, window, cx),
+            OverlayEvent::StopSimulator(id) => self.stop_simulator(id, window, cx),
+            OverlayEvent::SimTextSize { id, size } => self.sim_text_size(&id, size, window, cx),
         }
         cx.notify();
     }
@@ -9800,6 +9876,10 @@ impl ShelbiWindow {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape" && self.close_sim_pill_menu(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if !self.chat_focused(window, cx) {
             return;
         }
@@ -10052,7 +10132,7 @@ impl ShelbiWindow {
         // Contact Us and Connect to Remote Session are modal like a
         // workspace dialog: ⌘W cancels them, the rest wait (their own menu
         // items included: they're already open).
-        if self.feedback.is_some() || self.new_task.is_some() || self.connect.is_some() {
+        if self.feedback.is_some() || self.sim_setup.is_some() || self.new_task.is_some() || self.connect.is_some() {
             match &invoke.target {
                 MenuAction::App(AppCommand::CloseWindow) => self.dismiss_dialog(cx),
                 MenuAction::App(AppCommand::Minimize) => window.minimize_window(),
@@ -11478,6 +11558,8 @@ impl ShelbiWindow {
         });
         // Contact Us, over the whole window.
         let feedback = self.feedback.as_ref().map(|(dialog, _, _)| dialog.clone());
+        // Set Up Simulators, over the whole window.
+        let sim_setup = self.sim_setup.as_ref().map(|(dialog, _, _)| dialog.clone());
         // New task, over the whole window.
         let new_task = self.new_task.as_ref().map(|(dialog, _, _)| dialog.clone());
         // Connect to Remote Session, over the whole window.
@@ -11499,6 +11581,21 @@ impl ShelbiWindow {
                 cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.download_image(cx)),
                 cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                     this.close_image_menu(cx);
+                }),
+            )
+        });
+        let sim_pill_menu = self.sim_pill_menu.as_ref().map(|menu| {
+            crate::views::sim_pill_menu::render(
+                menu,
+                &theme,
+                {
+                    let weak = weak.clone();
+                    move |action, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.sim_pill_menu_pick(action, window, cx));
+                    }
+                },
+                cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                    this.close_sim_pill_menu(cx);
                 }),
             )
         });
@@ -11594,10 +11691,12 @@ impl ShelbiWindow {
             .children(ssh_dialog)
             .children(pool_dialog)
             .children(feedback)
+            .children(sim_setup)
             .children(new_task)
             .children(connect)
             .children(layer)
             .children(image_menu)
+            .children(sim_pill_menu)
             .children(probe)
             .children(self.render_pane_drag(reduce_motion, &theme, window))
             .child(self.sidebar_edge(cx))
@@ -12064,6 +12163,9 @@ mod rename_host;
 #[path = "app_panes.rs"]
 mod panes_host;
 
+#[path = "app_sim_panes.rs"]
+pub(crate) mod sim_panes_host;
+
 #[path = "app_far_shells.rs"]
 mod far_shells;
 
@@ -12075,6 +12177,9 @@ mod pane_menu_host;
 
 #[path = "app_job_pills.rs"]
 pub(crate) mod job_pills;
+
+#[path = "app_sim_pills.rs"]
+mod sim_pills_host;
 
 #[path = "app_pane_drag.rs"]
 mod pane_drag_host;
@@ -12128,6 +12233,10 @@ mod rename_tests;
 #[cfg(test)]
 #[path = "app_feedback_tests.rs"]
 mod feedback_tests;
+
+#[cfg(test)]
+#[path = "app_sim_setup_tests.rs"]
+mod sim_setup_tests;
 
 #[cfg(test)]
 #[path = "app_new_task_tests.rs"]

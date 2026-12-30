@@ -132,7 +132,20 @@ impl ShelbiWindow {
         for id in choosing {
             set.choosing.insert(id, cx.focus_handle());
         }
+        // A simulator pane looks for its simulator: running, or ended with
+        // Start Again.
+        let sims: Vec<(PaneId, shelbi_app::panes::SimPane)> = set
+            .layout
+            .panes()
+            .filter_map(|(id, c)| match c {
+                PaneContent::Simulator(sim) => Some((id.clone(), sim.clone())),
+                _ => None,
+            })
+            .collect();
         self.panes.insert(at.clone(), set);
+        for (id, sim) in sims {
+            self.show_sim_view(at, &id, sim, None, window, cx);
+        }
         self.look_for_sessions(at, window, cx);
         cx.notify();
     }

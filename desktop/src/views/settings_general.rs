@@ -13,6 +13,8 @@
 //!  Notifications    three switches
 //!  Tailscale        Use Tailscale for machine status · Connect with Tailscale
 //!                   SSH · Shelbi tag, the machines' table
+//!  Simulators       How many may run at once · idb_companion · Set Up
+//!                   Simulators… (`settings_sims.rs`)
 //! ```
 //!
 //! Tailscale's group is the shared model's (`shelbi_app::settings::tailscale`):
@@ -156,6 +158,7 @@ impl SettingsView {
             .child(self.render_startup(unread, &theme, window, cx))
             .child(self.render_notifications(unread, &theme, window, cx))
             .children(self.render_tailscale(unread, &theme, window, cx))
+            .child(self.render_sims(unread, &theme, cx))
             .into_any_element()
     }
 

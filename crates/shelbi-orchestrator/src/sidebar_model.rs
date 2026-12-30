@@ -66,6 +66,9 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
         // The Jobs & Reminders row's count.
         active_jobs: running_jobs.len(),
         running_jobs,
+        // Read each tick too: a pill comes when one starts, and goes when it
+        // is stopped.
+        running_sims: shelbi_app::jobs::running_sims(project),
         review_bumps: review_bump_notes(project),
     };
 
@@ -198,6 +201,7 @@ pub fn read_config_skeleton(project: &str) -> Option<SidebarModel> {
         // Painted before the first full read, which brings the jobs.
         active_jobs: 0,
         running_jobs: Vec::new(),
+        running_sims: Vec::new(),
         review_bumps: Vec::new(),
     })
 }

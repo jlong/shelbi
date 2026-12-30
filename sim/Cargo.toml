@@ -1,0 +1,62 @@
+# `shelbi-sim`: the process that runs one simulator. It is its OWN Cargo
+# workspace (the root one lists `sim` under `exclude`), so its gRPC and async
+# libraries never touch the CLI's lockfile or the hub, and no root `--workspace`
+# command sees it. See README.md.
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "shelbi-sim"
+# A version can't be inherited across workspaces, so this is a literal kept
+# equal to the root one (`scripts/release/check-version.sh` checks it).
+version = "0.18.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/jlong/shelbi"
+authors = ["John W. Long <john@johnwlong.com>"]
+description = "Runs iOS simulators and Android emulators for Shelbi, one process each"
+publish = false
+default-run = "shelbi-sim"
+
+[[bin]]
+name = "shelbi-sim"
+path = "src/main.rs"
+
+# The same program over pretend devices, for tests. Never shipped.
+[[bin]]
+name = "shelbi-sim-fake"
+path = "src/bin/shelbi-sim-fake.rs"
+
+[dependencies]
+shelbi-core = { path = "../crates/shelbi-core" }
+shelbi-proto = { path = "../crates/shelbi-proto" }
+shelbi-state = { path = "../crates/shelbi-state" }
+anyhow = "1"
+async-trait = "0.1"
+chrono = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+# The client of `idb_companion`, over its local socket.
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.14"
+tokio-stream = "0.1"
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+tonic-prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
+
+[build-dependencies]
+# Compiles `proto/idb.proto` without needing `protoc` installed.
+protox = "0.9"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+# What the hub does with simulators, driven against the real processes.
+shelbi-orchestrator = { path = "../crates/shelbi-orchestrator" }
+tempfile = "3"
+tokio-stream = { version = "0.1", features = ["net"] }
+# A pretend `idb_companion`.
+tonic = { version = "0.14", default-features = false, features = ["server", "router"] }

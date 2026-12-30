@@ -44,7 +44,8 @@ use shelbi_app::panes::{Axis, LaunchKind, PaneContent, PaneId, PaneModel, Rect};
 use shelbi_app::view::SidebarModel;
 
 use super::drag::DIMMED;
-use super::header::{PaneFrame, PaneHeader, PaneMenu, PaneSpot};
+use super::header::{MenuEntry, PaneFrame, PaneHeader, PaneMenu, PaneSpot};
+use crate::views::sim_view::SimView;
 use super::set::PaneSet;
 use super::{PaneHome, CANT_ATTACH_TEXT, CHOOSING_TEXT, NEW_PANE, REATTACHING_TEXT};
 use crate::app::{job_pills, ShelbiWindow};
@@ -380,6 +381,13 @@ fn pane_content(
                 .child(choose)
                 .into_any_element()
         }
+        Some(PaneContent::Simulator(sim)) => {
+            let Some(view) = set.sims.get(id).map(|s| s.view.clone()) else {
+                return frame("pane-sim").into_any_element();
+            };
+            let header = sim_header(&key, sim, &view, theme, cx).render(theme, cx);
+            frame("pane-sim").child(header).child(body().child(view)).into_any_element()
+        }
         Some(PaneContent::Session(launch)) => {
             let header = session_header(&launch.kind, program).render(theme, cx);
             let Some(session) = set.sessions.get(id) else {
@@ -466,7 +474,9 @@ fn pane_content(
             // cover: a first click on one opens it. A press on their row
             // focuses the pane as well. A shell tab's pane has no project's
             // jobs.
-            let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, theme, cx)).map(|row| {
+            // A remote tab's are its host's, which its sidebar carries.
+            let sims = true;
+            let jobs = at.page.as_ref().and_then(|_| job_pills::split_pane_row(sidebar, id, sims, theme, cx)).map(|row| {
                 let (at, id) = (at.clone(), id.clone());
                 row.when(!focused, |d| {
                     d.on_mouse_down(MouseButton::Left, cx.listener(move |w, _, window, cx| w.pane_clicked(&at, &id, window, cx)))
@@ -481,6 +491,64 @@ fn pane_content(
         }
         None => div().into_any_element(),
     }
+}
+
+/// What a simulator pane's header buttons and menu rows run on its view.
+type SimRun = fn(&mut SimView, &mut Context<SimView>);
+
+/// A simulator pane's header: the device, then Home, Rotate, Take Screenshot
+/// and Stop; Light and Dark Appearance, Text Size…, Rotate Right and Open in
+/// Simulator in its ⋮ menu. What the device can't do now is grayed out.
+fn sim_header(
+    key: &str,
+    sim: &shelbi_app::panes::SimPane,
+    view: &gpui::Entity<SimView>,
+    theme: &Theme,
+    cx: &mut Context<ShelbiWindow>,
+) -> PaneHeader {
+    use crate::theme::style::IconButtonSize;
+    use shelbi_app::sim_pane as model;
+    let (input, screen) = {
+        let v = view.read(cx);
+        (v.takes_input(), v.has_screen())
+    };
+    let button = |name: &str, icon, label: &'static str, enabled: bool, run: SimRun| {
+        let view = view.clone();
+        style::icon_button(format!("sim-{name}-{key}"), icon, IconButtonSize::Small, false, theme)
+            .tooltip(style::tooltip(label))
+            .when(!enabled, |d| d.opacity(0.4))
+            .on_click(move |_, _, cx| {
+                if enabled {
+                    view.update(cx, run);
+                }
+            })
+    };
+    let refused = |ok: bool| (!ok).then_some("The device isn't taking input now.");
+    let entry = |name: &str, label: &'static str, ok: bool, run: SimRun| {
+        let view = view.clone();
+        MenuEntry::new(format!("sim-menu-{name}"), label, move |_, cx| {
+            view.update(cx, run);
+        })
+        .refused(refused(ok))
+    };
+    let (sim_id, device) = (sim.key(), sim.device.clone());
+    let this = cx.weak_entity();
+    let text_size = MenuEntry::new("sim-menu-text-size", format!("{}…", model::TEXT_SIZE), move |window, cx| {
+        let _ = this.update(cx, |w, cx| w.open_sim_text_size(&sim_id, &device, window, cx));
+    })
+    .refused(refused(screen));
+    PaneHeader::new(icons::DEVICE_PHONE_MOBILE, sim.device.clone())
+        .right(button("home", icons::HOME, model::HOME, input, |v, cx| v.home(cx)))
+        .right(button("rotate", icons::ARROW_PATH, model::ROTATE, input, |v, cx| v.rotate(false, cx)))
+        .right(button("screenshot", icons::CAMERA, model::SCREENSHOT, screen, |v, cx| v.screenshot(cx)))
+        .right(button("stop", icons::STOP, model::STOP, true, |v, cx| v.stop(cx)))
+        .items([
+            entry("light", model::LIGHT, screen, |v, cx| v.appearance(false, cx)),
+            entry("dark", model::DARK, screen, |v, cx| v.appearance(true, cx)),
+            text_size,
+            entry("rotate-right", model::ROTATE_RIGHT, input, |v, cx| v.rotate(true, cx)),
+            entry("open-in-simulator", model::OPEN_IN_SIMULATOR, true, |v, cx| v.open_in_simulator(cx)).ruled(),
+        ])
 }
 
 /// A session pane's header: a shell's icon and name, or those of the `program`

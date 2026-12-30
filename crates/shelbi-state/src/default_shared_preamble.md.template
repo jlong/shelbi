@@ -38,6 +38,25 @@ instead of blocking on it; run quick ones directly:
 - If `shelbi` isn't on your PATH (a remote machine without it), run the
   command directly.
 
+## Simulators
+
+To run an iOS app and check your work in it, start a simulator of your own:
+
+- `shelbi sim start "iPhone 17"` prints its id (`s3`) once it is ready.
+  `shelbi sim list` shows the devices and which are running.
+- `shelbi sim install s3 <path to the .app>`, then `shelbi sim launch s3
+  <bundle id>`.
+- `shelbi sim screenshot s3 <file>.png` saves the screen and prints its size
+  in points. Look at the picture to see what the app shows.
+- `shelbi sim tap s3 <x> <y>`, `swipe s3 <x1> <y1> <x2> <y2>`, `type s3
+  "<text>"`, `button s3 home`: positions in points, from the top left.
+- `shelbi sim logs s3 --app <bundle id>` prints the app's recent log (`-f`
+  to follow it).
+- `shelbi sim stop s3` when you are done. Shelbi stops it anyway once your
+  issue is finished.
+- Change only a simulator you started. If `start` says simulators aren't set
+  up, or the limit is reached, tell the user instead of changing the setting.
+
 ## Docs
 
 The project's docs hold its plans, designs, decisions and other long-form

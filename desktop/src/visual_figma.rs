@@ -520,7 +520,7 @@ fn sample_load_menu() -> shelbi_app::overlay::palette_menu::Menu {
         ],
     };
     let home = std::path::Path::new("/Users/me");
-    load_menu(&facts, std::path::Path::new("/Users/me/src/shelbi"), Some(home))
+    load_menu(&facts, std::path::Path::new("/Users/me/src/shelbi"), Some(home), None)
 }
 
 /// One component sheet, by name.
@@ -3427,14 +3427,19 @@ impl Run {
     }
 
     /// The running jobs along the bottom of the pane they belong to
-    /// (`pane-job-pills`): the orchestrator's (`job-pills`), beside a shell
-    /// with a job of its own (`job-pills-split`), in a main pane as narrow as it
-    /// goes (`job-pills-narrow`), and charlie's (`job-pills-workspace`).
+    /// (`pane-job-pills`), and the simulators after them (`sim-pills`: one
+    /// running, one starting, one failed): the orchestrator's (`job-pills`),
+    /// its first simulator's menu (`job-pills-sim-menu`), beside a shell with
+    /// a job and a simulator of its own (`job-pills-split`), in a main pane as
+    /// narrow as it goes (`job-pills-narrow`), and charlie's
+    /// (`job-pills-workspace`).
     fn job_pills(&mut self) {
         use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
-        use shelbi_app::view::RunningJob;
+        use shelbi_app::view::{RunningJob, RunningSim};
         use shelbi_state::awareness::{JobPlace, JobStarter};
+        use shelbi_state::simulators::SimState;
         let was = self.sidebar.running_jobs.clone();
+        let sims_were = self.sidebar.running_sims.clone();
         let charlies = self.sidebar.workspaces.iter().find(|w| w.name == "charlie").and_then(|w| w.current_task.clone());
         let job = |id: &str, label: &str, by: Option<&str>| RunningJob {
             id: id.into(),
@@ -3448,11 +3453,34 @@ impl Run {
             job("j6", "Every desktop test, in eight processes side by side", None),
             job("j7", "Desktop tests", Some("charlie")),
         ];
+        let sim = |id: &str, device: &str, state: SimState, by: Option<&str>| RunningSim {
+            id: id.into(),
+            device: device.into(),
+            os: "iOS 26.3".into(),
+            state,
+            started_by: by.map(|ws| JobStarter { workspace: ws.into(), agent: None, task: charlies.clone() }),
+            started_in: by.is_none().then_some(JobPlace::Orchestrator),
+            machine: None,
+        };
+        self.sidebar.running_sims = vec![
+            sim("s1", "iPhone 17", SimState::Running, None),
+            sim("s2", "iPad Air 11-inch (M3)", SimState::Starting, None),
+            sim("s3", "iPhone 17 Pro", SimState::Failed { reason: "the device didn't boot".into() }, None),
+            sim("s4", "iPhone 17", SimState::Running, Some("charlie")),
+        ];
         let handle = self.open();
         self.click(handle, View::Session("orch".into()));
         handle.update(&mut self.cx, |w, window, cx| w.offscreen_focus_main(window, cx)).unwrap();
         self.settle(handle);
         self.capture(handle, "job-pills");
+        let first = self.sidebar.running_sims[0].clone();
+        handle
+            .update(&mut self.cx, |w, _, cx| {
+                w.open_sim_pill_menu(first, None, gpui::point(gpui::px(700.0), gpui::px(700.0)), cx);
+            })
+            .unwrap();
+        self.capture(handle, "job-pills-sim-menu");
+        handle.update(&mut self.cx, |w, _, cx| w.close_sim_pill_menu(cx)).unwrap();
         let command = |run: &mut Self, cmd: PaneCommand| {
             handle.update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx)).unwrap();
             run.settle(handle);
@@ -3462,6 +3490,7 @@ impl Run {
         command(self, PaneCommand::SplitRight);
         handle.update(&mut self.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx)).unwrap();
         handle.update(&mut self.cx, |w, _, cx| w.offscreen_pane_job("j8", "Pane tests", cx)).unwrap();
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_pane_sim("s5", "iPhone 16e", cx)).unwrap();
         self.settle(handle);
         self.capture(handle, "job-pills-split");
         for _ in 0..12 {
@@ -3474,6 +3503,7 @@ impl Run {
         self.settle(handle);
         self.save(handle, "job-pills-workspace");
         self.sidebar.running_jobs = was;
+        self.sidebar.running_sims = sims_were;
     }
 
     /// The Jobs & Reminders nav row counting the `running` jobs the Jobs

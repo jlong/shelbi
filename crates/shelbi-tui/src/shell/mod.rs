@@ -5374,6 +5374,14 @@ impl ShellState {
                 self.overlay = None;
                 self.client.focus_main();
             }
+            // Marking it is quick; its host lets the device go by itself.
+            // One on another machine is asked of it through its relay, off
+            // the UI thread: the answer comes back as a toast.
+            OverlayEvent::StopSimulator(sim) => {
+                self.overlay = None;
+                self.client.focus_main();
+                self.stop_simulator(sim);
+            }
             // The chat under it reattaches to the new session by itself.
             OverlayEvent::OrchestratorSwitched(line) => {
                 self.overlay = None;
@@ -6222,6 +6230,17 @@ impl ShellState {
                         .to_string(),
                 )
             }
+            // The machine's simulators, in the palette, to stop one. The
+            // desktop app draws them; this one lists them.
+            Effect::ListSimulators => match shelbi_orchestrator::simulators::list() {
+                Ok(sims) => {
+                    let far = shelbi_state::simulators::all_far_simulators();
+                    let project = self.client.project().unwrap_or_default();
+                    let menu = shelbi_app::panes::sim_menu::list_menu(project, &sims, &far, false);
+                    self.overlay = Some(ActiveOverlay::Palette(crate::overlay::palette::Palette::for_menu(menu)));
+                }
+                Err(e) => self.status = Some(format!("Can't list the simulators: {e}")),
+            },
             // The palette's pane rows (Split Right, Focus Pane Left ...): the
             // split area's pane host runs them, as it runs the pane keys.
             Effect::Pane(command) => self.run_pane_command(command),
@@ -6932,6 +6951,42 @@ impl ShellState {
     /// nothing is left to do on it. Its sessions stay until the decision lands,
     /// so a refused one can reopen where it was. Meanwhile the status line and
     /// the review's row carry the news ([`Self::decisions`]).
+    /// Simulators…' Stop. Marking one here is quick; its host lets the device
+    /// go by itself. One on another machine is asked of it through its relay,
+    /// off the UI thread: the answer comes back as a toast
+    /// ([`Self::poll_toast`]).
+    fn stop_simulator(&mut self, sim: shelbi_app::sim_remote::SimRef) {
+        use shelbi_app::toast::Toast;
+        let name = sim.name();
+        let Some(machine) = sim.on.machine.clone() else {
+            self.status = Some(match shelbi_orchestrator::simulators::stop(&sim.id) {
+                Ok(()) => format!("Stopping {name}."),
+                Err(e) => format!("Couldn't stop {name}: {e}"),
+            });
+            return;
+        };
+        self.status = Some(format!("Asking {machine} to stop {}\u{2026}", sim.id));
+        self.dirty = true;
+        let tx = self.toast_tx.clone();
+        let said = name.clone();
+        let spawned = std::thread::Builder::new().name("shelbi-sim-stop".into()).spawn(move || {
+            use shelbi_app::sim_remote::{SimReply, SimRequest, UNKNOWN_REQUEST};
+            let stop = SimRequest::Stop { id: sim.id.clone() };
+            let stopped = match shelbi_orchestrator::sim_far::ask(&sim.on.project, &machine, &stop) {
+                Ok(SimReply::Done) => Ok(()),
+                Ok(SimReply::Failed { message }) | Err(message) => Err(message),
+                Ok(_) => Err(UNKNOWN_REQUEST.to_string()),
+            };
+            let _ = tx.send(match stopped {
+                Ok(()) => Toast::info(format!("Stopping {said}.")),
+                Err(e) => Toast::error(format!("Couldn't stop {said}: {e}")),
+            });
+        });
+        if let Err(e) = spawned {
+            self.status = Some(format!("Couldn't stop {name}: {e}"));
+        }
+    }
+
     fn start_decision(&mut self, task: String, decision: Decision, m: Mutation) {
         if self.refuse_second_decision(&task) {
             return;
@@ -9643,6 +9698,7 @@ mod tests {
                 orchestrator_status: None,
                 active_jobs: 0,
                 running_jobs: Vec::new(),
+                running_sims: Vec::new(),
                 review_bumps: Vec::new(),
             }),
             board: None,
@@ -9708,6 +9764,7 @@ mod tests {
                 orchestrator_status: None,
                 active_jobs: 0,
                 running_jobs: Vec::new(),
+                running_sims: Vec::new(),
                 review_bumps: Vec::new(),
             }),
             board: None,

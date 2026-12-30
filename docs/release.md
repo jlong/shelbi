@@ -11,7 +11,8 @@ verifies, and publishes every artifact. **You do not run `goreleaser release
 --clean` by hand** — GoReleaser only runs locally for snapshot dry runs
 (`--snapshot`). The tag version must equal the Cargo workspace version for the
 `shelbi` binary; `scripts/release/check-version.sh` enforces this in CI and you
-can run it locally.
+can run it locally. `desktop/Cargo.toml` and `sim/Cargo.toml` are workspaces of
+their own, so each carries the version as a literal that the script checks too.
 
 The latest release is `v0.18.0` (2026-12-27). Read the current version from
 `Cargo.toml` and use it wherever a version appears below:

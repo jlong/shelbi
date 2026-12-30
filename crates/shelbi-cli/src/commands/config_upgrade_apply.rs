@@ -47,14 +47,14 @@ use shelbi_core::StatusCategory;
 
 use super::config_surfaces::{live_entries, InventoryEntry, SurfaceFormat};
 use super::config_upgrade::{
-    append_changelog_section, append_preamble_jobs_section, apply_awareness_variant_markers, apply_body_title_heading_rewrite, apply_handoff_path_rewrite, apply_reporting_subject_rewrite,
+    append_changelog_section, append_preamble_jobs_section, append_preamble_simulators_section, apply_awareness_variant_markers, apply_body_title_heading_rewrite, apply_handoff_path_rewrite, apply_reporting_subject_rewrite,
     apply_claim_on_start_rewrite, apply_tmux_instruction_rewrites, apply_tracker_ownership_rewrites,
     apply_zen_carveout_rewrites, ZEN_CARVEOUTS_AUTOHEAL_CODE,
     AWARENESS_VARIANTS_AUTOHEAL_CODE, CLAIM_ON_START_AUTOHEAL_CODE, TRACKER_OWNERSHIP_AUTOHEAL_CODE,
     cargo_test_without_no_fail_fast, get, insert_no_fail_fast, is_inert, legacy_status_id,
     scope_label, Classification, UpgradeFinding, UpgradeReport, CHANGELOG_TEMPLATE_MISSING,
     CHANGELOG_TEMPLATE_PRIOR_DEFAULT, PR_TEMPLATE_MISSING,
-    ORCH_BODY_TITLE_HEADING_CODE, ORCH_CHANGELOG_RULE_MISSING, ORCH_HANDOFF_PATH_AUTOHEAL_CODE, ORCH_DOCS_RULE_MISSING, SHARED_PREAMBLE_DOCS_MISSING, append_orchestrator_docs_section, append_preamble_docs_section, REMOVED_PROJECT_KEYS, SHARED_PREAMBLE_JOBS_MISSING, SHARED_PREAMBLE_MISSING, REPORTING_SUBJECT_AUTOHEAL_CODE, TMUX_INSTRUCTION_AUTOHEAL_CODE,
+    ORCH_BODY_TITLE_HEADING_CODE, ORCH_CHANGELOG_RULE_MISSING, ORCH_HANDOFF_PATH_AUTOHEAL_CODE, ORCH_DOCS_RULE_MISSING, SHARED_PREAMBLE_DOCS_MISSING, append_orchestrator_docs_section, append_preamble_docs_section, REMOVED_PROJECT_KEYS, SHARED_PREAMBLE_JOBS_MISSING, SHARED_PREAMBLE_SIMULATORS_MISSING, SHARED_PREAMBLE_MISSING, REPORTING_SUBJECT_AUTOHEAL_CODE, TMUX_INSTRUCTION_AUTOHEAL_CODE,
 };
 
 /// One auto-heal write-back that landed on disk this run. Returned to the
@@ -429,6 +429,11 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
     // (which already carries it) and re-reads the file.
     if codes.contains(SHARED_PREAMBLE_JOBS_MISSING) {
         heal_shared_preamble_jobs(entry, applied);
+    }
+
+    // Then the `## Simulators` section, which goes after it.
+    if codes.contains(SHARED_PREAMBLE_SIMULATORS_MISSING) {
+        heal_shared_preamble_simulators(entry, applied);
     }
 
     // Add `--no-fail-fast` to fail-fast `cargo test` local checks. A surgical,
@@ -1675,6 +1680,24 @@ fn heal_shared_preamble_jobs(entry: &InventoryEntry, applied: &mut Vec<AppliedCh
     record(applied, entry, SHARED_PREAMBLE_JOBS_MISSING, path, "append-jobs-section".into());
 }
 
+/// Append the shipped `## Simulators` section to a shared preamble that lacks
+/// it, via [`append_preamble_simulators_section`]. Additive only.
+fn heal_shared_preamble_simulators(entry: &InventoryEntry, applied: &mut Vec<AppliedChange>) {
+    let path = &entry.canonical_path;
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let out = append_preamble_simulators_section(&text);
+    if out == text {
+        return;
+    }
+    if let Err(e) = write_atomic(path, &out) {
+        eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
+        return;
+    }
+    record(applied, entry, SHARED_PREAMBLE_SIMULATORS_MISSING, path, "append-simulators-section".into());
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 
@@ -2716,7 +2739,8 @@ zen:
         let healed = std::fs::read_to_string(&path).unwrap();
         assert!(healed.starts_with(&original), "the project's text was rewritten: {healed}");
         let section = crate::commands::config_upgrade::shipped_preamble_jobs_section();
-        assert!(healed.ends_with(&format!("\n\n{section}\n")), "{healed}");
+        let simulators = crate::commands::config_upgrade::shipped_preamble_simulators_section();
+        assert!(healed.ends_with(&format!("\n\n{section}\n\n{simulators}\n")), "{healed}");
         assert!(section.contains("shelbi job run") && section.contains("shelbi job log"), "{section}");
 
         // Idempotent.
@@ -2727,13 +2751,61 @@ zen:
     }
 
     #[test]
+    fn a_preamble_without_the_simulators_section_gets_it_after_its_jobs() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        // As the default shipped it before simulators, and the project's notes.
+        let before = shelbi_state::DEFAULT_SHARED_PREAMBLE.replace(
+            &format!("{}\n\n", crate::commands::config_upgrade::shipped_preamble_simulators_section()),
+            "",
+        );
+        assert!(!before.contains("## Simulators"), "{before}");
+        let original = format!("{}\n## Our notes\n\nThe API lives in services/api.\n", before.trim_end());
+        let (_home, path) = home_with_shared_preamble(&guard, &original);
+
+        let report = detect(&["demo".to_string()]).unwrap();
+        assert!(
+            report.findings.iter().any(|f| f.code == SHARED_PREAMBLE_SIMULATORS_MISSING
+                && f.classification == Classification::AutoHeal),
+            "{:?}",
+            report.findings.iter().map(|f| &f.code).collect::<Vec<_>>(),
+        );
+        assert!(!has_code(&report, SHARED_PREAMBLE_JOBS_MISSING), "{report:?}");
+        let applied = apply_auto_heal(&["demo".to_string()], &report);
+        assert!(applied.iter().any(|c| c.code == SHARED_PREAMBLE_SIMULATORS_MISSING), "{applied:?}");
+
+        let healed = std::fs::read_to_string(&path).unwrap();
+        assert!(healed.starts_with(&original), "the project's text was rewritten: {healed}");
+        let section = crate::commands::config_upgrade::shipped_preamble_simulators_section();
+        assert!(healed.ends_with(&format!("\n\n{section}\n")), "{healed}");
+        assert!(section.contains("shelbi sim start") && section.contains("shelbi sim stop"), "{section}");
+
+        let report2 = detect(&["demo".to_string()]).unwrap();
+        assert!(!has_code(&report2, SHARED_PREAMBLE_SIMULATORS_MISSING), "{report2:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), healed);
+
+        // The shipped one, or one that teaches simulators its own way, is left alone.
+        for text in [
+            shelbi_state::DEFAULT_SHARED_PREAMBLE,
+            "# Notes\n\n## Simulators\n\nNo simulators here.\n\nRun `shelbi job run` and `shelbi docs`.\n",
+            "# Notes\n\nCheck the app with `shelbi sim screenshot`. Use `shelbi job run` and `shelbi docs`.\n",
+        ] {
+            let (_home, path) = home_with_shared_preamble(&guard, text);
+            let report = detect(&["demo".to_string()]).unwrap();
+            assert!(!has_code(&report, SHARED_PREAMBLE_SIMULATORS_MISSING), "{text}: {report:?}");
+            apply_auto_heal(&["demo".to_string()], &report);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "file was modified");
+        }
+    }
+
+    #[test]
     fn the_shipped_preamble_or_an_edited_jobs_section_is_left_alone() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
         for text in [
             shelbi_state::DEFAULT_SHARED_PREAMBLE,
-            "# Notes\n\n## Jobs\n\nDon't use Shelbi jobs in this project.\n\n## Docs\n\nNone.\n",
-            "# Notes\n\nWrap `cargo test` in `shelbi job run` when it takes long. Plans: `shelbi docs`.\n",
+            "# Notes\n\n## Jobs\n\nDon't use Shelbi jobs in this project.\n\n## Docs\n\nNone.\n\n## Simulators\n\nNone.\n",
+            "# Notes\n\nWrap `cargo test` in `shelbi job run` when it takes long. Plans: `shelbi docs`. Apps: `shelbi sim start`.\n",
         ] {
             let (_home, path) = home_with_shared_preamble(&guard, text);
             let report = detect(&["demo".to_string()]).unwrap();
@@ -2982,7 +3054,7 @@ zen:
             (before.replace("designs, decisions and", "designs, decisions, and"), true),
             (format!("{before}\nIn a document, use relative\nlinks.\n"), false),
             (current.replace("Never write an absolute path", "Don't write an absolute path"), false),
-            ("# Notes\n\n## Jobs\n\nNo jobs.\n\n## Docs\n\nWe keep plans in Notion.\n".to_string(), false),
+            ("# Notes\n\n## Jobs\n\nNo jobs.\n\n## Docs\n\nWe keep plans in Notion.\n\n## Simulators\n\nNone.\n".to_string(), false),
         ] {
             let (_home, path) = home_with_shared_preamble(&guard, &text);
             let report = detect(&["demo".to_string()]).unwrap();
@@ -3003,7 +3075,7 @@ zen:
         let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
         for text in [
             shelbi_state::DEFAULT_SHARED_PREAMBLE,
-            "# Notes\n\n## Jobs\n\nNo jobs.\n\n## Docs\n\nWe keep plans in Notion.\n",
+            "# Notes\n\n## Jobs\n\nNo jobs.\n\n## Docs\n\nWe keep plans in Notion.\n\n## Simulators\n\nNone.\n",
         ] {
             let (_home, path) = home_with_shared_preamble(&guard, text);
             let report = detect(&["demo".to_string()]).unwrap();
