@@ -172,6 +172,8 @@ Sending needs our Apple and Google credentials, which is why a hosted service is
 - **A review** shows the summary, checks and changed files, then **Accept** and **Send Back**. Accepting merges, so it asks once and says so. The first release shows a plain read-only diff.
 - **A session** is the real terminal with a proper text box under it. Dictation, autocorrect and multi-line editing work, and the message goes in as one paste. A key row covers Esc, Tab, Ctrl and arrows. A permission dialog's choices can be tapped.
 
+Designs for these screens, in light and dark, with their rationale and open questions: [Shelbi Remote design](shelbi-remote-design.md).
+
 ### Terminal size
 
 Today a session takes the size of whoever typed last. Typing one line from a phone would squeeze the agent on your desktop to 45 columns. So:
@@ -181,7 +183,6 @@ Today a session takes the size of whoever typed last. Typing one line from a pho
 - With nobody else attached, it fits the phone by itself.
 
 This needs one additive session capability: input that doesn't claim the size.
-Designs for these screens, in light and dark, with their rationale and open questions: [Shelbi Remote design](shelbi-remote-design.md).
 
 ## Phases
 
