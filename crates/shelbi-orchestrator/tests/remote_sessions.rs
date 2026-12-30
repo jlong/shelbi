@@ -279,6 +279,7 @@ impl Far {
                 session: sessions.clone(),
                 pane: pane.clone(),
                 drop_dir: Some(drops.clone()),
+                drop_log: None,
                 drop: Some(shelbi_orchestrator::session_connect::relay_drops()),
                 hub_socket: None,
                 simulator: None,

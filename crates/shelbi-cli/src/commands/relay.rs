@@ -20,7 +20,8 @@
 //! - `control`: this machine's `control.sock` (filtered by the relay).
 //! - `changes`: this machine's `hub.sock` (subscribe only).
 //! - `drop`: what a window on another machine drops on a terminal of a session
-//!   here, saved under `~/.shelbi/tmp/drops`. A session of a project here
+//!   here, saved under `~/.shelbi/tmp/drops`. Old ones are removed when a relay
+//!   starts and at each drop ([`remove_old_drops`]). A session of a project here
 //!   that runs on another of its machines has its drops passed on to that
 //!   machine's relay (`shelbi_orchestrator::session_connect::relay_drops`).
 //! - `session`: a session of a project here, on whichever of its machines it
@@ -62,6 +63,7 @@ pub struct Args {}
 /// channel closes.
 pub fn run(_args: Args) -> Result<()> {
     let root = shelbi_state::sessions_dir()?;
+    remove_old_drops();
     let read: Box<dyn Read + Send> = Box::new(stdin());
     let write: Box<dyn Write + Send> = Box::new(stdout());
     shelbi_client::serve_relay_with(read, write, &root, services())?;
@@ -78,6 +80,7 @@ fn services() -> RelayServices {
         control_socket: shelbi_state::control_socket_path().ok(),
         hub_socket: shelbi_state::hub_socket_path().ok(),
         drop_dir: drop_dir(),
+        drop_log: Some(drop_log()),
         drop: Some(shelbi_orchestrator::session_connect::relay_drops()),
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
         pane: Some(
@@ -90,11 +93,30 @@ fn services() -> RelayServices {
 }
 
 /// Where `drop` saves what is dropped on this machine's terminals from another:
-/// `~/.shelbi/tmp/drops`, each item in a directory only this user can read. On
-/// disk, as a drop can be large and stays there: `$XDG_RUNTIME_DIR` is memory on
-/// Linux, and so may a `$TMPDIR` or `/tmp` be, which others may share too.
+/// `~/.shelbi/tmp/drops`, each drop in a directory only this user can read. On
+/// disk, as a drop can be large and stays there for days: `$XDG_RUNTIME_DIR` is
+/// memory on Linux, and so may a `$TMPDIR` or `/tmp` be, which others may share
+/// too.
 fn drop_dir() -> Option<std::path::PathBuf> {
     shelbi_state::shelbi_home().ok().map(|home| home.join("tmp").join("drops"))
+}
+
+/// Remove the drops nobody uses any more, on a thread of its own. Called when
+/// the daemon starts, and when a relay does: a machine that only runs agents
+/// for another has no daemon.
+pub(crate) fn remove_old_drops() {
+    if let Some(root) = drop_dir() {
+        shelbi_client::relay::drop_cleanup::remove_old_drops_in_background(root, Some(drop_log()));
+    }
+}
+
+/// Where it's told that old drops couldn't be removed: this machine's
+/// `events.log`. Not stderr, whose last line the other end of a relay's SSH
+/// shows as the reason the connection was lost.
+fn drop_log() -> shelbi_client::relay::drop_cleanup::DropLog {
+    std::sync::Arc::new(|why| {
+        let _ = shelbi_state::append_daemon_event("drop-cleanup-failed", why);
+    })
 }
 
 #[cfg(test)]

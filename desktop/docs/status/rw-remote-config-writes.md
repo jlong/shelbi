@@ -42,8 +42,9 @@ P6 dev setting (`desktop.native_remote` / `SHELBI_NATIVE_REMOTE=1`).
   files.
 - **Drops** onto a far terminal are copied with the relay's `drop` service into
   a fresh private directory under the far user's `~/.shelbi/tmp/drops` (on disk:
-  a drop can be large and stays there), and the far paths are pasted. Folders go too, up to 256 MB and 10,000 files and folders
-  at once; more is refused with a note over the pane. (This began as `put`, one
+  a drop can be large and stays there until nobody has used it for 7 days), and
+  the far paths are pasted. Folders go too, up to 256 MB and 10,000 files and
+  folders at once; more is refused with a note over the pane. (This began as `put`, one
   file at a time; `remote-drop-access` replaced it.)
 - **Add Project** stays unavailable from a remote window.
 

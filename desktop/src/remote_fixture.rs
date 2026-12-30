@@ -673,6 +673,7 @@ fn relay(dir: &Path, host: &str, pane: Option<shelbi_client::PaneHandler>) -> (C
         hub_socket: Some(dir.join("hub.sock")),
         control_socket: Some(dir.join("control.sock")),
         drop_dir: Some(dir.join("drops")),
+        drop_log: None,
         drop: Some(shelbi_orchestrator::session_connect::relay_drops()),
         // The far side's real opener, as `shelbi relay` injects it.
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
