@@ -133,6 +133,13 @@ impl Machine {
             let log = sim.paths().and_then(|p| Ok(std::fs::read_to_string(p.log())?));
             out.push_str(&format!("{}: {}\n", sim.id, log.unwrap_or_default()));
         }
+        // Folders, whether or not they still have an entry.
+        for dir in std::fs::read_dir(self.home.join("simulators")).into_iter().flatten().flatten() {
+            if let Ok(files) = std::fs::read_dir(dir.path()) {
+                let files: Vec<_> = files.flatten().map(|f| f.file_name()).collect();
+                out.push_str(&format!("{}: {files:?}\n", dir.path().display()));
+            }
+        }
         out
     }
 

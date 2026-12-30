@@ -44,14 +44,27 @@ async fn let_go(backend: &dyn Backend, sim: &Simulator) -> Result<()> {
 /// can't be let go the entry stays, `stopping`, for the hub to try again.
 pub async fn end(backend: &dyn Backend, sim: &Simulator) -> Result<()> {
     persistently(backend, sim).await?;
+    // The entry before the folder, which has the lock that says a host is up:
+    // an entry without one looks like its host died, and gets another cleanup.
     store::update_simulators(|s| {
         s.simulators.retain(|s| s.id != sim.id);
         Ok(())
     })?;
     if let Ok(paths) = sim.paths() {
-        let _ = std::fs::remove_dir_all(paths.dir);
+        remove_folder(&paths);
     }
     Ok(())
+}
+
+/// Remove the folder of a simulator the store doesn't have. Ids aren't used
+/// again, so nobody else comes to need it.
+pub fn remove_folder(paths: &SimPaths) {
+    match std::fs::remove_dir_all(&paths.dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            crate::log!("couldn't remove {}: {e}", paths.dir.display());
+        }
+        _ => {}
+    }
 }
 
 /// Give `sim` up: let its device go, and keep the entry to say why. An entry
@@ -88,11 +101,15 @@ async fn persistently(backend: &dyn Backend, sim: &Simulator) -> Result<()> {
 /// `shelbi-sim cleanup`: end a simulator that has no host, or with `failed` give
 /// it up. One that has a host after all is left to it.
 pub async fn cleanup(backend: &dyn Backend, id: &str, failed: Option<&str>) -> Result<()> {
-    let Some(_lock) = own(&SimPaths::resolve(id)?)? else { return Ok(()) };
+    let paths = SimPaths::resolve(id)?;
+    let Some(_lock) = own(&paths)? else { return Ok(()) };
     // As it is now that nobody else has it.
     let store = store::read_simulators()?;
-    let Some(sim) = store.get(id) else { return Ok(()) };
-    backend.clear_leftovers(&sim.paths()?.dir).await;
+    let Some(sim) = store.get(id) else {
+        remove_folder(&paths);
+        return Ok(());
+    };
+    backend.clear_leftovers(&paths.dir).await;
     match failed {
         _ if sim.stopping => end(backend, sim).await,
         Some(why) => fail(backend, sim, why).await,

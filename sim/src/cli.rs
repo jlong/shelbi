@@ -47,6 +47,12 @@ async fn run(backends: &[Arc<dyn Backend>], args: &[String]) -> Result<()> {
             println!("{}", serde_json::to_string(&inventory(backends).await?)?);
             Ok(())
         }
+        // It can have ended while this was being launched, which made its folder
+        // again.
+        ["host" | "cleanup", id, ..] if store::read_simulators()?.get(id).is_none() => {
+            teardown::remove_folder(&store::SimPaths::resolve(id)?);
+            Ok(())
+        }
         ["host", id] => {
             let backend = backend_of(backends, id)?;
             host::run(backend, id).await

@@ -73,7 +73,7 @@ pub async fn run(backend: Arc<dyn Backend>, id: &str) -> Result<()> {
     };
     // As it is now that nobody else has it.
     let Some(sim) = store::read_simulators()?.get(id).cloned() else {
-        let _ = std::fs::remove_dir_all(&paths.dir);
+        teardown::remove_folder(&paths);
         return Ok(());
     };
     if !sim.holds_device() && !sim.stopping {
