@@ -11,10 +11,7 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
-use gpui::{
-    canvas, div, point, prelude::*, px, Animation, AnimationExt, Bounds, ElementId, Hsla, PathBuilder,
-    Pixels, Window,
-};
+use gpui::{canvas, div, point, prelude::*, px, Bounds, ElementId, Hsla, PathBuilder, Pixels, Window};
 
 /// The ring's width and height.
 pub const SIZE: f32 = 32.0;
@@ -28,6 +25,8 @@ const SWEEP: f32 = 0.75;
 const OPAQUE_AT: f32 = 0.7;
 /// One turn.
 const PERIOD: Duration = Duration::from_secs(1);
+/// How often it draws while it turns (each frame redraws the whole window).
+const FPS: f32 = 30.0;
 /// The short arcs the ring is painted with.
 const SEGMENTS: usize = 54;
 
@@ -40,15 +39,12 @@ pub fn spinner(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
 /// pending action draws it at 16pt.
 pub fn spinner_sized(id: impl Into<ElementId>, color: Hsla, size: f32) -> impl IntoElement {
     let scale = size / SIZE;
-    div()
-        .flex_none()
-        .size(px(size))
-        .with_animation(id, Animation::new(PERIOD).repeat(), move |d, turn| {
-            d.child(
-                canvas(|_, _, _| {}, move |bounds, _, window, _| paint(bounds, turn, scale, color, window))
-                    .size_full(),
-            )
-        })
+    let ring = div().flex_none().size(px(size));
+    crate::elements::looping::looping(ring, id, "spinner", PERIOD, FPS, move |d, turn| {
+        d.child(
+            canvas(|_, _, _| {}, move |bounds, _, window, _| paint(bounds, turn, scale, color, window)).size_full(),
+        )
+    })
 }
 
 /// The gradient's opacity at `at` (0 at the tail, [`SWEEP`] at the head).

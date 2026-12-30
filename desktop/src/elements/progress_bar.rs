@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, Animation, AnimationExt, Div, ElementId, Hsla};
+use gpui::{div, prelude::*, px, Div, ElementId, Hsla};
 
 /// The bar's height.
 pub const HEIGHT: f32 = 6.0;
@@ -13,6 +13,8 @@ pub const HEIGHT: f32 = 6.0;
 const SEGMENT: f32 = 0.3;
 /// One sweep there and back.
 const PERIOD: Duration = Duration::from_millis(1600);
+/// How often it draws while it slides (each frame redraws the whole window).
+const FPS: f32 = 30.0;
 
 /// A bar `width` wide: `fraction` (0..=1) of it filled in `color` over
 /// `track`, or with `None` a segment sliding to and fro. `id` keys the
@@ -42,9 +44,12 @@ pub fn progress_bar(id: &'static str, fraction: Option<f32>, width: f32, color: 
         Some(f) => bar.child(fill(0.0, width * f.clamp(0.0, 1.0))),
         None => {
             let seg = width * SEGMENT;
-            bar.child(fill(0.0, seg).with_animation(
+            bar.child(crate::elements::looping::looping(
+                fill(0.0, seg),
                 ElementId::Name(format!("{id}-slide").into()),
-                Animation::new(PERIOD).repeat(),
+                "progress-bar",
+                PERIOD,
+                FPS,
                 move |d, t| {
                     // There and back: at the start again when t reaches 1.
                     let at = 1.0 - (2.0 * t - 1.0).abs();

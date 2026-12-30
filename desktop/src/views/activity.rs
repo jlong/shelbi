@@ -625,7 +625,7 @@ impl Render for ActivityView {
             track.select(key.map(SharedString::from), Instant::now(), || cx.reduce_motion());
             let chip = track.frame(Instant::now());
             if chip.is_some() {
-                window.request_animation_frame();
+                crate::frame_trace::request(window, "activity-pill");
             }
             chip
         };

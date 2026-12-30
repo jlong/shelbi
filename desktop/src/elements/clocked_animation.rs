@@ -77,7 +77,7 @@ impl<E: IntoElement + 'static> Element for ClockedAnimation<E> {
                 progress(now.saturating_duration_since(started), self.duration)
             };
             if progress < 1.0 {
-                window.request_animation_frame();
+                crate::frame_trace::request(window, "clocked-animation");
             }
             let element = self.element.take().expect("layout runs once per frame");
             let mut element = (self.animator)(element, (self.easing)(progress)).into_any_element();

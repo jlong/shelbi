@@ -12,10 +12,11 @@
 //! isn't loaded. The dot never marks the current project: that one wears
 //! the check ([`ProjectEntry::current`]).
 
-use gpui::{div, img, prelude::*, px, Animation, AnimationExt, AnyElement, Div, ElementId, Hsla, SharedString, Stateful};
+use gpui::{div, img, prelude::*, px, AnyElement, Div, ElementId, Hsla, SharedString, Stateful};
 use shelbi_app::overlay::palette::{ProjectEntry, ProjectIndicator};
 
 use crate::assets::{heroicon, icons, Icon, ICON_SIZE_MENU};
+use crate::elements::looping::looping;
 use crate::project_icons::{self, DrawnIcon};
 use crate::theme::motion::fill_layer;
 use crate::theme::style::{Type, Typography};
@@ -23,6 +24,10 @@ use crate::theme::Theme;
 
 /// A row's height.
 pub const ROW_H: f32 = 26.0;
+/// How often a working dot's breath draws: a slow fade (one breath in
+/// 1.14s) reads as smooth at this rate, and it is on screen for as long as an
+/// agent works, so each frame counts (each redraws the whole window).
+const PULSE_FPS: f32 = 15.0;
 /// A row's corners (Figma's `6`).
 const RADIUS: f32 = 6.0;
 
@@ -52,9 +57,12 @@ pub fn dot(id: impl Into<ElementId>, indicator: ProjectIndicator, theme: &Theme)
         return disc.into_any_element();
     }
     let theme = *theme;
-    disc.with_animation(
+    looping(
+        disc,
         id,
-        Animation::new(shelbi_app::theme::PROJECT_PULSE_PERIOD).repeat(),
+        "project-pulse",
+        shelbi_app::theme::PROJECT_PULSE_PERIOD,
+        PULSE_FPS,
         move |d, t| d.text_color(pulse_color(&theme, t)),
     )
     .into_any_element()
@@ -86,21 +94,22 @@ pub fn mark(id: impl Into<SharedString>, indicator: ProjectIndicator, icon: Opti
         .size(px(side))
         .child(img(image.clone()).size(px(side)))
         .when(working, |d| {
-            d.child(
-                div()
-                    .debug_selector(part("badge"))
-                    .absolute()
-                    .left(px(at))
-                    .top(px(at))
-                    .size(px(badge))
-                    .rounded_full()
-                    .bg(theme.icon_green)
-                    .with_animation(
-                        id.clone(),
-                        Animation::new(shelbi_app::theme::PROJECT_PULSE_PERIOD).repeat(),
-                        move |d, t| d.bg(pulse_color(&theme, t)),
-                    ),
-            )
+            let badge = div()
+                .debug_selector(part("badge"))
+                .absolute()
+                .left(px(at))
+                .top(px(at))
+                .size(px(badge))
+                .rounded_full()
+                .bg(theme.icon_green);
+            d.child(looping(
+                badge,
+                id.clone(),
+                "project-pulse",
+                shelbi_app::theme::PROJECT_PULSE_PERIOD,
+                PULSE_FPS,
+                move |d, t| d.bg(pulse_color(&theme, t)),
+            ))
         })
         .into_any_element()
 }

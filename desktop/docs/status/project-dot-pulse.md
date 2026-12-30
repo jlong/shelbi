@@ -36,8 +36,10 @@ tabs:      │ ◉ Shelbi │ ● ChartMe │ ● Website │ + │     ◉ = gr
   `pulse_trough` to `pulse_peak`) at `shelbi_app::theme::PROJECT_PULSE_PERIOD`
   (1143ms, the TUI's). The desktop animates only the 16pt `circle-solid`
   disc's color (`views/project_menu.rs::dot`), starting at the peak, so the
-  frame gpui holds under Reduce Motion (a repeating animation's start) is the
-  brightest. The TUI keeps its glyphs: a pulsing `●`, a solid green `●`, a
+  frame held under Reduce Motion (the loop's start) is the brightest. It is
+  an `elements::looping` loop (`desktop-idle-cpu`): 15 frames a second, 10
+  in a window that isn't key, every dot in a window on one tick and one
+  clock, where gpui's repeating animation drew the window every vsync. The TUI keeps its glyphs: a pulsing `●`, a solid green `●`, a
   gray `○`.
 - **Visual check**: `state-tabbar-working` (`SHELBI_VISUAL_ONLY=sidebar`)
   draws a working tab beside idle ones, under Reduce Motion.

@@ -10873,6 +10873,7 @@ impl SidebarHost for ShelbiWindow {
 
 impl Render for ShelbiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::frame_trace::draw(window);
         let theme = Theme::of(cx);
         let weak = cx.entity().downgrade();
         let content = match &self.boot {
@@ -10939,7 +10940,7 @@ impl ShelbiWindow {
                 cx.defer_in(window, move |this, window, cx| this.finish_switch(hold, window, cx));
             } else {
                 hold.rendered = true;
-                window.request_animation_frame();
+                crate::frame_trace::request(window, "project-switch");
             }
         }
         let window_width = window.viewport_size().width.as_f32();
@@ -10947,17 +10948,17 @@ impl ShelbiWindow {
         let reduce_motion = (self.reduce_motion)();
         let tab_menu_phase = self.tab_menu.phase(now, reduce_motion);
         if self.tab_menu.animating(now, reduce_motion) {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "tab-menu");
         }
         let has_new_tab = self.tabs.contains(NEW_TAB);
         let plus_phase = self.plus_morph.phase(has_new_tab, now, reduce_motion);
         if self.plus_morph.animating(has_new_tab, now, reduce_motion) {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "plus-morph");
         }
         // The sidebar's sections and machine groups folding open or closed.
         self.folds.settle(now);
         if self.folds.animating(now) {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "sidebar-folds");
         }
         self.pane_menu.follow();
         self.follow_pane_drag();
@@ -10982,7 +10983,7 @@ impl ShelbiWindow {
             track.select(key, now, move || place || reduce());
             let chip = track.frame(now);
             if chip.is_some() {
-                window.request_animation_frame();
+                crate::frame_trace::request(window, "nav-pill");
             }
             chip
         };
@@ -10996,7 +10997,7 @@ impl ShelbiWindow {
             track.select(Some(key), now, move || place || reduce());
             let chip = track.frame(now);
             if chip.is_some() {
-                window.request_animation_frame();
+                crate::frame_trace::request(window, "nav-pill");
             }
             chip
         });
@@ -11013,7 +11014,7 @@ impl ShelbiWindow {
         #[cfg(not(feature = "visual-check"))]
         let probe: Option<gpui::Empty> = None;
         if frame.animating {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "column-slide");
         } else if self.column.target() == Occupant::Sidebar {
             self.collapsed_panel_cols = None;
         }
@@ -11028,7 +11029,7 @@ impl ShelbiWindow {
         self.reveal.pace(now);
         let reveal = self.reveal.frame(now);
         if reveal.animating {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "sidebar-reveal");
         }
         // A pane divider's drag holds them too, and a pane's, until it's let
         // go.
@@ -11054,7 +11055,7 @@ impl ShelbiWindow {
         let regions_moving = frame.animating || reveal.animating || self.sidebar_drag.is_some() || self.panes_dragging();
         let (surfaces, card_at) = self.slide_card(surfaces, nav_shown, regions_moving || reduce_motion, now, window, cx);
         if card_at.is_some() {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "card-slide");
         }
         let card_track = self.surface.track.clone();
         let column = placement.map(|place| surface::on(&surfaces.nav(), cx, |theme, cx| {
@@ -11236,7 +11237,7 @@ impl ShelbiWindow {
             (cx.has_active_drag() && self.tab_reorder.ghost_alive()) || self.tab_reorder.hosting();
         let tab_slide = self.tab_reorder.frame(&self.tabs, tab_drag_active, now, reduce_motion);
         if tab_slide.animating {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "tab-reorder");
         }
         // Where the bar is, for a tab dragged from another window: its paint
         // says, and a frame without it says none.
@@ -11252,7 +11253,7 @@ impl ShelbiWindow {
             self.switcher.slide(wants, now, reduce_motion)
         };
         if self.switcher.sliding(now, reduce_motion) || self.switcher.animating(now, reduce_motion) {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "machine-switcher");
         }
         let switcher_menu_phase = self.switcher.phase(now, reduce_motion);
         let switcher_focused = self.switcher_focus.is_focused(window);
@@ -11269,7 +11270,7 @@ impl ShelbiWindow {
             || self.switcher.sliding(now, reduce_motion);
         let tab_chip = self.slide_tab_pill(tabs_moving || reduce_motion, now);
         if tab_chip.is_some() {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "tab-pill");
         }
         self.want_icons(window, cx);
         let tab_bar = bar_shown.then(|| {
@@ -11512,7 +11513,7 @@ impl ShelbiWindow {
                 })
             };
             if entering.is_some() {
-                window.request_animation_frame();
+                crate::frame_trace::request(window, "overlay-entrance");
             }
             overlay::render_layer(o, window.viewport_size(), entering, &self.keymaps, &theme, window, cx)
         });

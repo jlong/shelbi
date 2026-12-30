@@ -1172,7 +1172,7 @@ impl ChangelogView {
         // A glide to a clicked tick's entry: this frame's place, before the
         // list lays out.
         if self.step_glide() {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "changelog-glide");
         }
         let list = gpui::list(
             self.list.state.clone(),
@@ -1223,7 +1223,7 @@ impl ChangelogView {
         let target = self.label_target(&slots);
         self.label.point(target, now, (self.reduce_motion)());
         if self.motion.moving(now) || self.label.moving(now) {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "changelog-strip");
         }
         // The entry nearest the pointer (among those in the room), named
         // while the label shows; the last one named while it fades.

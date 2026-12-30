@@ -1761,7 +1761,7 @@ impl TerminalPane {
         let inputs = self.scrollbar_inputs(cx);
         let shown = self.scrollbar_visibility.frame(now, inputs);
         if shown.animating {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "terminal-scrollbar");
         }
         match self.scrollbar_visibility.hide_in(now, inputs) {
             Some(after) if self.scrollbar_hide.as_ref().is_none_or(|(at, _)| *at != now + after) => {

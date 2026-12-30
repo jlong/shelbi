@@ -330,7 +330,7 @@ impl Render for TabGhost {
             return div().into_any_element();
         }
         if drag.morph.animating(now) {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "tab-drag-morph");
         }
         // gpui draws the ghost at the tab's grab point; the card is held
         // elsewhere ([`tab_tearoff::DragState::hold`]).
@@ -1464,7 +1464,7 @@ fn plus_tab<H: SidebarHost>(
                     if layout.plus_label_w != Some(w) {
                         layout.plus_label_w = Some(w);
                         // The slot was drawn at the last width it knew.
-                        window.request_animation_frame();
+                        crate::frame_trace::request(window, "plus-label");
                     }
                 },
                 |_, _, _, _| {},

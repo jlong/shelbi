@@ -75,7 +75,7 @@ impl ShelbiWindow {
         let drag = held.as_mut().filter(|drag| drag.lifted())?;
         let (layer, sliding) = drag.render(self.panes.get(&drag.spot.at)?, (self.clock)(), reduce_motion, theme);
         if sliding {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "pane-drag");
         }
         Some(layer)
     }
