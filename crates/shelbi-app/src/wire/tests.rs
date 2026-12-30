@@ -29,7 +29,7 @@ use crate::overlay::palette_search::{IssueDoc, SearchCorpus};
 use crate::settings::summary::ProjectSummary;
 use crate::view::{
     MachineRow, MachineWorkspace, MachinesModel, NavItem, ReviewRow, ReviewSlot, ReviewState,
-    RunningJob, SidebarModel, SlotAssignment, WorkspaceBadge, WorkspaceRow,
+    RunningJob, RunningSim, SidebarModel, SlotAssignment, WorkspaceBadge, WorkspaceRow,
 };
 
 /// `value` serializes to exactly `expected`, and decodes back equal.
@@ -148,6 +148,24 @@ fn sidebar_model_round_trips() {
                 started_in: Some(JobPlace::Pane("k3v7q2xa".into())),
             },
         ],
+        running_sims: vec![
+            RunningSim {
+                id: "s3".into(),
+                device: "iPhone 17".into(),
+                os: "iOS 26.3".into(),
+                state: shelbi_state::simulators::SimState::Running,
+                started_by: Some(JobStarter { workspace: "alpha".into(), agent: None, task: Some("t-1".into()) }),
+                started_in: None,
+            },
+            RunningSim {
+                id: "s4".into(),
+                device: "iPad Air".into(),
+                os: String::new(),
+                state: shelbi_state::simulators::SimState::Failed { reason: "no room".into() },
+                started_by: None,
+                started_in: Some(JobPlace::Orchestrator),
+            },
+        ],
         review_bumps: Vec::new(),
     };
     assert_round_trip(
@@ -191,6 +209,16 @@ fn sidebar_model_round_trips() {
                 { "id": "j1", "label": "Watch CI", "started_in": "orchestrator" },
                 { "id": "j2", "label": "Desktop build", "started_by": { "workspace": "alpha", "task": "t-1" } },
                 { "id": "j3", "label": "Tests", "started_in": { "pane": "k3v7q2xa" } }
+            ],
+            "running_sims": [
+                {
+                    "id": "s3", "device": "iPhone 17", "os": "iOS 26.3", "state": "running",
+                    "started_by": { "workspace": "alpha", "task": "t-1" }
+                },
+                {
+                    "id": "s4", "device": "iPad Air", "state": { "failed": { "reason": "no room" } },
+                    "started_in": "orchestrator"
+                }
             ]
         }),
     );

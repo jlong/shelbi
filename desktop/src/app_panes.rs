@@ -258,15 +258,19 @@ impl ShelbiWindow {
         let workspace = if self.chooser { None } else { self.main_pane_workspace(cx) };
         let asked_in = self.client.focus();
         let Some(set) = self.ensure_shown_panes(cx) else {
+            // A simulator waiting for this split would open in the next one.
+            self.sim_waiting_split = None;
             if !self.chooser {
                 self.show_toast(Some(Toast::info("This tab's machine isn't connected yet.")), cx);
             }
             return;
         };
         if set.splitting || set.split_waiting.is_some() {
+            self.sim_waiting_split = None;
             return;
         }
         if !set.can_split() {
+            self.sim_waiting_split = None;
             let why = shelbi_app::panes::SplitRefused::TooMany.to_string();
             self.show_toast(Some(Toast::info(why)), cx);
             return;
@@ -384,6 +388,10 @@ impl ShelbiWindow {
         let SplitStart { facts, dir, run, sims } = match start {
             Ok(start) => start,
             Err(line) => {
+                self.sim_waiting_split = None;
+                let Some(set) = self.panes_of(at) else {
+                    return;
+                };
                 // The tab stays as it was.
                 if !set.is_split() && !set.is_shell_tab() {
                     set.write();
@@ -418,7 +426,7 @@ impl ShelbiWindow {
         let free = self.main_may_take_keys(window, cx);
         // Still in the sidebar it was asked from is nowhere else.
         let in_sidebar = self.client.focus() == Focus::Sidebar && !self.keys_in_use(window, cx);
-        let menu_up = self.pane_menu.is_open() || self.image_menu.is_some();
+        let menu_up = self.pane_menu.is_open() || self.image_menu.is_some() || self.sim_pill_menu.is_some();
         // Simulators…' Open in Pane waits for this split.
         let ready = self.panes_of(&at).is_some_and(|s| s.area_rect().is_some() && s.split_waiting.is_some());
         let sim = if ready { self.sim_waiting_split.take() } else { None };
@@ -435,11 +443,20 @@ impl ShelbiWindow {
         let at = &at;
         let metrics = set.metrics;
         let sessions: Vec<PaneId> = set.sessions.keys().cloned().collect();
-        // A workspace's shell opens beside the page, whichever pane has focus.
+        // A workspace's shell opens beside the page, whichever pane has focus,
+        // and a pill's simulator beside the pill's pane.
         let focused = set.layout.focused().clone();
         if let Some(main) = set.layout.main_pane().filter(|_| run.is_some()).cloned() {
             set.layout.focus_pane(&main);
         }
+        if let Some(beside) = sim.as_ref().and_then(|s| s.beside.as_ref()) {
+            set.layout.focus_pane(beside);
+        }
+        // Open in Pane's simulator has its pill on the pane split, if it has none.
+        let sim_from = sim
+            .as_ref()
+            .filter(|s| s.pill_there)
+            .and_then(|_| shelbi_app::panes::sim_pills::opened_from(at.page.as_ref(), &set.layout, None));
         let split = set.layout.split_avoiding(how, dir, area, &metrics, &|id| sessions.contains(id) || beside.contains(id));
         match split {
             Ok(id) => {
@@ -449,7 +466,8 @@ impl ShelbiWindow {
                     Some(kind) => self.load_into(at, &id, kind, take_keys, window, cx),
                     // Simulators…' Open in Pane: the new pane shows it.
                     None if sim.is_some() => {
-                        self.sim_into(at, &id, sim.expect("just looked"), window, cx);
+                        let sim = sim.expect("just looked");
+                        self.sim_into(at, &id, sim.choice, sim_from, window, cx);
                         if take_keys {
                             self.client.focus_main();
                             self.focus_main_view(window, cx);

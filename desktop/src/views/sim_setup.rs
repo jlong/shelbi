@@ -7,7 +7,6 @@
 //!
 //!   ✓ Xcode 27.2
 //!   ✓ iOS 27.2, iOS 26.3
-//!   – Android tools not found      How to install
 //!   ! idb_companion is needed for iOS   [ Install ]
 //!
 //!   How many may run at once on this Mac?

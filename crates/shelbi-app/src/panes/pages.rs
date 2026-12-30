@@ -14,12 +14,12 @@
 
 use std::fmt;
 
-use shelbi_state::awareness::JobPlace;
+use shelbi_state::awareness::{JobPlace, JobStarter};
 
 use super::{PaneContent, PaneId, MAX_PANES};
 use crate::nav::View;
 use crate::session::PaneActivity;
-use crate::view::{RunningJob, SidebarModel};
+use crate::view::{RunningJob, RunningSim, SidebarModel};
 
 /// The session name the orchestrator's chat is shown under ([`View::Session`]).
 const ORCHESTRATOR_SESSION: &str = "orch";
@@ -124,12 +124,29 @@ impl Page {
     /// page: the Jobs screen has it. `model` holds one project's jobs, so a
     /// workspace of the same name elsewhere never comes into it.
     pub fn jobs<'a>(&self, model: &'a SidebarModel) -> Vec<&'a RunningJob> {
+        self.owned(model, &model.running_jobs)
+    }
+
+    /// The simulators that belong to this page's main pane, by the rules
+    /// [`Self::jobs`] has, oldest first. `main` is the main pane's id: one
+    /// opened by hand from the main pane of a page other than the
+    /// Orchestrator ([`crate::panes::sim_pills::place_of`]) is there by it.
+    pub fn sims<'a>(&self, model: &'a SidebarModel, main: Option<&PaneId>) -> Vec<&'a RunningSim> {
+        let mut sims = self.owned(model, &model.running_sims);
+        if let Some(main) = main {
+            sims.extend(in_pane(&model.running_sims, main));
+            sims.sort_by_key(|sim| model.running_sims.iter().position(|s| s.id == sim.id));
+        }
+        sims
+    }
+
+    fn owned<'a, T: Started>(&self, model: &SidebarModel, items: &'a [T]) -> Vec<&'a T> {
         let worker = |workspace: &str, task: Option<&str>| {
-            running(model, |job| job.started_by.as_ref().is_some_and(|by| by.serves(workspace, task)))
+            filtered(items, |item| item.started_by().is_some_and(|by| by.serves(workspace, task)))
         };
         match self {
-            Page::Orchestrator => running(model, |job| {
-                job.started_by.is_none() && job.started_in == Some(JobPlace::Orchestrator)
+            Page::Orchestrator => filtered(items, |item| {
+                item.started_by().is_none() && item.started_in() == Some(&JobPlace::Orchestrator)
             }),
             Page::Workspace(name) => {
                 let row = model.workspaces.iter().find(|w| w.name == *name);
@@ -144,16 +161,52 @@ impl Page {
     }
 }
 
+/// What a job and a simulator have alike: who started them, and where.
+pub trait Started {
+    fn started_by(&self) -> Option<&JobStarter>;
+    fn started_in(&self) -> Option<&JobPlace>;
+}
+
+impl Started for RunningJob {
+    fn started_by(&self) -> Option<&JobStarter> {
+        self.started_by.as_ref()
+    }
+
+    fn started_in(&self) -> Option<&JobPlace> {
+        self.started_in.as_ref()
+    }
+}
+
+impl Started for RunningSim {
+    fn started_by(&self) -> Option<&JobStarter> {
+        self.started_by.as_ref()
+    }
+
+    fn started_in(&self) -> Option<&JobPlace> {
+        self.started_in.as_ref()
+    }
+}
+
 /// The running jobs started in split pane `id`, by its shell or the agent in
 /// it, oldest first. They follow the pane when it moves to another page.
 pub fn pane_jobs<'a>(model: &'a SidebarModel, id: &PaneId) -> Vec<&'a RunningJob> {
-    running(model, |job| {
-        job.started_by.is_none() && matches!(&job.started_in, Some(JobPlace::Pane(pane)) if pane == id.as_str())
+    in_pane(&model.running_jobs, id)
+}
+
+/// The simulators started in split pane `id`, or opened from it, oldest
+/// first, as [`pane_jobs`].
+pub fn pane_sims<'a>(model: &'a SidebarModel, id: &PaneId) -> Vec<&'a RunningSim> {
+    in_pane(&model.running_sims, id)
+}
+
+fn in_pane<'a, T: Started>(items: &'a [T], id: &PaneId) -> Vec<&'a T> {
+    filtered(items, |item| {
+        item.started_by().is_none() && matches!(item.started_in(), Some(JobPlace::Pane(pane)) if pane == id.as_str())
     })
 }
 
-fn running(model: &SidebarModel, whose: impl Fn(&RunningJob) -> bool) -> Vec<&RunningJob> {
-    model.running_jobs.iter().filter(|job| whose(job)).collect()
+fn filtered<T>(items: &[T], whose: impl Fn(&T) -> bool) -> Vec<&T> {
+    items.iter().filter(|item| whose(item)).collect()
 }
 
 /// The page as a sentence names it: "the Orchestrator", "workspace alpha".
@@ -374,6 +427,41 @@ mod tests {
         assert_eq!(alpha(Some("t-1")), "j1");
         assert_eq!(alpha(Some("t-2")), "j2", "t-1's job stays off t-2's pane");
         assert_eq!(alpha(None), "", "idle: its worker is gone");
+    }
+
+    /// Simulators go by a job's rules, and one opened from a page's own pane
+    /// other than the Orchestrator's is on it by that pane's id.
+    #[test]
+    fn a_simulator_is_on_the_pane_that_started_it_or_it_was_opened_from() {
+        use shelbi_state::simulators::SimState;
+        let sim = |id: &str, by: Option<(&str, Option<&str>)>, place: Option<JobPlace>| {
+            let job = job(id, by, place);
+            crate::view::RunningSim {
+                id: job.id,
+                device: "iPhone 17".into(),
+                os: String::new(),
+                state: SimState::Running,
+                started_by: job.started_by,
+                started_in: job.started_in,
+            }
+        };
+        let main = PaneId::parse("mmmmmmmm").unwrap();
+        let split = PaneId::parse("k3v7q2xa").unwrap();
+        let mut model = working_on(Some("t-1"));
+        model.running_sims = vec![
+            sim("s1", None, Some(JobPlace::Orchestrator)),
+            sim("s2", Some(("alpha", Some("t-1"))), None),
+            sim("s3", None, Some(JobPlace::Pane(main.to_string()))),
+            sim("s4", None, Some(JobPlace::Pane(split.to_string()))),
+            sim("s5", None, None),
+            sim("s6", Some(("alpha", Some("t-0"))), None),
+        ];
+        let ids = |sims: Vec<&crate::view::RunningSim>| sims.into_iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(Page::Orchestrator.sims(&model, None)), ["s1"]);
+        assert_eq!(ids(Page::Workspace("alpha".into()).sims(&model, Some(&main))), ["s2", "s3"], "oldest first");
+        assert_eq!(ids(Page::Issues.sims(&model, Some(&main))), ["s3"], "opened from its own pane");
+        assert_eq!(ids(pane_sims(&model, &split)), ["s4"]);
+        assert!(on(&model, Page::Orchestrator).is_empty(), "no simulator is a job");
     }
 
     #[test]

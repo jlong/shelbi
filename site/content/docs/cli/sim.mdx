@@ -51,7 +51,7 @@ Android emulators are to come.
 ## Setting it up
 
 The first time you open or start a simulator, a short setup says what it found
-(Xcode, its iOS versions, the Android tools, `idb_companion`) and asks how many
+(Xcode, its iOS versions, `idb_companion`) and asks how many
 simulators may run at once on this machine. Each one uses 3 to 5 GB of memory,
 so it suggests 1 on a machine with 16 GB or less and 2 above that. You choose.
 
@@ -77,6 +77,14 @@ screen live, in proportion, however the pane is sized.
   Simulator, which shows the same device in Apple's app.
 - Closing the pane leaves the simulator running. After a restart the pane comes
   back to it, or says it has ended and offers Start Again.
+- A running simulator shows as a pill after the job pills, at the bottom of the
+  pane it belongs to: the orchestrator's, a worker's on its issue, or a split
+  pane's, by the same rules as a job. One you started in your own terminal
+  takes the pane you first open it from. Click the pill to open the simulator
+  to the right of that pane, or to focus its pane when it is open already.
+  Right-click it for Open, Take Screenshot and Stop. A pill pulses while its
+  simulator starts and turns red if it fails: click it to see why, and stop it
+  to clear it away. Stopping the simulator removes the pill.
 - **Simulators…** in the palette lists every simulator Shelbi runs here, to
   open one in a pane or stop it. The terminal app lists them too, and can stop
   them, but doesn't show them.
@@ -86,7 +94,6 @@ Set Up Simulators
 
   ✓ Xcode 27.2
   ✓ iOS 27.2, iOS 26.3
-  – Android tools not found  (How to install: https://developer.android.com/studio)
   ! idb_companion is needed for iOS
 
 Install idb_companion 1.8.0 now? It downloads 32 MB from GitHub into ~/.shelbi/tools/idb_companion-1.8.0 [y/N]

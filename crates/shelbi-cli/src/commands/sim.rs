@@ -145,7 +145,7 @@ pub enum Orientation {
 
 pub fn run(project: Option<String>, cmd: SimCmd) -> Result<()> {
     if !cfg!(unix) {
-        bail!("simulators run on a Mac (iOS), and on a Mac or Linux (Android, to come)");
+        bail!("simulators run on a Mac, with Xcode");
     }
     let plain = |e: SimError| anyhow!(e);
     match cmd {

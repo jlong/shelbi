@@ -85,7 +85,7 @@ fn the_setup_says_what_it_found_and_suggests_one_on_16_gb(cx: &mut TestAppContex
     assert_eq!(limit, 1);
     assert_eq!(
         lines,
-        ["Xcode 27.2", "iOS 27.2, iOS 26.3", "Android tools not found", "idb_companion is needed for iOS"]
+        ["Xcode 27.2", "iOS 27.2, iOS 26.3", "idb_companion is needed for iOS"]
     );
     h.draw();
     for part in ["sim-setup-dialog", "sim-setup-line-companion", "sim-setup-companion-install", "sim-setup-limit-2", "sim-setup-continue"] {

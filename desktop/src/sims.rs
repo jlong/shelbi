@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use gpui::App;
 use shelbi_app::panes::sim_menu::SimMenuFacts;
+use shelbi_state::awareness::JobPlace;
 use shelbi_state::simulators::{SimState, Simulator};
 
 /// Why a start didn't happen.
@@ -39,9 +40,18 @@ pub trait Simulators: Send + Sync {
     fn needs_setup(&self) -> bool;
     /// Every simulator Shelbi has here (Simulators…).
     fn list(&self) -> Result<Vec<Simulator>, String>;
-    /// Start `device` for `project`'s pane `pane`. Returns its id once its
-    /// host is launched; the device takes a while more.
-    fn start(&self, project: &str, device: &str, pane: &str) -> Result<Simulator, StartRefused>;
+    /// Start `device` for `project`, its pill on the pane at `place` (the one
+    /// it was opened from). Returns its id once its host is launched; the
+    /// device takes a while more.
+    fn start(&self, project: &str, device: &str, place: JobPlace) -> Result<Simulator, StartRefused>;
+    /// Opened in a pane of `project` from the pane at `place`: give
+    /// simulator `id` its pill there, unless it has one already, on a pane
+    /// that is `known` (this window's) or a worker's
+    /// ([`shelbi_app::panes::sim_pills::adopt`]).
+    fn pill_on(&self, project: &str, id: &str, place: JobPlace, known: Vec<String>) -> Result<(), String>;
+    /// A picture of simulator `id`'s screen now, as a PNG, and how many
+    /// degrees clockwise the device is turned.
+    fn screenshot(&self, id: &str) -> Result<(Vec<u8>, u16), String>;
     /// Where simulator `id` is.
     fn find(&self, id: &str) -> Found;
     /// Stop it. Returns once that is under way.
@@ -87,8 +97,16 @@ impl Simulators for NoSims {
         Ok(Vec::new())
     }
 
-    fn start(&self, _: &str, _: &str, _: &str) -> Result<Simulator, StartRefused> {
+    fn start(&self, _: &str, _: &str, _: JobPlace) -> Result<Simulator, StartRefused> {
         Err(StartRefused::Other("Simulators aren't available here.".into()))
+    }
+
+    fn pill_on(&self, _: &str, _: &str, _: JobPlace, _: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn screenshot(&self, _: &str) -> Result<(Vec<u8>, u16), String> {
+        Err("Simulators aren't available here.".into())
     }
 
     fn find(&self, id: &str) -> Found {
@@ -126,9 +144,8 @@ impl Simulators for LiveSims {
         shelbi_orchestrator::simulators::list().map_err(|e| e.to_string())
     }
 
-    fn start(&self, project: &str, device: &str, pane: &str) -> Result<Simulator, StartRefused> {
+    fn start(&self, project: &str, device: &str, place: JobPlace) -> Result<Simulator, StartRefused> {
         use shelbi_orchestrator::simulators::{self as sims, SimError, StartSim};
-        use shelbi_state::awareness::JobPlace;
         let machine = shelbi_state::load_project(project)
             .ok()
             .map_or_else(|| "local".to_string(), |p| sims::local_machine(&p));
@@ -137,7 +154,7 @@ impl Simulators for LiveSims {
             machine,
             device: device.to_string(),
             started_by: None,
-            started_in: Some(JobPlace::Pane(pane.to_string())),
+            started_in: Some(place),
         };
         sims::start(&req).map_err(|e| match e {
             SimError::NeedsSetup { .. } => StartRefused::NeedsSetup,
@@ -164,6 +181,31 @@ impl Simulators for LiveSims {
 
     fn stop(&self, id: &str) -> Result<(), String> {
         shelbi_orchestrator::simulators::stop(id).map_err(|e| e.to_string())
+    }
+
+    fn pill_on(&self, project: &str, id: &str, place: JobPlace, known: Vec<String>) -> Result<(), String> {
+        let known = |pane: &str| known.iter().any(|k| k == pane);
+        shelbi_state::simulators::update_simulator(id, |sim| {
+            shelbi_app::panes::sim_pills::adopt(sim, project, place, &known);
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    #[cfg(unix)]
+    fn screenshot(&self, id: &str) -> Result<(Vec<u8>, u16), String> {
+        use shelbi_orchestrator::{sim_client::SimClient, simulators as sims};
+        let sim = sims::running(id).map_err(|e| e.to_string())?;
+        let mut client = SimClient::connect(&sim, "app").map_err(|e| e.to_string())?;
+        client.ready().map_err(|e| e.to_string())?;
+        let png = client.screenshot().map_err(|e| e.to_string())?;
+        let turn = client.status().screen.as_ref().map_or(0, |s| s.turn);
+        Ok((png, turn))
+    }
+
+    #[cfg(not(unix))]
+    fn screenshot(&self, _: &str) -> Result<(Vec<u8>, u16), String> {
+        Err("Simulators run on a Mac.".into())
     }
 
     fn open_in_simulator(&self, id: &str) -> Result<(), String> {

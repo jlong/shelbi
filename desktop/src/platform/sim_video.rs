@@ -35,6 +35,12 @@ pub struct Decoder;
 
 #[cfg(not(target_os = "macos"))]
 impl Decoder {
+    /// A decoder: here, one that refuses every picture. (`Decoder::default()`
+    /// would name a unit struct, which clippy refuses.)
+    pub fn new() -> Self {
+        Decoder
+    }
+
     pub fn decode(&mut self, _picture: &[u8], _turn: u16, _p3: bool) -> Result<Shown, String> {
         Err("live video plays only on macOS".into())
     }
@@ -308,6 +314,14 @@ mod imp {
                 turned: None,
                 last: null_mut(),
             }
+        }
+    }
+
+    impl Decoder {
+        /// A decoder with no session yet: the first keyframe makes one. The
+        /// one name for it on every platform.
+        pub fn new() -> Self {
+            Self::default()
         }
     }
 

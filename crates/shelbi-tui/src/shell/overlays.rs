@@ -1331,6 +1331,7 @@ mod tests {
             orchestrator_status: None,
             active_jobs: 0,
             running_jobs: Vec::new(),
+            running_sims: Vec::new(),
             review_bumps: Vec::new(),
         };
         let m = shelbi_app::command_model::command_model_from("alpha", &sidebar, false, Vec::new(), Vec::new());
@@ -1388,6 +1389,7 @@ mod tests {
             orchestrator_status: None,
             active_jobs: 0,
             running_jobs: Vec::new(),
+            running_sims: Vec::new(),
             review_bumps: Vec::new(),
         };
         let m = shelbi_app::command_model::command_model_from("alpha", &sidebar, false, Vec::new(), Vec::new());
@@ -1423,6 +1425,7 @@ mod tests {
             orchestrator_status: None,
             active_jobs: 0,
             running_jobs: Vec::new(),
+            running_sims: Vec::new(),
             review_bumps: Vec::new(),
         };
 
