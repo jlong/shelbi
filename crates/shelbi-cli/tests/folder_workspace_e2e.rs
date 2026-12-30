@@ -120,6 +120,11 @@ impl Hub {
         if repository {
             for args in [
                 &["init", "-q", "-b", "main", "."][..],
+                // Or the commit starts maintenance that runs on after it, and
+                // its lock file shows up in one of the listings compared below.
+                &["config", "maintenance.auto", "false"],
+                // The same for a git older than `maintenance.auto`.
+                &["config", "gc.auto", "0"],
                 &["add", "README.md"],
                 &["-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
             ] {

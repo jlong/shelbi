@@ -74,7 +74,8 @@ const TRY_DEADLINE: Duration = Duration::from_secs(10);
 /// that is still running (the far side went quiet).
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 
-/// How long to wait, once it exited, for the end of its stderr.
+/// How long to wait, once it exited, for the end of its stderr. What it printed
+/// itself is there without waiting ([`StderrTail::text`]).
 const LAST_WORDS_WAIT: Duration = Duration::from_millis(200);
 
 // ===========================================================================
@@ -111,7 +112,7 @@ impl RelayHandle {
     /// [`spawn`](Self::spawn), for an `ssh` whose stderr may have more in it
     /// than why it failed (`at_info`, [`shelbi_ssh::build_command_at_info`]).
     fn start(mut cmd: Command, at_info: bool) -> std::result::Result<Self, ConnectionFailure> {
-        let mut child = cmd
+        let child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -120,6 +121,11 @@ impl RelayHandle {
                 let program = cmd.get_program().to_string_lossy();
                 Error::Other(format!("couldn't run {program}: {e}"))
             })?;
+        Self::greet(child, at_info)
+    }
+
+    /// Open the channel over `child`, which may have exited already.
+    fn greet(mut child: Child, at_info: bool) -> std::result::Result<Self, ConnectionFailure> {
         let stdout = child.stdout.take().expect("relay stdout piped");
         let stdin = child.stdin.take().expect("relay stdin piped");
         let stderr = StderrTail::follow(child.stderr.take().expect("relay stderr piped"));
@@ -1576,19 +1582,34 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_relay_at_info_says_only_why_it_was_refused() {
-        let reason = |script: &str| {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", script]);
-            let handle = RelayHandle::start(cmd, true).unwrap_or_else(|e| panic!("{e:?}"));
-            handle.failure().relay_reason("box")
-        };
         let chatter = "echo '# Authentication checked with Tailscale SSH.' >&2; echo 'Warning: Permanently added' >&2;";
         let refusal = "tailscale: tailnet policy does not permit you to SSH as user \"root\"";
-        assert_eq!(
-            reason(&format!("{chatter} echo '{refusal}' >&2; echo 'Connection closed by 100.64.0.3 port 22' >&2; exit 255")),
-            format!("relay to `box`: {refusal}")
-        );
-        assert_eq!(reason(&format!("{chatter} exit 255")), "relay to `box` is unreachable");
+        let refused = format!("{chatter} echo '{refusal}' >&2; echo 'Connection closed by 100.64.0.3 port 22' >&2; exit 255");
+        let silent = format!("{chatter} exit 255");
+        // It can exit before it is greeted, which fails the start, or after,
+        // which ends the channel. Both say the same.
+        for exits_first in [false, true] {
+            let reason = |script: &str| {
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                // Not `wait`, which closes the stdin it is greeted on.
+                while exits_first && child.try_wait().unwrap().is_none() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                match RelayHandle::greet(child, true) {
+                    Ok(handle) => handle.failure(),
+                    Err(failure) => failure,
+                }
+                .relay_reason("box")
+            };
+            assert_eq!(reason(&refused), format!("relay to `box`: {refusal}"), "exits first: {exits_first}");
+            assert_eq!(reason(&silent), "relay to `box` is unreachable", "exits first: {exits_first}");
+        }
     }
 
     #[test]

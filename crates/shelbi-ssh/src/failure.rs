@@ -5,10 +5,16 @@
 //! sorts an exit code and that text into a [`ConnectionFailure`]. The sort is
 //! pure, so whatever explains a failure later reads the same answer.
 
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Read;
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use shelbi_core::child_output::ready;
 use shelbi_state::tailnet::ssh::ApprovalLink;
 
 use crate::tailscale::approval_of;
@@ -16,6 +22,10 @@ use crate::{AUTH_MARKERS, HOST_KEY_MARKERS};
 
 /// How much of a child's stderr [`StderrTail`] keeps, from its end.
 pub const STDERR_KEEP: usize = 4096;
+
+/// More than a pipe ever holds unread.
+#[cfg(unix)]
+const PIPE_HOLDS: usize = 1 << 20;
 
 /// The longest reason [`last_line`] gives, in characters. It goes into table
 /// cells and one-line notices.
@@ -35,44 +45,106 @@ struct Kept {
     ended: bool,
 }
 
+impl Kept {
+    /// Take in what one `read` gave.
+    fn take_in(&mut self, read: std::io::Result<usize>, chunk: &[u8]) {
+        match read {
+            Ok(0) => self.ended = true,
+            Ok(n) => {
+                self.bytes.extend_from_slice(&chunk[..n]);
+                let excess = self.bytes.len().saturating_sub(STDERR_KEEP);
+                self.bytes.drain(..excess);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => self.ended = true,
+        }
+    }
+}
+
 /// The last [`STDERR_KEEP`] bytes of a child's stderr, read on a thread of its
 /// own so a child that prints a lot never blocks on a full pipe.
-#[derive(Clone, Default)]
-pub struct StderrTail(Arc<(Mutex<Kept>, Condvar)>);
+#[derive(Clone)]
+pub struct StderrTail(Arc<Tail>);
+
+struct Tail {
+    /// Read only with `kept` locked, so what has left the pipe is in `kept`.
+    #[cfg(unix)]
+    pipe: File,
+    kept: Mutex<Kept>,
+    ended: Condvar,
+}
 
 impl StderrTail {
     /// Start reading `pipe` until it ends.
-    pub fn follow(mut pipe: impl Read + Send + 'static) -> StderrTail {
-        let tail = StderrTail::default();
-        let keep = tail.clone();
+    #[cfg(unix)]
+    pub fn follow(pipe: impl Into<OwnedFd>) -> StderrTail {
+        let tail = StderrTail::unread(pipe.into().into());
+        let reader = tail.clone();
         std::thread::spawn(move || {
-            let mut chunk = [0u8; STDERR_KEEP];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let bytes = &mut keep.lock().bytes;
-                        bytes.extend_from_slice(&chunk[..n]);
-                        let excess = bytes.len().saturating_sub(STDERR_KEEP);
-                        bytes.drain(..excess);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+            while !reader.catch_up().ended {
+                if ready(&reader.0.pipe, libc::POLLIN, Duration::from_secs(60)).is_err() {
+                    reader.lock().ended = true;
+                    reader.0.ended.notify_all();
                 }
             }
-            keep.lock().ended = true;
-            keep.0 .1.notify_all();
         });
         tail
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
-        self.0 .0.lock().unwrap_or_else(|p| p.into_inner())
+    /// Start reading `pipe` until it ends. No `ssh` runs from Windows
+    /// ([`crate::ssh_supported`]), so there [`text`](Self::text) has only what
+    /// the thread got to.
+    #[cfg(not(unix))]
+    pub fn follow(mut pipe: impl Read + Send + 'static) -> StderrTail {
+        let tail = StderrTail(Arc::new(Tail { kept: Mutex::default(), ended: Condvar::new() }));
+        let reader = tail.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; STDERR_KEEP];
+            while !reader.lock().ended {
+                let read = pipe.read(&mut chunk);
+                reader.lock().take_in(read, &chunk);
+            }
+            reader.0.ended.notify_all();
+        });
+        tail
     }
 
-    /// Wait until the pipe ends, so a child that just exited has had its last
-    /// words read. `max` bounds it: a ControlMaster the child left behind can
-    /// hold the pipe open for minutes.
+    /// A tail with no thread reading `pipe` yet.
+    #[cfg(unix)]
+    fn unread(pipe: File) -> StderrTail {
+        StderrTail(Arc::new(Tail { pipe, kept: Mutex::default(), ended: Condvar::new() }))
+    }
+
+    /// Read what is in the pipe now, without waiting for more.
+    #[cfg(unix)]
+    fn catch_up(&self) -> MutexGuard<'_, Kept> {
+        let mut kept = self.lock();
+        let mut chunk = [0u8; STDERR_KEEP];
+        // Past a full pipe, it is being printed as this reads.
+        let mut left = PIPE_HOLDS;
+        while !kept.ended && left > 0 && ready(&self.0.pipe, libc::POLLIN, Duration::ZERO).unwrap_or(false) {
+            let read = (&self.0.pipe).read(&mut chunk);
+            left = left.saturating_sub(*read.as_ref().unwrap_or(&0));
+            kept.take_in(read, &chunk);
+        }
+        if kept.ended {
+            self.0.ended.notify_all();
+        }
+        kept
+    }
+
+    #[cfg(not(unix))]
+    fn catch_up(&self) -> MutexGuard<'_, Kept> {
+        self.lock()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.0.kept.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Wait until the pipe ends, for the last words of whatever a child that
+    /// just exited had started. `max` bounds it: a ControlMaster the child left
+    /// behind can hold the pipe open for minutes.
     pub fn wait_end(&self, max: Duration) {
         let until = Instant::now() + max;
         let mut kept = self.lock();
@@ -81,13 +153,15 @@ impl StderrTail {
             if left.is_zero() {
                 return;
             }
-            kept = self.0 .1.wait_timeout(kept, left).unwrap_or_else(|p| p.into_inner()).0;
+            kept = self.0.ended.wait_timeout(kept, left).unwrap_or_else(|p| p.into_inner()).0;
         }
     }
 
-    /// What is kept so far.
+    /// The end of what it has printed so far. That includes everything a child
+    /// that has exited printed itself: the reading thread can be behind, on a
+    /// busy machine for longer than anyone waits, so this doesn't rely on it.
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.lock().bytes).into_owned()
+        String::from_utf8_lossy(&self.catch_up().bytes).into_owned()
     }
 }
 
@@ -361,6 +435,23 @@ fn plain(line: &str) -> String {
 mod tests {
     use super::*;
 
+    /// As on a machine too busy to run the reading thread, with something else
+    /// holding the pipe so that it never ends.
+    #[cfg(unix)]
+    #[test]
+    fn the_text_has_what_was_printed_before_the_thread_reads_it() {
+        use std::io::Write;
+        let (read, mut write) = std::io::pipe().unwrap();
+        let tail = StderrTail::unread(OwnedFd::from(read).into());
+        assert_eq!(tail.text(), "");
+        write.write_all(b"Connection refused\n").unwrap();
+        assert_eq!(tail.text(), "Connection refused\n");
+        write.write_all(&[b'.'; 2 * STDERR_KEEP]).unwrap();
+        write.write_all(b"\nout of memory\n").unwrap();
+        let text = tail.text();
+        assert_eq!((text.len(), last_line(&text).as_deref()), (STDERR_KEEP, Some("out of memory")));
+    }
+
     fn line(stderr: &str) -> String {
         last_line(stderr).expect("a line")
     }
@@ -529,7 +620,10 @@ mod tests {
     fn the_tail_keeps_the_end_of_a_flood() {
         let mut flood = "é noise\n".repeat(100_000).into_bytes();
         flood.extend_from_slice("the last word\n".as_bytes());
-        let tail = StderrTail::follow(std::io::Cursor::new(flood));
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let tail = StderrTail::follow(reader);
+        std::io::Write::write_all(&mut writer, &flood).unwrap();
+        drop(writer);
         tail.wait_end(Duration::from_secs(10));
         assert!(tail.lock().ended);
         assert_eq!(tail.lock().bytes.len(), STDERR_KEEP);
