@@ -167,6 +167,29 @@ fn opening_a_project_starts_one_daemon_even_under_racing_clients() {
     assert!(socket_answers(&home.sock()), "the one daemon survives a losing racer");
 }
 
+/// A client gives a daemon it can connect to one second to say its version, then
+/// takes it for one too old to know how. So nothing slow may be left to do once
+/// the hub socket is there: the rest of what a start leaves behind already is.
+#[test]
+fn a_daemon_that_can_be_reached_has_finished_starting() {
+    let home = Home::new("ready");
+    home.open_project("p");
+    let mut daemon = home.spawn(&["daemon", "run"]);
+    let start = Instant::now();
+    // No pause between tries, to be there the moment the socket is.
+    while UnixStream::connect(home.sock()).is_err() {
+        assert!(start.elapsed() < TEST_WAIT, "the daemon never listened");
+        std::thread::yield_now();
+    }
+    let recorded = home.path.join("shelbi.pid").exists();
+    let control = UnixStream::connect(home.path.join("control.sock")).is_ok();
+    assert!(recorded && control, "still starting: pid file {recorded}, control socket {control}");
+    assert!(socket_answers(&home.sock()));
+
+    home.quit_project("p");
+    assert!(wait_until(TEST_WAIT, || matches!(daemon.try_wait(), Ok(Some(_)))), "it ends with its last project");
+}
+
 #[test]
 fn daemon_exits_when_the_last_open_project_is_quit() {
     let home = Home::new("idle");

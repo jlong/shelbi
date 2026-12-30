@@ -352,30 +352,9 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
         started.elapsed().as_millis()
     );
 
-    // Tighten the umask around bind() so the socket inode is created
-    // 0600 from the very start. Without this there is a window between
-    // bind() and the chmod below where the socket carries the umask
-    // default (typically world/group-connectable) and a local peer could
-    // connect. Restore the previous umask immediately so nothing else the
-    // daemon creates inherits the restrictive value. Mask only group/other
-    // (`0o077`), never owner-execute: `umask` is process-global, and clearing
-    // owner-x (e.g. `0o177`) strips the search bit from any directory created
-    // concurrently in this window, leaving it unusable (EACCES). `0o077` still
-    // yields a 0600 socket. See the matching note in `control::bind`.
-    let bind_result = shelbi_core::platform::with_umask(0o077, || UnixListener::bind(&sock));
-    let listener =
-        bind_result.with_context(|| format!("binding hub socket at {}", sock.display()))?;
-    // Belt-and-suspenders in case a non-default umask still widened the
-    // inode (umask can only clear bits, not set them). Windows: the socket
-    // inherits its directory's per-user ACL.
-    #[cfg(unix)]
-    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 600 {}", sock.display()))?;
-
     // Record our PID for the next startup's cleanup decision. Written
-    // AFTER prepare_socket succeeds and BEFORE the accept loop so a
-    // crash mid-startup doesn't leave behind a PID file that points to
-    // a process that never actually held the socket.
+    // AFTER prepare_socket succeeds, so the file only ever names a process
+    // that held the bind lock and found no other daemon.
     let self_pid = std::process::id() as i32;
     if let Err(e) = shelbi_state::write_daemon_pid(self_pid) {
         eprintln!("shelbi daemon: failed to write PID file: {e}");
@@ -383,12 +362,6 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let daemon = Daemon::new(ack_timeout_from_env(), stop.clone());
-    eprintln!(
-        "shelbi daemon: listening at {} (ack timeout {}s)",
-        sock.display(),
-        daemon.ack_timeout.as_secs()
-    );
-
     install_shutdown_listener(stop.clone(), sock.clone())?;
     spawn_reaper(daemon.clone(), stop.clone());
     // macOS only: notice being outside the login session at the screen (the user
@@ -424,8 +397,8 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
         || daemon_is_idle(shelbi_state::list_open_projects()),
     );
 
-    // The mutation control socket, bound and accepting BEFORE the hub serve loop
-    // below starts answering hellos — so a client that waits on hub.sock and
+    // The mutation control socket, bound and accepting BEFORE the hub socket
+    // below is — so a client that waits on hub.sock and
     // then connects to control.sock never races the bind. Its accept loop runs
     // on its own thread (the hub serve below blocks this one) and watches the
     // same `stop` flag, so SIGTERM stops both.
@@ -444,6 +417,37 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
         let close = control_close.clone();
         thread::spawn(move || super::control::serve(control_listener, control_state, close));
     }
+
+    // The hub socket comes last, with nothing left to do but accept. A client
+    // that can connect takes silence for a daemon from before the version
+    // handshake and refuses to work with it, so a startup step between the bind
+    // and the first accept would make a new daemon on a busy machine an old one.
+    //
+    // Tighten the umask around bind() so the socket inode is created
+    // 0600 from the very start. Without this there is a window between
+    // bind() and the chmod below where the socket carries the umask
+    // default (typically world/group-connectable) and a local peer could
+    // connect. Restore the previous umask immediately so nothing else the
+    // daemon creates inherits the restrictive value. Mask only group/other
+    // (`0o077`), never owner-execute: `umask` is process-global, and clearing
+    // owner-x (e.g. `0o177`) strips the search bit from any directory created
+    // concurrently in this window, leaving it unusable (EACCES). `0o077` still
+    // yields a 0600 socket. See the matching note in `control::bind`.
+    let bind_result = shelbi_core::platform::with_umask(0o077, || UnixListener::bind(&sock));
+    let listener =
+        bind_result.with_context(|| format!("binding hub socket at {}", sock.display()))?;
+    // Belt-and-suspenders in case a non-default umask still widened the
+    // inode (umask can only clear bits, not set them). Windows: the socket
+    // inherits its directory's per-user ACL.
+    #[cfg(unix)]
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 600 {}", sock.display()))?;
+
+    eprintln!(
+        "shelbi daemon: listening at {} (ack timeout {}s)",
+        sock.display(),
+        daemon.ack_timeout.as_secs()
+    );
 
     serve(&listener, &daemon, &stop, &jobs, shelbi_state::DAEMON_JOB_DRAIN);
 
@@ -673,9 +677,21 @@ fn serve(
 ) {
     let live = Arc::new(AtomicUsize::new(0));
     let mut job_deadline = None;
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
+    loop {
+        // Before each accept: a stop from before the socket was bound had nothing
+        // to connect to, so no wake-up is waiting for the first one.
+        if job_deadline.is_none() && stop.load(Ordering::SeqCst) {
+            // Drain whatever the kernel already queued without blocking
+            // for new clients. If the mode switch fails we can't drain
+            // safely — bail and rely on the handler wait below.
+            if listener.set_nonblocking(true).is_err() {
+                break;
+            }
+            job_deadline = Some(Instant::now() + job_drain);
+            announce_draining(jobs);
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
                 // On macOS/BSD an accepted socket inherits the listener's
                 // non-blocking mode (entered below), which would make the
                 // handler's first read fail and drop the client unread.
@@ -701,16 +717,6 @@ fn serve(
             Err(e) => {
                 eprintln!("shelbi daemon: accept error: {e}");
             }
-        }
-        if job_deadline.is_none() && stop.load(Ordering::SeqCst) {
-            // Drain whatever the kernel already queued without blocking
-            // for new clients. If the mode switch fails we can't drain
-            // safely — bail and rely on the handler wait below.
-            if listener.set_nonblocking(true).is_err() {
-                break;
-            }
-            job_deadline = Some(Instant::now() + job_drain);
-            announce_draining(jobs);
         }
     }
 
@@ -2408,6 +2414,26 @@ mod tests {
             1,
             "drained event must land exactly once: {log}"
         );
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// A stop that comes while the daemon is starting finds no socket to connect
+    /// to, so nothing wakes the first accept.
+    #[test]
+    fn serve_ends_when_the_stop_came_before_the_socket() {
+        let _iso = IsolatedShelbiHome::new("earlystop");
+        let sock = crate::commands::test_support::sock_dir().join(format!("shb-early-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let jobs = super::super::control::ControlJobs::new(stop.clone());
+        let (done, ended) = std::sync::mpsc::channel();
+        let daemon = test_daemon();
+        thread::spawn(move || {
+            serve(&listener, &daemon, &stop, &jobs, Duration::ZERO);
+            let _ = done.send(());
+        });
+        ended.recv_timeout(Duration::from_secs(60)).expect("serve waits for a client that never comes");
         let _ = std::fs::remove_file(&sock);
     }
 

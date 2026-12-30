@@ -197,7 +197,7 @@ fn feed(mut stdin: ChildStdin, bytes: &[u8], _stop: &AtomicBool) -> io::Result<(
 
 /// Whether `pipe` has something for `events`, or has ended, within `wait`.
 #[cfg(unix)]
-fn ready(pipe: &impl std::os::fd::AsRawFd, events: libc::c_short, wait: Duration) -> io::Result<bool> {
+pub fn ready(pipe: &impl std::os::fd::AsRawFd, events: libc::c_short, wait: Duration) -> io::Result<bool> {
     let mut poll = libc::pollfd { fd: pipe.as_raw_fd(), events, revents: 0 };
     // SAFETY: one valid `pollfd`, and `pipe` keeps its descriptor open.
     match unsafe { libc::poll(&mut poll, 1, wait.as_millis() as libc::c_int) } {
