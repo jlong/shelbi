@@ -9,6 +9,7 @@
 //!   ✓ Xcode 27.2
 //!   ✓ iOS 27.2, iOS 26.3
 //!   ! idb_companion is needed for iOS   [ Install ]
+//!   – Android tools not found           [ How to install ]
 //!
 //!   How many may run at once on this Mac?
 //!   [ 1 ] [ 2 ] [ 3 ] [ 4 ]
@@ -40,7 +41,7 @@ pub const OPEN_AGAIN: &str = "Set Up Simulators…";
 pub const CANCEL: &str = "Cancel";
 pub const CONTINUE: &str = "Continue";
 /// While the tools are asked, which can take seconds.
-pub const LOOKING: &str = "Looking for Xcode…";
+pub const LOOKING: &str = "Looking for Xcode and Android tools…";
 pub const INSTALL: &str = "Install";
 pub const TRY_AGAIN: &str = "Try Again";
 pub const REMOVE: &str = "Remove";
@@ -60,6 +61,8 @@ pub const SCOPE_NOTE: &str = if cfg!(target_os = "macos") {
 };
 
 const XCODE_URL: &str = "https://apps.apple.com/app/xcode/id497799835";
+/// Android Studio installs all of them, and asks about their licenses itself.
+const ANDROID_URL: &str = "https://developer.android.com/studio";
 const IOS_URL: &str =
     "https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components";
 
@@ -131,7 +134,7 @@ impl LineAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     /// Stable for a test or a selector: `xcode`, `ios`, `companion`,
-    /// `tools`.
+    /// `android`, `tools`.
     pub id: &'static str,
     pub mark: Mark,
     pub text: String,
@@ -402,12 +405,33 @@ pub fn lines(facts: &SimSetupFacts, install: &Install, home: Option<&Path>, sett
         }
         _ => {}
     }
-    // No line for Android's tools until its emulators run (`sim-android`):
-    // it would only send people to install something that does nothing yet.
     if let Some(line) = ios.and_then(|ios| companion_line(facts, ios, install, home, settings)) {
         lines.push(line);
     }
+    // Not in Settings, where someone who builds only for iOS would see it
+    // missing for good.
+    if let Some(android) = facts.android.as_ref().filter(|_| !settings) {
+        lines.push(android_line(android, &facts.android_systems));
+    }
     lines
+}
+
+/// The line of Android's tools: all of them, since one installer has them all.
+fn android_line(android: &shelbi_state::simulators::SimSupport, systems: &[String]) -> Line {
+    let why = android.why.as_deref().unwrap_or_default();
+    if android.level != SupportLevel::None {
+        let found = android.tools.as_deref().unwrap_or("Android emulator");
+        return Line::new("android", Mark::Found, found).detail(systems.join(", "));
+    }
+    // A machine that can't run them has nothing to install.
+    let link = LineAction::Link { label: HOW_TO_INSTALL, url: ANDROID_URL };
+    match (android.wants_tools, android.tools.is_some()) {
+        (false, _) => Line::new("android", Mark::Missing, "Android emulators can't run here").detail(sentence(why)),
+        (true, false) => Line::new("android", Mark::Missing, "Android tools not found").detail(sentence(why)).action(link),
+        (true, true) => {
+            Line::new("android", Mark::Missing, "Android tools aren't complete").detail(sentence(why)).action(link)
+        }
+    }
 }
 
 /// The `idb_companion` line, where iOS simulators run.
@@ -497,6 +521,7 @@ mod tests {
             why: why.map(Into::into),
             tools: Some("Xcode 27.2".into()),
             wants_companion,
+            wants_tools: false,
         }
     }
 
@@ -625,6 +650,42 @@ mod tests {
         let lines = lines(&broken, &Install::Idle, None, false);
         assert_eq!(lines[0].text, "Simulators can't be listed here");
         assert!(lines[0].detail.as_deref().unwrap().starts_with("Simulators can't run"));
+    }
+
+    #[test]
+    fn androids_tools_are_listed_with_how_to_install_what_is_missing() {
+        let android = |level, tools: Option<&str>, why: Option<&str>, wants_tools| SimSetupFacts {
+            android: Some(SimSupport {
+                platform: SimPlatform::Android,
+                level,
+                why: why.map(Into::into),
+                tools: tools.map(Into::into),
+                wants_companion: false,
+                wants_tools,
+            }),
+            android_systems: vec!["Android 17".into(), "Android 16".into()],
+            ..needs_companion()
+        };
+        let line = |facts: &SimSetupFacts| {
+            assert!(lines(facts, &Install::Idle, None, true).iter().all(|l| l.id != "android"), "not in Settings");
+            lines(facts, &Install::Idle, None, false).pop().unwrap()
+        };
+        let live = line(&android(SupportLevel::Live, Some("Android emulator 37.3.10"), None, false));
+        assert_eq!(said(std::slice::from_ref(&live)), ["✓ Android emulator 37.3.10"]);
+        assert_eq!(live.detail.as_deref(), Some("Android 17, Android 16"));
+
+        let none = android(SupportLevel::None, None, Some("The Android tools aren't installed."), true);
+        assert_eq!(said(&[line(&none)]), ["– Android tools not found  [How to install]"]);
+        let mut setup = SimSetup::new();
+        setup.load(none);
+        assert_eq!(setup.press(Press::Line("android"), None), Effect::Open(ANDROID_URL));
+        assert!(setup.can_continue(), "setup can finish without them");
+
+        let old = line(&android(SupportLevel::None, Some("Android emulator 36.1.9"), Some("it is too old"), true));
+        assert_eq!(said(std::slice::from_ref(&old)), ["– Android tools aren't complete  [How to install]"]);
+        assert_eq!(old.detail.as_deref(), Some("It is too old."));
+        let linux = line(&android(SupportLevel::None, None, Some("Not supported on this system yet."), false));
+        assert_eq!(said(&[linux]), ["– Android emulators can't run here"], "nothing to install");
     }
 
     #[test]

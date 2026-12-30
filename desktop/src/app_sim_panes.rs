@@ -338,9 +338,10 @@ impl ShelbiWindow {
         }
     }
 
-    /// Open Text Size… for the simulator pane `id` shows.
-    pub(crate) fn open_sim_text_size(&mut self, sim: &str, device: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let palette = shelbi_app::overlay::palette::Palette::for_menu(sim_menu::text_size_menu(sim, device));
+    /// Open Text Size… for the simulator pane showing `sim`.
+    pub(crate) fn open_sim_text_size(&mut self, sim: &SimPane, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = sim_menu::text_size_menu(&sim.key(), &sim.device, sim.platform());
+        let palette = shelbi_app::overlay::palette::Palette::for_menu(menu);
         self.open_overlay(ActiveOverlay::Palette { palette, scroll: gpui::ScrollHandle::new() }, window, cx);
     }
 

@@ -160,6 +160,12 @@ impl SimPlatform {
             SimPlatform::Android => "Android",
         }
     }
+
+    /// The platform of a device by its system as shown ([`SimDevice::os`]):
+    /// `Android 17`, `iOS 27.2`.
+    pub fn of(os: &str) -> SimPlatform {
+        if os.starts_with(SimPlatform::Android.label()) { SimPlatform::Android } else { SimPlatform::Ios }
+    }
 }
 
 /// A device: one the tools have, or (with no [`udid`](Self::udid)) one to make.
@@ -217,6 +223,10 @@ pub struct ListedDevice {
     pub device: SimDevice,
     /// Whether it is on, or on its way there or back: someone is using it.
     pub in_use: bool,
+    /// It is never used itself: a start makes a copy of it. Android's own devices
+    /// are so, because nothing says which program runs one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_only: bool,
 }
 
 /// A model a device can be made of, on the newest system that runs it.
@@ -245,6 +255,10 @@ pub struct SimSupport {
     /// Xcode are supported, so setup offers to install it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_companion: bool,
+    /// This machine is supported once its tools are installed or newer, so
+    /// setup says how to get them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wants_tools: bool,
 }
 
 /// What setting simulators up found on this machine
@@ -257,8 +271,11 @@ pub struct SimSetupFacts {
     pub ios: Option<SimSupport>,
     /// The iOS versions there are simulators of, newest first: `iOS 27.2`.
     pub ios_systems: Vec<String>,
-    /// The Android emulator, when one is installed.
-    pub android: Option<PathBuf>,
+    /// What Android emulators can do here. `None` as for [`Self::ios`].
+    pub android: Option<SimSupport>,
+    /// The Android versions there are system images of, newest first:
+    /// `Android 17`.
+    pub android_systems: Vec<String>,
     /// This machine's memory, in bytes.
     pub memory: Option<u64>,
     /// How many may run at once, once chosen.

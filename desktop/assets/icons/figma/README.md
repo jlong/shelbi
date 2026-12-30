@@ -29,3 +29,9 @@ palette frame (2171:752) and drawn on its 20pt grid with the outline set's
   stroked drawing in the outline set's 1.25pt stroke.
 - `github.svg` and `linear.svg`: the service marks on the "Connect to an
   Issue tracker" chooser's cards (2753:12002), filled drawings.
+
+Drawn here in the same style, since the file has none:
+
+- `android-back.svg`, `android-home.svg` and `android-recents.svg`: an
+  Android simulator pane's Back, Home and Recents, as Android's own three
+  buttons (a triangle, a circle and a square).

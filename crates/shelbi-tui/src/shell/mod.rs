@@ -6946,11 +6946,6 @@ impl ShellState {
         self.show(RowTarget::Session(SessionRef::Orchestrator));
     }
 
-    /// Send a review decision to the daemon off the UI thread. A review being
-    /// decided on leaves the main area at once for the view it was opened over:
-    /// nothing is left to do on it. Its sessions stay until the decision lands,
-    /// so a refused one can reopen where it was. Meanwhile the status line and
-    /// the review's row carry the news ([`Self::decisions`]).
     /// Simulators…' Stop. Marking one here is quick; its host lets the device
     /// go by itself. One on another machine is asked of it through its relay,
     /// off the UI thread: the answer comes back as a toast
@@ -6987,6 +6982,11 @@ impl ShellState {
         }
     }
 
+    /// Send a review decision to the daemon off the UI thread. A review being
+    /// decided on leaves the main area at once for the view it was opened over:
+    /// nothing is left to do on it. Its sessions stay until the decision lands,
+    /// so a refused one can reopen where it was. Meanwhile the status line and
+    /// the review's row carry the news ([`Self::decisions`]).
     fn start_decision(&mut self, task: String, decision: Decision, m: Mutation) {
         if self.refuse_second_decision(&task) {
             return;

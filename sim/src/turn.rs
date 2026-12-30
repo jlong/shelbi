@@ -44,6 +44,7 @@ pub fn event_back(screen: &SimScreen, event: Event) -> Event {
             let (x, y) = at(x, y);
             Event::Touch { phase, x, y }
         }
+        Event::TwoTouch { phase, at } => Event::TwoTouch { phase, at: at.map(|at| back(screen, at)) },
         Event::Swipe { from, to, millis } => Event::Swipe { from: back(screen, from), to: back(screen, to), millis },
         Event::Pinch { x, y, scale, millis } => {
             let (x, y) = at(x, y);

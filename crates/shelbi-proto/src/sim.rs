@@ -163,6 +163,9 @@ pub enum SimInput {
     /// A finger followed live. Between a `down` and its `up`, everyone else's
     /// input waits; a client that goes away has its finger lifted.
     Touch { phase: TouchPhase, x: f64, y: f64 },
+    /// Two fingers followed live, as one is by `Touch`: a pinch, a turn, a drag
+    /// with two. Android only.
+    TwoTouch { phase: TouchPhase, at: [(f64, f64); 2] },
     Tap { x: f64, y: f64 },
     Swipe { from: (f64, f64), to: (f64, f64), millis: u32 },
     /// Two fingers around a point: `scale` above 1 spreads them.
@@ -200,9 +203,29 @@ pub enum TouchPhase {
 pub enum SimButton {
     Home,
     Lock,
+    /// iOS only.
     Siri,
     VolumeUp,
     VolumeDown,
+    /// Android only, as [`Recents`](Self::Recents) is.
+    Back,
+    /// The apps that were open.
+    Recents,
+}
+
+impl SimButton {
+    /// As a sentence names it: `Volume Up`.
+    pub fn label(self) -> &'static str {
+        match self {
+            SimButton::Home => "Home",
+            SimButton::Lock => "Lock",
+            SimButton::Siri => "Siri",
+            SimButton::VolumeUp => "Volume Up",
+            SimButton::VolumeDown => "Volume Down",
+            SimButton::Back => "Back",
+            SimButton::Recents => "Recents",
+        }
+    }
 }
 
 /// Which way the device is held, named as iOS does.
@@ -296,6 +319,43 @@ impl SimTextSize {
             SimTextSize::AccessibilityExtraLarge => "accessibility-extra-large",
             SimTextSize::AccessibilityExtraExtraLarge => "accessibility-extra-extra-large",
             SimTextSize::AccessibilityExtraExtraExtraLarge => "accessibility-extra-extra-extra-large",
+        }
+    }
+
+    /// The ones an Android device tells apart: its Settings has seven sizes.
+    pub const ANDROID: [SimTextSize; 7] = [
+        SimTextSize::Small,
+        SimTextSize::Large,
+        SimTextSize::ExtraLarge,
+        SimTextSize::ExtraExtraLarge,
+        SimTextSize::ExtraExtraExtraLarge,
+        SimTextSize::AccessibilityLarge,
+        SimTextSize::AccessibilityExtraExtraExtraLarge,
+    ];
+
+    /// Android's `font_scale` for it: the nearest it has. A new device has 1.0.
+    pub fn android(self) -> &'static str {
+        match self {
+            SimTextSize::ExtraSmall | SimTextSize::Small | SimTextSize::Medium => "0.85",
+            SimTextSize::Large => "1.0",
+            SimTextSize::ExtraLarge => "1.15",
+            SimTextSize::ExtraExtraLarge => "1.3",
+            SimTextSize::ExtraExtraExtraLarge | SimTextSize::AccessibilityMedium => "1.5",
+            SimTextSize::AccessibilityLarge | SimTextSize::AccessibilityExtraLarge => "1.8",
+            SimTextSize::AccessibilityExtraExtraLarge | SimTextSize::AccessibilityExtraExtraExtraLarge => "2.0",
+        }
+    }
+
+    /// As a menu shows it for an Android device, whose sizes have no names.
+    pub fn android_label(self) -> &'static str {
+        match self.android() {
+            "0.85" => "85%",
+            "1.0" => "100% (Default)",
+            "1.15" => "115%",
+            "1.3" => "130%",
+            "1.5" => "150%",
+            "1.8" => "180%",
+            _ => "200%",
         }
     }
 

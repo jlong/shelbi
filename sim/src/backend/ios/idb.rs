@@ -229,6 +229,7 @@ impl InputStream for Hid {
                 let direction = if phase == TouchPhase::Up { HidDirection::Up } else { HidDirection::Down };
                 press(hid::hid_press_action::Action::Touch(hid::HidTouch { point: Some(Point { x, y }) }), direction)
             }
+            Event::TwoTouch { .. } => bail!("an iOS simulator takes one finger at a time. Pinch it instead"),
             Event::Swipe { from, to, millis } => {
                 self.allow += Duration::from_millis(millis.into());
                 hid::Event::Swipe(hid::HidSwipe {
@@ -261,6 +262,7 @@ impl InputStream for Hid {
                     SimButton::Siri => hid::HidButtonType::Siri,
                     SimButton::VolumeUp => hid::HidButtonType::VolumeUp,
                     SimButton::VolumeDown => hid::HidButtonType::VolumeDown,
+                    SimButton::Back | SimButton::Recents => bail!("an iPhone has no {} button", button.label()),
                 } as i32;
                 press(hid::hid_press_action::Action::Button(hid::HidButton { button }), direction(down))
             }

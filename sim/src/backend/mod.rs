@@ -1,5 +1,6 @@
 //! What a kind of device can do, behind one interface: iOS simulators
-//! ([`ios`]), pretend ones for tests ([`fake`]), and Android's to come.
+//! ([`ios`]), Android emulators ([`android`]), and pretend ones for tests
+//! ([`fake`]).
 //!
 //! A [`Backend`] is the machine's devices: listing, making, starting, stopping.
 //! A [`Link`] is the open connection to one that is on: its screen and its
@@ -15,6 +16,7 @@ use async_trait::async_trait;
 use shelbi_proto::sim::{Picture, SimButton, SimOrientation, SimScreen, SimTextSize, SimView, TouchPhase};
 use shelbi_state::simulators::{SimDevice, SimInventory, SimPlatform, SimSupport};
 
+pub mod android;
 pub mod fake;
 pub mod ios;
 
@@ -183,6 +185,8 @@ impl std::error::Error for Untypeable {}
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Touch { phase: TouchPhase, x: f64, y: f64 },
+    /// Two fingers at once.
+    TwoTouch { phase: TouchPhase, at: [(f64, f64); 2] },
     Swipe { from: (f64, f64), to: (f64, f64), millis: u32 },
     Pinch { x: f64, y: f64, scale: f64, millis: u32 },
     Text(String),

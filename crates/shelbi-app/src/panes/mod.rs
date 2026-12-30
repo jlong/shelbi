@@ -251,6 +251,11 @@ pub struct SimPane {
 }
 
 impl SimPane {
+    /// Which platform's device it shows, which its buttons and menus go by.
+    pub fn platform(&self) -> shelbi_state::simulators::SimPlatform {
+        shelbi_state::simulators::SimPlatform::of(&self.os)
+    }
+
     /// What its pill and menus go by: `s3`, or `mac2:s3` on another machine
     /// ([`crate::sim_remote::key`]).
     pub fn key(&self) -> String {

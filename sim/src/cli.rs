@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
-use shelbi_state::simulators::{self as store, SimInventory};
+use shelbi_state::simulators::{self as store, SimInventory, SimSupport, SupportLevel};
 
 use crate::backend::{Backend, LogAsk};
 use crate::{host, teardown};
@@ -82,7 +82,18 @@ async fn run(backends: &[Arc<dyn Backend>], args: &[String]) -> Result<()> {
 async fn inventory(backends: &[Arc<dyn Backend>]) -> Result<SimInventory> {
     let mut all = SimInventory::default();
     for backend in backends {
-        let one = backend.inventory().await?;
+        // Tools that fail are no reason to hide another platform's devices.
+        let one = backend.inventory().await.unwrap_or_else(|e| SimInventory {
+            support: vec![SimSupport {
+                platform: backend.platform(),
+                level: SupportLevel::None,
+                why: Some(format!("{} devices can't be listed: {e:#}", backend.platform().label())),
+                tools: None,
+                wants_companion: false,
+                wants_tools: false,
+            }],
+            ..Default::default()
+        });
         all.devices.extend(one.devices);
         all.models.extend(one.models);
         all.support.extend(one.support);

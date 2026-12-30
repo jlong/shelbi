@@ -35,7 +35,7 @@ a Rust workspace plus a Next.js marketing/docs site.
   `Cargo.lock` and `rust-toolchain.toml`); gpui types never leave it. Read
   `desktop/README.md` first; status docs are indexed in
   `desktop/docs/README.md`
-- `sim/`: `shelbi-sim`, the process that runs one simulator (iOS for now). Its
+- `sim/`: `shelbi-sim`, the process that runs one iOS or Android simulator. Its
   **own Cargo workspace** too, so its gRPC and async libraries stay out of the
   CLI and the hub. The store and the hub's side of it are in `shelbi-state` and
   `shelbi-orchestrator` (`simulators.rs`). Read `sim/README.md` first

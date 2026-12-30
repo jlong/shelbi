@@ -20,7 +20,7 @@ use serde_json::json;
 use shelbi_app::sim_setup::{self as words, LineAction};
 use shelbi_orchestrator::sim_setup::{self, InstallStep};
 use shelbi_orchestrator::simulators::{self as sims, Caller, LogAsk, SimError, StartSim};
-use shelbi_state::simulators::{is_made_name, ListedDevice, SimInventory, SimState, Simulator};
+use shelbi_state::simulators::{is_made_name, ListedDevice, SimInventory, SimModel, SimPlatform, SimState, Simulator};
 
 /// How long `start` waits for a device by default. A new one's first start
 /// copies and migrates its data, which takes minutes on a busy Mac.
@@ -45,8 +45,8 @@ pub enum SimCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Start a simulator: `shelbi sim start "iPhone 17"` (or `"iPhone 17 (iOS
-    /// 26.3)"`, or a device's id). Uses a device nobody is using, or makes a copy
+    /// Start a simulator: `shelbi sim start "iPhone 17"` or `"Medium Phone"` (or
+    /// `"iPhone 17 (iOS 26.3)"`, or a device's id). Uses a device nobody is using, or makes a copy
     /// for you, and prints the simulator's id (`s3`) once it is ready.
     Start {
         /// The device or model.
@@ -59,10 +59,12 @@ pub enum SimCmd {
         #[arg(long, value_name = "DURATION")]
         wait: Option<String>,
     },
-    /// Install an app (a `.app` folder) on a simulator.
+    /// Install an app on a simulator: a `.app` folder on iOS, an `.apk` file on
+    /// Android.
     Install { id: String, app: PathBuf },
     /// Open an installed app by its id (`com.example.app`), quitting it first if
-    /// it is open. Arguments after `--` go to the app.
+    /// it is open. Arguments after `--` go to the app, on Android as `am start`
+    /// takes them (`--es name value`).
     Launch {
         id: String,
         bundle: String,
@@ -90,15 +92,16 @@ pub enum SimCmd {
         duration: String,
     },
     /// Type text into whatever has the focus, as a keyboard would. Characters
-    /// the device's keyboard hasn't got (emoji) are left out and named.
+    /// an iOS device's keyboard hasn't got (emoji) are left out and named.
     Type {
         id: String,
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
-    /// Press a hardware button.
+    /// Press a hardware button. `back` and `recents` are Android's, `siri` is
+    /// iOS's.
     Button { id: String, button: Button },
-    /// Hold the device another way.
+    /// Hold the device another way. An Android device isn't held upside down.
     Rotate { id: String, to: Orientation },
     /// Print the device's log: the last 5 minutes (`--last`), its last 200 lines
     /// (`-n`), or what comes from now on (`-f`).
@@ -129,6 +132,8 @@ pub enum SimCmd {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Button {
     Home,
+    Back,
+    Recents,
     Lock,
     Siri,
     VolumeUp,
@@ -145,7 +150,7 @@ pub enum Orientation {
 
 pub fn run(project: Option<String>, cmd: SimCmd) -> Result<()> {
     if !cfg!(unix) {
-        bail!("simulators run on a Mac, with Xcode");
+        bail!("simulators run on a Mac, with Xcode or the Android tools");
     }
     let plain = |e: SimError| anyhow!(e);
     match cmd {
@@ -171,7 +176,11 @@ pub fn run(project: Option<String>, cmd: SimCmd) -> Result<()> {
             let sim = to_change(&id)?;
             let pid = sims::open_app(&sim.id, &bundle, &args).map_err(|e| match e {
                 SimError::Failed(why) if why.contains("isn't installed") => {
-                    anyhow!("{why}. Install it first: shelbi sim install {} <path to the .app>", sim.id)
+                    let app = match sim.platform {
+                        SimPlatform::Ios => ".app",
+                        SimPlatform::Android => ".apk",
+                    };
+                    anyhow!("{why}. Install it first: shelbi sim install {} <path to the {app}>", sim.id)
                 }
                 e => anyhow!(e),
             })?;
@@ -197,6 +206,8 @@ pub fn run(project: Option<String>, cmd: SimCmd) -> Result<()> {
             use shelbi_proto::sim::SimButton as B;
             let pressed = match button {
                 Button::Home => B::Home,
+                Button::Back => B::Back,
+                Button::Recents => B::Recents,
                 Button::Lock => B::Lock,
                 Button::Siri => B::Siri,
                 Button::VolumeUp => B::VolumeUp,
@@ -240,6 +251,12 @@ fn duration(text: &str) -> Result<Duration> {
 /// `120` for 120.0, `120.5` otherwise.
 fn num(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") }
+}
+
+/// An Android screen's size in points has no end of digits.
+#[cfg(unix)]
+fn tenths(n: f64) -> f64 {
+    (n * 10.0).round() / 10.0
 }
 
 /// Simulator `id`, running, and this process allowed to change it.
@@ -299,8 +316,8 @@ fn screenshot(id: &str, file: Option<PathBuf>) -> Result<()> {
     let pixels = |points: f64| (points * screen.scale).round() as u64;
     println!(
         "  the screen is {} x {} points ({} x {} pixels). tap and swipe take points, from the top left",
-        num(screen.width),
-        num(screen.height),
+        num(tenths(screen.width)),
+        num(tenths(screen.height)),
         pixels(screen.width),
         pixels(screen.height)
     );
@@ -567,6 +584,8 @@ struct Row {
     state: String,
     owner: Option<String>,
     reason: Option<String>,
+    /// Its owner's, which Shelbi only ever copies.
+    copied: bool,
 }
 
 fn list(as_json: bool) -> Result<()> {
@@ -603,6 +622,9 @@ fn list(as_json: bool) -> Result<()> {
         println!("\n! {e}");
     }
     if let Ok(inv) = &inventory {
+        if let Some(line) = android_models(inv) {
+            println!("\n{line}");
+        }
         for s in inv.support.iter().filter(|s| s.why.is_some()) {
             println!("\n{}: {}", s.platform.label(), s.why.as_deref().unwrap_or_default());
         }
@@ -619,6 +641,23 @@ fn list(as_json: bool) -> Result<()> {
         println!("{leftovers} device(s) Shelbi made are left over from earlier simulators");
     }
     Ok(())
+}
+
+/// The Android devices a start can make. Xcode comes with a device of each
+/// model, which the list shows. Android's tools come with none.
+fn android_models(inventory: &SimInventory) -> Option<String> {
+    let models = || inventory.models.iter().filter(|m| m.platform == SimPlatform::Android);
+    let each = |of: fn(&SimModel) -> &str| {
+        let mut seen: Vec<&str> = Vec::new();
+        for name in models().map(of) {
+            if !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+        seen.join(", ")
+    };
+    models().next()?;
+    Some(format!("Android devices `start` can make: {} ({})", each(|m| &m.name), each(|m| &m.os)))
 }
 
 /// Shelbi's simulators first, then the devices that are on, then the rest.
@@ -640,6 +679,7 @@ fn rows(simulators: &[Simulator], inventory: &SimInventory) -> Vec<Row> {
                 state: state.into(),
                 owner: Some(s.owner()),
                 reason,
+                copied: false,
             }
         })
         .collect();
@@ -655,6 +695,7 @@ fn rows(simulators: &[Simulator], inventory: &SimInventory) -> Vec<Row> {
         state: if d.in_use { "on".into() } else { "off".into() },
         owner: None,
         reason: None,
+        copied: d.copy_only,
     }));
     out
 }
@@ -670,6 +711,7 @@ fn print_rows(rows: &[Row]) {
             let owner = match (&r.id, &r.owner) {
                 (Some(_), Some(owner)) => owner.clone(),
                 _ if r.state == "on" => "not Shelbi's: listed only".into(),
+                _ if r.copied => "a start makes a copy".into(),
                 _ => String::new(),
             };
             let state = match &r.reason {
@@ -696,7 +738,7 @@ fn print_rows(rows: &[Row]) {
 mod tests {
     use super::*;
     use shelbi_state::awareness::{JobPlace, JobStarter};
-    use shelbi_state::simulators::{SimDevice, SimPlatform};
+    use shelbi_state::simulators::SimDevice;
 
     fn sim(id: &str, udid: &str, state: SimState) -> Simulator {
         Simulator {
@@ -720,7 +762,7 @@ mod tests {
 
     fn listed(udid: &str, name: &str, in_use: bool) -> ListedDevice {
         let device = SimDevice { udid: udid.into(), name: name.into(), os: "iOS 26.3".into(), ..Default::default() };
-        ListedDevice { platform: SimPlatform::Ios, device, in_use }
+        ListedDevice { platform: SimPlatform::Ios, device, in_use, copy_only: false }
     }
 
     #[test]
@@ -752,6 +794,24 @@ mod tests {
             "a copy Shelbi made is counted, not listed"
         );
         assert_eq!(rows[1].reason.as_deref(), Some("no room"));
+    }
+
+    #[test]
+    fn the_android_devices_there_could_be_are_named_once() {
+        let model = |platform, name: &str, os: &str| SimModel {
+            platform,
+            name: name.into(),
+            model: String::new(),
+            runtime: String::new(),
+            os: os.into(),
+        };
+        let mut inventory = SimInventory { models: vec![model(SimPlatform::Ios, "iPhone 17", "iOS 26.3")], ..Default::default() };
+        assert_eq!(android_models(&inventory), None);
+        for os in ["Android 17", "Android 16"] {
+            inventory.models.extend(["Medium Phone", "Pixel 10"].map(|name| model(SimPlatform::Android, name, os)));
+        }
+        let line = android_models(&inventory).unwrap();
+        assert!(line.ends_with("can make: Medium Phone, Pixel 10 (Android 17, Android 16)"), "{line}");
     }
 
     #[test]

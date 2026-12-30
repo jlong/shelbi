@@ -444,6 +444,17 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
     if codes.contains(SHARED_PREAMBLE_SIMULATORS_MISSING) {
         heal_shared_preamble_simulators(entry, applied);
     }
+    // Or, where it shipped before Android emulators ran, the current one in its
+    // place.
+    if codes.contains(super::config_upgrade::SHARED_PREAMBLE_SIMULATORS_IOS_ONLY) {
+        heal_section(
+            entry,
+            applied,
+            super::config_upgrade::SHARED_PREAMBLE_SIMULATORS_IOS_ONLY,
+            "simulators-section",
+            super::config_upgrade::replace_preamble_ios_only_simulators,
+        );
+    }
 
     // Add `--no-fail-fast` to fail-fast `cargo test` local checks. A surgical,
     // surface-agnostic line edit (registration YAML and per-workflow YAML
@@ -2802,6 +2813,52 @@ zen:
             let (_home, path) = home_with_shared_preamble(&guard, text);
             let report = detect(&["demo".to_string()]).unwrap();
             assert!(!has_code(&report, SHARED_PREAMBLE_SIMULATORS_MISSING), "{text}: {report:?}");
+            apply_auto_heal(&["demo".to_string()], &report);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "file was modified");
+        }
+    }
+
+    /// A project with the shipped `## Simulators` section from before Android:
+    /// boot swaps it in place, keeping what the project wrote around it. One in
+    /// the project's own words goes to the orchestrator untouched, and a copy
+    /// that names Android, or has no simulators, is left alone.
+    #[test]
+    fn a_simulators_section_from_before_android_is_replaced_or_handed_over_when_edited() {
+        use crate::commands::config_upgrade as cu;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        let (auto, judgment) = (cu::SHARED_PREAMBLE_SIMULATORS_IOS_ONLY, cu::SHARED_PREAMBLE_SIMULATORS_IOS_ONLY_EDITED);
+        let current = shelbi_state::DEFAULT_SHARED_PREAMBLE;
+        let before = current.replace(
+            &cu::shipped_preamble_simulators_section(),
+            &format!("## Simulators\n\n{}", cu::IOS_ONLY_PREAMBLE_SIMULATORS_SECTION.trim_end()),
+        );
+        assert_ne!(before, current);
+        let own = "\n## Our notes\n\nThe API lives in services/api.\n";
+        let (_home, path) = home_with_shared_preamble(&guard, &format!("{before}{own}"));
+        let report = detect(&["demo".to_string()]).unwrap();
+        assert!(report.findings.iter().any(|f| f.code == auto && f.classification == Classification::AutoHeal), "{report:?}");
+        assert!(!has_code(&report, judgment));
+        let applied = apply_auto_heal(&["demo".to_string()], &report);
+        assert!(applied.iter().any(|c| c.code == auto), "{applied:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{current}{own}"));
+        let again = detect(&["demo".to_string()]).unwrap();
+        assert!(!has_code(&again, auto) && !has_code(&again, judgment), "{again:?}");
+
+        for (text, flagged) in [
+            (before.replace("when you are done", "when you have finished"), true),
+            (format!("{before}\nOur Android app has tests of its own.\n"), false),
+            (current.replace("when you are done", "when you have finished"), false),
+            ("# Notes\n\n## Jobs\n\nNo jobs.\n\n## Docs\n\nNone.\n\n## Simulators\n\nNone.\n".to_string(), false),
+        ] {
+            let (_home, path) = home_with_shared_preamble(&guard, &text);
+            let report = detect(&["demo".to_string()]).unwrap();
+            let found = report
+                .findings
+                .iter()
+                .any(|f| f.code == judgment && f.classification == Classification::NeedsJudgment);
+            assert_eq!(found, flagged, "{text}");
+            assert!(!has_code(&report, auto), "{text}");
             apply_auto_heal(&["demo".to_string()], &report);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "file was modified");
         }

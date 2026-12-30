@@ -68,7 +68,8 @@ impl Facts {
         let (level, why) = self.judge();
         let tools = self.xcode.as_ref().map(|version| format!("Xcode {version}"));
         let wants_companion = level == SupportLevel::Screenshots && self.supported() && !self.has_companion();
-        SimSupport { platform: SimPlatform::Ios, level, why, tools, wants_companion }
+        let wants_tools = level == SupportLevel::None && cfg!(target_os = "macos");
+        SimSupport { platform: SimPlatform::Ios, level, why, tools, wants_companion, wants_tools }
     }
 
     /// Whether this Mac and its Xcode can show live video, given a companion.

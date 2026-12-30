@@ -11,6 +11,8 @@
 //! ╰──────────────────────────────────╯
 //! ```
 //!
+//! An Android device has Back, Home and Recents (◁ ○ □) in place of ⌂.
+//!
 //! [`SimPaneModel`] takes what the host says ([`link::LinkEvent`]) and what
 //! the user does, and answers with the messages to send it
 //! ([`ClientMessage`]). The client owns the [`link::SimLink`] and the clock.
@@ -20,13 +22,14 @@
 //!   status: the first one after connecting can have the old shape.
 //! - **Mouse.** A press on the picture puts a finger down there, a drag moves
 //!   it (a swipe), a release lifts it: a click is a tap. Option-drag pinches
-//!   about the screen's middle, as in Apple's Simulator, sent as one finished
-//!   pinch when the button comes up (idb takes no live pinch). The wheel and
-//!   the trackpad drag a finger too, lifted when the scrolling stops.
+//!   about the screen's middle, as in Apple's Simulator. On Android its two
+//!   fingers move as the mouse does; on iOS it is sent as one finished pinch
+//!   when the button comes up (idb takes no live pinch). The wheel and the
+//!   trackpad drag a finger too, lifted when the scrolling stops.
 //! - **Keys.** Typed text goes to the device; Return, Delete, Tab, Escape,
 //!   the arrows and the like as keys. Chords with Command or Control stay
 //!   Shelbi's, except paste (⌘V), which types the clipboard's text: iOS asks
-//!   permission for a real paste and never shows the prompt. What the
+//!   permission for a real paste and never shows the prompt. What an iOS
 //!   device's keyboard can't type (emoji) is left out, and the pane says so.
 //! - **Nothing captured when nobody looks** ([`WatchGate`]): the pane watches
 //!   while it is drawn, and stops once pictures arrive that aren't drawn
@@ -38,8 +41,10 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use shelbi_proto::sim::{
-    ClientMessage, Codec, Image, Picture, SimInput, SimOrientation, SimPhase, SimScreen, SimStatus, SimTextSize, TouchPhase,
+    ClientMessage, Codec, Image, Picture, SimButton, SimInput, SimOrientation, SimPhase, SimScreen, SimStatus, SimTextSize,
+    TouchPhase,
 };
+use shelbi_state::simulators::SimPlatform;
 
 use link::LinkEvent;
 
@@ -47,7 +52,9 @@ use link::LinkEvent;
 pub const CLIENT: &str = "desktop";
 
 /// The header's buttons, and the menu's rows.
+pub const BACK: &str = "Back";
 pub const HOME: &str = "Home";
+pub const RECENTS: &str = "Recents";
 pub const ROTATE: &str = "Rotate";
 pub const ROTATE_RIGHT: &str = "Rotate Right";
 pub const SCREENSHOT: &str = "Take Screenshot";
@@ -105,9 +112,11 @@ pub fn fit(area: Area, width: f64, height: f64) -> Option<Area> {
 
 /// The corner radius of a picture drawn `drawn` points wide of a screen
 /// `screen` points wide: an iPhone's screen corners are about a ninth of its
-/// width.
-pub fn corner_radius(drawn: f64, screen: &SimScreen) -> f64 {
-    let ratio = if screen.width.min(screen.height) > 700.0 { 0.03 } else { 0.11 };
+/// width. An iPad's are slight, and so are an Android device's, whose own
+/// screen is square: it draws its clock close to the corner.
+pub fn corner_radius(platform: SimPlatform, drawn: f64, screen: &SimScreen) -> f64 {
+    let slight = platform == SimPlatform::Android || screen.width.min(screen.height) > 700.0;
+    let ratio = if slight { 0.03 } else { 0.11 };
     drawn.min(drawn * screen.height.max(1.0) / screen.width.max(1.0)) * ratio
 }
 
@@ -245,7 +254,7 @@ pub fn route_key(key: &str, typed: Option<&str>, mods: Mods) -> KeyRoute {
 const LEFT_SHIFT: u32 = 225;
 const LEFT_ALT: u32 = 226;
 
-/// A key iOS takes by its USB HID usage, not as text.
+/// A key the device takes by its USB HID usage, not as text.
 fn named_key(key: &str) -> Option<u32> {
     Some(match key {
         "enter" => 40,
@@ -515,16 +524,27 @@ impl SimPaneModel {
         ClientMessage::Screenshot { seq: self.seq }
     }
 
-    pub fn home(&mut self) -> Option<ClientMessage> {
-        self.takes_input().then(|| self.ask(SimInput::Button { button: shelbi_proto::sim::SimButton::Home }, Asked::Other))
+    /// Which platform's device it is, once its host has said.
+    fn platform(&self) -> SimPlatform {
+        SimPlatform::of(self.status.as_ref().map_or("", |s| &s.os))
     }
 
-    /// Turn it a quarter to the left, or with `right` to the right.
+    /// Press one of the header's hardware buttons.
+    pub fn button(&mut self, button: SimButton) -> Option<ClientMessage> {
+        self.takes_input().then(|| self.ask(SimInput::Button { button }, Asked::Other))
+    }
+
+    /// Turn it a quarter to the left, or with `right` to the right. An Android
+    /// device isn't held upside down: its turn there goes one further.
     pub fn rotate(&mut self, right: bool) -> Option<ClientMessage> {
         if !self.takes_input() {
             return None;
         }
-        let to = if right { self.held().right() } else { self.held().left() };
+        let turn = |held: SimOrientation| if right { held.right() } else { held.left() };
+        let mut to = turn(self.held());
+        if to == SimOrientation::PortraitUpsideDown && self.platform() == SimPlatform::Android {
+            to = turn(to);
+        }
         Some(self.ask(SimInput::Rotate { to }, Asked::Rotate(to)))
     }
 
@@ -577,7 +597,7 @@ impl SimPaneModel {
         self.lift_wheel();
         if option {
             self.gesture = Some(Gesture::Pinch { from: point, at: point });
-            return None;
+            return self.live_pinch(TouchPhase::Down, Asked::Touch);
         }
         self.gesture = Some(Gesture::Finger(point));
         Some(self.ask(SimInput::Touch { phase: TouchPhase::Down, x: point.0, y: point.1 }, Asked::Touch))
@@ -597,7 +617,7 @@ impl SimPaneModel {
             }
             Gesture::Pinch { at: moving, .. } => {
                 *moving = point;
-                None
+                self.live_pinch(TouchPhase::Move, Asked::Moved)
             }
         }
     }
@@ -605,13 +625,19 @@ impl SimPaneModel {
     /// The mouse came up at `at`.
     pub fn release(&mut self, picture: Area, at: (f64, f64)) -> Option<ClientMessage> {
         let point = self.on_device(picture, at);
+        if let (Some(Gesture::Pinch { at: moving, .. }), Some(point)) = (self.gesture.as_mut(), point) {
+            *moving = point;
+        }
+        if let Some(lifted) = self.live_pinch(TouchPhase::Up, Asked::Moved) {
+            self.gesture = None;
+            return Some(lifted);
+        }
         match self.gesture.take()? {
             Gesture::Finger(was) => {
                 let (x, y) = point.unwrap_or(was);
                 Some(self.ask(SimInput::Touch { phase: TouchPhase::Up, x, y }, Asked::Moved))
             }
-            Gesture::Pinch { from, at } => {
-                let to = point.unwrap_or(at);
+            Gesture::Pinch { from, at: to } => {
                 let middle = self.middle()?;
                 let far = |p: (f64, f64)| ((p.0 - middle.0).powi(2) + (p.1 - middle.1).powi(2)).sqrt();
                 let (start, end) = (far(from), far(to));
@@ -625,6 +651,15 @@ impl SimPaneModel {
         }
     }
 
+    /// A pinch's two fingers as they are, for a device that takes them live.
+    fn live_pinch(&mut self, phase: TouchPhase, asked: Asked) -> Option<ClientMessage> {
+        if self.platform() != SimPlatform::Android {
+            return None;
+        }
+        let at = self.pinch_fingers()?;
+        Some(self.ask(SimInput::TwoTouch { phase, at }, asked))
+    }
+
     /// The two fingers of a pinch under way, in the device's points, to draw.
     pub fn pinch_fingers(&self) -> Option<[(f64, f64); 2]> {
         let Some(Gesture::Pinch { at, .. }) = self.gesture else { return None };
@@ -635,9 +670,10 @@ impl SimPaneModel {
     /// The mouse went away with its button down (the window lost it): lift
     /// the finger where it is.
     pub fn cancel(&mut self) -> Option<ClientMessage> {
+        let lifted = self.live_pinch(TouchPhase::Up, Asked::Moved);
         match self.gesture.take()? {
             Gesture::Finger((x, y)) => Some(self.ask(SimInput::Touch { phase: TouchPhase::Up, x, y }, Asked::Moved)),
-            Gesture::Pinch { .. } => None,
+            Gesture::Pinch { .. } => lifted,
         }
     }
 
