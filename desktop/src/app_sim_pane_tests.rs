@@ -128,6 +128,11 @@ struct Host {
 }
 
 fn host() -> Host {
+    host_sending(Vec::new())
+}
+
+/// [`host`], sending `after_hello` once it has said hello.
+fn host_sending(after_hello: Vec<SimFrame>) -> Host {
     let dir = super::Scratch::new();
     let sock = dir.0.join("sock");
     let listener = UnixListener::bind(&sock).unwrap();
@@ -159,6 +164,9 @@ fn host() -> Host {
                     };
                     let hello = SimFrame::Host(HostMessage::Hello { version: 1, status });
                     let _ = conn.write_all(&hello.encode().unwrap());
+                    for frame in &after_hello {
+                        let _ = conn.write_all(&frame.encode().unwrap());
+                    }
                 }
                 if let ClientMessage::Input { seq, .. } = &message {
                     let done = SimFrame::Host(HostMessage::Done { seq: *seq, skipped: String::new() });
@@ -313,6 +321,58 @@ fn a_simulator_that_ended_says_so_and_offers_start_again(cx: &mut TestAppContext
     assert_eq!(sims.started.lock().unwrap()[0].1, "iPhone 17 (iOS 26.3)", "the same device again");
 }
 
+/// The view of pane `id`.
+fn view_of(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) -> gpui::Entity<crate::views::sim_view::SimView> {
+    read(cx, h, |w, _| w.panes.values().find_map(|set| set.sims.get(id)).map(|p| p.view.clone())).expect("a simulator pane")
+}
+
+/// A screenshot-only view (an unsupported Xcode, or no video here) draws its
+/// picture where the video would be, in a pane that isn't the window's top
+/// left.
+#[gpui::test]
+fn a_screenshot_picture_is_drawn_where_the_video_would_be(cx: &mut TestAppContext) {
+    let (_f, h, sims) = setup_sims(cx);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(402, 874).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let shown = SimFrame::Image(shelbi_proto::sim::Image { seq: 0, png: png.into_inner() });
+    let host = host_sending(vec![shown]);
+    sims.found.lock().unwrap().insert("s2".into(), Found::Here { sock: host.sock.clone() });
+    let id = split_for_sim(cx, h);
+    pick(cx, h, running_s2());
+    until(cx, h, "the picture is drawn", |cx| bounds_in(cx, h, "sim-still-s2").is_some());
+    draw(cx, h);
+    let view = view_of(cx, h, &id);
+    let at = read(cx, h, |_, cx| view.read(cx).picture_at()).expect("placed");
+    assert!(at.x > 100.0, "the pane is on the right: {at:?}");
+    let still = bounds_in(cx, h, "sim-still-s2").unwrap();
+    let (x, y) = (still.origin.x.as_f32() as f64, still.origin.y.as_f32() as f64);
+    assert!((x - at.x).abs() < 1.0 && (y - at.y).abs() < 1.0, "drawn at ({x}, {y}), the video's place is {at:?}");
+}
+
+/// Start Again drops the old link: what it says as it goes is the old
+/// simulator's, and the pane waits on for the new one.
+#[gpui::test]
+fn start_again_isnt_ended_by_the_old_links_last_words(cx: &mut TestAppContext) {
+    use shelbi_app::sim_pane::Phase;
+    let (_f, h, sims) = setup_sims(cx);
+    let host = host();
+    sims.found.lock().unwrap().insert("s2".into(), Found::Here { sock: host.sock.clone() });
+    let id = split_for_sim(cx, h);
+    pick(cx, h, running_s2());
+    until(cx, h, "it runs", |cx| phase_of(cx, h, &id) == Some(Phase::Running));
+    let pane = sim_of(cx, h, &id).unwrap();
+    let view = view_of(cx, h, &id);
+    update(cx, h, |_, _, cx| view.update(cx, |v, cx| v.wait_for_start(shelbi_app::panes::SimPane { id: String::new(), ..pane }, cx)));
+    let gone = host.gone.clone();
+    until(cx, h, "the old link closes", |_| *gone.lock().unwrap());
+    for _ in 0..20 {
+        cx.executor().advance_clock(crate::views::sim_view::TEST_LOOK);
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(phase_of(cx, h, &id), Some(Phase::Starting));
+}
+
 #[gpui::test]
 fn simulators_stop_stops_it(cx: &mut TestAppContext) {
     let (_f, h, sims) = setup_sims(cx);
@@ -416,6 +476,30 @@ fn one_on_another_machine_reconnects_after_a_drop_without_restarting(cx: &mut Te
     }
     until(cx, h, "it is back", |cx| *hellos.lock().unwrap() == 2 && phase_of(cx, h, &id) == Some(Phase::Running));
     assert!(sims.started.lock().unwrap().is_empty() && sims.stopped.lock().unwrap().is_empty(), "the simulator runs on");
+}
+
+/// Stopped from its pane, one on another machine has ended when its host lets
+/// go, as a local one has: no reconnecting to a simulator that is gone.
+#[gpui::test]
+fn one_on_another_machine_that_was_stopped_ends_and_offers_start_again(cx: &mut TestAppContext) {
+    use shelbi_app::sim_pane::Phase;
+    let (_f, h, sims) = setup_sims(cx);
+    let far = FarHost::new();
+    sims.found.lock().unwrap().insert("mac2:s2".into(), Found::There);
+    *sims.far.lock().unwrap() = Some(far.sock.clone());
+    let id = split_for_sim(cx, h);
+    let open = SimChoice::Open { id: "s2".into(), device: "iPhone 17".into(), os: "iOS 26.3".into(), machine: Some("mac2".into()) };
+    pick(cx, h, open);
+    until(cx, h, "it runs", |cx| phase_of(cx, h, &id) == Some(Phase::Running));
+    let view = view_of(cx, h, &id);
+    update(cx, h, |_, _, cx| view.update(cx, |v, cx| v.stop(cx)));
+    until(cx, h, "it is asked to stop", |_| *sims.stopped.lock().unwrap() == ["mac2:s2"]);
+    assert_eq!(phase_of(cx, h, &id), Some(Phase::Stopping));
+    // Its host ends, and the relay's stream with it.
+    far.drop_all();
+    until(cx, h, "it has ended", |cx| matches!(phase_of(cx, h, &id), Some(Phase::Ended(_))));
+    until(cx, h, "Start Again", |cx| bounds_in(cx, h, "sim-start-again-s2").is_some());
+    assert!(bounds_in(cx, h, "sim-close-s2").is_some(), "and Close Pane");
 }
 
 // ----- pills (`sim-pills`) -----------------------------------------------------

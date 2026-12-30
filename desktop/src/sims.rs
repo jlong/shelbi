@@ -103,8 +103,6 @@ pub struct TestSims(pub Arc<dyn Simulators>);
 #[cfg(any(test, feature = "visual-check"))]
 impl gpui::Global for TestSims {}
 
-/// The window's simulators: a test's, else this machine's. A test that set
-/// none has none, and never asks the tools.
 /// The simulators of a pane set on `machine`: a remote tab's are its host's.
 pub fn sims_on(cx: &App, machine: Option<&crate::panes::set::PaneMachine>) -> Arc<dyn Simulators> {
     match machine {
@@ -125,6 +123,8 @@ fn testing(cx: &App) -> bool {
     cfg!(any(test, feature = "visual-check"))
 }
 
+/// The window's simulators: a test's, else this machine's. A test that set
+/// none has none, and never asks the tools.
 pub fn sims(cx: &App) -> Arc<dyn Simulators> {
     #[cfg(any(test, feature = "visual-check"))]
     if let Some(t) = cx.try_global::<TestSims>() {
@@ -200,12 +200,14 @@ fn started(machine: &str, answer: Result<SimReply, String>) -> Result<Simulator,
     }
 }
 
-/// What a machine's answer to Menu comes to, for its Simulator › rows.
-fn menu_of(machine: Option<&str>, answer: Result<SimReply, String>) -> SimMenuFacts {
+/// What a machine's answer to Menu comes to, for the Simulator › rows of a
+/// pane of `project`: its relay there opens only the project's own, so only
+/// those are offered. The answer has every project's, whose devices are taken.
+fn menu_of(project: &str, machine: Option<&str>, answer: Result<SimReply, String>) -> SimMenuFacts {
     let facts = match answer {
         Ok(SimReply::Menu { simulators, inventory, why }) => {
             let inventory = inventory.ok_or_else(|| why.unwrap_or_else(|| "The simulator tools couldn't be asked.".into()));
-            SimMenuFacts::new(&simulators, inventory.as_ref().map_err(String::clone))
+            SimMenuFacts::new_in(Some(project), &simulators, inventory.as_ref().map_err(String::clone))
         }
         Ok(SimReply::Failed { message }) => SimMenuFacts::unavailable(message),
         Ok(_) => SimMenuFacts::unavailable(sim_remote::UNKNOWN_REQUEST),
@@ -275,7 +277,7 @@ impl Simulators for LiveSims {
     fn menu_facts(&self, on: &SimOn) -> SimMenuFacts {
         use shelbi_orchestrator::simulators as sims;
         if let Some(machine) = &on.machine {
-            return menu_of(Some(machine), shelbi_orchestrator::sim_far::ask(&on.project, machine, &SimRequest::Menu));
+            return menu_of(&on.project, Some(machine), shelbi_orchestrator::sim_far::ask(&on.project, machine, &SimRequest::Menu));
         }
         let listed = match sims::list() {
             Ok(list) => list,
@@ -452,7 +454,7 @@ impl FarHubSims {
 
 impl Simulators for FarHubSims {
     fn menu_facts(&self, on: &SimOn) -> SimMenuFacts {
-        menu_of(Some(self.machine(on)), self.ask(on, &SimRequest::Menu))
+        menu_of(&on.project, Some(self.machine(on)), self.ask(on, &SimRequest::Menu))
     }
 
     fn needs_setup(&self, _: &SimOn) -> bool {
@@ -504,5 +506,46 @@ impl Simulators for FarHubSims {
     fn open_in_simulator(&self, sim: &SimRef) -> Result<(), String> {
         let machine = self.machine(&sim.on).to_string();
         Err(not_here(&SimRef { on: SimOn { machine: Some(machine), ..sim.on.clone() }, ..sim.clone() }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shelbi_state::simulators::{ListedDevice, SimDevice, SimInventory, SimPlatform};
+
+    fn sim(id: &str, project: &str, udid: &str) -> Simulator {
+        Simulator {
+            id: id.into(),
+            project: project.into(),
+            machine: "this machine".into(),
+            platform: SimPlatform::Ios,
+            device: SimDevice { udid: udid.into(), name: "iPhone 17".into(), os: "iOS 26.3".into(), ..Default::default() },
+            made: None,
+            boot: None,
+            state: SimState::Running,
+            stopping: false,
+            started_by: None,
+            started_in: None,
+            in_review: false,
+            started_at: chrono::Utc::now(),
+            launched_at: chrono::Utc::now(),
+            relaunches: 0,
+        }
+    }
+
+    /// mac2's relay opens a pane of `demo` only `demo`'s simulators: `web`'s
+    /// isn't offered, and its device isn't offered as free either.
+    #[test]
+    fn another_machines_menu_offers_only_what_its_relay_opens() {
+        let held = sim("s3", "web", "A");
+        let device = ListedDevice { platform: SimPlatform::Ios, device: held.device.clone(), in_use: true };
+        let inventory = SimInventory { devices: vec![device], ..Default::default() };
+        let answer = SimReply::Menu { simulators: vec![held, sim("s4", "demo", "B")], inventory: Some(inventory), why: None };
+        let facts = menu_of("demo", Some("mac2"), Ok(answer));
+        let ids: Vec<&str> = facts.simulators.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["s4"]);
+        assert!(facts.devices.is_empty(), "{:?}", facts.devices);
+        assert_eq!(facts.machine.as_deref(), Some("mac2"));
     }
 }

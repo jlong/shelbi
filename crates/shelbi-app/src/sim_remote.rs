@@ -12,6 +12,8 @@
 //! The machine that runs a simulator keeps it: its store, its limit, its
 //! setup. A window only asks.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use shelbi_client::{ClientError, QueryStream, RelayStream};
 use shelbi_state::awareness::JobPlace;
@@ -146,11 +148,21 @@ pub const HOST_NOT_UP: &str = "Its host isn't up yet.";
 pub const UNKNOWN_REQUEST: &str = "That machine's Shelbi doesn't know this simulator request; update Shelbi there.";
 
 /// Ask `request` on `stream`, an open `simulator` stream without `attach`.
-/// Blocking.
+/// Blocking, for as long as the machine takes: a person waits on it.
 pub fn ask(stream: RelayStream, request: &SimRequest) -> Result<SimReply, ClientError> {
+    ask_within(stream, request, None)
+}
+
+/// [`ask`], giving up after `limit` ([`ClientError::NoReply`]) when there is
+/// one: what the hub asks for itself, so a machine that is connected but
+/// doesn't answer holds up nothing else.
+pub fn ask_within(stream: RelayStream, request: &SimRequest, limit: Option<Duration>) -> Result<SimReply, ClientError> {
     let mut stream = QueryStream::new(stream)?;
     let payload = serde_json::to_vec(request).map_err(|e| ClientError::Relay(e.to_string()))?;
-    let answer = stream.call(&payload)?;
+    let answer = match limit {
+        Some(limit) => stream.call_within(&payload, limit)?,
+        None => stream.call(&payload)?,
+    };
     serde_json::from_slice(&answer).map_err(|e| ClientError::Relay(format!("an answer this Shelbi can't read: {e}")))
 }
 

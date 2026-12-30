@@ -85,6 +85,22 @@ struct Inbox {
     undecoded: Option<String>,
 }
 
+/// Where the picture was drawn last, at paint: in window points, as the
+/// mouse's events are, and the pane's own top left, which an element placed
+/// in the pane is offset from.
+#[derive(Debug, Clone, Copy)]
+struct Drawn {
+    picture: Area,
+    pane: (f64, f64),
+}
+
+impl Drawn {
+    /// The picture's place in the pane.
+    fn in_pane(&self) -> Area {
+        Area::new(self.picture.x - self.pane.0, self.picture.y - self.pane.1, self.picture.w, self.picture.h)
+    }
+}
+
 /// The decoder's settings, from the host's status.
 #[derive(Default, Clone, Copy)]
 struct Turn {
@@ -104,8 +120,8 @@ pub struct SimView {
     frame: Option<(Frame, (u32, u32))>,
     /// A PNG picture, where the video can't play.
     still: Option<(Arc<Image>, (u32, u32))>,
-    /// Where the picture was drawn last, in window points.
-    drawn: Arc<Mutex<Option<Area>>>,
+    /// Where the picture was drawn last.
+    drawn: Arc<Mutex<Option<Drawn>>>,
     focus: FocusHandle,
     /// The last touch or key sent, for the delay probe.
     probe: Option<Instant>,
@@ -153,11 +169,15 @@ impl SimView {
     }
 
     /// Start Again: wait for the new one, as [`SimView::starting`] does.
+    /// The old link's last words (its `Lost` as it is dropped) go to its own
+    /// inbox, which nobody reads any more.
     pub fn wait_for_start(&mut self, pane: SimPane, cx: &mut Context<Self>) {
         self.pane = pane;
         self.model = SimPaneModel::default();
         self.model.phase = Phase::Starting;
         self.link = None;
+        self.inbox = Arc::new(Mutex::new(Inbox::default()));
+        self._wake = None;
         self.looking = None;
         self.frame = None;
         self.still = None;
@@ -196,7 +216,7 @@ impl SimView {
     }
 
     /// What the pane is doing (tests).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn phase(&self) -> &Phase {
         &self.model.phase
     }
@@ -341,9 +361,11 @@ impl SimView {
         };
         let now = Instant::now();
         for event in events {
-            // A dropped link to another machine: the simulator runs on there.
+            // A dropped link to another machine: the simulator runs on there,
+            // unless it was being stopped, when it has ended, as a local one.
             if let LinkEvent::Lost(why) = &event {
-                if self.link.is_some() && (self.pane.machine.is_some() || self.far_host().is_some()) {
+                let far = self.pane.machine.is_some() || self.far_host().is_some();
+                if self.link.is_some() && far && self.model.phase != Phase::Stopping {
                     tracing::info!(simulator = %self.sim().key(), %why, "simulator link dropped; reconnecting");
                     self.reconnect(cx);
                     continue;
@@ -541,8 +563,15 @@ impl SimView {
 
     // ----- the mouse and keys ----------------------------------------------
 
+    /// Where the picture was drawn last, in window points.
     fn picture(&self) -> Option<Area> {
-        *self.drawn.lock().unwrap_or_else(|e| e.into_inner())
+        self.drawn.lock().unwrap_or_else(|e| e.into_inner()).map(|d| d.picture)
+    }
+
+    /// Where the picture was drawn last, in window points (tests).
+    #[cfg(all(test, unix))]
+    pub(crate) fn picture_at(&self) -> Option<Area> {
+        self.picture()
     }
 
     fn at(p: gpui::Point<Pixels>) -> (f64, f64) {
@@ -726,7 +755,7 @@ impl Render for SimView {
                     bounds.size.height.as_f32() as f64,
                 );
                 let at = size.and_then(|(w, h)| fit(area, w as f64, h as f64));
-                *drawn.lock().unwrap_or_else(|e| e.into_inner()) = at;
+                *drawn.lock().unwrap_or_else(|e| e.into_inner()) = at.map(|picture| Drawn { picture, pane: (area.x, area.y) });
                 at
             }
         };
@@ -757,11 +786,14 @@ impl Render for SimView {
         )
         .absolute()
         .inset_0();
-        // A PNG is drawn as an image over the same place.
+        // A PNG is drawn as an image over the same place, which is the pane's
+        // own: the canvas's is the window's.
+        let still_key = format!("sim-still-{}", self.pane.id);
         let still_el = still.filter(|_| shows && self.frame.is_none()).and_then(|image| {
-            let at = self.picture()?;
+            let at = self.drawn.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.in_pane();
             Some(
                 img(image)
+                    .debug_selector(move || still_key)
                     .absolute()
                     .left(px(at.x as f32))
                     .top(px(at.y as f32))

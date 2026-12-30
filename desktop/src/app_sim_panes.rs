@@ -349,13 +349,15 @@ impl ShelbiWindow {
     pub(crate) fn list_simulators(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sims = crate::sims::sims_on(cx, self.pane_machine().as_ref());
         let project = self.project_handle.key().name.clone();
-        let work = cx.background_executor().spawn(async move { sims.list(&project) });
+        let asked = project.clone();
+        let work = cx.background_executor().spawn(async move { sims.list(&asked) });
         cx.spawn_in(window, async move |this, cx| {
             let listed = work.await;
             this.update_in(cx, |this, window, cx| match listed {
                 Ok((here, far)) => {
                     let can_show = this.pane_home().is_some();
-                    let palette = shelbi_app::overlay::palette::Palette::for_menu(sim_menu::list_menu(&here, &far, can_show));
+                    let menu = sim_menu::list_menu(&project, &here, &far, can_show);
+                    let palette = shelbi_app::overlay::palette::Palette::for_menu(menu);
                     this.open_overlay(ActiveOverlay::Palette { palette, scroll: gpui::ScrollHandle::new() }, window, cx);
                 }
                 Err(why) => this.show_toast(Some(Toast::error(format!("Can't list the simulators: {why}"))), cx),

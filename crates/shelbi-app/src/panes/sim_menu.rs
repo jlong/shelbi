@@ -106,6 +106,14 @@ impl SimMenuFacts {
     /// its name in the project) and what the tools list (`Err`: why they
     /// couldn't be asked).
     pub fn new(simulators: &[Simulator], inventory: Result<&SimInventory, String>) -> Self {
+        Self::new_in(None, simulators, inventory)
+    }
+
+    /// [`SimMenuFacts::new`] for a pane of `project` (`None`: any), offering
+    /// only its simulators to open: another machine's relay shows a project
+    /// only its own. Another project's still hold their devices, which aren't
+    /// offered as free.
+    pub fn new_in(project: Option<&str>, simulators: &[Simulator], inventory: Result<&SimInventory, String>) -> Self {
         let inventory = match inventory {
             Ok(inventory) => inventory,
             Err(why) => return Self::unavailable(why),
@@ -113,6 +121,7 @@ impl SimMenuFacts {
         let mut rows: Vec<SimRow> = simulators
             .iter()
             .filter(|s| !s.stopping && s.holds_device())
+            .filter(|s| project.is_none_or(|p| s.project == p))
             .map(|s| SimRow {
                 id: s.id.clone(),
                 device: s.device.name.clone(),
@@ -229,8 +238,10 @@ pub fn text_size_menu(id: &str, device: &str) -> Menu {
 /// Simulators…: each of Shelbi's simulators on this machine (`here`), and
 /// those the hub heard of on the projects' other machines (`far`, by machine
 /// name), with its state and who started it, opening on Open in Pane (with
-/// `can_show`, a client that draws them) and Stop.
-pub fn list_menu(here: &[Simulator], far: &[(String, Simulator)], can_show: bool) -> Menu {
+/// `can_show`, a client that draws them) and Stop. A pane opens one on another
+/// machine through its own project, `project`, whose relay there shows it no
+/// other's: another project's there only stops.
+pub fn list_menu(project: &str, here: &[Simulator], far: &[(String, Simulator)], can_show: bool) -> Menu {
     let key = |(machine, s): &(Option<&str>, &Simulator)| {
         (machine.is_some(), machine.map(str::to_string), s.id.trim_start_matches('s').parse::<u64>().unwrap_or(u64::MAX))
     };
@@ -248,7 +259,8 @@ pub fn list_menu(here: &[Simulator], far: &[(String, Simulator)], can_show: bool
             };
             let sim = crate::sim_remote::SimOn::new(&s.project, machine.map(str::to_string)).sim(&s.id);
             let mut choices = Vec::new();
-            if can_show && s.holds_device() && !s.stopping {
+            let opens = machine.is_none() || s.project == project;
+            if can_show && opens && s.holds_device() && !s.stopping {
                 let choice = SimChoice::Open {
                     id: s.id.clone(),
                     device: s.device.name.clone(),
@@ -378,7 +390,7 @@ mod tests {
         failed.project = "web".into();
         let sims = [sim("s2", "A", SimState::Running), failed];
         let far = [("mac2".to_string(), sim("s2", "B", SimState::Running))];
-        let menu = list_menu(&sims, &far, true);
+        let menu = list_menu("demo", &sims, &far, true);
         let rows: Vec<_> = menu.rows.iter().map(|r| (r.label.as_str(), r.detail.clone().unwrap())).collect();
         assert_eq!(
             rows,
@@ -408,8 +420,8 @@ mod tests {
         assert_eq!(far_menu.context.as_deref(), Some("s2 on mac2"));
         assert_eq!(far_menu.rows[1].target, MenuTarget::Action(MenuAction::StopSimulator(there.sim("s2"))));
         // The TUI only stops them.
-        assert_eq!(choices(&list_menu(&sims, &[], false).rows[0]), [MenuTarget::Action(MenuAction::StopSimulator(here.sim("s2")))]);
-        let none = list_menu(&[], &[], false);
+        assert_eq!(choices(&list_menu("demo", &sims, &[], false).rows[0]), [MenuTarget::Action(MenuAction::StopSimulator(here.sim("s2")))]);
+        let none = list_menu("demo", &[], &[], false);
         assert!(none.rows[0].disabled.as_deref().unwrap().contains("shelbi sim start"));
     }
 
@@ -428,6 +440,38 @@ mod tests {
         assert_eq!(start.machine(), Some("mac2"));
         let dimmed = SimMenuFacts::unavailable("Xcode isn't installed.").on(Some("mac2".into())).row();
         assert_eq!(dimmed.detail.as_deref(), Some("on mac2 · not available"));
+    }
+
+    #[test]
+    fn another_projects_simulators_on_another_machine_arent_offered_to_open() {
+        // mac2 runs web's s3 on device A, and demo's s2 on B.
+        let inventory = SimInventory {
+            devices: vec![device("iPhone 17", "iOS 26.3", "A", true), device("iPhone 17 Pro", "iOS 26.3", "B", true)],
+            support: vec![live()],
+            ..Default::default()
+        };
+        let mut web = sim("s3", "A", SimState::Running);
+        web.project = "web".into();
+        let mut pro = sim("s2", "B", SimState::Running);
+        pro.device.name = "iPhone 17 Pro".into();
+        let facts = SimMenuFacts::new_in(Some("demo"), &[web.clone(), pro.clone()], Ok(&inventory)).on(Some("mac2".into()));
+        let ids: Vec<&str> = facts.simulators.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["s2"], "web's s3 would be refused by mac2's relay");
+        assert!(facts.devices.is_empty(), "web's s3 still holds its device: {:?}", facts.devices);
+
+        // Simulators… shows web's there too, to stop, not to open.
+        let far = [("mac2".to_string(), web), ("mac2".to_string(), pro)];
+        let menu = list_menu("demo", &[], &far, true);
+        let choices = |row: &MenuRow| match &row.target {
+            MenuTarget::Submenu(m) => m.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
+            _ => panic!(),
+        };
+        assert_eq!(choices(&menu.rows[0]), [OPEN_IN_PANE, STOP], "demo's s2");
+        assert_eq!(choices(&menu.rows[1]), [STOP], "web's s3");
+        // On this machine a pane opens any project's.
+        let mut here = sim("s5", "C", SimState::Running);
+        here.project = "web".into();
+        assert_eq!(choices(&list_menu("demo", &[here], &[], true).rows[0]), [OPEN_IN_PANE, STOP]);
     }
 
     #[test]

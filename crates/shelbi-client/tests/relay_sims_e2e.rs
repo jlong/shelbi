@@ -7,6 +7,9 @@
 //! project; an attach bridged to the host, with input reaching it while
 //! video is held back; video paced by what the client says it has had; and a
 //! relay with no simulators saying so.
+//!
+//! Unix only: the fake host is a Unix socket, and simulators run on a Mac.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -226,4 +229,26 @@ fn a_relay_without_simulators_says_so() {
         .map(|_| ())
         .unwrap_err();
     assert!(refused.to_string().contains("doesn't run simulators"), "{refused}");
+}
+
+#[test]
+fn a_machine_that_never_answers_runs_out_of_time() {
+    // The relay is there and answers its pings, but the request never gets
+    // its answer: the hub's poll loop and a quit go on without it.
+    let (mut services, _) = fake_host(0, 0);
+    services.answer = Arc::new(|_: &str, _: &[u8], _: &mut dyn FnMut(Vec<u8>)| {
+        std::thread::sleep(Duration::from_secs(60));
+    });
+    let (relay, _dir) = start_relay(RelayServices { simulator: Some(services), ..RelayServices::default() });
+    let relay = relay.answer_within(Duration::from_millis(200));
+    let stream = relay
+        .open_service(RelayService::Simulator { project: "demo".into(), machine: None, attach: None })
+        .expect("open");
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut query = QueryStream::new(stream).unwrap();
+        let _ = tx.send(query.call_within(br#"{"op":"list"}"#, Duration::from_millis(200)).map(|_| ()));
+    });
+    let answer = rx.recv_timeout(DEADLINE).expect("the call gives up");
+    assert!(matches!(answer, Err(shelbi_client::ClientError::NoReply(_))), "{answer:?}");
 }

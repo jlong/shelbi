@@ -693,6 +693,25 @@ impl QueryStream {
         self.recv()
     }
 
+    /// [`call`](Self::call), waiting at most `limit` for the answer (over a
+    /// relay, at least its answer deadline: there is a network in between).
+    /// [`ClientError::NoReply`] when it runs past that: the stream is done for
+    /// then, since a late answer would be taken for the next one's.
+    pub fn call_within(&mut self, payload: &[u8], limit: Duration) -> Result<Vec<u8>, ClientError> {
+        self.reader.set_read_timeout(Some(limit))?;
+        self.send(payload)?;
+        let answer = self.recv().map_err(|e| match e {
+            ClientError::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                ClientError::NoReply(limit)
+            }
+            other => other,
+        });
+        if answer.is_ok() {
+            self.reader.set_read_timeout(None)?;
+        }
+        answer
+    }
+
     /// Send one request payload without waiting: read its replies with
     /// [`recv`](Self::recv) (a request may be answered more than once).
     pub fn send(&mut self, payload: &[u8]) -> Result<(), ClientError> {
