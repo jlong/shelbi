@@ -712,6 +712,22 @@ paths on every `cargo test`.
   writes it to a file (`~/Library/Caches/<bundle id>/drops/`, PNG for raw
   image data) and pastes that path. Every terminal pane takes drops (chat,
   workspace agent and user shell, review).
+  A pane whose session runs on another machine (any pane of a remote window,
+  or a workspace on another of a local project's machines) has nothing at
+  those paths, so the desktop app copies what was dropped there first, folders
+  included, and pastes the paths it has there (`shelbi_app::drops`; the route
+  comes from the pane's connector, `Connector::drop_route`). When it can't,
+  a note over the pane says why and nothing is pasted. The TUI can't do this:
+  its terminal hands it a dropped file as pasted text, the same as a path the
+  user copied, so it pastes this machine's path.
+- **A program's clipboard requests** (`shelbi clipboard`, OSC 52) follow the same
+  rules and wording in both clients (`shelbi_app::clipboard`): only the pane in
+  front gets anything, a copy says so, and a read waits for the user to paste in
+  the pane (Esc denies it). The TUI copies through its own terminal (OSC 52, and
+  `pbcopy` when it isn't over SSH) and reads what that terminal pastes
+  (`shell/clipboard.rs`), so it warns where the terminal may not take a copy. The
+  desktop app has the clipboard itself, and adds Allow and Deny buttons to the
+  prompt (`elements/terminal/mod.rs` `render_read_prompt`).
 
 ### On Linux (Omarchy)
 

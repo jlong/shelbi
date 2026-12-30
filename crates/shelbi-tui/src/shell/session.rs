@@ -14,10 +14,13 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use shelbi_app::clipboard;
 use shelbi_app::session::{exit_line, DeathAction, RestartController};
+use shelbi_app::toast::Toast;
 use shelbi_client::{Connection, SessionEvents};
 use shelbi_term::Size;
 
+use super::clipboard::OuterClipboard;
 use super::terminal_view::TerminalPane;
 
 // The attach / restart vocabulary (session naming, the relaunch-tolerant
@@ -604,10 +607,45 @@ impl SessionManager {
     }
 
     /// Paste text into the live session (the session brackets it if it can).
-    pub fn send_paste(&self, text: &str) {
-        if let Slot::Live(live) = &self.slot {
-            let _ = live.conn.paste(text);
+    ///
+    /// While a program waits to read the clipboard, the paste is the user's
+    /// answer to it: the text goes to that program alone, not to the terminal.
+    pub fn send_paste(&mut self, text: &str) {
+        if let Slot::Live(live) = &mut self.slot {
+            let _ = match live.pane.clipboard.allow(&clipboard::from_terminal_paste(text)) {
+                Some(reply) => live.conn.answer_clipboard(reply),
+                None => live.conn.paste(text),
+            };
         }
+    }
+
+    /// Whether the user is being asked to let a program read the clipboard.
+    pub fn asking_clipboard(&self) -> bool {
+        self.live_pane().is_some_and(|pane| pane.clipboard.asking())
+    }
+
+    /// Turn that program down. False when none is waiting.
+    pub fn deny_clipboard(&mut self) -> bool {
+        let Slot::Live(live) = &mut self.slot else { return false };
+        let Some(reply) = live.pane.clipboard.deny() else { return false };
+        let _ = live.conn.answer_clipboard(reply);
+        true
+    }
+
+    /// Settle what the session's programs asked of the clipboard `outer`.
+    /// `in_front`: the user is in this terminal. What to tell them goes on
+    /// `toasts`. Returns whether anything was settled.
+    pub fn settle_clipboard(&mut self, in_front: bool, outer: &OuterClipboard, toasts: &mut Vec<Toast>) -> bool {
+        let Slot::Live(live) = &mut self.slot else { return false };
+        let mut settled = false;
+        while let Some(decision) = live.pane.clipboard.next(in_front, |text| outer.copy(text), outer.reads()) {
+            settled = true;
+            if let Some(reply) = decision.reply {
+                let _ = live.conn.answer_clipboard(reply);
+            }
+            toasts.extend(decision.toast);
+        }
+        settled
     }
 
     /// Override the retry policy (test seam, so a test needn't wait the full

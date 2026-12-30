@@ -55,8 +55,10 @@ names the machine (point at it for the user and host, `you@devbox`), and the
 **+** tab lists that machine's projects. Everything you do runs on the other machine: moving a card, starting
 a review, toggling Zen Mode, saving a workflow or a workspace in Settings,
 checking a machine. **Edit** opens the file in that machine's `$EDITOR`, in a
-terminal there, and a file you drop on one of its terminals is copied there and
-its path pasted.
+terminal there. Files and folders you drop on one of its terminals are
+[copied there](#dropping-files) and their paths pasted. Copy and paste use your
+own clipboard, and so do commands on the other machine that use
+[`shelbi clipboard`](/docs/cli/clipboard).
 
 **Any other version: the terminal view.** The desktop app opens the other
 machine's own Shelbi in its terminal interface, running over SSH
@@ -111,6 +113,25 @@ A workspace the other machine's project runs on yet another of its machines
 streams into the full window too. The other machine reaches it the way it
 always does, over its own connection to that machine, and passes the terminal
 through, so your Mac needs no route to that machine and no credentials for it.
+
+## Dropping files
+
+Drop files or folders on a terminal in the desktop app and Shelbi pastes their
+paths. When the terminal's agent or shell runs on another machine, Shelbi copies
+what you dropped to that machine first and pastes the paths it has there. This
+works in a full window on another machine, and for a
+[remote workspace](/docs/concepts/workspaces) in a project on this one.
+
+- Only what you drop is copied. A folder keeps its structure. A link inside it is
+  kept when it points to something in the same folder and left out otherwise, and
+  Shelbi tells you when it leaves something out.
+- One drop can hold up to 256 MB and 10,000 files and folders.
+- If the copy fails, a note over the terminal says why and nothing is pasted.
+- The copies go in `~/.shelbi/tmp/drops` on that machine, in folders only your
+  user can read, and stay until you delete them. They are copies: changes an
+  agent makes to them don't come back to yours.
+
+The terminal view and the TUI can't copy dropped files to another machine.
 
 ## When the connection drops
 

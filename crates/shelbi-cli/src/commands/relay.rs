@@ -19,8 +19,10 @@
 //!   project source.
 //! - `control`: this machine's `control.sock` (filtered by the relay).
 //! - `changes`: this machine's `hub.sock` (subscribe only).
-//! - `put`: files a remote window drops on a terminal here, saved under this
-//!   user's temp directory.
+//! - `drop`: what a window on another machine drops on a terminal of a session
+//!   here, saved under `~/.shelbi/tmp/drops`. A session of a project here
+//!   that runs on another of its machines has its drops passed on to that
+//!   machine's relay (`shelbi_orchestrator::session_connect::relay_drops`).
 //! - `session`: a session of a project here, on whichever of its machines it
 //!   runs (`shelbi_orchestrator::session_connect::relay_opener`). One on
 //!   another machine is reached through this machine's own relay to it, so a
@@ -68,7 +70,8 @@ fn services() -> RelayServices {
         query: Some(shelbi_orchestrator::source::QueryAnswers::default().handler()),
         control_socket: shelbi_state::control_socket_path().ok(),
         hub_socket: shelbi_state::hub_socket_path().ok(),
-        put_dir: put_dir(),
+        drop_dir: drop_dir(),
+        drop: Some(shelbi_orchestrator::session_connect::relay_drops()),
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
         pane: Some(
             shelbi_app::panes::remote::FarPanes::live(std::sync::Arc::new(shelbi_orchestrator::machine_panes::answer))
@@ -77,18 +80,30 @@ fn services() -> RelayServices {
     }
 }
 
-/// Where `put` saves the files a remote window drops on this machine's
-/// terminals: this user's own temp directory (`$XDG_RUNTIME_DIR`, else
-/// `$TMPDIR`), else `~/.shelbi/tmp`. Never a shared `/tmp`, where another
-/// user could get there first.
-fn put_dir() -> Option<std::path::PathBuf> {
-    let private = ["XDG_RUNTIME_DIR", "TMPDIR"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(std::path::PathBuf::from)
-        .find(|p| p.is_absolute() && p.is_dir() && p != std::path::Path::new("/tmp"));
-    match private {
-        Some(dir) => Some(dir.join("shelbi-drops")),
-        None => shelbi_state::shelbi_home().ok().map(|home| home.join("tmp").join("drops")),
+/// Where `drop` saves what is dropped on this machine's terminals from another:
+/// `~/.shelbi/tmp/drops`, each item in a directory only this user can read. On
+/// disk, as a drop can be large and stays there: `$XDG_RUNTIME_DIR` is memory on
+/// Linux, and so may a `$TMPDIR` or `/tmp` be, which others may share too.
+fn drop_dir() -> Option<std::path::PathBuf> {
+    shelbi_state::shelbi_home().ok().map(|home| home.join("tmp").join("drops"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::test_support::{EnvGuard, ENV_LOCK};
+
+    #[test]
+    fn drops_are_saved_in_the_shelbi_home_whatever_the_temp_directories() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["SHELBI_HOME", "XDG_RUNTIME_DIR", "TMPDIR"]);
+        let (home, runtime) = (temp.path().join("home"), temp.path().join("runtime"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        env.set("SHELBI_HOME", &home);
+        env.set("XDG_RUNTIME_DIR", &runtime);
+        env.set("TMPDIR", &runtime);
+        assert_eq!(drop_dir(), Some(home.join("tmp").join("drops")));
     }
 }

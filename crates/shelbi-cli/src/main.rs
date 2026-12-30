@@ -552,6 +552,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: commands::remote::RemoteCmd,
     },
+    /// The clipboard of the device showing this pane, from a command in it, on
+    /// whatever machine the pane runs: `copy` takes stdin, `paste` prints the
+    /// clipboard once you allow it.
+    Clipboard {
+        #[command(subcommand)]
+        cmd: commands::clipboard::ClipboardCmd,
+    },
     /// Inspect and drive the session backend directly: `ls`, `new`, `kill`,
     /// `send`, `key`, `snapshot`. A debug surface over `shelbi-client` /
     /// `shelbi-session` (`shelbi attach <workspace>` is the rendered client).
@@ -770,6 +777,7 @@ fn main() -> Result<()> {
         Some(Cmd::Relay(args)) => commands::relay::run(args),
         Some(Cmd::TailnetLease { cmd }) => commands::tailnet_lease::run(cmd),
         Some(Cmd::Remote { cmd }) => commands::remote::run(cmd),
+        Some(Cmd::Clipboard { cmd }) => commands::clipboard::run(cmd),
         Some(Cmd::Session { cmd }) => commands::session_cli::run(cli.project, cmd),
         Some(Cmd::ZenOrchStart { project }) => commands::zen_lifecycle::orch_start(&project),
         Some(Cmd::ZenHeartbeat { project }) => commands::zen_lifecycle::heartbeat(&project),

@@ -24,6 +24,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color as RatColor, Modifier, Style};
 
+use shelbi_app::clipboard::{PaneClipboard, READ_PROMPT};
 use shelbi_client::SessionEvent;
 use shelbi_term::gesture::MouseGesture;
 use shelbi_term::input::{self, Key, Modifiers};
@@ -53,6 +54,8 @@ pub struct TerminalPane {
     pub exited: Option<shelbi_proto::Exited>,
     /// Lifecycle of the current mouse gesture (selection vs. click).
     gesture: MouseGesture,
+    /// What the session's programs ask of the clipboard.
+    pub clipboard: PaneClipboard,
 }
 
 impl TerminalPane {
@@ -63,6 +66,7 @@ impl TerminalPane {
             bell: false,
             exited: None,
             gesture: MouseGesture::default(),
+            clipboard: PaneClipboard::default(),
         }
     }
 
@@ -137,8 +141,17 @@ impl TerminalPane {
                 self.bell = true;
                 false
             }
+            // Settled right after the pump, where it is known whether the user
+            // is in this pane (`SessionManager::settle_clipboard`).
+            SessionEvent::ClipboardRequest(request) => {
+                self.clipboard.requested(request);
+                false
+            }
+            SessionEvent::ClipboardCancel(id) => self.clipboard.cancelled(id),
             SessionEvent::Exited(e) => {
                 self.exited = Some(e);
+                // Whoever asked is gone with it.
+                self.clipboard = PaneClipboard::default();
                 true
             }
         }
@@ -236,8 +249,33 @@ impl TerminalPane {
     /// Paint the pane into `area`, clipping or letterboxing the session grid.
     /// Returns the viewer cursor position when it is visible.
     pub fn render(&self, buf: &mut Buffer, area: Rect, truecolor: bool) -> Option<(u16, u16)> {
-        render_grid(buf, area, &self.view, self.session_size, truecolor)
+        let cursor = render_grid(buf, area, &self.view, self.session_size, truecolor);
+        if !self.clipboard.asking() {
+            return cursor;
+        }
+        let prompt = render_read_prompt(buf, area);
+        cursor.filter(|(_, y)| *y < prompt.top())
     }
+}
+
+/// The question a program's read of the clipboard waits on, over the bottom
+/// rows of `area`. Returns the rows it took.
+fn render_read_prompt(buf: &mut Buffer, area: Rect) -> Rect {
+    let style = Style::default().add_modifier(Modifier::REVERSED);
+    let text = format!("{READ_PROMPT} Paste here to allow it, Esc to deny.");
+    let lines = crate::linear_rows::wrap(&text, usize::from(area.width.saturating_sub(2)).max(1));
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area.height);
+    let rows = Rect { y: area.bottom() - height, height, ..area };
+    for (y, line) in (rows.top()..rows.bottom()).zip(&lines) {
+        for x in rows.left()..rows.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.reset();
+                cell.set_style(style);
+            }
+        }
+        buf.set_stringn(rows.x + 1, y, line, usize::from(rows.width.saturating_sub(1)), style);
+    }
+    rows
 }
 
 /// Paint the session's visible grid into `buf` over `area`.

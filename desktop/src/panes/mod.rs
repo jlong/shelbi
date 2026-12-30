@@ -414,6 +414,10 @@ impl SessionConnector for MachineLink {
         Some(&self.machine)
     }
 
+    fn drop_route(&self, project: &str, target: &SessionRef) -> shelbi_app::drops::DropRoute {
+        self.pane.drop_route(project, target)
+    }
+
     fn connect(&self, project: &str, target: &SessionRef, retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
         let c = app_session::retry_connect(self.pane.as_ref(), project, target, retry)?;
         crate::elements::terminal::session::wire(c.conn, c.events, Size::new(c.size.cols, c.size.rows), self.name.clone())

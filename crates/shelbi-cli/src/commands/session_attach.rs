@@ -309,6 +309,8 @@ fn apply_session_event(
         }
         SessionEvent::Bell => *bell = true,
         SessionEvent::Foreground(_) => {}
+        // Never sent here: this client doesn't offer its clipboard.
+        SessionEvent::ClipboardRequest(_) | SessionEvent::ClipboardCancel(_) => {}
         SessionEvent::Exited(e) => {
             *exited = Some(e);
             *dirty = true;

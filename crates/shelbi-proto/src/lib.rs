@@ -42,6 +42,7 @@
 //! [`shelbi-term`]: https://docs.rs/shelbi-term
 
 pub mod capability;
+pub mod clipboard;
 pub mod control;
 pub mod error;
 pub mod ext;
@@ -50,6 +51,10 @@ pub mod message;
 pub mod relay;
 pub mod sim;
 
+pub use clipboard::{
+    ClipboardCancel, ClipboardOp, ClipboardOutcome, ClipboardReply, ClipboardRequest, ClipboardText, Osc52Refusal,
+    MAX_CLIPBOARD_BYTES,
+};
 pub use error::ProtoError;
 pub use ext::{
     decode_any, AnyFrame, Cwd, CwdData, CwdSource, EventForeground, EventResized, EventTitle, ExtFrame,
@@ -58,7 +63,7 @@ pub use ext::{
 pub use frame::{frame_boundary, Frame, FrameType, MAX_FRAME_LEN};
 pub use relay::{
     RelayFrame, RelayService, RelaySession, RelayType, SessionOpenError, SessionTarget, RELAY_PROTOCOL_VERSION,
-    RELAY_PANES_VERSION, RELAY_SERVICES_VERSION,
+    RELAY_PANES_VERSION, RELAY_SERVICES_VERSION, UNKNOWN_SERVICE,
 };
 pub use message::{
     Attach, ClientColors, Exited, Hello, Input, Kill, Output, Resize, Rgb, Snapshot, SnapshotData,

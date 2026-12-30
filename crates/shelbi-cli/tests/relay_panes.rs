@@ -291,6 +291,55 @@ fn a_far_pane_spawns_on_the_far_machine_with_far_config() {
     std::env::remove_var("SHELBI_HOME");
 }
 
+/// A program in a far pane, piping through the far `shelbi`, and the near
+/// clipboard: the requests cross the relay to the client here, both ways.
+#[test]
+fn a_far_pane_copies_to_and_reads_the_near_clipboard() {
+    use shelbi_proto::{ClipboardOp, ClipboardOutcome, ClipboardReply};
+    const TEXT: &str = "héllo\n\ttwo 🦀\nno newline";
+    let _near_home = NEAR_HOME.lock().unwrap_or_else(|p| p.into_inner());
+    let near = Root::new("cn");
+    std::env::set_var("SHELBI_HOME", &near.path);
+    for var in ["SHELBI_ROOT", "SHELBI_HUB_SOCK", "SHELBI_HUB_ADDR", "SHELBI_CONTROL_SOCK"] {
+        std::env::remove_var(var);
+    }
+    let far = Root::new("cf");
+    let (work, _) = far_shelbi(&far);
+    let (link, _relay) = relay_to(&far);
+    let id = PaneId::parse("c5v7q2xa").unwrap();
+    let launch = PaneLaunch { kind: LaunchKind::Shell, dir: work.clone() };
+    assert!(ensure_pane_over(&link, "demo", &id, &launch, GridSize::new(100, 30)).expect("ensure"));
+    let pane = attach_pane_over(&link, "demo", &id, None, true).expect("attach");
+    let asked = || {
+        wait_for(TEST_WAIT, || match pane.events.try_recv() {
+            Some(SessionEvent::ClipboardRequest(r)) => Some(r),
+            _ => None,
+        })
+        .expect("the far program's request")
+    };
+    std::fs::write(work.join("text"), TEXT).unwrap();
+
+    pane.conn.input(format!("{BIN} clipboard copy <text && echo COP''IED\r").as_bytes()).unwrap();
+    let request = asked();
+    let ClipboardOp::Copy { text } = &request.op else { panic!("{request:?}") };
+    assert_eq!(text.as_str(), TEXT);
+    pane.conn.answer_clipboard(ClipboardReply::new(request.id, ClipboardOutcome::Done)).unwrap();
+    read_until(&pane, "COPIED", TEST_WAIT).expect("the copy succeeds");
+
+    pane.conn.input(format!("{BIN} clipboard paste >pasted && echo PAS''TED\r").as_bytes()).unwrap();
+    let request = asked();
+    assert_eq!(request.op, ClipboardOp::Read);
+    pane.conn.answer_clipboard(ClipboardReply::read(request.id, TEXT.into())).unwrap();
+    read_until(&pane, "PASTED", TEST_WAIT).expect("the paste succeeds");
+    assert_eq!(std::fs::read_to_string(work.join("pasted")).unwrap(), TEXT);
+
+    // The near end of the relay isn't in the pane: it can answer, not ask.
+    let refused = pane.conn.clipboard(ClipboardOp::Read, TEST_WAIT).expect("an answer");
+    assert_eq!((refused.outcome, refused.text), (ClipboardOutcome::NotThisPane, None));
+
+    std::env::remove_var("SHELBI_HOME");
+}
+
 /// The same far pane path over a real machine (`sp-qa`'s devbox walk): `ssh
 /// <host> shelbi relay` into an isolated far root, as the desktop's remote
 /// tabs ride it ([`ensure_pane_over`], [`attach_pane_over`]). Ignored: it

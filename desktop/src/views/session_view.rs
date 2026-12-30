@@ -48,6 +48,7 @@
 //! injected, so the attach state machine is tested in a gpui test context with
 //! a fake session (below).
 
+use shelbi_app::drops::DropRoute;
 use shelbi_app::panes::program::Program;
 use shelbi_app::source::{ProjectHandle, ProjectLink};
 use std::rc::Rc;
@@ -100,11 +101,18 @@ pub trait SessionConnector: Send + Sync {
     }
 
     /// The link to the machine this connector's panes' sessions run on,
-    /// when that is another one (a remote window's): a file dropped on a
-    /// pane is uploaded there and its far path pasted, and a path
-    /// Cmd+clicked in one opens in an editor session there.
+    /// when that is another one (a remote window's): a path Cmd+clicked in one
+    /// opens in an editor session there.
     fn far_files(&self) -> Option<ProjectLink> {
         None
+    }
+
+    /// Where files dropped on `target`'s pane go: their paths are pasted when
+    /// its session runs on this machine, and they are copied to the one it does
+    /// run on when it doesn't. Blocking: the view asks right after
+    /// [`Self::connect`], off the UI thread.
+    fn drop_route(&self, _project: &str, _target: &SessionRef) -> DropRoute {
+        DropRoute::Here
     }
 }
 
@@ -117,7 +125,7 @@ pub struct LiveConnector {
     sessions: Arc<dyn app_session::Connector>,
     /// The remote window's host, `None` for this machine's project.
     host: Option<String>,
-    /// A remote window's link, for its panes' files.
+    /// A remote window's link, for the paths clicked in its panes.
     far: Option<ProjectLink>,
 }
 
@@ -139,6 +147,10 @@ impl SessionConnector for LiveConnector {
 
     fn far_files(&self) -> Option<ProjectLink> {
         self.far.clone()
+    }
+
+    fn drop_route(&self, project: &str, target: &SessionRef) -> DropRoute {
+        self.sessions.drop_route(project, target)
     }
 
     fn connect(
@@ -741,7 +753,8 @@ impl SessionView {
                     )));
                 }
             }
-            connector.connect(&project, &target, retry)
+            let connected = connector.connect(&project, &target, retry)?;
+            Ok((connected, connector.drop_route(&project, &target)))
         });
         let window = self.window;
         self._connect = Some(cx.spawn(async move |this, cx| {
@@ -759,7 +772,7 @@ impl SessionView {
     /// A connect finished.
     fn connected(
         &mut self,
-        result: Result<Connected, ConnectFailure>,
+        result: Result<(Connected, DropRoute), ConnectFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -784,7 +797,7 @@ impl SessionView {
         let was_reconnecting = self.reconnect.is_reconnecting();
         self.reconnect.connected();
         match result {
-            Ok(connected) => {
+            Ok((connected, drops)) => {
                 // Take focus if the view held it, or if the pane this one
                 // replaces did and nothing else has taken it since (the user
                 // may have moved to the sidebar during the restart).
@@ -797,6 +810,7 @@ impl SessionView {
                 let pane = cx.new(|cx| {
                     let mut pane = TerminalPane::attached_to(connected, window, cx);
                     pane.set_far_files(far);
+                    pane.set_drop_route(drops);
                     pane.set_surface(surface);
                     pane
                 });
@@ -1277,6 +1291,8 @@ mod tests {
         relaunches: Mutex<Vec<bool>>,
         /// The remote window's host its sessions live on, if any.
         host: Option<&'static str>,
+        /// Where what is dropped on it goes.
+        drops: Mutex<DropRoute>,
     }
 
     impl FakeSession {
@@ -1307,6 +1323,10 @@ mod tests {
     impl SessionConnector for FakeSession {
         fn machine(&self) -> Option<&str> {
             self.host
+        }
+
+        fn drop_route(&self, _: &str, _: &SessionRef) -> DropRoute {
+            self.drops.lock().unwrap().clone()
         }
 
         fn connect(
@@ -2398,6 +2418,111 @@ mod tests {
             h.chat.read(cx).pane().unwrap().read(cx).focus_handle(cx).is_focused(window)
         });
         assert!(focused, "the drop focuses the terminal");
+    }
+
+    /// Another machine: a relay in this process that saves drops in the
+    /// folder, or (`None`) one that is away.
+    struct Elsewhere(Option<std::path::PathBuf>);
+
+    impl shelbi_app::drops::FarMachine for Elsewhere {
+        fn name(&self) -> String {
+            "gpu".into()
+        }
+
+        fn open(&self) -> Result<shelbi_client::RelayStream, String> {
+            use shelbi_core::platform::ipc::UnixStream;
+            let Some(dir) = self.0.clone() else {
+                return Err("gpu is away.".into());
+            };
+            let (near, far) = UnixStream::pair().unwrap();
+            let (near_read, far_read) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let services = shelbi_client::RelayServices { drop_dir: Some(dir.clone()), ..Default::default() };
+                let _ = shelbi_client::serve_relay_with(Box::new(far_read), Box::new(far), &dir, services);
+            });
+            // Kept for good: the stream ends with its channel.
+            let channel = Box::leak(Box::new(
+                shelbi_client::RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap(),
+            ));
+            channel
+                .open_service(shelbi_proto::RelayService::Drop { project: String::new(), target: None })
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// Drop `paths` on a pane whose drops go to `route`: what it pasted, and the
+    /// note over it.
+    fn drop_with(
+        cx: &mut TestAppContext,
+        route: DropRoute,
+        paths: &[std::path::PathBuf],
+    ) -> (String, Option<String>) {
+        let mut h = open(cx, vec![Outcome::Live(Size::new(80, 24))]);
+        *h.session.drops.lock().unwrap() = route;
+        h.update(|c, cx| c.show(cx));
+        h.cx.update(|window, cx| window.draw(cx).clear(cx));
+        h.settle();
+        let center = h.cx.update(|window, _| {
+            let size = window.viewport_size();
+            gpui::point(size.width / 2.0, size.height / 2.0)
+        });
+        h.cx.update(|window, cx| crate::drops::replay_drop(window, center, paths.to_vec(), cx));
+        h.settle();
+        let pasted = String::from_utf8(h.session.wire.lock().unwrap().input.concat()).unwrap();
+        let note = h.chat.read_with(&h.cx, |c, _| c.drop_note.as_ref().map(|n| n.to_string()));
+        (pasted, note)
+    }
+
+    /// `text`'s words as a POSIX shell reads them: a backslash keeps the next
+    /// character, whatever it is, and a space without one ends a word.
+    fn shell_words(text: &str) -> Vec<String> {
+        let mut words = vec![String::new()];
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => words.push(String::new()),
+                '\\' => words.last_mut().unwrap().extend(chars.next()),
+                c => words.last_mut().unwrap().push(c),
+            }
+        }
+        words.retain(|w| !w.is_empty());
+        words
+    }
+
+    #[gpui::test]
+    fn a_drop_on_a_session_elsewhere_pastes_the_paths_it_has_there(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("sv-drop-{}", std::process::id()));
+        let (here, there) = (dir.join("here"), dir.join("there"));
+        std::fs::create_dir_all(here.join("my src/a")).unwrap();
+        std::fs::write(here.join("my src/a/b.txt"), "b").unwrap();
+        std::fs::write(here.join("one.txt"), "1").unwrap();
+        let far = DropRoute::Far(Arc::new(Elsewhere(Some(there.clone()))));
+        let (pasted, note) = drop_with(cx, far, &[here.join("one.txt"), here.join("my src")]);
+        assert_eq!(note, None);
+
+        // As the shell there reads it: two words, each a path that is there.
+        let words = shell_words(&pasted);
+        assert_eq!(words.len(), 2, "{pasted:?}");
+        assert!(words.iter().all(|w| std::path::Path::new(w).starts_with(&there)), "{pasted:?}");
+        assert_eq!(std::fs::read_to_string(&words[0]).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(format!("{}/a/b.txt", words[1])).unwrap(), "b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_drop_that_cant_be_sent_pastes_nothing_and_says_why(cx: &mut TestAppContext) {
+        // A small file of its own: the test program itself is past the drop
+        // limit on macOS, which would answer before the route does.
+        let dir = std::env::temp_dir().join(format!("sv-drop-away-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.join("notes.txt");
+        std::fs::write(&here, "notes\n").unwrap();
+        let away = DropRoute::Far(Arc::new(Elsewhere(None)));
+        let (pasted, note) = drop_with(cx, away, std::slice::from_ref(&here));
+        assert_eq!((pasted.as_str(), note.as_deref()), ("", Some("gpu is away.")));
+        let (pasted, note) = drop_with(cx, DropRoute::Refused("Not here.".into()), &[here]);
+        assert_eq!((pasted.as_str(), note.as_deref()), ("", Some("Not here.")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An image or file-promise drop, once `crate::drops` has written it to

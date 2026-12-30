@@ -2464,7 +2464,7 @@ impl DocsView {
         track.select(key, now, move || place || reduce());
         let chip = track.frame(now);
         if chip.is_some() {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "docs-pill");
         }
         chip
     }
@@ -2541,7 +2541,7 @@ impl Render for DocsView {
         // The folders folding open or closed.
         self.folds.settle(now);
         if self.folds.animating(now) {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "docs-folds");
         }
         let (rows, ixs) = drawn_rows(&self.tree, &self.folds, now);
         let chip = self.chip_frame(&rows, &ixs, now, window);

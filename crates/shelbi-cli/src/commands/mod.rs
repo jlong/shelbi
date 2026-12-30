@@ -1,6 +1,7 @@
 pub mod action;
 pub mod agent;
 pub mod changelog;
+pub mod clipboard;
 pub(crate) mod codex_server;
 pub mod config;
 pub mod doctor;

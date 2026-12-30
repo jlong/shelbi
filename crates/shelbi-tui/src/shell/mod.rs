@@ -20,6 +20,7 @@ pub(crate) mod caps;
 mod acknowledgements;
 mod changelog;
 mod changelog_storage;
+pub(crate) mod clipboard;
 mod diff_view;
 mod overlays;
 pub(crate) mod panes;
@@ -92,6 +93,8 @@ use crate::activity::{ActivityApp, ActivityData, ActivityMetaCache};
 use crate::kanban::{ClosedPageRead, ExecutorMovePersister, KanbanApp};
 use crate::machines::MachinesApp;
 use caps::Caps;
+pub(crate) use clipboard::copy_to_clipboard;
+use clipboard::OuterClipboard;
 use overlays::{ActiveOverlay, OverlayEvent};
 use refresh::ShellSnapshot;
 use review::{ReviewAction, ReviewInterface};
@@ -931,6 +934,10 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         }
         // The split panes' sessions.
         if state.poll_panes(&mut ring) {
+            state.dirty = true;
+        }
+        // What the programs in any of them asked of the clipboard.
+        if state.settle_clipboard(Instant::now()) {
             state.dirty = true;
         }
         if state.poll_job() {
@@ -1889,6 +1896,11 @@ struct ShellState {
     /// The floating toast over the main area (`Launching Zed…`): painted
     /// only, never focused; it expires on its own ([`Self::poll_toast`]).
     toast: shelbi_app::toast::ToastSlot,
+    /// Where a program's copy goes, and the user's paste comes from.
+    clipboard: OuterClipboard,
+    /// The terminal window has the focus, as far as it says: one that doesn't
+    /// report focus counts as having it.
+    window_focused: bool,
     /// The page being opened was picked in the sidebar: its main pane takes
     /// the focus when it shows ([`Self::pick_row`]).
     arrive_on_main: bool,
@@ -2275,6 +2287,8 @@ impl ShellState {
             retry_notices: None,
             retry_notice: None,
             toast: shelbi_app::toast::ToastSlot::default(),
+            clipboard: OuterClipboard::detect(),
+            window_focused: true,
             arrive_on_main: false,
             toast_tx,
             toast_rx,
@@ -3457,6 +3471,12 @@ impl ShellState {
             Event::FocusLost => self.track_pointer(None),
             _ => {}
         }
+        match &ev {
+            Event::FocusLost => self.window_focused = false,
+            // Typing in it says so too.
+            Event::FocusGained | Event::Key(_) | Event::Paste(_) => self.window_focused = true,
+            _ => {}
+        }
         // An open overlay captures input: keys and clicks drive it, not the
         // sidebar or the agent beneath it.
         if self.overlay.is_some() {
@@ -3515,6 +3535,33 @@ impl ShellState {
             Event::FocusLost => self.forward_focus(false),
             Event::Resize(_, _) => self.dirty = true,
         }
+    }
+
+    /// Settle what programs in the terminals asked of the clipboard. Only the
+    /// terminal the keyboard goes to gets anything; the others are refused.
+    fn settle_clipboard(&mut self, now: Instant) -> bool {
+        let here = self.window_focused
+            && self.overlay.is_none()
+            && self.acknowledgements.is_none()
+            && !self.settings_open()
+            && self.focus_is_main();
+        let main = here && self.panes.main_focused();
+        let session = main && matches!(self.main_view, MainView::Session) && !self.onboarding_shown();
+        let (outer, mut toasts) = (&self.clipboard, Vec::new());
+        let mut settled = self.sessions.settle_clipboard(session, outer, &mut toasts);
+        if let Some(r) = self.review.as_mut() {
+            let shown = main && matches!(self.main_view, MainView::Review(_));
+            settled |= r.settle_clipboard(shown, outer, &mut toasts);
+        }
+        if let Some(w) = self.workspace.as_mut() {
+            let shown = main && matches!(self.main_view, MainView::Workspace(_));
+            settled |= w.settle_clipboard(shown, outer, &mut toasts);
+        }
+        settled |= self.panes.settle_clipboard(here && !main, outer, &mut toasts);
+        for toast in toasts {
+            self.toast.show(toast, now);
+        }
+        settled
     }
 
     fn focus_is_main(&self) -> bool {
@@ -7613,6 +7660,11 @@ impl ShellState {
             return;
         }
 
+        // Esc turns down a program waiting to read the clipboard.
+        if k.code == KeyCode::Esc && k.modifiers.is_empty() && self.sessions.deny_clipboard() {
+            self.dirty = true;
+            return;
+        }
         // A scrollback search prompt captures typing.
         if let Some(mut buf) = self.search_input.take() {
             match k.code {
@@ -9325,36 +9377,6 @@ fn read_snapshot(project: &str, _generation: u64) -> ShellSnapshot {
         // The Reminders screen's two small files, the same way.
         reminders: Some(shelbi_app::reminders::read_local(project)),
     }
-}
-
-// --- clipboard -------------------------------------------------------------
-
-/// Copy `text` to the clipboard. OSC 52 is the portable path (it works over SSH
-/// and through an outer tmux/Screen when configured); locally we also pipe to
-/// the native clipboard as a best-effort fallback.
-pub(crate) fn copy_to_clipboard(text: &str) {
-    let mut out = io::stdout();
-    let _ = out.write_all(&terminal_view::osc52(text));
-    let _ = out.flush();
-    native_clipboard(text);
-}
-
-#[cfg(target_os = "macos")]
-fn native_clipboard(text: &str) {
-    use std::process::{Command, Stdio};
-    if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn native_clipboard(_text: &str) {
-    // On Linux the OSC 52 path is the primary; a native fallback (wl-copy /
-    // xclip) is deferred — it needs display-server detection that is out of
-    // scope for Phase 4b.
 }
 
 // --- terminal lifecycle ----------------------------------------------------

@@ -23,6 +23,9 @@
 //! here, on this side), so a window with no route to that machine still shows
 //! the workspace: the second hop.
 //!
+//! [`drop_route`] is the same resolution for the files dropped on a terminal,
+//! and [`relay_drops`] for those a remote window sends here.
+//!
 //! A split pane's session (`SessionTarget::Pane`, relay protocol v3) is
 //! on this machine: the relay's `pane` service spawned it here, under
 //! `<project>/pane/<id>`, so it takes the local path, never a hop. One on
@@ -41,12 +44,13 @@
 
 use std::sync::Arc;
 
+use shelbi_app::drops::DropRoute;
 use shelbi_app::session::{self as app_session, ConnectFailure, Connected, GridSize, IdleInfo, SessionRef};
-use shelbi_client::{LocalTransport, SessionOpener, Transport};
+use shelbi_client::{DropRouter, LocalTransport, SessionOpener, Transport};
 use shelbi_core::{Host, Project, WorkspaceSpec};
 use shelbi_proto::{SessionOpenError, SessionTarget};
 
-use crate::remote_session::{self, RemoteAttachError};
+use crate::remote_session::{self, HostDrops, RemoteAttachError};
 
 /// Attach to `target` in `project` with a full replay, locally or through the
 /// workspace machine's relay. Blocking: run it off the UI thread.
@@ -96,6 +100,31 @@ pub fn relay_opener() -> SessionOpener {
             message: "unknown session target".into(),
         })?;
         open_transport(project, &target)
+    })
+}
+
+/// What a terminal showing `target` of this machine's `project` does with files
+/// dropped on it: they go to the machine the session runs on. Blocking (a
+/// config read).
+pub fn drop_route(project: &str, target: &SessionRef) -> DropRoute {
+    match remote_lookup(project, target) {
+        Ok(None) => DropRoute::Here,
+        Ok(Some((host, _))) => DropRoute::Far(Arc::new(HostDrops(host))),
+        Err(why) => DropRoute::Refused(why),
+    }
+}
+
+/// The relay `drop` service's router: [`drop_route`] for the session the
+/// stream names, with the stream to its machine's relay already open when that
+/// isn't this one. `shelbi relay` injects it.
+pub fn relay_drops() -> DropRouter {
+    Arc::new(|project: &str, target: &SessionTarget| {
+        let target = SessionRef::from_target(target).ok_or("Shelbi there doesn't know that terminal.")?;
+        match drop_route(project, &target) {
+            DropRoute::Here => Ok(None),
+            DropRoute::Far(machine) => Ok(Some(Box::new(machine.open()?) as Box<dyn Transport>)),
+            DropRoute::Refused(why) => Err(why),
+        }
     })
 }
 

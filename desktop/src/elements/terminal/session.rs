@@ -48,6 +48,9 @@ pub trait SessionIo: 'static {
     fn cwd(&self) -> Option<mpsc::Receiver<Option<std::path::PathBuf>>> {
         None
     }
+    /// Answer a program's clipboard request. A no-op for fakes, which are
+    /// never asked.
+    fn answer_clipboard(&self, _reply: shelbi_proto::ClipboardReply) {}
 }
 
 enum Request {
@@ -56,6 +59,7 @@ enum Request {
     Resize(Size),
     Claim,
     Cwd(mpsc::Sender<Option<std::path::PathBuf>>),
+    Clipboard(shelbi_proto::ClipboardReply),
 }
 
 /// The real [`SessionIo`]: requests queued to a writer thread that owns the
@@ -85,6 +89,10 @@ impl SessionIo for SessionLink {
         let (tx, rx) = mpsc::channel();
         self.tx.send(Request::Cwd(tx)).ok()?;
         Some(rx)
+    }
+
+    fn answer_clipboard(&self, reply: shelbi_proto::ClipboardReply) {
+        let _ = self.tx.send(Request::Clipboard(reply));
     }
 }
 
@@ -119,6 +127,8 @@ impl SessionIo for Canned {
 /// reports and pastes go nowhere, and the pane never claims the session's
 /// size (a `shelbi job run` command's sheet). It still reports its viewport,
 /// which the session follows while no client is typing into it.
+/// It answers clipboard requests too: the session hands them to its only
+/// client, watching or not, and the program waits for the answer.
 pub struct WatchOnly(pub Box<dyn SessionIo + Send>);
 
 impl SessionIo for WatchOnly {
@@ -128,6 +138,10 @@ impl SessionIo for WatchOnly {
 
     fn resize(&self, size: Size) {
         self.0.resize(size);
+    }
+
+    fn answer_clipboard(&self, reply: shelbi_proto::ClipboardReply) {
+        self.0.answer_clipboard(reply);
     }
 }
 
@@ -213,7 +227,7 @@ fn attempt(selector: &str) -> Result<Connected, Failure> {
         shelbi_client::list(&root).map_err(|e| Failure::Fatal(format!("listing sessions: {e}")))?;
     let session = resolve(&sessions, selector)?;
 
-    let (conn, events) = Connection::open(&session.sock, None, capability::ALL).map_err(|e| {
+    let (conn, events) = Connection::open(&session.sock, None, capability::VIEWER).map_err(|e| {
         let message = format!("connecting to {}: {e}", session.meta.name);
         match &e {
             ClientError::Io(io)
@@ -292,6 +306,7 @@ pub fn wire(
                         let _ = answer.send(conn.cwd());
                         Ok(())
                     }
+                    Request::Clipboard(reply) => conn.answer_clipboard(reply),
                 };
                 if sent.is_err() {
                     break;

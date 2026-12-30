@@ -76,6 +76,8 @@ pub mod a11y;
 pub mod boxdraw;
 #[cfg(test)]
 mod claim_tests;
+#[cfg(test)]
+mod clipboard_tests;
 pub mod colors;
 mod element;
 pub mod fonts;
@@ -103,6 +105,8 @@ use gpui::{
     FocusHandle, Focusable, Global, KeyDownEvent, MouseButton as GpuiMouseButton, Pixels, Point,
     Role, ScrollDelta, SharedString, Subscription, Task, UTF16Selection, Window, WindowId,
 };
+use shelbi_app::clipboard::{PaneClipboard, READ_PROMPT};
+use shelbi_app::drops::DropRoute;
 use shelbi_client::SessionEvent;
 use shelbi_term::gesture::{MouseGesture, MouseOutcome};
 use shelbi_term::input::{self, Modifiers, MouseAction, MouseButton, MouseEvent};
@@ -325,6 +329,8 @@ pub struct TerminalPane {
     /// A remote window's link, when the session runs on another machine
     /// ([`Self::set_far_files`]).
     far: Option<shelbi_app::source::ProjectLink>,
+    /// Where dropped files go ([`Self::set_drop_route`]).
+    drops: DropRoute,
     title: Option<String>,
     /// The program in front of the session's shell, as the session last said.
     foreground: Option<shelbi_proto::ForegroundProgram>,
@@ -340,6 +346,8 @@ pub struct TerminalPane {
     /// What the grid's default background is ([`Self::set_surface`]).
     surface: TerminalSurface,
     io: Option<Box<dyn SessionIo>>,
+    /// What the session's programs ask of the clipboard.
+    clipboard: PaneClipboard,
     gesture: MouseGesture,
     /// A left-button gesture began over this pane (so its drag and release
     /// are ours even outside the bounds).
@@ -766,6 +774,7 @@ impl TerminalPane {
         Self {
             selector,
             far: None,
+            drops: DropRoute::Here,
             title: None,
             foreground: None,
             status: PaneStatus::Connecting,
@@ -776,6 +785,7 @@ impl TerminalPane {
             surface: TerminalSurface::default(),
             io: None,
             gesture: MouseGesture::new(1),
+            clipboard: PaneClipboard::default(),
             left_down: false,
             other_down: None,
             last_motion_cell: None,
@@ -979,6 +989,7 @@ impl TerminalPane {
         let _ = this.update(cx, |pane, cx| {
             if pane.status == PaneStatus::Live {
                 pane.status = PaneStatus::Failed("the session closed the connection".into());
+                pane.clipboard = PaneClipboard::default();
                 cx.emit(PaneEvent::Closed);
             }
             pane.io = None;
@@ -1016,7 +1027,18 @@ impl TerminalPane {
                     self.foreground = program;
                     cx.emit(PaneEvent::Foreground);
                 }
+                SessionEvent::ClipboardRequest(request) => {
+                    self.clipboard.requested(request);
+                    self.settle_clipboard(cx);
+                }
+                SessionEvent::ClipboardCancel(id) => {
+                    if self.clipboard.cancelled(id) {
+                        cx.notify();
+                    }
+                }
                 SessionEvent::Exited(e) => {
+                    // Whoever asked is gone with it.
+                    self.clipboard = PaneClipboard::default();
                     self.status = PaneStatus::Exited(match (e.code, e.signal) {
                         (Some(c), _) => format!("exited with code {c}"),
                         (_, Some(s)) => format!("killed by signal {s}"),
@@ -1232,46 +1254,50 @@ impl TerminalPane {
     /// A Finder drop arrives straight from gpui; an image or file-promise drop
     /// is first written to a file by `crate::drops`, then replayed here.
     ///
-    /// A remote window's session runs on another machine, where the dropped
-    /// files' paths don't exist: they're uploaded there first
-    /// (`shelbi_app::far::upload`, the relay's `put`), and the far paths are
-    /// pasted.
+    /// A session on another machine has nothing at those paths: what was
+    /// dropped is copied there first ([`shelbi_app::drops::send`]), and the
+    /// paths it has there are pasted. When it can't be, a note says why and
+    /// nothing is pasted.
     fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(link) = self.far.clone() {
-            if self.io.is_none() || paths.paths().is_empty() {
-                return;
-            }
-            window.focus(&self.focus_handle, cx);
-            let paths = paths.paths().to_vec();
-            let upload = cx
-                .background_executor()
-                .spawn(async move { shelbi_app::far::upload(&link, &paths) });
-            cx.spawn(async move |this, cx| {
-                let uploaded = upload.await;
-                let _ = this.update(cx, |this, cx| match uploaded {
-                    Ok(far) => {
-                        let text = input::dropped_paths_text(&far);
-                        if !text.is_empty() && this.io.is_some() {
-                            this.paste(text, cx);
-                        }
-                    }
-                    Err(why) => cx.emit(PaneEvent::Note(why)),
-                });
-            })
-            .detach();
-            return;
-        }
-        let text = input::dropped_paths_text(paths.paths());
-        if text.is_empty() || self.io.is_none() {
+        if self.io.is_none() || paths.paths().is_empty() {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        self.paste(text, cx);
+        let machine = match &self.drops {
+            DropRoute::Here => return self.paste(input::dropped_paths_text(paths.paths()), cx),
+            DropRoute::Refused(why) => return cx.emit(PaneEvent::Note(why.clone())),
+            DropRoute::Far(machine) => machine.clone(),
+        };
+        let paths = paths.paths().to_vec();
+        let send = cx
+            .background_executor()
+            .spawn(async move { shelbi_app::drops::send(&*machine, &paths) });
+        cx.spawn(async move |this, cx| {
+            let sent = send.await;
+            let _ = this.update(cx, |this, cx| match sent {
+                Ok(sent) => {
+                    if this.io.is_some() {
+                        this.paste(input::dropped_paths_text(&sent.paths), cx);
+                    }
+                    if let Some(note) = sent.note {
+                        cx.emit(PaneEvent::Note(note));
+                    }
+                }
+                Err(why) => cx.emit(PaneEvent::Note(why)),
+            });
+        })
+        .detach();
     }
 
-    /// The session runs on `far`'s machine (a remote window's pane): drops
-    /// are uploaded there and Cmd+clicked paths open in an editor session
-    /// there. `None`: this machine's.
+    /// Where files dropped on the pane go. This machine's session by default:
+    /// their paths are pasted as they are.
+    pub fn set_drop_route(&mut self, drops: DropRoute) {
+        self.drops = drops;
+    }
+
+    /// The session runs on `far`'s machine (a remote window's pane):
+    /// Cmd+clicked paths open in an editor session there. `None`: this
+    /// machine's.
     pub fn set_far_files(&mut self, far: Option<shelbi_app::source::ProjectLink>) {
         self.far = far;
     }
@@ -1289,6 +1315,13 @@ impl TerminalPane {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let m = &ks.modifiers;
+        // Escape turns down a program waiting to read the clipboard, unless
+        // it is the input method's.
+        if ks.key == "escape" && !m.modified() && self.composition.is_none() && self.clipboard.asking() {
+            self.deny_read(cx);
+            cx.stop_propagation();
+            return;
+        }
         // The find bar takes its keys first. A composition in progress owns
         // Enter, Escape, and Backspace (the input method handles them).
         if self.search.is_some() && self.composition.is_none() && !m.control && !m.alt {
@@ -1359,7 +1392,14 @@ impl TerminalPane {
     /// screenshot) pastes the image as a file, as a dropped image does: it is
     /// written under the drops folder and its path is pasted
     /// ([`crate::drops::files`]).
+    ///
+    /// While a program waits to read the clipboard, the paste is the user's
+    /// answer to it, and the text goes to that program alone.
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clipboard.asking() {
+            self.allow_read(cx);
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -1391,6 +1431,46 @@ impl TerminalPane {
             });
         })
         .detach();
+    }
+
+    /// Settle what the session's programs asked of the clipboard: only the
+    /// focused pane of the active window gets anything.
+    fn settle_clipboard(&mut self, cx: &mut Context<Self>) {
+        let write = |text: &str| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            Ok(None)
+        };
+        let Some(decision) = self.clipboard.next(self.focused, write, Ok(())) else { return };
+        if let Some(reply) = decision.reply {
+            self.answer_clipboard(reply);
+        }
+        if let Some(toast) = decision.toast {
+            cx.emit(PaneEvent::Note(toast.text));
+        }
+        cx.notify();
+    }
+
+    /// Give the waiting program the clipboard's text.
+    fn allow_read(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        if let Some(reply) = self.clipboard.allow(&text) {
+            self.answer_clipboard(reply);
+            cx.notify();
+        }
+    }
+
+    /// Turn the waiting program down.
+    fn deny_read(&mut self, cx: &mut Context<Self>) {
+        if let Some(reply) = self.clipboard.deny() {
+            self.answer_clipboard(reply);
+            cx.notify();
+        }
+    }
+
+    fn answer_clipboard(&self, reply: shelbi_proto::ClipboardReply) {
+        if let Some(io) = &self.io {
+            io.answer_clipboard(reply);
+        }
     }
 
     /// Edit ▸ Select All: everything retained, scrollback included (the
@@ -1681,7 +1761,7 @@ impl TerminalPane {
         let inputs = self.scrollbar_inputs(cx);
         let shown = self.scrollbar_visibility.frame(now, inputs);
         if shown.animating {
-            window.request_animation_frame();
+            crate::frame_trace::request(window, "terminal-scrollbar");
         }
         match self.scrollbar_visibility.hide_in(now, inputs) {
             Some(after) if self.scrollbar_hide.as_ref().is_none_or(|(at, _)| *at != now + after) => {
@@ -2247,6 +2327,59 @@ impl TerminalPane {
         )
     }
 
+    /// The question a program's read of the clipboard waits on, along the
+    /// pane's bottom edge.
+    fn render_read_prompt(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        use crate::theme::style::{button, ButtonKind, ButtonSize};
+        if !self.clipboard.asking() {
+            return None;
+        }
+        let answer = |id: &'static str, label: &'static str, kind, allow: bool, cx: &mut Context<Self>| {
+            button(id, label, kind, ButtonSize::Small, false, theme).debug_selector(move || id.into()).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    match allow {
+                        true => this.allow_read(cx),
+                        false => this.deny_read(cx),
+                    }
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+        };
+        let paste = if crate::keys::MAC { "⌘V" } else { "Ctrl+Shift+V" };
+        Some(
+            div()
+                .id("terminal-clipboard-read")
+                .debug_selector(|| "terminal-clipboard-read".into())
+                .occlude()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                // Over the grid, so opaque.
+                .bg(theme.opaque().sidebar)
+                .border_t_1()
+                .border_color(theme.divider)
+                .type_style(Type::Small)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .text_color(theme.text_loud)
+                        .child(READ_PROMPT)
+                        .child(div().text_color(theme.muted).child(format!("{paste} allows it, Esc denies it."))),
+                )
+                .child(answer("clipboard-read-deny", "Deny", ButtonKind::Secondary, false, cx))
+                .child(answer("clipboard-read-allow", "Allow", ButtonKind::Primary, true, cx)),
+        )
+    }
+
     /// The "Jump to bottom" button while scrolled up.
     fn render_jump_to_bottom(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let offset = self.view.scroll_offset();
@@ -2306,6 +2439,7 @@ impl Render for TerminalPane {
         let a11y = window.is_a11y_active().then(|| self.a11y_children(window));
         let search_bar = self.render_search_bar(&theme, cx);
         let jump = self.render_jump_to_bottom(&theme, cx);
+        let read_prompt = self.render_read_prompt(&theme, cx);
         let has_selection = self.view.selection().is_some_and(|s| !s.is_empty());
         div()
             .id("terminal-pane")
@@ -2335,6 +2469,7 @@ impl Render for TerminalPane {
             .child(TerminalElement::new(cx.entity()))
             .children(search_bar)
             .children(jump)
+            .children(read_prompt)
             .when_some(notice, |pane, notice| {
                 pane.child(
                     div()

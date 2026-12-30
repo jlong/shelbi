@@ -39,6 +39,7 @@ mod commands;
 mod drops;
 mod elements;
 mod feeds;
+mod frame_trace;
 mod far_files;
 mod keys;
 mod licenses;

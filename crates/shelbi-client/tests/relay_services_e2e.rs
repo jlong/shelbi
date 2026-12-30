@@ -15,14 +15,15 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use shelbi_client::relay::drops::{send_drop, DropEntry, DropError, DropItem, DropKind};
 use shelbi_client::relay::services::subscribe_line;
-use shelbi_client::relay::{QueryHandler, DATA_CHUNK};
+use shelbi_client::relay::{DropRouter, QueryHandler, DATA_CHUNK};
 use shelbi_client::{ClientError, RelayChannel, RelayServices, RelayStream, Transport};
 use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 use shelbi_proto::control::{
     self, ClientMsg, DetachSelector, MutationError, ServerMsg, CONTROL_PROTOCOL_VERSION,
 };
-use shelbi_proto::{ProtoError, RelayFrame, RelayService};
+use shelbi_proto::{ProtoError, RelayFrame, RelayService, SessionTarget};
 
 /// Generous bound for a reply on a loaded hub.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -509,7 +510,7 @@ fn a_v1_relay_is_detected_from_its_hello_and_never_sent_open_service() {
     assert!(relay.is_reachable(), "the v1 relay kept the channel up");
 }
 
-// --- settings writes and put -----------------------------------------------
+// --- settings writes and drops ---------------------------------------------
 
 #[test]
 fn a_settings_write_for_another_project_is_refused_by_the_relay() {
@@ -553,42 +554,148 @@ fn a_settings_write_for_another_project_is_refused_by_the_relay() {
     assert_eq!(refusal(read_server_msg(&mut halves, &mut buf)).0, 8);
 }
 
+/// A relay that takes drops into `dir/drops`.
+fn drop_relay(dir: &Path) -> RelayChannel {
+    start_relay(dir, RelayServices { drop_dir: Some(dir.join("drops")), ..RelayServices::default() })
+}
+
+fn drop_here() -> RelayService {
+    RelayService::Drop { project: String::new(), target: None }
+}
+
+fn names(path: &str) -> Vec<String> {
+    path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// An entry at `path` that is a file holding what `source` does.
+fn file(path: &str, source: &Path) -> DropEntry {
+    let len = std::fs::metadata(source).unwrap().len();
+    DropEntry { path: names(path), kind: DropKind::File { source: source.into(), len } }
+}
+
+fn folder(path: &str) -> DropEntry {
+    DropEntry { path: names(path), kind: DropKind::Dir }
+}
+
+/// What a drop saved under `dir/drops`: its items' directories.
+fn staged(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("drops")).map_or(0, |d| d.count())
+}
+
 #[test]
-fn put_saves_a_dropped_file_far_side_and_answers_its_path() {
+fn a_drop_saves_files_and_folders_far_side_and_answers_their_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let drops = dir.path().join("drops");
+    let relay = drop_relay(dir.path());
+    // Several times what may be on its way at once, so it goes in turns.
+    let bytes: Vec<u8> = (0..DATA_CHUNK * 3 + 4096).map(|i| (i % 251) as u8).collect();
+    let (big, small, empty) = (dir.path().join("big"), dir.path().join("small"), dir.path().join("none"));
+    std::fs::write(&big, &bytes).unwrap();
+    std::fs::write(&small, "small").unwrap();
+    std::fs::write(&empty, "").unwrap();
+    let mut tree = vec![folder(""), folder("sub dir"), folder("sub dir/empty"), file("sub dir/big.bin", &big)];
+    tree.push(file(".env", &small));
+    #[cfg(unix)]
+    tree.insert(1, DropEntry { path: names("sub dir/link"), kind: DropKind::Link { to: names(".env") } });
+    // Thousands of small ones: the relay's answers never pile up unread.
+    tree.push(folder("many"));
+    tree.extend((0..3000).map(|i| file(&format!("many/{i}"), &small)));
+    let items = [
+        DropItem { name: "Screen Shot.png".into(), entries: vec![file("", &big)] },
+        DropItem { name: "my src".into(), entries: tree },
+        DropItem { name: "Screen Shot.png".into(), entries: vec![file("", &empty)] },
+    ];
+
+    let saved = send_drop(relay.open_service(drop_here()).unwrap(), &items).unwrap();
+    let saved: Vec<PathBuf> = saved.into_iter().map(PathBuf::from).collect();
+    let ends: Vec<_> = saved.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+    assert_eq!(ends, ["Screen Shot.png", "my src", "Screen Shot.png"]);
+    assert!(saved.iter().all(|p| p.starts_with(dir.path().join("drops"))), "{saved:?}");
+    assert_ne!(saved[0], saved[2], "two of one name never meet");
+    assert!(std::fs::read(&saved[0]).unwrap() == bytes);
+    assert_eq!(std::fs::read(&saved[2]).unwrap(), b"");
+    let src = &saved[1];
+    assert!(std::fs::read(src.join("sub dir/big.bin")).unwrap() == bytes);
+    assert_eq!(std::fs::read_to_string(src.join(".env")).unwrap(), "small");
+    assert!(src.join("sub dir/empty").is_dir());
+    assert_eq!(std::fs::read_dir(src.join("many")).unwrap().count(), 3000);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::read_to_string(src.join("sub dir/link")).unwrap(), "small");
+        let private = std::fs::metadata(src.parent().unwrap()).unwrap().permissions().mode();
+        assert_eq!(private & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn a_drop_that_fails_leaves_nothing_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = drop_relay(dir.path());
+    let small = dir.path().join("small");
+    std::fs::write(&small, "small").unwrap();
+    let send = |entries: Vec<DropEntry>| {
+        let good = DropItem { name: "good".into(), entries: vec![file("", &small)] };
+        let items = [good, DropItem { name: "src".into(), entries }];
+        send_drop(relay.open_service(drop_here()).unwrap(), &items).unwrap_err()
+    };
+
+    // The far side won't have it.
+    let climbing = send(vec![folder(""), file("../out", &small)]);
+    assert!(matches!(&climbing, DropError::Far(why) if why.contains("..")), "{climbing:?}");
+    assert_eq!(staged(dir.path()), 0);
+
+    // This side can't finish it.
+    let mut longer = file("a", &small);
+    longer.kind = DropKind::File { source: small.clone(), len: 6 };
+    let short = send(vec![folder(""), longer]);
+    assert!(matches!(&short, DropError::Read { source, .. } if *source == small), "{short:?}");
+    let since = std::time::Instant::now();
+    while staged(dir.path()) > 0 {
+        assert!(since.elapsed() < DEADLINE, "what arrived was never removed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_drop_for_a_session_elsewhere_is_passed_on_to_its_machine() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let next = Arc::new(drop_relay(there.path()));
+    let router: DropRouter = Arc::new(move |project, target| match target {
+        SessionTarget::Workspace { workspace } if workspace == "gamma" => {
+            assert_eq!(project, "p");
+            Ok(Some(Box::new(next.open_service(drop_here()).unwrap()) as Box<dyn Transport>))
+        }
+        SessionTarget::Workspace { .. } => Err("gpu-box is off.".into()),
+        _ => Ok(None),
+    });
     let relay = start_relay(
-        dir.path(),
+        here.path(),
         RelayServices {
-            put_dir: Some(drops.clone()),
+            drop_dir: Some(here.path().join("drops")),
+            drop: Some(router),
             ..RelayServices::default()
         },
     );
-    // Bigger than one relay data chunk, so it crosses in pieces.
-    let bytes: Vec<u8> = (0..DATA_CHUNK + 4096).map(|i| (i % 251) as u8).collect();
-    let stream = relay
-        .open_service(RelayService::Put {
-            file: "../../Screen Shot.png".into(),
-        })
-        .expect("open put");
-    let far = PathBuf::from(shelbi_client::put_file(stream, &bytes).unwrap());
-    assert!(far.starts_with(&drops), "{}", far.display());
-    assert_eq!(far.file_name().unwrap(), "Screen Shot.png", "only the base name is kept");
-    assert_eq!(std::fs::read(&far).unwrap(), bytes);
+    let big = here.path().join("big");
+    std::fs::write(&big, vec![7u8; DATA_CHUNK * 2 + 9]).unwrap();
+    let items = [DropItem { name: "big".into(), entries: vec![file("", &big)] }];
+    let open = |target| relay.open_service(RelayService::Drop { project: "p".into(), target: Some(target) });
+    let workspace = |ws: &str| SessionTarget::Workspace { workspace: ws.into() };
 
-    // Two drops of one name never collide.
-    let again = relay.open_service(RelayService::Put { file: "Screen Shot.png".into() }).unwrap();
-    let second = PathBuf::from(shelbi_client::put_file(again, b"two").unwrap());
-    assert_ne!(second, far);
-    assert_eq!(std::fs::read(&far).unwrap(), bytes, "the first stays");
+    let far = send_drop(open(workspace("gamma")).unwrap(), &items).unwrap();
+    assert!(Path::new(&far[0]).starts_with(there.path()), "{far:?}");
+    assert_eq!(std::fs::metadata(&far[0]).unwrap().len(), DATA_CHUNK as u64 * 2 + 9);
+    assert_eq!(staged(here.path()), 0, "nothing stays on the way");
 
-    // A relay with nowhere to put files says so at open.
-    let bare = start_relay(dir.path(), RelayServices::default());
-    let err = bare
-        .open_service(RelayService::Put { file: "x".into() })
-        .err()
-        .expect("no put service");
-    assert!(matches!(&err, ClientError::Relay(m) if m.contains("put")), "{err:?}");
+    let near = send_drop(open(SessionTarget::Orchestrator).unwrap(), &items).unwrap();
+    assert!(Path::new(&near[0]).starts_with(here.path()), "{near:?}");
+    let refused = open(workspace("delta")).err();
+    assert!(matches!(&refused, Some(ClientError::Relay(why)) if why == "gpu-box is off."), "{refused:?}");
+
+    // A relay with nowhere to save them says so at open.
+    let bare = start_relay(here.path(), RelayServices::default());
+    let err = bare.open_service(drop_here()).err();
+    assert!(matches!(&err, Some(ClientError::Relay(m)) if m.contains("no place")), "{err:?}");
 }
 
 #[test]

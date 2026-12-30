@@ -1,0 +1,127 @@
+---
+title: shelbi clipboard
+order: 32.6
+summary: Copy to and paste from the clipboard of the device showing this pane, from a command in it.
+---
+
+```text
+shelbi clipboard copy
+shelbi clipboard paste [--timeout <SECONDS>]
+shelbi clipboard aliases
+```
+
+`shelbi clipboard` connects a command in a Shelbi pane to the clipboard of the
+device you are looking at the pane on. It works the same when the pane runs on
+another machine: `pbcopy` or `xclip` there would use that machine's clipboard,
+and `shelbi clipboard` uses yours.
+
+It needs the desktop app or the dashboard to be showing the pane, and the pane
+to be the one you are in. For copying a selection and pasting by hand, see
+[Copy and paste](/docs/concepts/panes#copy-and-paste).
+
+## shelbi clipboard copy
+
+Copies stdin to your clipboard, as `pbcopy` does on a Mac:
+
+```bash
+git diff | shelbi clipboard copy
+```
+
+A message in the client says how much was copied. The text must be UTF-8 and at
+most 1 MB, and it arrives exactly as piped, line breaks included.
+
+## shelbi clipboard paste
+
+Prints your clipboard's text on stdout, as `pbpaste` does, with nothing added:
+
+```bash
+shelbi clipboard paste > notes.txt
+```
+
+A program can't read your clipboard without asking. The pane shows
+**A program in this pane wants to read your clipboard**, and the command waits:
+
+- **Paste** in the pane to allow it, with the key you always paste with, or
+  click **Allow** in the desktop app. The text goes to the command alone, and
+  isn't typed into the pane.
+- **Esc** (or **Deny**) turns it down.
+
+Any other key goes to the pane as usual, so Ctrl+C stops the command. Each read
+asks again.
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--timeout <SECONDS>` | integer | `60` | Give up when nobody has answered after this long (1 to 3600). |
+
+When the read is denied, times out or fails, the command prints nothing on
+stdout, says why on stderr, and exits `1`.
+
+## shelbi clipboard aliases
+
+Prints `pbcopy` and `pbpaste` aliases for the shell you run it in:
+
+```bash
+eval "$(shelbi clipboard aliases)"
+make 2>&1 | pbcopy
+```
+
+They last as long as that shell. Shelbi never replaces a system command or edits
+your shell's startup files. Add the line to yours if you want the aliases in
+every shell.
+
+## Who gets the request
+
+Several clients can show one pane. A request goes only to the client that last
+typed in it, or to the only one showing it. Shelbi refuses a request when:
+
+- the pane isn't the one you are in, or Shelbi's window isn't in front. A copy
+  is refused too, so a pane in the background can't replace your clipboard;
+- the command doesn't run in the pane (on Windows this isn't checked);
+- no client controls the pane, or the one that does is
+  [`shelbi attach`](/docs/cli/attach) or an older Shelbi.
+
+Clipboard text travels over the session's own connection. It is never in the
+pane's scrollback, the session's log, or what other clients receive.
+
+## Programs that use OSC 52
+
+Programs such as Neovim and tmux can copy with an escape sequence, OSC 52.
+Shelbi takes those copies under the same rules. It never answers an OSC 52
+*read*: the program gets an empty clipboard, and a message in the client points
+to `shelbi clipboard paste`.
+
+`shelbi clipboard copy` sends an OSC 52 itself when it isn't in a pane, as after
+an `ssh` typed in one. The terminal doesn't confirm those, and it says so.
+`paste` works only in the pane itself.
+
+## Terminals
+
+The desktop app uses your clipboard directly. The dashboard copies through the
+terminal it runs in, and reads what that terminal pastes, so the terminal's own
+clipboard permissions apply.
+
+| The dashboard runs in | Copy | Paste |
+| --- | --- | --- |
+| A terminal with OSC 52 (Ghostty, kitty, WezTerm, iTerm2 once allowed, Windows Terminal) | Yes | Yes |
+| tmux | After `tmux set -s set-clipboard on` | Yes |
+| GNU Screen | Not reliably: run `shelbi` outside Screen | Yes |
+| Terminal.app | On the Mac itself, not over SSH | Yes |
+| A Linux console (`TERM=linux`) | No | No |
+
+A terminal never says whether it took a copy. Where it may not have, Shelbi's
+message adds what to change.
+
+## If it doesn't work
+
+| Message | What to do |
+| --- | --- |
+| `this pane isn't the one you are in` | Go to the pane in Shelbi and run the command again. |
+| `no Shelbi window controls this pane` | Open the pane in the app or the dashboard and click or type in it. |
+| `this session was started by an older Shelbi` | Start the session again: it keeps the version it started with. |
+| `nobody answered within 60 seconds` | Answer the question in the pane, or raise `--timeout`. |
+
+## See also
+
+- [Panes](/docs/concepts/panes)
+- [Remote sessions](/docs/concepts/remote-sessions)
+- [`shelbi send`](/docs/cli/send), to type a message into a workspace's session

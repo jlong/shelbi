@@ -30,12 +30,14 @@ use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKin
 use ratatui::layout::Rect;
 use ratatui::Frame;
 
+use shelbi_app::toast::Toast;
 use shelbi_app::ReviewRole;
 use shelbi_state::IssueFile;
 use shelbi_term::Size;
 
 use crate::workspace_panel::{render_full, WorkspacePanel, WsEffect, WsStatus};
 
+use super::clipboard::OuterClipboard;
 use super::diff_view::{DiffOpener, DiffOut, DiffSetup, DiffView};
 use super::session::{Connector, MainState, SessionManager, SessionRef};
 use super::terminal_view::MouseOutcome;
@@ -376,6 +378,13 @@ impl WorkspaceInterface {
         self.content.pump_output(ring)
     }
 
+    /// Settle what programs in the content view asked of the clipboard.
+    /// `in_front`: the user is in this workspace.
+    pub fn settle_clipboard(&mut self, in_front: bool, outer: &OuterClipboard, toasts: &mut Vec<Toast>) -> bool {
+        let in_front = in_front && self.content_focused() && self.showing_diff().is_none();
+        self.content.settle_clipboard(in_front, outer, toasts)
+    }
+
     /// The content view's current [`MainState`] (test accessor; only the Unix
     /// PTY tests read it).
     #[cfg(all(test, unix))]
@@ -482,6 +491,10 @@ impl WorkspaceInterface {
             if let Some(text) = self.content.live_pane_mut().and_then(|p| p.selection_copy()) {
                 super::copy_to_clipboard(&text);
             }
+            return WorkspaceAction::None;
+        }
+        // Esc turns down a program waiting to read the clipboard.
+        if k.code == KeyCode::Esc && k.modifiers.is_empty() && self.content.deny_clipboard() {
             return WorkspaceAction::None;
         }
         if let Some(p) = self.content.live_pane_mut() {

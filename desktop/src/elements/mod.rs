@@ -34,7 +34,10 @@
 //! Heroicon, or the mark of the program in front of a shell.
 //!
 //! [`clocked_animation`] is gpui's one-shot animation on the executor's clock,
-//! for a motion a test has to stop at an exact point.
+//! for a motion a test has to stop at an exact point. [`looping`] is a
+//! repeating one that draws its window only a few times a second (every
+//! looping animation uses it: gpui's redraws the window at the display's
+//! refresh rate).
 //!
 //! [`spinner`] is the Figma Spinner: the progress ring a running step shows.
 //! [`progress_bar`] is a thin bar, filled to a fraction or sliding while
@@ -56,6 +59,7 @@ pub mod edge_drag;
 pub mod exact_text;
 pub mod fading_text;
 pub mod fitted_label;
+pub mod looping;
 pub mod middle_truncate;
 pub mod option_list;
 pub mod pane_icon;
