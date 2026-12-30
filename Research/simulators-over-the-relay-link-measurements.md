@@ -28,4 +28,15 @@ Killing the SSH client mid-stream ended the relay and the stream. The host ran o
 
 ## Load while measured
 
-The runs above were taken at about 23:10 to 23:20 on 2026-12-29, while mac2 was heavily loaded by other work (load averages around 230 to 330, four simulators running, and a CrownKeep soak test using about 6 cores at least around then). The shaping proxy and both ends ran on that loaded machine, so the delays include scheduling noise and are, if anything, high. To be retaken with no soak running.
+The first runs (the table above) were taken at about 23:10 to 23:20 on 2026-12-29 while mac2 was heavily loaded by other work (load averages around 230 to 330, four simulators, and a CrownKeep soak test at least around then).
+
+Retaken at 01:00 on 2026-12-30 with no soak running (load average about 2, checked before each run), same pacer, same stand-in host, 30 s each:
+
+| Link | Size held | Video delay p50 / p95 | Input round trip p50 / p95 | Other stream p50 / p95 |
+|---|---|---|---|---|
+| unshaped | full | 1 / 1 ms | 1 / 2 ms | 1 / 2 ms |
+| 4 Mbit/s, 40 ms | full; half once, back to full within the run | 26 / 106 ms | 52 / 149 ms | 53 / 153 ms |
+| 2 Mbit/s, 40 ms | half, then quarter | 26 / 62 ms | 52 / 125 ms | 52 / 134 ms |
+| 1 Mbit/s, 80 ms | quarter | 45 / 51 ms | 92 / 260 ms | 92 / 134 ms |
+
+These match the loaded runs closely, so the load didn't distort them much. At 4 Mbit/s a keyframe and the pictures queued behind it can still fill the window once, which steps down to half for a calm spell (15 s) before going back up.
