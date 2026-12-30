@@ -1,0 +1,6 @@
+# The toolchain `desktop/` pins, so the two programs an app bundle carries are
+# built by one compiler. The root workspace keeps its own floor.
+[toolchain]
+channel = "1.99.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

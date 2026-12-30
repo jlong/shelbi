@@ -26,7 +26,10 @@ default-members = ["crates/shelbi-cli"]
 # `desktop` is the gpui desktop app, its OWN Cargo workspace (own Cargo.lock
 # and rust-toolchain.toml): gpui's dependency tree must never move this
 # lockfile or this workspace's Rust floor. See desktop/README.md.
-exclude = ["vendor", "desktop"]
+#
+# `sim` is `shelbi-sim`, the process that runs one simulator: its own workspace
+# for the same reason (gRPC and an async runtime). See sim/README.md.
+exclude = ["vendor", "desktop", "sim"]
 
 [workspace.package]
 version = "0.18.0"

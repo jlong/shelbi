@@ -35,6 +35,10 @@ a Rust workspace plus a Next.js marketing/docs site.
   `Cargo.lock` and `rust-toolchain.toml`); gpui types never leave it. Read
   `desktop/README.md` first; status docs are indexed in
   `desktop/docs/README.md`
+- `sim/`: `shelbi-sim`, the process that runs one simulator (iOS for now). Its
+  **own Cargo workspace** too, so its gRPC and async libraries stay out of the
+  CLI and the hub. The store and the hub's side of it are in `shelbi-state` and
+  `shelbi-orchestrator` (`simulators.rs`). Read `sim/README.md` first
 - `site/`: Next.js marketing and docs site (has its own AGENTS.md)
 - `scripts/`: install script; release scripts in `scripts/release/`
 - `docs/`: release runbooks
@@ -55,6 +59,10 @@ a Rust workspace plus a Next.js marketing/docs site.
   desktop uses (`shelbi-app`, `shelbi-term`, `shelbi-client`, `shelbi-state`,
   ...) runs both sets, and must not move the root `Cargo.lock` (root MSRV is
   Rust 1.88: `cargo check --workspace --locked`).
+- Simulators (from `sim/`, never part of the root `--workspace` commands):
+  `cargo build`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. CI
+  runs them on Linux (`sim-ci.yml`) over pretend devices. Its tests also cover
+  `shelbi_orchestrator::simulators`, so run them after changing that.
 
 ## Tests never touch the real Shelbi home
 

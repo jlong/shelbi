@@ -20,6 +20,7 @@ use shelbi_core::{Column, IssuePr, Machine, MachineKind, NavView, Reachability, 
 use shelbi_palette::{Decoration, DecorationColor};
 use shelbi_state::awareness::{JobPlace, JobStarter};
 use shelbi_state::machine_state::MachineRecord;
+use shelbi_state::simulators::{SimState, Simulator};
 use shelbi_state::tailnet::Offline;
 use shelbi_state::{
     ErrorLogEntry, IssueFile, IssueHome, TrackerOwner, WorkspaceState, WorkspaceStatus,
@@ -117,6 +118,15 @@ pub struct SidebarModel {
     /// send them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub running_jobs: Vec<RunningJob>,
+    /// The simulators Shelbi runs on this machine for the project, oldest
+    /// first, each with what started it, by the same rules as a job: a client
+    /// shows each as a pill on the pane it belongs to, after its jobs
+    /// ([`crate::panes::pages::Page::sims`], [`crate::panes::pages::pane_sims`]).
+    /// One being stopped is left out. Read with the rest of the sidebar
+    /// ([`crate::jobs::running_sims`]); empty from a far machine too old to
+    /// send them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_sims: Vec<RunningSim>,
     /// The project's pending review bumps (`bump-queued-review`): a queued
     /// issue waiting for a review workspace's agent to finish its turn before
     /// it swaps in, or a bump that failed. Each shows on its issue's Queued
@@ -151,6 +161,66 @@ impl RunningJob {
             label: crate::jobs::one_line(&job.display_label()),
             started_by: job.started_by.clone(),
             started_in: job.started_in.clone(),
+        }
+    }
+}
+
+/// A simulator Shelbi runs, as the pill of the pane it belongs to shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningSim {
+    /// The store id (`s3`), which its pane shows it by.
+    pub id: String,
+    /// The project's machine it runs on, by its name in the project, when
+    /// that isn't the hub (`sim-relay`): the hub heard of it from that
+    /// machine's relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The device's name: `iPhone 17`.
+    pub device: String,
+    /// Its system: `iOS 26.3`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os: String,
+    /// Starting, running, or failed and why.
+    pub state: SimState,
+    /// The worker that started it: its workspace, and the task it served then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<JobStarter>,
+    /// Where one no worker started comes from, or the pane it was opened
+    /// from: the orchestrator or a split pane. With neither, it is nobody's
+    /// and no pane shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_in: Option<JobPlace>,
+}
+
+impl RunningSim {
+    /// `sim`, on the hub's machine.
+    pub fn from_sim(sim: &Simulator) -> Self {
+        Self::on(None, sim)
+    }
+
+    /// `sim`, on `machine` (`None`: the hub's).
+    pub fn on(machine: Option<&str>, sim: &Simulator) -> Self {
+        RunningSim {
+            id: sim.id.clone(),
+            machine: machine.map(str::to_string),
+            device: sim.device.name.clone(),
+            os: sim.device.os.clone(),
+            state: sim.state.clone(),
+            started_by: sim.started_by.clone(),
+            started_in: sim.started_in.clone(),
+        }
+    }
+
+    /// What its pane and menus go by ([`crate::sim_remote::key`]).
+    pub fn key(&self) -> String {
+        crate::sim_remote::key(self.machine.as_deref(), &self.id)
+    }
+
+    /// Why it failed, once it has.
+    pub fn failed(&self) -> Option<&str> {
+        match &self.state {
+            SimState::Failed { reason } => Some(reason),
+            SimState::Starting | SimState::Running => None,
         }
     }
 }
@@ -886,6 +956,7 @@ impl SidebarModel {
             orchestrator_status: None,
             active_jobs: 0,
             running_jobs: Vec::new(),
+            running_sims: Vec::new(),
             review_bumps: Vec::new(),
         }
     }
@@ -1125,6 +1196,7 @@ impl SidebarModel {
             orchestrator_status: None,
             active_jobs: 0,
             running_jobs: Vec::new(),
+            running_sims: Vec::new(),
             review_bumps: Vec::new(),
         }
     }

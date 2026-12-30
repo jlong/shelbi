@@ -23,6 +23,7 @@ pub mod issue;
 mod issue_editor;
 pub mod issue_store;
 pub mod job;
+pub mod sim;
 mod linear_health;
 pub mod machine;
 pub mod message;

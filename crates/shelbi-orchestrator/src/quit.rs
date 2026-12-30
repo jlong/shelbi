@@ -39,6 +39,8 @@
 //!    what's live. All of it finishes before any session ends.
 //! 5. **End the sessions.** Best-effort kill of the matching session processes
 //!    on the local hub and the snapshotted remote machines, all at once.
+//! 6. **End the simulators** ([`crate::simulators`]) those sessions, or the
+//!    user, started.
 //!
 //! Every wait is bounded and every step is timed: each one is reported as it
 //! starts and finishes ([`Report`], which the daemon streams to the client that
@@ -443,6 +445,17 @@ fn end_sessions(
     ended
 }
 
+/// Tell a quit's simulators to end, as one step when there are any. The quit
+/// doesn't wait for the devices to shut down: each one's own process sees to
+/// that, and outlives the hub.
+fn stop_simulators_step(report: Report, stop: impl FnOnce() -> Vec<String>) {
+    let n = stop().len();
+    if n > 0 {
+        let label = format!("stopping {n} {}", if n == 1 { "simulator" } else { "simulators" });
+        Timed::start(report, "simulators", label.clone()).done(label, None);
+    }
+}
+
 /// Wait for the quitting projects' cancelled jobs, as one step.
 fn drain_step(phases: &[crate::cancel::QuitPhase], report: Report, poll_grace: Duration) -> bool {
     let step = Timed::start(report, "jobs", "stopping background jobs");
@@ -587,6 +600,13 @@ fn quit_project_inner(
         remote_until,
     );
 
+    // 6. Its simulators, after the sessions that could have started another.
+    stop_simulators_step(report, || {
+        let mut stopped = crate::simulators::stop_project(project);
+        stopped.extend(crate::sim_far::stop_project(project));
+        stopped
+    });
+
     QuitProjectOutcome { ended, drained }
 }
 
@@ -654,6 +674,13 @@ fn quit_shelbi_inner(
 
     // 5. End the sessions.
     let ended = end_sessions(sessions, |_| true, &remote, report, remote_until);
+
+    // 6. Every simulator, after the sessions that could have started another.
+    stop_simulators_step(report, || {
+        let mut stopped = crate::simulators::stop_all();
+        stopped.extend(crate::sim_far::stop_all());
+        stopped
+    });
 
     QuitShelbiOutcome {
         closed: open,
@@ -1482,6 +1509,67 @@ mod tests {
         assert!(line.contains(" daemon quit-timing reason=quit-project:timed,total="), "{line}");
         assert!(line.contains(",handoff="), "{line}");
         assert!(line.contains("remote:devbox=") && line.ends_with("ms:gave-up"), "{line}");
+        drop(home);
+    }
+
+    /// Give the store a simulator per project, none with a host.
+    #[cfg(unix)]
+    fn give_simulators(projects: &[&str]) {
+        use shelbi_state::simulators::{update_simulators, SimDevice, SimPlatform, SimState, Simulator};
+        update_simulators(|store| {
+            for (n, project) in projects.iter().enumerate() {
+                store.simulators.push(Simulator {
+                    id: format!("s{}", n + 1),
+                    project: project.to_string(),
+                    machine: "local".into(),
+                    platform: SimPlatform::Ios,
+                    device: SimDevice { udid: format!("device-{n}"), name: "iPhone 17".into(), ..Default::default() },
+                    made: None,
+                    boot: None,
+                    state: SimState::Running,
+                    stopping: false,
+                    started_by: None,
+                    started_in: None,
+                    in_review: false,
+                    started_at: chrono::Utc::now(),
+                    launched_at: chrono::Utc::now(),
+                    relaunches: 0,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_stops_its_own_simulators_and_says_so() {
+        let stopping = || -> Vec<bool> {
+            shelbi_state::simulators::read_simulators().unwrap().simulators.iter().map(|s| s.stopping).collect()
+        };
+        let labels = |steps: &Mutex<Vec<Step>>| -> Vec<String> {
+            let steps = steps.lock().unwrap();
+            steps.iter().filter(|s| s.id == "simulators").map(|s| s.label.clone()).collect()
+        };
+        let sessions = || -> SharedSessions { Arc::new(FakeSessions::new(&[])) };
+        let home = Home::new("qp-sims", &["alpha", "beta"]);
+        // Stands in for `shelbi-sim`, which has devices to see to.
+        std::env::set_var(crate::simulators::PROGRAM_ENV, "/usr/bin/true");
+
+        let (steps, report) = recorder();
+        quit_project_inner("alpha", &sessions(), &report, Bounds::default(), |_| {});
+        assert!(labels(&steps).is_empty(), "nothing to say with none running");
+
+        give_simulators(&["alpha", "beta", "beta"]);
+        quit_project_inner("alpha", &sessions(), &report, Bounds::default(), |_| {});
+        assert_eq!(stopping(), [true, false, false]);
+        assert_eq!(labels(&steps), ["stopping 1 simulator"; 2], "started, then done");
+
+        let (steps, report) = recorder();
+        quit_shelbi_inner(&sessions(), &report, Bounds::default(), |_, _| {});
+        assert_eq!(stopping(), [true, true, true]);
+        assert_eq!(labels(&steps), ["stopping 3 simulators"; 2]);
+        std::env::remove_var(crate::simulators::PROGRAM_ENV);
         drop(home);
     }
 }

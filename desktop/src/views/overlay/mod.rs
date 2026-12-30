@@ -69,6 +69,12 @@ pub enum OverlayEvent {
     /// The load menu's pick (or its Esc, a Shell): close, then load the
     /// pane the menu was opened for with it.
     LoadPane(shelbi_app::panes::LaunchKind),
+    /// Simulator › (the load menu's) or Simulators…' Open in Pane.
+    OpenSimulator(shelbi_app::panes::sim_menu::SimChoice),
+    /// Simulators…' Stop.
+    StopSimulator(shelbi_app::sim_remote::SimRef),
+    /// A simulator pane's Text Size….
+    SimTextSize { id: String, size: shelbi_proto::sim::SimTextSize },
 }
 
 /// The open overlay and its state.
@@ -294,6 +300,9 @@ pub(crate) fn palette_event(step: PaletteStep) -> OverlayEvent {
         // Only the panes open a menu (the load menu after a split): the
         // window loads the pane it was opened for.
         PaletteStep::Pick(MenuAction::LoadPane(kind)) => OverlayEvent::LoadPane(kind),
+        PaletteStep::Pick(MenuAction::OpenSimulator(choice)) => OverlayEvent::OpenSimulator(choice),
+        PaletteStep::Pick(MenuAction::StopSimulator(id)) => OverlayEvent::StopSimulator(id),
+        PaletteStep::Pick(MenuAction::SimTextSize { id, size }) => OverlayEvent::SimTextSize { id, size },
     }
 }
 

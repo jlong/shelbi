@@ -372,7 +372,16 @@ heroicons! {
     /// The drawing `ARROW_RIGHT_BUTTON` widens; the Add Project wizard's
     /// workflow cards draw it at 12pt between statuses.
     ARROW_RIGHT = "arrow-right";
+    /// A simulator pane's Rotate.
     ARROW_PATH = "arrow-path";
+    /// A simulator pane's header, and Simulator › in the load menu.
+    DEVICE_PHONE_MOBILE = "device-phone-mobile";
+    /// A simulator pane's Home.
+    HOME = "home";
+    /// A simulator pane's Take Screenshot.
+    CAMERA = "camera";
+    /// A simulator pane's Stop.
+    STOP = "stop";
     ARROW_UTURN_LEFT = "arrow-uturn-left";
     ARROW_TOP_RIGHT_ON_SQUARE = "arrow-top-right-on-square";
     /// The drawing `ARROW_UP_RIGHT_BUTTON` widens; no view draws it at 20pt.

@@ -35,6 +35,11 @@ use crate::views::session_view::SessionConnector;
 #[path = "app_pane_page_tests.rs"]
 mod pages;
 
+/// Simulator panes (`sim-pane`).
+#[cfg(unix)]
+#[path = "app_sim_pane_tests.rs"]
+mod sims;
+
 /// The card sliding to the focused region (`pane-focus-slide`).
 #[path = "app_card_slide_tests.rs"]
 mod card_slide;

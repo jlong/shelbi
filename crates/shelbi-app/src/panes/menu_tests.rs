@@ -32,7 +32,7 @@ fn dir() -> PathBuf {
 fn the_load_menu_names_the_resolved_editor() {
     let (mut env, _bin) = env_with(&["claude", "nvim"], true);
     env.editor_env = Some("nvim".into());
-    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home));
+    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home), None);
     assert_eq!(menu.title, "New pane");
     assert_eq!(menu.context.as_deref(), Some("~/src/api"));
     let top: Vec<(&str, Option<&str>, bool)> =
@@ -49,13 +49,13 @@ fn the_load_menu_names_the_resolved_editor() {
 
     // Nothing set: Vim, and the row says it's the default.
     env.editor_env = None;
-    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home));
+    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home), None);
     assert_eq!(menu.rows[1].detail.as_deref(), Some("Vim (default)"));
 
     // An app can't run in a pane: the row names both.
     env.editor_setting = Some(ToolChoice::app("/Applications/Zed.app"));
     env.editor_env = Some("hx".into());
-    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home));
+    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home), None);
     assert_eq!(menu.rows[1].detail.as_deref(), Some("Helix (Zed opens in its own window)"));
     // A missing editor isn't dimmed here: the pane offers a shell instead.
     assert_eq!(menu.rows[1].disabled, None);
@@ -64,7 +64,7 @@ fn the_load_menu_names_the_resolved_editor() {
 #[test]
 fn the_runner_menu_lists_every_cli_then_the_projects_own_and_dims_the_missing() {
     let (env, _bin) = env_with(&["claude", "aider"], true);
-    let mut p = Palette::for_menu(load_menu(&menu_facts(&env), &dir(), Some(&env.home)));
+    let mut p = Palette::for_menu(load_menu(&menu_facts(&env), &dir(), Some(&env.home), None));
     press(&mut p, Key::Down);
     press(&mut p, Key::Down);
     assert_eq!(press(&mut p, Key::Right), PaletteStep::Continue, "→ opens Runner");
@@ -103,7 +103,7 @@ fn the_runner_menu_lists_every_cli_then_the_projects_own_and_dims_the_missing() 
 #[test]
 fn the_agent_menu_leaves_out_the_orchestrator_and_names_each_runner() {
     let (env, _bin) = env_with(&["claude"], true);
-    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home));
+    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home), None);
     let MenuTarget::Submenu(agents) = &menu.rows[3].target else {
         panic!("Agent opens a submenu");
     };
@@ -130,7 +130,7 @@ fn a_far_machine_without_the_shell_fact_still_builds_the_menu() {
     json.as_object_mut().unwrap().remove("shell");
     let facts: MenuFacts = serde_json::from_value(json).unwrap();
     assert_eq!(facts.shell, None);
-    let menu = load_menu(&facts, &dir(), None);
+    let menu = load_menu(&facts, &dir(), None, None);
     assert_eq!((menu.rows[0].label.as_str(), menu.rows[0].detail.as_deref()), ("Shell", None));
     assert_eq!(menu.context.as_deref(), Some("/Users/me/src/api"), "no home: the path as is");
 }
@@ -138,7 +138,7 @@ fn a_far_machine_without_the_shell_fact_still_builds_the_menu() {
 #[test]
 fn a_tab_with_no_project_dims_the_agent_row() {
     let (env, _bin) = env_with(&["claude"], false);
-    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home));
+    let menu = load_menu(&menu_facts(&env), &dir(), Some(&env.home), None);
     let agent = &menu.rows[3];
     assert_eq!(agent.detail.as_deref(), Some("open a project tab to use its agents"));
     let mut p = Palette::for_menu(menu);
@@ -155,7 +155,7 @@ fn a_tab_with_no_project_dims_the_agent_row() {
 #[test]
 fn typing_filters_within_a_submenu() {
     let (env, _bin) = env_with(&["claude", "codex", "opencode"], true);
-    let mut p = Palette::for_menu(load_menu(&menu_facts(&env), &dir(), Some(&env.home)));
+    let mut p = Palette::for_menu(load_menu(&menu_facts(&env), &dir(), Some(&env.home), None));
     // At the top, typing filters the top level.
     for c in "run".chars() {
         press(&mut p, Key::Char(c));
@@ -187,7 +187,7 @@ fn typing_filters_within_a_submenu() {
 
     // Backspace edits the query; on an empty one it goes back a level,
     // where the level's own query is as it was left.
-    let mut p = Palette::for_menu(load_menu(&menu_facts(&env), &dir(), Some(&env.home)));
+    let mut p = Palette::for_menu(load_menu(&menu_facts(&env), &dir(), Some(&env.home), None));
     press(&mut p, Key::Char('r'));
     press(&mut p, Key::Tab);
     assert_eq!(p.menu_depth(), 2, "Tab opens the submenu too");

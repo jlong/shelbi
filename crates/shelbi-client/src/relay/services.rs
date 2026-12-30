@@ -44,6 +44,10 @@
 //!   config and spawning it here), probes one, or reads the load menu. The
 //!   payloads are opaque here (`shelbi_app::panes::remote`).
 //!
+//! - **`simulator`** (relay protocol v4): this machine's simulators
+//!   ([`super::sims`]), or another of the project's machines', through its
+//!   own relay.
+//!
 //! None of them starts the far daemon: `control` and `changes` connect to its
 //! sockets and fail the open with [`RelayFrame::OpenError`] when it is not
 //! running.
@@ -216,6 +220,12 @@ pub(crate) enum Link {
     Query(Sender<Vec<u8>>),
     /// The `drop` worker's inbox.
     Drop(Sender<Vec<u8>>),
+    /// A simulator's host, paced ([`super::sims`]): the pacer's inbox for
+    /// what the client sends, and what closes the host's socket.
+    Sim {
+        inbox: Sender<Vec<u8>>,
+        shutdown: ShutdownHandle,
+    },
     /// A `session` stream, or a `drop` for another machine: the write half of
     /// the transport the [`SessionOpener`] or [`DropRouter`] gave (bytes go
     /// straight in, as for [`Link::Session`]), and what closes it.
@@ -238,7 +248,7 @@ impl Link {
             Link::Control(link) => link.accept(stream, bytes, out),
             // One way: the client never writes to hub.sock.
             Link::Changes(_) => Ok(()),
-            Link::Query(inbox) | Link::Drop(inbox) => inbox
+            Link::Query(inbox) | Link::Drop(inbox) | Link::Sim { inbox, .. } => inbox
                 .send(bytes.to_vec())
                 .map_err(|_| io::Error::other("worker stopped")),
         }
@@ -253,7 +263,7 @@ impl Link {
             Link::Control(link) => {
                 let _ = link.sock.shutdown(std::net::Shutdown::Both);
             }
-            Link::Bridge { shutdown, .. } => shutdown(),
+            Link::Bridge { shutdown, .. } | Link::Sim { shutdown, .. } => shutdown(),
             Link::Query(_) | Link::Drop(_) => {}
         }
     }
@@ -318,6 +328,10 @@ pub(crate) fn open(
             return;
         }
         RelayService::Pane { project } => open_pane(stream, project, services, out, links),
+        RelayService::Simulator { project, machine, attach } => {
+            super::sims::open(stream, project, machine, attach, services.simulator.clone(), out, links);
+            return;
+        }
         RelayService::Unknown => Err(shelbi_proto::UNKNOWN_SERVICE.to_string()),
     };
     match opened {
@@ -469,7 +483,7 @@ fn open_drop(
 /// Register `halves`, the far end of `stream`, as its [`Link::Bridge`], answer
 /// `Opened`, and forward what comes from it down until either side closes.
 /// Runs on the stream's worker thread.
-fn bridge(stream: u32, halves: TransportHalves, peel: Peel, out: SharedOut, links: Links) {
+pub(super) fn bridge(stream: u32, halves: TransportHalves, peel: Peel, out: SharedOut, links: Links) {
     let (read, write, shutdown) = halves;
     links.lock().unwrap().insert(stream, Link::Bridge { write, shutdown });
     if send_out(&out, &RelayFrame::Opened { stream }).is_err() {
@@ -572,7 +586,7 @@ fn open_pane(
 /// Register `stream` as a request/response stream answered by `handler` on
 /// a worker thread of its own: each framed request in, its framed replies
 /// out, in order.
-fn serve_requests(stream: u32, handler: QueryHandler, out: &SharedOut, links: &Links) {
+pub(super) fn serve_requests(stream: u32, handler: QueryHandler, out: &SharedOut, links: &Links) {
     let (inbox, requests) = channel::<Vec<u8>>();
     let out = out.clone();
     let worker_links = links.clone();

@@ -268,6 +268,7 @@ impl ShelbiWindow {
             || self.switcher.is_open()
             || self.switcher_focus.is_focused(window)
             || self.image_menu.is_some()
+            || self.sim_pill_menu.is_some()
             || self.rename_has_keys(window, cx)
         {
             return Keys::Elsewhere;

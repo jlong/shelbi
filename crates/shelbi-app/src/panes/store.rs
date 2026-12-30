@@ -44,7 +44,7 @@ use serde_json::{Map, Value};
 
 use super::layout::{Layout, LayoutError, Node, TabKind};
 use super::pages::Page;
-use super::{LaunchKind, PaneContent, PaneId, PaneLaunch, RunnerKey, WorkspaceShell};
+use super::{LaunchKind, PaneContent, PaneId, PaneLaunch, RunnerKey, SimPane, WorkspaceShell};
 use crate::source::ProjectKey;
 
 /// The format version this build writes and reads.
@@ -99,7 +99,18 @@ pub struct SavedLayout {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedPane {
     Main,
-    Choosing { dir: PathBuf },
+    /// A pane still choosing, or, with `simulator`, a simulator pane.
+    ///
+    /// A simulator pane is saved under this kind, not one of its own, so an
+    /// older Shelbi keeps the page's layout: it can't read a kind it doesn't
+    /// know, which costs it the whole page, but it reads this one and passes
+    /// over the field it doesn't know. It shows a pane still choosing in its
+    /// place, in the folder the simulator was split from.
+    Choosing {
+        dir: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        simulator: Option<SavedSimulator>,
+    },
     Shell { dir: PathBuf },
     Editor { dir: PathBuf },
     Runner { dir: PathBuf, runner: RunnerKey },
@@ -114,11 +125,31 @@ pub enum SavedPane {
     },
 }
 
+/// A simulator pane's own fields ([`SavedPane::Choosing`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSimulator {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub device: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os: String,
+}
+
 impl From<&PaneContent> for SavedPane {
     fn from(content: &PaneContent) -> Self {
         match content {
             PaneContent::Main => SavedPane::Main,
-            PaneContent::Choosing { dir } => SavedPane::Choosing { dir: dir.clone() },
+            PaneContent::Choosing { dir } => SavedPane::Choosing { dir: dir.clone(), simulator: None },
+            PaneContent::Simulator(SimPane { id, machine, device, os, dir }) => SavedPane::Choosing {
+                dir: dir.clone(),
+                simulator: Some(SavedSimulator {
+                    id: id.clone(),
+                    machine: machine.clone(),
+                    device: device.clone(),
+                    os: os.clone(),
+                }),
+            },
             PaneContent::Session(PaneLaunch { kind, dir }) => {
                 let dir = dir.clone();
                 match kind {
@@ -147,7 +178,10 @@ impl From<SavedPane> for PaneContent {
         let session = |kind, dir| PaneContent::Session(PaneLaunch { kind, dir });
         match saved {
             SavedPane::Main => PaneContent::Main,
-            SavedPane::Choosing { dir } => PaneContent::Choosing { dir },
+            SavedPane::Choosing { dir, simulator: None } => PaneContent::Choosing { dir },
+            SavedPane::Choosing { dir, simulator: Some(SavedSimulator { id, machine, device, os }) } => {
+                PaneContent::Simulator(SimPane { id, machine, device, os, dir })
+            }
             SavedPane::Shell { dir } => session(LaunchKind::Shell, dir),
             SavedPane::Editor { dir } => session(LaunchKind::Editor, dir),
             SavedPane::Runner { dir, runner } => session(LaunchKind::Runner(runner), dir),
@@ -455,6 +489,7 @@ impl SaveDebounce {
 mod tests {
     use super::*;
     use crate::panes::layout::tests::four_panes;
+    use crate::panes::layout::LoadRefused;
     use crate::panes::layout::SplitDir;
     use crate::panes::{Metrics, Rect};
     use shelbi_core::RunnerKind;
@@ -492,6 +527,7 @@ mod tests {
         fn kind_name(&self) -> &'static str {
             match self {
                 SavedPane::Main => "main",
+                SavedPane::Choosing { simulator: Some(_), .. } => "simulator",
                 SavedPane::Choosing { .. } => "choosing",
                 SavedPane::Shell { .. } => "shell",
                 SavedPane::Editor { .. } => "editor",
@@ -544,6 +580,57 @@ mod tests {
 
         // A shell tab's layout restores only as a shell tab.
         assert!(saved.restore(TabKind::Shell).is_err());
+    }
+
+    /// What a Shelbi from before simulator panes reads a pane as: its
+    /// `SavedPane`, copied as it was.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum OlderPane {
+        Main,
+        Choosing { dir: PathBuf },
+        Shell { dir: PathBuf },
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct OlderLayout {
+        root: Node,
+        panes: BTreeMap<PaneId, OlderPane>,
+        focused: PaneId,
+    }
+
+    #[test]
+    fn a_simulator_pane_comes_back_and_an_older_shelbi_keeps_its_page() {
+        let mut layout = Layout::project();
+        let area = Rect::new(0, 0, 400, 120);
+        let shell = layout.split(SplitDir::Right, "/src/api".into(), area, &Metrics::cells()).unwrap();
+        layout.load(&shell, PaneLaunch { kind: LaunchKind::Shell, dir: "/src/api".into() }).unwrap();
+        let sim_id = layout.split(SplitDir::Down, "/src/web".into(), area, &Metrics::cells()).unwrap();
+        let sim = SimPane { id: "s3".into(), machine: None, device: "iPhone 17".into(), os: "iOS 26.3".into(), dir: "/src/web".into() };
+        layout.show_simulator(&sim_id, sim.clone()).unwrap();
+        assert!(layout.pane(&sim_id).unwrap().is_simulator());
+
+        let json = serde_json::to_string(&layout.save()).unwrap();
+        let pane = r#"{"kind":"choosing","dir":"/src/web","simulator":{"id":"s3","device":"iPhone 17","os":"iOS 26.3"}}"#;
+        assert!(json.contains(pane), "{json}");
+        let back = serde_json::from_str::<SavedLayout>(&json).unwrap().restore(TabKind::Project).unwrap();
+        assert_eq!(back.pane(&sim_id), Some(&PaneContent::Simulator(sim)));
+        assert_eq!(back.save(), layout.save());
+
+        // An older Shelbi reads the same page, all of it, with a pane still
+        // choosing where the simulator was.
+        let older: OlderLayout = serde_json::from_str(&json).unwrap();
+        assert_eq!(&older.root, layout.root());
+        assert_eq!(&older.focused, layout.focused());
+        assert_eq!(older.panes[&sim_id], OlderPane::Choosing { dir: "/src/web".into() });
+        assert_eq!(older.panes[&shell], OlderPane::Shell { dir: "/src/api".into() });
+        assert_eq!(older.panes.len(), 3);
+
+        // Only a pane choosing or showing a simulator takes one.
+        let other = SimPane { id: "s4".into(), machine: Some("mac2".into()), device: "iPad".into(), os: String::new(), dir: "/".into() };
+        assert_eq!(layout.show_simulator(&shell, other.clone()), Err(LoadRefused::NotChoosing));
+        layout.show_simulator(&sim_id, other.clone()).unwrap();
+        assert_eq!(layout.pane(&sim_id), Some(&PaneContent::Simulator(other)));
     }
 
     #[test]

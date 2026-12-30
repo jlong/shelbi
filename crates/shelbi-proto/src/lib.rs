@@ -12,6 +12,9 @@
 //! sessions, and connecting live in [`shelbi-client`]; everything about
 //! *rendering* a session lives in [`shelbi-term`].
 //!
+//! [`sim`] is a protocol of its own, between a client and the process that runs
+//! one simulator.
+//!
 //! ## Compatibility policy
 //!
 //! A session keeps the binary it started with, so newer clients, relays, and
@@ -46,6 +49,7 @@ pub mod ext;
 pub mod frame;
 pub mod message;
 pub mod relay;
+pub mod sim;
 
 pub use clipboard::{
     ClipboardCancel, ClipboardOp, ClipboardOutcome, ClipboardReply, ClipboardRequest, ClipboardText, Osc52Refusal,
@@ -59,7 +63,7 @@ pub use ext::{
 pub use frame::{frame_boundary, Frame, FrameType, MAX_FRAME_LEN};
 pub use relay::{
     RelayFrame, RelayService, RelaySession, RelayType, SessionOpenError, SessionTarget, RELAY_PROTOCOL_VERSION,
-    RELAY_PANES_VERSION, RELAY_SERVICES_VERSION, UNKNOWN_SERVICE,
+    RELAY_PANES_VERSION, RELAY_SERVICES_VERSION, RELAY_SIMULATORS_VERSION, UNKNOWN_SERVICE,
 };
 pub use message::{
     Attach, ClientColors, Exited, Hello, Input, Kill, Output, Resize, Rgb, Snapshot, SnapshotData,

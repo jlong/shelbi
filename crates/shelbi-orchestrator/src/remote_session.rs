@@ -1236,6 +1236,27 @@ pub(crate) fn found(host: &Host, name: &str) -> std::result::Result<Option<bool>
     Ok(sessions.iter().filter(|s| s.name == name).map(|s| s.alive).max())
 }
 
+/// A `simulator` stream to `host`'s relay (`crate::sim_far`): `Ok(Err)` is the
+/// relay's own refusal, for the caller to say (a far Shelbi too old, a
+/// simulator that isn't there); `Err` a machine that can't be reached. For
+/// `person` it tries the machine rather than take the background polls' last
+/// failure.
+pub(crate) fn open_simulator(
+    host: &Host,
+    service: shelbi_proto::RelayService,
+    person: bool,
+) -> std::result::Result<std::result::Result<shelbi_client::RelayStream, ClientError>, String> {
+    let asker = if person { Asker::person() } else { Asker::Poll };
+    match with_channel_for(host, &relay_bin_for_host(host), asker, |ch| ch.open_service(service.clone())) {
+        Ok(stream) => Ok(Ok(stream)),
+        Err(OpError::Client(e)) => Ok(Err(e)),
+        Err(e) => Err(match unreachable(host, e) {
+            RemoteAttachError::Unreachable(why) | RemoteAttachError::Failed(why) => why,
+            RemoteAttachError::NoSession { .. } => format!("{} isn't answering", host_label(host)),
+        }),
+    }
+}
+
 /// Ask `host`'s own relay about one of `project`'s panes there
 /// (`shelbi_app::panes::remote`). [`RemoteAttachError::Failed`] from a relay
 /// that can't be asked. For a person, as [`found`] is.

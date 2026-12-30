@@ -40,6 +40,11 @@
 //! doesn't ask it: it answers [`ClientError::RelayPanesUnsupported`], so the
 //! client can say the far Shelbi is too old to open panes.
 //!
+//! **Simulators (relay protocol v4).** The `simulator` service ([`sims`])
+//! lists, starts and stops the far machine's simulators, and carries one's
+//! picture down and its touches up, paced to what the link takes. An older
+//! relay is never sent it ([`ClientError::RelaySimulatorsUnsupported`]).
+//!
 //! **Drops.** The `drop` service ([`drops`]) saves files for a session. It came
 //! without a new version: an older relay refuses it as unknown
 //! ([`shelbi_proto::UNKNOWN_SERVICE`]).
@@ -70,8 +75,10 @@ use shelbi_proto::{
 pub mod drop_cleanup;
 pub mod drops;
 pub mod services;
+pub mod sims;
 
 pub use services::{control_refusal, DropRouter, PaneHandler, QueryHandler, SessionOpener};
+pub use sims::{SimHandler, SimHost, SimRouter, SimServices};
 
 use crate::error::ClientError;
 use crate::transport::{Transport, TransportHalves};
@@ -432,14 +439,20 @@ impl RelayChannel {
     /// `OpenService` frame, so it is never sent one and this returns
     /// [`ClientError::RelayServicesUnsupported`] instead. A pane service or
     /// target on a relay older than [`shelbi_proto::RELAY_PANES_VERSION`] is
-    /// [`ClientError::RelayPanesUnsupported`], also without asking.
+    /// [`ClientError::RelayPanesUnsupported`], also without asking, and the
+    /// `simulator` service on one older than
+    /// [`shelbi_proto::RELAY_SIMULATORS_VERSION`]
+    /// [`ClientError::RelaySimulatorsUnsupported`].
     pub fn open_service(&self, service: RelayService) -> Result<RelayStream, ClientError> {
         let version = self.peer_version(PEER_HELLO_DEADLINE)?;
         if version < RELAY_SERVICES_VERSION {
             return Err(ClientError::RelayServicesUnsupported { version });
         }
         if version < service.min_version() {
-            return Err(ClientError::RelayPanesUnsupported { version });
+            return Err(match service {
+                RelayService::Simulator { .. } => ClientError::RelaySimulatorsUnsupported { version },
+                _ => ClientError::RelayPanesUnsupported { version },
+            });
         }
         // A `session` stream carries session frames, so an overflow drops to a
         // replay like an `Open`ed one; any other service has no replay.
@@ -678,6 +691,25 @@ impl QueryStream {
     pub fn call(&mut self, payload: &[u8]) -> Result<Vec<u8>, ClientError> {
         self.send(payload)?;
         self.recv()
+    }
+
+    /// [`call`](Self::call), waiting at most `limit` for the answer (over a
+    /// relay, at least its answer deadline: there is a network in between).
+    /// [`ClientError::NoReply`] when it runs past that: the stream is done for
+    /// then, since a late answer would be taken for the next one's.
+    pub fn call_within(&mut self, payload: &[u8], limit: Duration) -> Result<Vec<u8>, ClientError> {
+        self.reader.set_read_timeout(Some(limit))?;
+        self.send(payload)?;
+        let answer = self.recv().map_err(|e| match e {
+            ClientError::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                ClientError::NoReply(limit)
+            }
+            other => other,
+        });
+        if answer.is_ok() {
+            self.reader.set_read_timeout(None)?;
+        }
+        answer
     }
 
     /// Send one request payload without waiting: read its replies with
@@ -942,6 +974,10 @@ pub struct RelayServices {
     /// reads the load menu of split panes on this machine. The far CLI
     /// injects one backed by `shelbi_app::panes::remote`. `None`: no `pane`.
     pub pane: Option<PaneHandler>,
+    /// Answers the `simulator` service (relay protocol v4): this machine's
+    /// simulators, and the way to another machine's. The far CLI injects one
+    /// backed by `shelbi_orchestrator::sim_far`. `None`: no `simulator`.
+    pub simulator: Option<SimServices>,
 }
 
 impl std::fmt::Debug for RelayServices {
@@ -955,6 +991,7 @@ impl std::fmt::Debug for RelayServices {
             .field("drop", &self.drop.is_some())
             .field("session", &self.session.is_some())
             .field("pane", &self.pane.is_some())
+            .field("simulator", &self.simulator.is_some())
             .finish()
     }
 }
@@ -1280,6 +1317,7 @@ mod tests {
             ClientError::Relay("no such session".into()),
             ClientError::RelayServicesUnsupported { version: 1 },
             ClientError::RelayPanesUnsupported { version: 2 },
+            ClientError::RelaySimulatorsUnsupported { version: 3 },
             wrapped(ClientError::Protocol(ProtoError::FrameTooLarge(1))),
         ] {
             assert!(!link_lost(&e, None), "{e}");

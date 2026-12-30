@@ -99,6 +99,18 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// A frame of a `CVPixelBuffer` decoded elsewhere (a simulator's picture,
+    /// `sim_video`); `None` for null, or a format gpui won't draw.
+    ///
+    /// # Safety
+    /// `buffer` is null or a pixel buffer the caller owns a reference to,
+    /// which this takes over.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn from_pixel_buffer(buffer: *mut std::ffi::c_void) -> Option<Frame> {
+        // SAFETY: as the caller promises.
+        unsafe { imp::Buffer::owned(buffer) }.map(|b| Frame { buffer: Some(b) })
+    }
+
     /// Draw it over `bounds`, its corners rounded to `radius`.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub fn paint(&self, bounds: Bounds<Pixels>, radius: Pixels, window: &mut Window) {
@@ -304,7 +316,7 @@ mod imp {
         ///
         /// # Safety
         /// `buffer` is null or a pixel buffer the caller owns a reference to.
-        unsafe fn owned(buffer: *mut c_void) -> Option<Self> {
+        pub(super) unsafe fn owned(buffer: *mut c_void) -> Option<Self> {
             let buffer = Buffer(NonNull::new(buffer)?);
             // SAFETY: a live pixel buffer.
             (unsafe { CVPixelBufferGetPixelFormatType(buffer.0.as_ptr()) } == FORMAT).then_some(buffer)

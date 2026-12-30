@@ -481,6 +481,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
     } else if id.ends_with(SHARED_PREAMBLE_SURFACE_SUFFIX) {
         sniff_shared_preamble(entry, &text, out);
         sniff_shared_preamble_jobs(entry, &text, out);
+        sniff_shared_preamble_simulators(entry, &text, out);
         sniff_shared_preamble_docs(entry, &text, out);
     } else if id.ends_with(".changelog-template") {
         sniff_changelog_template(entry, &text, out);
@@ -4720,6 +4721,81 @@ fn sniff_shared_preamble_jobs(entry: &InventoryEntry, text: &str, out: &mut Vec<
         "Append the shipped `## Jobs` section: run long commands with `shelbi job run --label \
          <l> --estimate <d> -- <cmd>`, the result arrives as a prompt, read output with `shelbi \
          job log <id>`, and run the command directly where `shelbi` isn't on the PATH.",
+        Location {
+            line: text.lines().count().max(1),
+            column: 1,
+        },
+    ));
+}
+
+/// Heading of the shared preamble's Simulators section (run an app in a
+/// simulator with `shelbi sim` and check it). The sniffer keys on it and the
+/// healer appends the shipped section under it, as for Jobs.
+pub(crate) const PREAMBLE_SIMULATORS_SECTION_HEADING: &str = "## Simulators";
+
+/// The stable code for "the project's shared preamble predates the Simulators
+/// section". An auto-heal: the shipped section is appended, never interleaved.
+pub(crate) const SHARED_PREAMBLE_SIMULATORS_MISSING: &str = "SHARED_PREAMBLE_SIMULATORS_MISSING";
+
+/// What the Simulators section necessarily names. A preamble that mentions it
+/// anywhere already teaches simulators in some form, so it's left alone.
+const PREAMBLE_SIMULATORS_COMMAND_MARKER: &str = "shelbi sim ";
+
+/// The shipped `## Simulators` section (heading and body), read out of the
+/// default shared preamble.
+pub(crate) fn shipped_preamble_simulators_section() -> String {
+    let body = markdown_section(shelbi_state::DEFAULT_SHARED_PREAMBLE, PREAMBLE_SIMULATORS_SECTION_HEADING)
+        .expect("the shipped shared preamble carries a `## Simulators` section");
+    format!("{PREAMBLE_SIMULATORS_SECTION_HEADING}\n{}", body.trim_end())
+}
+
+/// Whether a shared preamble already teaches simulators: the heading line, or
+/// the command anywhere in the file.
+fn has_preamble_simulators(text: &str) -> bool {
+    text.lines().any(|l| l.trim_end() == PREAMBLE_SIMULATORS_SECTION_HEADING)
+        || text.contains(PREAMBLE_SIMULATORS_COMMAND_MARKER)
+}
+
+/// Append the shipped Simulators section to a shared preamble that lacks it,
+/// returning the text unchanged otherwise (and for an empty file). Purely
+/// additive: the original text is a byte prefix of the result.
+pub(crate) fn append_preamble_simulators_section(text: &str) -> String {
+    if text.trim().is_empty() || has_preamble_simulators(text) {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(&shipped_preamble_simulators_section());
+    out.push('\n');
+    out
+}
+
+/// Sniff an existing `agents/_shared/preamble.md` for the Simulators section:
+/// a worker can start a simulator with `shelbi sim`, install and open its app,
+/// look at the screen and touch it, and so check its own work.
+///
+/// An **absence** sniff routed to [`Classification::AutoHeal`], like the Jobs
+/// section: the fix appends a self-contained section at the end and rewrites
+/// nothing the project wrote. A preamble with the heading or the command
+/// anywhere never fires. Idempotent.
+fn sniff_shared_preamble_simulators(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if text.trim().is_empty() || has_preamble_simulators(text) {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::AutoHeal,
+        SHARED_PREAMBLE_SIMULATORS_MISSING,
+        "the shared agent preamble has no `## Simulators` section, so workers don't know they can run \
+         their app in a simulator and check it with `shelbi sim`",
+        "Append the shipped `## Simulators` section: `shelbi sim start \"iPhone 17\"`, `install`, \
+         `launch`, `screenshot`, `tap`, `swipe`, `type`, `button`, `logs` and `stop`, changing only a \
+         simulator the worker started.",
         Location {
             line: text.lines().count().max(1),
             column: 1,
@@ -10441,7 +10517,10 @@ Finalize by moving the card: `shelbi task move <task> --to done`.
         run_for_project("demo");
         let after = std::fs::read_to_string(dir.join("preamble.md")).unwrap();
         assert!(after.starts_with(custom), "{after}");
-        assert_eq!(after, append_preamble_jobs_section(&append_preamble_docs_section(custom)));
+        assert_eq!(
+            after,
+            append_preamble_simulators_section(&append_preamble_jobs_section(&append_preamble_docs_section(custom)))
+        );
         assert!(!after.to_ascii_lowercase().contains("hub safety"), "{after}");
     }
 

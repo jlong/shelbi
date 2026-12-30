@@ -59,4 +59,21 @@ if [[ "$desktop_version" != "$version" ]]; then
   exit 1
 fi
 
-echo "release version $version matches tag $tag (shelbi and shelbi-desktop)"
+# `shelbi-sim` is its own workspace too. The same goes for it.
+sim_manifest="sim/Cargo.toml"
+if [[ ! -f "$sim_manifest" ]]; then
+  echo "release version $version matches tag $tag (shelbi and shelbi-desktop)"
+  exit 0
+fi
+
+sim_version="$(
+  cargo metadata --no-deps --format-version 1 --manifest-path "$sim_manifest" |
+    jq -r '.packages[] | select(.name == "shelbi-sim") | .version'
+)"
+
+if [[ "$sim_version" != "$version" ]]; then
+  echo "sim/Cargo.toml version $sim_version != shelbi version $version" >&2
+  exit 1
+fi
+
+echo "release version $version matches tag $tag (shelbi, shelbi-desktop and shelbi-sim)"
