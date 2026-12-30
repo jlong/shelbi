@@ -152,7 +152,7 @@ Issues are filed once this plan is approved.
 
 ### 1. Simulators without a picture
 
-- [ ] `simulator-panes` (the parent issue): `shelbi-sim`, its store, owners, limits, cleanup
+- [x] `simulator-panes` (the parent issue): `shelbi-sim`, its store, owners, limits, cleanup
 - [x] `sim-cli`: `shelbi sim …` and the worker instructions
 - [x] `sim-setup`: first-use setup and the Settings choices
 
