@@ -531,7 +531,7 @@ impl Render for FloatingGhost {
         let now = Instant::now();
         let ghost = session(cx).filter(|s| s.floats()).map(|s| {
             if s.morph.animating(now) {
-                window.request_animation_frame();
+                crate::frame_trace::request(window, "tab-tearoff");
             }
             let at = float_anchor() - s.hold(now);
             div()
