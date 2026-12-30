@@ -137,11 +137,27 @@ fn works_on_the_hubs_docs(tag: &str, registered: bool, forward: Forward) {
     assert_eq!(old.status.code(), Some(2));
     assert!(text(&old.stderr).contains("Plans/edited.md"), "{}", text(&old.stderr));
 
+    // A picture on this machine goes to the hub whole, up to the largest a
+    // document takes.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(10 * 1024 * 1024, 0xa7);
+    let shot = m.root.join("Needs You.png");
+    std::fs::write(&shot, &png).unwrap();
+    let attached = docs(&m, &["attach", "Plans/the-plan.md", shot.to_str().unwrap(), "--section", "## Goals"]);
+    assert_eq!(ok(&attached), "Attached Plans/images/Needs-You.png to Plans/the-plan.md\n");
+    assert!(on_hub(&m, &["read", "Plans/the-plan.md"]).ends_with("As built\n\n![Needs You](images/Needs-You.png)\n"));
+    let stored = std::fs::read(m.root.join("hub/projects/demo/docs/Plans/images/Needs-You.png")).unwrap();
+    assert!(stored == png, "the image came through changed");
+    let missing = docs(&m, &["attach", "Plans/the-plan.md", "gone.png"]);
+    assert_eq!(missing.status.code(), Some(2), "{}", text(&missing.stderr));
+
     // The hub commits and syncs them.
     let status: serde_json::Value = serde_json::from_str(&ok(&docs(&m, &["sync", "now", "--agent"]))).unwrap();
     assert_eq!(status["state"], "synced", "{status}");
     let origin = m.root.join("origin.git");
     assert!(git(&m, &origin, &["show", "docs/planning:Plans/the-plan.md"]).contains("- [ ] As built"));
+    let size = git(&m, &origin, &["cat-file", "-s", "docs/planning:Plans/images/Needs-You.png"]);
+    assert_eq!(size.trim(), png.len().to_string());
     assert!(ok(&docs(&m, &["log", "Plans/the-plan.md"])).contains("Test"));
 
     // Failures keep their exit codes.
@@ -204,8 +220,11 @@ fn with_the_hub_out_of_reach_every_docs_command_says_so_and_changes_nothing() {
     for registered in [false, true] {
         let m = Machines::new(if registered { "ddown1" } else { "ddown0" }, registered);
         let before = files(&m.root.join("far"));
+        let shot = m.root.join("shot.png");
+        std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
         for args in [
-            &["read", "Plans/plan.md"][..],
+            &["attach", "Plans/plan.md", shot.to_str().unwrap()][..],
+            &["read", "Plans/plan.md"],
             &["search", "plan"],
             &["ls"],
             &["new", "Plans/new.md", "--content", "x"],

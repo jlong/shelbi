@@ -418,7 +418,7 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /// Alt text that can't close the `[…]` it sits in.
-fn escape_alt(alt: &str) -> String {
+pub fn escape_alt(alt: &str) -> String {
     let mut out = String::with_capacity(alt.len());
     for c in alt.chars() {
         if matches!(c, '\\' | '[' | ']') {

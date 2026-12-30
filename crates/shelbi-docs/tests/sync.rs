@@ -12,6 +12,8 @@ use shelbi_docs::sync::pr::{PullRequest, PullRequests};
 use shelbi_docs::sync::renames::Move;
 use shelbi_docs::sync::{Layout, Setup, SetupStep};
 
+#[path = "sync/images.rs"]
+mod images;
 #[path = "sync/names.rs"]
 mod names;
 

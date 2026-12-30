@@ -206,6 +206,7 @@ mod tests {
             "shelbi docs new",
             "shelbi docs write",
             "shelbi docs append",
+            "shelbi docs attach",
             "shelbi docs mv",
             "shelbi docs rm",
             "shelbi docs tasks",
@@ -236,7 +237,8 @@ mod tests {
                 "`../../src/main.rs`",
                 "a shared URL the user approved",
                 "only on your machine",
-                "ask the user to put it",
+                "shelbi docs attach Plans/auth.md board.jpg --alt",
+                "can be public",
                 "`https://` links to outside pages are fine",
             ] {
                 assert!(text.contains(rule), "missing {rule:?} in: {text}");

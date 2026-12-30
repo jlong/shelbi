@@ -707,6 +707,14 @@ fn answer_for(svc: &DocsService, source_kind: DocsSource, project: Option<&str>,
                 Some(h) => compose::prepend_to_section(c, h, &content).map_err(section_error),
             })
             .map(|at| saved(&path, at)),
+        DocsRequest::Attach {
+            path,
+            name,
+            image,
+            alt,
+            section,
+            by,
+        } => attach(svc, &path, (&name, &image.0), &alt, section.as_deref(), source(by)),
         DocsRequest::New {
             path,
             content,
@@ -849,6 +857,25 @@ fn new(
         describe_folder(svc, path, description, by)?;
     }
     Ok(DocsReply::Done)
+}
+
+/// Add an image to a document (see [`DocsRequest::Attach`]).
+fn attach(
+    svc: &DocsService,
+    path: &str,
+    (name, bytes): (&str, &[u8]),
+    alt: &str,
+    section: Option<&str>,
+    by: ChangeSource,
+) -> Result<DocsReply, OpError> {
+    // Whoever sent it checked it too, but may be an agent's own script.
+    let name = shelbi_app::docs_image::stored_name(name, bytes).map_err(OpError::Invalid)?;
+    let mut markdown = String::new();
+    let (saved, image) = svc.attach_image(path, &name, bytes, by, |text, link| {
+        markdown = shelbi_app::docs_image::markdown(alt, link);
+        shelbi_docs::markdown::compose::append_block(text, section, &markdown).map_err(section_error)
+    })?;
+    Ok(DocsReply::Attached { path: saved.path, image, markdown })
 }
 
 fn wire_conflict(c: shelbi_docs::sync::conflicts::Conflict) -> DocsConflict {
@@ -1062,6 +1089,9 @@ pub fn list(root: &Path, under: &str) -> Result<Vec<DocsEntry>, OpError> {
     };
     let mut out = Vec::new();
     for folder in shelbi_docs::fs::tree::build_children(root, Some(root), under).map_err(fail)? {
+        if shelbi_docs::images::is_images_folder(&folder.path) {
+            continue;
+        }
         let documents = shelbi_docs::model::list_documents(&folder.path, root, &folder.name)
             .map(|d| d.len())
             .unwrap_or(0);
@@ -1147,6 +1177,9 @@ fn build_level(root: &Path, under: &str, folder_name: &str) -> Result<Vec<DocsNo
     let fail = |e: shelbi_docs::fs::FsError| OpError::Failed(e.to_string());
     let mut out = Vec::new();
     for folder in shelbi_docs::fs::tree::build_children(root, Some(root), under).map_err(fail)? {
+        if shelbi_docs::images::is_images_folder(&folder.path) {
+            continue;
+        }
         let children = build_level(root, &folder.relative_path, &folder.name)?;
         let icon = shelbi_docs::fs::folder::folder_icon(&root.join(&folder.relative_path));
         out.push(DocsNode {
@@ -1822,6 +1855,64 @@ pub(crate) mod tests {
         };
         let (svc, _) = DocsService::start(spec, Arc::new(NoSink)).unwrap();
         (svc, root, env, fixture)
+    }
+
+    /// An image is checked by the hub too, shown where it was asked for, and
+    /// found by the clients where the link says; its folder isn't listed as one
+    /// of documents.
+    #[test]
+    fn an_image_is_attached_and_shows() {
+        use shelbi_app::changelog::ImageSource;
+        use shelbi_app::diff::image::ImageBytes;
+        use shelbi_app::docs_document::ImageBase;
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+        let _home = crate::test_lock::isolated_home();
+        let (svc, _, _, _fixture) = throwaway_docs();
+        let by = Author::Agent;
+        let ask = |req| answer_with(&svc, DocsSource::Branch, req);
+        let content = "# Auth\n\n## Design\n\nText.\n\n## Notes\n";
+        let write = DocsRequest::Write { path: "Plans/auth.md".into(), content: content.into(), section: None, by, save: SaveKind::Replace };
+        assert_eq!(ask(write), DocsReply::Done);
+        let attach = |path: &str, bytes: &[u8], section: Option<&str>| {
+            ask(DocsRequest::Attach {
+                path: path.into(),
+                name: "../the flow".into(),
+                image: ImageBytes(bytes.to_vec()),
+                alt: "Flow [1]".into(),
+                section: section.map(Into::into),
+                by,
+            })
+        };
+        for (path, bytes, section, kind) in [
+            ("Plans/auth.md", &b"not a picture"[..], None, FailureKind::Invalid),
+            ("Plans/auth.md", PNG, Some("## Gone"), FailureKind::NotFound),
+            ("Plans/gone.md", PNG, None, FailureKind::NotFound),
+            ("Plans", PNG, None, FailureKind::Invalid),
+        ] {
+            match attach(path, bytes, section) {
+                DocsReply::Failed(f) => assert_eq!(f.kind, kind, "{path} {section:?}: {}", f.message),
+                other => panic!("{path} {section:?}: {other:?}"),
+            }
+        }
+        assert!(!svc.root().join("Plans/images").exists());
+        assert_eq!(svc.read("Plans/auth.md").unwrap(), content);
+
+        let DocsReply::Attached { path, image, markdown } = attach("Plans/auth.md", PNG, Some("## Design")) else {
+            panic!("not attached");
+        };
+        assert_eq!(path, "Plans/auth.md");
+        let link = image.strip_prefix("Plans/").unwrap();
+        assert_eq!(markdown, format!("![Flow \\[1\\]]({link})"));
+        assert_eq!(svc.read(&path).unwrap(), format!("# Auth\n\n## Design\n\nText.\n\n{markdown}\n\n## Notes\n"));
+        let base = ImageBase { root: Some(svc.root().to_path_buf()), doc: path, far: None };
+        assert_eq!(base.source(link), ImageSource::File(svc.root().join(&image)));
+
+        let folders = |nodes: &[DocsNode]| nodes.iter().map(|n| n.path.clone()).collect::<Vec<_>>();
+        assert_eq!(folders(&tree(svc.root(), "Plans").unwrap()), ["Plans/auth.md"]);
+        assert_eq!(list(svc.root(), "Plans").unwrap().len(), 1);
+        // One with a document in it is a folder like any other.
+        std::fs::write(svc.root().join("Plans/images/credits.md"), "# Credits\n").unwrap();
+        assert_eq!(folders(&tree(svc.root(), "Plans").unwrap()), ["Plans/images", "Plans/auth.md"]);
     }
 
     /// A title names its document's file whichever request sets it, and the

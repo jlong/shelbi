@@ -14,6 +14,7 @@ shelbi docs new     <PATH> [--title <TITLE>] [--content <TEXT> | stdin]
 shelbi docs write   <PATH> [--section <HEADING> | --title <TITLE>] [--content <TEXT> | stdin]
 shelbi docs append  <PATH> [--section <HEADING>] [--content <TEXT> | stdin]
 shelbi docs prepend <PATH> [--section <HEADING>] [--content <TEXT> | stdin]
+shelbi docs attach  <PATH> <FILE> [--alt <TEXT>] [--section <HEADING>]
 shelbi docs edit    <PATH>
 shelbi docs mv      <SOURCE> <DESTINATION>
 shelbi docs cp      <SOURCE> <DESTINATION>
@@ -45,6 +46,7 @@ This holds whether or not a project of the same name is registered on the
 worker's machine, and nothing is kept there.
 
 - `edit` opens the document in the editor on the worker's machine.
+- `attach` sends an image that is on the worker's machine.
 - A session works on its own project's docs. Naming another project with
   `--project` is refused.
 - `open --no-launch` shows the docs in a desktop app window that is already open
@@ -207,6 +209,38 @@ shelbi docs append Plans/auth.md --section "## Decisions" --content "- Tokens la
 shelbi docs prepend Plans/log.md --content "Latest first."
 ```
 
+### attach
+
+Adds an image to a document. `<FILE>` is a PNG, JPEG, GIF, WebP or SVG on the
+machine you run it on, at most 10 MB. It is copied into the `images` folder
+beside the document, and the document shows it at its end, or at the end of a
+section with `--section`. `--alt` says what the image shows; it is the file's
+name without its extension when you leave it out.
+
+```sh
+shelbi docs attach Research/remote-design.md needs-you.png --alt "Needs You, dark"
+shelbi docs attach Plans/auth.md flow.png --section "## Design"
+```
+
+```text
+Attached Research/images/needs-you.png to Research/remote-design.md
+```
+
+With `--format json`, `attached` is the image's path, `path` the document's, and
+`markdown` the line that was added. The name is made safe for a link
+(`Needs You.png` is stored as `Needs-You.png`), and one that another image has
+gets a number (`needs-you-2.png`). A file that is missing exits with `2`. One
+that is too big, or that isn't an image whatever its name says, exits with `3`.
+In each case nothing is changed.
+
+<Callout type="warning" title="The docs can be public">
+  Anyone who can read the project's repository can see an image in its docs, and
+  it stays in their history after you remove it. Check that a screenshot shows
+  no password, token or private data before you attach it.
+</Callout>
+
+See [Images](/docs/concepts/docs#images) for what happens to them later.
+
 ### edit
 
 Copies a document to a temporary file and opens it in `$EDITOR` (else
@@ -225,7 +259,8 @@ EDITOR="code --wait" shelbi docs edit Plans/auth.md
 
 Move, rename or copy a document or folder. A destination that is an existing
 folder receives the source inside it. The name is the one you give, whatever the
-document's title is; it stays until the title next changes.
+document's title is; it stays until the title next changes. The document's
+[images](/docs/concepts/docs#images) keep showing, moved or copied.
 
 ```sh
 shelbi docs mv Plans/old.md Plans/new.md
@@ -237,7 +272,8 @@ shelbi docs cp Plans/template.md Plans/billing.md
 
 Removes a document or folder, or one section of a document with `--section`.
 Removed files stay in the docs' history (`shelbi docs log`), except with
-`source: state`, which has none.
+`source: state`, which has none. A document's own images are removed with it,
+except any that another document shows.
 
 ```sh
 shelbi docs rm Plans/old.md

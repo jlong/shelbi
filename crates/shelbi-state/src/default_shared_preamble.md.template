@@ -75,7 +75,8 @@ the document it is in. In `Plans/auth.md`, `[Setup](../Guides/setup.md)` opens
 `file://` URL there: at best it works only on the machine you are on. Nor a path
 that leaves the docs (`../../src/main.rs`), which won't open: name a file in the
 code instead. An image has to be in the docs' own folder, or at a shared URL the
-user approved, for others to see it. `shelbi docs` can't add one, so when an
-image is only on your machine, ask the user to put it there, and leave the embed
-out until it is. Check that each link and image you write resolves. `https://`
-links to outside pages are fine.
+user approved, for others to see it. When one is only on your machine, add it
+with `shelbi docs attach Plans/auth.md board.jpg --alt "The board"`: it stores
+the file and shows it in the document. The docs can be public, so look at an
+image before you add it. Check that each link and image you write resolves.
+`https://` links to outside pages are fine.

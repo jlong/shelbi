@@ -94,18 +94,30 @@ the docs' root. In `Plans/auth.md`:
   the docs' own folder, which is synced with the documents, or at a shared URL
   the user approved. Don't upload it to a service they didn't approve.
 - **When an image is only on your machine** (a screenshot you took, a file in a
-  workspace or a home folder), it isn't shared yet. `shelbi docs` writes
-  Markdown only and can't add it, so ask the user to put it in the docs' folder
-  (`shelbi docs sync` prints it as `Root`) and tell them the file and where it
-  goes, such as `Plans/images/board.jpg`. Leave the embed out until the image is
-  there, and describe in words what it shows.
+  workspace or a home folder), add it with `shelbi docs attach`, from any machine:
+
+  ```sh
+  shelbi docs attach Plans/auth.md board.jpg --alt "The board, dark"
+  ```
+
+  It copies the file to `images/` beside the document, puts the embed at the end
+  of the document (or of a section, with `--section "## Design"`), and prints the
+  image's path. It takes a PNG, JPEG, GIF, WebP or SVG of at most 10 MB. Say in
+  `--alt` what the image shows. Don't write the embed yourself as well.
+- **Look at an image before you attach it.** This project's docs, or another's,
+  can be public, and an image stays in their history after it's removed. Attach
+  nothing that shows a password, a token, private messages, or another person's
+  details. If you aren't sure, ask the user.
 - **Check that each one resolves.** Work out the path from the document's
   folder. For a document, `shelbi docs read Guides/setup.md --head 1` finds it.
-  `shelbi docs ls` doesn't list images: on the hub's machine, look for the file
-  under `Root`; elsewhere, ask the user to check the document in the app.
-- **After `shelbi docs mv` to another folder**, fix the relative links in the
-  document you moved and the links to it. Only a rename that follows a new title
-  updates links for you.
+  `shelbi docs ls` doesn't list images. One that `attach` added resolves; for
+  another, look for the file on the hub's machine, under the `Root` that
+  `shelbi docs sync` prints, or ask the user to check the document in the app.
+- **After `shelbi docs mv` to another folder**, fix the relative links to other
+  documents in the one you moved, and the links to it. Only a rename that follows
+  a new title updates those for you. Images need nothing: `mv`, `cp` and `rm`
+  keep every document's images right, and `rm` deletes a document's own images
+  only when no other document shows them.
 
 ## Commands
 
@@ -153,6 +165,9 @@ shelbi docs write Plans/auth.md --section "## Design" --content "Use short-lived
 # Add to the end of a section, or of the document.
 shelbi docs append Plans/auth.md --section "## Decisions" \
   --content "- Tokens expire after 15 minutes (agreed with the user, 2026-11-27)."
+
+# Add an image from this machine to the end of a section, or of the document.
+shelbi docs attach Plans/auth.md flow.png --alt "The sign-in flow" --section "## Design"
 
 # Replace the whole text (frontmatter and H1 kept unless the content has its own;
 # a new H1 renames the file, and the command prints the new path).

@@ -31,6 +31,21 @@ pub struct Rename<'a> {
 /// `content` (the document at `doc`) with its links to `rename.from` pointing
 /// at `rename.to`; `None` when it has none.
 pub fn retarget(content: &str, doc: &str, rename: Rename<'_>) -> Option<String> {
+    rewrite(content, |line| {
+        let mut edits: Vec<Edit> =
+            destinations(line).into_iter().filter_map(|dest| retarget_destination(line, dest, doc, rename)).collect();
+        edits.extend(scheme_links(line, rename));
+        edits.extend(wiki_links(line, rename));
+        edits
+    })
+}
+
+/// What to put in place of a range of a line.
+pub(crate) type Edit = (Range<usize>, String);
+
+/// `content` with the edits `edits_in` makes to each of its lines, those in
+/// code aside; `None` when there are none.
+pub(crate) fn rewrite(content: &str, mut edits_in: impl FnMut(&str) -> Vec<Edit>) -> Option<String> {
     let mut edits: BTreeMap<usize, (usize, String)> = BTreeMap::new();
     let mut fence: Option<(char, usize)> = None;
     let mut at = 0;
@@ -54,21 +69,10 @@ pub fn retarget(content: &str, doc: &str, rename: Rename<'_>) -> Option<String> 
             }
         }
         let code = code_spans(line);
-        let mut edit = |range: Range<usize>, text: String| {
+        for (range, text) in edits_in(line) {
             if !code.iter().any(|c| c.start < range.end && range.start < c.end) {
                 edits.insert(start + range.start, (start + range.end, text));
             }
-        };
-        for dest in destinations(line) {
-            if let Some((range, text)) = retarget_destination(line, dest, doc, rename) {
-                edit(range, text);
-            }
-        }
-        for (range, text) in scheme_links(line, rename) {
-            edit(range, text);
-        }
-        for (range, text) in wiki_links(line, rename) {
-            edit(range, text);
         }
     }
     if edits.is_empty() {
@@ -120,7 +124,7 @@ pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-fn folder(path: &str) -> &str {
+pub(crate) fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
@@ -135,7 +139,7 @@ pub fn is_unique(docs: &[String], from: &str) -> bool {
 }
 
 /// The inline code on `line`: a run of backticks to the next run as long.
-fn code_spans(line: &str) -> Vec<Range<usize>> {
+pub(crate) fn code_spans(line: &str) -> Vec<Range<usize>> {
     let bytes = line.as_bytes();
     let run = |from: usize| bytes[from..].iter().take_while(|b| **b == b'`').count();
     let mut out = Vec::new();
@@ -172,7 +176,7 @@ fn code_spans(line: &str) -> Vec<Range<usize>> {
 }
 
 /// The destinations of the Markdown links and link definitions on `line`.
-fn destinations(line: &str) -> Vec<Range<usize>> {
+pub(crate) fn destinations(line: &str) -> Vec<Range<usize>> {
     let mut starts: Vec<usize> = line.match_indices("](").map(|(i, _)| i + 2).collect();
     let indent = line.len() - line.trim_start().len();
     if line[indent..].starts_with('[') && !line[indent..].starts_with("[[") {
@@ -226,7 +230,7 @@ fn retarget_destination(line: &str, dest: Range<usize>, doc: &str, rename: Renam
 
 /// `path` from a document in `folder`, as a docs-relative path; `None` when it
 /// leaves the docs.
-fn resolve(folder: &str, path: &str) -> Option<String> {
+pub(crate) fn resolve(folder: &str, path: &str) -> Option<String> {
     let (base, path) = match path.strip_prefix('/') {
         Some(rest) => ("", rest),
         None => (folder, path),
@@ -298,7 +302,7 @@ fn wiki_links(line: &str, rename: Rename<'_>) -> Vec<(Range<usize>, String)> {
 }
 
 /// `name` as part of a link's destination.
-fn encode(name: &str) -> String {
+pub(crate) fn encode(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         match c {
@@ -309,7 +313,7 @@ fn encode(name: &str) -> String {
     out
 }
 
-fn decode(path: &str) -> String {
+pub(crate) fn decode(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -110,6 +110,26 @@ Three settings in the docs' `.contextstore/settings.yml` change this:
 | `fileNameStyle` | How a title is spelled as a file name: `kebabCase` (the default), `camelCase` or `original`. |
 | `renameIgnoredFiles` | File names that are never renamed, in place of the four above. |
 
+### Images
+
+A document's images are files in an `images` folder beside it:
+`Plans/auth.md` shows `Plans/images/flow.png` with
+`![The sign-in flow](images/flow.png)`. Add one from any of the project's
+machines with [`shelbi docs attach`](/docs/cli/docs#attach). The apps don't list
+the folder while it holds only images.
+
+- **Moving a document** to another folder, in either app or with
+  `shelbi docs mv`, takes its images along and updates the links to them.
+- **Copying one** to another folder gives the copy images of its own.
+- **Removing one** removes its images, but never one that another document
+  shows. Undo brings both back.
+- An image kept outside the `images` folder is never moved or removed with a
+  document. Links to it are updated when the document moves.
+- Taking an image out of a document's text leaves its file where it is.
+
+The docs can be public. Anyone who can read the project's repository can see
+their images, including removed ones, which stay in the history.
+
 ## Sync
 
 This section is about docs in Git. With `source: state` the hub still takes every

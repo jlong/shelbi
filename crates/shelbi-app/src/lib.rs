@@ -151,6 +151,7 @@ pub mod docs_conflict;
 pub mod docs_onboarding;
 pub mod docs_setup;
 pub mod docs_document;
+pub mod docs_image;
 pub mod docs_outline;
 pub mod docs_sub;
 pub mod docs_tree;

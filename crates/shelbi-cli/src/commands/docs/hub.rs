@@ -33,7 +33,8 @@ pub const MAX_CALL_BYTES: usize = shelbi_proto::control::MAX_CONTROL_FRAME_LEN;
 /// How long a call waits for the hub's answer.
 const HUB_WAIT: Duration = Duration::from_secs(30);
 
-/// The same for a call that waits for git: the hub gives a sync three minutes.
+/// The same for a call that waits for git, or sends a picture: the hub gives a
+/// sync, and a call to arrive, three minutes.
 const SYNC_WAIT: Duration = Duration::from_secs(200);
 
 /// What the `docs` verb asks of the hub: one of [`Hub`]'s methods.
@@ -50,7 +51,12 @@ enum Call {
 impl Call {
     fn wait(&self) -> Duration {
         match self {
-            Call::Ask(DocsRequest::Sync(SyncOp::Now) | DocsRequest::Init | DocsRequest::Resolve { .. }) => SYNC_WAIT,
+            Call::Ask(
+                DocsRequest::Sync(SyncOp::Now)
+                | DocsRequest::Init
+                | DocsRequest::Resolve { .. }
+                | DocsRequest::Attach { .. },
+            ) => SYNC_WAIT,
             _ => HUB_WAIT,
         }
     }

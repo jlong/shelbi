@@ -37,6 +37,7 @@ pub mod frontmatter;
 pub mod fs;
 pub mod git;
 pub mod ignore;
+pub mod images;
 pub mod markdown;
 pub mod merge;
 pub mod model;
